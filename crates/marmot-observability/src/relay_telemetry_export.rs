@@ -1921,12 +1921,64 @@ impl RelayTelemetryExporter {
     }
 }
 
+#[cfg(feature = "otlp-export")]
+type ExportPerformanceSnapshot = (AppPerformanceSnapshot, crate::app_telemetry::DurationSums);
+
+/// Capture the app/runtime histograms and their precise sums together.
+#[cfg(all(feature = "otlp-export", feature = "app-performance-telemetry"))]
+fn export_performance_snapshot(
+    app_performance: Option<&AppPerformanceTelemetry>,
+) -> Option<ExportPerformanceSnapshot> {
+    app_performance.map(AppPerformanceTelemetry::snapshot_for_export)
+}
+
+/// Without `app-performance-telemetry`, no app or runtime histogram is recorded.
+#[cfg(all(feature = "otlp-export", not(feature = "app-performance-telemetry")))]
+fn export_performance_snapshot(
+    _app_performance: Option<&AppPerformanceTelemetry>,
+) -> Option<ExportPerformanceSnapshot> {
+    None
+}
+
+// Precision changes affect only an app/runtime histogram, not the collection
+// epoch of unrelated relay counters. Carry its own start time through encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
+struct ExportStartTimes {
+    default: std::time::SystemTime,
+    histograms: std::collections::BTreeMap<&'static str, std::time::SystemTime>,
+    // Histograms whose exact period sum is unavailable for this export. OTLP
+    // omits `sum` for these while keeping their cumulative count and start time.
+    omitted_sums: std::collections::BTreeSet<&'static str>,
+    // Exact microsecond sums for this export. The OTLP encoder converts these
+    // to fractional milliseconds so a 1.5 ms sample is not reported as 1 ms.
+    precise_sums_us: std::collections::BTreeMap<&'static str, u64>,
+}
+
+#[cfg(any(test, feature = "otlp-export"))]
+impl ExportStartTimes {
+    fn new(started: std::time::SystemTime) -> Self {
+        Self {
+            default: started,
+            histograms: Default::default(),
+            omitted_sums: Default::default(),
+            precise_sums_us: Default::default(),
+        }
+    }
+}
+
 #[derive(Clone)]
 #[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
 struct ExportCollectionPeriod {
-    started: std::time::SystemTime,
+    started: ExportStartTimes,
     baseline: RelayTelemetryExportBatch,
     previous: RelayTelemetryExportBatch,
+    baseline_sums_us: crate::app_telemetry::DurationSums,
+    previous_sums_us: crate::app_telemetry::DurationSums,
+    // Every app/runtime histogram this period has seen with microsecond sums.
+    // Unlike the two maps above, this survives a genuine reset so a rounded
+    // snapshot after the reset is still recognised as a precise series.
+    precise_histograms: std::collections::BTreeSet<&'static str>,
 }
 
 /// Opt-in exporter that pushes relay telemetry to a first-party OTLP collector.
@@ -2070,11 +2122,11 @@ mod otlp {
     ///
     /// Counters become monotonic cumulative sums, gauges become gauges, and
     /// histograms become cumulative OTLP histograms carrying the same bucket
-    /// edges as the device-local snapshots (cumulative since `start_ns`).
+    /// edges as the device-local snapshots (cumulative since the corresponding collection start).
     pub(super) fn to_request(
         batch: &RelayTelemetryExportBatch,
         resource: &RelayTelemetryResource,
-        start_ns: u64,
+        started: &super::ExportStartTimes,
         now_ns: u64,
     ) -> ExportMetricsServiceRequest {
         let metrics = batch
@@ -2082,6 +2134,20 @@ mod otlp {
             .iter()
             .map(|point| {
                 let attributes = point_attributes(point);
+                let start_ns = unix_nano(
+                    if matches!(point.value, ExportMetricValue::Histogram(_))
+                        && point.relay.is_none()
+                        && point.failure.is_none()
+                    {
+                        started
+                            .histograms
+                            .get(point.name)
+                            .copied()
+                            .unwrap_or(started.default)
+                    } else {
+                        started.default
+                    },
+                );
                 let data = match &point.value {
                     ExportMetricValue::Counter(value) => metric::Data::Sum(Sum {
                         data_points: vec![NumberDataPoint {
@@ -2115,7 +2181,14 @@ mod otlp {
                                 start_time_unix_nano: start_ns,
                                 time_unix_nano: now_ns,
                                 count,
-                                sum: Some(histogram.sum_ms as f64),
+                                sum: if started.omitted_sums.contains(point.name) {
+                                    None
+                                } else if let Some(sum_us) = started.precise_sums_us.get(point.name)
+                                {
+                                    Some(*sum_us as f64 / 1_000.0)
+                                } else {
+                                    Some(histogram.sum_ms as f64)
+                                },
                                 bucket_counts,
                                 explicit_bounds: histogram
                                     .bounds_ms
@@ -2162,7 +2235,7 @@ mod otlp {
         metrics_url: &str,
         resource: &RelayTelemetryResource,
         authorization_bearer_token: &str,
-        started_at: SystemTime,
+        started_at: &super::ExportStartTimes,
         permit: &crate::DiagnosticsPermit,
     ) -> Result<(), RelayExportError> {
         push_with_resolver(
@@ -2182,7 +2255,7 @@ mod otlp {
         metrics_url: &str,
         resource: &RelayTelemetryResource,
         authorization_bearer_token: &str,
-        started_at: SystemTime,
+        started_at: &super::ExportStartTimes,
         resolver: F,
         permit: &crate::DiagnosticsPermit,
     ) -> Result<(), RelayExportError>
@@ -2206,12 +2279,7 @@ mod otlp {
                 return Err(RelayExportError::Request);
             }
             let client = pin.build_client().map_err(|_| RelayExportError::Request)?;
-            let request = to_request(
-                batch,
-                resource,
-                unix_nano(started_at),
-                unix_nano(SystemTime::now()),
-            );
+            let request = to_request(batch, resource, started_at, unix_nano(SystemTime::now()));
             let body = request.encode_to_vec();
             let request = client
                 .post(pin.url)
@@ -2278,7 +2346,7 @@ mod otlp {
                     &endpoint,
                     &test_resource(),
                     "bearer-secret",
-                    SystemTime::now(),
+                    &super::super::ExportStartTimes::new(SystemTime::now()),
                     |_, _| async { Ok(vec![addr.ip()]) },
                     &permit,
                 )
@@ -2625,6 +2693,70 @@ mod otlp {
             fixture.plane.shutdown().await;
         }
 
+        // Two public one-shot exports send only rounded snapshots, so no
+        // collection period has a precise microsecond baseline. The second
+        // app histogram must omit its sum on the wire rather than report a
+        // total influenced by work recorded before opt-in; counts, buckets
+        // and start time stay cumulative.
+        #[cfg(feature = "app-performance-telemetry")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn two_one_shot_app_exports_omit_the_sum_without_precision() {
+            let (endpoint, mut requests, server) = collector(&[200]).await;
+            let performance = crate::AppPerformanceTelemetry::default();
+            // 800 us before opt-in rounds to a zero millisecond baseline.
+            performance.record(
+                crate::AppPerformanceOperation::AppStart,
+                std::time::Duration::from_micros(800),
+                true,
+            );
+            let product = crate::ProductAnalytics::default();
+            crate::grant(&product);
+            let exporter = exporter(endpoint, product.permit().unwrap());
+            exporter
+                .export_once_with_app_performance(None, Some(performance.snapshot()))
+                .await
+                .unwrap();
+            let first = requests.try_recv().unwrap();
+            // One 300 us sample after opt-in; total 1100 us rounds to 1 ms.
+            performance.record(
+                crate::AppPerformanceOperation::AppStart,
+                std::time::Duration::from_micros(300),
+                true,
+            );
+            exporter
+                .export_once_with_app_performance(None, Some(performance.snapshot()))
+                .await
+                .unwrap();
+            let second = requests.try_recv().unwrap();
+
+            let point = |request: &ExportMetricsServiceRequest| {
+                let metric = request.resource_metrics[0].scope_metrics[0]
+                    .metrics
+                    .iter()
+                    .find(|metric| metric.name == metric_names::APP_START_DURATION)
+                    .unwrap();
+                let Some(metric::Data::Histogram(histogram)) = &metric.data else {
+                    panic!("expected app start duration histogram");
+                };
+                assert_eq!(histogram.data_points.len(), 1);
+                histogram.data_points[0].clone()
+            };
+            let first_point = point(&first);
+            let second_point = point(&second);
+            // Cumulative count advances by exactly the one new sample.
+            assert_eq!(first_point.count, 0);
+            assert_eq!(second_point.count, 1);
+            // No precise baseline exists on either side: omit the sum.
+            assert_eq!(second_point.sum, None);
+            // The period start time is not reset by the second one-shot.
+            assert_eq!(
+                second_point.start_time_unix_nano,
+                first_point.start_time_unix_nano
+            );
+            server.abort();
+            let _ = server.await;
+        }
+
         #[tokio::test(start_paused = true)]
         async fn revocation_cancels_a_resolution_that_has_started() {
             let product = crate::ProductAnalytics::default();
@@ -2637,7 +2769,7 @@ mod otlp {
                     "https://collector.example/metrics",
                     &test_resource(),
                     "token",
-                    SystemTime::now(),
+                    &super::super::ExportStartTimes::new(SystemTime::now()),
                     |_, _| async move {
                         tx.send(()).unwrap();
                         std::future::pending::<std::io::Result<Vec<std::net::IpAddr>>>().await
@@ -2668,7 +2800,7 @@ mod otlp {
                 "https://collector.example/metrics",
                 &test_resource(),
                 "token",
-                SystemTime::now(),
+                &super::super::ExportStartTimes::new(SystemTime::now()),
                 |_, _| -> std::future::Ready<std::io::Result<Vec<std::net::IpAddr>>> {
                     panic!("a stale grant reached DNS")
                 },
@@ -2897,7 +3029,9 @@ mod otlp {
                     os_version: "17.5".to_owned(),
                     device_model_identifier: Some("iPhone15,3".to_owned()),
                 },
-                100,
+                &super::super::ExportStartTimes::new(
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(100),
+                ),
                 200,
             );
             let resource = request.resource_metrics[0].resource.as_ref().unwrap();
@@ -3015,6 +3149,96 @@ mod otlp {
             assert_eq!(point.count, 6);
             assert_eq!(point.sum, Some(123.0));
         }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
+            use std::time::UNIX_EPOCH;
+
+            use crate::export_config::{RelayTelemetryExportConfig, RelayTelemetryRuntimeConfig};
+            use transport_nostr::test_support::{AccountPublishFixture, PublishScript};
+
+            let fixture = AccountPublishFixture::activate().await;
+            let exporter = crate::RelayTelemetryExporter::new(
+                &fixture.plane,
+                RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
+                    .with_runtime_config(RelayTelemetryRuntimeConfig {
+                        otlp_endpoint: Some("https://otlp.example/v1/metrics".into()),
+                        authorization_bearer_token: Some("token".into()),
+                        resource: Some(test_resource()),
+                    }),
+                crate::product_analytics::test_permit(),
+            )
+            .expect("opted-in exporter");
+            let (primed, _) =
+                exporter.since_baseline(exporter.build_batch(None).await, &Default::default());
+            let primed_value = |name: &str| match primed
+                .points
+                .iter()
+                .find(|point| point.name == name)
+                .map(|point| &point.value)
+            {
+                Some(ExportMetricValue::Counter(value)) => *value,
+                other => panic!("primed {name} should be a counter, got {other:?}"),
+            };
+            assert_eq!(primed_value(metric_names::PUBLISH_ATTEMPTS), 0);
+            assert_eq!(primed_value(metric_names::PUBLISH_SUCCESSES), 0);
+            assert_eq!(primed_value(metric_names::PUBLISH_FAILURES), 0);
+            assert_eq!(primed_value(metric_names::PUBLISH_CANCELLATIONS), 0);
+
+            fixture
+                .publish(PublishScript::Accept, 1)
+                .await
+                .expect("success");
+            fixture
+                .publish(PublishScript::Error, 1)
+                .await
+                .expect_err("failure");
+            fixture.cancel_in_flight().await;
+            let (delta, started) =
+                exporter.since_baseline(exporter.build_batch(None).await, &Default::default());
+            let start_ns = started
+                .default
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let request = to_request(
+                &delta,
+                &test_resource(),
+                &started,
+                start_ns.saturating_add(1),
+            );
+            let decoded = ExportMetricsServiceRequest::decode(request.encode_to_vec().as_slice())
+                .expect("prost round trip");
+            let sum = |name: &str| {
+                let metric = decoded.resource_metrics[0].scope_metrics[0]
+                    .metrics
+                    .iter()
+                    .find(|metric| metric.name == name)
+                    .unwrap_or_else(|| panic!("missing {name}"));
+                let sum = match &metric.data {
+                    Some(metric::Data::Sum(sum)) => sum,
+                    other => panic!("{name} should be a sum, got {other:?}"),
+                };
+                assert!(sum.is_monotonic, "{name} must be monotonic");
+                assert_eq!(
+                    sum.aggregation_temporality,
+                    AggregationTemporality::Cumulative as i32
+                );
+                let point = &sum.data_points[0];
+                assert!(
+                    point.attributes.is_empty(),
+                    "{name} data point must not carry relay, failure, or identity attributes"
+                );
+                match point.value {
+                    Some(number_data_point::Value::AsInt(value)) => value,
+                    ref other => panic!("{name} value {other:?}"),
+                }
+            };
+            assert_eq!(sum(metric_names::PUBLISH_ATTEMPTS), 3);
+            assert_eq!(sum(metric_names::PUBLISH_SUCCESSES), 1);
+            assert_eq!(sum(metric_names::PUBLISH_FAILURES), 1);
+            assert_eq!(sum(metric_names::PUBLISH_CANCELLATIONS), 1);
+        }
     }
 }
 
@@ -3035,6 +3259,18 @@ impl RelayTelemetryExporter {
         &self,
         engine: Option<EngineReorgMetrics>,
         app_performance: Option<AppPerformanceSnapshot>,
+    ) -> Result<usize, RelayExportError> {
+        self.export_once_with_precise_app_performance(
+            engine,
+            app_performance.map(|snapshot| (snapshot, Default::default())),
+        )
+        .await
+    }
+
+    async fn export_once_with_precise_app_performance(
+        &self,
+        engine: Option<EngineReorgMetrics>,
+        app_performance: Option<ExportPerformanceSnapshot>,
     ) -> Result<usize, RelayExportError> {
         if !self.permit.valid()
             || self
@@ -3071,9 +3307,10 @@ impl RelayTelemetryExporter {
         let raw_batch = build_export_batch_with_app_performance(
             &rollup,
             &internal_labels,
-            app_performance.as_ref(),
+            app_performance.as_ref().map(|(snapshot, _)| snapshot),
         );
-        let (mut batch, started_at) = self.since_baseline(raw_batch);
+        let sums_us = app_performance.map(|(_, sums)| sums).unwrap_or_default();
+        let (mut batch, started_at) = self.since_baseline(raw_batch, &sums_us);
         if !self.permit.valid() {
             return Err(RelayExportError::Request);
         }
@@ -3105,7 +3342,7 @@ impl RelayTelemetryExporter {
             &endpoint,
             resource,
             authorization_bearer_token,
-            started_at,
+            &started_at,
             &self.permit,
         )
         .await
@@ -3140,7 +3377,7 @@ impl RelayTelemetryExporter {
     async fn export_once_with_retries_and_app_performance(
         &self,
         engine: Option<EngineReorgMetrics>,
-        app_performance: Option<AppPerformanceSnapshot>,
+        app_performance: Option<ExportPerformanceSnapshot>,
     ) -> Result<usize, RelayExportError> {
         let deadline = Instant::now() + self.config.interval;
         let mut last_error = None;
@@ -3152,7 +3389,10 @@ impl RelayTelemetryExporter {
             let remaining = deadline.saturating_duration_since(now);
             match tokio::time::timeout(
                 remaining,
-                self.export_once_with_app_performance(engine.clone(), app_performance.clone()),
+                self.export_once_with_precise_app_performance(
+                    engine.clone(),
+                    app_performance.clone(),
+                ),
             )
             .await
             {
@@ -3213,9 +3453,7 @@ impl RelayTelemetryExporter {
         if self
             .export_once_with_retries_and_app_performance(
                 None,
-                app_performance
-                    .as_ref()
-                    .map(AppPerformanceTelemetry::snapshot),
+                export_performance_snapshot(app_performance.as_ref()),
             )
             .await
             .is_err()
@@ -3242,7 +3480,7 @@ impl RelayTelemetryExporter {
                     if self
                         .export_once_with_retries_and_app_performance(
                             None,
-                            app_performance.as_ref().map(AppPerformanceTelemetry::snapshot),
+                            export_performance_snapshot(app_performance.as_ref()),
                         )
                         .await
                         .is_err()
@@ -3271,20 +3509,30 @@ impl RelayTelemetryExporter {
 mod tests;
 
 impl RelayTelemetryExporter {
-    /// Keep local lifetime measurements intact; each exporter has its own collection epoch.
+    /// Subtract precise app/runtime baselines before the public millisecond conversion.
+    /// Legacy snapshot callers and relay histograms already supply whole milliseconds.
     #[cfg(any(test, feature = "otlp-export"))]
     fn since_baseline(
         &self,
         current: RelayTelemetryExportBatch,
-    ) -> (RelayTelemetryExportBatch, std::time::SystemTime) {
+        sums_us: &crate::app_telemetry::DurationSums,
+    ) -> (RelayTelemetryExportBatch, ExportStartTimes) {
         let mut state = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
         let reset = state.as_ref().is_some_and(|period| {
             current.points.iter().any(|point| {
+                // App/runtime histograms with precise history reset individually.
+                let precise_series = point.relay.is_none()
+                    && point.failure.is_none()
+                    && matches!(point.value, ExportMetricValue::Histogram(_))
+                    && (sums_us.contains_key(point.name)
+                        || period.precise_histograms.contains(point.name));
+                if precise_series {
+                    return false;
+                }
                 period
                     .previous
                     .points
                     .iter()
-                    .chain(period.baseline.points.iter())
                     .find(|old| {
                         old.name == point.name
                             && old.relay == point.relay
@@ -3295,31 +3543,91 @@ impl RelayTelemetryExporter {
         });
         if state.is_none() || reset {
             *state = Some(ExportCollectionPeriod {
-                started: std::time::SystemTime::now(),
+                started: ExportStartTimes::new(std::time::SystemTime::now()),
                 baseline: current.clone(),
                 previous: current.clone(),
+                baseline_sums_us: sums_us.clone(),
+                previous_sums_us: sums_us.clone(),
+                precise_histograms: sums_us.keys().copied().collect(),
             });
         }
         let period = state.as_mut().expect("initialized export baseline");
-        let started = period.started;
         for point in &current.points {
+            // A precision change is not a reset: keep the same source's
+            // cumulative buckets and start time when the caller supplies either
+            // a rounded snapshot (no precise sum) or a precise one.
+            let precise_series = point.relay.is_none()
+                && point.failure.is_none()
+                && matches!(point.value, ExportMetricValue::Histogram(_))
+                && (sums_us.contains_key(point.name)
+                    || period.precise_histograms.contains(point.name));
             if let Some(old) = period.previous.points.iter_mut().find(|old| {
                 old.name == point.name && old.relay == point.relay && old.failure == point.failure
             }) {
+                let precise = sums_us.get(point.name).copied();
+                let previous = period.previous_sums_us.get(point.name).copied();
+                if precise_series {
+                    // Only a monotonicity violation is a real source reset. A
+                    // missing precise sum is a rounded snapshot on the same
+                    // recorder and must not rebase the series.
+                    let reset = metric_reset(&point.value, &old.value)
+                        || matches!(
+                            (precise, previous),
+                            (Some(sum), Some(previous)) if sum < previous
+                        );
+                    if reset {
+                        // Rebase only this histogram, including its OTLP start
+                        // time. A rounded snapshot cannot recover the precise
+                        // baseline fraction, so drop the precise maps until the
+                        // next precise capture re-anchors them.
+                        if let Some(base) = period.baseline.points.iter_mut().find(|base| {
+                            base.name == point.name
+                                && base.relay == point.relay
+                                && base.failure == point.failure
+                        }) {
+                            *base = point.clone();
+                        }
+                        match precise {
+                            Some(sum) => {
+                                period.baseline_sums_us.insert(point.name, sum);
+                                period.previous_sums_us.insert(point.name, sum);
+                            }
+                            None => {
+                                period.baseline_sums_us.remove(point.name);
+                                period.previous_sums_us.remove(point.name);
+                            }
+                        }
+                        period
+                            .started
+                            .histograms
+                            .insert(point.name, std::time::SystemTime::now());
+                    }
+                }
                 *old = point.clone();
             } else {
                 period.previous.points.push(point.clone());
             }
+            // Only a precise sum advances the precise history. A rounded
+            // snapshot has no sum and must not erase the last precise one, or
+            // the return to precise export would look like a source switch.
+            if let Some(&sum) = sums_us.get(point.name) {
+                period.previous_sums_us.insert(point.name, sum);
+                period.precise_histograms.insert(point.name);
+            }
         }
+        let mut started = period.started.clone();
+        started.omitted_sums.clear();
+        started.precise_sums_us.clear();
         let baseline = &mut period.baseline;
         let mut output = current.clone();
         for point in &mut output.points {
-            let index = baseline.points.iter().position(|old| {
+            let existing = baseline.points.iter().position(|old| {
                 old.name == point.name && old.relay == point.relay && old.failure == point.failure
             });
+            let is_new = existing.is_none();
             // Optional sources may already contain pre-consent history when first
             // supplied. Establish their baseline before exporting any cumulative data.
-            let index = index.unwrap_or_else(|| {
+            let index = existing.unwrap_or_else(|| {
                 baseline.points.push(point.clone());
                 baseline.points.len() - 1
             });
@@ -3333,7 +3641,66 @@ impl RelayTelemetryExporter {
                         *count -= base;
                     }
                     value.overflow_count -= base.overflow_count;
-                    value.sum_ms -= base.sum_ms;
+                    let precise = sums_us.get(point.name).copied();
+                    let precise_baseline = period.baseline_sums_us.get(point.name).copied();
+                    if let Some(sum) = precise {
+                        match precise_baseline {
+                            Some(base_sum) => {
+                                // Keep the exact microsecond delta for the OTLP
+                                // encoder so fractional milliseconds survive.
+                                let delta_us = sum.saturating_sub(base_sum);
+                                value.sum_ms = delta_us / 1_000;
+                                started.precise_sums_us.insert(point.name, delta_us);
+                            }
+                            None if is_new => {
+                                // A new precise series starts at zero, so its
+                                // exact current sum becomes the baseline.
+                                value.sum_ms = 0;
+                                period.baseline_sums_us.insert(point.name, sum);
+                                started.precise_sums_us.insert(point.name, 0);
+                            }
+                            None if base.bucket_counts.iter().all(|&count| count == 0)
+                                && base.overflow_count == 0 =>
+                            {
+                                // An existing but empty rounded baseline has an
+                                // exact zero sum. Preserve the precise period sum
+                                // instead of treating it as unrecoverable.
+                                value.sum_ms = sum / 1_000;
+                                period.baseline_sums_us.insert(point.name, 0);
+                                started.precise_sums_us.insert(point.name, sum);
+                            }
+                            None => {
+                                // The period began with a rounded snapshot, so
+                                // the exact period sum is unrecoverable. Omit it
+                                // on the wire and keep the cumulative buckets,
+                                // count, and start time. Do not anchor a
+                                // reconstructed baseline: every export in this
+                                // period must keep omitting the sum.
+                                value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                                started.omitted_sums.insert(point.name);
+                            }
+                        }
+                    } else if period.precise_histograms.contains(point.name) {
+                        // A rounded snapshot cannot supply the exact period sum.
+                        // Omit it on the wire rather than rebasing or inventing
+                        // one; the cumulative buckets and start time still stand.
+                        value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                        started.omitted_sums.insert(point.name);
+                    } else if point.relay.is_none()
+                        && point.failure.is_none()
+                        && point.name.starts_with("app_")
+                    {
+                        // App-performance and runtime histograms support precise
+                        // microsecond sums, but neither this snapshot nor the
+                        // baseline carries one. A rounded total minus a rounded
+                        // baseline would still depend on work recorded before
+                        // opt-in, so omit the period sum; count, buckets and
+                        // start time stay cumulative. Relay sums are unaffected.
+                        value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                        started.omitted_sums.insert(point.name);
+                    } else {
+                        value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                    }
                 }
                 _ => {}
             }
