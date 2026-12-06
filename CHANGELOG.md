@@ -45,7 +45,7 @@ Unreleased entries wait as fragment files in `changelog.d/` until a release fold
 
 ### Security
 
-- Updated workspace OpenMLS dependencies to `5cd48cd6de554068a024dac3f90316deae1cb0a1` (`libcrux-ecdsa` `0.0.10`, resolving `RUSTSEC-2026-0625`) and upgraded `rusqlite` to `0.41.1` with bundled `sqlcipher-src` `420.0.0` (SQLCipher `4.20.0` / SQLite `3.54.1`, resolving `RUSTSEC-2026-0502`).
+- Updated workspace OpenMLS dependencies to `5cd48cd6de554068a024dac3f90316deae1cb0a1` (`libcrux-ecdsa` `0.0.10`, resolving `RUSTSEC-2026-0625`) and upgraded `rusqlite` to `0.41.1`. Inside this workspace and in published MDK release artifacts (`MarmotKit`, `Marmot C`, `wn-agent`), a root `[patch.crates-io]` override for `libsqlite3-sys` resolves bundled `sqlcipher-src` `420.0.0` (SQLCipher `4.20.0` / SQLite `3.54.1`, resolving `RUSTSEC-2026-0502`); downstream Rust consumers pulling MDK as a Git dependency must add the same patch to their root `Cargo.toml` (see `docs/integration/0.22.0.md`).
 - Offer TLS 1.3 post-quantum hybrid key exchange (`X25519MLKEM768`, `0x11EC`, RFC 10024) first across all outbound relay WebSocket and HTTPS clients using `rustls`, `ring`, and pure-Rust `libcrux-ml-kem`, with 1-RTT fallback to classical `X25519` for peers without post-quantum support (#3971).
 
 ## 0.21.0 - 2026-12-04
