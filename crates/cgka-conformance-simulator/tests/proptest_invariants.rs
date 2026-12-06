@@ -31,7 +31,7 @@
 //! - **(k) Restart equivalence**: stored convergence input produces the same
 //!   result before and after rebuilding an engine over the same storage.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use cgka_conformance_simulator::bus::DeliveryPolicy;
 use cgka_conformance_simulator::canonicalization::{
@@ -53,7 +53,8 @@ use cgka_traits::capabilities::{
 };
 use cgka_traits::engine::{SendIntent, SendResult};
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
-use cgka_traits::types::MemberId;
+use cgka_traits::transport::{TransportEnvelope, TransportMessage};
+use cgka_traits::types::{MemberId, MessageId};
 use cgka_traits::{CgkaEngine, CommitOrderingPriority, EngineError, GroupStorage};
 use proptest::prelude::*;
 
@@ -1193,19 +1194,44 @@ fn active_member_count(clients: &[HarnessClient], still_member: &[bool]) -> usiz
 }
 
 async fn drain_quiescence(clients: &mut [HarnessClient], bus: &TransportBus) {
+    let mut pre_join_group_messages: Vec<Vec<TransportMessage>> = vec![Vec::new(); clients.len()];
+    let mut pre_join_seen_ids: Vec<HashSet<MessageId>> = vec![HashSet::new(); clients.len()];
     let mut quiet_passes = 0u8;
     for _ in 0..32 {
         let had_queued = bus.queued_len() > 0;
         bus.deliver_all();
         let mut had_pending = false;
-        for c in clients.iter_mut() {
-            let _ = c.tick().await;
+        let mut had_redelivery = false;
+        for (idx, c) in clients.iter_mut().enumerate() {
+            let was_active = c.has_active_group();
+            let inbound = bus.mailbox_snapshot(c.bus_id);
+            let outcomes = c.tick().await;
+            for (msg, outcome) in inbound.into_iter().zip(outcomes.iter()) {
+                if matches!(msg.envelope, TransportEnvelope::GroupMessage { .. })
+                    && matches!(
+                        outcome,
+                        Ok(IngestOutcome::Ignored {
+                            category: InputRejectionCategory::UnknownGroup
+                        })
+                    )
+                    && pre_join_seen_ids[idx].insert(msg.id.clone())
+                {
+                    pre_join_group_messages[idx].push(msg);
+                }
+            }
+            if !was_active && c.has_active_group() && !pre_join_group_messages[idx].is_empty() {
+                pre_join_seen_ids[idx].clear();
+                for msg in pre_join_group_messages[idx].drain(..) {
+                    bus.inject(c.bus_id, msg);
+                }
+                had_redelivery = true;
+            }
             for pending in c.pending_publication_refs() {
                 had_pending = true;
                 c.confirm(pending).await;
             }
         }
-        if !had_queued && !had_pending && bus.queued_len() == 0 {
+        if !had_queued && !had_pending && !had_redelivery && bus.queued_len() == 0 {
             quiet_passes += 1;
             if quiet_passes >= 2 {
                 break;
@@ -1810,6 +1836,73 @@ proptest! {
     ) {
         convergence_under_profile(intents, profile);
     }
+}
+
+/// Regression for #4057 / CI runs 47495297025 & 47622948093: under `Reverse`
+/// delivery, follow-up commits after an `Invite` arrive at the standby client
+/// before its Welcome (`UnknownGroup`), and must catch the invitee up via
+/// post-join relay backfill once the Welcome lands.
+#[test]
+fn regression_reverse_invite_then_followup_commit_converges() {
+    for intents in [
+        vec![
+            HarnessIntent::Invite {
+                inviter_idx: 0,
+                invitee_idx: 3,
+            },
+            HarnessIntent::SelfUpdate { sender_idx: 0 },
+        ],
+        vec![
+            HarnessIntent::Invite {
+                inviter_idx: 0,
+                invitee_idx: 3,
+            },
+            HarnessIntent::Remove {
+                remover_idx: 0,
+                target_idx: 1,
+            },
+        ],
+    ] {
+        convergence_under_profile(intents, DeliveryProfile::Reverse);
+    }
+}
+
+/// Regression for #4049: when a privileged `Remove` competes at the same epoch
+/// with an ordinary `SelfUpdate` witnessed by a `PeelDeferred` app message on
+/// the rival branch, the removal target must peel the deferred witness before
+/// freezing a branch so all live clients converge on the witnessed branch.
+#[test]
+fn regression_contested_remove_vs_witnessed_self_update_converges() {
+    convergence_under_profile(
+        vec![
+            HarnessIntent::Remove {
+                remover_idx: 0,
+                target_idx: 2,
+            },
+            HarnessIntent::SelfUpdate { sender_idx: 1 },
+            HarnessIntent::Send {
+                sender_idx: 1,
+                payload: vec![0],
+            },
+        ],
+        DeliveryProfile::Ordered,
+    );
+    convergence_under_profile(
+        vec![
+            HarnessIntent::Remove {
+                remover_idx: 0,
+                target_idx: 1,
+            },
+            HarnessIntent::SelfUpdate { sender_idx: 2 },
+            HarnessIntent::Send {
+                sender_idx: 2,
+                payload: vec![0],
+            },
+        ],
+        DeliveryProfile::SeededRandom {
+            seed: 353_759_627_224_408,
+        },
+    );
 }
 
 // ── Property (k) — restart equivalence for stored convergence input ───────

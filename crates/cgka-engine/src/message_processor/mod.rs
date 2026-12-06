@@ -2132,7 +2132,16 @@ impl<S: StorageProvider> Engine<S> {
                 return Ok(AdvanceConvergenceStatus::Pending);
             }
             let peel_generation_active = self.storage.deferred_peel_generation(group_id)?.is_some();
-            if self.has_unresolved_convergence_inputs(group_id)? && !peel_generation_active {
+            // On a contested commit graph, an unattempted `PeelDeferred` row
+            // can carry a rival commit or app witness that swings branch
+            // selection (for example, letting a witnessed `SelfUpdate` beat an
+            // un-witnessed `RemoveMembers`). Run the deferred-peel sweep
+            // before converging so selection sees those witnesses instead of
+            // freezing on a blind prefix and permanently removing this device.
+            if self.has_unresolved_convergence_inputs(group_id)?
+                && !peel_generation_active
+                && !self.has_unattempted_contested_deferred_peels(group_id)?
+            {
                 let convergence_started = self.monotonic.elapsed();
                 let result = self
                     .converge_stored_openmls_messages_with_deadline(
@@ -3403,6 +3412,18 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
     ) -> Result<DeferralLineage, EngineError> {
         self.engine_metrics.note_deferred_lineage_classification();
+        Ok(if self.commit_graph_is_contested(group_id)? {
+            DeferralLineage::ContestedFork
+        } else {
+            DeferralLineage::Uncontested
+        })
+    }
+
+    fn commit_edges_are_contested_for_group(
+        &self,
+        group_id: &GroupId,
+        edges: &[CommitEdge],
+    ) -> Result<bool, EngineError> {
         let group = self.live_group_record(group_id)?;
         let policy = self
             .convergence_policy_for_group_ungated(group_id)
@@ -3414,16 +3435,95 @@ impl<S: StorageProvider> Engine<S> {
                 .0
                 .saturating_sub(policy.convergence.max_rewind_commits),
         );
-        let contested = crate::openmls_projection::commit_edges_are_contested(
-            self.stored_convergence_commit_edges(group_id)?
-                .into_iter()
+        Ok(crate::openmls_projection::commit_edges_are_contested(
+            edges
+                .iter()
+                .copied()
                 .filter(|(source_epoch, _)| *source_epoch >= floor),
-        );
-        Ok(if contested {
-            DeferralLineage::ContestedFork
-        } else {
-            DeferralLineage::Uncontested
-        })
+        ))
+    }
+
+    fn commit_graph_is_contested(&mut self, group_id: &GroupId) -> Result<bool, EngineError> {
+        let edges = self.stored_convergence_commit_edges(group_id)?;
+        self.commit_edges_are_contested_for_group(group_id, &edges)
+    }
+
+    /// True when the group is eligible for immediate contested-fork convergence
+    /// and holds at least one `PeelDeferred` row that has not yet been tried
+    /// under the current commit graph and anchor context.
+    pub(crate) fn has_unattempted_contested_deferred_peels(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<bool, EngineError> {
+        self.has_unattempted_contested_deferred_peels_with_incoming(group_id, None, None)
+    }
+
+    /// Variant of [`Self::has_unattempted_contested_deferred_peels`] that
+    /// folds in an about-to-be-stored convergence record (`incoming_commit_edge`
+    /// and optional `replacing_message_id`) before its atomic write commits,
+    /// without polluting `commit_digest_memo`.
+    pub(crate) fn has_unattempted_contested_deferred_peels_with_incoming(
+        &mut self,
+        group_id: &GroupId,
+        incoming_commit_edge: Option<(u64, [u8; 32])>,
+        replacing_message_id: Option<&MessageId>,
+    ) -> Result<bool, EngineError> {
+        self.quarantine_failed_rewinds();
+        if self.deferred_peel_sweep_is_blocked(group_id)
+            || self.unhydrated_groups.contains(group_id)
+        {
+            return Ok(false);
+        }
+        if self
+            .epoch_manager
+            .state(group_id)
+            .is_some_and(|state| !matches!(state, EpochState::Stable { .. }))
+        {
+            return Ok(false);
+        }
+        match self.live_group_record(group_id) {
+            Ok(group) if group.is_terminal() => return Ok(false),
+            Ok(_) => {}
+            Err(EngineError::UnknownGroup(_))
+            | Err(EngineError::Storage(StorageError::NotFound)) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+        // Keep a frozen/resolving pass or a failed pass waiting on retry
+        // backoff unblocked; delayed peel gating only applies before freeze.
+        if self
+            .storage
+            .convergence_pass(group_id)?
+            .is_some_and(|pass| {
+                pass.is_active()
+                    && (pass.phase != cgka_traits::ConvergencePassPhase::Collecting
+                        || pass.retry.is_some())
+            })
+        {
+            return Ok(false);
+        }
+        let mut deferred = self.storage.list_deferred_message_metadata(group_id)?;
+        if let Some(replacing_id) = replacing_message_id {
+            deferred.retain(|record| &record.id != replacing_id);
+        }
+        if deferred.is_empty() {
+            return Ok(false);
+        }
+        let mut edges = self.stored_convergence_commit_edges(group_id)?;
+        if let Some(edge) = incoming_commit_edge {
+            edges.push(edge);
+        }
+        if !self.commit_edges_are_contested_for_group(group_id, &edges)? {
+            return Ok(false);
+        }
+        let context = self.deferred_peel_context_for_edges(group_id, &edges)?;
+        Ok(deferred.iter().any(|record| {
+            record
+                .deferred_peel
+                .as_ref()
+                .is_none_or(|lifecycle| lifecycle.last_context_fingerprint != Some(context.full))
+        }))
     }
 
     /// Classify this group's convergence graph as contested or not, and
@@ -3740,6 +3840,15 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         group_id: &GroupId,
     ) -> Result<DeferredPeelContext, EngineError> {
+        let edges = self.stored_convergence_commit_edges(group_id)?;
+        self.deferred_peel_context_for_edges(group_id, &edges)
+    }
+
+    fn deferred_peel_context_for_edges(
+        &self,
+        group_id: &GroupId,
+        edges: &[CommitEdge],
+    ) -> Result<DeferredPeelContext, EngineError> {
         let epoch = self.epoch_manager.epoch(group_id).unwrap_or_default();
         let mut names: Vec<String> = self
             .available_past_peel_snapshots(group_id)?
@@ -3764,10 +3873,9 @@ impl<S: StorageProvider> Engine<S> {
         // anchor set are both unchanged. Without this term the gate would stay
         // armed exactly where it must not — on a device holding its own branch
         // while a rival branch's traffic sits unreadable.
-        let digests: BTreeSet<[u8; 32]> = self
-            .stored_convergence_commit_edges(group_id)?
-            .into_iter()
-            .map(|(_source_epoch, digest)| digest)
+        let digests: BTreeSet<[u8; 32]> = edges
+            .iter()
+            .map(|(_source_epoch, digest)| *digest)
             .collect();
         for digest in digests {
             hasher.update(digest);

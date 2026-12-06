@@ -758,14 +758,33 @@ impl<S: StorageProvider> Engine<S> {
                 .map_err(|e| OpenMlsProjectionError::Serialize(format!("{e:?}")))?,
             deferred_peel: None,
         };
+        // Evaluate contestedness and the peel context against the incoming
+        // record before committing `put_message` + admission atomically, so a
+        // late rival commit arriving past cutoff cannot freeze a pre-contest
+        // pass while deferred witnesses still need the new context. Cutoff
+        // eligibility itself is checked post-normalization inside
+        // `admit_stored_message_to_convergence_pass` (#4049).
+        let incoming_commit_edge = (projection.kind == OpenMlsContentKind::Commit)
+            .then_some((source_epoch, projection.message_digest));
+        let defer_cutoff_freeze = self
+            .has_unattempted_contested_deferred_peels_with_incoming(
+                group_id,
+                incoming_commit_edge,
+                Some(&content_id),
+            )
+            .map_err(engine_projection_error)?;
         // The retained row and its pass membership are one durability
         // boundary. A crash may leave an unassigned row only when admission is
         // intentionally blocked by an unstable local mutation owner.
         let (admission, opened) = self.storage.with_transaction(|storage| {
             storage.put_message(&record)?;
             storage.put_processed_transport_id(group_id, &transport_id)?;
-            let (admission, opened) =
-                self.admit_stored_message_to_convergence_pass(group_id, &content_id, now)?;
+            let (admission, opened) = self.admit_stored_message_to_convergence_pass(
+                group_id,
+                &content_id,
+                now,
+                defer_cutoff_freeze,
+            )?;
             if admission == ConvergenceAdmissionOutcome::FrozenIntegrityFailure {
                 let mut group = self
                     .live_group_record_in(storage, group_id)
@@ -775,6 +794,9 @@ impl<S: StorageProvider> Engine<S> {
             }
             Ok::<(ConvergenceAdmissionOutcome, bool), OpenMlsProjectionError>((admission, opened))
         })?;
+        if defer_cutoff_freeze {
+            self.schedule_pending_convergence_group(group_id);
+        }
         if opened {
             crate::test_crash_hooks::pause_if_requested("convergence-pass-collecting-durable");
         }
@@ -793,6 +815,7 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         message_id: &MessageId,
         now: ConvergenceTime,
+        defer_cutoff_freeze: bool,
     ) -> Result<(ConvergenceAdmissionOutcome, bool), OpenMlsProjectionError> {
         let epoch_state = self.epoch_manager.state(group_id);
         let admission_allowed = matches!(epoch_state, Some(EpochState::Stable { .. }))
@@ -818,7 +841,23 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok((ConvergenceAdmissionOutcome::Retained, opened));
         }
-        if now.monotonic_ms >= pass.cutoff_monotonic_ms() {
+        // An active DeferredPeelGeneration (mdk#1176) defers pass resolution
+        // until every retained raw row finishes peeling, so admitting recovered
+        // evidence under that barrier must not freeze the prefix early even if
+        // the quiescence cutoff has already passed. Unattempted contested
+        // PeelDeferred rows hold the same freeze barrier (#4049); because
+        // `past_cutoff` covers `absolute_deadline_monotonic_ms`, liveness under
+        // repeated rival commits is bounded by deferred-row residence expiry and
+        // retry budget rather than the pass's absolute deadline.
+        let past_cutoff = now.monotonic_ms >= pass.cutoff_monotonic_ms();
+        if past_cutoff
+            && !defer_cutoff_freeze
+            && self
+                .storage
+                .deferred_peel_generation(group_id)
+                .map_err(storage_projection_error)?
+                .is_none()
+        {
             self.freeze_collecting_convergence_pass(&mut pass, now)?;
             let outcome = match self.verify_frozen_pass_members(&pass) {
                 Ok(()) => ConvergenceAdmissionOutcome::Frozen,
@@ -864,10 +903,12 @@ impl<S: StorageProvider> Engine<S> {
         pass.members.push(candidate.member);
         pass.members.extend(delivered);
         // Restart quiescence only for an input role that can change this
-        // batch's deterministic resolution. Ordinary app delivery never
-        // reaches this path; a future app without competing candidate edges is
-        // retained but does not move the pass boundary.
-        if selection_relevant {
+        // batch's deterministic resolution, and never push an already-elapsed
+        // cutoff forward when recovered peel-generation inputs arrive past it.
+        // Ordinary app delivery never reaches this path; a future app without
+        // competing candidate edges is retained but does not move the pass
+        // boundary.
+        if selection_relevant && !past_cutoff {
             pass.quiescence_deadline_monotonic_ms = now
                 .monotonic_ms
                 .saturating_add(policy.settlement_quiescence_ms);
@@ -1790,13 +1831,20 @@ impl<S: StorageProvider> Engine<S> {
         // barrier only after every retained raw row has a definitive result
         // under the final context fingerprint (mdk#1176). Uncontested catch-up
         // needs the same barrier so commit replay cannot prune epoch material
-        // before the raw application backlog has been peeled.
-        if self
+        // before the raw application backlog has been peeled, and unattempted
+        // contested PeelDeferred rows hold the same barrier (#4049) so direct
+        // convergence or live ingest does not adjudicate a blind prefix before
+        // rival-branch witnesses are swept.
+        let peel_barrier_active = self
             .storage
             .deferred_peel_generation(group_id)
             .map_err(|error| OpenMlsProjectionError::Storage(format!("{error:?}")))?
             .is_some()
-        {
+            || self
+                .has_unattempted_contested_deferred_peels(group_id)
+                .map_err(engine_projection_error)?;
+        if peel_barrier_active {
+            self.schedule_pending_convergence_group(group_id);
             let epoch = self
                 .epoch_manager
                 .epoch(group_id)

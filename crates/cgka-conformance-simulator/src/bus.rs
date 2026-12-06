@@ -384,7 +384,8 @@ impl TransportBus {
         std::mem::take(inner.mailboxes.get_mut(&client).unwrap())
     }
 
-    pub(crate) fn mailbox_snapshot(&self, client: ClientId) -> Vec<TransportMessage> {
+    /// Non-destructively clone a client's pending mailbox.
+    pub fn mailbox_snapshot(&self, client: ClientId) -> Vec<TransportMessage> {
         self.inner
             .lock()
             .unwrap()

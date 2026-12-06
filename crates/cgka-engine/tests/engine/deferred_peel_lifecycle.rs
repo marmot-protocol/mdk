@@ -20,15 +20,15 @@ use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, GroupEvent, SendIntent
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{
-    InboundResourceLimit, IngestOutcome, PeeledContent, PeeledMessage, StaleReason,
+    DeferralLineage, InboundResourceLimit, IngestOutcome, PeeledContent, PeeledMessage, StaleReason,
 };
 use cgka_traits::maintenance::MonotonicClock;
 use cgka_traits::message::MessageState;
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::storage::{
-    DeferredPeelGeneration, DeferredPeelGenerationStorage, MessageStorage, OutboundIntentStorage,
-    StorageError,
+    ConvergencePassStorage, DeferredPeelGeneration, DeferredPeelGenerationStorage, MessageStorage,
+    OutboundIntentStorage, StorageError,
 };
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
@@ -5567,4 +5567,664 @@ async fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() 
             "every deferred row in the slice must be rebased to the restarted clock instance"
         );
     }
+}
+
+/// Regression for #4049: on a contested commit graph, an unattempted
+/// `PeelDeferred` application message witnessing a rival branch (`SelfUpdate`
+/// at ordinary priority) must be peeled before convergence freezes and applies
+/// a competing privileged `RemoveMembers` branch that would permanently evict
+/// the local member and fail the still-unpeeled witness row.
+#[tokio::test]
+async fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() {
+    let (mut alice, _alice_storage) = build_epoch_sealed_client(b"contested-remove-alice");
+    let (mut bob, _bob_storage) = build_epoch_sealed_client(b"contested-remove-bob");
+    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_clock = ManualConvergenceClock::new(0, 1_700_000_000_000);
+    let mut carol = EngineBuilder::new(carol_storage.clone())
+        .legacy_compatibility_profile()
+        .identity(pad32(b"contested-remove-carol"))
+        .account_identity_proof_signer(proof_signer(b"contested-remove-carol"))
+        .peeler(Box::new(EpochSealedPeeler))
+        .convergence_clock(Arc::new(carol_clock.clone()))
+        .build()
+        .unwrap();
+
+    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let (group_id, create) = alice
+        .create_group(CreateGroupRequest {
+            name: "contested-remove-peel-order".into(),
+            description: String::new(),
+            members: vec![bob_kp, carol_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let (pending, welcomes) = match create {
+        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let welcomes = seal_and_bind(&mut alice, &welcomes);
+    alice.confirm_published(pending).await.unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"contested-remove-bob"))
+        .await
+        .unwrap();
+    join_raw(
+        &mut carol,
+        welcome_for(&welcomes, b"contested-remove-carol"),
+    )
+    .await
+    .unwrap();
+    carol.drain_events();
+
+    let (remove_commit, remove_pending) = evolution(
+        alice
+            .send(SendIntent::RemoveMembers {
+                group_id: group_id.clone(),
+                members: vec![carol.self_id()],
+            })
+            .await
+            .unwrap(),
+    );
+    alice.confirm_published(remove_pending).await.unwrap();
+
+    let (self_update_commit, update_pending) = evolution(
+        bob.send(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .await
+        .unwrap(),
+    );
+    bob.confirm_published(update_pending).await.unwrap();
+    let witness_payload_text = "rival-branch-witness";
+    let bob_app = send_app(&mut bob, &group_id, witness_payload_text).await;
+
+    let remove_outcome = carol.ingest(route(remove_commit, &group_id)).await.unwrap();
+    assert!(
+        matches!(remove_outcome, IngestOutcome::Buffered { .. }),
+        "expected Buffered for remove_commit, got {remove_outcome:?}"
+    );
+    let update_outcome = carol
+        .ingest(route(self_update_commit, &group_id))
+        .await
+        .unwrap();
+    assert!(
+        matches!(update_outcome, IngestOutcome::Buffered { .. }),
+        "expected Buffered for self_update_commit, got {update_outcome:?}"
+    );
+    let app_outcome = carol.ingest(bob_app).await.unwrap();
+    assert!(
+        matches!(
+            app_outcome,
+            IngestOutcome::TransportDeferred {
+                lineage: DeferralLineage::ContestedFork,
+                ..
+            }
+        ),
+        "expected TransportDeferred ContestedFork for bob_app, got {app_outcome:?}"
+    );
+    carol.drain_events();
+
+    carol_clock.advance_ms(1_500);
+    let settled = carol
+        .advance_convergence_inputs_until_settled(&group_id, 1_500)
+        .await
+        .unwrap();
+    assert!(
+        settled,
+        "contested deferred peel + branch convergence must settle"
+    );
+
+    let record = carol_storage.get_group(&group_id).unwrap();
+    assert!(
+        !record.removed,
+        "witnessed rival self-update must supersede un-witnessed removal on carol"
+    );
+    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+    let members = carol.members(&group_id).unwrap();
+    assert_eq!(members.len(), 3);
+    assert!(members.iter().any(|m| m.id == carol.self_id()));
+    let events = carol.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            GroupEvent::MessageReceived { payload, .. }
+                if MarmotAppEvent::decode(payload)
+                    .is_ok_and(|ev| ev.content == witness_payload_text)
+        )),
+        "expected decrypted rival-branch witness message in events, got {events:?}"
+    );
+    let reply = carol
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&carol, "carol-still-active"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await;
+    assert!(
+        reply.is_ok(),
+        "carol's send gate must remain open after surviving contested pass: {reply:?}"
+    );
+}
+
+/// Regression for #4049 live-ingest bypass: if the quiescence cutoff elapses
+/// while Carol holds competing contested commits plus an unattempted
+/// `PeelDeferred` rival-branch witness, a post-cutoff live `ingest` or direct
+/// `converge_stored_openmls_messages` call must keep the pass `Collecting`
+/// rather than freezing on a blind prefix and removing Carol before the sweep.
+#[tokio::test]
+async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witness_peels() {
+    let (mut alice, _alice_storage) = build_epoch_sealed_client(b"live-ingest-cutoff-alice");
+    let (mut bob, _bob_storage) = build_epoch_sealed_client(b"live-ingest-cutoff-bob");
+    let (mut dave, _dave_storage) = build_epoch_sealed_client(b"live-ingest-cutoff-dave");
+    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_clock = ManualConvergenceClock::new(0, 1_700_000_000_000);
+    let mut carol = EngineBuilder::new(carol_storage.clone())
+        .legacy_compatibility_profile()
+        .identity(pad32(b"live-ingest-cutoff-carol"))
+        .account_identity_proof_signer(proof_signer(b"live-ingest-cutoff-carol"))
+        .peeler(Box::new(EpochSealedPeeler))
+        .convergence_clock(Arc::new(carol_clock.clone()))
+        .build()
+        .unwrap();
+
+    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let dave_kp = dave.fresh_key_package().await.unwrap();
+    let (group_id, create) = alice
+        .create_group(CreateGroupRequest {
+            name: "live-ingest-cutoff-contested".into(),
+            description: String::new(),
+            members: vec![bob_kp, carol_kp, dave_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let (pending, welcomes) = match create {
+        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let welcomes = seal_and_bind(&mut alice, &welcomes);
+    alice.confirm_published(pending).await.unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"live-ingest-cutoff-bob"))
+        .await
+        .unwrap();
+    join_raw(
+        &mut carol,
+        welcome_for(&welcomes, b"live-ingest-cutoff-carol"),
+    )
+    .await
+    .unwrap();
+    join_raw(
+        &mut dave,
+        welcome_for(&welcomes, b"live-ingest-cutoff-dave"),
+    )
+    .await
+    .unwrap();
+    carol.drain_events();
+
+    let (remove_commit, remove_pending) = evolution(
+        alice
+            .send(SendIntent::RemoveMembers {
+                group_id: group_id.clone(),
+                members: vec![carol.self_id()],
+            })
+            .await
+            .unwrap(),
+    );
+    alice.confirm_published(remove_pending).await.unwrap();
+
+    let (bob_self_update, bob_update_pending) = evolution(
+        bob.send(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .await
+        .unwrap(),
+    );
+    bob.confirm_published(bob_update_pending).await.unwrap();
+    let witness_payload_text = "live-ingest-rival-witness";
+    let bob_app = send_app(&mut bob, &group_id, witness_payload_text).await;
+    let bob_app_id = bob_app.id.clone();
+
+    let (dave_self_update, dave_update_pending) = evolution(
+        dave.send(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .await
+        .unwrap(),
+    );
+    dave.confirm_published(dave_update_pending).await.unwrap();
+
+    assert!(matches!(
+        carol.ingest(route(remove_commit, &group_id)).await.unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+    assert!(matches!(
+        carol
+            .ingest(route(bob_self_update, &group_id))
+            .await
+            .unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+    assert!(matches!(
+        carol.ingest(bob_app).await.unwrap(),
+        IngestOutcome::TransportDeferred {
+            lineage: DeferralLineage::ContestedFork,
+            ..
+        }
+    ));
+    carol.drain_events();
+
+    // Advance past settlement_quiescence_ms (1_000 ms) BEFORE any scheduled
+    // advance runs, then ingest a third readable epoch-1 commit via live ingest.
+    carol_clock.advance_ms(1_500);
+    let late_outcome = carol
+        .ingest(route(dave_self_update, &group_id))
+        .await
+        .unwrap();
+    assert!(
+        matches!(late_outcome, IngestOutcome::Buffered { .. }),
+        "post-cutoff live ingest with unattempted contested peel must stay Buffered, got {late_outcome:?}"
+    );
+    let pass_after_ingest = carol_storage
+        .convergence_pass(&group_id)
+        .unwrap()
+        .expect("collecting pass remains present");
+    assert_eq!(
+        pass_after_ingest.phase,
+        cgka_traits::ConvergencePassPhase::Collecting,
+        "live ingest must not freeze contested pass before deferred witness peels"
+    );
+    assert_eq!(
+        pass_after_ingest.quiescence_deadline_monotonic_ms, 1_000,
+        "admitting a commit past cutoff must not push an elapsed cutoff forward"
+    );
+    assert!(
+        !carol_storage.get_group(&group_id).unwrap().removed,
+        "carol must not be removed by blind live-ingest convergence"
+    );
+    assert_eq!(
+        carol_storage.get_message(&bob_app_id).unwrap().state,
+        MessageState::PeelDeferred,
+        "deferred rival witness must stay retryable until the sweep runs"
+    );
+
+    // Direct convergence before the sweep must also hold as Syncing without
+    // freezing or removing carol.
+    let direct = carol.converge_stored_openmls_messages(&group_id).unwrap();
+    assert_eq!(
+        direct.convergence_status,
+        cgka_engine::canonicalization::ConvergenceStatus::Syncing
+    );
+    assert_eq!(
+        carol_storage
+            .convergence_pass(&group_id)
+            .unwrap()
+            .expect("collecting pass")
+            .phase,
+        cgka_traits::ConvergencePassPhase::Collecting
+    );
+    assert!(!carol_storage.get_group(&group_id).unwrap().removed);
+
+    let settled = carol
+        .advance_convergence_inputs_until_settled(&group_id, 1_500)
+        .await
+        .unwrap();
+    assert!(settled, "scheduled advance must peel witness and settle");
+    assert!(
+        !carol_storage.get_group(&group_id).unwrap().removed,
+        "witnessed rival branch must supersede un-witnessed removal after late ingest"
+    );
+    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+    assert_eq!(carol.members(&group_id).unwrap().len(), 4);
+    let events = carol.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            GroupEvent::MessageReceived { payload, .. }
+                if MarmotAppEvent::decode(payload)
+                    .is_ok_and(|ev| ev.content == witness_payload_text)
+        )),
+        "expected decrypted rival-branch witness message in events, got {events:?}"
+    );
+    let reply = carol
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&carol, "carol-still-active-after-late-ingest"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await;
+    assert!(
+        reply.is_ok(),
+        "carol's send gate must stay open after surviving contested pass: {reply:?}"
+    );
+}
+
+/// Regression for #4049 pre-contest live-ingest bypass: Carol stores only
+/// Alice's removal commit and Bob's `PeelDeferred` rival witness before
+/// cutoff (uncontested, even after a pre-cutoff peel sweep stamps the old
+/// context fingerprint). Once the cutoff elapses, Bob's rival `SelfUpdate`
+/// arrives via live ingest; the ingest guard must evaluate contestedness and
+/// the peel context INCLUDING the incoming commit so it does not freeze the
+/// removal-only pass before Bob's commit and deferred witness can compete.
+#[tokio::test]
+async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferred_witness_peels()
+ {
+    let (mut alice, _alice_storage) = build_epoch_sealed_client(b"late-rival-alice");
+    let (mut bob, _bob_storage) = build_epoch_sealed_client(b"late-rival-bob");
+    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_clock = ManualConvergenceClock::new(0, 1_700_000_000_000);
+    let mut carol = EngineBuilder::new(carol_storage.clone())
+        .legacy_compatibility_profile()
+        .identity(pad32(b"late-rival-carol"))
+        .account_identity_proof_signer(proof_signer(b"late-rival-carol"))
+        .peeler(Box::new(EpochSealedPeeler))
+        .convergence_clock(Arc::new(carol_clock.clone()))
+        .build()
+        .unwrap();
+
+    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let (group_id, create) = alice
+        .create_group(CreateGroupRequest {
+            name: "late-rival-commit-past-cutoff".into(),
+            description: String::new(),
+            members: vec![bob_kp, carol_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let (pending, welcomes) = match create {
+        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let welcomes = seal_and_bind(&mut alice, &welcomes);
+    alice.confirm_published(pending).await.unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"late-rival-bob"))
+        .await
+        .unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"late-rival-carol"))
+        .await
+        .unwrap();
+    carol.drain_events();
+
+    let (remove_commit, remove_pending) = evolution(
+        alice
+            .send(SendIntent::RemoveMembers {
+                group_id: group_id.clone(),
+                members: vec![carol.self_id()],
+            })
+            .await
+            .unwrap(),
+    );
+    alice.confirm_published(remove_pending).await.unwrap();
+
+    let (bob_self_update, bob_update_pending) = evolution(
+        bob.send(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .await
+        .unwrap(),
+    );
+    bob.confirm_published(bob_update_pending).await.unwrap();
+    let witness_payload_text = "late-rival-commit-witness";
+    let bob_app = send_app(&mut bob, &group_id, witness_payload_text).await;
+    let bob_app_id = bob_app.id.clone();
+
+    // At t = 0 (before cutoff): Carol receives only Alice's removal commit and
+    // Bob's opaque witness (1 commit stored => graph is not yet contested).
+    assert!(matches!(
+        carol.ingest(route(remove_commit, &group_id)).await.unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+    assert!(matches!(
+        carol.ingest(bob_app).await.unwrap(),
+        IngestOutcome::TransportDeferred {
+            lineage: DeferralLineage::Uncontested,
+            ..
+        }
+    ));
+    carol.drain_events();
+
+    // At t = 500 (still before cutoff): run an uncontested deferred peel sweep
+    // so the witness is stamped with the pre-contest context fingerprint.
+    carol_clock.advance_ms(500);
+    carol.retry_deferred_peels(&group_id).await.unwrap();
+    let witness_mid = carol_storage.get_message(&bob_app_id).unwrap();
+    assert_eq!(witness_mid.state, MessageState::PeelDeferred);
+    assert!(
+        witness_mid
+            .deferred_peel
+            .as_ref()
+            .and_then(|d| d.last_context_fingerprint)
+            .is_some(),
+        "pre-contest peel sweep must stamp pre-contest context fingerprint"
+    );
+    let pass_mid = carol_storage
+        .convergence_pass(&group_id)
+        .unwrap()
+        .expect("collecting pass remains present");
+    assert_eq!(
+        pass_mid.phase,
+        cgka_traits::ConvergencePassPhase::Collecting
+    );
+    assert_eq!(pass_mid.members.len(), 1);
+
+    // Advance past settlement_quiescence_ms (1_000 ms) BEFORE any scheduled
+    // advance runs, then deliver Bob's rival SelfUpdate via live ingest.
+    carol_clock.advance_ms(1_000);
+    let late_outcome = carol
+        .ingest(route(bob_self_update, &group_id))
+        .await
+        .unwrap();
+    assert!(
+        matches!(late_outcome, IngestOutcome::Buffered { .. }),
+        "late rival commit creating contest with deferred witness must buffer cleanly, got {late_outcome:?}"
+    );
+    let pass_after_ingest = carol_storage
+        .convergence_pass(&group_id)
+        .unwrap()
+        .expect("collecting pass remains present");
+    assert_eq!(
+        pass_after_ingest.phase,
+        cgka_traits::ConvergencePassPhase::Collecting,
+        "live ingest of late rival commit must not freeze pre-contest pass before deferred witness peels"
+    );
+    assert_eq!(
+        pass_after_ingest.members.len(),
+        2,
+        "both removal commit and late rival commit must be admitted to collecting pass"
+    );
+    assert_eq!(
+        pass_after_ingest.quiescence_deadline_monotonic_ms, 1_000,
+        "admitting a rival commit past cutoff must not push an elapsed cutoff forward"
+    );
+    assert!(
+        !carol_storage.get_group(&group_id).unwrap().removed,
+        "carol must not be removed by freezing a removal-only prefix"
+    );
+    assert_eq!(
+        carol_storage.get_message(&bob_app_id).unwrap().state,
+        MessageState::PeelDeferred,
+        "deferred rival witness must remain retryable until the sweep runs"
+    );
+
+    // Direct convergence before the sweep must also hold as Syncing without
+    // freezing or removing carol.
+    let direct = carol.converge_stored_openmls_messages(&group_id).unwrap();
+    assert_eq!(
+        direct.convergence_status,
+        cgka_engine::canonicalization::ConvergenceStatus::Syncing
+    );
+    assert_eq!(
+        carol_storage
+            .convergence_pass(&group_id)
+            .unwrap()
+            .expect("collecting pass")
+            .phase,
+        cgka_traits::ConvergencePassPhase::Collecting
+    );
+    assert!(!carol_storage.get_group(&group_id).unwrap().removed);
+
+    let settled = carol
+        .advance_convergence_inputs_until_settled(&group_id, 1_500)
+        .await
+        .unwrap();
+    assert!(settled, "scheduled advance must peel witness and settle");
+    assert!(
+        !carol_storage.get_group(&group_id).unwrap().removed,
+        "witnessed rival branch must supersede un-witnessed removal after late rival commit"
+    );
+    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+    assert_eq!(carol.members(&group_id).unwrap().len(), 3);
+    let events = carol.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            GroupEvent::MessageReceived { payload, .. }
+                if MarmotAppEvent::decode(payload)
+                    .is_ok_and(|ev| ev.content == witness_payload_text)
+        )),
+        "expected decrypted rival-branch witness message in events, got {events:?}"
+    );
+    let reply = carol
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&carol, "carol-still-active-after-late-rival-commit"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await;
+    assert!(
+        reply.is_ok(),
+        "carol's send gate must stay open after surviving contested pass: {reply:?}"
+    );
+}
+
+/// Pins `admit_stored_message_to_convergence_pass` against two regressions under
+/// an active `DeferredPeelGeneration`: (1) recovered inputs arriving past the
+/// quiescence cutoff do not prematurely freeze the pass on a prefix, and
+/// (2) admitting them past an already-elapsed cutoff does not extend
+/// `quiescence_deadline_monotonic_ms`.
+#[tokio::test]
+async fn active_peel_generation_admits_recovered_input_past_cutoff_without_freezing_or_extending_deadline()
+ {
+    let (mut alice, _alice_storage) = build_epoch_sealed_client(b"peel-gen-admit-alice");
+    let (mut bob, _bob_storage) = build_epoch_sealed_client(b"peel-gen-admit-bob");
+    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_clock = ManualConvergenceClock::new(0, 1_700_000_000_000);
+    let mut carol = EngineBuilder::new(carol_storage.clone())
+        .legacy_compatibility_profile()
+        .identity(pad32(b"peel-gen-admit-carol"))
+        .account_identity_proof_signer(proof_signer(b"peel-gen-admit-carol"))
+        .peeler(Box::new(EpochSealedPeeler))
+        .convergence_clock(Arc::new(carol_clock.clone()))
+        .build()
+        .unwrap();
+
+    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let (group_id, create) = alice
+        .create_group(CreateGroupRequest {
+            name: "peel-gen-admit-cutoff".into(),
+            description: String::new(),
+            members: vec![bob_kp, carol_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let (pending, welcomes) = match create {
+        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let welcomes = seal_and_bind(&mut alice, &welcomes);
+    alice.confirm_published(pending).await.unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"peel-gen-admit-bob"))
+        .await
+        .unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"peel-gen-admit-carol"))
+        .await
+        .unwrap();
+    carol.drain_events();
+
+    let (alice_commit, alice_pending) = evolution(
+        alice
+            .send(SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            })
+            .await
+            .unwrap(),
+    );
+    alice.confirm_published(alice_pending).await.unwrap();
+    let (bob_commit, bob_pending) = evolution(
+        bob.send(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .await
+        .unwrap(),
+    );
+    bob.confirm_published(bob_pending).await.unwrap();
+
+    assert!(matches!(
+        carol.ingest(route(alice_commit, &group_id)).await.unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+    let opened = carol_storage
+        .convergence_pass(&group_id)
+        .unwrap()
+        .expect("collecting pass opened");
+    assert_eq!(opened.phase, cgka_traits::ConvergencePassPhase::Collecting);
+    assert_eq!(opened.quiescence_deadline_monotonic_ms, 1_000);
+    assert_eq!(opened.members.len(), 1);
+
+    carol_storage
+        .put_deferred_peel_generation(&DeferredPeelGeneration {
+            group_id: group_id.clone(),
+            context_fingerprint: [7; 32],
+        })
+        .unwrap();
+    carol_clock.advance_ms(1_500);
+    assert!(matches!(
+        carol.ingest(route(bob_commit, &group_id)).await.unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+
+    let after_admit = carol_storage
+        .convergence_pass(&group_id)
+        .unwrap()
+        .expect("collecting pass kept under active generation");
+    assert_eq!(
+        after_admit.phase,
+        cgka_traits::ConvergencePassPhase::Collecting,
+        "active DeferredPeelGeneration must prevent early freeze past cutoff"
+    );
+    assert_eq!(
+        after_admit.quiescence_deadline_monotonic_ms, 1_000,
+        "admitting recovered input past cutoff must not extend quiescence_deadline"
+    );
+    assert_eq!(
+        after_admit.members.len(),
+        2,
+        "recovered input must still be admitted into the collecting batch"
+    );
+
+    carol_storage
+        .delete_deferred_peel_generation(&group_id)
+        .unwrap();
+    let settled = carol.converge_stored_openmls_messages(&group_id).unwrap();
+    assert_eq!(
+        settled.convergence_status,
+        cgka_engine::canonicalization::ConvergenceStatus::Settled
+    );
+    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 }

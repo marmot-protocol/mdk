@@ -199,8 +199,17 @@ peel runs. `Engine::retry_deferred_peels` offers those contexts to every retaine
 - **Every deferred-peel generation drains as a complete batch.** Contested and uncontested sweeps persist a
   `DeferredPeelGeneration` barrier before recovering rows; it survives slices, cancellation, and restart, and clears
   only after every retained row tried the final fingerprint (uncontested per-row convergence can otherwise prune the
-  only epoch state that decrypts later rows). Live ingest keeps its immediate drain. Regression: the simulator's
-  `tests/simulator/offline_catchup_regression.rs`.
+  only epoch state that decrypts later rows). On a contested commit graph, `admit_stored_message_to_convergence_pass`,
+  `converge_stored_openmls_messages_with_deadline`, and `advance_convergence_inputs_with_execution` all defer pass
+  freeze and resolution while unattempted `PeelDeferred` rows or an active `DeferredPeelGeneration` remain (without
+  extending an already-elapsed cutoff); live ingest evaluates contestedness and peel context including the incoming
+  record, letting the deferred-peel sweep feed recovered evidence into the collecting pass before convergence
+  freezes. Live ingest keeps its immediate drain when no unattempted contested peel barrier holds. Pinned by
+  `tests/engine/deferred_peel_lifecycle.rs::contested_remove_does_not_fail_rival_deferred_witness_before_peeling`,
+  `::live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witness_peels`,
+  `::late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferred_witness_peels`,
+  `::active_peel_generation_admits_recovered_input_past_cutoff_without_freezing_or_extending_deadline`, and the
+  simulator's `tests/simulator/offline_catchup_regression.rs`.
 - **Provenance.** A message readable *only* under a candidate context belongs to an unadopted lineage:
   `ingest_group_message` routes it to the convergence seam, never to direct apply, and derives nothing from it. The
   next pass's OpenMLS replay authenticates it; a failed peel is silence, never a verdict. Tests:
