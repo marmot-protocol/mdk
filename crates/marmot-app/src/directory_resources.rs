@@ -65,7 +65,7 @@ impl MarmotApp {
             max_future_skew: self.inner.config.directory_max_future_skew,
             open_ranking: self.deployment().open_ranking.clone(),
             fallback_seeds: self.inner.config.directory_search_fallback_seeds.clone(),
-            http_builder: crate::network_proxy::http_builder,
+            http_builder: crate::network_proxy::open_ranking_http_builder,
             #[cfg(test)]
             test_clock: self.inner.directory_test_clock.clone(),
             #[cfg(not(test))]

@@ -120,8 +120,14 @@ pub(crate) fn validate_blossom_fetch_url(
         return Err("URL must not include a fragment".into());
     }
     let host = url.host().ok_or("URL must include a host")?;
+    // An onion service is authenticated and encrypted by Tor, so plain
+    // `http://` is its usual form. The route refuses onion hosts without a
+    // proxy, so this never leads to a direct dial or a DNS query.
+    let onion = matches!(host, Host::Domain(domain)
+        if transport_nostr_adapter::network_policy::is_onion_host(domain));
     match url.scheme() {
         "https" => validate_public_or_allowed_loopback_host(host, false),
+        "http" if onion => Ok(()),
         "http" if allow_loopback_http && is_loopback_host(host) => Ok(()),
         "http" => Err("URL scheme must be https".into()),
         _ => Err("URL scheme must be https".into()),

@@ -318,7 +318,8 @@ async fn push_trigger_wakes_each_sibling_device_once() {
         .publish_notification_trigger(&group, NotificationTrigger::NewMessage)
         .await
         .unwrap();
-    let reader = crate::network_proxy::nostr_builder().build();
+    let reader =
+        crate::network_proxy::nostr_builder(crate::network_proxy::IsolationScope::shared()).build();
     reader.add_relay(&url).await.unwrap();
     reader.connect().await;
     let events = reader

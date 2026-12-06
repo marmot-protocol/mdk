@@ -57,6 +57,11 @@ openssl.workspace = true
 psl.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+# The network check's one TLS request over its own SOCKS5 tunnel; the same
+# version tokio-tungstenite already brings in. The TLS config comes from
+# transport-nostr-adapter's shared post-quantum provider.
+rustls.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rusqlite.workspace = true
 secp256k1 = "0.30"
 serde.workspace = true

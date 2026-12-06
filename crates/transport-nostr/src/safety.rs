@@ -611,7 +611,7 @@ impl RelayEndpointRejection {
             Self::Invalid => "invalid relay endpoint",
             Self::Retired => "relay endpoint host is retired",
             Self::PlaintextPublic => {
-                "plaintext relay endpoints are allowed only for loopback in dev mode"
+                "plaintext relay endpoints are allowed only for onion services and loopback in dev mode"
             }
             Self::NonPublicAddress => "relay endpoint host is not a public address",
             Self::Localhost => "relay endpoint host must not be localhost",
@@ -621,6 +621,20 @@ impl RelayEndpointRejection {
             }
         }
     }
+}
+
+/// Whether `host` names a Tor onion service.
+fn is_onion(host: &Host<&str>) -> bool {
+    matches!(host, Host::Domain(domain) if transport_nostr_adapter::network_policy::is_onion_host(domain))
+}
+
+/// Whether the process network policy routes through a proxy that can reach
+/// onion services. Read per evaluation: turning the proxy on admits an
+/// account's onion relays on the next sync, and turning it off drops them
+/// again, where nothing could reach them.
+fn onion_routable() -> bool {
+    transport_nostr_adapter::network_policy::current_policy()
+        .is_ok_and(|policy| policy.active_proxy().is_some())
 }
 
 fn evaluate_relay_url(
@@ -643,6 +657,15 @@ fn evaluate_relay_url(
             Err(RelayEndpointRejection::LoopbackOnly)
         };
     }
+    // An onion service authenticates and encrypts end to end in Tor itself,
+    // so plaintext `ws://` is the common, safe spelling there.
+    if is_onion(&host) {
+        return if onion_routable() {
+            Ok(())
+        } else {
+            Err(RelayEndpointRejection::TorRequired)
+        };
+    }
     if parsed.scheme() == "ws" {
         return if allow_loopback && is_loopback_host(host) {
             Ok(())
@@ -656,9 +679,6 @@ fn evaluate_relay_url(
         Host::Ipv6(addr) => reject_non_public_ip(IpAddr::V6(addr), allow_loopback)
             .map_err(|_| RelayEndpointRejection::NonPublicAddress),
         Host::Domain(domain) => {
-            if domain.trim_end_matches('.').ends_with(".onion") {
-                return Err(RelayEndpointRejection::TorRequired);
-            }
             if is_loopback_host(Host::Domain(domain)) && !allow_loopback {
                 return Err(RelayEndpointRejection::Localhost);
             }
@@ -950,30 +970,67 @@ mod tests {
         assert_eq!(filtered, endpoints(&["ws://127.0.0.1:8080"]));
     }
 
+    /// Onion relays need a route that can reach them: refused while the
+    /// process has no proxy, admitted (in either scheme) once it has one.
+    /// The proxied half runs in a child process because it sets the
+    /// process-wide network policy.
     #[test]
-    fn onion_relays_require_tor() {
-        for policy in [
+    fn onion_relays_follow_the_network_route_and_never_admit_suffix_tricks() {
+        const CHILD: &str = "MDK_ONION_RELAY_ADMISSION_CHILD";
+        let onions = [
+            "ws://relay.onion",
+            "wss://relay.onion",
+            "wss://RELAY.ONION.",
+            "ws://sub.relay.onion:8080",
+        ];
+        let policies = [
             RelaySafetyPolicy::default(),
             RelaySafetyPolicy::with_allow_loopback(true),
-        ] {
+        ];
+        let proxied = std::env::var_os(CHILD).is_some();
+        if proxied {
+            use transport_nostr_adapter::network_policy::{
+                NetworkPolicy, ProxyConfig, ProxyMode, set_network_policy,
+            };
+            set_network_policy(NetworkPolicy {
+                mode: ProxyMode::Required,
+                proxy: Some(ProxyConfig {
+                    addr: "127.0.0.1:9050".parse().unwrap(),
+                    credentials: None,
+                }),
+                isolate_circuits: true,
+            })
+            .unwrap();
+        }
+        let expected = if proxied {
+            RelayEndpointPolicy::Allowed
+        } else {
+            RelayEndpointPolicy::Unsafe
+        };
+        for policy in &policies {
+            for url in onions {
+                assert_eq!(
+                    policy.classify_endpoint(url.into()).policy,
+                    expected,
+                    "{url}"
+                );
+                assert_eq!(
+                    policy.sanitize_endpoints(endpoints(&[url]), "test").is_ok(),
+                    proxied,
+                    "{url}"
+                );
+            }
+            // Only a real onion suffix escapes the plaintext rule.
             for url in [
-                "ws://relay.onion",
-                "wss://relay.onion",
-                "wss://RELAY.ONION.",
+                "ws://relay.onion.example",
+                "ws://relayonion",
+                "ws://onion",
+                "ws://relay.example",
             ] {
                 assert_eq!(
                     policy.classify_endpoint(url.into()).policy,
-                    RelayEndpointPolicy::Unsafe
-                );
-                assert!(
-                    policy
-                        .sanitize_endpoints(endpoints(&[url]), "test")
-                        .is_err()
-                );
-                assert!(
-                    policy
-                        .retain_safe_endpoints(endpoints(&[url]), "test")
-                        .is_empty()
+                    RelayEndpointPolicy::Unsafe,
+                    "{url}"
                 );
             }
             assert!(
@@ -982,6 +1039,31 @@ mod tests {
                     .is_ok()
             );
         }
+        // Loopback-only mode stays loopback-only.
+        let loopback = RelaySafetyPolicy::with_allow_loopback(true).with_loopback_only(true);
+        assert_eq!(
+            loopback.classify_endpoint("ws://relay.onion".into()).policy,
+            RelayEndpointPolicy::Unsafe
+        );
+        if proxied {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "safety::tests::onion_relays_follow_the_network_route_and_never_admit_suffix_tricks",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("WN_SOCKS5_PROXY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

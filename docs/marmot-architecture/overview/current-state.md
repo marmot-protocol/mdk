@@ -395,9 +395,10 @@ now validates every resolved collector address and pins the client, with redirec
 explicit loopback-test endpoint contract remains local-only; see [Dial Safety](dial-safety.md).
 The separate [`app-performance-telemetry` feature](../telemetry.md#app-performance-telemetry) enables app metrics and
 timings in snapshots and makes them available to the opt-in OTLP exporter. It is off by default.
-Optional process-wide [SOCKS5 routing](../../../crates/marmot-app/README.md#socks5-routing) supports anonymous and
-username/password proxies for runtime relay clients, C NIP-46 sessions, and shared HTTP paths. HTTP retains validated
-IP pins; relay DNS runs at the proxy. Invalid configuration and proxy failures never select direct routing.
+A host-set, live-switchable [network policy](../../../crates/marmot-app/README.md#network-policy-and-socks5-routing)
+(Off, Preferred, Required; optional per-account circuit isolation) routes runtime relay clients, NIP-46 sessions and
+shared HTTP paths through a SOCKS5 proxy, with all DNS at the proxy. Only Preferred falls back to direct routing, only
+for clearnet destinations, and only when the proxy itself does not answer.
 - **Nostr account transport shape** — the likely production shape includes a Nostr user directory, account bootstrap for
   relay-list events, a shared multi-account relay plane, `marmot.transport.nostr.routing.v1` group routing, and explicit
   relay URL safety policy. This is captured as a working note in

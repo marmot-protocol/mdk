@@ -3423,3 +3423,30 @@ Attempt bounded remote courtesy logout and erase the session's communication cre
 
 </details>
 
+
+<details>
+<summary>network.rs</summary>
+
+### `set_network_policy`
+
+Set the process-wide network policy (Off, Preferred or Required SOCKS5, with optional credentials and per-account circuit isolation) and return its generation. Callable before any `Marmot` exists; call it before construction so the first connection already follows the policy. Later calls move every runtime to the new route on its next connection. An invalid policy returns `InvalidNetworkPolicy` and leaves the previous policy in force. No network work.
+
+[Network policy](../marmot-app/README.md#socks5-routing)
+
+### `network_status`
+
+Read the policy's generation, mode and current route (`Direct`, `Pending`, `Proxied`, `Degraded` while Preferred falls back to direct, `Blocked` while Required cannot reach its proxy). An in-memory read; no network work.
+
+### `validate_network_policy`
+
+Check a policy for the same errors `set_network_policy` would return, without applying it. No network work.
+
+### `NetworkChecker::new`
+
+Create a checker. No network work.
+
+### `NetworkChecker::check`
+
+Connect through the given policy's proxy, never directly, and ask `check.torproject.org` whether the connection exits through Tor. Reports the outcome (`Tor`, `ProxyNotTor`, `ProxyUnreachable`, `AuthenticationFailed`, `ProxyCouldNotConnect`, `TimedOut`, `InvalidResponse`, or `Direct` for an Off policy, which contacts nothing) and the proxy's latency. Does not apply the policy. Cancelling the foreign call stops the check.
+
+</details>

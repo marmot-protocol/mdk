@@ -1840,7 +1840,7 @@ mod tests {
 
     /// The finite requests of a client built the way production builds one.
     fn requests() -> FiniteRequests {
-        FiniteRequests::for_builder(&crate::network_proxy::nostr_builder(Ok(None)))
+        FiniteRequests::for_builder(&crate::network_proxy::direct_nostr_builder_for_test())
     }
 
     fn relay_url() -> RelayUrl {
@@ -2039,7 +2039,7 @@ mod tests {
             .finalize(&keys)
             .unwrap();
         database.save_event(&deletion).await.unwrap();
-        let builder = crate::network_proxy::nostr_builder(Ok(None))
+        let builder = crate::network_proxy::direct_nostr_builder_for_test()
             .admit_policy(RejectContent("rejected"))
             .database(database);
         let finite = FiniteRequests::for_builder(&builder);
@@ -2428,7 +2428,7 @@ mod tests {
         let mut relay_limits = nostr_sdk::relay::RelayLimits::default();
         relay_limits.messages.max_size = Some(500);
         let registry = FiniteRequests::for_builder(
-            &crate::network_proxy::nostr_builder(Ok(None)).relay_limits(relay_limits),
+            &crate::network_proxy::direct_nostr_builder_for_test().relay_limits(relay_limits),
         )
         .0;
         let keys = Keys::generate();
@@ -2454,7 +2454,7 @@ mod tests {
     /// A client connected to `url` with finite requests installed, as
     /// `NostrSdkRelayClient::from_builder` installs them.
     async fn client_on(keys: Option<Keys>, url: &RelayUrl) -> (FiniteRequests, Client) {
-        let builder = crate::network_proxy::nostr_builder(Ok(None));
+        let builder = crate::network_proxy::direct_nostr_builder_for_test();
         let builder = match keys {
             Some(keys) => builder.authenticator(SignerAuthenticator::new(keys)),
             None => builder,
@@ -2604,8 +2604,8 @@ mod tests {
             relay.add_event(event).await.unwrap();
         }
         let started = Arc::new(Notify::new());
-        let builder =
-            crate::network_proxy::nostr_builder(Ok(None)).admit_policy(Stalled(started.clone()));
+        let builder = crate::network_proxy::direct_nostr_builder_for_test()
+            .admit_policy(Stalled(started.clone()));
         let finite = FiniteRequests::for_builder(&builder);
         let transport = finite.transport(builder.websocket_transport.clone());
         let client = builder.websocket_transport(transport).build();
@@ -2777,7 +2777,7 @@ mod tests {
         let mut relay_limits = nostr_sdk::relay::RelayLimits::default();
         relay_limits.events.max_size = Some(500);
         let finite = FiniteRequests::for_builder(
-            &crate::network_proxy::nostr_builder(Ok(None)).relay_limits(relay_limits),
+            &crate::network_proxy::direct_nostr_builder_for_test().relay_limits(relay_limits),
         );
         let reply = collect_with(
             &finite,
@@ -2999,11 +2999,12 @@ mod tests {
         // cannot overlap, while one oversized request (> capacity) still runs
         // exclusively once `reserved == 0`.
         let budget = Arc::new(QueueBudget::new(MAX_FRAME_BYTES + 2_048));
-        let builder = crate::network_proxy::nostr_builder(Ok(None)).admit_policy(GateFirst {
-            gated: AtomicBool::new(false),
-            entered: first_admitting.clone(),
-            release: first_release.clone(),
-        });
+        let builder =
+            crate::network_proxy::direct_nostr_builder_for_test().admit_policy(GateFirst {
+                gated: AtomicBool::new(false),
+                entered: first_admitting.clone(),
+                release: first_release.clone(),
+            });
         let finite = FiniteRequests::for_builder_with_budget(&builder, budget.clone());
         let transport = finite.transport(builder.websocket_transport.clone());
         let client = builder.websocket_transport(transport).build();
@@ -3191,11 +3192,12 @@ mod tests {
             }
         }
 
-        let builder = crate::network_proxy::nostr_builder(Ok(None)).admit_policy(SlowCollector {
-            first: AtomicBool::new(false),
-            entered: first_entered.clone(),
-            release: page_buffered.clone(),
-        });
+        let builder =
+            crate::network_proxy::direct_nostr_builder_for_test().admit_policy(SlowCollector {
+                first: AtomicBool::new(false),
+                entered: first_entered.clone(),
+                release: page_buffered.clone(),
+            });
         let finite = FiniteRequests::for_builder(&builder);
         let transport = finite.transport(builder.websocket_transport.clone());
         let client = builder.websocket_transport(transport).build();
@@ -3321,7 +3323,7 @@ mod tests {
             }
         });
 
-        let builder = crate::network_proxy::nostr_builder(Ok(None));
+        let builder = crate::network_proxy::direct_nostr_builder_for_test();
         let finite = FiniteRequests::for_builder(&builder);
         let transport = finite.transport(builder.websocket_transport.clone());
         let client = builder.websocket_transport(transport).build();
@@ -3392,8 +3394,8 @@ mod tests {
 
         let started = Arc::new(Notify::new());
         let budget = Arc::new(QueueBudget::new(MAX_FRAME_BYTES + 2_048));
-        let builder =
-            crate::network_proxy::nostr_builder(Ok(None)).admit_policy(Stalled(started.clone()));
+        let builder = crate::network_proxy::direct_nostr_builder_for_test()
+            .admit_policy(Stalled(started.clone()));
         let finite = FiniteRequests::for_builder_with_budget(&builder, budget.clone());
         let transport = finite.transport(builder.websocket_transport.clone());
         let client = builder.websocket_transport(transport).build();
@@ -3693,7 +3695,7 @@ mod tests {
         // behind the stalled relay; shared-group reservation is 16 + 4×5 = 36 MiB.
         const SHARED_BUDGET: usize = 16 * 1024 * 1024;
         let budget = Arc::new(QueueBudget::new(64 * 1024 * 1024));
-        let builder = crate::network_proxy::nostr_builder(Ok(None));
+        let builder = crate::network_proxy::direct_nostr_builder_for_test();
         let finite = FiniteRequests::for_builder_with_budget(&builder, budget.clone());
         let transport = finite.transport(builder.websocket_transport.clone());
         let client = builder.websocket_transport(transport).build();

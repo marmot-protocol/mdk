@@ -22,10 +22,10 @@ async fn public_https_addresses_are_accepted_and_keep_hostname_port_path_query()
     assert_eq!(pin.url.query(), Some("tenant=one%2Ftwo"));
     assert_eq!(
         pin.addrs,
-        vec![
+        Some(vec![
             "8.8.8.8:8443".parse().unwrap(),
             "[2606:4700:4700::1111]:8443".parse().unwrap()
-        ]
+        ])
     );
 }
 
@@ -97,7 +97,7 @@ async fn literal_ips_use_the_same_classifier_without_dns() {
         .await
         .unwrap();
         let expected_ip: IpAddr = host.trim_matches(['[', ']']).parse().unwrap();
-        assert_eq!(pin.addrs, vec![SocketAddr::new(expected_ip, 443)]);
+        assert_eq!(pin.addrs, Some(vec![SocketAddr::new(expected_ip, 443)]));
     }
     for host in [
         "10.0.0.1",
@@ -334,13 +334,20 @@ async fn clients_fail_closed_until_the_first_builder_policy_is_installed() {
             .unwrap();
         assert!(pin.build_client().is_err());
 
-        hand_in_http_builder(|_| Err("sensitive proxy configuration"));
+        hand_in_http_route(|_| Err("sensitive proxy configuration"));
         let error = pin.build_client().unwrap_err();
         assert_eq!(error.to_string(), "collector request failed");
         assert_eq!(format!("{error:?}"), "CollectorRequestError");
+        assert!(
+            resolve_with("https://collector.example/v1/metrics", |_, _| async {
+                panic!("a refused route must not resolve the hostname locally")
+            })
+            .await
+            .is_err()
+        );
 
         // A later permissive registration cannot replace the original policy.
-        hand_in_http_builder(|builder| Ok(builder.no_proxy()));
+        hand_in_http_route(|_| Ok(None));
         assert!(pin.build_client().is_err());
         return;
     }

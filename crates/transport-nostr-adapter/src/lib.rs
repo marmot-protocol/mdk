@@ -80,6 +80,7 @@ pub use finite_req::{
     AUTH_CHALLENGE_WAIT, AuthWatch, FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests,
 };
 mod key_package;
+pub mod network_policy;
 #[cfg(feature = "sdk")]
 #[doc(hidden)]
 pub mod network_proxy;

@@ -357,7 +357,7 @@ async fn live_session_isolation() {
     let user_b = keys(4);
     let client_a = keys(1);
     let client_b = keys(5);
-    let peer = network_proxy::nostr_builder(Ok(None)).build();
+    let peer = transport_nostr_adapter::network_proxy::direct_nostr_builder_for_test().build();
     let mut notifications = peer.notifications();
     peer.add_relay(url.as_str()).await.unwrap();
     peer.connect().and_wait(Duration::from_secs(5)).await;
@@ -580,7 +580,8 @@ async fn live_session_isolation() {
     );
     let fresh_secret = offer_secret(&fresh_offer);
     assert_ne!(stale_secret, fresh_secret);
-    let recovered_peer = network_proxy::nostr_builder(Ok(None)).build();
+    let recovered_peer =
+        transport_nostr_adapter::network_proxy::direct_nostr_builder_for_test().build();
     recovered_peer.add_relay(recovered_url).await.unwrap();
     recovered_peer
         .connect()

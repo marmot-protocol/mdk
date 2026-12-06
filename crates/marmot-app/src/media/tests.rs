@@ -12,7 +12,7 @@ use url::Url;
 
 use super::blossom::{
     BlossomHttpTransport, DnsResolver, MAX_BLOSSOM_DESCRIPTOR_BYTES,
-    MAX_ENCRYPTED_MEDIA_BLOB_BYTES, fetch_blossom_blob_with_observer,
+    MAX_ENCRYPTED_MEDIA_BLOB_BYTES, MediaClient, fetch_blossom_blob_with_observer,
     fetch_blossom_blob_with_transport, fetch_http_with_bounded_redirects,
     read_limited_blossom_body,
 };
@@ -3443,11 +3443,13 @@ async fn redirect_loop_with_policy_refusal_at(refused_hop: usize) -> AppError {
                 } else {
                     // The loop owns redirect handling, exactly like the pinned
                     // production clients, so the test client must not follow.
-                    Ok(reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .no_proxy()
-                        .build()
-                        .unwrap())
+                    Ok(MediaClient::for_test(
+                        reqwest::Client::builder()
+                            .redirect(reqwest::redirect::Policy::none())
+                            .no_proxy()
+                            .build()
+                            .unwrap(),
+                    ))
                 }
             }
         },

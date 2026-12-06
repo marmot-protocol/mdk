@@ -569,7 +569,7 @@ mod tests {
                 max_future_skew: Duration::from_secs(60),
                 open_ranking: None,
                 fallback_seeds: Vec::new(),
-                http_builder: Ok,
+                http_builder: |builder, _| Ok((builder, false)),
                 test_clock: None,
             },
             plane.clone(),

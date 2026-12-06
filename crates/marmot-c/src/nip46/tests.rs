@@ -478,7 +478,7 @@ fn nip46_live_lifecycle() {
     let user = keys(3);
     let client_a = keys(1);
     let client_b = keys(4);
-    let peer = process_proxy::nostr_builder(Ok(None)).build();
+    let peer = process_proxy::direct_nostr_builder_for_test().build();
     let mut notifications = peer.notifications();
     peer_runtime.block_on(async {
         peer.add_relay(url.as_str()).await.unwrap();

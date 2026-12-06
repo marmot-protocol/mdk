@@ -224,7 +224,8 @@ impl LoginPeer {
             nostr_relay_builder::LocalRelay::new(nostr_relay_builder::RelayBuilder::default());
         relay.run().await.unwrap();
         let url = relay.url().await.to_string();
-        let client = transport_nostr_adapter::network_proxy::nostr_builder(Ok(None)).build();
+        let client =
+            transport_nostr_adapter::network_proxy::direct_nostr_builder_for_test().build();
         let mut notifications = client.notifications();
         client.add_relay(url.as_str()).await.unwrap();
         client.connect().and_wait(Duration::from_secs(5)).await;
