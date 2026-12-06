@@ -1,19 +1,41 @@
 {
-  "baseline_sha": "7b5f842689ba62a9554a6bde7652249f94a94666",
-  "baseline_tag": "v0.20.0",
-  "baseline_version": "0.20.0",
+  "baseline_sha": "abf100f10bcea1a1766210cfd85b2af559478682",
+  "baseline_tag": "v0.21.0",
+  "baseline_version": "0.21.0",
   "c_abi": {
-    "breaking": [],
+    "breaking": [
+      "changed C type `MarmotPublicEventPreview`"
+    ],
     "functions": {
       "added": [
         {
-          "name": "marmot_folder_pending_sends",
-          "signature": "MarmotStatus marmot_folder_pending_sends(const struct MarmotClient *client, const char *account_ref, struct MarmotStringList **out);",
+          "name": "marmot_app_invite_plan_free",
+          "signature": "void marmot_app_invite_plan_free(struct MarmotAppInvitePlan *ptr);",
           "source": "crates/marmot-c/abi.json"
         },
         {
-          "name": "marmot_folder_unread_mentions",
-          "signature": "MarmotStatus marmot_folder_unread_mentions(const struct MarmotClient *client, const char *account_ref, struct MarmotStringList **out);",
+          "name": "marmot_app_invite_plan_list_free",
+          "signature": "void marmot_app_invite_plan_list_free(struct MarmotAppInvitePlanList *list);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_invite_members_with_plan",
+          "signature": "MarmotStatus marmot_invite_members_with_plan(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *const *member_refs, uintptr_t member_refs_len, const char *const *initial_admin_refs, uintptr_t initial_admin_refs_len, struct MarmotInviteMembersWithPlanResult **out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_invite_members_with_plan_free",
+          "signature": "void marmot_invite_members_with_plan_free(struct MarmotInviteMembersWithPlanResult *ptr);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_invite_plan",
+          "signature": "MarmotStatus marmot_invite_plan(const struct MarmotClient *client, const char *account_ref, const char *plan_id, struct MarmotAppInvitePlan **out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_invite_plans",
+          "signature": "MarmotStatus marmot_invite_plans(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, struct MarmotAppInvitePlanList **out);",
           "source": "crates/marmot-c/abi.json"
         }
       ],
@@ -21,49 +43,176 @@
       "removed": []
     },
     "types": {
-      "added": [],
-      "changed": [],
+      "added": [
+        {
+          "definition": "typedef struct MarmotAppInvitePlan {{ char *plan_id; char *group_id_hex; enum MarmotAppInvitePlanSource source; enum MarmotAppInvitePlanStatus status; bool has_held_reason; enum MarmotAppInvitePlanHoldReason held_reason; uint64_t created_at_ms; uint64_t updated_at_ms; uint64_t next_attempt_at_ms; uint32_t retry_attempts; uint32_t directory_incomplete_attempts; uint64_t next_batch_seq; struct MarmotAppInvitePlanInFlight *in_flight; struct MarmotAppInvitePlanBatch *pending_batches; uintptr_t pending_batches_len; char *terminal_failure_kind; struct MarmotAppInvitePlanMember *members; uintptr_t members_len; } MarmotAppInvitePlan;",
+          "name": "MarmotAppInvitePlan"
+        },
+        {
+          "definition": "typedef struct MarmotAppInvitePlanBatch {{ char **members; uintptr_t members_len; enum MarmotAppInviteTreeMode tree_mode; } MarmotAppInvitePlanBatch;",
+          "name": "MarmotAppInvitePlanBatch"
+        },
+        {
+          "definition": "typedef enum MarmotAppInvitePlanHoldReason {{ MARMOT_APP_INVITE_PLAN_HOLD_REASON_GROUP_COMMIT_UNDELIVERED, MARMOT_APP_INVITE_PLAN_HOLD_REASON_GROUP_CATCHING_UP, } MarmotAppInvitePlanHoldReason;",
+          "name": "MarmotAppInvitePlanHoldReason"
+        },
+        {
+          "definition": "typedef struct MarmotAppInvitePlanInFlight {{ uint64_t batch_seq; enum MarmotAppInvitePlanInFlightState state; enum MarmotAppInviteTreeMode tree_mode; char *commit_id_hex; char **members; uintptr_t members_len; char **initial_admins; uintptr_t initial_admins_len; } MarmotAppInvitePlanInFlight;",
+          "name": "MarmotAppInvitePlanInFlight"
+        },
+        {
+          "definition": "typedef enum MarmotAppInvitePlanInFlightState {{ MARMOT_APP_INVITE_PLAN_IN_FLIGHT_STATE_STAGING, MARMOT_APP_INVITE_PLAN_IN_FLIGHT_STATE_PUBLISHING, } MarmotAppInvitePlanInFlightState;",
+          "name": "MarmotAppInvitePlanInFlightState"
+        },
+        {
+          "definition": "typedef struct MarmotAppInvitePlanList {{ struct MarmotAppInvitePlan *items; uintptr_t len; } MarmotAppInvitePlanList;",
+          "name": "MarmotAppInvitePlanList"
+        },
+        {
+          "definition": "typedef struct MarmotAppInvitePlanMember {{ uint32_t position; char *account_id_hex; bool initial_admin; enum MarmotAppInviteTreeMode tree_mode; struct MarmotAppInvitePlanMemberStatus status; uint64_t updated_at_ms; } MarmotAppInvitePlanMember;",
+          "name": "MarmotAppInvitePlanMember"
+        },
+        {
+          "definition": "typedef struct MarmotAppInvitePlanMemberFailure {{ enum MarmotAppInvitePlanMemberFailureKind kind; bool has_event_too_large; enum MarmotOversizedArtifact artifact; enum MarmotEventSizeClass size_class; } MarmotAppInvitePlanMemberFailure;",
+          "name": "MarmotAppInvitePlanMemberFailure"
+        },
+        {
+          "definition": "typedef enum MarmotAppInvitePlanMemberFailureKind {{ MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_MISSING_KEY_PACKAGE, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_OBSOLETE_KEY_PACKAGE, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_INVALID_KEY_PACKAGE, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_INCOMPATIBLE_KEY_PACKAGE, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_MISSING_INBOX_ROUTE, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_DIRECTORY_LOOKUP_INCOMPLETE, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_EVENT_TOO_LARGE, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_NOT_GROUP_ADMIN, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_GROUP_TERMINAL, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_GROUP_UNAVAILABLE, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_NO_USABLE_RELAY, MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_STAGE_FAILED, } MarmotAppInvitePlanMemberFailureKind;",
+          "name": "MarmotAppInvitePlanMemberFailureKind"
+        },
+        {
+          "definition": "typedef struct MarmotAppInvitePlanMemberStatus {{ enum MarmotAppInvitePlanMemberStatusKind kind; char *commit_id_hex; bool has_failure; struct MarmotAppInvitePlanMemberFailure failure; } MarmotAppInvitePlanMemberStatus;",
+          "name": "MarmotAppInvitePlanMemberStatus"
+        },
+        {
+          "definition": "typedef enum MarmotAppInvitePlanMemberStatusKind {{ MARMOT_APP_INVITE_PLAN_MEMBER_STATUS_KIND_PENDING, MARMOT_APP_INVITE_PLAN_MEMBER_STATUS_KIND_IN_FLIGHT, MARMOT_APP_INVITE_PLAN_MEMBER_STATUS_KIND_CONFIRMED, MARMOT_APP_INVITE_PLAN_MEMBER_STATUS_KIND_ALREADY_MEMBER, MARMOT_APP_INVITE_PLAN_MEMBER_STATUS_KIND_FAILED, } MarmotAppInvitePlanMemberStatusKind;",
+          "name": "MarmotAppInvitePlanMemberStatusKind"
+        },
+        {
+          "definition": "typedef enum MarmotAppInvitePlanSource {{ MARMOT_APP_INVITE_PLAN_SOURCE_INVITE, } MarmotAppInvitePlanSource;",
+          "name": "MarmotAppInvitePlanSource"
+        },
+        {
+          "definition": "typedef enum MarmotAppInvitePlanStatus {{ MARMOT_APP_INVITE_PLAN_STATUS_ACTIVE, MARMOT_APP_INVITE_PLAN_STATUS_COMPLETED, MARMOT_APP_INVITE_PLAN_STATUS_COMPLETED_WITH_FAILURES, MARMOT_APP_INVITE_PLAN_STATUS_FAILED, } MarmotAppInvitePlanStatus;",
+          "name": "MarmotAppInvitePlanStatus"
+        },
+        {
+          "definition": "typedef enum MarmotAppInviteTreeMode {{ MARMOT_APP_INVITE_TREE_MODE_INLINE, } MarmotAppInviteTreeMode;",
+          "name": "MarmotAppInviteTreeMode"
+        },
+        {
+          "definition": "typedef struct MarmotInviteMembersWithPlanResult {{ struct MarmotInviteMembersResult invite; struct MarmotAppInvitePlan *plan; } MarmotInviteMembersWithPlanResult;",
+          "name": "MarmotInviteMembersWithPlanResult"
+        },
+        {
+          "definition": "typedef enum MarmotOversizedArtifact {{ MARMOT_OVERSIZED_ARTIFACT_COMMIT, MARMOT_OVERSIZED_ARTIFACT_WELCOME, MARMOT_OVERSIZED_ARTIFACT_APPLICATION_MESSAGE, MARMOT_OVERSIZED_ARTIFACT_OTHER, } MarmotOversizedArtifact;",
+          "name": "MarmotOversizedArtifact"
+        }
+      ],
+      "changed": [
+        {
+          "after": "typedef struct MarmotPublicEventPreview {{ char *reference; enum MarmotPublicEventPreviewState state; char *event_json; bool has_fetched_at; uint64_t fetched_at; char *share_reference; } MarmotPublicEventPreview;",
+          "before": "typedef struct MarmotPublicEventPreview {{ char *reference; enum MarmotPublicEventPreviewState state; char *event_json; bool has_fetched_at; uint64_t fetched_at; } MarmotPublicEventPreview;",
+          "name": "MarmotPublicEventPreview"
+        }
+      ],
       "removed": []
     }
   },
   "impact": "minor",
   "schema": 1,
   "storage_migrations": [
+    "crates/nostr-directory/src/cache/migrations.rs",
     "crates/storage-sqlite/src/base/migrations.rs",
-    "crates/storage-sqlite/src/base/migrations/0234_chat_list_unread_mentions.rs",
-    "crates/storage-sqlite/src/base/migrations/0235_openmls_write_epoch.rs",
-    "crates/storage-sqlite/src/base/migrations/0236_recovery_route_pacing.rs",
-    "crates/storage-sqlite/src/base/migrations/0237_transport_fanout_schedule.rs"
+    "crates/storage-sqlite/src/base/migrations/0115_recovery_replay_admission.rs",
+    "crates/storage-sqlite/src/base/migrations/0238_local_submission_media_receipt.rs",
+    "crates/storage-sqlite/src/base/migrations/0239_multi_suite_lifecycle_and_history_keys.rs",
+    "crates/storage-sqlite/src/base/migrations/0240_durable_invite_plans.rs",
+    "crates/storage-sqlite/src/shared/migrations.rs"
   ],
-  "target_base_version": "0.21.0",
-  "target_sha": "4fca0df00654826734fdfb8bcce3fa8af8725f41",
+  "target_base_version": "0.22.0",
+  "target_sha": "7feb6f697d18a75f5326026958ccba310ebb2f8d",
   "uniffi": {
     "breaking": [
-      "changed UniFFI type `CreateGroupOptionsFfi`"
+      "changed UniFFI type `PublicEventPreviewFfi`"
     ],
     "functions": {
       "added": [
         {
-          "name": "Marmot::folder_pending_sends",
-          "signature": "pub fn folder_pending_sends(&self, account_ref: String) -> Result<Vec<String>, MarmotKitError>",
-          "source": "src/commands/chat_list.rs#L24"
+          "name": "Marmot::invite_members_with_plan",
+          "signature": "pub async fn invite_members_with_plan( &self, account_ref: String, group_id_hex: String, member_refs: Vec<String>, initial_admin_refs: Vec<String>, ) -> Result<InviteMembersWithPlanResultFfi, MarmotKitError>",
+          "source": "src/commands/group.rs#L932"
         },
         {
-          "name": "Marmot::folder_unread_mentions",
-          "signature": "pub fn folder_unread_mentions( &self, account_ref: String, ) -> Result<Vec<String>, MarmotKitError>",
-          "source": "src/commands/chat_list.rs#L16"
+          "name": "Marmot::invite_plan",
+          "signature": "pub async fn invite_plan( &self, account_ref: String, plan_id: String, ) -> Result<Option<AppInvitePlanFfi>, MarmotKitError>",
+          "source": "src/commands/group.rs#L975"
+        },
+        {
+          "name": "Marmot::invite_plans",
+          "signature": "pub async fn invite_plans( &self, account_ref: String, group_id_hex: Option<String>, ) -> Result<Vec<AppInvitePlanFfi>, MarmotKitError>",
+          "source": "src/commands/group.rs#L959"
         }
       ],
       "changed": [],
       "removed": []
     },
     "types": {
-      "added": [],
+      "added": [
+        {
+          "definition": "pub struct AppInvitePlanBatchFfi {{ pub members: Vec<String>, pub tree_mode: AppInviteTreeModeFfi,}",
+          "name": "AppInvitePlanBatchFfi"
+        },
+        {
+          "definition": "pub struct AppInvitePlanFfi {{ pub plan_id: String, pub group_id_hex: String, pub source: AppInvitePlanSourceFfi, pub status: AppInvitePlanStatusFfi, pub held_reason: Option<AppInvitePlanHoldReasonFfi>, pub created_at_ms: u64, pub updated_at_ms: u64, pub next_attempt_at_ms: u64, pub retry_attempts: u32, pub directory_incomplete_attempts: u32, pub next_batch_seq: u64, pub in_flight: Option<AppInvitePlanInFlightFfi>, pub pending_batches: Vec<AppInvitePlanBatchFfi>, pub terminal_failure_kind: Option<String>, pub members: Vec<AppInvitePlanMemberFfi>,}",
+          "name": "AppInvitePlanFfi"
+        },
+        {
+          "definition": "pub enum AppInvitePlanHoldReasonFfi {{ GroupCommitUndelivered, GroupCatchingUp,}",
+          "name": "AppInvitePlanHoldReasonFfi"
+        },
+        {
+          "definition": "pub struct AppInvitePlanInFlightFfi {{ pub batch_seq: u64, pub state: AppInvitePlanInFlightStateFfi, pub tree_mode: AppInviteTreeModeFfi, pub commit_id_hex: Option<String>, pub members: Vec<String>, pub initial_admins: Vec<String>,}",
+          "name": "AppInvitePlanInFlightFfi"
+        },
+        {
+          "definition": "pub enum AppInvitePlanInFlightStateFfi {{ Staging, Publishing,}",
+          "name": "AppInvitePlanInFlightStateFfi"
+        },
+        {
+          "definition": "pub enum AppInvitePlanMemberFailureFfi {{ MissingKeyPackage, ObsoleteKeyPackage, InvalidKeyPackage, IncompatibleKeyPackage, MissingInboxRoute, DirectoryLookupIncomplete, EventTooLarge { artifact: crate::OversizedArtifactFfi, size_class: crate::EventSizeClassFfi, }, NotGroupAdmin, GroupTerminal, GroupUnavailable, NoUsableRelay, StageFailed,}",
+          "name": "AppInvitePlanMemberFailureFfi"
+        },
+        {
+          "definition": "pub struct AppInvitePlanMemberFfi {{ pub position: u32, pub account_id_hex: String, pub initial_admin: bool, pub tree_mode: AppInviteTreeModeFfi, pub status: AppInvitePlanMemberStatusFfi, pub updated_at_ms: u64,}",
+          "name": "AppInvitePlanMemberFfi"
+        },
+        {
+          "definition": "pub enum AppInvitePlanMemberStatusFfi {{ Pending, InFlight, Confirmed { commit_id_hex: String, }, AlreadyMember, Failed { failure: AppInvitePlanMemberFailureFfi, },}",
+          "name": "AppInvitePlanMemberStatusFfi"
+        },
+        {
+          "definition": "pub enum AppInvitePlanSourceFfi {{ Invite,}",
+          "name": "AppInvitePlanSourceFfi"
+        },
+        {
+          "definition": "pub enum AppInvitePlanStatusFfi {{ Active, Completed, CompletedWithFailures, Failed,}",
+          "name": "AppInvitePlanStatusFfi"
+        },
+        {
+          "definition": "pub enum AppInviteTreeModeFfi {{ Inline,}",
+          "name": "AppInviteTreeModeFfi"
+        },
+        {
+          "definition": "pub struct InviteMembersWithPlanResultFfi {{ pub invite: InviteMembersResultFfi, pub plan: Option<AppInvitePlanFfi>,}",
+          "name": "InviteMembersWithPlanResultFfi"
+        }
+      ],
       "changed": [
         {
-          "after": "pub struct CreateGroupOptionsFfi {{ pub description: Option<String>, pub initial_image: Option<InitialGroupImageFfi>, pub disappearing_message_secs: u64, #[uniffi(default = [])] pub initial_admins: Vec<String>,}",
-          "before": "pub struct CreateGroupOptionsFfi {{ pub description: Option<String>, pub initial_image: Option<InitialGroupImageFfi>, pub disappearing_message_secs: u64,}",
-          "name": "CreateGroupOptionsFfi"
+          "after": "pub struct PublicEventPreviewFfi {{ pub reference: String, pub state: PublicEventPreviewStateFfi, pub event_json: Option<String>, pub fetched_at: Option<u64>, #[uniffi(default = None)] pub share_reference: Option<String>,}",
+          "before": "pub struct PublicEventPreviewFfi {{ pub reference: String, pub state: PublicEventPreviewStateFfi, pub event_json: Option<String>, pub fetched_at: Option<u64>,}",
+          "name": "PublicEventPreviewFfi"
         }
       ],
       "removed": []
