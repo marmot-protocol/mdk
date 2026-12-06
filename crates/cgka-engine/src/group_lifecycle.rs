@@ -1422,7 +1422,7 @@ impl<S: StorageProvider> Engine<S> {
         let content_id = WelcomeContentId::of(&unsealed)?;
         self.join_peeled_welcome_with_consent(
             welcome,
-            unsealed,
+            &unsealed,
             content_id,
             Some((&candidate.group_id, local_state_token)),
             WelcomeRoute::Delivery,
@@ -1495,7 +1495,7 @@ impl<S: StorageProvider> Engine<S> {
     pub(crate) async fn do_join_welcome(
         &mut self,
         welcome_msg: TransportMessage,
-        (peeled, content_id): (cgka_traits::ingest::PeeledMessage, WelcomeContentId),
+        (peeled, content_id): (&cgka_traits::ingest::PeeledMessage, WelcomeContentId),
         route: WelcomeRoute,
         ratchet_tree: Option<&[u8]>,
     ) -> Result<GroupId, EngineError> {
@@ -1548,7 +1548,7 @@ impl<S: StorageProvider> Engine<S> {
     async fn join_checked_welcome(
         &mut self,
         welcome_msg: TransportMessage,
-        peeled: cgka_traits::ingest::PeeledMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
         content_id: WelcomeContentId,
         route: WelcomeRoute,
         ratchet_tree: Option<&[u8]>,
@@ -1575,7 +1575,7 @@ impl<S: StorageProvider> Engine<S> {
     pub(crate) async fn do_join_peeled_welcome(
         &mut self,
         welcome_msg: TransportMessage,
-        peeled: cgka_traits::ingest::PeeledMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
         content_id: WelcomeContentId,
         route: WelcomeRoute,
         ratchet_tree: Option<&[u8]>,
@@ -1595,7 +1595,7 @@ impl<S: StorageProvider> Engine<S> {
     async fn join_peeled_welcome_with_consent(
         &mut self,
         welcome_msg: TransportMessage,
-        peeled: cgka_traits::ingest::PeeledMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
         content_id: WelcomeContentId,
         consent: Option<(&GroupId, &[u8])>,
         route: WelcomeRoute,
@@ -1615,12 +1615,12 @@ impl<S: StorageProvider> Engine<S> {
             WelcomeRoute::Delivery => Default::default(),
         };
         let own_account = self.identity.self_id().clone();
-        let (welcome_bytes, welcome_created_at, key_package_claim) = match peeled.content {
+        let (welcome_bytes, welcome_created_at, key_package_claim) = match &peeled.content {
             cgka_traits::ingest::PeeledContent::Welcome {
                 bytes,
                 created_at,
                 key_package_event_id,
-            } => (bytes, created_at, key_package_event_id),
+            } => (bytes.as_slice(), *created_at, key_package_event_id.as_ref()),
             _ => {
                 return Err(EngineError::Peeler(
                     cgka_traits::error::PeelerError::Malformed(
@@ -1631,7 +1631,7 @@ impl<S: StorageProvider> Engine<S> {
         };
 
         // 4. Deserialize.
-        let msg_in = MlsMessageIn::tls_deserialize_exact(welcome_bytes.as_slice())
+        let msg_in = MlsMessageIn::tls_deserialize_exact(welcome_bytes)
             .map_err(|e| EngineError::Serialize(format!("welcome deserialize: {e:?}")))?;
         let welcome = match msg_in.extract() {
             MlsMessageBodyIn::Welcome(w) => w,
@@ -1707,7 +1707,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             // Before anything is decrypted, so a delivery for another
             // device consumes nothing and never reaches the rejoin offers.
-            let lifecycle = match (&key_package_claim, storage.maintenance_storage()) {
+            let lifecycle = match (key_package_claim, storage.maintenance_storage()) {
                 (Some(_), Some(maintenance)) => {
                     maintenance.key_package_lifecycle(u16::from(welcome_ciphersuite))?
                 }
@@ -1715,7 +1715,7 @@ impl<S: StorageProvider> Engine<S> {
             };
             let consumed_key_package_ref = match welcome_key_package_of_this_device(
                 lifecycle.as_ref(),
-                key_package_claim.as_ref(),
+                key_package_claim,
                 consumed_key_package_ref.clone(),
             ) {
                 // An offer this device already holds passed this check when
@@ -2952,7 +2952,7 @@ impl<S: StorageProvider> PreparedRejoin<'_, S> {
                 self.engine
                     .join_checked_welcome(
                         self.welcome,
-                        peeled,
+                        &peeled,
                         content_id,
                         WelcomeRoute::Delivery,
                         ratchet_tree,

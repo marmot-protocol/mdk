@@ -1292,10 +1292,11 @@ pub struct AppClient {
     /// retry re-armed the pass and before any attempt could park it again.
     #[cfg(test)]
     pub(crate) fail_next_convergence_retry_advance: bool,
-    /// One-shot pre-batch failure hook for testing post-batch-1 error handling
-    /// inside durable batched invite plans.
+    /// One-shot pre-batch failure hook triggered when `outcome.confirmed_batches`
+    /// equals the target count, for testing pre-batch error handling inside
+    /// durable batched invite plans.
     #[cfg(test)]
-    pub(crate) test_fail_invite_plan_pre_batch_once: bool,
+    pub(crate) test_fail_invite_plan_pre_batch_at_confirmed: Option<usize>,
     /// Repeating non-typed stage failure hook keyed by lowercase account hex
     /// for testing bounded transient retries in durable invite plans.
     #[cfg(test)]

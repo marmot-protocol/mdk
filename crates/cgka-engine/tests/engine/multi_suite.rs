@@ -1236,7 +1236,7 @@ mod pq {
         assert!(
             bob_quarantined.quarantined_groups().contains(&(
                 pq_gid.clone(),
-                GroupHydrationQuarantineReason::OpenMlsLoadFailed
+                GroupHydrationQuarantineReason::UnsupportedCiphersuite
             )),
             "default [0x0001] engine must quarantine existing PQ group on reopen"
         );

@@ -686,7 +686,7 @@ impl<S: StorageProvider> Engine<S> {
         let joined = self
             .do_join_welcome(
                 msg.clone(),
-                (peeled, content_id.clone()),
+                (&peeled, content_id.clone()),
                 crate::group_lifecycle::WelcomeRoute::Sibling {
                     from: welcome.from,
                     key_package_ref: welcome.key_package_ref.clone(),
@@ -700,7 +700,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(SiblingWelcomeJoin::Held { group_id });
         }
         // A private KeyPackage has no publication to name.
-        self.welcome_join_outcome(&msg, Some(content_id), None, None, joined)
+        self.welcome_join_outcome(&msg, Some(content_id), None, joined)
             .map(SiblingWelcomeJoin::Settled)
     }
 

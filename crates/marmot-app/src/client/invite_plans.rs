@@ -1115,90 +1115,26 @@ impl AppClient {
                             Some(failure.kind_str()),
                         );
                     } else {
-                        plan.retry_attempts = plan.retry_attempts.saturating_add(1);
-                        let ts = now_ms();
-                        if plan.retry_attempts >= MAX_STAGE_OR_PUBLISH_RETRIES {
-                            let failure = member_failure_from_app_error(&error)
-                                .unwrap_or(StoredInvitePlanMemberFailure::StageFailed);
-                            if !plan.pending_batches.is_empty() {
-                                let head_batch = plan.pending_batches.remove(0);
-                                for acct in &head_batch.members {
-                                    if matches!(
-                                        plan.members
-                                            .iter()
-                                            .find(|m| m.account_id_hex == *acct)
-                                            .map(|m| &m.status),
-                                        Some(
-                                            StoredInvitePlanMemberStatus::Pending
-                                                | StoredInvitePlanMemberStatus::InFlight
-                                        )
-                                    ) {
-                                        set_member_status(
-                                            plan,
-                                            acct,
-                                            StoredInvitePlanMemberStatus::Failed(failure),
-                                            ts,
-                                        );
-                                    }
-                                }
-                            } else {
-                                for member in &mut plan.members {
-                                    if matches!(
-                                        member.status,
-                                        StoredInvitePlanMemberStatus::Pending
-                                            | StoredInvitePlanMemberStatus::InFlight
-                                    ) {
-                                        member.status =
-                                            StoredInvitePlanMemberStatus::Failed(failure);
-                                        member.updated_at_ms = ts;
-                                    }
-                                }
-                            }
-                            plan.retry_attempts = 0;
-                            plan.held_reason = None;
-                            plan.next_attempt_at_ms = ts;
-                            if plan.pending_batches.is_empty() {
-                                plan.terminal_failure_kind =
-                                    Some(error.privacy_safe_kind().to_owned());
-                            }
-                            recompute_plan_status(plan);
-                            plan.updated_at_ms = ts;
-                            let _ = storage.save_invite_plan(plan);
-                            if plan.status == StoredInvitePlanStatus::Active {
-                                self.invite_plan_wake_due = true;
-                            }
-                        } else {
-                            plan.next_attempt_at_ms =
-                                ts.saturating_add(retry_backoff_ms(plan.retry_attempts));
-                            plan.updated_at_ms = ts;
-                            let _ = storage.save_invite_plan(plan);
+                        if self
+                            .record_retryable_batch_failure(plan, None, &error, "drive_error")
+                            .unwrap_or(false)
+                        {
+                            self.invite_plan_wake_due = true;
                         }
                     }
                 }
             } else {
                 // Unstarted caller-turn plan failed before staging any batch:
-                // mark it Failed rather than leaving an orphaned Active plan.
-                let ts = now_ms();
-                plan.held_reason = None;
-                plan.pending_batches.clear();
-                plan.terminal_failure_kind = Some(error.privacy_safe_kind().to_owned());
-                if let Some(failure) = member_failure_from_app_error(&error) {
-                    for member in &mut plan.members {
-                        if matches!(
-                            member.status,
-                            StoredInvitePlanMemberStatus::Pending
-                                | StoredInvitePlanMemberStatus::InFlight
-                        ) {
-                            member.status = StoredInvitePlanMemberStatus::Failed(failure);
-                            member.updated_at_ms = ts;
-                        }
-                    }
-                    recompute_plan_status(plan);
-                } else {
-                    plan.status = StoredInvitePlanStatus::Failed;
-                }
-                plan.updated_at_ms = ts;
-                let _ = storage.save_invite_plan(plan);
+                // mark remaining pending members failed (typed when available,
+                // otherwise `StageFailed`) rather than leaving an orphaned Active
+                // plan or Pending members on a Failed plan.
+                let failure = member_failure_from_app_error(&error)
+                    .unwrap_or(StoredInvitePlanMemberFailure::StageFailed);
+                let _ = self.fail_remaining_pending_members(
+                    plan,
+                    failure,
+                    Some(error.privacy_safe_kind()),
+                );
                 return Err(error);
             }
         }
@@ -1497,57 +1433,17 @@ impl AppClient {
                             )?;
                             break;
                         }
-                        plan.retry_attempts = plan.retry_attempts.saturating_add(1);
-                        let now = now_ms();
-                        if plan.retry_attempts >= MAX_STAGE_OR_PUBLISH_RETRIES {
-                            let failure = member_failure_from_app_error(&error)
-                                .unwrap_or(StoredInvitePlanMemberFailure::StageFailed);
-                            for acct in &candidates {
-                                set_member_status(
-                                    plan,
-                                    acct,
-                                    StoredInvitePlanMemberStatus::Failed(failure),
-                                    now,
-                                );
-                            }
-                            plan.retry_attempts = 0;
-                            plan.held_reason = None;
-                            plan.next_attempt_at_ms = now;
-                            if plan.pending_batches.is_empty() {
-                                plan.terminal_failure_kind =
-                                    Some(error.privacy_safe_kind().to_owned());
-                            }
-                            plan.updated_at_ms = now;
-                            recompute_plan_status(plan);
-                            storage.save_invite_plan(plan)?;
-                            tracing::warn!(
-                                target: "marmot_app::client",
-                                method = "drive_invite_plan",
-                                error_kind = error.privacy_safe_kind(),
-                                "batch KeyPackage lookup exceeded retry cap; failing batch invitees"
-                            );
-                            if !plan.pending_batches.is_empty() {
-                                continue;
-                            }
-                            break;
-                        }
-                        plan.pending_batches.insert(
-                            0,
-                            StoredInvitePlanBatch {
+                        if self.record_retryable_batch_failure(
+                            plan,
+                            Some(StoredInvitePlanBatch {
                                 members: candidates,
                                 tree_mode: next_batch.tree_mode,
-                            },
-                        );
-                        plan.next_attempt_at_ms =
-                            now.saturating_add(retry_backoff_ms(plan.retry_attempts));
-                        plan.updated_at_ms = now;
-                        storage.save_invite_plan(plan)?;
-                        tracing::warn!(
-                            target: "marmot_app::client",
-                            method = "drive_invite_plan",
-                            error_kind = error.privacy_safe_kind(),
-                            "batch KeyPackage lookup failed; backing off invite plan"
-                        );
+                            }),
+                            &error,
+                            "key_package_lookup",
+                        )? {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -1565,11 +1461,10 @@ impl AppClient {
             }
 
             #[cfg(test)]
-            if self.test_fail_invite_plan_pre_batch_once && outcome.confirmed_batches > 0 {
-                self.test_fail_invite_plan_pre_batch_once = false;
-                return Err(AppError::Publish(
-                    "injected pre-batch failure after batch 1".into(),
-                ));
+            if self.test_fail_invite_plan_pre_batch_at_confirmed == Some(outcome.confirmed_batches)
+            {
+                self.test_fail_invite_plan_pre_batch_at_confirmed = None;
+                return Err(AppError::Publish("injected pre-batch failure".into()));
             }
 
             // Refresh routing, warm limits, and recheck multi-member batches
@@ -2302,7 +2197,11 @@ impl AppClient {
                         tree_mode: in_flight.tree_mode,
                     },
                 );
-            } else if is_size_refusal && to_requeue.len() == 1 {
+            } else if is_size_refusal && in_flight.members.len() == 1 && to_requeue.len() == 1 {
+                // Only fail with EventTooLarge when the size-refused batch
+                // itself started as a singleton; a multi-member batch that
+                // shrank to one invitee via roster reconciliation gets retried
+                // as a singleton first.
                 set_member_status(
                     plan,
                     &to_requeue[0],
@@ -2473,20 +2372,71 @@ impl AppClient {
 
         // Transient error: cap consecutive attempts so one stuck batch cannot
         // starve later batches or follow-up plans forever.
+        self.record_retryable_batch_failure(
+            plan,
+            Some(StoredInvitePlanBatch {
+                members: ready_accounts,
+                tree_mode,
+            }),
+            error,
+            "stage_or_publish",
+        )
+    }
+
+    /// Record one retryable failure for either an already-popped batch or the
+    /// head of `plan.pending_batches`, returning `true` when the caller should
+    /// advance the next pending batch (or wake maintenance) after retiring a
+    /// retry-capped batch.
+    fn record_retryable_batch_failure(
+        &self,
+        plan: &mut StoredInvitePlan,
+        popped_batch: Option<StoredInvitePlanBatch>,
+        error: &AppError,
+        phase: &'static str,
+    ) -> Result<bool, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let ts = now_ms();
         plan.retry_attempts = plan.retry_attempts.saturating_add(1);
         if plan.retry_attempts >= MAX_STAGE_OR_PUBLISH_RETRIES {
-            for acct in &ready_accounts {
-                set_member_status(
-                    plan,
-                    acct,
-                    StoredInvitePlanMemberStatus::Failed(
-                        StoredInvitePlanMemberFailure::StageFailed,
-                    ),
-                    ts,
-                );
+            let failure = member_failure_from_app_error(error)
+                .unwrap_or(StoredInvitePlanMemberFailure::StageFailed);
+            let target_batch = popped_batch.or_else(|| {
+                (!plan.pending_batches.is_empty()).then(|| plan.pending_batches.remove(0))
+            });
+            if let Some(batch) = target_batch {
+                for acct in &batch.members {
+                    if matches!(
+                        plan.members
+                            .iter()
+                            .find(|m| m.account_id_hex == *acct)
+                            .map(|m| &m.status),
+                        Some(
+                            StoredInvitePlanMemberStatus::Pending
+                                | StoredInvitePlanMemberStatus::InFlight
+                        )
+                    ) {
+                        set_member_status(
+                            plan,
+                            acct,
+                            StoredInvitePlanMemberStatus::Failed(failure),
+                            ts,
+                        );
+                    }
+                }
+            } else {
+                for member in &mut plan.members {
+                    if matches!(
+                        member.status,
+                        StoredInvitePlanMemberStatus::Pending
+                            | StoredInvitePlanMemberStatus::InFlight
+                    ) {
+                        member.status = StoredInvitePlanMemberStatus::Failed(failure);
+                        member.updated_at_ms = ts;
+                    }
+                }
             }
             plan.retry_attempts = 0;
+            plan.held_reason = None;
             plan.next_attempt_at_ms = ts;
             if plan.pending_batches.is_empty() {
                 plan.terminal_failure_kind = Some(error.privacy_safe_kind().to_owned());
@@ -2497,22 +2447,27 @@ impl AppClient {
             tracing::warn!(
                 target: "marmot_app::client",
                 method = "drive_invite_plan",
+                phase = phase,
                 error_kind = error.privacy_safe_kind(),
-                "invite plan batch exceeded transient retry cap; failing batch invitees"
+                "invite plan batch exceeded retry cap; failing batch invitees"
             );
             return Ok(!plan.pending_batches.is_empty());
         }
 
-        for acct in &ready_accounts {
-            set_member_status(plan, acct, StoredInvitePlanMemberStatus::Pending, ts);
+        if let Some(batch) = popped_batch {
+            for acct in &batch.members {
+                if matches!(
+                    plan.members
+                        .iter()
+                        .find(|m| m.account_id_hex == *acct)
+                        .map(|m| &m.status),
+                    Some(StoredInvitePlanMemberStatus::InFlight)
+                ) {
+                    set_member_status(plan, acct, StoredInvitePlanMemberStatus::Pending, ts);
+                }
+            }
+            plan.pending_batches.insert(0, batch);
         }
-        plan.pending_batches.insert(
-            0,
-            StoredInvitePlanBatch {
-                members: ready_accounts,
-                tree_mode,
-            },
-        );
         plan.next_attempt_at_ms = ts.saturating_add(retry_backoff_ms(plan.retry_attempts));
         plan.updated_at_ms = ts;
         recompute_plan_status(plan);
@@ -2520,6 +2475,7 @@ impl AppClient {
         tracing::warn!(
             target: "marmot_app::client",
             method = "drive_invite_plan",
+            phase = phase,
             error_kind = error.privacy_safe_kind(),
             retry_attempts = plan.retry_attempts,
             "invite plan batch deferred; retrying with backoff"
