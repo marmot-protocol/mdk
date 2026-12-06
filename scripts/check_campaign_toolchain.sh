@@ -45,16 +45,47 @@ check_base_image_digests() {
 check_builder_image 'campaign' Dockerfile.convergence-campaign
 check_base_image_digests 'campaign' Dockerfile.convergence-campaign
 
+workspace_member_roots() {
+    python3 - <<'PY'
+import pathlib
+import sys
+import tomllib
+
+manifest = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+members = manifest.get("workspace", {}).get("members")
+if not isinstance(members, list) or not members:
+    sys.exit("error: Cargo.toml does not declare [workspace].members")
+
+roots = set()
+for member in members:
+    parts = pathlib.PurePosixPath(member).parts
+    if not parts:
+        sys.exit(f"error: invalid workspace member path in Cargo.toml: {member!r}")
+    roots.add(parts[0])
+
+for root in sorted(roots):
+    print(root)
+PY
+}
+
 check_copy_coverage() {
     local label="$1"
     local dockerfile="$2"
-    local copy_line
+    local roots_output root copy_line
+    local -a required_copies
 
-    for copy_line in \
-        'COPY Cargo.toml Cargo.lock rust-toolchain.toml ./' \
-        'COPY .cargo ./.cargo' \
-        'COPY crates ./crates' \
-        'COPY integrations ./integrations'; do
+    roots_output="$(workspace_member_roots)"
+    required_copies=(
+        'COPY Cargo.toml Cargo.lock rust-toolchain.toml ./'
+        'COPY .cargo ./.cargo'
+    )
+    while IFS= read -r root; do
+        if [[ -n "$root" ]]; then
+            required_copies+=("COPY ${root} ./${root}")
+        fi
+    done <<< "$roots_output"
+
+    for copy_line in "${required_copies[@]}"; do
         if ! grep -Fqx "$copy_line" "$dockerfile"; then
             echo "error: ${label} builder is missing required source coverage: ${copy_line}" >&2
             exit 1
