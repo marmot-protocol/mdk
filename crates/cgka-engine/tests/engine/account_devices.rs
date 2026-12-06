@@ -946,14 +946,8 @@ fn try_craft_bundle(
     }
     builder.with_app_data_dictionary_updates(updater.changes());
     let built = match &parts.new_signer {
-        None => builder.build(
-            provider.rand(),
-            provider.crypto(),
-            &device_signer(sender),
-            |_| true,
-        ),
+        None => builder.build(provider.crypto(), &device_signer(sender), |_| true),
         Some(new_signer) => builder.build_with_new_signer(
-            provider.rand(),
             provider.crypto(),
             &device_signer(sender),
             new_signer_bundle(sender, gid, new_signer),

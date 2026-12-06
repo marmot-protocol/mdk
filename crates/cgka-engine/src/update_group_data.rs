@@ -797,7 +797,6 @@ impl<S: StorageProvider> Engine<S> {
         builder.with_app_data_dictionary_updates(app_data.changes());
         let commit_bundle = builder
             .build(
-                <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::rand(provider),
                 <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(provider),
                 &signer,
                 |_| true,

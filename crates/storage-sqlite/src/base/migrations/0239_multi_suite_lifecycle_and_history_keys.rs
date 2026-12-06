@@ -90,7 +90,7 @@ mod tests {
         let pq_bytes = serde_json::to_vec(&pq_lifecycle).unwrap();
         conn.execute(
             "INSERT INTO cgka_key_package_lifecycle (ciphersuite, record) VALUES (?1, ?2)",
-            params![0x0052_u16, pq_bytes],
+            params![0x0020_u16, pq_bytes],
         )
         .unwrap();
         assert_eq!(
@@ -142,7 +142,7 @@ mod tests {
             "INSERT INTO cgka_account_device_history_keys
                  (marmot_identity, ciphersuite, public_key, private_key)
              VALUES (?1, ?2, ?3, ?4)",
-            params![alice, 0x0052_u16, vec![0x52_u8; 32], vec![0x53_u8; 32]],
+            params![alice, 0x0020_u16, vec![0x20_u8; 32], vec![0x21_u8; 32]],
         )
         .unwrap();
 

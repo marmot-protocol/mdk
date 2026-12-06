@@ -1,5 +1,5 @@
 //! Ephemeral `OpenMlsProvider` adapter composed from the engine's OpenMLS
-//! crypto/rand provider and the storage's OpenMLS side.
+//! crypto provider and the storage's OpenMLS side.
 //!
 //! Per the accessor-composition pattern (see the `feedback` memory on
 //! OpenMLS delegation), the engine does not implement `OpenMlsProvider`
@@ -15,9 +15,10 @@
 //! non-strict `hacl::ed25519::verify` without weak/small-order public-key or
 //! `R` checks, which would introduce a `0x0001` verification divergence against
 //! existing `RustCrypto` clients. `openmls_libcrux_crypto` remains dev-only for
-//! cross-provider KATs, while provisional post-quantum ciphersuites are gated
-//! behind the non-default `pq-ciphersuites-experimental` feature (marmot-protocol/mdk#3974,
-//! #3973 Option A).
+//! cross-provider KATs, while experimental `draft-08` post-quantum
+//! ciphersuites (`0x0020`/`0x0021`/`0x0022`) are gated behind the non-default
+//! `pq-ciphersuites-experimental` feature (marmot-protocol/mdk#3974, #3973
+//! Option A).
 
 use cgka_traits::storage::StorageProvider;
 use openmls_rust_crypto::RustCrypto;
@@ -25,11 +26,11 @@ use openmls_traits::OpenMlsProvider;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::Ciphersuite;
 
-/// Concrete OpenMLS crypto and random provider used by [`Engine`] and its
-/// stateless helpers.
+/// Concrete OpenMLS crypto provider used by [`Engine`] and its stateless
+/// helpers.
 pub type EngineCrypto = RustCrypto;
 
-/// Instantiate the engine's OpenMLS crypto and random provider.
+/// Instantiate the engine's OpenMLS crypto provider.
 pub fn new_crypto() -> EngineCrypto {
     RustCrypto::default()
 }
@@ -80,14 +81,9 @@ impl<'a, S: StorageProvider> EngineOpenMlsProvider<'a, S> {
 
 impl<'a, S: StorageProvider> OpenMlsProvider for EngineOpenMlsProvider<'a, S> {
     type CryptoProvider = EngineCrypto;
-    type RandProvider = EngineCrypto;
     type StorageProvider = S::Mls;
 
     fn crypto(&self) -> &Self::CryptoProvider {
-        self.crypto
-    }
-
-    fn rand(&self) -> &Self::RandProvider {
         self.crypto
     }
 

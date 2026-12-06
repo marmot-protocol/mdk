@@ -24,7 +24,6 @@ use cgka_traits::app_components::encode_component_vectors;
 use cgka_traits::error::EngineError;
 use cgka_traits::storage::{AccountDeviceHistoryKey, StorageProvider};
 use openmls_traits::crypto::OpenMlsCrypto;
-use openmls_traits::random::OpenMlsRand;
 use openmls_traits::types::{Ciphersuite, HpkeCiphertext, HpkeKeyPair, HpkePrivateKey};
 use tls_codec::{Deserialize as _, Serialize as _};
 
@@ -33,7 +32,7 @@ const ENCRYPT_LABEL: &[u8] = b"MLS 1.0 Marmot History";
 
 /// A fresh history key pair under `ciphersuite`, derived from random input
 /// keying material the way MLS derives leaf encryption keys.
-pub fn generate_history_key_pair<C: OpenMlsCrypto + OpenMlsRand>(
+pub fn generate_history_key_pair<C: OpenMlsCrypto>(
     crypto: &C,
     ciphersuite: Ciphersuite,
 ) -> Result<HpkeKeyPair, EngineError> {

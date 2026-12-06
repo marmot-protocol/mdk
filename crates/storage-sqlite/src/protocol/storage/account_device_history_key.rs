@@ -101,7 +101,7 @@ mod tests {
             Some(first.clone())
         );
         // A distinct ciphersuite for the same identity coexists independently.
-        let pq = history_key(1, 0x0052, 0x33);
+        let pq = history_key(1, 0x0020, 0x33);
         assert_eq!(
             store.put_account_device_history_key_if_absent(&pq).unwrap(),
             pq
@@ -114,7 +114,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .account_device_history_key(&pq.marmot_identity, 0x0052)
+                .account_device_history_key(&pq.marmot_identity, 0x0020)
                 .unwrap(),
             Some(pq)
         );

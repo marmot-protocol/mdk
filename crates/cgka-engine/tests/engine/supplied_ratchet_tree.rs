@@ -254,7 +254,7 @@ fn commit_treeless_add(
         builder.with_app_data_dictionary_updates(app_data.changes());
     }
     let bundle = builder
-        .build(provider.rand(), provider.crypto(), &signer, |_| true)
+        .build(provider.crypto(), &signer, |_| true)
         .unwrap()
         .stage_commit(&provider)
         .unwrap();
@@ -351,7 +351,7 @@ fn commit_treeless_removal(
         .propose_removals(leaf_indices)
         .load_psks(provider.storage())
         .unwrap()
-        .build(provider.rand(), provider.crypto(), &signer, |_| true)
+        .build(provider.crypto(), &signer, |_| true)
         .unwrap()
         .stage_commit(&provider)
         .unwrap();
@@ -403,7 +403,7 @@ fn commit_self_update_export_tree(
         .force_self_update(true)
         .load_psks(provider.storage())
         .unwrap()
-        .build(provider.rand(), provider.crypto(), &signer, |_| true)
+        .build(provider.crypto(), &signer, |_| true)
         .unwrap()
         .stage_commit(&provider)
         .unwrap();

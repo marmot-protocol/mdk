@@ -1333,7 +1333,7 @@ mod same_account_welcome {
             .propose_adds([added])
             .load_psks(provider.storage())
             .unwrap()
-            .build(provider.rand(), provider.crypto(), &signer, |_| true)
+            .build(provider.crypto(), &signer, |_| true)
             .unwrap()
             .stage_commit(&provider)
             .unwrap();

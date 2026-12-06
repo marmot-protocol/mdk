@@ -56,10 +56,10 @@ nostr-246d23c3039e19de = { package = "nostr", git = "https://github.com/nostrdev
 nostr-8e56bb57e3bdefa1 = { package = "nostr", version = "0.44", features = ["nip59"] }
 num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1" }
-openmls = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
-openmls_memory_storage = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
-openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_memory_storage = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 percent-encoding = { version = "2" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }

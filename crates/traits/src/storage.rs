@@ -2231,9 +2231,9 @@ mod tests {
         binding.set_signature_public_key(0x0905, vec![0x05; 1952]);
         binding.set_signature_public_key(0x0906, vec![0x06; 2592]);
         binding.set_account_identity_proof(DEFAULT_CIPHERSUITE_ID, vec![0x11; 64]);
-        binding.set_account_identity_proof(0x0052, vec![0x52; 64]);
-        binding.set_account_identity_proof(0x0051, vec![0x51; 64]);
-        binding.set_account_identity_proof(0x0907, vec![0x97; 64]);
+        binding.set_account_identity_proof(0x0020, vec![0x20; 64]);
+        binding.set_account_identity_proof(0x0021, vec![0x21; 64]);
+        binding.set_account_identity_proof(0x0022, vec![0x22; 64]);
 
         let encoded = serde_json::to_vec(&binding).unwrap();
         let decoded: AccountDeviceSignerBinding = serde_json::from_slice(&encoded).unwrap();
@@ -2266,30 +2266,30 @@ mod tests {
             Some(&[0x06; 2592][..])
         );
         assert_eq!(
-            decoded.account_identity_proof(0x0052),
-            Some(&[0x52; 64][..])
+            decoded.account_identity_proof(0x0020),
+            Some(&[0x20; 64][..])
         );
         assert_eq!(
-            decoded.account_identity_proof(0x0051),
-            Some(&[0x51; 64][..])
+            decoded.account_identity_proof(0x0021),
+            Some(&[0x21; 64][..])
         );
         assert_eq!(
-            decoded.account_identity_proof(0x0907),
-            Some(&[0x97; 64][..])
+            decoded.account_identity_proof(0x0022),
+            Some(&[0x22; 64][..])
         );
 
         let mut cleared = decoded;
         cleared.remove_account_identity_proof(DEFAULT_CIPHERSUITE_ID);
         assert_eq!(cleared.account_identity_proof(DEFAULT_CIPHERSUITE_ID), None);
         assert_eq!(
-            cleared.account_identity_proof(0x0052),
-            Some(&[0x52; 64][..])
+            cleared.account_identity_proof(0x0020),
+            Some(&[0x20; 64][..])
         );
-        cleared.remove_account_identity_proof(0x0052);
-        assert_eq!(cleared.account_identity_proof(0x0052), None);
+        cleared.remove_account_identity_proof(0x0020);
+        assert_eq!(cleared.account_identity_proof(0x0020), None);
         assert_eq!(
-            cleared.account_identity_proof(0x0907),
-            Some(&[0x97; 64][..])
+            cleared.account_identity_proof(0x0022),
+            Some(&[0x22; 64][..])
         );
     }
 }

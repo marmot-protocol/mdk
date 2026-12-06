@@ -19,8 +19,9 @@ test-crash-hooks = []
 # production/app consumers.
 test-conformance-snapshot = []
 # Opt-in experimental post-quantum MLS ciphersuites (marmot-protocol/mdk#3974, #3973 Option A).
-# Off by default so production, WASM, and Android builds do not compile provisional 0x0052
-# primitives until #3973 lands final IANA 0x0020 codepoints.
+# Uses draft-ietf-mls-pq-ciphersuites-08 codepoints (0x0020/0x0021/0x0022); off by
+# default so production, WASM, and Android builds stay strictly on 0x0001 until
+# #3973 lifts the production rollout gate.
 pq-ciphersuites-experimental = [
   "openmls/draft-ietf-mls-pq-ciphersuites",
   "openmls_rust_crypto/draft-ietf-mls-pq-ciphersuites",

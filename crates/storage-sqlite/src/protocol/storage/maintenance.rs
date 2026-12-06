@@ -551,10 +551,10 @@ mod tests {
         let mut pq_lifecycle = KeyPackageLifecycleState::slot_only("pq-slot".into());
         pq_lifecycle.current_key_package_ref = Some(vec![0x48_u8; 48]);
         store
-            .put_key_package_lifecycle(0x0052, &pq_lifecycle)
+            .put_key_package_lifecycle(0x0020, &pq_lifecycle)
             .unwrap();
         assert_eq!(
-            store.key_package_lifecycle(0x0052).unwrap(),
+            store.key_package_lifecycle(0x0020).unwrap(),
             Some(pq_lifecycle)
         );
         assert_eq!(

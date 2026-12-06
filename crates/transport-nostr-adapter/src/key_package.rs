@@ -698,11 +698,11 @@ mod tests {
         publication.account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
         let sha384_ref_hex = "cc".repeat(48);
         publication.key_package_ref = sha384_ref_hex.clone();
-        publication.mls_ciphersuite = "0x0052".into();
+        publication.mls_ciphersuite = "0x0020".into();
 
         let unsigned = publication.to_event_at(1_700_000_000).unwrap();
         assert_eq!(tag(&unsigned, "i"), Some(sha384_ref_hex.as_str()));
-        assert_eq!(tag(&unsigned, "mls_ciphersuite"), Some("0x0052"));
+        assert_eq!(tag(&unsigned, "mls_ciphersuite"), Some("0x0020"));
 
         let signed = EventBuilder::new(
             Kind::Custom(KIND_MARMOT_KEY_PACKAGE as u16),
