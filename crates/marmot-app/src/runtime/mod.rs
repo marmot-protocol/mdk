@@ -1873,6 +1873,16 @@ pub enum MarmotAppEvent {
         account_id_hex: String,
         account_label: String,
     },
+    /// Incoming link activity changed: re-read `device_link_activity`. Fires
+    /// as soon as the worker has the new activity, before it waits on an
+    /// external signer or relay to send its pairing reply, so a host can
+    /// show a notice that a device asked to link. Also fires once each time
+    /// the account's worker opens or reconnects. Carries no device, session
+    /// or group identities.
+    DeviceLinkActivityChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// `chat_history_imports` answers differently; re-read it. Fires when a
     /// held chat's delivery from another of this account's devices arrives,
     /// is imported, first fails to fetch, or goes; when imported rows go, as
@@ -5047,6 +5057,19 @@ impl MarmotAppRuntime {
     ) -> Result<crate::DeviceLinkSnapshot, AppError> {
         self.device_link(account_ref, crate::DeviceLinkOp::Read)
             .await
+    }
+
+    /// Observe an existing account worker's last published incoming link requests.
+    ///
+    /// No worker is started and no pairing, signing, publication, or storage
+    /// work is scheduled. `None` means the activity view is unavailable.
+    /// A present empty list means the worker knows of no incoming requests.
+    /// Re-read on `DeviceLinkActivityChanged`. This is an in-memory view, not an audit log.
+    pub async fn device_link_activity(
+        &self,
+        account_ref: &str,
+    ) -> Result<Option<Vec<crate::DeviceLinkAttempt>>, AppError> {
+        self.accounts.device_link_activity(account_ref).await
     }
 
     async fn device_link(
