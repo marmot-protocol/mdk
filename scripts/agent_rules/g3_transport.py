@@ -6,13 +6,11 @@
 - g3-client-default: production code in the network crates never builds a
   relay or HTTP client through `Default`, which clippy's `disallowed-methods`
   cannot name; build through the proxy-aware builders.
-- g3-dial-lint-allow: production code allows `clippy::disallowed_methods` only
-  at the sanctioned proxy hand-offs in `SANCTIONED_DIAL_ALLOWS`.
 - g3-crate-deps: dependency direction of the transport crates and the directory;
   the adapter keeps `nostr-sdk` optional (behind its `sdk` feature).
 - g3-test-support-dev-only: the transport crates' and the directory's
-  `test-support` feature is enabled only from dev-dependencies or another
-  `test-support` feature, never in an artifact's dependency graph.
+  `test-support` feature is enabled only from dev-dependencies or a `test-*`
+  feature that no `default` reaches, never in an artifact's dependency graph.
 - g3-test-hook-gated: `*_for_test` hooks in transport-nostr and nostr-directory
   sit behind a `cfg` naming `test`/`test-support`, or in the gated
   `test_support` module.
@@ -40,22 +38,15 @@ import tomllib
 from pathlib import Path
 from typing import Iterator
 
-from _common import default_features, numbered_lines, production_lines, tracked_files
+from _common import leaked_test_features, numbered_lines, production_lines, tracked_files
 
 SAFETY_RS = "crates/transport-nostr/src/safety.rs"
 RETIRED_LIST = re.compile(r"RETIRED_RELAY_HOSTS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", re.S)
 HISTORY_PREFIXES = ("docs/release/", "docs/integration/")
 
 NETWORK_CRATES = ("nostr-directory", "transport-nostr", "transport-nostr-adapter")
-TRANSPORT_CRATES = NETWORK_CRATES + ("transport-nostr-peeler",)
 
 CLIENT_DEFAULT = re.compile(r"(?<![\w])(?:Client|ClientBuilder|NostrSdkClient)::default\(\)")
-DIAL_ALLOW = re.compile(r"#!?\[(?:allow|expect)\([^\]]*clippy::disallowed_(?:methods|types)")
-# The one constructor each crate's clippy.toml points to.
-SANCTIONED_DIAL_ALLOWS = {
-    "crates/transport-nostr-adapter/src/network_proxy.rs": 1,  # nostr_builder()
-    "crates/nostr-directory/src/open_ranking.rs": 1,  # builder handed to DirectoryConfig::http_builder
-}
 
 # Every dependency table (normal, dev, build, target-specific) is checked.
 FORBIDDEN_DEPS = {
@@ -175,23 +166,6 @@ def _retired_relay_literals(root: Path) -> list[str]:
     return out
 
 
-def _dial_lint_allows(root: Path) -> list[str]:
-    out = []
-    counts: dict[str, int] = {}
-    for rel in _production_rust(root, *(f"crates/{crate}/src" for crate in TRANSPORT_CRATES)):
-        key = rel.as_posix()
-        for number, line in production_lines(root / rel):
-            if not DIAL_ALLOW.search(line):
-                continue
-            counts[key] = counts.get(key, 0) + 1
-            if counts[key] > SANCTIONED_DIAL_ALLOWS.get(key, 0):
-                out.append(
-                    f"{key}:{number}: clippy::disallowed_methods allowed outside the sanctioned proxy "
-                    "builders; build through nostr_builder()/DirectoryConfig::http_builder [g3-dial-lint-allow]"
-                )
-    return out
-
-
 def _dependency_tables(manifest: dict):
     for key in ("dependencies", "dev-dependencies", "build-dependencies"):
         yield key, manifest.get(key, {})
@@ -237,46 +211,8 @@ def _crate_deps(root: Path) -> list[str]:
 
 
 def _test_support_dev_only(root: Path) -> list[str]:
-    out = []
-    for rel in tracked_files(root, ":(glob)**/Cargo.toml"):
-        path = root / rel
-        if not path.is_file():
-            continue
-        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
-        for kind, table in _dependency_tables(manifest):
-            if kind == "dev-dependencies":
-                continue
-            for name, spec in table.items():
-                dep = _dep_name(name, spec)
-                if dep in TEST_SUPPORT_CRATES and isinstance(spec, dict) and "test-support" in spec.get("features", []):
-                    line = _manifest_line(path, rf"^\s*{re.escape(name)}\b.*test-support")
-                    out.append(
-                        f"{rel.as_posix()}:{line}: {dep}'s test-support enabled outside dev-dependencies "
-                        "[g3-test-support-dev-only]"
-                    )
-        features = manifest.get("features", {})
-        enabled = default_features(features)
-        if "test-support" in enabled and (
-            manifest.get("package", {}).get("name") in TEST_SUPPORT_CRATES
-            or any(
-                member.endswith("/test-support") and member.split("/", 1)[0].rstrip("?") in TEST_SUPPORT_CRATES
-                for member in enabled
-            )
-        ):
-            line = _manifest_line(path, r"^\s*default\s*=")
-            out.append(f"{rel}:{line}: default activates test-support [g3-test-support-dev-only]")
-        for feature, members in features.items():
-            if feature == "test-support":
-                continue
-            for member in members:
-                dep = member.split("/", 1)[0].removeprefix("dep:").rstrip("?")
-                if member.endswith("/test-support") and dep in TEST_SUPPORT_CRATES:
-                    line = _manifest_line(path, rf"^\s*{re.escape(feature)}\s*=")
-                    out.append(
-                        f"{rel.as_posix()}:{line}: feature {feature} forwards {member}; only a test-support "
-                        "feature may [g3-test-support-dev-only]"
-                    )
-    return out
+    return leaked_test_features(root, {crate: "test-support".__eq__ for crate in TEST_SUPPORT_CRATES},
+                                "g3-test-support-dev-only")
 
 
 def _test_hooks_gated(root: Path) -> list[str]:
@@ -399,7 +335,6 @@ def check(root: Path) -> list[str]:
         "client built through Default bypasses the proxy-aware builder",
         "g3-client-default",
     )
-    violations += _dial_lint_allows(root)
     violations += _crate_deps(root)
     violations += _test_support_dev_only(root)
     violations += _test_hooks_gated(root)

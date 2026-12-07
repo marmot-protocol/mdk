@@ -5,8 +5,13 @@ from __future__ import annotations
 import fnmatch
 import re
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from check_test_timing_ratchet import cfg_requires_test  # noqa: E402
 
 
 def tracked_files(root: Path, *pathspecs: str) -> list[Path]:
@@ -64,20 +69,23 @@ def skip_attributes(lines: list[str], index: int) -> int:
     return index
 
 
-CFG_TEST = re.compile(r"^\s*#\[cfg\((?:test|all\(test.*|any\(test.*)\)\]\s*$")
+CFG = re.compile(r"^\s*#\[cfg\((?P<predicate>.*)\)\]\s*$")
 MOD_OPEN = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{\s*$")
 
 
 def production_lines(path: Path) -> list[tuple[int, str]]:
-    """Lines of a Rust file outside inline `#[cfg(test)] mod x { ... }` blocks,
-    however many other attributes sit between the `cfg` and the `mod`."""
+    """Lines of a Rust file outside inline `#[cfg(...)] mod x { ... }` blocks
+    whose `cfg` holds only in test builds (`test`, `all(test, ...)`), however
+    many other attributes sit between the `cfg` and the `mod`. A module behind
+    `any(test, feature = "...")` also ships, so its lines stay."""
     lines = list(numbered_lines(path))
     texts = [line for _, line in lines]
     kept: list[tuple[int, str]] = []
     index = 0
     while index < len(lines):
         number, line = lines[index]
-        if CFG_TEST.match(line):
+        cfg = CFG.match(line)
+        if cfg and cfg_requires_test(cfg["predicate"]):
             ahead = skip_attributes(texts, index + 1)
             opened = MOD_OPEN.match(texts[ahead]) if ahead < len(texts) else None
             if opened:
@@ -102,3 +110,66 @@ def default_features(features: dict[str, list[str]]) -> set[str]:
         reached.add(feature)
         pending.extend(features.get(feature, ()))
     return reached
+
+
+def manifest_line(path: Path, pattern: str) -> int:
+    needle = re.compile(pattern)
+    return next((number for number, line in numbered_lines(path) if needle.search(line)), 1)
+
+
+def _normal_dependency_tables(manifest: dict) -> list[dict]:
+    tables = [manifest.get(name, {}) for name in ("dependencies", "build-dependencies")]
+    for target in manifest.get("target", {}).values():
+        tables += [target.get(name, {}) for name in ("dependencies", "build-dependencies")]
+    tables.append(manifest.get("workspace", {}).get("dependencies", {}))
+    return tables
+
+
+def leaked_test_features(root: Path, guarded: dict[str, Callable[[str], bool]], rule: str,
+                       harness_dirs: frozenset[str] = frozenset()) -> list[str]:
+    """Every way a guarded crate's test-only feature can reach a production build.
+
+    `guarded` maps a package name to a predicate naming its test-only features.
+    A manifest fails when a non-dev dependency entry (target and
+    `[workspace.dependencies]` tables included) enables one, unless the
+    manifest is a test harness in `harness_dirs`; when a feature not named
+    `test-*` forwards one (`crate/feature` or `crate?/feature`); and when its
+    `default` features reach one, its own included.
+    """
+    violations = []
+    for rel in tracked_files(root, "Cargo.toml", "**/Cargo.toml"):
+        path = root / rel
+        if rel.name != "Cargo.toml" or not path.is_file():
+            continue
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+        own = guarded.get(manifest.get("package", {}).get("name"))
+
+        def forwards(item: str) -> bool:
+            crate, _, feature = item.partition("/")
+            test = guarded.get(crate.removeprefix("dep:").rstrip("?"))
+            return bool(feature) and test is not None and test(feature)
+
+        if rel.parent.as_posix() not in harness_dirs:
+            for table in _normal_dependency_tables(manifest):
+                for key, spec in table.items():
+                    if not isinstance(spec, dict):
+                        continue
+                    name = spec.get("package", key)
+                    test = guarded.get(name)
+                    enabled = [f for f in spec.get("features", []) if test is not None and test(f)]
+                    if enabled:
+                        line = manifest_line(path, rf"^\s*{re.escape(key)}\s*[.=]")
+                        violations.append(f"{rel.as_posix()}:{line}: non-dev dependency on {name} enables "
+                                          f"{', '.join(enabled)}; enable it only from [dev-dependencies] [{rule}]")
+        features = manifest.get("features", {})
+        for name, items in sorted(features.items()):
+            if name != "default" and not name.startswith("test-") and any(forwards(item) for item in items):
+                line = manifest_line(path, rf"^\s*{re.escape(name)}\s*=")
+                violations.append(f"{rel.as_posix()}:{line}: feature `{name}` forwards a test-only feature; name it "
+                                  f"`test-*` so production builds never select it [{rule}]")
+        leaked = sorted(item for item in default_features(features)
+                        if forwards(item) or (own is not None and own(item)))
+        if leaked:
+            line = manifest_line(path, r"^\s*default\s*=")
+            violations.append(f"{rel.as_posix()}:{line}: default features reach test-only {', '.join(leaked)} [{rule}]")
+    return violations

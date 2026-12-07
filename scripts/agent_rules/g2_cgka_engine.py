@@ -14,8 +14,9 @@
 - cgka-engine-no-pairwise-fork-recovery: the deleted pairwise fork fast path
   stays deleted; every member adjudicates forks through distributed
   convergence.
-- cgka-engine-tests-no-sleep: engine tests move a manual clock instead of
-  sleeping (mdk#3496).
+
+Engine tests that sleep instead of moving a manual clock (mdk#3496) are held
+by `scripts/check_test_timing_ratchet.py`.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import default_features, numbered_lines, production_lines, tracked_files
+from _common import leaked_test_features, numbered_lines, production_lines, tracked_files
 
 ENGINE = "crates/cgka-engine"
 ENGINE_MANIFEST = f"{ENGINE}/Cargo.toml"
@@ -45,18 +46,9 @@ NOSTR_ALLOWED = {
 NOSTR_USE = re.compile(r"(?<![\w:])(?:::)?nostr::|^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::)?nostr\b|extern\s+crate\s+nostr\b")
 
 # Crates that exist only to test the engine may enable its test features.
-TEST_ONLY_CONSUMERS = {"crates/cgka-conformance-simulator"}
+TEST_ONLY_CONSUMERS = frozenset({"crates/cgka-conformance-simulator"})
 
 PAIRWISE_FORK = re.compile(r"\b(ForkRecoveryManager|ForkRecovered)\b")
-
-SLEEP = re.compile(r"\bsleep(?:_until)?\s*\(")
-# Sleeps that predate the injected-clock rule; shrink, never grow.
-LEGACY_SLEEP_BASELINE = {
-    f"{ENGINE}/tests/engine/apply_history_cost.rs": 2,
-    f"{ENGINE}/tests/engine/group_creation.rs": 1,  # OpenMLS judges KeyPackage lifetimes on the system clock
-    f"{ENGINE}/tests/engine/publish_lifecycle.rs": 1,
-    f"{ENGINE}/tests/engine/record_write_atomicity.rs": 2,
-}
 
 
 def _code(line: str) -> str:
@@ -139,55 +131,9 @@ def _check_nostr_confined(root: Path) -> list[str]:
     return violations
 
 
-def _engine_test_features(features: object) -> list[str]:
-    if not isinstance(features, list):
-        return []
-    return [f for f in features if isinstance(f, str) and f.startswith("test-")]
-
-
 def _check_test_features(root: Path) -> list[str]:
-    violations = []
-    forward = re.compile(rf"^{re.escape(ENGINE_PACKAGE)}\??/(test-[\w-]+)$")
-    for rel in tracked_files(root, "Cargo.toml", "**/Cargo.toml"):
-        path = root / rel
-        manifest = _load_toml(path)
-        features = manifest.get("features", {})
-        if rel.as_posix() == ENGINE_MANIFEST:
-            enabled = sorted(name for name in default_features(features) if name.startswith("test-"))
-            if enabled:
-                violations.append(
-                    f"{rel}:{_dep_line(path, 'default')}: default activates {', '.join(enabled)} [cgka-engine-test-features]"
-                )
-            continue
-        crate_dir = rel.parent.as_posix()
-        tables = _normal_dependency_tables(manifest)
-        tables.append(manifest.get("workspace", {}).get("dependencies", {}))
-        for table in tables:
-            spec = table.get(ENGINE_PACKAGE)
-            enabled = _engine_test_features(spec.get("features") if isinstance(spec, dict) else None)
-            if enabled and crate_dir not in TEST_ONLY_CONSUMERS:
-                violations.append(
-                    f"{rel.as_posix()}:{_dep_line(path, ENGINE_PACKAGE)}: production dependency on cgka-engine "
-                    f"enables test-only feature(s) {', '.join(enabled)} [cgka-engine-test-features]"
-                )
-        test_forwarders = {
-            name
-            for name, items in features.items()
-            if any(isinstance(i, str) and forward.match(i) for i in items)
-        }
-        for name in sorted(test_forwarders):
-            if not name.startswith("test-"):
-                violations.append(
-                    f"{rel.as_posix()}:{_dep_line(path, name)}: feature `{name}` forwards a cgka-engine test-only "
-                    "feature; name it `test-*` so production builds never select it [cgka-engine-test-features]"
-                )
-        leaked = sorted(i for i in default_features(features) if i in test_forwarders or forward.match(i))
-        if leaked:
-            violations.append(
-                f"{rel.as_posix()}:{_dep_line(path, 'default')}: default features enable cgka-engine test-only "
-                f"feature(s) via {', '.join(leaked)} [cgka-engine-test-features]"
-            )
-    return violations
+    return leaked_test_features(root, {ENGINE_PACKAGE: lambda feature: feature.startswith("test-")},
+                                "cgka-engine-test-features", TEST_ONLY_CONSUMERS)
 
 
 def _check_openmls_single_rev(root: Path) -> list[str]:
@@ -245,20 +191,6 @@ def _check_no_pairwise_fork(root: Path) -> list[str]:
     return violations
 
 
-def _check_tests_no_sleep(root: Path) -> list[str]:
-    violations = []
-    for rel in tracked_files(root, f"{ENGINE}/tests/**/*.rs", f"{ENGINE}/tests/*.rs"):
-        hits = [n for n, line in numbered_lines(root / rel) if SLEEP.search(_code(line))]
-        allowed = LEGACY_SLEEP_BASELINE.get(rel.as_posix(), 0)
-        if len(hits) > allowed:
-            for number in hits[allowed:]:
-                violations.append(
-                    f"{rel.as_posix()}:{number}: engine test sleeps ({len(hits)} > baseline {allowed}); "
-                    "move a manual clock (`EngineBuilder::monotonic_clock`) instead [cgka-engine-tests-no-sleep]"
-                )
-    return violations
-
-
 def check(root: Path) -> list[str]:
     return [
         *_check_engine_deps(root),
@@ -266,5 +198,4 @@ def check(root: Path) -> list[str]:
         *_check_test_features(root),
         *_check_openmls_single_rev(root),
         *_check_no_pairwise_fork(root),
-        *_check_tests_no_sleep(root),
     ]

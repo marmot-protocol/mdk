@@ -387,15 +387,21 @@ UNSAFE_ESCAPE = re.compile(r"\b(?:allow|expect)\(\s*unsafe_code\b")
 def check_markdown(root: Path) -> list[str]:
     problems = []
     for path in tracked_files(root, "crates/marmot-markdown/src/**/*.rs", "crates/marmot-markdown/src/*.rs"):
-        lines = list(numbered_lines(root / path))
-        for index, (number, line) in enumerate(lines):
-            if not UNSAFE_ESCAPE.search(line):
+        texts = [text for _n, text in numbered_lines(root / path)]
+        for index, line in enumerate(texts):
+            if not line.lstrip().startswith(("#[", "#![")):
                 continue
-            texts = [text for _n, text in lines]
-            ahead = skip_attributes(texts, index)
+            end = index
+            depth = line.count("[") - line.count("]")
+            while depth > 0 and end + 1 < len(texts):
+                end += 1
+                depth += texts[end].count("[") - texts[end].count("]")
+            if not UNSAFE_ESCAPE.search(" ".join(texts[index:end + 1])):
+                continue
+            ahead = skip_attributes(texts, end + 1)
             following = texts[ahead].strip() if ahead < len(texts) else ""
             if following != "mod native;":
-                problems.append(f"{path}:{number}: only `mod native;` may escape unsafe_code [markdown-unsafe-scope]")
+                problems.append(f"{path}:{index + 1}: only `mod native;` may escape unsafe_code [markdown-unsafe-scope]")
     for path in tracked_files(root, "crates/marmot-markdown/odin/*.odin"):
         if path.name.endswith("_test.odin"):
             continue

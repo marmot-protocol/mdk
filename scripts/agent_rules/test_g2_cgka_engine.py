@@ -106,6 +106,11 @@ class G2CgkaEngineTest(unittest.TestCase):
         [violation] = g2_cgka_engine.check(self.tree({"crates/cgka-engine/src/send.rs": source}))
         self.assertIn("crates/cgka-engine/src/send.rs:10:", violation)
 
+    def test_a_module_that_also_ships_behind_a_feature_stays_production(self):
+        source = '#[cfg(any(test, feature = "test-support"))]\nmod helpers {\n    use nostr::Keys;\n}\n'
+        [violation] = g2_cgka_engine.check(self.tree({"crates/cgka-engine/src/send.rs": source}))
+        self.assertIn("crates/cgka-engine/src/send.rs:3:", violation)
+
     def test_production_dependency_enabling_a_test_feature_is_flagged(self):
         manifest = SESSION_MANIFEST.replace(
             "cgka-engine.workspace = true", 'cgka-engine = { workspace = true, features = ["test-crash-hooks"] }'
@@ -151,20 +156,6 @@ class G2CgkaEngineTest(unittest.TestCase):
         [violation] = g2_cgka_engine.check(root)
         self.assertIn("crates/marmot-app/src/events.rs:2:", violation)
         self.assertTrue(violation.endswith("[cgka-engine-no-pairwise-fork-recovery]"))
-
-    def test_engine_test_sleep_beyond_baseline_is_flagged(self):
-        root = self.tree({
-            "crates/cgka-engine/tests/engine/clock.rs": "tokio::time::sleep(Duration::from_millis(5)).await;\n",
-        })
-        [violation] = g2_cgka_engine.check(root)
-        self.assertIn("crates/cgka-engine/tests/engine/clock.rs:1:", violation)
-        self.assertTrue(violation.endswith("[cgka-engine-tests-no-sleep]"))
-
-    def test_baselined_sleeps_pass_until_the_count_grows(self):
-        path = "crates/cgka-engine/tests/engine/group_creation.rs"
-        one = "std::thread::sleep(d);\n"
-        self.assertEqual(g2_cgka_engine.check(self.tree({path: one})), [])
-        self.assertEqual(self.rule_ids(self.tree({path: one * 2})), ["cgka-engine-tests-no-sleep"])
 
 
 if __name__ == "__main__":

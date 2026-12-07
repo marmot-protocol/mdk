@@ -40,7 +40,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import numbered_lines, production_lines, tracked_files
+from _common import leaked_test_features, numbered_lines, production_lines, tracked_files
 
 # --- shared helpers ---------------------------------------------------------
 
@@ -175,60 +175,12 @@ def check_crate_deps(root: Path) -> list[str]:
 
 GUARDED_CRATES = ("marmot-session", "marmot-pairing", "storage-sqlite", "media-store")
 # Crates that exist only to test the stack and never ship.
-TEST_ONLY_CONSUMERS = {"crates/cgka-conformance-simulator", "fuzz"}
-
-
-def _test_features(spec: object) -> list[str]:
-    if not isinstance(spec, dict):
-        return []
-    return [f for f in spec.get("features", []) if isinstance(f, str) and f.startswith("test-")]
+TEST_ONLY_CONSUMERS = frozenset({"crates/cgka-conformance-simulator", "fuzz"})
 
 
 def check_test_features(root: Path) -> list[str]:
-    violations = []
-    forward = re.compile(rf"^({'|'.join(map(re.escape, GUARDED_CRATES))})\??/(test-[\w-]+)$")
-    for rel in tracked_files(root, "Cargo.toml", "**/Cargo.toml"):
-        if rel.name != "Cargo.toml":
-            continue
-        path = root / rel
-        manifest = _load_toml(path)
-        crate_dir = rel.parent.as_posix()
-        own_name = manifest.get("package", {}).get("name")
-        if crate_dir not in TEST_ONLY_CONSUMERS:
-            tables = _normal_tables(manifest) + [manifest.get("workspace", {}).get("dependencies", {})]
-            for key, name, spec in _deps(tables):
-                enabled = _test_features(spec)
-                if name in GUARDED_CRATES and name != own_name and enabled:
-                    violations.append(
-                        f"{rel.as_posix()}:{_dep_line(path, key)}: non-dev dependency on {name} enables "
-                        f"{', '.join(enabled)}; enable test features only from [dev-dependencies] [g4-test-features]"
-                    )
-        features = manifest.get("features", {})
-        forwarders = {
-            name for name, items in features.items() if any(isinstance(i, str) and forward.match(i) for i in items)
-        }
-        for name in sorted(forwarders):
-            if not name.startswith("test-"):
-                violations.append(
-                    f"{rel.as_posix()}:{_line_of(path, rf'^\s*{re.escape(name)}\s*=')}: feature `{name}` forwards a "
-                    "test-only feature; name it `test-*` so production builds never select it [g4-test-features]"
-                )
-        reachable, stack = set(), list(features.get("default", []))
-        while stack:
-            item = stack.pop()
-            if forward.match(item):
-                reachable.add(item)
-            if item in reachable or item not in features:
-                continue
-            reachable.add(item)
-            stack.extend(features[item])
-        leaked = sorted(i for i in reachable if i in forwarders or forward.match(i))
-        if leaked:
-            violations.append(
-                f"{rel.as_posix()}:{_line_of(path, r'^\s*default\s*=')}: default features reach test-only "
-                f"feature(s) {', '.join(leaked)} [g4-test-features]"
-            )
-    return violations
+    return leaked_test_features(root, {crate: lambda feature: feature.startswith("test-") for crate in GUARDED_CRATES},
+                                "g4-test-features", TEST_ONLY_CONSUMERS)
 
 
 # --- g4-session-hosts-no-engine ---------------------------------------------

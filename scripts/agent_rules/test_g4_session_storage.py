@@ -89,6 +89,20 @@ class TestFeatures(G4Case):
         violations = g4.check_test_features(self.tree.root)
         self.assertEqual(rule_ids(violations), ["g4-test-features"] * 3, violations)
 
+    def test_guarded_crate_defaults_reaching_its_own_test_features_fail(self):
+        self.write(
+            "crates/storage-sqlite/Cargo.toml",
+            '[package]\nname = "storage-sqlite"\n[features]\ndefault = ["test-support", "replay"]\n'
+            'replay = ["test-conformance-replay"]\ntest-support = []\ntest-conformance-replay = []\n',
+        )
+        [violation] = g4.check_test_features(self.tree.root)
+        self.assertIn("test-conformance-replay, test-support", violation)
+        self.write(
+            "crates/storage-sqlite/Cargo.toml",
+            '[package]\nname = "storage-sqlite"\n[features]\ndefault = ["replay"]\nreplay = []\ntest-support = []\n',
+        )
+        self.assertEqual(g4.check_test_features(self.tree.root), [])
+
 
 class SessionHostsNoEngine(G4Case):
     def test_host_with_both_fails_and_dev_engine_passes(self):

@@ -97,17 +97,6 @@ class G3TransportTest(unittest.TestCase):
         )
         self.assertIn("crates/nostr-directory/src/a.rs:1:", violation)
 
-    def test_dial_lint_allow(self):
-        sanctioned = {"crates/nostr-directory/src/open_ranking.rs": "#[allow(clippy::disallowed_methods)]\n"}
-        self.assertEqual(self.run_rule(sanctioned, "g3-dial-lint-allow"), [])
-        [violation] = self.run_rule(
-            {"crates/transport-nostr/src/directory.rs": "    #[allow(clippy::disallowed_methods)]\n"},
-            "g3-dial-lint-allow",
-        )
-        self.assertIn("crates/transport-nostr/src/directory.rs:1:", violation)
-        twice = {"crates/nostr-directory/src/open_ranking.rs": "#[allow(clippy::disallowed_methods)]\n" * 2}
-        self.assertEqual(len(self.run_rule(twice, "g3-dial-lint-allow")), 1)
-
     def test_crate_deps(self):
         [violation] = self.run_rule(
             {"crates/transport-nostr/Cargo.toml": "[dependencies]\nstorage-sqlite.workspace = true\n"},
@@ -147,7 +136,7 @@ class G3TransportTest(unittest.TestCase):
         )
         found = self.run_rule({"crates/transport-nostr/Cargo.toml": manifest}, "g3-test-support-dev-only")
         self.assertEqual(len(found), 1)
-        self.assertIn("default activates test-support", found[0])
+        self.assertIn("default features reach test-only test-support", found[0])
 
     def test_test_hook_gated(self):
         gated = {

@@ -10,7 +10,7 @@
   by a larger `RUST_MIN_STACK`.
 - marmot-app-test-features: `test-support` and `test-policy-overrides` never
   reach an app artifact: they are enabled only from dev-dependencies, a test
-  harness crate, or a non-default feature.
+  harness crate, or a `test-*` feature that no `default` reaches.
 - marmot-app-cursor-seal: the checkpointed transport cursor moves only through
   `AppClient::seal_transport_cursor` / `abandon_transport_cursor`.
 - marmot-app-read-classes-doc: the "Host read classes" table in
@@ -22,10 +22,9 @@
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
-from _common import numbered_lines, skip_attributes, tracked_files
+from _common import leaked_test_features, numbered_lines, production_lines, tracked_files
 
 CRATE = "crates/marmot-app"
 
@@ -157,70 +156,17 @@ def check_rust_min_stack(root: Path) -> list[str]:
 
 TEST_FEATURES = ("test-support", "test-policy-overrides")
 # Crates that are test harnesses themselves, never shipped in an app.
-TEST_HARNESS_CRATES = {"cgka-conformance-simulator", "marmot-fuzz"}
-
-
-def _dependency_tables(manifest: dict):
-    for name in ("dependencies", "build-dependencies"):
-        yield name, manifest.get(name, {})
-    for target, table in manifest.get("target", {}).items():
-        for name in ("dependencies", "build-dependencies"):
-            yield f"target.{target}.{name}", table.get(name, {})
-
-
-def _line_of(path: Path, *prefixes: str) -> int:
-    for number, line in numbered_lines(path):
-        if line.startswith(prefixes):
-            return number
-    return 1
+TEST_HARNESS_DIRS = frozenset({"crates/cgka-conformance-simulator", "fuzz"})
 
 
 def check_test_features(root: Path) -> list[str]:
-    violations = []
-    for rel in tracked_files(root, "Cargo.toml", "**/Cargo.toml"):
-        path = root / rel
-        try:
-            manifest = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (tomllib.TOMLDecodeError, OSError):
-            continue
-        package = manifest.get("package", {}).get("name")
-        if package == "marmot-app" or package in TEST_HARNESS_CRATES:
-            continue
-        for table_name, table in _dependency_tables(manifest):
-            spec = table.get("marmot-app")
-            if not isinstance(spec, dict):
-                continue
-            for feature in TEST_FEATURES:
-                if feature in spec.get("features", []):
-                    violations.append(
-                        f"{rel.as_posix()}:{_line_of(path, 'marmot-app =', 'marmot-app.')}: [{table_name}] enables marmot-app/{feature}; "
-                        "enable it only from [dev-dependencies] [marmot-app-test-features]"
-                    )
-        features = manifest.get("features", {})
-        forwarding = {
-            name
-            for name, members in features.items()
-            if any(member in (f"marmot-app/{f}" for f in TEST_FEATURES) for member in members)
-        }
-        reachable, stack = set(), list(features.get("default", []))
-        while stack:
-            name = stack.pop()
-            if name in reachable or name not in features:
-                continue
-            reachable.add(name)
-            stack.extend(features[name])
-        for name in sorted(forwarding & reachable):
-            violations.append(
-                f"{rel.as_posix()}:{_line_of(path, 'default')}: default features reach `{name}`, which enables a "
-                "marmot-app test feature [marmot-app-test-features]"
-            )
-    return violations
+    return leaked_test_features(root, {"marmot-app": TEST_FEATURES.__contains__}, "marmot-app-test-features",
+                                TEST_HARNESS_DIRS)
 
 
 # --- marmot-app-cursor-seal -------------------------------------------------
 
 CURSOR_WRITE = re.compile(r"\bcheckpointed_transport_timestamp\s*=(?!=)")
-INLINE_TEST_MOD = re.compile(r"^mod \w+ \{")
 CURSOR_WRITERS = {"seal_transport_cursor", "abandon_transport_cursor"}
 
 
@@ -230,15 +176,9 @@ def check_cursor_seal(root: Path) -> list[str]:
         if _is_test_path(rel):
             continue
         lines = [line for _, line in numbered_lines(root / rel)]
-        in_tests = False
-        for index, line in enumerate(lines):
-            if line.startswith("mod tests {") or (
-                line.strip() == "#[cfg(test)]"
-                and (ahead := skip_attributes(lines, index + 1)) < len(lines)
-                and INLINE_TEST_MOD.match(lines[ahead])
-            ):
-                in_tests = True
-            if in_tests or not CURSOR_WRITE.search(line) or line.lstrip().startswith(("let ", "//")):
+        for number, line in production_lines(root / rel):
+            index = number - 1
+            if not CURSOR_WRITE.search(line) or line.lstrip().startswith(("let ", "//")):
                 continue
             if rel.as_posix() == f"{CRATE}/src/client/sync.rs" and _enclosing_fn(lines, index) in CURSOR_WRITERS:
                 continue

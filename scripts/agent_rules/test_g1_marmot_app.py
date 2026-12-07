@@ -107,8 +107,20 @@ class TestFeatures(TreeTest):
             marmot-app = { workspace = true, features = ["test-support"] }
         """)
         found = rules.check_test_features(self.root)
-        self.assertEqual(len(found), 2, found)
+        self.assertEqual(len(found), 3, found)
         self.assertTrue(all("[marmot-app-test-features]" in f for f in found))
+        self.assertTrue(any("feature `fast` forwards" in f for f in found))
+
+    def test_marmot_app_defaults_reaching_its_own_test_features_are_flagged(self):
+        write(self.root, "crates/marmot-app/Cargo.toml", """
+            [package]
+            name = "marmot-app"
+            [features]
+            default = ["test-support"]
+            test-support = []
+        """)
+        [found] = rules.check_test_features(self.root)
+        self.assertIn("default features reach test-only test-support", found)
 
 
 class CursorSeal(TreeTest):

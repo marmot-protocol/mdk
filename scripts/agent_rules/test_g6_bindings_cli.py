@@ -170,6 +170,8 @@ class G6RulesTest(unittest.TestCase):
                          "markdown-unsafe-scope")
         self.assert_rule({"crates/marmot-markdown/src/lib.rs": "#[expect(unsafe_code, reason = \"r\")]\nmod parser;\n"},
                          "markdown-unsafe-scope")
+        self.assert_rule({"crates/marmot-markdown/src/lib.rs": "#[expect(\n    unsafe_code,\n    reason = \"r\"\n)]\nmod parser;\n"},
+                         "markdown-unsafe-scope")
 
     def test_markdown_odin_bans(self):
         for code in ("m: map[string]int", 'import "core:math/rand"', "info := type_info_of(T)"):
