@@ -2311,7 +2311,7 @@ where
                 }
                 None => KeyPackageLifecycleState::slot_only(expected_slot),
             };
-            (lifecycle, primary.slot_withdrawn_at)
+            (lifecycle, effective_slot_withdrawn_at(&primary))
         };
         if lifecycle.stable_slot_id.is_empty() {
             return Err(crate::key_package::KeyPackagePublishError::unexposed(
@@ -2348,7 +2348,7 @@ where
                             .as_ref()
                             .map(|pending| pending.authored_created_at),
                     )
-                    .chain(lifecycle.slot_withdrawn_at)
+                    .chain(effective_slot_withdrawn_at(&lifecycle))
                     .chain(primary_slot_withdrawn_at)
                     .chain(superseded_through)
                     .max()
@@ -2631,6 +2631,7 @@ where
         lifecycle.authored_event_created_at = Some(artifact.created_at);
         if !withdrawn_with_slot(&lifecycle, artifact.created_at) {
             lifecycle.slot_withdrawn_at = None;
+            lifecycle.slot_withdrawal_pending_at = None;
         }
         self.note_slot_publication_for(ciphersuite, artifact.created_at);
         lifecycle.authored_signed_event = Some(artifact);
@@ -3013,12 +3014,12 @@ where
                         .as_ref()
                         .map(|pending| pending.authored_created_at),
                 )
-                .chain(previous.slot_withdrawn_at)
+                .chain(effective_slot_withdrawn_at(&previous))
                 .fold(now, Timestamp::max);
-            let mut withdrawn = previous.clone();
-            withdrawn.slot_withdrawn_at = Some(created_at);
+            let mut pending = previous.clone();
+            pending.slot_withdrawal_pending_at = Some(created_at);
             self.session
-                .put_key_package_lifecycle_for(ciphersuite, &withdrawn)?;
+                .put_key_package_lifecycle_for(ciphersuite, &pending)?;
             let withdrawal = KeyPackageSlotWithdrawal {
                 account_id: self.session.self_id().clone(),
                 slot_id: previous.stable_slot_id.clone(),
@@ -3032,6 +3033,11 @@ where
                 .await
             {
                 Ok(receipt) if !receipt.accepted.is_empty() => {
+                    let mut confirmed = pending;
+                    confirmed.slot_withdrawn_at = Some(created_at);
+                    confirmed.slot_withdrawal_pending_at = None;
+                    self.session
+                        .put_key_package_lifecycle_for(ciphersuite, &confirmed)?;
                     self.disabled_secondary_withdrawal_retry
                         .remove(&ciphersuite);
                     tracing::info!(
@@ -3098,7 +3104,7 @@ where
                 .authored_event_created_at
                 .into_iter()
                 .chain(pending.map(|pending| pending.authored_created_at))
-                .chain(previous.slot_withdrawn_at)
+                .chain(effective_slot_withdrawn_at(&previous))
                 .fold(now, Timestamp::max);
             let endpoints = self.collect_slot_withdrawal_endpoints(&previous);
             if endpoints.is_empty() {
@@ -3118,6 +3124,7 @@ where
         for (ciphersuite, previous, created_at, endpoints) in work {
             let mut withdrawn = previous.clone();
             withdrawn.slot_withdrawn_at = Some(created_at);
+            withdrawn.slot_withdrawal_pending_at = None;
             self.session
                 .put_key_package_lifecycle_for(ciphersuite, &withdrawn)?;
             let withdrawal = KeyPackageSlotWithdrawal {
@@ -10092,12 +10099,21 @@ fn may_replace_unusable_artifact(lifecycle: &KeyPackageLifecycleState) -> bool {
 /// [`KEY_PACKAGE_REFRESH_MAX_SECS`] after publication. The second bound also
 /// covers a record whose `refresh_at` was scheduled under the earlier 84-day
 /// lifetime.
-/// Whether a publication authored at `created_at` went with the slot's
-/// withdrawal: relays drop every publication in the slot up to that time.
-fn withdrawn_with_slot(lifecycle: &KeyPackageLifecycleState, created_at: Timestamp) -> bool {
+pub(super) fn effective_slot_withdrawn_at(
+    lifecycle: &KeyPackageLifecycleState,
+) -> Option<Timestamp> {
     lifecycle
         .slot_withdrawn_at
-        .is_some_and(|withdrawn_at| created_at <= withdrawn_at)
+        .into_iter()
+        .chain(lifecycle.slot_withdrawal_pending_at)
+        .max()
+}
+
+/// Whether a publication authored at `created_at` went with the slot's
+/// withdrawal (either confirmed or pending intent): relays or newer replacements
+/// must clear that floor.
+fn withdrawn_with_slot(lifecycle: &KeyPackageLifecycleState, created_at: Timestamp) -> bool {
+    effective_slot_withdrawn_at(lifecycle).is_some_and(|withdrawn_at| created_at <= withdrawn_at)
 }
 
 /// When the current KeyPackage's refresh comes due by time alone: its
@@ -10121,7 +10137,7 @@ fn current_key_package_republish_blocker(
     lifecycle: &KeyPackageLifecycleState,
     now: Timestamp,
 ) -> Option<&'static str> {
-    if lifecycle.slot_withdrawn_at.is_some() {
+    if effective_slot_withdrawn_at(lifecycle).is_some() {
         Some("slot_withdrawn")
     } else if lifecycle.current_key_package.is_none() {
         Some("missing_current_key_package")

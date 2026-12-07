@@ -212,21 +212,20 @@ where
         }
         if ciphersuite == DEFAULT_CIPHERSUITE_ID {
             for secondary_cs in self.session.secondary_ciphersuite_ids() {
-                if let Some(mut secondary) = self.session.key_package_lifecycle_for(secondary_cs)?
+                if let Some(secondary) = self.session.key_package_lifecycle_for(secondary_cs)?
                     && (secondary.authored_event_id.is_some()
                         || secondary
                             .pending_replacement
                             .as_ref()
                             .is_some_and(|pending| pending.signed_event.is_some()))
                 {
-                    secondary.slot_withdrawn_at = Some(
-                        secondary
-                            .slot_withdrawn_at
-                            .map_or(now, |previous| previous.max(now)),
-                    );
-                    secondary.refresh_at = Some(now);
-                    self.session
-                        .put_key_package_lifecycle_for(secondary_cs, &secondary)?;
+                    let supersede_at = secondary
+                        .pending_replacement
+                        .as_ref()
+                        .filter(|pending| pending.signed_event.is_some())
+                        .map_or(now, |pending| pending.authored_created_at.max(now));
+                    self.make_refresh_due_for(secondary_cs, now)?;
+                    self.supersede_slot_publications_through_for(secondary_cs, supersede_at)?;
                 }
             }
         }
@@ -327,7 +326,7 @@ where
         ciphersuite: u16,
         lifecycle: &KeyPackageLifecycleState,
     ) -> bool {
-        lifecycle.slot_withdrawn_at.is_some()
+        super::effective_slot_withdrawn_at(lifecycle).is_some()
             || lifecycle
                 .authored_event_created_at
                 .is_some_and(|created_at| {

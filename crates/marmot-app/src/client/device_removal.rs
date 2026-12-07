@@ -350,8 +350,9 @@ impl AppClient {
                 }
             }
         }
-        let mut candidate_suites: BTreeSet<u16> = (0x0002_u16..=0x000B_u16)
-            .chain([0x0020_u16, 0x0021, 0x0022])
+        let mut candidate_suites: BTreeSet<u16> = cgka_traits::KNOWN_SECONDARY_CIPHERSUITE_IDS
+            .iter()
+            .copied()
             .chain(self.runtime.secondary_ciphersuite_ids())
             .collect();
         for (slot_hex, suites) in &self.observed_account_slot_ciphersuites {

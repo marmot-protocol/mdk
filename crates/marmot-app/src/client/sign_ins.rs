@@ -543,7 +543,7 @@ impl AppClient {
                 report.slots.insert(slot_hex.to_owned(), outcome);
                 continue;
             }
-            if slot_kp.ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            let classify_recognized = |report: &mut SignInCheckReport| {
                 let outcome = classify(
                     slot_hex,
                     event_id_hex,
@@ -551,30 +551,25 @@ impl AppClient {
                     roster.as_ref(),
                     &rejected_here,
                 );
-                if outcome == SlotOutcome::Unrecognized {
+                if outcome != SlotOutcome::Unrecognized && slot_kp.fresh {
+                    report.slots.insert(slot_hex.to_owned(), outcome.clone());
+                }
+                outcome
+            };
+            if slot_kp.ciphersuite == DEFAULT_CIPHERSUITE_ID {
+                if classify_recognized(&mut report) == SlotOutcome::Unrecognized {
                     if let Some(bytes) = roster_slot(slot_hex) {
                         unrecognized_primaries.push((bytes, slot_kp));
                     } else {
                         non_canonical_unrecognized.push(slot_kp);
                     }
-                } else if slot_kp.fresh {
-                    report.slots.insert(slot_hex.to_owned(), outcome);
                 }
                 continue;
             }
             let cs = slot_kp.ciphersuite;
             let Some(derived_bytes) = roster_slot(slot_hex) else {
-                let outcome = classify(
-                    slot_hex,
-                    event_id_hex,
-                    &own,
-                    roster.as_ref(),
-                    &rejected_here,
-                );
-                if outcome == SlotOutcome::Unrecognized {
+                if classify_recognized(&mut report) == SlotOutcome::Unrecognized {
                     non_canonical_unrecognized.push(slot_kp);
-                } else if slot_kp.fresh {
-                    report.slots.insert(slot_hex.to_owned(), outcome);
                 }
                 continue;
             };
@@ -676,9 +671,17 @@ impl AppClient {
                 })
                 || rejected_here.contains(slot_hex)
         };
+        let present_primary_slots: BTreeSet<&str> = primaries
+            .iter()
+            .map(|primary| primary.kp.fetched.key_package_id.as_str())
+            .collect();
         let active_listed_primaries: Vec<(DeviceSlotId, String)> = existing_sign_ins
             .iter()
-            .filter(|record| record.answer != SignInAnswer::Rejected)
+            .filter(|record| {
+                record.answer != SignInAnswer::Rejected
+                    && record.ciphersuite == DEFAULT_CIPHERSUITE_ID
+                    && !present_primary_slots.contains(record.slot_id_hex.as_str())
+            })
             .filter_map(|record| {
                 let bytes = roster_slot(&record.slot_id_hex)?;
                 (!known_or_rejected(&record.slot_id_hex, &bytes))
@@ -689,6 +692,7 @@ impl AppClient {
         let mut effective_present_slots = read.current_slots.clone();
         let mut effective_returned_slots = read.returned_slots.clone();
         let mut unrecognized = Vec::new();
+        let mut paired_secondary_slots = Vec::new();
 
         for (sec_bytes, sec_kp) in remaining_secondaries {
             let cs = sec_kp.ciphersuite;
@@ -698,6 +702,7 @@ impl AppClient {
                     && derive_suite_slot(&primary.bytes, cs) == sec_bytes
                     && primary.kp.advertised_ciphersuites.contains(&cs)
             }) {
+                paired_secondary_slots.push(sec_slot_hex.clone());
                 report
                     .slots
                     .insert(sec_slot_hex, SlotOutcome::PairedSecondary);
@@ -713,6 +718,7 @@ impl AppClient {
                 .iter()
                 .find(|(bytes, _)| *bytes != sec_bytes && derive_suite_slot(bytes, cs) == sec_bytes)
             {
+                paired_secondary_slots.push(sec_slot_hex.clone());
                 report
                     .slots
                     .insert(sec_slot_hex, SlotOutcome::PairedSecondary);
@@ -727,6 +733,7 @@ impl AppClient {
                     published_at: sec_kp.fetched.created_at,
                     key_package_event_id_hex: sec_kp.fetched.key_package_event_id,
                     key_package_ref_hex: sec_kp.fetched.key_package_ref_hex,
+                    ciphersuite: cs,
                 });
                 report.slots.insert(sec_slot_hex, SlotOutcome::Unrecognized);
             }
@@ -745,6 +752,7 @@ impl AppClient {
                     published_at: fetched.created_at.max(primary.paired_max_created_at),
                     key_package_event_id_hex: fetched.key_package_event_id,
                     key_package_ref_hex: fetched.key_package_ref_hex,
+                    ciphersuite: primary.kp.ciphersuite,
                 });
                 report.slots.insert(slot_hex, SlotOutcome::Unrecognized);
             }
@@ -759,11 +767,15 @@ impl AppClient {
                     published_at: fetched.created_at,
                     key_package_event_id_hex: fetched.key_package_event_id,
                     key_package_ref_hex: fetched.key_package_ref_hex,
+                    ciphersuite: slot_kp.ciphersuite,
                 });
                 report.slots.insert(slot_hex, SlotOutcome::Unrecognized);
             }
         }
 
+        if storage.dismiss_paired_secondary_sign_ins(&paired_secondary_slots)? {
+            self.unrecognized_sign_ins_changed = true;
+        }
         if storage.record_sign_in_check(&SignInCheck {
             unrecognized: &unrecognized,
             present_slots: &effective_present_slots,
@@ -1052,10 +1064,9 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let records = storage.sign_ins()?;
         let rejected_here = rejected_slots_here(&records);
-        let supported_secondary = self.runtime.secondary_ciphersuite_ids();
-        let mut suppressed_secondary = BTreeSet::new();
-        for state in own.secondary.values() {
-            suppressed_secondary.insert(state.slot.clone());
+        let mut suppressed_secondary: BTreeSet<(u16, String)> = BTreeSet::new();
+        for (&cs, state) in &own.secondary {
+            suppressed_secondary.insert((cs, state.slot.clone()));
         }
         let mut roster_rejected_bases = BTreeSet::new();
         if let Some((group_id, roster)) = trusted.as_ref() {
@@ -1066,7 +1077,8 @@ impl AppClient {
                 {
                     for cs in suites {
                         if cs != DEFAULT_CIPHERSUITE_ID {
-                            suppressed_secondary.insert(hex::encode(derive_suite_slot(slot, cs)));
+                            suppressed_secondary
+                                .insert((cs, hex::encode(derive_suite_slot(slot, cs))));
                         }
                     }
                 }
@@ -1079,57 +1091,23 @@ impl AppClient {
                 local_rejected_bases.insert(slot);
             }
         }
-        let listed_primary_bases: Vec<(DeviceSlotId, String)> = records
-            .iter()
-            .filter(|record| {
-                record.answer != SignInAnswer::Rejected && !exceptions.contains(&record.slot_id_hex)
-            })
-            .filter_map(|record| {
-                let bytes = roster_slot(&record.slot_id_hex)?;
-                if own_slot.as_deref() == Some(record.slot_id_hex.as_str())
-                    || roster.is_some_and(|r| {
-                        r.devices.contains_key(&bytes) || r.rejected_slots.contains_key(&bytes)
-                    })
-                    || rejected_here.contains(&record.slot_id_hex)
-                {
-                    return None;
-                }
-                Some((bytes, record.slot_id_hex.clone()))
-            })
-            .collect();
-        let known_observed_suites: BTreeSet<u16> = supported_secondary
-            .iter()
-            .copied()
-            .chain(
-                self.observed_account_slot_ciphersuites
-                    .values()
-                    .flatten()
-                    .copied()
-                    .filter(|cs| *cs != DEFAULT_CIPHERSUITE_ID),
-            )
-            .collect();
         let is_suppressed_secondary = |record: &SignInRecord| {
-            if suppressed_secondary.contains(&record.slot_id_hex) {
+            // Decoded `0x0001` KeyPackages are never secondary slots, even if
+            // placed at `derive_suite_slot(base, cs)`.
+            if record.ciphersuite == DEFAULT_CIPHERSUITE_ID {
+                return false;
+            }
+            let cs = record.ciphersuite;
+            if suppressed_secondary.contains(&(cs, record.slot_id_hex.clone())) {
                 return true;
             }
             let Some(derived) = roster_slot(&record.slot_id_hex) else {
                 return false;
             };
-            for &cs in &known_observed_suites {
-                if roster_rejected_bases
-                    .iter()
-                    .chain(local_rejected_bases.iter())
-                    .any(|base| derive_suite_slot(base, cs) == derived)
-                {
-                    return true;
-                }
-                if listed_primary_bases.iter().any(|(base, base_hex)| {
-                    base_hex != &record.slot_id_hex && derive_suite_slot(base, cs) == derived
-                }) {
-                    return true;
-                }
-            }
-            false
+            roster_rejected_bases
+                .iter()
+                .chain(local_rejected_bases.iter())
+                .any(|base| derive_suite_slot(base, cs) == derived)
         };
         let prior = trusted
             .as_ref()
@@ -1999,6 +1977,7 @@ mod tests {
             answer,
             answered_at: (answer != SignInAnswer::Unanswered).then_some(3),
             roster_pending: answer == SignInAnswer::Rejected,
+            ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
         }
     }
 

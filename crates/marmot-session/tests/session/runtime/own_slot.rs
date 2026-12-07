@@ -10,6 +10,7 @@
 struct DeletingKeyPackages {
     publications: RecordingKeyPackages,
     deletions: Arc<Mutex<Vec<KeyPackageEventDeletion>>>,
+    slot_withdrawals: Arc<Mutex<Vec<KeyPackageSlotWithdrawal>>>,
     /// Endpoints answer the deletion without accepting it.
     refuse: Arc<std::sync::atomic::AtomicBool>,
     /// Deletion fails with an externally exposed error.
@@ -19,6 +20,11 @@ struct DeletingKeyPackages {
 impl DeletingKeyPackages {
     fn deletions(&self) -> Vec<KeyPackageEventDeletion> {
         self.deletions.lock().unwrap().clone()
+    }
+
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    fn slot_withdrawals(&self) -> Vec<KeyPackageSlotWithdrawal> {
+        self.slot_withdrawals.lock().unwrap().clone()
     }
 }
 
@@ -52,6 +58,7 @@ impl KeyPackagePublisher for DeletingKeyPackages {
         &self,
         withdrawal: &KeyPackageSlotWithdrawal,
     ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
+        self.slot_withdrawals.lock().unwrap().push(withdrawal.clone());
         Ok(KeyPackagePublishReceipt {
             accepted: withdrawal.endpoints.clone(),
             failed: Vec::new(),
@@ -540,10 +547,8 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
         .key_package_maintenance_status_for(PQ_ID)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        secondary_flagged.slot_withdrawn_at,
-        Some(Timestamp(now + DAY + 10))
-    );
+    assert_eq!(secondary_flagged.slot_withdrawn_at, None);
+    assert_eq!(secondary_flagged.slot_withdrawal_pending_at, None);
     assert_eq!(
         secondary_flagged.refresh_at,
         Some(Timestamp(now + DAY + 10))
@@ -568,4 +573,67 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
     );
     assert!(secondary_after.authored_event_created_at.unwrap().0 > now + DAY + 10);
     assert_eq!(publisher.publications.publications().len(), 4);
+
+    // If the secondary suite is disabled after primary refill flags it (before
+    // the cascaded republish completes), the unwithdrawn old secondary slot must
+    // still be withdrawn on restart rather than masquerading as already withdrawn.
+    let db_disable = dir.path().join("alice_disable_after_refill.sqlite");
+    let pub_disable = DeletingKeyPackages::default();
+    let wall2 = Arc::new(TestWallClock::new(now));
+    let mut rt_disable = slot_runtime(
+        AccountDeviceSession::open(
+            mock_session_config(&db_disable, &key, b"alice", Arc::new(MockSealer))
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+        )
+        .unwrap(),
+        pub_disable.clone(),
+        &wall2,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    rt_disable.run_due_maintenance().await.unwrap();
+    let expected_pq_slot = rt_disable
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap()
+        .stable_slot_id;
+    wall2.set(now + DAY + 10);
+    assert!(
+        rt_disable
+            .refill_emptied_slot_for(
+                DEFAULT_CIPHERSUITE_ID,
+                &[TransportEndpoint(KEY_ENDPOINT.into())],
+            )
+            .unwrap()
+    );
+    drop(rt_disable);
+
+    let mut rt_disabled = slot_runtime(
+        AccountDeviceSession::open(mock_session_config(
+            &db_disable,
+            &key,
+            b"alice",
+            Arc::new(MockSealer),
+        ))
+        .unwrap(),
+        pub_disable.clone(),
+        &wall2,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    rt_disabled.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        pub_disabled_slots(&pub_disable),
+        vec![expected_pq_slot],
+        "disabling the secondary suite after a primary refill must still withdraw it"
+    );
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn pub_disabled_slots(publisher: &DeletingKeyPackages) -> Vec<String> {
+    publisher
+        .slot_withdrawals()
+        .into_iter()
+        .map(|w| w.slot_id)
+        .collect()
 }

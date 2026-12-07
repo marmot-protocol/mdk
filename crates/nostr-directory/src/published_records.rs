@@ -1457,8 +1457,8 @@ pub struct AccountKeyPackageSlots {
     /// account read's publications that are not among `own_secondary_slots`
     /// (`features/device-group.md`, "A KeyPackage the device did not make").
     pub observed_own_derived_slots: BTreeMap<String, Vec<SlotPublication>>,
-    /// Ciphersuites observed per returned `d` slot (from decoded KeyPackages
-    /// and signed event `mls_ciphersuite` tags).
+    /// Ciphersuites observed per returned `d` slot from decoded, validated
+    /// KeyPackages.
     pub observed_slot_ciphersuites: BTreeMap<String, BTreeSet<u16>>,
 }
 
@@ -1632,14 +1632,6 @@ pub fn account_key_package_slots_from_records_with_secondary(
     }) {
         if let Some(slot) = record.event.tag_value("d").filter(|slot| !slot.is_empty()) {
             returned_slots.insert(slot.to_owned());
-            if let Some(tag_cs) = event_mls_ciphersuite_tag(&record.event)
-                && record.event.to_verified_nostr_event().is_ok()
-            {
-                observed_slot_ciphersuites
-                    .entry(slot.to_owned())
-                    .or_default()
-                    .insert(tag_cs);
-            }
         }
     }
 

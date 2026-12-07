@@ -2822,6 +2822,7 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
         pending_replacement: None,
         unusable_artifact_replaced_by: None,
         slot_withdrawn_at: None,
+        slot_withdrawal_pending_at: None,
     };
 
     lifecycle_fault.arm(1);

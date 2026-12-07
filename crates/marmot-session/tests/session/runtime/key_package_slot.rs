@@ -2612,3 +2612,195 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
         DEFAULT_CIPHERSUITE_ID
     );
 }
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test]
+async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces_republish_if_reenabled() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    use tokio::sync::Notify;
+
+    const PQ_ID: u16 = 0x0020;
+
+    #[derive(Clone, Default)]
+    struct InterruptibleWithdrawalPublisher {
+        inner: RecordingKeyPackages,
+        withdrawals: Arc<Mutex<Vec<KeyPackageSlotWithdrawal>>>,
+        hang: Arc<AtomicBool>,
+        started: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl KeyPackagePublisher for InterruptibleWithdrawalPublisher {
+        fn legacy_slot_id(
+            &self,
+            account_id: &MemberId,
+        ) -> Result<Option<String>, KeyPackagePublishError> {
+            self.inner.legacy_slot_id(account_id)
+        }
+
+        async fn prepare_key_package(
+            &self,
+            publication: KeyPackagePublication,
+        ) -> Result<cgka_traits::SignedPublicationArtifact, KeyPackagePublishError> {
+            self.inner.prepare_key_package(publication).await
+        }
+
+        async fn publish_prepared_key_package(
+            &self,
+            publication: &KeyPackagePublication,
+            artifact: &cgka_traits::SignedPublicationArtifact,
+        ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
+            self.inner
+                .publish_prepared_key_package(publication, artifact)
+                .await
+        }
+
+        async fn withdraw_key_package_slot(
+            &self,
+            withdrawal: &KeyPackageSlotWithdrawal,
+        ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
+            self.withdrawals.lock().unwrap().push(withdrawal.clone());
+            self.started.notify_one();
+            if self.hang.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            Ok(KeyPackagePublishReceipt {
+                accepted: withdrawal.endpoints.clone(),
+                failed: Vec::new(),
+            })
+        }
+    }
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("pq interrupted disabled withdrawal").unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+
+    let open_session = |db: &std::path::Path, suites: &[u16]| {
+        let mut cfg = mock_session_config(db, &key, b"alice", Arc::new(MockSealer));
+        if !suites.is_empty() {
+            cfg = cfg.supported_ciphersuites(suites.iter().copied());
+        }
+        AccountDeviceSession::open(cfg).unwrap()
+    };
+
+    // Part 1: Interrupted disabled withdrawal persists pending intent without setting
+    // confirmed `slot_withdrawn_at`, so restarting still disabled retries withdrawal.
+    let db_retry = dir.path().join("retry.sqlite");
+    let pub_retry = InterruptibleWithdrawalPublisher::default();
+    let mut enabled = slot_runtime(
+        open_session(&db_retry, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+        pub_retry.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    enabled.run_due_maintenance().await.unwrap();
+    assert_eq!(pub_retry.inner.publications().len(), 2);
+    drop(enabled);
+
+    wall.set(now + 100);
+    pub_retry.hang.store(true, Ordering::Release);
+    let mut disabled = slot_runtime(
+        open_session(&db_retry, &[]),
+        pub_retry.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    tokio::select! {
+        biased;
+        res = disabled.run_due_maintenance() => panic!("expected hang during withdrawal, got {res:?}"),
+        _ = pub_retry.started.notified() => {}
+    }
+    drop(disabled);
+    assert_eq!(pub_retry.withdrawals.lock().unwrap().len(), 1);
+
+    pub_retry.hang.store(false, Ordering::Release);
+    wall.set(now + 120);
+    let mut restarted_disabled = slot_runtime(
+        open_session(&db_retry, &[]),
+        pub_retry.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    let pq_before_retry = restarted_disabled
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap();
+    assert!(pq_before_retry.slot_withdrawn_at.is_none());
+    assert!(pq_before_retry.slot_withdrawal_pending_at.is_some());
+    assert!(restarted_disabled.maintenance_due(&[]).unwrap().retry_while_owed);
+
+    restarted_disabled.run_due_maintenance().await.unwrap();
+    assert_eq!(pub_retry.withdrawals.lock().unwrap().len(), 2);
+    let pq_after_retry = restarted_disabled
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap();
+    assert!(pq_after_retry.slot_withdrawn_at.is_some());
+    assert!(pq_after_retry.slot_withdrawal_pending_at.is_none());
+    drop(restarted_disabled);
+
+    // Part 2: If re-enabled after an interrupted withdrawal, `slot_withdrawal_pending_at`
+    // still forces a fresh KeyPackage strictly newer than the pending floor.
+    let db_reenable = dir.path().join("reenable.sqlite");
+    let pub_reenable = InterruptibleWithdrawalPublisher::default();
+    wall.set(now);
+    let mut enabled2 = slot_runtime(
+        open_session(&db_reenable, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+        pub_reenable.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    enabled2.run_due_maintenance().await.unwrap();
+    drop(enabled2);
+
+    wall.set(now + 100);
+    pub_reenable.hang.store(true, Ordering::Release);
+    let mut disabled2 = slot_runtime(
+        open_session(&db_reenable, &[]),
+        pub_reenable.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    tokio::select! {
+        biased;
+        res = disabled2.run_due_maintenance() => panic!("expected hang during withdrawal, got {res:?}"),
+        _ = pub_reenable.started.notified() => {}
+    }
+    drop(disabled2);
+
+    pub_reenable.hang.store(false, Ordering::Release);
+    wall.set(now + 105);
+    let mut reenabled = slot_runtime(
+        open_session(&db_reenable, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+        pub_reenable.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    let pending_at = reenabled
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap()
+        .slot_withdrawal_pending_at
+        .expect("interrupted withdrawal must leave pending floor when re-enabling");
+    assert!(
+        reenabled
+            .key_package_network_maintenance_due_for(PQ_ID)
+            .unwrap()
+    );
+    reenabled.run_due_maintenance().await.unwrap();
+    let pq_reenabled = reenabled
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap();
+    assert!(pq_reenabled.authored_event_created_at.unwrap() > pending_at);
+    assert!(pq_reenabled.slot_withdrawn_at.is_none());
+    assert!(pq_reenabled.slot_withdrawal_pending_at.is_none());
+}

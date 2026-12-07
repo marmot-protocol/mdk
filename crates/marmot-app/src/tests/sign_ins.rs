@@ -2840,4 +2840,174 @@ mod pq_sign_ins {
         );
         assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hostile_0x0001_key_package_in_derived_slot_with_forged_tag_stays_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let alice_id = home.create_account("alice").unwrap().account_id_hex;
+        let keys = home.load_signing_keys("alice").unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = sign_in_app_with_suites(&dir, relay.clone(), &[]);
+        remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
+        let mut phone = app.client("alice").await.unwrap();
+        published_key_package(&mut phone, &relay).await;
+        phone.check_sign_ins().await.unwrap();
+
+        let account = Account {
+            _dirs: vec![dir],
+            alice_id: alice_id.clone(),
+            keys: keys.clone(),
+            relay: relay.clone(),
+            apps: vec![app],
+        };
+
+        let rejected_base: DeviceSlotId = [0x61; 32];
+        let rejected_base_hex = hex::encode(rejected_base);
+        let hostile_rejected_slot = hex::encode(derive_suite_slot(&rejected_base, PQ_ID));
+        let listed_base_a: DeviceSlotId = [0x62; 32];
+        let listed_base_a_hex = hex::encode(listed_base_a);
+        let hostile_listed_slot = hex::encode(derive_suite_slot(&listed_base_a, PQ_ID));
+        let listed_base_b: DeviceSlotId = [0x63; 32];
+        let listed_base_b_hex = hex::encode(listed_base_b);
+        let unadvertised_sec_slot = hex::encode(derive_suite_slot(&listed_base_b, PQ_ID));
+        let now = unix_now_seconds();
+
+        // Establish and reject `rejected_base`.
+        publish_custom_key_package(
+            &account,
+            DEFAULT_CIPHERSUITE,
+            &[DEFAULT_CIPHERSUITE],
+            &rejected_base_hex,
+            now,
+        );
+        phone.check_sign_ins().await.unwrap();
+        phone
+            .answer_sign_in(&rejected_base_hex, SignInResponse::Reject)
+            .await
+            .unwrap();
+
+        // Publish a signed event on an unrelated slot carrying a forged `mls_ciphersuite=0x0020`
+        // tag, plus valid `0x0001` KeyPackages inside `derive_suite_slot(rejected_base, 0x0020)`
+        // and `derive_suite_slot(listed_base_a, 0x0020)`.
+        let forged_tag_event = EventBuilder::new(Kind::from(30443), "AQID")
+            .tags([
+                Tag::custom("d", ["dd".repeat(32)]),
+                Tag::custom("mls_protocol_version", ["1.0"]),
+                Tag::custom("mls_ciphersuite", ["0x0020"]),
+            ])
+            .custom_created_at(Timestamp::from(now))
+            .finalize(&keys)
+            .unwrap();
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .push(NostrTransportEvent::from_nostr_event(&forged_tag_event).unwrap());
+
+        publish_custom_key_package(
+            &account,
+            DEFAULT_CIPHERSUITE,
+            &[DEFAULT_CIPHERSUITE],
+            &hostile_rejected_slot,
+            now + 1,
+        );
+        publish_custom_key_package(
+            &account,
+            DEFAULT_CIPHERSUITE,
+            &[DEFAULT_CIPHERSUITE],
+            &listed_base_a_hex,
+            now + 1,
+        );
+        publish_custom_key_package(
+            &account,
+            DEFAULT_CIPHERSUITE,
+            &[DEFAULT_CIPHERSUITE],
+            &hostile_listed_slot,
+            now + 1,
+        );
+
+        // Publish a valid `0x0001` primary (`listed_base_b`) that does NOT advertise `0x0020`,
+        // alongside a valid `0x0020` KeyPackage at its derived slot. Must remain `Unrecognized`
+        // (not absorbed into `PairedSecondary`) across two consecutive checks.
+        publish_custom_key_package(
+            &account,
+            DEFAULT_CIPHERSUITE,
+            &[DEFAULT_CIPHERSUITE],
+            &listed_base_b_hex,
+            now + 1,
+        );
+        publish_custom_key_package(
+            &account,
+            PQ_SUITE,
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &unadvertised_sec_slot,
+            now + 1,
+        );
+
+        for pass in [1, 2] {
+            let report = phone.check_sign_ins().await.unwrap();
+            assert_eq!(
+                report.slots.get(&hostile_rejected_slot),
+                Some(&SlotOutcome::Unrecognized),
+                "pass {pass}: hostile 0x0001 KP at derived slot of rejected base must be Unrecognized"
+            );
+            assert_eq!(
+                report.slots.get(&hostile_listed_slot),
+                Some(&SlotOutcome::Unrecognized),
+                "pass {pass}: hostile 0x0001 KP at derived slot of listed base must be Unrecognized"
+            );
+            assert_eq!(
+                report.slots.get(&unadvertised_sec_slot),
+                Some(&SlotOutcome::Unrecognized),
+                "pass {pass}: 0x0020 KP whose present primary omits 0x0020 must stay Unrecognized"
+            );
+            let listed_slots: BTreeSet<String> = phone
+                .unrecognized_sign_ins()
+                .unwrap()
+                .into_iter()
+                .map(|row| row.slot_id_hex)
+                .collect();
+            for expected in [
+                &hostile_rejected_slot,
+                &listed_base_a_hex,
+                &hostile_listed_slot,
+                &listed_base_b_hex,
+                &unadvertised_sec_slot,
+            ] {
+                assert!(
+                    listed_slots.contains(expected),
+                    "pass {pass}: expected {expected} in {listed_slots:?}"
+                );
+            }
+        }
+
+        // Reopen with PQ enabled too: stored `0x0001` rows in derived slots must stay listed.
+        drop(phone);
+        let pq_app = sign_in_app_with_suites(
+            &account._dirs[0],
+            relay.clone(),
+            &[DEFAULT_CIPHERSUITE_ID, PQ_ID],
+        );
+        remember_test_member_inbox(&pq_app, &alice_id, "wss://relay.example");
+        let mut phone_reopened = pq_app.client("alice").await.unwrap();
+        let persisted_slots: BTreeSet<String> = phone_reopened
+            .unrecognized_sign_ins()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.slot_id_hex)
+            .collect();
+        for expected in [
+            &hostile_rejected_slot,
+            &listed_base_a_hex,
+            &hostile_listed_slot,
+            &listed_base_b_hex,
+            &unadvertised_sec_slot,
+        ] {
+            assert!(
+                persisted_slots.contains(expected),
+                "reopened: expected {expected} in {persisted_slots:?}"
+            );
+        }
+    }
 }
