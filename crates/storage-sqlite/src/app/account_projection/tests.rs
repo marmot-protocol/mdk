@@ -2492,7 +2492,7 @@ fn app_messages_kinds_filter_restricts_to_listed_kinds() {
 #[test]
 fn notice_shared_file_revision() {
     use std::ffi::OsString;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
     use std::os::unix::ffi::OsStringExt;
 
     let root = tempfile::tempdir().unwrap();
@@ -2502,11 +2502,13 @@ fn notice_shared_file_revision() {
         .app_storage();
     other.notification_policy_snapshot("other", "bb").unwrap();
     let other_revision = other.notification_revision();
-    for name in [
+    let names = [
         OsString::from("account.sqlite"),
-        #[cfg(unix)]
+        // Apple filesystems (APFS/HFS+) reject non-UTF-8 filenames with EILSEQ.
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
         OsString::from_vec(b"account-\xff.sqlite".to_vec()),
-    ] {
+    ];
+    for name in names {
         let cached = SqliteAccountStorage::open_encrypted(root.path().join(&name), &key).unwrap();
         let app = cached.app_storage();
         app.notification_policy_snapshot("alice", "aa").unwrap();
