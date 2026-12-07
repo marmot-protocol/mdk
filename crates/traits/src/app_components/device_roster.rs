@@ -74,10 +74,10 @@ pub type DeviceRenameId = [u8; 16];
 pub const DEVICE_ROSTER_TEXT_MAX_LEN: usize = 64;
 /// Largest `KeyPackageRef`, in bytes. Marmot's ciphersuite makes it 32.
 pub const DEVICE_ROSTER_KEY_PACKAGE_REF_MAX_LEN: usize = 64;
-/// Largest tag signature public key, in bytes.
-pub const DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN: usize = 255;
+/// Largest tag signature public key, in bytes. Covers classical and PQ keys.
+pub const DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN: usize = 8192;
 /// Largest reserved stage 4 key value, in bytes.
-pub const DEVICE_ROSTER_RESERVED_KEY_MAX_LEN: usize = 255;
+pub const DEVICE_ROSTER_RESERVED_KEY_MAX_LEN: usize = 8192;
 
 /// The whole roster. Maps keep entries sorted and unique by key, which is
 /// the canonical order on the wire.
@@ -1118,7 +1118,10 @@ mod tests {
                 .unwrap_err()
                 .contains("one tag signature key")
         );
-        for bad_key in [Vec::new(), vec![0x0c; 256]] {
+        for bad_key in [
+            Vec::new(),
+            vec![0x0c; DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN + 1],
+        ] {
             let roster = DeviceRosterV1 {
                 devices: [(slot(1), signing(bad_key.clone()))].into_iter().collect(),
                 ..DeviceRosterV1::default()
@@ -1377,5 +1380,157 @@ mod tests {
             parse_canonical_slot_id(&format!("{}zz", &lower[..62])),
             None
         );
+    }
+
+    #[test]
+    fn widened_key_bounds_accept_pq_and_max_and_reject_over_8192() {
+        // ML-DSA-44 (1,312 B) and ML-DSA-87 (2,592 B) signature keys, plus
+        // exact 8,192 B boundary across devices, rejected slots, account entry,
+        // and updates.
+        for key_len in [1_usize, 32, 255, 1312, 2592, 8192] {
+            let roster = DeviceRosterV1 {
+                leaf_tag_key: Zeroizing::new([0x33; 32]),
+                devices: [(
+                    slot(1),
+                    DeviceEntryV1 {
+                        tag_signature_key: Some(vec![0x1a; key_len]),
+                        history_key: Some(vec![0x2b; key_len]),
+                        ..device("PQ")
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                rejected_slots: [(
+                    slot(2),
+                    RejectedSlotV1 {
+                        reason: RejectedSlotReasonV1::Removed,
+                        rejected_at: 100,
+                        tag_signature_key: Some(vec![0x3c; key_len]),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                account: AccountEntryV1 {
+                    backup_writer: Some(slot(1)),
+                    recovery_public_key: Some(vec![0x4d; key_len]),
+                },
+            };
+            let encoded = encode_device_roster_v1(&roster).unwrap();
+            assert_eq!(decode_device_roster_v1(&encoded).unwrap(), roster);
+
+            let update = DeviceRosterUpdateV1::new(vec![
+                DeviceRosterOperationV1::SetDevice(
+                    slot(1),
+                    DeviceEntryV1 {
+                        tag_signature_key: Some(vec![0x1a; key_len]),
+                        history_key: Some(vec![0x2b; key_len]),
+                        ..device("PQ")
+                    },
+                ),
+                DeviceRosterOperationV1::SetRejectedSlot(
+                    slot(2),
+                    RejectedSlotV1 {
+                        reason: RejectedSlotReasonV1::Removed,
+                        rejected_at: 100,
+                        tag_signature_key: Some(vec![0x3c; key_len]),
+                    },
+                ),
+                DeviceRosterOperationV1::SetAccount(AccountEntryV1 {
+                    backup_writer: Some(slot(1)),
+                    recovery_public_key: Some(vec![0x4d; key_len]),
+                }),
+            ])
+            .unwrap();
+            let update_bytes = encode_device_roster_update_v1(&update).unwrap();
+            assert_eq!(
+                decode_device_roster_update_v1(&update_bytes).unwrap(),
+                update
+            );
+        }
+
+        // Encode-side and raw-wire decode-side rejection at 8,193 bytes.
+        let over_limit = vec![0x5e; 8193];
+        let base_device = encode_device_roster_v1(&DeviceRosterV1 {
+            devices: [(
+                slot(1),
+                DeviceEntryV1 {
+                    tag_signature_key: Some(vec![0x5e; 8192]),
+                    ..device("PQ")
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..DeviceRosterV1::default()
+        })
+        .unwrap();
+        // Patch the 2-byte QUIC varint for tag_signature_key (8192 -> 8193) and
+        // grow devices<V> by 1 byte on raw wire to exercise decode-time bounds.
+        let max_prefix = [0x60, 0x00]; // 0x4000 | 8192
+        let key_varint_pos = base_device
+            .windows(2)
+            .rposition(|w| w == max_prefix)
+            .expect("8192 QUIC varint prefix present");
+        let mut raw_oversized_device = Vec::with_capacity(base_device.len() + 1);
+        let (orig_devices_len, devices_varint_len) =
+            super::super::codec::decode_quic_varint(&base_device[32..]).unwrap();
+        raw_oversized_device.extend_from_slice(&base_device[..32]);
+        super::super::codec::encode_quic_varint(orig_devices_len + 1, &mut raw_oversized_device)
+            .unwrap();
+        raw_oversized_device
+            .extend_from_slice(&base_device[32 + devices_varint_len..key_varint_pos]);
+        raw_oversized_device.extend_from_slice(&[0x60, 0x01]); // 8193
+        raw_oversized_device.extend_from_slice(&over_limit);
+        // Trailing bytes after tag_signature_key: history_key=0, rejected_slots=0, account=0,0
+        raw_oversized_device.extend_from_slice(&base_device[key_varint_pos + 2 + 8192..]);
+        assert!(decode_device_roster_v1(&raw_oversized_device).is_err());
+
+        for bad_roster in [
+            DeviceRosterV1 {
+                devices: [(
+                    slot(1),
+                    DeviceEntryV1 {
+                        tag_signature_key: Some(over_limit.clone()),
+                        ..device("PQ")
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..DeviceRosterV1::default()
+            },
+            DeviceRosterV1 {
+                devices: [(
+                    slot(1),
+                    DeviceEntryV1 {
+                        history_key: Some(over_limit.clone()),
+                        ..device("PQ")
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..DeviceRosterV1::default()
+            },
+            DeviceRosterV1 {
+                rejected_slots: [(
+                    slot(2),
+                    RejectedSlotV1 {
+                        reason: RejectedSlotReasonV1::Removed,
+                        rejected_at: 100,
+                        tag_signature_key: Some(over_limit.clone()),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..DeviceRosterV1::default()
+            },
+            DeviceRosterV1 {
+                account: AccountEntryV1 {
+                    backup_writer: None,
+                    recovery_public_key: Some(over_limit),
+                },
+                ..DeviceRosterV1::default()
+            },
+        ] {
+            assert!(encode_device_roster_v1(&bad_roster).is_err());
+        }
     }
 }

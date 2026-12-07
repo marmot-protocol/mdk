@@ -716,10 +716,6 @@ impl<S: StorageProvider> EngineBuilder<S> {
 
     /// Select the primary/default ciphersuite used when callers omit an
     /// explicit suite. Always included in [`Self::supported_ciphersuites`].
-    ///
-    /// Note: `device-roster-v1` / `device-tag-v1` device groups (`own_signature_key`)
-    /// require an Ed25519 primary suite (such as [`DEFAULT_CIPHERSUITE`]) until
-    /// `#3975` extends device tags beyond 255-byte roster keys.
     pub fn ciphersuite(mut self, cs: Ciphersuite) -> Self {
         self.ciphersuite = cs;
         self
@@ -861,12 +857,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
         }
         let crypto = new_crypto();
         for &suite in &supported_ciphersuites {
-            if !crate::provider::engine_supports_ciphersuite(&crypto, suite) {
-                return Err(EngineError::UnsupportedCiphersuite {
-                    got: u16::from(suite),
-                    required: u16::from(DEFAULT_CIPHERSUITE),
-                });
-            }
+            validate_configured_ciphersuite_with_crypto(&crypto, suite)?;
         }
         // Normal builds keep the MLS past-epoch window pinned to the v1
         // app-message horizon. Only explicit test harness builds may shrink it
@@ -1039,6 +1030,32 @@ impl<S: StorageProvider> EngineBuilder<S> {
             foreground_deferred_peel_budget_ms:
                 crate::message_processor::FOREGROUND_DEFERRED_PEEL_BUDGET_MS,
             foreground_deferred_peel_rows: crate::message_processor::MAX_FOREGROUND_DEFERRED_ROWS,
+        })
+    }
+}
+
+/// Validate a caller-supplied ciphersuite id against the build's crypto
+/// provider and feature gate before opening engine storage.
+pub fn validate_configured_ciphersuite(ciphersuite_id: u16) -> Result<Ciphersuite, EngineError> {
+    let suite =
+        Ciphersuite::try_from(ciphersuite_id).map_err(|_| EngineError::UnsupportedCiphersuite {
+            got: ciphersuite_id,
+            required: u16::from(DEFAULT_CIPHERSUITE),
+        })?;
+    validate_configured_ciphersuite_with_crypto(&new_crypto(), suite)?;
+    Ok(suite)
+}
+
+fn validate_configured_ciphersuite_with_crypto(
+    crypto: &crate::provider::EngineCrypto,
+    suite: Ciphersuite,
+) -> Result<(), EngineError> {
+    if crate::provider::engine_supports_ciphersuite(crypto, suite) {
+        Ok(())
+    } else {
+        Err(EngineError::UnsupportedCiphersuite {
+            got: u16::from(suite),
+            required: u16::from(DEFAULT_CIPHERSUITE),
         })
     }
 }
@@ -2389,6 +2406,28 @@ impl<S: StorageProvider> Engine<S> {
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
         let ciphersuite = self.ciphersuite;
+        self.create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            req,
+            group_id,
+            ciphersuite,
+            roster_update,
+            welcome_deliver_until,
+            context,
+        )
+    }
+
+    /// [`Self::create_group_with_chosen_id_and_audit_context`] under an
+    /// explicit supported `ciphersuite` (used when founding a device group
+    /// matching a newly linked KeyPackage's ciphersuite).
+    pub fn create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+        &mut self,
+        req: CreateGroupRequest,
+        group_id: GroupId,
+        ciphersuite: Ciphersuite,
+        roster_update: Option<Vec<u8>>,
+        welcome_deliver_until: Timestamp,
+        context: Option<AuditEventContext>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
         let chosen = crate::group_lifecycle::ChosenGroup {
             group_id,
             roster_update,
@@ -6022,6 +6061,39 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
+    /// Resolve the signature scheme of the named trusted device group outside any
+    /// `with_live_mls_group` / `with_retained_anchor_group` borrow or savepoint.
+    ///
+    /// Returns `None` when `self.device_tag_group` equals `inspected_group_id`
+    /// (the caller's `tag_signature_scheme_for_group` reads `mls_group.ciphersuite()`
+    /// directly without a nested cache take) or when the named trusted device
+    /// group is quarantined or not live, so device-tag reads in other chats fail
+    /// closed (`Unclaimed` / empty) until the device group is live again.
+    pub(crate) fn device_tag_group_signature_scheme(
+        &self,
+        inspected_group_id: &GroupId,
+    ) -> Option<openmls_traits::types::SignatureScheme> {
+        match self.device_tag_group.as_ref() {
+            Some(dg) if dg == inspected_group_id => None,
+            Some(dg) => self
+                .group_ciphersuite(dg)
+                .ok()
+                .map(|cs| cs.signature_algorithm()),
+            None => Some(self.ciphersuite.signature_algorithm()),
+        }
+    }
+
+    pub(crate) fn tag_signature_scheme_for_group(
+        mls_group: &openmls::group::MlsGroup,
+        named_device_group_scheme: Option<openmls_traits::types::SignatureScheme>,
+    ) -> Option<openmls_traits::types::SignatureScheme> {
+        if crate::app_components::group_requires_device_roster(mls_group).unwrap_or(false) {
+            Some(mls_group.ciphersuite().signature_algorithm())
+        } else {
+            named_device_group_scheme
+        }
+    }
+
     /// Which roster slot the leaf at `leaf_index` belongs to, read from its
     /// device tag against `roster`, the device group's current roster
     /// (device-tag-v1.md, "Reading tags").
@@ -6029,7 +6101,10 @@ impl<S: StorageProvider> Engine<S> {
     /// `None` when `epoch` is not the group's current epoch or no leaf sits
     /// at that index, so a caller holding an older event never reads a leaf
     /// that has since changed hands. A leaf of another account reads as
-    /// unclaimed: tags are read only on the reader's own account's leaves.
+    /// unclaimed: tags are read only on the reader's own account's leaves. When
+    /// reading tags in another chat while the named trusted device group is
+    /// quarantined or not live, leaves also read as unclaimed until it is live
+    /// again.
     pub fn member_device_tag_claim(
         &self,
         group_id: &GroupId,
@@ -6037,9 +6112,10 @@ impl<S: StorageProvider> Engine<S> {
         leaf_index: u32,
         roster: &DeviceRosterV1,
     ) -> Result<Option<DeviceTagClaim>, EngineError> {
+        let named_scheme = self.device_tag_group_signature_scheme(group_id);
         self.with_live_mls_group(group_id, |mls_group| {
             Ok(if mls_group.epoch().as_u64() == epoch.0 {
-                self.leaf_device_tag_claim(mls_group, leaf_index, roster)
+                self.leaf_device_tag_claim(mls_group, leaf_index, roster, named_scheme)
             } else {
                 None
             })
@@ -6060,8 +6136,9 @@ impl<S: StorageProvider> Engine<S> {
         leaf_index: u32,
         roster: &DeviceRosterV1,
     ) -> Result<Option<DeviceTagClaim>, EngineError> {
+        let named_scheme = self.device_tag_group_signature_scheme(group_id);
         let claim = |mls_group: &openmls::group::MlsGroup| {
-            self.leaf_device_tag_claim(mls_group, leaf_index, roster)
+            self.leaf_device_tag_claim(mls_group, leaf_index, roster, named_scheme)
         };
         if let Some(current) = self.with_live_mls_group(group_id, |mls_group| {
             Ok((mls_group.epoch().as_u64() == epoch.0).then(|| claim(mls_group)))
@@ -6094,6 +6171,7 @@ impl<S: StorageProvider> Engine<S> {
         mls_group: &openmls::group::MlsGroup,
         leaf_index: u32,
         roster: &DeviceRosterV1,
+        named_scheme: Option<openmls_traits::types::SignatureScheme>,
     ) -> Option<DeviceTagClaim> {
         let leaf = mls_group
             .public_group()
@@ -6101,7 +6179,10 @@ impl<S: StorageProvider> Engine<S> {
         let own_account = openmls::prelude::BasicCredential::try_from(leaf.credential().clone())
             .is_ok_and(|credential| credential.identity() == self.identity.self_id().as_slice());
         Some(if own_account {
-            crate::device_tag::device_tag_claim(leaf, roster)
+            Self::tag_signature_scheme_for_group(mls_group, named_scheme)
+                .map_or(DeviceTagClaim::Unclaimed, |scheme| {
+                    crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme)
+                })
         } else {
             DeviceTagClaim::Unclaimed
         })
@@ -6121,8 +6202,14 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         roster: &DeviceRosterV1,
     ) -> Result<Vec<(Vec<u8>, DeviceTagClaim)>, EngineError> {
-        self.read_other_own_account_leaves(group_id, |leaf| {
-            Some(crate::device_tag::device_tag_claim(leaf, roster))
+        let named_scheme = self.device_tag_group_signature_scheme(group_id);
+        self.read_other_own_account_leaves(group_id, |mls_group, leaf| {
+            Some(
+                Self::tag_signature_scheme_for_group(mls_group, named_scheme)
+                    .map_or(DeviceTagClaim::Unclaimed, |scheme| {
+                        crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme)
+                    }),
+            )
         })
     }
 
@@ -6134,7 +6221,11 @@ impl<S: StorageProvider> Engine<S> {
         roster: &DeviceRosterV1,
         target: &cgka_traits::app_components::DeviceSlotId,
     ) -> Result<bool, EngineError> {
+        let named_scheme = self.device_tag_group_signature_scheme(group_id);
         self.with_live_mls_group(group_id, |group| {
+            let Some(scheme) = Self::tag_signature_scheme_for_group(group, named_scheme) else {
+                return Ok(false);
+            };
             for member in group.members() {
                 if member.index == group.own_leaf_index()
                     || !openmls::prelude::BasicCredential::try_from(member.credential.clone())
@@ -6148,7 +6239,7 @@ impl<S: StorageProvider> Engine<S> {
                     .public_group()
                     .leaf(member.index)
                     .ok_or_else(|| EngineError::Other("selected member leaf unavailable".into()))?;
-                if crate::device_tag::device_tag_claim(leaf, roster)
+                if crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme)
                     != DeviceTagClaim::Device(*target)
                 {
                     continue;
@@ -6177,7 +6268,9 @@ impl<S: StorageProvider> Engine<S> {
         slot: &cgka_traits::app_components::DeviceSlotId,
         tag_signature_key: Option<&[u8]>,
     ) -> Result<Vec<cgka_traits::app_components::OwnDeviceLeaf>, EngineError> {
+        let named_scheme = self.device_tag_group_signature_scheme(group_id);
         self.with_live_mls_group(group_id, |group| {
+            let scheme = Self::tag_signature_scheme_for_group(group, named_scheme);
             let own_leaf = group.own_leaf_index();
             let mut leaves = Vec::new();
             for member in group.members() {
@@ -6193,8 +6286,10 @@ impl<S: StorageProvider> Engine<S> {
                     .public_group()
                     .leaf(member.index)
                     .ok_or_else(|| EngineError::Other("selected member leaf unavailable".into()))?;
-                if crate::device_tag::device_tag_claim(leaf, roster)
-                    != DeviceTagClaim::Device(*slot)
+                let claim = scheme.map_or(DeviceTagClaim::Unclaimed, |scheme| {
+                    crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme)
+                });
+                if claim != DeviceTagClaim::Device(*slot)
                     && tag_signature_key != Some(member.signature_key.as_slice())
                 {
                     continue;
@@ -6213,15 +6308,19 @@ impl<S: StorageProvider> Engine<S> {
     /// of `keys` and verifies under that pair's key, as its signature key
     /// with that slot. `keys` are tag signature keys this device remembers a
     /// roster listing (mdk#2761), so the leaves of a device the roster no
-    /// longer lists are still found. This device's own leaf is left out.
+    /// longer lists are still found. This device's own leaf is left out. When
+    /// `group_id` is not a device group and the named trusted device group is
+    /// quarantined or not live, returns an empty list until it is live again.
     pub fn own_account_leaves_tagged_by(
         &self,
         group_id: &GroupId,
         leaf_tag_key: &[u8; 32],
         keys: &[RosterTagKey],
     ) -> Result<Vec<(Vec<u8>, cgka_traits::app_components::DeviceSlotId)>, EngineError> {
-        self.read_other_own_account_leaves(group_id, |leaf| {
-            crate::device_tag::device_tag_reads_as_one_of(leaf, leaf_tag_key, keys)
+        let named_scheme = self.device_tag_group_signature_scheme(group_id);
+        self.read_other_own_account_leaves(group_id, |mls_group, leaf| {
+            let scheme = Self::tag_signature_scheme_for_group(mls_group, named_scheme)?;
+            crate::device_tag::device_tag_reads_as_one_of(leaf, leaf_tag_key, keys, scheme)
         })
     }
 
@@ -6230,7 +6329,7 @@ impl<S: StorageProvider> Engine<S> {
     fn read_other_own_account_leaves<T>(
         &self,
         group_id: &GroupId,
-        read: impl Fn(&openmls::prelude::LeafNode) -> Option<T>,
+        read: impl Fn(&openmls::group::MlsGroup, &openmls::prelude::LeafNode) -> Option<T>,
     ) -> Result<Vec<(Vec<u8>, T)>, EngineError> {
         self.with_live_mls_group(group_id, |mls_group| {
             let own_leaf = mls_group.own_leaf_index();
@@ -6245,7 +6344,7 @@ impl<S: StorageProvider> Engine<S> {
                 })
                 .filter_map(|member| {
                     let leaf = mls_group.public_group().leaf(member.index)?;
-                    Some((member.signature_key, read(leaf)?))
+                    Some((member.signature_key, read(mls_group, leaf)?))
                 })
                 .collect())
         })

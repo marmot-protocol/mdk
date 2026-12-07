@@ -2794,3 +2794,176 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
     );
     assert_eq!(transition_rows(), transitions_before + 1);
 }
+
+#[tokio::test]
+async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creation() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("session-supported-ciphersuites").unwrap();
+    let keys = deterministic_nostr_keys(b"session-suites");
+    let proof_signer = Arc::new(NostrAccountIdentityProofSigner { keys: keys.clone() });
+    let identity = keys.public_key().to_bytes().to_vec();
+
+    // Unsupported/unknown ciphersuites must fail closed BEFORE creating/opening SQLite storage.
+    for bad_suite in [0x0002_u16, 0x0003_u16, 0xffff_u16] {
+        let unopened_path = dir.path().join(format!("unopened-{bad_suite:#06x}.sqlite"));
+        let err = match AccountDeviceSession::open(
+            SessionConfig::new(
+                &unopened_path,
+                SqlCipherKey::new(key.as_secret_str()).unwrap(),
+                identity.clone(),
+                Box::new(MockPeeler),
+                Arc::new(MockSealer),
+            )
+            .account_identity_proof_signer(proof_signer.clone())
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, bad_suite]),
+        ) {
+            Ok(_) => panic!("unsupported ciphersuite {bad_suite:#06x} must fail closed"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err.as_engine_error(),
+            EngineError::UnsupportedCiphersuite { got, .. } if *got == bad_suite
+        ));
+        assert!(
+            !unopened_path.exists(),
+            "failed ciphersuite validation must not touch or create SQLite storage at {unopened_path:?}"
+        );
+    }
+
+    // Default SessionConfig stays strictly pinned to [0x0001] (#3973) and rejects 0x0020.
+    let default_path = dir.path().join("default.sqlite");
+    let mut default_session = AccountDeviceSession::open(
+        SessionConfig::new(
+            &default_path,
+            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            identity.clone(),
+            Box::new(MockPeeler),
+            Arc::new(MockSealer),
+        )
+        .account_identity_proof_signer(proof_signer.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        default_session.supported_ciphersuite_ids(),
+        vec![DEFAULT_CIPHERSUITE_ID]
+    );
+    assert_eq!(
+        default_session
+            .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
+            .unwrap(),
+        default_session.own_signature_key()
+    );
+    for rejected in [0x0002_u16, 0x0020_u16, 0xffff_u16] {
+        assert!(matches!(
+            default_session
+                .own_signature_key_for_ciphersuite(rejected)
+                .unwrap_err()
+                .as_engine_error(),
+            EngineError::UnsupportedCiphersuite { got, .. } if *got == rejected
+        ));
+        let rejected_gid = GroupId::new(vec![0xaa; 16]);
+        let err = default_session
+            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                CreateGroupRequest {
+                    name: String::new(),
+                    description: String::new(),
+                    members: Vec::new(),
+                    required_features: Vec::new(),
+                    app_components: Vec::new(),
+                    initial_admins: Vec::new(),
+                },
+                rejected_gid.clone(),
+                rejected,
+                None,
+                Timestamp(u64::MAX),
+                Default::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.as_engine_error(),
+            EngineError::UnsupportedCiphersuite { got, .. } if *got == rejected
+        ));
+        assert!(default_session.group_ciphersuite_id(&rejected_gid).is_err());
+    }
+
+    let ok_gid = GroupId::new(vec![0xb1; 16]);
+    default_session
+        .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            CreateGroupRequest {
+                name: String::new(),
+                description: String::new(),
+                members: Vec::new(),
+                required_features: Vec::new(),
+                app_components: Vec::new(),
+                initial_admins: Vec::new(),
+            },
+            ok_gid.clone(),
+            DEFAULT_CIPHERSUITE_ID,
+            None,
+            Timestamp(u64::MAX),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        default_session.group_ciphersuite_id(&ok_gid).unwrap(),
+        DEFAULT_CIPHERSUITE_ID
+    );
+
+    // When `pq-ciphersuites-experimental` is unified ON (e.g. --all-features), opening
+    // with [0x0001, 0x0020] works and supports 0x0020 chosen-id creation + signature keys;
+    // otherwise it fails closed before touching SQLite (#3973).
+    let pq_path = dir.path().join("pq.sqlite");
+    match AccountDeviceSession::open(
+        SessionConfig::new(
+            &pq_path,
+            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            identity,
+            Box::new(MockPeeler),
+            Arc::new(MockSealer),
+        )
+        .account_identity_proof_signer(proof_signer)
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, 0x0020]),
+    ) {
+        Ok(mut pq_session) => {
+            assert_eq!(
+                pq_session.supported_ciphersuite_ids(),
+                vec![DEFAULT_CIPHERSUITE_ID, 0x0020]
+            );
+            let pq_key = pq_session
+                .own_signature_key_for_ciphersuite(0x0020)
+                .unwrap();
+            assert!(pq_key.len() > 255);
+            let pq_gid = GroupId::new(vec![0xc2; 16]);
+            pq_session
+                .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                    CreateGroupRequest {
+                        name: String::new(),
+                        description: String::new(),
+                        members: Vec::new(),
+                        required_features: Vec::new(),
+                        app_components: Vec::new(),
+                        initial_admins: Vec::new(),
+                    },
+                    pq_gid.clone(),
+                    0x0020,
+                    None,
+                    Timestamp(u64::MAX),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pq_session.group_ciphersuite_id(&pq_gid).unwrap(), 0x0020);
+        }
+        Err(err) => {
+            assert!(matches!(
+                err.as_engine_error(),
+                EngineError::UnsupportedCiphersuite { got: 0x0020, .. }
+            ));
+            assert!(!pq_path.exists());
+        }
+    }
+}

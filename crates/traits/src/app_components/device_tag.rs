@@ -15,7 +15,7 @@ use super::device_roster::DeviceSlotId;
 /// Length of a tag's ChaCha20-Poly1305 nonce.
 pub const DEVICE_TAG_NONCE_LEN: usize = 12;
 /// Largest `sealed` value, and largest `signature`, in bytes.
-pub const DEVICE_TAG_VECTOR_MAX_LEN: usize = 255;
+pub const DEVICE_TAG_VECTOR_MAX_LEN: usize = 8192;
 
 /// The entry's value: a nonce and the sealed [`DeviceTagContentV1`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,7 +124,9 @@ pub fn encode_device_tag_signed_content_v1(
 
 fn validate_vector(value: &[u8], label: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > DEVICE_TAG_VECTOR_MAX_LEN {
-        return Err(format!("{label} must be 1 to 255 bytes"));
+        return Err(format!(
+            "{label} must be 1 to {DEVICE_TAG_VECTOR_MAX_LEN} bytes"
+        ));
     }
     Ok(())
 }
@@ -197,9 +199,66 @@ mod tests {
         assert!(
             encode_device_tag_v1(&DeviceTagV1 {
                 nonce: [1; 12],
-                sealed: vec![0; 256],
+                sealed: vec![0; DEVICE_TAG_VECTOR_MAX_LEN + 1],
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn widened_bounds_accept_pq_and_8192_and_reject_8193() {
+        // Spec lengths for ML-DSA-44 and ML-DSA-87 device tags (device-tag-v1.md):
+        // ML-DSA-44: sig 2420 -> content 2454 -> sealed 2470 -> tag 2484
+        // ML-DSA-87: sig 4627 -> content 4661 -> sealed 4677 -> tag 4691
+        for (sig_len, expected_content_len, sealed_len, expected_tag_len) in [
+            (2420_usize, 2454_usize, 2470_usize, 2484_usize),
+            (4627_usize, 4661_usize, 4677_usize, 4691_usize),
+            (8192_usize, 8226_usize, 8192_usize, 8206_usize),
+        ] {
+            let content = DeviceTagContentV1 {
+                slot: [0x11; 32],
+                signature: vec![0xaa; sig_len],
+            };
+            let content_bytes = encode_device_tag_content_v1(&content).unwrap();
+            assert_eq!(content_bytes.len(), expected_content_len);
+            assert_eq!(
+                decode_device_tag_content_v1(&content_bytes).unwrap(),
+                content
+            );
+
+            let tag = DeviceTagV1 {
+                nonce: [0x77; DEVICE_TAG_NONCE_LEN],
+                sealed: vec![0xbb; sealed_len],
+            };
+            let tag_bytes = encode_device_tag_v1(&tag).unwrap();
+            assert_eq!(tag_bytes.len(), expected_tag_len);
+            assert_eq!(decode_device_tag_v1(&tag_bytes).unwrap(), tag);
+        }
+
+        // Reject 8,193 bytes on both encode and raw-wire decode, with the
+        // updated limit in the error message.
+        let over_tag_err = encode_device_tag_v1(&DeviceTagV1 {
+            nonce: [1; 12],
+            sealed: vec![0; 8193],
+        })
+        .unwrap_err();
+        assert!(over_tag_err.contains("8192"), "{over_tag_err}");
+
+        let over_sig_err = encode_device_tag_content_v1(&DeviceTagContentV1 {
+            slot: [2; 32],
+            signature: vec![0; 8193],
+        })
+        .unwrap_err();
+        assert!(over_sig_err.contains("8192"), "{over_sig_err}");
+
+        let mut raw_oversized_tag = vec![1; 12];
+        raw_oversized_tag.extend_from_slice(&[0x60, 0x01]); // QUIC varint 8193
+        raw_oversized_tag.extend(vec![0u8; 8193]);
+        assert!(decode_device_tag_v1(&raw_oversized_tag).is_err());
+
+        let mut raw_oversized_content = vec![2; 32];
+        raw_oversized_content.extend_from_slice(&[0x60, 0x01]); // QUIC varint 8193
+        raw_oversized_content.extend(vec![0u8; 8193]);
+        assert!(decode_device_tag_content_v1(&raw_oversized_content).is_err());
     }
 }

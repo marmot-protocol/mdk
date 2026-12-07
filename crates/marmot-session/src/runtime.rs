@@ -1603,6 +1603,16 @@ where
             .sibling_leaf_advertised_ciphersuites(group_id, roster, slot)?)
     }
 
+    /// Live MLS ciphersuite id for `group_id`.
+    pub fn group_ciphersuite_id(&self, group_id: &GroupId) -> SessionResult<u16> {
+        self.session.group_ciphersuite_id(group_id)
+    }
+
+    /// Public MLS leaf signature key bytes for `ciphersuite`.
+    pub fn own_signature_key_for_ciphersuite(&self, ciphersuite: u16) -> SessionResult<Vec<u8>> {
+        self.session.own_signature_key_for_ciphersuite(ciphersuite)
+    }
+
     /// Pin original trust and destination expectation before a move Confirm.
     pub fn prepare_device_group_move(
         &mut self,
@@ -4895,11 +4905,35 @@ where
         welcome_deliver_until: Timestamp,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        let ciphersuite = self.session.ciphersuite_id();
+        self.prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            request,
+            group_id,
+            ciphersuite,
+            roster_update,
+            welcome_deliver_until,
+            context,
+        )
+        .await
+    }
+
+    /// [`Self::prepare_create_group_with_chosen_id_and_audit_context`] under an
+    /// explicit supported MLS `ciphersuite`.
+    pub async fn prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+        &mut self,
+        request: CreateGroupRequest,
+        group_id: GroupId,
+        ciphersuite: u16,
+        roster_update: Option<Vec<u8>>,
+        welcome_deliver_until: Timestamp,
+        context: AuditEventContext,
+    ) -> AccountResult<CreateGroupEffects> {
         let created = self
             .session
-            .create_group_with_chosen_id_and_audit_context(
+            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
                 request,
                 group_id,
+                ciphersuite,
                 roster_update,
                 welcome_deliver_until,
                 context,

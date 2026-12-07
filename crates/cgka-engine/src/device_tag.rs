@@ -3,10 +3,9 @@
 //! belongs to.
 //!
 //! The wire structures live in `cgka_traits::app_components`. A tag is signed
-//! under the device group's ciphersuite (`device-tag-v1` supports Ed25519
-//! device groups; non-Ed25519 device groups remain untagged until a successor
-//! device-tag version lands). A tag never makes anything invalid: reading one
-//! that does not decode, open or verify gives
+//! under the device group's MLS ciphersuite signature scheme (supporting both
+//! Ed25519 and post-quantum schemes such as ML-DSA-44). A tag never makes
+//! anything invalid: reading one that does not decode, open or verify gives
 //! [`DeviceTagClaim::Unclaimed`], never an error.
 //!
 //! This device signs its tags with its MLS signature key, so the roster's
@@ -81,11 +80,6 @@ fn seal_with_nonce(
     leaf_signature_key: &[u8],
     nonce: [u8; DEVICE_TAG_NONCE_LEN],
 ) -> Result<Vec<u8>, EngineError> {
-    if tag_signer.signature_scheme() != SignatureScheme::ED25519 {
-        return Err(EngineError::Backend(
-            "device tag signature: the tag key is not Ed25519".into(),
-        ));
-    }
     let signature = tag_signer
         .sign(&sign_content(slot, leaf_signature_key))
         .map_err(|e| EngineError::Backend(format!("device tag signature: {e:?}")))?;
@@ -119,7 +113,7 @@ pub(crate) struct OwnDeviceTag {
 
 impl OwnDeviceTag {
     /// The entry at `own_slot` in `roster`, once it carries
-    /// `own_signature_key` under an Ed25519 device-group suite; `None` while
+    /// `own_signature_key` under `tag_ciphersuite`; `None` while
     /// it does not, even if another entry does.
     pub(crate) fn find(
         roster: DeviceRosterV1,
@@ -127,9 +121,6 @@ impl OwnDeviceTag {
         tag_ciphersuite: Ciphersuite,
         own_signature_key: &[u8],
     ) -> Option<Self> {
-        if tag_ciphersuite.signature_algorithm() != SignatureScheme::ED25519 {
-            return None;
-        }
         let slot = own_slot?;
         let entry_key = roster.devices.get(&slot)?.tag_signature_key.as_deref();
         (entry_key == Some(own_signature_key)).then_some(Self {
@@ -157,7 +148,8 @@ impl OwnDeviceTag {
     /// Whether `leaf`, one of this device's, carries a tag that reads as this
     /// device's. A leaf that does not needs a tagged replacement.
     pub(crate) fn reads_as_own(&self, leaf: &LeafNode) -> bool {
-        device_tag_claim(leaf, &self.roster) == DeviceTagClaim::Device(self.slot)
+        device_tag_claim_for_ciphersuite(leaf, &self.roster, self.tag_ciphersuite)
+            == DeviceTagClaim::Device(self.slot)
     }
 
     /// Whether `leaf`, this device's leaf in the device group, shows that
@@ -166,7 +158,12 @@ impl OwnDeviceTag {
     /// move, ordinary maintenance tags the destination leaf for the original
     /// group until the next destination Commit retags it.
     pub(crate) fn committed_or_founded(&self, leaf: &LeafNode) -> bool {
-        committed_or_founded(leaf, &self.roster, &self.slot)
+        committed_or_founded(
+            leaf,
+            &self.roster,
+            &self.slot,
+            self.tag_ciphersuite.signature_algorithm(),
+        )
     }
 
     /// A fresh tag for a leaf carrying `leaf_signature_key`, signed by
@@ -458,7 +455,7 @@ impl<S: StorageProvider> Engine<S> {
         if own_leaves.is_empty() || self.ensure_group_live(device_group_id).is_err() {
             return Vec::new();
         }
-        let Some(roster) = self
+        let Some((signature_scheme, roster)) = self
             .load_mls_group_in(storage.mls_storage(), device_group_id)
             .ok()
             .flatten()
@@ -466,18 +463,25 @@ impl<S: StorageProvider> Engine<S> {
                 crate::app_components::group_requires_device_roster(device_group).unwrap_or(false)
             })
             .and_then(|device_group| {
+                let signature_scheme = device_group.ciphersuite().signature_algorithm();
                 crate::app_components::app_component_data_of_group(
                     &device_group,
                     DEVICE_ROSTER_COMPONENT_ID,
                 )
+                .map(|roster| (signature_scheme, roster))
             })
-            .and_then(|roster| decode_device_roster_v1(&roster).ok())
+            .and_then(|(signature_scheme, roster)| {
+                decode_device_roster_v1(&roster)
+                    .ok()
+                    .map(|roster| (signature_scheme, roster))
+            })
         else {
             return Vec::new();
         };
         let mut slots = Vec::new();
         for leaf in own_leaves {
-            if let DeviceTagClaim::Device(slot) = device_tag_claim(&leaf, &roster)
+            if let DeviceTagClaim::Device(slot) =
+                device_tag_claim_for_scheme(&leaf, &roster, signature_scheme)
                 && !slots.contains(&slot)
             {
                 slots.push(slot);
@@ -494,6 +498,7 @@ fn made_links(
     account: &[u8],
     roster: &DeviceRosterV1,
 ) -> std::collections::BTreeSet<DeviceSlotId> {
+    let signature_scheme = group.ciphersuite().signature_algorithm();
     group
         .members()
         .filter(|member| {
@@ -505,7 +510,7 @@ fn made_links(
             let (slot, _) = roster.devices.iter().find(|(_, entry)| {
                 entry.tag_signature_key.as_deref() == Some(member.signature_key.as_slice())
             })?;
-            link_made(leaf, roster, slot).then_some(*slot)
+            link_made(leaf, roster, slot, signature_scheme).then_some(*slot)
         })
         .collect()
 }
@@ -518,10 +523,15 @@ fn made_links(
 /// need not read as `slot`: during a move, ordinary maintenance tags the
 /// destination leaf for the original group. A leaf still built from its Add's
 /// KeyPackage is a link not made yet.
-pub(crate) fn link_made(leaf: &LeafNode, roster: &DeviceRosterV1, slot: &DeviceSlotId) -> bool {
+pub(crate) fn link_made(
+    leaf: &LeafNode,
+    roster: &DeviceRosterV1,
+    slot: &DeviceSlotId,
+    signature_scheme: SignatureScheme,
+) -> bool {
     roster.devices.get(slot).is_some_and(|entry| {
         entry.tag_signature_key.as_deref() == Some(leaf.signature_key().as_slice())
-    }) && committed_or_founded(leaf, roster, slot)
+    }) && committed_or_founded(leaf, roster, slot, signature_scheme)
 }
 
 /// Whether `leaf`, the leaf of `slot` in its device group, has committed
@@ -533,6 +543,7 @@ pub(crate) fn committed_or_founded(
     leaf: &LeafNode,
     roster: &DeviceRosterV1,
     slot: &DeviceSlotId,
+    signature_scheme: SignatureScheme,
 ) -> bool {
     if matches!(crate::engine::add_leaf_lifetime(leaf), Ok(None)) {
         return true;
@@ -541,12 +552,18 @@ pub(crate) fn committed_or_founded(
         .devices
         .get(slot)
         .is_some_and(|entry| entry.linked_by.is_none())
-        && device_tag_claim(leaf, roster) == DeviceTagClaim::Device(*slot)
+        && device_tag_claim_for_scheme(leaf, roster, signature_scheme)
+            == DeviceTagClaim::Device(*slot)
 }
 
 /// This device's roster slot, the slot its KeyPackage lifecycle publishes
 /// under (`stable_slot_id`), or `None` while storage keeps no lifecycle or
 /// its slot is not a roster slot id.
+///
+/// A device's canonical roster slot is always its primary `0x0001` slot
+/// (`foundation/key-packages.md`), even when its device group uses another
+/// ciphersuite; fall back to `ciphersuite`'s row only if no `0x0001`
+/// lifecycle row exists.
 pub(crate) fn own_device_slot(
     storage: &impl StorageProvider,
     ciphersuite: openmls_traits::types::Ciphersuite,
@@ -554,20 +571,46 @@ pub(crate) fn own_device_slot(
     let Some(maintenance) = storage.maintenance_storage() else {
         return Ok(None);
     };
-    Ok(maintenance
-        .key_package_lifecycle(u16::from(ciphersuite))?
+    let lifecycle = match maintenance.key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)? {
+        Some(primary) => Some(primary),
+        None if ciphersuite != crate::DEFAULT_CIPHERSUITE => {
+            maintenance.key_package_lifecycle(u16::from(ciphersuite))?
+        }
+        None => None,
+    };
+    Ok(lifecycle
         .and_then(|lifecycle| hex::decode(lifecycle.stable_slot_id).ok())
         .and_then(|bytes| DeviceSlotId::try_from(bytes).ok()))
 }
 
 /// Which roster slot `leaf` belongs to, as its device tag says
 /// (device-tag-v1.md, "Reading tags"), read against `roster`, the device
-/// group's current roster.
+/// group's current roster, assuming the default ciphersuite (`0x0001`).
 ///
-/// The spec reads tags only on leaves whose credential identity is the
-/// reader's own account; the caller checks that first, as
+/// Prefer [`device_tag_claim_for_ciphersuite`] when the device group's
+/// ciphersuite is known. The spec reads tags only on leaves whose credential
+/// identity is the reader's own account; the caller checks that first, as
 /// `Engine::member_device_tag_claim` does.
 pub fn device_tag_claim(leaf: &LeafNode, roster: &DeviceRosterV1) -> DeviceTagClaim {
+    device_tag_claim_for_ciphersuite(leaf, roster, crate::DEFAULT_CIPHERSUITE)
+}
+
+/// Which roster slot `leaf` belongs to under `device_group_ciphersuite`
+/// (device-tag-v1.md, "Reading tags"), read against `roster`, the device
+/// group's current roster.
+pub fn device_tag_claim_for_ciphersuite(
+    leaf: &LeafNode,
+    roster: &DeviceRosterV1,
+    device_group_ciphersuite: Ciphersuite,
+) -> DeviceTagClaim {
+    device_tag_claim_for_scheme(leaf, roster, device_group_ciphersuite.signature_algorithm())
+}
+
+pub(crate) fn device_tag_claim_for_scheme(
+    leaf: &LeafNode,
+    roster: &DeviceRosterV1,
+    signature_scheme: SignatureScheme,
+) -> DeviceTagClaim {
     let Some(entry) = leaf
         .extensions()
         .app_data_dictionary()
@@ -575,17 +618,27 @@ pub fn device_tag_claim(leaf: &LeafNode, roster: &DeviceRosterV1) -> DeviceTagCl
     else {
         return DeviceTagClaim::Unclaimed;
     };
-    read_entry(entry, leaf.signature_key().as_slice(), roster)
+    read_entry(
+        entry,
+        leaf.signature_key().as_slice(),
+        roster,
+        signature_scheme,
+    )
 }
 
-fn read_entry(entry: &[u8], leaf_signature_key: &[u8], roster: &DeviceRosterV1) -> DeviceTagClaim {
+fn read_entry(
+    entry: &[u8],
+    leaf_signature_key: &[u8],
+    roster: &DeviceRosterV1,
+    signature_scheme: SignatureScheme,
+) -> DeviceTagClaim {
     let Some(content) = open_entry(entry, leaf_signature_key, &roster.leaf_tag_key) else {
         return DeviceTagClaim::Unclaimed;
     };
     let signed = sign_content(&content.slot, leaf_signature_key);
     let verifies = |key: &[u8]| {
         VERIFY_CRYPTO
-            .verify_signature(SignatureScheme::ED25519, &signed, key, &content.signature)
+            .verify_signature(signature_scheme, &signed, key, &content.signature)
             .is_ok()
     };
     let device_key = roster
@@ -606,22 +659,29 @@ fn read_entry(entry: &[u8], leaf_signature_key: &[u8], roster: &DeviceRosterV1) 
     DeviceTagClaim::Unclaimed
 }
 
-/// The slot `leaf`'s device tag reads as under `leaf_tag_key`, when one of
-/// `keys` names that slot and its key verifies the tag. Reads against tag
-/// signature keys this device remembers a roster listing (mdk#2761) rather
-/// than against the current roster, so a device the roster no longer lists
-/// is still recognized. Like [`device_tag_claim`], only for leaves of the
-/// reader's own account.
+/// The slot `leaf`'s device tag reads as under `leaf_tag_key` and
+/// `signature_scheme`, when one of `keys` names that slot and its key verifies
+/// the tag. Reads against tag signature keys this device remembers a roster
+/// listing (mdk#2761) rather than against the current roster, so a device the
+/// roster no longer lists is still recognized. Like [`device_tag_claim`], only
+/// for leaves of the reader's own account.
 pub(crate) fn device_tag_reads_as_one_of(
     leaf: &LeafNode,
     leaf_tag_key: &[u8; 32],
     keys: &[RosterTagKey],
+    signature_scheme: SignatureScheme,
 ) -> Option<DeviceSlotId> {
     let entry = leaf
         .extensions()
         .app_data_dictionary()
         .and_then(|dictionary| dictionary.dictionary().get(&DEVICE_TAG_COMPONENT_ID))?;
-    entry_reads_as_one_of(entry, leaf.signature_key().as_slice(), leaf_tag_key, keys)
+    entry_reads_as_one_of(
+        entry,
+        leaf.signature_key().as_slice(),
+        leaf_tag_key,
+        keys,
+        signature_scheme,
+    )
 }
 
 fn entry_reads_as_one_of(
@@ -629,6 +689,7 @@ fn entry_reads_as_one_of(
     leaf_signature_key: &[u8],
     leaf_tag_key: &[u8; 32],
     keys: &[RosterTagKey],
+    signature_scheme: SignatureScheme,
 ) -> Option<DeviceSlotId> {
     let content = open_entry(entry, leaf_signature_key, leaf_tag_key)?;
     let signed = sign_content(&content.slot, leaf_signature_key);
@@ -637,7 +698,7 @@ fn entry_reads_as_one_of(
         .any(|key| {
             VERIFY_CRYPTO
                 .verify_signature(
-                    SignatureScheme::ED25519,
+                    signature_scheme,
                     &signed,
                     &key.tag_signature_key,
                     &content.signature,
@@ -762,7 +823,12 @@ mod tests {
     fn a_tag_reads_as_the_device_whose_key_verifies_it() {
         let roster = roster_with_device(Some(tag_public_key()));
         assert_eq!(
-            read_entry(&spec_tag(), &LEAF_SIGNATURE_KEY, &roster),
+            read_entry(
+                &spec_tag(),
+                &LEAF_SIGNATURE_KEY,
+                &roster,
+                SignatureScheme::ED25519
+            ),
             DeviceTagClaim::Device(SLOT)
         );
         let other_leaf_key = [0x67; 32];
@@ -775,12 +841,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            read_entry(&rekeyed, &other_leaf_key, &roster),
+            read_entry(&rekeyed, &other_leaf_key, &roster, SignatureScheme::ED25519),
             DeviceTagClaim::Device(SLOT),
             "one verified device tag principal authenticates both source leaf keys"
         );
         assert_eq!(
-            read_entry(&rekeyed, &LEAF_SIGNATURE_KEY, &roster),
+            read_entry(
+                &rekeyed,
+                &LEAF_SIGNATURE_KEY,
+                &roster,
+                SignatureScheme::ED25519
+            ),
             DeviceTagClaim::Unclaimed,
             "the tag proof cannot be detached from the leaf key it attests"
         );
@@ -799,7 +870,12 @@ mod tests {
             },
         );
         assert_eq!(
-            read_entry(&spec_tag(), &LEAF_SIGNATURE_KEY, &roster),
+            read_entry(
+                &spec_tag(),
+                &LEAF_SIGNATURE_KEY,
+                &roster,
+                SignatureScheme::ED25519
+            ),
             DeviceTagClaim::RejectedSlot(SLOT)
         );
 
@@ -810,7 +886,12 @@ mod tests {
             .unwrap()
             .tag_signature_key = None;
         assert_eq!(
-            read_entry(&spec_tag(), &LEAF_SIGNATURE_KEY, &roster),
+            read_entry(
+                &spec_tag(),
+                &LEAF_SIGNATURE_KEY,
+                &roster,
+                SignatureScheme::ED25519
+            ),
             DeviceTagClaim::Unclaimed
         );
     }
@@ -826,7 +907,13 @@ mod tests {
             held_as_removed: false,
         };
         let reads = |leaf_tag_key: &[u8; 32], keys: &[RosterTagKey]| {
-            entry_reads_as_one_of(&spec_tag(), &LEAF_SIGNATURE_KEY, leaf_tag_key, keys)
+            entry_reads_as_one_of(
+                &spec_tag(),
+                &LEAF_SIGNATURE_KEY,
+                leaf_tag_key,
+                keys,
+                SignatureScheme::ED25519,
+            )
         };
         let other_key = remembered(SLOT, vec![0x01; 32]);
         assert_eq!(
@@ -852,7 +939,7 @@ mod tests {
         let roster = roster_with_device(Some(tag_public_key()));
         let unclaimed = |entry: &[u8], leaf_signature_key: &[u8], roster: &DeviceRosterV1| {
             assert_eq!(
-                read_entry(entry, leaf_signature_key, roster),
+                read_entry(entry, leaf_signature_key, roster, SignatureScheme::ED25519),
                 DeviceTagClaim::Unclaimed
             );
         };
@@ -903,7 +990,12 @@ mod tests {
             },
         );
         assert_eq!(
-            read_entry(&spec_tag(), &LEAF_SIGNATURE_KEY, &roster),
+            read_entry(
+                &spec_tag(),
+                &LEAF_SIGNATURE_KEY,
+                &roster,
+                SignatureScheme::ED25519
+            ),
             DeviceTagClaim::Unclaimed
         );
     }
@@ -926,7 +1018,7 @@ mod tests {
             .seal_for_leaf(&new_crypto(), &signer, signer.public())
             .unwrap();
         assert_eq!(
-            read_entry(&tag, signer.public(), &roster),
+            read_entry(&tag, signer.public(), &roster, SignatureScheme::ED25519),
             DeviceTagClaim::Device(SLOT)
         );
         assert!(
@@ -973,9 +1065,110 @@ mod tests {
         let roster = roster_with_device(Some(tag_public_key()));
         for tag in [first, second] {
             assert_eq!(
-                read_entry(&tag, &LEAF_SIGNATURE_KEY, &roster),
+                read_entry(&tag, &LEAF_SIGNATURE_KEY, &roster, SignatureScheme::ED25519),
                 DeviceTagClaim::Device(SLOT)
             );
         }
+    }
+
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    #[test]
+    fn pq_device_group_signs_and_finds_own_mldsa44_tag() {
+        let crypto = new_crypto();
+        let pq_suite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+        let kp = SignatureKeyPair::generate(&crypto, SignatureScheme::MLDSA44).unwrap();
+        let signer = kp.signer(&crypto);
+        let roster = roster_with_device(Some(kp.public().to_vec()));
+
+        let own = OwnDeviceTag::find(roster.clone(), Some(SLOT), pq_suite, kp.public())
+            .expect("OwnDeviceTag::find must accept MLDSA44 device groups");
+
+        // PQ device group tags both classical (32B Ed25519) and PQ (MLDSA44) leaves.
+        for leaf_key in [&LEAF_SIGNATURE_KEY[..], kp.public()] {
+            let tag = own
+                .seal_for_leaf(&crypto, &signer, leaf_key)
+                .expect("seal_device_tag must accept MLDSA44 signers");
+            assert_eq!(
+                read_entry(&tag, leaf_key, &roster, SignatureScheme::MLDSA44),
+                DeviceTagClaim::Device(SLOT)
+            );
+            // Cross-suite verification must fail closed under ED25519.
+            assert_eq!(
+                read_entry(&tag, leaf_key, &roster, SignatureScheme::ED25519),
+                DeviceTagClaim::Unclaimed
+            );
+            // Tampering any ciphertext byte or binding to another leaf key fails.
+            let mut tampered = tag.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xff;
+            assert_eq!(
+                read_entry(&tampered, leaf_key, &roster, SignatureScheme::MLDSA44),
+                DeviceTagClaim::Unclaimed
+            );
+            assert_eq!(
+                read_entry(&tag, &[0x99; 32], &roster, SignatureScheme::MLDSA44),
+                DeviceTagClaim::Unclaimed
+            );
+            // Remembered-key read works under MLDSA44 and rejects ED25519.
+            let remembered = [RosterTagKey {
+                slot: SLOT,
+                tag_signature_key: kp.public().to_vec(),
+                held_as_removed: false,
+            }];
+            assert_eq!(
+                entry_reads_as_one_of(
+                    &tag,
+                    leaf_key,
+                    &LEAF_TAG_KEY,
+                    &remembered,
+                    SignatureScheme::MLDSA44,
+                ),
+                Some(SLOT)
+            );
+            assert_eq!(
+                entry_reads_as_one_of(
+                    &tag,
+                    leaf_key,
+                    &LEAF_TAG_KEY,
+                    &remembered,
+                    SignatureScheme::ED25519,
+                ),
+                None
+            );
+        }
+
+        // Removed PQ slot still reads as RejectedSlot under MLDSA44.
+        let mut removed_roster = roster_with_device(None);
+        removed_roster.devices.clear();
+        removed_roster.rejected_slots.insert(
+            SLOT,
+            RejectedSlotV1 {
+                reason: RejectedSlotReasonV1::Removed,
+                rejected_at: 1,
+                tag_signature_key: Some(kp.public().to_vec()),
+            },
+        );
+        let pq_tag = own
+            .seal_for_leaf(&crypto, &signer, &LEAF_SIGNATURE_KEY)
+            .unwrap();
+        assert_eq!(
+            read_entry(
+                &pq_tag,
+                &LEAF_SIGNATURE_KEY,
+                &removed_roster,
+                SignatureScheme::MLDSA44,
+            ),
+            DeviceTagClaim::RejectedSlot(SLOT)
+        );
+        // Ed25519 tag must NOT verify under MLDSA44.
+        assert_eq!(
+            read_entry(
+                &spec_tag(),
+                &LEAF_SIGNATURE_KEY,
+                &roster_with_device(Some(tag_public_key())),
+                SignatureScheme::MLDSA44,
+            ),
+            DeviceTagClaim::Unclaimed
+        );
     }
 }

@@ -38,6 +38,27 @@ pub use cgka_engine::private_key_packages::{
     PRIVATE_KEY_PACKAGE_STOCK_TARGET, PrivateKeyPackageHandOff, PrivateKeyPackageRequest,
     SiblingWelcome, private_key_package_stock, validate_received_private_key_package,
 };
+
+/// Validate a private KeyPackage handed over inside a device group under that
+/// device group's active MLS ciphersuite `device_group_ciphersuite`.
+pub fn validate_received_private_key_package_for_ciphersuite(
+    key_package: &KeyPackage,
+    account: &cgka_traits::MemberId,
+    roster: &cgka_traits::app_components::DeviceRosterV1,
+    from: &cgka_traits::app_components::DeviceSlotId,
+    now: u64,
+    device_group_ciphersuite: u16,
+) -> Result<KeyPackageMetadata, EngineError> {
+    let suite = cgka_engine::engine::validate_configured_ciphersuite(device_group_ciphersuite)?;
+    cgka_engine::private_key_packages::validate_received_private_key_package_for_ciphersuite(
+        key_package,
+        account,
+        roster,
+        from,
+        now,
+        suite,
+    )
+}
 pub use cgka_engine::recovery_key::RECOVERY_ENTROPY_LEN;
 use cgka_engine::{Engine, EngineBuilder, RollbackPass};
 use cgka_traits::app_components::{
@@ -548,6 +569,9 @@ impl AccountDeviceSession {
             .convergence_policy
             .ensure_acceptable(cgka_engine::DEFAULT_MAX_PAST_EPOCHS)
             .map_err(|e| EngineError::Other(format!("convergence policy: {e}")))?;
+        for &suite_id in &config.supported_ciphersuites {
+            cgka_engine::engine::validate_configured_ciphersuite(suite_id)?;
+        }
         tracing::debug!(
             target: TRACE_TARGET,
             method = "open",
@@ -717,6 +741,15 @@ impl AccountDeviceSession {
             "fresh key package created"
         );
         Ok(key_package)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fresh_key_package_for_ciphersuite(
+        &mut self,
+        ciphersuite: u16,
+    ) -> Result<KeyPackage, EngineError> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        self.engine.fresh_key_package_for_ciphersuite(suite)
     }
 
     pub fn durably_owned_key_packages(&self) -> SessionResult<Vec<KeyPackage>> {
@@ -1893,6 +1926,7 @@ impl AccountDeviceSession {
 
     /// Create a group under a group id chosen before it exists, as a device
     /// link needs; see `Engine::create_group_with_chosen_id_and_audit_context`.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub async fn create_group_with_chosen_id_and_audit_context(
         &mut self,
         req: CreateGroupRequest,
@@ -1901,6 +1935,30 @@ impl AccountDeviceSession {
         welcome_deliver_until: Timestamp,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
+        let ciphersuite = u16::from(self.engine.ciphersuite());
+        self.create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            req,
+            group_id,
+            ciphersuite,
+            roster_update,
+            welcome_deliver_until,
+            context,
+        )
+        .await
+    }
+
+    /// Create a group under an explicit chosen id and MLS ciphersuite; see
+    /// `Engine::create_group_with_chosen_id_and_ciphersuite_and_audit_context`.
+    pub async fn create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+        &mut self,
+        req: CreateGroupRequest,
+        group_id: GroupId,
+        ciphersuite: u16,
+        roster_update: Option<Vec<u8>>,
+        welcome_deliver_until: Timestamp,
+        context: AuditEventContext,
+    ) -> SessionResult<CreateGroupEffects> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "create_group_with_chosen_id",
@@ -1908,13 +1966,16 @@ impl AccountDeviceSession {
             "creating group under a chosen id"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.create_group_with_chosen_id_and_audit_context(
-            req,
-            group_id,
-            roster_update,
-            welcome_deliver_until,
-            Some(context),
-        );
+        let result = self
+            .engine
+            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                req,
+                group_id,
+                suite,
+                roster_update,
+                welcome_deliver_until,
+                Some(context),
+            );
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
         let effects = self.create_effects(result).await?;
@@ -3080,6 +3141,22 @@ impl AccountDeviceSession {
     /// signature scheme.
     pub fn own_signature_keys(&self) -> SessionResult<Vec<Vec<u8>>> {
         Ok(self.engine.own_signature_keys()?)
+    }
+
+    /// Configured default/primary MLS ciphersuite id for this session.
+    pub fn ciphersuite_id(&self) -> u16 {
+        u16::from(self.engine.ciphersuite())
+    }
+
+    /// Live MLS ciphersuite id for `group_id`.
+    pub fn group_ciphersuite_id(&self, group_id: &GroupId) -> SessionResult<u16> {
+        Ok(u16::from(self.engine.group_ciphersuite(group_id)?))
+    }
+
+    /// Public MLS leaf signature key bytes for `ciphersuite`.
+    pub fn own_signature_key_for_ciphersuite(&self, ciphersuite: u16) -> SessionResult<Vec<u8>> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        Ok(self.engine.own_signature_key_for_ciphersuite(suite)?)
     }
 
     /// See `CgkaEngine::expect_device_group_welcome`.

@@ -578,7 +578,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   goes on either way, as the Welcome stays owed. Prompt ids are random, so an id a host kept from before a reopen names no prompt. The engine
   refuses a link or an unlink with `LinkDeviceUnsettled` rather than queue it; retry a link on each drive until a
   minute before the new device's Welcome wait ends, counted from when the new device sent its confirmation, never
-  attempt it after that, and cancel it as `LinkFailed`. The existing device's confirmation names `own_signature_key`,
+  attempt it after that, and cancel it as `LinkFailed`. The existing device's confirmation names
+  `own_signature_key_for_ciphersuite` for the device group's ciphersuite (matching the confirmed KeyPackage's
+  ciphersuite when founding a new device group, or the existing trusted device group's ciphersuite),
   its leaf key in the device group, and the new device records it with the link (`record_confirmed_device_link`).
   Ending the new device's wait (cancel, a withdrawn link, timeout) withdraws the engine's expectation first and keeps
   the wait until that succeeds, retrying on each drive. Cancelling a Welcome wait (live or surviving post-restart)

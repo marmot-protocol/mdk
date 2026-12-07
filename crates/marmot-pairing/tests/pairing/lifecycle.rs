@@ -1179,3 +1179,45 @@ fn pairing_finished_sessions_are_forgotten_once_a_replay_is_stale() {
         "forgotten"
     );
 }
+
+#[test]
+fn pairing_completes_with_mldsa44_and_max_signature_key_sizes() {
+    use marmot_pairing::{KIND_PAIRING_CONFIRM, SignatureKey};
+
+    for key_len in [1312_usize, 4096_usize] {
+        let mut comp = to_comparison(T0);
+        let session = comp.session_id();
+        let sig_key = SignatureKey::new(vec![0x5a; key_len]).expect("valid signature key");
+
+        let confirm = comp
+            .existing
+            .confirm_link(&session, device_group(), sig_key.clone(), T0)
+            .expect("confirm_link");
+        let wire_confirm = PairingMessage::Confirm(confirm).to_content();
+        let decoded_confirm = PairingMessage::from_content(KIND_PAIRING_CONFIRM, &wire_confirm)
+            .expect("decode confirm");
+
+        let NewDeviceEvent::PeerConfirmed = comp.new.receive(&decoded_confirm, T0) else {
+            panic!("expected PeerConfirmed");
+        };
+
+        let NewDeviceConfirmation::Linked {
+            confirm: new_confirm,
+            link: new_link,
+        } = comp.new.confirm_match(T0).expect("new confirm")
+        else {
+            panic!("expected new Linked");
+        };
+        assert_eq!(new_link.welcome_sender_key, sig_key);
+        let wire_new = PairingMessage::Confirm(new_confirm).to_content();
+        let decoded_new = PairingMessage::from_content(KIND_PAIRING_CONFIRM, &wire_new)
+            .expect("decode new confirm");
+
+        let ExistingDeviceEvent::Linked(existing_link) =
+            comp.existing.receive(&decoded_new, T0, T0)
+        else {
+            panic!("expected existing Linked");
+        };
+        assert_eq!(existing_link, new_link);
+    }
+}

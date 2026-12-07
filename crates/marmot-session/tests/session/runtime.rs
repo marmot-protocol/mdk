@@ -8860,3 +8860,75 @@ async fn a_published_key_package_with_a_refused_relay_is_due_at_its_backoff() {
 }
 include!("runtime/welcome_delivery_record.rs");
 include!("runtime/welcome_deadline.rs");
+
+#[tokio::test]
+async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("marmot runtime ciphersuites").unwrap();
+    let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())]);
+    let mut runtime = AccountDeviceRuntime::new(
+        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        RecordingAdapter::default(),
+        policy,
+        NoopKeyPackagePublisher,
+    );
+
+    assert_eq!(
+        runtime.supported_ciphersuite_ids(),
+        vec![DEFAULT_CIPHERSUITE_ID]
+    );
+    assert_eq!(
+        runtime
+            .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
+            .unwrap(),
+        runtime.own_signature_key()
+    );
+    assert!(runtime.own_signature_key_for_ciphersuite(0x0020).is_err());
+
+    let gid = GroupId::new(vec![0xd1; 16]);
+    let created = runtime
+        .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            CreateGroupRequest {
+                name: String::new(),
+                description: String::new(),
+                members: Vec::new(),
+                required_features: Vec::new(),
+                app_components: Vec::new(),
+                initial_admins: Vec::new(),
+            },
+            gid.clone(),
+            DEFAULT_CIPHERSUITE_ID,
+            None,
+            Timestamp(u64::MAX),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.group_id, gid);
+    assert_eq!(
+        runtime.group_ciphersuite_id(&gid).unwrap(),
+        DEFAULT_CIPHERSUITE_ID
+    );
+    assert!(
+        runtime
+            .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                CreateGroupRequest {
+                    name: String::new(),
+                    description: String::new(),
+                    members: Vec::new(),
+                    required_features: Vec::new(),
+                    app_components: Vec::new(),
+                    initial_admins: Vec::new(),
+                },
+                GroupId::new(vec![0xd2; 16]),
+                0x0020,
+                None,
+                Timestamp(u64::MAX),
+                Default::default(),
+            )
+            .await
+            .is_err()
+    );
+}

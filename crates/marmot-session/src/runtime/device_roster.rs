@@ -216,11 +216,21 @@ where
         )))
     }
 
-    /// The public half of this device's history key, for its own roster
-    /// entry, or `None` when it cannot be read or stored now. A history key
-    /// never holds back the roster edit it rides on; a later edit of this
-    /// device's own entry writes it.
-    pub(super) fn own_history_key(&self, method: &'static str) -> Option<Vec<u8>> {
+    /// The public half of this device's history key for `group_id`, for its
+    /// own roster entry, or `None` when `group_id` uses a non-default
+    /// ciphersuite (PQ history keys belong to PR 2.2b) or the key cannot be
+    /// read or stored now. A history key never holds back the roster edit it
+    /// rides on; a later edit of this device's own entry writes it.
+    pub(super) fn own_history_key_for_group(
+        &self,
+        group_id: &GroupId,
+        method: &'static str,
+    ) -> Option<Vec<u8>> {
+        if self.session.group_ciphersuite_id(group_id).ok()
+            != Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        {
+            return None;
+        }
         self.session
             .history_public_key()
             .inspect_err(|_| {
