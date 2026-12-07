@@ -179,7 +179,7 @@ fn requires_roster(device: &Device, gid: &GroupId) -> bool {
 /// The founding Add adds the first joiner, and the creator links each later
 /// one. Once all have joined, the group holds `initial` with each joiner's
 /// entry announcing the KeyPackage it joined with.
-pub(super) async fn found_device_group(
+pub(super) fn found_device_group(
     creator: &mut Device,
     initial: &DeviceRosterV1,
     joiners: &mut [&mut Device],
@@ -196,7 +196,6 @@ pub(super) async fn found_device_group(
         let (gid, created) = creator
             .engine
             .create_group(device_group_request(&founding, vec![]))
-            .await
             .unwrap();
         assert!(
             matches!(created, SendResult::FoundingGroupCreated { .. }),
@@ -204,7 +203,7 @@ pub(super) async fn found_device_group(
         );
         return gid;
     };
-    let key_package = first.engine.fresh_key_package().await.unwrap();
+    let key_package = first.engine.fresh_key_package().unwrap();
     let roster_update = update_bytes(vec![DeviceRosterOperationV1::SetDevice(
         joiner_slots[0],
         announced_entry(initial, &joiner_slots[0], &key_package),
@@ -220,18 +219,17 @@ pub(super) async fn found_device_group(
             NO_WELCOME_DEADLINE,
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let welcomes = seal_and_bind(&mut creator.engine, &welcomes);
-    assert_joins(first, &welcomes[0], &gid, creator).await;
+    assert_joins(first, &welcomes[0], &gid, creator);
     for index in 0..rest.len() {
         let (joined, waiting) = rest.split_at_mut(index);
         let joiner = &mut waiting[0];
         let joiner_slot = joiner_slots[index + 1];
-        let key_package = joiner.engine.fresh_key_package().await.unwrap();
+        let key_package = joiner.engine.fresh_key_package().unwrap();
         let roster_update = update_bytes(vec![DeviceRosterOperationV1::SetDevice(
             joiner_slot,
             announced_entry(initial, &joiner_slot, &key_package),
@@ -249,19 +247,18 @@ pub(super) async fn found_device_group(
                 roster_update,
                 deliver_until: NO_WELCOME_DEADLINE,
             })
-            .await
             .unwrap()
         else {
             panic!("a link is a group evolution")
         };
         let welcomes = seal_and_bind(&mut creator.engine, &welcomes);
-        creator.engine.confirm_published(pending).await.unwrap();
+        creator.engine.confirm_published(pending).unwrap();
         let commit = route_to_group(&msg, &gid);
-        assert_accepted(first, &commit, &gid).await;
+        assert_accepted(first, &commit, &gid);
         for member in joined.iter_mut() {
-            assert_accepted(member, &commit, &gid).await;
+            assert_accepted(member, &commit, &gid);
         }
-        assert_joins(joiner, &welcomes[0], &gid, creator).await;
+        assert_joins(joiner, &welcomes[0], &gid, creator);
     }
     gid
 }
@@ -359,7 +356,7 @@ pub(super) const NO_WELCOME_DEADLINE: Timestamp = Timestamp(u64::MAX);
 /// `creator` founds a device group under `chosen`, the id a device link
 /// chose before the group existed. The device in `key_packages`, if any,
 /// takes the last slot of `initial`, as in [`found_device_group`].
-pub(super) async fn create_under(
+pub(super) fn create_under(
     creator: &mut Device,
     initial: &DeviceRosterV1,
     key_packages: Vec<KeyPackage>,
@@ -385,18 +382,16 @@ pub(super) async fn create_under(
             NO_WELCOME_DEADLINE,
             None,
         )
-        .await
 }
 
-pub(super) async fn phone_and_laptop() -> (Device, Device, GroupId) {
+pub(super) fn phone_and_laptop() -> (Device, Device, GroupId) {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     let gid = found_device_group(
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     (phone, laptop, gid)
 }
 
@@ -406,9 +401,9 @@ fn roster_error(result: Result<SendResult, EngineError>) -> String {
         .to_string()
 }
 
-#[tokio::test]
-async fn a_device_group_holds_its_roster_from_creation() {
-    let (phone, laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_device_group_holds_its_roster_from_creation() {
+    let (phone, laptop, gid) = phone_and_laptop();
     // The founder wrote its own key into its entry, and the founding Add set
     // the laptop's, announcing the KeyPackage it joined with (D41) and
     // binding the signature key of the leaf it added (marmot#521).
@@ -431,23 +426,22 @@ async fn a_device_group_holds_its_roster_from_creation() {
     }
 }
 
-#[tokio::test]
-async fn a_device_group_is_created_under_the_id_its_link_chose() {
+#[test]
+fn a_device_group_is_created_under_the_id_its_link_chose() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     let chosen = GroupId::new(vec![0x42; 16]);
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
+    let key_package = laptop.engine.fresh_key_package().unwrap();
     let initial = roster(&[(1, "Phone"), (2, "Laptop")]);
-    let (gid, created) = create_under(&mut phone, &initial, vec![key_package.clone()], &chosen)
-        .await
-        .unwrap();
+    let (gid, created) =
+        create_under(&mut phone, &initial, vec![key_package.clone()], &chosen).unwrap();
     assert_eq!(gid, chosen);
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
     expect_link_welcome(&mut laptop, &chosen, &phone, &key_package);
-    assert_joins(&mut laptop, &welcomes[0], &chosen, &phone).await;
+    assert_joins(&mut laptop, &welcomes[0], &chosen, &phone);
     let mut expected = initial.clone();
     expected
         .devices
@@ -463,16 +457,16 @@ async fn a_device_group_is_created_under_the_id_its_link_chose() {
 /// does not list, announcing that KeyPackage. Every other founding with a
 /// member, and a roster update on any other create, is refused and leaves no
 /// group state behind.
-#[tokio::test]
-async fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
+#[test]
+fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     let mut tablet = roster_device(b"alice");
     let chosen = GroupId::new(vec![0x42; 16]);
     let founding = roster(&[(1, "Phone")]);
     let full = roster(&[(1, "Phone"), (2, "Laptop")]);
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
-    let other_key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = laptop.engine.fresh_key_package().unwrap();
+    let other_key_package = tablet.engine.fresh_key_package().unwrap();
     let sets_laptop = |key_package: &KeyPackage| {
         update_bytes(vec![DeviceRosterOperationV1::SetDevice(
             slot(2),
@@ -552,7 +546,6 @@ async fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
                 NO_WELCOME_DEADLINE,
                 None,
             )
-            .await
             .expect_err(case);
         if error == announcement {
             assert!(
@@ -584,7 +577,6 @@ async fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
     let refused = phone
         .engine
         .create_group(device_group_request(&founding, vec![key_package.clone()]))
-        .await
         .expect_err("an ordinary create adds no device")
         .to_string();
     assert!(refused.contains(exactly_one), "{refused}");
@@ -599,26 +591,25 @@ async fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
             NO_WELCOME_DEADLINE,
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
     expect_link_welcome(&mut laptop, &gid, &phone, &key_package);
-    assert_joins(&mut laptop, &welcomes[0], &gid, &phone).await;
+    assert_joins(&mut laptop, &welcomes[0], &gid, &phone);
 }
 
-#[tokio::test]
-async fn a_chosen_group_id_names_no_group_the_device_holds() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_chosen_group_id_names_no_group_the_device_holds() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let initial = roster(&[(1, "Phone")]);
     let epoch = phone.engine.epoch(&gid).unwrap();
     let held = roster_of(&phone, &gid);
 
     // Live state: refused before anything is written, and the held group is
     // untouched.
-    let refused = create_under(&mut phone, &initial, vec![], &gid).await;
+    let refused = create_under(&mut phone, &initial, vec![], &gid);
     assert!(
         refused
             .expect_err("the chosen id names a live group")
@@ -633,7 +624,7 @@ async fn a_chosen_group_id_names_no_group_the_device_holds() {
     let mut fresh = roster_device(b"alice");
     let record = phone.storage.get_group(&gid).unwrap();
     fresh.storage.put_group(&record).unwrap();
-    let refused = create_under(&mut fresh, &initial, vec![], &gid).await;
+    let refused = create_under(&mut fresh, &initial, vec![], &gid);
     assert!(
         refused
             .expect_err("the chosen id names a held record")
@@ -644,7 +635,7 @@ async fn a_chosen_group_id_names_no_group_the_device_holds() {
 
     // A group this device forgot: refused, and it stays forgotten.
     assert!(laptop.engine.forget_group_local(&gid).unwrap());
-    let refused = create_under(&mut laptop, &initial, vec![], &gid).await;
+    let refused = create_under(&mut laptop, &initial, vec![], &gid);
     assert!(
         refused
             .expect_err("the chosen id names a forgotten group")
@@ -655,8 +646,7 @@ async fn a_chosen_group_id_names_no_group_the_device_holds() {
 
     // Lengths outside 1 to 255 bytes.
     for len in [0, 256] {
-        let refused =
-            create_under(&mut laptop, &initial, vec![], &GroupId::new(vec![7; len])).await;
+        let refused = create_under(&mut laptop, &initial, vec![], &GroupId::new(vec![7; len]));
         assert!(
             refused
                 .expect_err("the chosen id has a bad length")
@@ -666,15 +656,14 @@ async fn a_chosen_group_id_names_no_group_the_device_holds() {
         );
     }
     let longest = GroupId::new(vec![7; 255]);
-    let (created, _) = create_under(&mut laptop, &initial, vec![], &longest)
-        .await
-        .expect("255 bytes is allowed");
+    let (created, _) =
+        create_under(&mut laptop, &initial, vec![], &longest).expect("255 bytes is allowed");
     assert_eq!(created, longest);
 }
 
-#[tokio::test]
-async fn a_roster_update_sets_and_removes_single_entries() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_roster_update_sets_and_removes_single_entries() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let rejected = RejectedSlotV1 {
         reason: RejectedSlotReasonV1::NotMe,
         rejected_at: 1_700_000_000,
@@ -693,8 +682,8 @@ async fn a_roster_update_sets_and_removes_single_entries() {
     expected.devices.insert(slot(2), work_laptop.clone());
     expected.rejected_slots.insert(slot(9), rejected);
 
-    let commit = send_commit(&mut phone, roster_update(&gid, operations), &gid).await;
-    assert_accepted(&mut laptop, &commit, &gid).await;
+    let commit = send_commit(&mut phone, roster_update(&gid, operations), &gid);
+    assert_accepted(&mut laptop, &commit, &gid);
     assert_eq!(roster_of(&phone, &gid), expected);
     assert_eq!(roster_of(&laptop, &gid), expected);
 
@@ -714,9 +703,8 @@ async fn a_roster_update_sets_and_removes_single_entries() {
             ],
         ),
         &gid,
-    )
-    .await;
-    assert_accepted(&mut phone, &commit, &gid).await;
+    );
+    assert_accepted(&mut phone, &commit, &gid);
     // No update touches the leaf tag key.
     let expected = DeviceRosterV1 {
         devices: [(slot(1), old_phone), (slot(2), work_laptop)]
@@ -728,9 +716,9 @@ async fn a_roster_update_sets_and_removes_single_entries() {
     assert_eq!(roster_of(&laptop, &gid), expected);
 }
 
-#[tokio::test]
-async fn the_committer_refuses_a_roster_update_that_breaks_the_roster() {
-    let (mut phone, _laptop, gid) = phone_and_laptop().await;
+#[test]
+fn the_committer_refuses_a_roster_update_that_breaks_the_roster() {
+    let (mut phone, _laptop, gid) = phone_and_laptop();
     let founded = roster_of(&phone, &gid);
     let too_many = (10..10 + MAX_LEAVES_PER_ACCOUNT as u8)
         .map(|n| DeviceRosterOperationV1::SetDevice(slot(n), entry("Spare")))
@@ -783,7 +771,7 @@ async fn the_committer_refuses_a_roster_update_that_breaks_the_roster() {
             ],
         ),
     ] {
-        let error = roster_error(phone.engine.send(roster_update(&gid, operations)).await);
+        let error = roster_error(phone.engine.send(roster_update(&gid, operations)));
         assert!(error.contains(rule), "{rule}: {error}");
     }
     // A whole roster is not an update.
@@ -791,15 +779,10 @@ async fn the_committer_refuses_a_roster_update_that_breaks_the_roster() {
         component_id: DEVICE_ROSTER_COMPONENT_ID,
         data: encode_device_roster_v1(&roster(&[(1, "Phone")])).unwrap(),
     };
-    let error = roster_error(
-        phone
-            .engine
-            .send(SendIntent::UpdateAppComponents {
-                group_id: gid.clone(),
-                updates: vec![whole],
-            })
-            .await,
-    );
+    let error = roster_error(phone.engine.send(SendIntent::UpdateAppComponents {
+        group_id: gid.clone(),
+        updates: vec![whole],
+    }));
     assert!(error.contains("device roster update"), "{error}");
     assert_eq!(roster_of(&phone, &gid), founded);
 }
@@ -807,9 +790,9 @@ async fn the_committer_refuses_a_roster_update_that_breaks_the_roster() {
 /// A member that resolves a roster update its own way, for example by taking
 /// the update's bytes as the new state, computes a different GroupContext
 /// from every other member's, so its Commit never becomes an edge.
-#[tokio::test]
-async fn receivers_apply_the_update_to_the_parents_roster() {
-    let (phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn receivers_apply_the_update_to_the_parents_roster() {
+    let (phone, mut laptop, gid) = phone_and_laptop();
     let relabelled = DeviceEntryV1 {
         tag_signature_key: Some(laptop.engine.own_signature_key()),
         ..entry("Work laptop")
@@ -836,18 +819,18 @@ async fn receivers_apply_the_update_to_the_parents_roster() {
     };
 
     let whole_replacement = commit_with(update.clone());
-    assert_rejected_on_replay(&mut laptop, &whole_replacement, &gid).await;
+    assert_rejected_on_replay(&mut laptop, &whole_replacement, &gid);
 
     let mut applied = roster_of(&phone, &gid);
     applied.devices.insert(slot(2), relabelled);
     let diff = commit_with(encode_device_roster_v1(&applied).unwrap());
-    assert_accepted(&mut laptop, &diff, &gid).await;
+    assert_accepted(&mut laptop, &diff, &gid);
     assert_eq!(roster_of(&laptop, &gid), applied);
 }
 
-#[tokio::test]
-async fn receivers_reject_a_roster_update_that_breaks_the_roster() {
-    let (phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn receivers_reject_a_roster_update_that_breaks_the_roster() {
+    let (phone, mut laptop, gid) = phone_and_laptop();
     // The committer keeps the parent's roster as the resulting state, so the
     // only fault is the operation itself.
     let removes_absent = update_bytes(vec![DeviceRosterOperationV1::RemoveDevice(slot(7))]);
@@ -866,7 +849,7 @@ async fn receivers_reject_a_roster_update_that_breaks_the_roster() {
             ..Parts::default()
         },
     );
-    assert_rejected_on_replay(&mut laptop, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut laptop, &crafted, &gid);
     let removes_roster = crafted_commit(
         &phone,
         &gid,
@@ -874,7 +857,7 @@ async fn receivers_reject_a_roster_update_that_breaks_the_roster() {
         vec![AppDataUpdateProposal::remove(DEVICE_ROSTER_COMPONENT_ID)],
         None,
     );
-    assert_rejected_on_replay(&mut laptop, &removes_roster, &gid).await;
+    assert_rejected_on_replay(&mut laptop, &removes_roster, &gid);
 
     let standalone = standalone_app_data_update(
         &phone,
@@ -882,7 +865,7 @@ async fn receivers_reject_a_roster_update_that_breaks_the_roster() {
         DEVICE_ROSTER_COMPONENT_ID,
         AppDataUpdateOperation::Update(removes_absent.into()),
     );
-    assert_rejected_at_ingest(&mut laptop, &standalone).await;
+    assert_rejected_at_ingest(&mut laptop, &standalone);
 }
 
 /// Receivers hold every device-group Commit to "Key binding" (marmot#521),
@@ -893,11 +876,11 @@ async fn receivers_reject_a_roster_update_that_breaks_the_roster() {
 /// and keeps its leaf, or records a removed slot with a key its entry did
 /// not have. A standalone proposal that changes a key is refused at ingest.
 /// The Add that binds the added leaf's key is accepted.
-#[tokio::test]
-async fn receivers_hold_a_device_group_commit_to_key_binding() {
-    let (phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn receivers_hold_a_device_group_commit_to_key_binding() {
+    let (phone, mut laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = tablet.engine.fresh_key_package().unwrap();
     let laptop_key = laptop.engine.own_signature_key();
     let laptop_leaf = load_group(&phone, &gid)
         .members()
@@ -1014,7 +997,7 @@ async fn receivers_hold_a_device_group_commit_to_key_binding() {
         ),
     ];
     for crafted in &refused {
-        assert_rejected_on_replay(&mut laptop, crafted, &gid).await;
+        assert_rejected_on_replay(&mut laptop, crafted, &gid);
     }
     let standalone = standalone_app_data_update(
         &phone,
@@ -1031,10 +1014,10 @@ async fn receivers_hold_a_device_group_commit_to_key_binding() {
             .into(),
         ),
     );
-    assert_rejected_at_ingest(&mut laptop, &standalone).await;
+    assert_rejected_at_ingest(&mut laptop, &standalone);
 
     let linked = commit(vec![set(3, bound)], vec![key_package], vec![]);
-    assert_accepted(&mut laptop, &linked, &gid).await;
+    assert_accepted(&mut laptop, &linked, &gid);
     assert_eq!(
         roster_of(&laptop, &gid).devices[&slot(3)].tag_signature_key,
         Some(tablet.engine.own_signature_key())
@@ -1110,9 +1093,9 @@ fn standalone_rotating_update(
 /// a Commit whose update path gives the committer's leaf a new key, and a
 /// standalone Update proposing one, are refused, though each leaf carries an
 /// account identity proof for its new key and changes nothing else.
-#[tokio::test]
-async fn receivers_refuse_a_device_group_leaf_that_changes_its_signature_key() {
-    let (phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn receivers_refuse_a_device_group_leaf_that_changes_its_signature_key() {
+    let (phone, mut laptop, gid) = phone_and_laptop();
     let (signer, extensions) = rotated_leaf(&phone, &gid, b"alice");
     let (_, rotating) = craft(
         &phone,
@@ -1123,18 +1106,18 @@ async fn receivers_refuse_a_device_group_leaf_that_changes_its_signature_key() {
             ..Parts::default()
         },
     );
-    assert_rejected_on_replay(&mut laptop, &rotating, &gid).await;
+    assert_rejected_on_replay(&mut laptop, &rotating, &gid);
 
     let (signer, extensions) = rotated_leaf(&phone, &gid, b"alice");
     let standalone = standalone_rotating_update(&phone, &gid, &signer, extensions);
-    assert_rejected_at_ingest(&mut laptop, &standalone).await;
+    assert_rejected_at_ingest(&mut laptop, &standalone);
 }
 
-#[tokio::test]
-async fn a_device_group_holds_only_its_accounts_devices() {
+#[test]
+fn a_device_group_holds_only_its_accounts_devices() {
     let mut phone = roster_device(b"alice");
     let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
     let error = phone
         .engine
         .create_group_with_chosen_id_and_audit_context(
@@ -1147,11 +1130,10 @@ async fn a_device_group_holds_only_its_accounts_devices() {
             NO_WELCOME_DEADLINE,
             None,
         )
-        .await
         .expect_err("a device group founded with another account is refused");
     assert!(error.to_string().contains("another account"), "{error}");
 
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let error = phone
         .engine
         .send(SendIntent::Invite {
@@ -1159,7 +1141,6 @@ async fn a_device_group_holds_only_its_accounts_devices() {
             key_packages: vec![bob_kp.clone()],
             initial_admins: vec![],
         })
-        .await
         .expect_err("inviting another account into a device group is refused");
     // The sender refuses every Invite into a device group; a receiver
     // rejects another account's leaf in one.
@@ -1169,22 +1150,22 @@ async fn a_device_group_holds_only_its_accounts_devices() {
     );
 
     let crafted = crafted_commit(&phone, &gid, vec![bob_kp.clone()], vec![], None);
-    assert_rejected_on_replay(&mut laptop, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut laptop, &crafted, &gid);
     let welcome = crafted_welcome(&phone, &gid, &[bob_kp], vec![], vec![], &bob);
     assert_eq!(
-        join_outcome(&mut bob, &welcome).await,
+        join_outcome(&mut bob, &welcome),
         refused(InputRejectionCategory::InvalidEncoding)
     );
 }
 
-#[tokio::test]
-async fn a_group_requires_the_roster_from_creation_or_never() {
+#[test]
+fn a_group_requires_the_roster_from_creation_or_never() {
     // An ordinary group whose members all support the roster cannot start
     // requiring it.
     let mut alice = roster_device(b"alice");
     let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
     assert!(!requires_roster(&alice, &gid));
     let mut ids = required(&alice.engine, &gid);
     ids.insert(DEVICE_ROSTER_COMPONENT_ID);
@@ -1207,14 +1188,13 @@ async fn a_group_requires_the_roster_from_creation_or_never() {
                 roster_component(&roster(&[(1, "Phone")])),
             ],
         })
-        .await
         .expect_err("activating the roster is refused");
     assert!(
         error.to_string().contains("from creation or never"),
         "{error}"
     );
     let crafted = crafted_commit(&alice, &gid, vec![], activation, None);
-    assert_rejected_on_replay(&mut bob, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut bob, &crafted, &gid);
     for proposal in [
         standalone_app_data_update(
             &alice,
@@ -1224,17 +1204,16 @@ async fn a_group_requires_the_roster_from_creation_or_never() {
         ),
         standalone_required_list_extensions(&alice, &gid, &ids),
     ] {
-        assert_rejected_at_ingest(&mut bob, &proposal).await;
+        assert_rejected_at_ingest(&mut bob, &proposal);
     }
 
     // A device group never stops requiring it.
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let mut ids = required(&phone.engine, &gid);
     ids.ids.remove(&DEVICE_ROSTER_COMPONENT_ID);
     let error = phone
         .engine
         .send(update_required(&gid, &ids))
-        .await
         .expect_err("un-requiring the roster is refused");
     assert!(
         error.to_string().contains("from creation or never"),
@@ -1250,7 +1229,7 @@ async fn a_group_requires_the_roster_from_creation_or_never() {
         ],
         None,
     );
-    assert_rejected_on_replay(&mut laptop, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut laptop, &crafted, &gid);
     for proposal in [
         standalone_app_data_update(
             &phone,
@@ -1269,7 +1248,7 @@ async fn a_group_requires_the_roster_from_creation_or_never() {
         ),
         standalone_dictionary_extensions(&phone, &gid, DEVICE_ROSTER_COMPONENT_ID, vec![0xff]),
     ] {
-        assert_rejected_at_ingest(&mut laptop, &proposal).await;
+        assert_rejected_at_ingest(&mut laptop, &proposal);
     }
     // A whole valid roster in a GroupContextExtensions proposal is admitted.
     let replacement = standalone_dictionary_extensions(
@@ -1278,7 +1257,7 @@ async fn a_group_requires_the_roster_from_creation_or_never() {
         DEVICE_ROSTER_COMPONENT_ID,
         encode_device_roster_v1(&roster(&[(1, "Phone"), (2, "Laptop"), (3, "Tablet")])).unwrap(),
     );
-    let outcome = laptop.engine.ingest(replacement).await.unwrap();
+    let outcome = laptop.engine.ingest(replacement).unwrap();
     assert!(
         !matches!(outcome, IngestOutcome::Rejected { .. }),
         "unexpected rejection: {outcome:?}"
@@ -1287,12 +1266,12 @@ async fn a_group_requires_the_roster_from_creation_or_never() {
 
 /// Before a group requires the roster, bytes under its id are unknown data:
 /// an update replaces them whole and nobody parses them.
-#[tokio::test]
-async fn roster_bytes_are_unknown_data_in_other_groups() {
+#[test]
+fn roster_bytes_are_unknown_data_in_other_groups() {
     let mut alice = roster_device(b"alice");
     let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
     let commit = send_commit(
         &mut alice,
         SendIntent::UpdateAppComponents {
@@ -1303,14 +1282,13 @@ async fn roster_bytes_are_unknown_data_in_other_groups() {
             }],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut bob, &commit, &gid).await;
+    );
+    assert_accepted(&mut bob, &commit, &gid);
     assert_eq!(roster_bytes_of(&bob, &gid), Some(vec![0xff, 0x00]));
 
     // Creation never writes a roster into a group that does not require it.
     let mut carol = roster_device(b"carol");
-    let carol_kp = carol.engine.fresh_key_package().await.unwrap();
+    let carol_kp = carol.engine.fresh_key_package().unwrap();
     let error = alice
         .engine
         .create_group_with_optional_app_components(
@@ -1324,7 +1302,6 @@ async fn roster_bytes_are_unknown_data_in_other_groups() {
             },
             vec![roster_component(&roster(&[(1, "Phone")]))],
         )
-        .await
         .expect_err("an optional roster is refused");
     assert!(
         error.to_string().contains("optional device roster"),
@@ -1367,8 +1344,8 @@ fn refused_replacement(events: &[GroupEvent]) -> bool {
 /// in the queue. The drain applies the rename first and then refuses the
 /// replacement: it is retired and announced, and the rename stands. Computed
 /// again from the new entry, the edit goes out.
-#[tokio::test]
-async fn a_queued_device_entry_replacement_never_lands_on_a_changed_entry() {
+#[test]
+fn a_queued_device_entry_replacement_never_lands_on_a_changed_entry() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
     let mut phone = clocked_roster_device(b"alice", &clock);
     let mut laptop = roster_device(b"alice");
@@ -1376,17 +1353,12 @@ async fn a_queued_device_entry_replacement_never_lands_on_a_changed_entry() {
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     let rename = replace(&laptop, &gid, 2, "Mine");
-    let laptop_rename = send_commit(&mut laptop, rename, &gid).await;
-    buffer_unsettled(&mut phone, &laptop_rename).await;
+    let laptop_rename = send_commit(&mut laptop, rename, &gid);
+    buffer_unsettled(&mut phone, &laptop_rename);
 
-    let queued = phone
-        .engine
-        .send(replace(&phone, &gid, 2, "Work"))
-        .await
-        .unwrap();
+    let queued = phone.engine.send(replace(&phone, &gid, 2, "Work")).unwrap();
     assert!(matches!(queued, SendResult::Queued { .. }), "{queued:?}");
     assert_eq!(queued_intents(&phone, &gid).len(), 1);
     phone.engine.drain_events();
@@ -1397,30 +1369,26 @@ async fn a_queued_device_entry_replacement_never_lands_on_a_changed_entry() {
     let drained = phone
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, clock.now().monotonic_ms)
-        .await
         .unwrap();
     assert!(drained.is_empty(), "{drained:?}");
     assert!(queued_intents(&phone, &gid).is_empty());
     assert!(refused_replacement(&phone.engine.drain_events()));
     assert_eq!(roster_of(&phone, &gid).devices[&slot(2)].label, "Mine");
 
-    let SendResult::GroupEvolution { pending, .. } = phone
-        .engine
-        .send(replace(&phone, &gid, 2, "Work"))
-        .await
-        .unwrap()
+    let SendResult::GroupEvolution { pending, .. } =
+        phone.engine.send(replace(&phone, &gid, 2, "Work")).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
-    phone.engine.confirm_published(pending).await.unwrap();
+    phone.engine.confirm_published(pending).unwrap();
     assert_eq!(roster_of(&phone, &gid).devices[&slot(2)].label, "Work");
 }
 
 /// Every send settles the group's convergence input first, deferred peels
 /// included, and that can apply a sibling's rename of the entry being
 /// replaced. The replacement is then refused and nothing is kept.
-#[tokio::test]
-async fn a_device_entry_replacement_never_lands_on_an_entry_its_send_changed() {
+#[test]
+fn a_device_entry_replacement_never_lands_on_an_entry_its_send_changed() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
     let mut phone = clocked_roster_device(b"alice", &clock);
     let mut laptop = roster_device(b"alice");
@@ -1428,16 +1396,15 @@ async fn a_device_entry_replacement_never_lands_on_an_entry_its_send_changed() {
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     let read_at = phone.engine.epoch(&gid).unwrap();
     let rename = replace(&laptop, &gid, 2, "Mine");
-    let laptop_rename = send_commit(&mut laptop, rename, &gid).await;
-    buffer_unsettled(&mut phone, &laptop_rename).await;
+    let laptop_rename = send_commit(&mut laptop, rename, &gid);
+    buffer_unsettled(&mut phone, &laptop_rename);
     clock.advance_ms(30_000);
 
     let stale = replace(&phone, &gid, 2, "Work");
-    let refused = phone.engine.send(stale).await;
+    let refused = phone.engine.send(stale);
     assert!(
         matches!(&refused, Err(EngineError::DeviceEntryChanged { group_id }) if *group_id == gid),
         "{refused:?}"
@@ -1455,8 +1422,8 @@ async fn a_device_entry_replacement_never_lands_on_an_entry_its_send_changed() {
 /// self-update this device adopted, and a privileged commit outranks an
 /// ordinary one. The epoch does not move, the entry does, and the
 /// replacement is refused.
-#[tokio::test]
-async fn a_device_entry_replacement_never_lands_on_a_rival_branch_at_the_same_epoch() {
+#[test]
+fn a_device_entry_replacement_never_lands_on_a_rival_branch_at_the_same_epoch() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
     let mut phone = clocked_roster_device(b"alice", &clock);
     let mut laptop = roster_device(b"alice");
@@ -1465,28 +1432,26 @@ async fn a_device_entry_replacement_never_lands_on_a_rival_branch_at_the_same_ep
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop"), (3, "Tablet")]),
         &mut [&mut laptop, &mut tablet],
-    )
-    .await;
+    );
     let rename = replace(&laptop, &gid, 2, "Mine");
-    let laptop_rename = send_commit(&mut laptop, rename, &gid).await;
+    let laptop_rename = send_commit(&mut laptop, rename, &gid);
     let tablet_update = send_commit(
         &mut tablet,
         SendIntent::SelfUpdate {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
-    buffer_unsettled(&mut phone, &tablet_update).await;
+    );
+    buffer_unsettled(&mut phone, &tablet_update);
     clock.advance_ms(30_000);
-    phone.engine.advance_convergence_inputs(&gid).await.unwrap();
+    phone.engine.advance_convergence_inputs(&gid).unwrap();
     let read_at = phone.engine.epoch(&gid).unwrap();
     assert_eq!(roster_of(&phone, &gid).devices[&slot(2)].label, "Laptop");
-    buffer_unsettled(&mut phone, &laptop_rename).await;
+    buffer_unsettled(&mut phone, &laptop_rename);
     clock.advance_ms(30_000);
 
     let stale = replace(&phone, &gid, 2, "Work");
-    let refused = phone.engine.send(stale).await;
+    let refused = phone.engine.send(stale);
     assert!(
         matches!(&refused, Err(EngineError::DeviceEntryChanged { group_id }) if *group_id == gid),
         "{refused:?}"
@@ -1505,7 +1470,7 @@ async fn a_device_entry_replacement_never_lands_on_a_rival_branch_at_the_same_ep
 /// other's commit. Both are one account, so which commit wins is up to the
 /// tip digest; returns the loser, the winner, the group and the loser's
 /// supersession report.
-async fn race_entry_replacements(
+fn race_entry_replacements(
     phone_slot: u8,
     laptop_slot: u8,
 ) -> (Device, Device, GroupId, SupersededIntentReport) {
@@ -1513,13 +1478,12 @@ async fn race_entry_replacements(
         |phone, gid| replace(phone, gid, phone_slot, "By phone"),
         |laptop, gid| replace(laptop, gid, laptop_slot, "By laptop"),
     )
-    .await
 }
 
 /// The phone sends `by_phone` and the laptop `by_laptop`, both computed from
 /// the same epoch, and each adjudicates the other's commit; returns as
 /// [`race_entry_replacements`] does.
-async fn race_roster_commits(
+fn race_roster_commits(
     by_phone: impl FnOnce(&Device, &GroupId) -> SendIntent,
     by_laptop: impl FnOnce(&Device, &GroupId) -> SendIntent,
 ) -> (Device, Device, GroupId, SupersededIntentReport) {
@@ -1529,12 +1493,11 @@ async fn race_roster_commits(
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
-    race_prepared_roster_commits(phone, laptop, gid, by_phone, by_laptop).await
+    );
+    race_prepared_roster_commits(phone, laptop, gid, by_phone, by_laptop)
 }
 
-async fn race_prepared_roster_commits(
+fn race_prepared_roster_commits(
     mut phone: Device,
     mut laptop: Device,
     gid: GroupId,
@@ -1542,9 +1505,9 @@ async fn race_prepared_roster_commits(
     by_laptop: impl FnOnce(&Device, &GroupId) -> SendIntent,
 ) -> (Device, Device, GroupId, SupersededIntentReport) {
     let by_phone = by_phone(&phone, &gid);
-    let phone_commit = send_commit(&mut phone, by_phone, &gid).await;
+    let phone_commit = send_commit(&mut phone, by_phone, &gid);
     let by_laptop = by_laptop(&laptop, &gid);
-    let laptop_commit = send_commit(&mut laptop, by_laptop, &gid).await;
+    let laptop_commit = send_commit(&mut laptop, by_laptop, &gid);
     for (device, rival) in [(&mut phone, &laptop_commit), (&mut laptop, &phone_commit)] {
         device
             .engine
@@ -1583,9 +1546,9 @@ async fn race_prepared_roster_commits(
 
 /// A superseded replacement is re-issued when the winning branch left its
 /// entry alone, even though the winner changed the roster.
-#[tokio::test]
-async fn a_superseded_device_entry_replacement_is_reissued_when_the_winner_left_its_entry_alone() {
-    let (mut loser, _winner, gid, report) = race_entry_replacements(1, 2).await;
+#[test]
+fn a_superseded_device_entry_replacement_is_reissued_when_the_winner_left_its_entry_alone() {
+    let (mut loser, _winner, gid, report) = race_entry_replacements(1, 2);
     assert_eq!(report.kind, SupersededIntentKind::AppComponents);
     assert_eq!(report.outcome, SupersededIntentOutcome::Reissued);
     assert_eq!(queued_intents(&loser, &gid).len(), 1);
@@ -1593,12 +1556,11 @@ async fn a_superseded_device_entry_replacement_is_reissued_when_the_winner_left_
     let drained = loser
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 2_000_000)
-        .await
         .unwrap();
     let [SendResult::GroupEvolution { pending, .. }] = drained.as_slice() else {
         panic!("the re-issued replacement is prepared: {drained:?}")
     };
-    loser.engine.confirm_published(*pending).await.unwrap();
+    loser.engine.confirm_published(*pending).unwrap();
     let devices = roster_of(&loser, &gid).devices;
     assert_eq!(devices[&slot(1)].label, "By phone");
     assert_eq!(devices[&slot(2)].label, "By laptop");
@@ -1606,9 +1568,9 @@ async fn a_superseded_device_entry_replacement_is_reissued_when_the_winner_left_
 
 /// A moved-status Commit retains and reissues its full-entry CAS through
 /// the same native supersession owner as other roster replacements.
-#[tokio::test]
-async fn a_superseded_moved_status_is_reissued_when_its_old_entry_is_unchanged() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_superseded_moved_status_is_reissued_when_its_old_entry_is_unchanged() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     super::device_tag::hold_slot(&phone, slot(1));
     super::device_tag::hold_slot(&laptop, slot(2));
     phone
@@ -1619,8 +1581,8 @@ async fn a_superseded_moved_status_is_reissued_when_its_old_entry_is_unchanged()
         .engine
         .set_device_tag_group(Some(gid.clone()))
         .unwrap();
-    super::device_tag::set_own_key(&mut phone, slot(1), &gid, &mut [&mut laptop]).await;
-    super::device_tag::set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]).await;
+    super::device_tag::set_own_key(&mut phone, slot(1), &gid, &mut [&mut laptop]);
+    super::device_tag::set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
     let before = roster_of(&phone, &gid);
     assert_eq!(before, roster_of(&laptop, &gid));
     for (device, own_slot) in [(&phone, slot(1)), (&laptop, slot(2))] {
@@ -1641,8 +1603,7 @@ async fn a_superseded_moved_status_is_reissued_when_its_old_entry_is_unchanged()
         gid,
         |device, group_id| moved(device, group_id, slot(1)),
         |device, group_id| moved(device, group_id, slot(2)),
-    )
-    .await;
+    );
     assert_eq!(report.kind, SupersededIntentKind::AppComponents);
     assert_eq!(report.outcome, SupersededIntentOutcome::Reissued);
     let queued = queued_intents(&loser, &gid);
@@ -1653,12 +1614,11 @@ async fn a_superseded_moved_status_is_reissued_when_its_old_entry_is_unchanged()
     let drained = loser
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 2_000_000)
-        .await
         .unwrap();
     let [SendResult::GroupEvolution { pending, .. }] = drained.as_slice() else {
         panic!("the reissued moved status is prepared: {drained:?}")
     };
-    loser.engine.confirm_published(*pending).await.unwrap();
+    loser.engine.confirm_published(*pending).unwrap();
     let mut expected = before;
     for entry in expected.devices.values_mut() {
         entry.status = DeviceStatusV1::Moved;
@@ -1668,9 +1628,9 @@ async fn a_superseded_moved_status_is_reissued_when_its_old_entry_is_unchanged()
 
 /// A superseded replacement whose entry the winning branch changed is a
 /// conflict: the winner's entry stands and nothing is queued.
-#[tokio::test]
-async fn a_superseded_device_entry_replacement_of_an_entry_the_winner_changed_is_a_conflict() {
-    let (loser, winner, gid, report) = race_entry_replacements(2, 2).await;
+#[test]
+fn a_superseded_device_entry_replacement_of_an_entry_the_winner_changed_is_a_conflict() {
+    let (loser, winner, gid, report) = race_entry_replacements(2, 2);
     assert_eq!(report.outcome, SupersededIntentOutcome::Conflict);
     assert!(queued_intents(&loser, &gid).is_empty());
     assert_eq!(
@@ -1702,22 +1662,21 @@ fn account(writer: u8, key: u8) -> AccountEntryV1 {
 
 /// An account entry replacement is one `SetAccount`: every member reads the
 /// new account entry, and every device entry stays as it was.
-#[tokio::test]
-async fn an_account_entry_replacement_sets_only_the_account_entry() {
+#[test]
+fn an_account_entry_replacement_sets_only_the_account_entry() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     let gid = found_device_group(
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     let devices = roster_of(&laptop, &gid).devices;
     assert_eq!(roster_of(&laptop, &gid).account, AccountEntryV1::default());
 
     let by_phone = set_account(&phone, &gid, 1, 7);
-    let commit = send_commit(&mut phone, by_phone, &gid).await;
-    assert_accepted(&mut laptop, &commit, &gid).await;
+    let commit = send_commit(&mut phone, by_phone, &gid);
+    assert_accepted(&mut laptop, &commit, &gid);
     for device in [&phone, &laptop] {
         let roster = roster_of(device, &gid);
         assert_eq!(roster.account, account(1, 7));
@@ -1730,8 +1689,8 @@ async fn an_account_entry_replacement_sets_only_the_account_entry() {
 /// nothing is kept, and the caller is not told a change was made that the
 /// drain could still refuse. Once the sibling's settles, one computed from
 /// the old entry is refused as stale, and one computed again goes out.
-#[tokio::test]
-async fn an_account_entry_replacement_is_refused_rather_than_queued() {
+#[test]
+fn an_account_entry_replacement_is_refused_rather_than_queued() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
     let mut phone = clocked_roster_device(b"alice", &clock);
     let mut laptop = roster_device(b"alice");
@@ -1739,13 +1698,12 @@ async fn an_account_entry_replacement_is_refused_rather_than_queued() {
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     let by_laptop = set_account(&laptop, &gid, 2, 7);
-    let laptop_commit = send_commit(&mut laptop, by_laptop, &gid).await;
-    buffer_unsettled(&mut phone, &laptop_commit).await;
+    let laptop_commit = send_commit(&mut laptop, by_laptop, &gid);
+    buffer_unsettled(&mut phone, &laptop_commit);
 
-    let refused = phone.engine.send(set_account(&phone, &gid, 1, 8)).await;
+    let refused = phone.engine.send(set_account(&phone, &gid, 1, 8));
     assert!(
         matches!(&refused, Err(EngineError::AccountEntryUnsettled { group_id }) if *group_id == gid),
         "{refused:?}"
@@ -1754,38 +1712,34 @@ async fn an_account_entry_replacement_is_refused_rather_than_queued() {
 
     let read_before = set_account(&phone, &gid, 1, 8);
     clock.advance_ms(30_000);
-    phone.engine.advance_convergence(&gid).await.unwrap();
+    phone.engine.advance_convergence(&gid).unwrap();
     assert_eq!(roster_of(&phone, &gid).account, account(2, 7));
-    let stale = phone.engine.send(read_before).await;
+    let stale = phone.engine.send(read_before);
     assert!(
         matches!(&stale, Err(EngineError::AccountEntryChanged { group_id }) if *group_id == gid),
         "{stale:?}"
     );
 
-    let SendResult::GroupEvolution { pending, .. } = phone
-        .engine
-        .send(set_account(&phone, &gid, 1, 8))
-        .await
-        .unwrap()
+    let SendResult::GroupEvolution { pending, .. } =
+        phone.engine.send(set_account(&phone, &gid, 1, 8)).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
-    phone.engine.confirm_published(pending).await.unwrap();
+    phone.engine.confirm_published(pending).unwrap();
     assert_eq!(roster_of(&phone, &gid).account, account(1, 8));
 }
 
 /// An account entry replacement made while an intent waits in the group's
 /// queue is refused the same way, and the waiting intent is kept (mdk#2842).
-#[tokio::test]
-async fn an_account_entry_replacement_behind_a_queued_intent_is_refused() {
+#[test]
+fn an_account_entry_replacement_behind_a_queued_intent_is_refused() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     let gid = found_device_group(
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     queue(
         &phone,
         &gid,
@@ -1795,7 +1749,7 @@ async fn an_account_entry_replacement_behind_a_queued_intent_is_refused() {
         },
     );
 
-    let refused = phone.engine.send(set_account(&phone, &gid, 1, 8)).await;
+    let refused = phone.engine.send(set_account(&phone, &gid, 1, 8));
     assert!(
         matches!(&refused, Err(EngineError::AccountEntryUnsettled { group_id }) if *group_id == gid),
         "{refused:?}"
@@ -1806,8 +1760,8 @@ async fn an_account_entry_replacement_behind_a_queued_intent_is_refused() {
 /// The convergence input a send settles first can change the account entry
 /// the replacement was computed from; it is then refused and nothing is
 /// kept.
-#[tokio::test]
-async fn an_account_entry_replacement_never_lands_on_an_entry_its_send_changed() {
+#[test]
+fn an_account_entry_replacement_never_lands_on_an_entry_its_send_changed() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
     let mut phone = clocked_roster_device(b"alice", &clock);
     let mut laptop = roster_device(b"alice");
@@ -1815,15 +1769,14 @@ async fn an_account_entry_replacement_never_lands_on_an_entry_its_send_changed()
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     let by_laptop = set_account(&laptop, &gid, 2, 7);
-    let laptop_commit = send_commit(&mut laptop, by_laptop, &gid).await;
-    buffer_unsettled(&mut phone, &laptop_commit).await;
+    let laptop_commit = send_commit(&mut laptop, by_laptop, &gid);
+    buffer_unsettled(&mut phone, &laptop_commit);
     clock.advance_ms(30_000);
 
     let stale = set_account(&phone, &gid, 1, 8);
-    let refused = phone.engine.send(stale).await;
+    let refused = phone.engine.send(stale);
     assert!(
         matches!(&refused, Err(EngineError::AccountEntryChanged { group_id }) if *group_id == gid),
         "{refused:?}"
@@ -1836,25 +1789,23 @@ async fn an_account_entry_replacement_never_lands_on_an_entry_its_send_changed()
 /// branch left the account entry alone, and a superseded rename is re-issued
 /// over a winner that changed only the account entry: whichever loses, both
 /// changes land.
-#[tokio::test]
-async fn a_superseded_account_entry_replacement_is_reissued_when_the_winner_left_it_alone() {
+#[test]
+fn a_superseded_account_entry_replacement_is_reissued_when_the_winner_left_it_alone() {
     let (mut loser, _winner, gid, report) = race_roster_commits(
         |phone, gid| set_account(phone, gid, 1, 7),
         |laptop, gid| replace(laptop, gid, 2, "By laptop"),
-    )
-    .await;
+    );
     assert_eq!(report.kind, SupersededIntentKind::AppComponents);
     assert_eq!(report.outcome, SupersededIntentOutcome::Reissued);
 
     let drained = loser
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 2_000_000)
-        .await
         .unwrap();
     let [SendResult::GroupEvolution { pending, .. }] = drained.as_slice() else {
         panic!("the re-issued change is prepared: {drained:?}")
     };
-    loser.engine.confirm_published(*pending).await.unwrap();
+    loser.engine.confirm_published(*pending).unwrap();
     let roster = roster_of(&loser, &gid);
     assert_eq!(roster.account, account(1, 7));
     assert_eq!(roster.devices[&slot(2)].label, "By laptop");
@@ -1862,13 +1813,12 @@ async fn a_superseded_account_entry_replacement_is_reissued_when_the_winner_left
 
 /// Two account entry replacements from the same epoch: the loser's is a
 /// conflict, the winner's entry stands and nothing is queued.
-#[tokio::test]
-async fn a_superseded_account_entry_replacement_the_winner_changed_is_a_conflict() {
+#[test]
+fn a_superseded_account_entry_replacement_the_winner_changed_is_a_conflict() {
     let (loser, winner, gid, report) = race_roster_commits(
         |phone, gid| set_account(phone, gid, 1, 7),
         |laptop, gid| set_account(laptop, gid, 2, 8),
-    )
-    .await;
+    );
     assert_eq!(report.outcome, SupersededIntentOutcome::Conflict);
     assert!(queued_intents(&loser, &gid).is_empty());
     assert_eq!(

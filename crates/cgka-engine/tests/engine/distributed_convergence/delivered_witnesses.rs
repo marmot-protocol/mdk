@@ -12,12 +12,12 @@ use super::*;
 use cgka_traits::convergence_pass::ConvergencePassMemberRole;
 use cgka_traits::storage::OpenMlsContentFilter;
 
-async fn ingest_processed(
+fn ingest_processed(
     engine: &mut Engine<SqliteAccountStorage>,
     storage: &SqliteAccountStorage,
     msg: TransportMessage,
 ) {
-    let outcome = engine.ingest(msg.clone()).await.unwrap();
+    let outcome = engine.ingest(msg.clone()).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Processed),
         "delivered application must apply directly, got {outcome:?}"
@@ -36,12 +36,12 @@ fn pass_member_ids(storage: &SqliteAccountStorage, group_id: &GroupId) -> Vec<Me
         .collect()
 }
 
-#[tokio::test]
-async fn a_pass_leaves_out_delivered_applications_that_cannot_witness_a_branch() {
+#[test]
+fn a_pass_leaves_out_delivered_applications_that_cannot_witness_a_branch() {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut bob, _bob_storage) = build_client(b"bob");
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "delivered-witnesses".into(),
@@ -51,22 +51,19 @@ async fn a_pass_leaves_out_delivered_applications_that_cannot_witness_a_branch()
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
 
     let mut delivered = Vec::new();
     for index in 0..4 {
-        let app = send_app(&mut bob, &group_id, format!("history {index}").into_bytes()).await;
-        ingest_processed(&mut alice, &alice_storage, app.clone()).await;
+        let app = send_app(&mut bob, &group_id, format!("history {index}").into_bytes());
+        ingest_processed(&mut alice, &alice_storage, app.clone());
         delivered.push(app);
     }
     alice.drain_events();
@@ -75,10 +72,9 @@ async fn a_pass_leaves_out_delivered_applications_that_cannot_witness_a_branch()
         bob.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap(),
     );
-    bob.confirm_published(bob_pending).await.unwrap();
+    bob.confirm_published(bob_pending).unwrap();
     let target_epoch = bob.epoch(&group_id).unwrap();
     alice
         .buffer_openmls_convergence_message_at(&group_id, route(commit.clone(), &group_id), 1_000)
@@ -120,17 +116,17 @@ async fn a_pass_leaves_out_delivered_applications_that_cannot_witness_a_branch()
 /// two delivered applications (a witness quorum, worth one commit of depth)
 /// keep L canonical. Leaving them out after W lowered the replay start would
 /// reorganize Carol onto W.
-#[tokio::test]
-async fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesses() {
+#[test]
+fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesses() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut bob, _bob_storage) = build_client(b"bob");
     let (mut carol, carol_storage) = build_client(b"carol");
     let (mut frank, _frank_storage) = build_client(b"frank");
 
     let members = vec![
-        bob.fresh_key_package().await.unwrap(),
-        carol.fresh_key_package().await.unwrap(),
-        frank.fresh_key_package().await.unwrap(),
+        bob.fresh_key_package().unwrap(),
+        carol.fresh_key_package().unwrap(),
+        frank.fresh_key_package().unwrap(),
     ];
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -141,22 +137,19 @@ async fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesse
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     for (engine, name) in [
         (&mut bob, b"bob".as_slice()),
         (&mut carol, b"carol".as_slice()),
         (&mut frank, b"frank".as_slice()),
     ] {
-        join_raw(engine, welcome_for(&welcomes, name))
-            .await
-            .unwrap();
+        join_raw(engine, welcome_for(&welcomes, name)).unwrap();
     }
     let fork_epoch = carol.epoch(&group_id).unwrap();
 
@@ -173,7 +166,6 @@ async fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesse
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
     let (w_commit, w_pending) = evolution(
@@ -181,20 +173,18 @@ async fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesse
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
-    losing.confirm_published(l_pending).await.unwrap();
-    winning.confirm_published(w_pending).await.unwrap();
+    losing.confirm_published(l_pending).unwrap();
+    winning.confirm_published(w_pending).unwrap();
     let (w_child, w_child_pending) = evolution(
         winning
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
-    winning.confirm_published(w_child_pending).await.unwrap();
+    winning.confirm_published(w_child_pending).unwrap();
 
     frank
         .buffer_openmls_convergence_message_at(&group_id, route(l_commit.clone(), &group_id), 1_000)
@@ -204,8 +194,8 @@ async fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesse
         .unwrap();
     assert_eq!(frank.epoch(&group_id).unwrap().0, fork_epoch.0 + 1);
     let witnesses = [
-        send_app(losing, &group_id, b"witness from the committer".to_vec()).await,
-        send_app(&mut frank, &group_id, b"witness from frank".to_vec()).await,
+        send_app(losing, &group_id, b"witness from the committer".to_vec()),
+        send_app(&mut frank, &group_id, b"witness from frank".to_vec()),
     ];
 
     // Carol adopts L and delivers both applications.
@@ -328,11 +318,11 @@ fn engine_keeps(record: &MessageRecord, filter: OpenMlsContentFilter) -> bool {
 /// SQLite derives its content columns from the stored payload; whatever it
 /// leaves out must be exactly what the engine's own projection of the same
 /// real OpenMLS messages leaves out.
-#[tokio::test]
-async fn sqlite_content_listing_matches_the_engines_projection() {
+#[test]
+fn sqlite_content_listing_matches_the_engines_projection() {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut bob, _bob_storage) = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "content-listing-parity".into(),
@@ -342,50 +332,45 @@ async fn sqlite_content_listing_matches_the_engines_projection() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
 
     for index in 0..2 {
-        let app = send_app(&mut bob, &group_id, format!("before {index}").into_bytes()).await;
-        ingest_processed(&mut alice, &alice_storage, app).await;
+        let app = send_app(&mut bob, &group_id, format!("before {index}").into_bytes());
+        ingest_processed(&mut alice, &alice_storage, app);
     }
-    send_app(&mut alice, &group_id, b"own".to_vec()).await;
+    send_app(&mut alice, &group_id, b"own".to_vec());
     let (commit, bob_pending) = evolution(
         bob.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap(),
     );
-    bob.confirm_published(bob_pending).await.unwrap();
+    bob.confirm_published(bob_pending).unwrap();
     alice
         .buffer_openmls_convergence_message_at(&group_id, route(commit, &group_id), 1_000)
         .unwrap();
     alice
         .converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .unwrap();
-    let app = send_app(&mut bob, &group_id, b"after".to_vec()).await;
-    ingest_processed(&mut alice, &alice_storage, app).await;
+    let app = send_app(&mut bob, &group_id, b"after".to_vec());
+    ingest_processed(&mut alice, &alice_storage, app);
     let leave = route(
         proposal(
             bob.send(SendIntent::Leave {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
         ),
         &group_id,
     );
-    alice.ingest(leave).await.unwrap();
+    alice.ingest(leave).unwrap();
 
     const STATES: [MessageState; 5] = [
         MessageState::Sent,
@@ -464,23 +449,23 @@ enum PendingArrival {
 /// anchor. A delivered application from the same epoch replayed before it
 /// steps the ratchet close enough, so a pass must keep it even though it can
 /// never witness a branch.
-#[tokio::test]
-async fn a_pass_keeps_delivered_applications_a_pending_one_needs_to_decrypt() {
+#[test]
+fn a_pass_keeps_delivered_applications_a_pending_one_needs_to_decrypt() {
     for arrival in [
         PendingArrival::BeforeThePassOpens,
         PendingArrival::WhileThePassCollects,
     ] {
-        check_ratchet_dependency(arrival).await;
+        check_ratchet_dependency(arrival);
     }
 }
 
-async fn check_ratchet_dependency(arrival: PendingArrival) {
+fn check_ratchet_dependency(arrival: PendingArrival) {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut bob, _bob_storage) = build_client(b"bob");
     let (mut carol, _carol_storage) = build_client(b"carol");
     let members = vec![
-        bob.fresh_key_package().await.unwrap(),
-        carol.fresh_key_package().await.unwrap(),
+        bob.fresh_key_package().unwrap(),
+        carol.fresh_key_package().unwrap(),
     ];
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -491,33 +476,25 @@ async fn check_ratchet_dependency(arrival: PendingArrival) {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob"))
-        .await
-        .unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
     let fork_epoch = alice.epoch(&group_id).unwrap();
 
     // Bob's generations 0..1,200 at the fork epoch, none of which Alice has.
     let mut bob_apps = Vec::new();
     for generation in 0..1_200 {
-        bob_apps.push(
-            send_app(
-                &mut bob,
-                &group_id,
-                format!("gen {generation}").into_bytes(),
-            )
-            .await,
-        );
+        bob_apps.push(send_app(
+            &mut bob,
+            &group_id,
+            format!("gen {generation}").into_bytes(),
+        ));
     }
     // A delivered generation `d` and a pending generation `p` beyond the
     // forward limit from the anchor but within it from `d`, with `d` sorting
@@ -535,10 +512,9 @@ async fn check_ratchet_dependency(arrival: PendingArrival) {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
-    carol.confirm_published(carol_pending).await.unwrap();
+    carol.confirm_published(carol_pending).unwrap();
     alice
         .buffer_openmls_convergence_message_at(&group_id, route(carol_commit, &group_id), 1_000)
         .unwrap();
@@ -547,14 +523,13 @@ async fn check_ratchet_dependency(arrival: PendingArrival) {
         .unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap().0, fork_epoch.0 + 1);
     // The late delivery steps only the live past-epoch ratchet, not the anchor.
-    ingest_processed(&mut alice, &alice_storage, delivered.clone()).await;
+    ingest_processed(&mut alice, &alice_storage, delivered.clone());
     alice.drain_events();
 
     let (rival, _rival_pending) = evolution(
         bob.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap(),
     );
     let rival = route(rival, &group_id);

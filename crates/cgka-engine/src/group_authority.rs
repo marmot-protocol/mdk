@@ -181,7 +181,7 @@ mod tests {
     use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
     use cgka_traits::storage::GroupStorage;
 
-    async fn fixture() -> (Engine<storage_sqlite::SqliteAccountStorage>, GroupId) {
+    fn fixture() -> (Engine<storage_sqlite::SqliteAccountStorage>, GroupId) {
         let mut engine = test_engine();
         let (group, created) = engine
             .create_group(CreateGroupRequest {
@@ -192,21 +192,20 @@ mod tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         if let SendResult::GroupCreated { pending, .. } = created {
             assert_eq!(
                 engine.group_authority(&group).unwrap().lifecycle,
                 GroupLifecycleState::PendingPublish
             );
-            engine.confirm_published(pending).await.unwrap();
+            engine.confirm_published(pending).unwrap();
         }
         (engine, group)
     }
 
-    #[tokio::test]
-    async fn canonical_membership_ignores_staged_roster_and_honors_terminal_copy() {
-        let (engine, group) = fixture().await;
+    #[test]
+    fn canonical_membership_ignores_staged_roster_and_honors_terminal_copy() {
+        let (engine, group) = fixture();
         let canonical = engine.canonical_group_membership(&group).unwrap();
         assert!(canonical.local_leaf_active);
         assert_eq!(canonical.member_leaves.len(), 1);
@@ -231,9 +230,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn group_authority_stays_consistent_across_message_ratchets_and_other_groups() {
-        let (mut engine, group) = fixture().await;
+    #[test]
+    fn group_authority_stays_consistent_across_message_ratchets_and_other_groups() {
+        let (mut engine, group) = fixture();
         let first = engine.group_authority(&group).unwrap();
         assert!(first.facts.is_member);
         assert!(first.facts.is_admin);
@@ -263,7 +262,6 @@ mod tests {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap();
         engine
             .create_group(CreateGroupRequest {
@@ -274,14 +272,13 @@ mod tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         assert_eq!(engine.group_authority(&group).unwrap(), first);
     }
 
-    #[tokio::test]
-    async fn group_authority_reads_aborted_and_replaced_records_consistently() {
-        let (engine, group) = fixture().await;
+    #[test]
+    fn group_authority_reads_aborted_and_replaced_records_consistently() {
+        let (engine, group) = fixture();
         let initial = engine.group_authority(&group).unwrap();
         let mut record = engine.storage.get_group(&group).unwrap();
         engine
@@ -306,9 +303,9 @@ mod tests {
         assert_eq!(engine.group_authority(&group).unwrap(), initial);
     }
 
-    #[tokio::test]
-    async fn group_authority_missing_or_unhydrated_epoch_never_defaults_to_stable() {
-        let (mut engine, group) = fixture().await;
+    #[test]
+    fn group_authority_missing_or_unhydrated_epoch_never_defaults_to_stable() {
+        let (mut engine, group) = fixture();
         engine.group_authority(&group).unwrap();
         engine.epoch_manager.clear_group_state(&group);
         assert!(matches!(
@@ -327,9 +324,9 @@ mod tests {
             Err(EngineError::Storage(cgka_traits::StorageError::Closed(_)))
         ));
     }
-    #[tokio::test]
-    async fn group_authority_reads_lifecycle_again() {
-        let (mut engine, group) = fixture().await;
+    #[test]
+    fn group_authority_reads_lifecycle_again() {
+        let (mut engine, group) = fixture();
         engine.group_authority(&group).unwrap();
         engine.epoch_manager.mark_unrecoverable(&group);
         assert_eq!(
@@ -337,9 +334,9 @@ mod tests {
             GroupLifecycleState::Unrecoverable
         );
     }
-    #[tokio::test]
-    async fn group_authority_preserves_enabled_component_after_removal() {
-        let (engine, group) = fixture().await;
+    #[test]
+    fn group_authority_preserves_enabled_component_after_removal() {
+        let (engine, group) = fixture();
         let mut record = engine.storage.get_group(&group).unwrap();
         record
             .required_capabilities

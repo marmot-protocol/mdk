@@ -275,8 +275,7 @@ pub(crate) const EXPORTER_SNAPSHOT_KEY: &str = "marmot/group-event";
 pub(crate) const ENCRYPTED_MEDIA_EXPORTER_SNAPSHOT_KEY: &str =
     cgka_traits::app_components::GROUP_ENCRYPTED_MEDIA_EXPORTER_CACHE_KEY;
 
-/// Deletes a not-yet-owned group if creation returns early
-/// or the async future is cancelled after OpenMLS first persists it.
+/// Deletes a not-yet-owned group if creation exits after OpenMLS persists it.
 ///
 /// Current-profile creation disarms this after its canonical transaction;
 /// legacy creation disarms it after handing the staged group to its pending
@@ -397,7 +396,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Implementation of `CgkaEngine::create_group`, optionally under a group
     /// id the host chose and an explicit MLS ciphersuite.
-    pub(crate) async fn do_create_group(
+    pub(crate) fn do_create_group(
         &mut self,
         req: CreateGroupRequest,
         ciphersuite: Ciphersuite,
@@ -1392,19 +1391,18 @@ impl<S: StorageProvider> Engine<S> {
     /// Explicit recipient consent to discard the exact local branch shown by
     /// the offer. Validation and replacement share a transaction; history stays.
     /// `unsealed` is the session's unseal of [`Self::stored_welcome`].
-    pub async fn confirm_group_rejoin(
+    pub fn confirm_group_rejoin(
         &mut self,
         welcome_id: &MessageId,
         local_state_token: &[u8],
         unsealed: cgka_traits::ingest::PeeledMessage,
     ) -> Result<GroupId, EngineError> {
         self.confirm_group_rejoin_with_ratchet_tree(welcome_id, local_state_token, unsealed, None)
-            .await
     }
 
     /// Explicit recipient consent with an optional caller-supplied TLS ratchet
     /// tree for tree-less replacement Welcomes (marmot-protocol/mdk#3516).
-    pub async fn confirm_group_rejoin_with_ratchet_tree(
+    pub fn confirm_group_rejoin_with_ratchet_tree(
         &mut self,
         welcome_id: &MessageId,
         local_state_token: &[u8],
@@ -1428,7 +1426,6 @@ impl<S: StorageProvider> Engine<S> {
             WelcomeRoute::Delivery,
             ratchet_tree,
         )
-        .await
     }
 
     /// The sealed delivery of the stored rejoin offer `welcome_id`, for the
@@ -1492,7 +1489,7 @@ impl<S: StorageProvider> Engine<S> {
     /// 7. Initialize `EpochState::Stable` at the post-welcome epoch
     /// 8. Persist durable duplicate detection state
     /// 9. Emit `GroupEvent::GroupJoined`
-    pub(crate) async fn do_join_welcome(
+    pub(crate) fn do_join_welcome(
         &mut self,
         welcome_msg: TransportMessage,
         (peeled, content_id): (&cgka_traits::ingest::PeeledMessage, WelcomeContentId),
@@ -1501,7 +1498,6 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<GroupId, EngineError> {
         self.check_welcome_delivery(&welcome_msg)?;
         self.join_checked_welcome(welcome_msg, peeled, content_id, route, ratchet_tree)
-            .await
     }
 
     fn check_welcome_delivery(&self, welcome_msg: &TransportMessage) -> Result<(), EngineError> {
@@ -1545,7 +1541,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
-    async fn join_checked_welcome(
+    fn join_checked_welcome(
         &mut self,
         welcome_msg: TransportMessage,
         peeled: &cgka_traits::ingest::PeeledMessage,
@@ -1559,9 +1555,8 @@ impl<S: StorageProvider> Engine<S> {
             return Err(EngineError::WelcomeAlreadyProcessed);
         }
 
-        let result = self
-            .do_join_peeled_welcome(welcome_msg, peeled, content_id, route, ratchet_tree)
-            .await;
+        let result =
+            self.do_join_peeled_welcome(welcome_msg, peeled, content_id, route, ratchet_tree);
         if let Err(error) = &result
             && terminal_welcome_error(error)
         {
@@ -1572,7 +1567,7 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
-    pub(crate) async fn do_join_peeled_welcome(
+    pub(crate) fn do_join_peeled_welcome(
         &mut self,
         welcome_msg: TransportMessage,
         peeled: &cgka_traits::ingest::PeeledMessage,
@@ -1588,11 +1583,10 @@ impl<S: StorageProvider> Engine<S> {
             route,
             ratchet_tree,
         )
-        .await
     }
 
     /// The token is supplied only by the explicit recipient-confirmation API.
-    async fn join_peeled_welcome_with_consent(
+    fn join_peeled_welcome_with_consent(
         &mut self,
         welcome_msg: TransportMessage,
         peeled: &cgka_traits::ingest::PeeledMessage,
@@ -2515,7 +2509,7 @@ impl<S: StorageProvider> Engine<S> {
                 ),
             }
         }
-        if let Err(error) = self.replay_buffered_messages(&group_id).await {
+        if let Err(error) = self.replay_buffered_messages(&group_id) {
             // The join is durable; replay owns its background retry.
             tracing::warn!(
                 target: "cgka_engine::group_lifecycle",
@@ -2929,17 +2923,17 @@ impl<S: StorageProvider> PreparedRejoin<'_, S> {
     }
 
     /// Apply the unseal result. Returns true if the offer joined.
-    pub async fn apply(
+    pub fn apply(
         self,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
     ) -> Result<bool, EngineError> {
-        self.apply_with_ratchet_tree(unsealed, None).await
+        self.apply_with_ratchet_tree(unsealed, None)
     }
 
     /// Apply the unseal result with an optional caller-supplied TLS ratchet
     /// tree for tree-less Welcomes (marmot-protocol/mdk#3516). Returns true if
     /// the offer joined.
-    pub async fn apply_with_ratchet_tree(
+    pub fn apply_with_ratchet_tree(
         self,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
         ratchet_tree: Option<&[u8]>,
@@ -2948,17 +2942,13 @@ impl<S: StorageProvider> PreparedRejoin<'_, S> {
             let content_id = WelcomeContentId::of(&peeled)?;
             Ok((peeled, content_id))
         }) {
-            Ok((peeled, content_id)) => {
-                self.engine
-                    .join_checked_welcome(
-                        self.welcome,
-                        &peeled,
-                        content_id,
-                        WelcomeRoute::Delivery,
-                        ratchet_tree,
-                    )
-                    .await
-            }
+            Ok((peeled, content_id)) => self.engine.join_checked_welcome(
+                self.welcome,
+                &peeled,
+                content_id,
+                WelcomeRoute::Delivery,
+                ratchet_tree,
+            ),
             Err(error) => Err(error),
         };
         match outcome {
@@ -3086,8 +3076,8 @@ mod tests {
     }
 
     #[allow(clippy::disallowed_methods)]
-    #[tokio::test]
-    async fn resolve_welcome_ratchet_tree_enforces_single_source_and_exact_decoding() {
+    #[test]
+    fn resolve_welcome_ratchet_tree_enforces_single_source_and_exact_decoding() {
         use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};
         use cgka_traits::group::ProtocolProfile;
         use storage_sqlite::SqliteAccountStorage;
@@ -3112,7 +3102,6 @@ mod tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let mls_group = MlsGroup::load(
             storage.mls_storage(),

@@ -152,8 +152,8 @@ fn build_selfremove_client(
 /// `PendingCommit`), then reopen: hydrate must clear the staged commit, roll
 /// the Marmot record back to the pre-stage epoch + member set, emit
 /// `PendingCommitRecovered`, and leave the group usable for a fresh commit.
-#[tokio::test]
-async fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
+#[test]
+fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
     let dir = tempfile::tempdir().unwrap();
     let alice_path = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::raw([0x42; 32]);
@@ -172,7 +172,7 @@ async fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
         let mut bob = build_client(bob_store, b"bob-pcr");
         let mut carol = build_client(carol_store, b"carol-pcr");
 
-        let bob_kp = bob.fresh_key_package().await.unwrap();
+        let bob_kp = bob.fresh_key_package().unwrap();
         let (gid, create) = alice
             .create_group(CreateGroupRequest {
                 name: "pcr".into(),
@@ -182,14 +182,13 @@ async fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         group_id = gid.clone();
         let pending = match create {
             SendResult::GroupCreated { pending, .. } => pending,
             other => panic!("expected GroupCreated, got {other:?}"),
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
         assert_eq!(alice.members(&group_id).unwrap().len(), 2);
         created = checked_committed_roster(&alice, &alice_store, &group_id);
@@ -197,14 +196,13 @@ async fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
         // Stage an invite of carol. This persists the staged commit to MLS
         // storage but does NOT merge it; the projection puts carol in the
         // member list immediately.
-        let carol_kp = carol.fresh_key_package().await.unwrap();
+        let carol_kp = carol.fresh_key_package().unwrap();
         let invite = alice
             .send(SendIntent::Invite {
                 group_id: group_id.clone(),
                 key_packages: vec![carol_kp],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         stranded_welcome_id = match invite {
             SendResult::GroupEvolution { welcomes, .. } => {
@@ -323,20 +321,19 @@ async fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         b"carol-pcr-2",
     );
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let retry = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .expect("post-recovery invite must succeed");
     let retry_pending = match retry {
         SendResult::GroupEvolution { pending, .. } => pending,
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(retry_pending).await.unwrap();
+    alice.confirm_published(retry_pending).unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(2));
     assert_eq!(alice.members(&group_id).unwrap().len(), 3);
     let confirmed = checked_committed_roster(&alice, &reopened_store_probe, &group_id);
@@ -354,8 +351,8 @@ async fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
 /// the record from the pre-stage MLS state and re-adds the member who already
 /// left, forking convergence (the CLI `groups_leave_publishes_self_remove`
 /// failure). Hydrate must leave a member-removing staged commit untouched.
-#[tokio::test]
-async fn reopen_preserves_deferred_selfremove_auto_commit() {
+#[test]
+fn reopen_preserves_deferred_selfremove_auto_commit() {
     use cgka_traits::ingest::IngestOutcome;
 
     let dir = tempfile::tempdir().unwrap();
@@ -387,8 +384,8 @@ async fn reopen_preserves_deferred_selfremove_auto_commit() {
         );
         bob_member_id = bob.self_id();
 
-        let bob_kp = bob.fresh_key_package().await.unwrap();
-        let carol_kp = carol.fresh_key_package().await.unwrap();
+        let bob_kp = bob.fresh_key_package().unwrap();
+        let carol_kp = carol.fresh_key_package().unwrap();
         let (gid, create) = alice
             .create_group(CreateGroupRequest {
                 name: "dsr".into(),
@@ -398,18 +395,17 @@ async fn reopen_preserves_deferred_selfremove_auto_commit() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         group_id = gid.clone();
         let (welcome_for_bob, _welcome_for_carol) = match create {
             SendResult::GroupCreated { pending, welcomes } => {
                 let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-                alice.confirm_published(pending).await.unwrap();
+                alice.confirm_published(pending).unwrap();
                 (welcomes.remove(0), welcomes.remove(0))
             }
             other => panic!("expected GroupCreated, got {other:?}"),
         };
-        join_raw(&mut bob, welcome_for_bob).await.unwrap();
+        join_raw(&mut bob, welcome_for_bob).unwrap();
         assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
         assert_eq!(alice.members(&group_id).unwrap().len(), 3);
 
@@ -418,7 +414,6 @@ async fn reopen_preserves_deferred_selfremove_auto_commit() {
             .send(SendIntent::Leave {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
         {
             SendResult::Proposal { msg } => msg,
@@ -433,7 +428,7 @@ async fn reopen_preserves_deferred_selfremove_auto_commit() {
             },
             ..proposal
         };
-        let outcome = alice.ingest(routed).await.unwrap();
+        let outcome = alice.ingest(routed).unwrap();
         assert!(matches!(outcome, IngestOutcome::Processed));
         assert!(alice.drain_auto_publish().is_empty());
         clock.advance_ms(75);
@@ -441,7 +436,6 @@ async fn reopen_preserves_deferred_selfremove_auto_commit() {
         // wall-clock slice can expire on a loaded runner before this work lands.
         let advanced = alice
             .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-            .await
             .unwrap();
         assert!(advanced.is_empty());
         // Once the delayed auto-commit is staged, bob is projected out of the

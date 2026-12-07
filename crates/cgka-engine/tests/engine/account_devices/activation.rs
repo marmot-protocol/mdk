@@ -61,21 +61,21 @@ fn assert_activation_refused(
 
 /// Alice (admin) and Bob (not an admin) in a group that does not require
 /// 0x800d; both advertise it unless `bob_advertises` is false.
-async fn eligible_group(bob_advertises: bool) -> (Device, Device, GroupId) {
+fn eligible_group(bob_advertises: bool) -> (Device, Device, GroupId) {
     let mut alice = device(b"alice", true);
     let mut bob = device(b"bob", bob_advertises);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]);
     (alice, bob, gid)
 }
 
-#[tokio::test]
-async fn an_admin_turns_account_devices_on_and_every_member_follows() {
-    let (mut alice, mut bob, gid) = eligible_group(true).await;
+#[test]
+fn an_admin_turns_account_devices_on_and_every_member_follows() {
+    let (mut alice, mut bob, gid) = eligible_group(true);
     assert_eq!(refusal(&alice, &gid), None);
 
-    let commit = send_commit(&mut alice, enable(&gid), &gid).await;
-    assert_accepted(&mut bob, &commit, &gid).await;
+    let commit = send_commit(&mut alice, enable(&gid), &gid);
+    assert_accepted(&mut bob, &commit, &gid);
     assert!(requires_account_devices(&alice.engine, &gid));
     assert!(requires_account_devices(&bob.engine, &gid));
     assert!(
@@ -88,34 +88,34 @@ async fn an_admin_turns_account_devices_on_and_every_member_follows() {
 
     // Requiring it is final, and a second activation is refused.
     let epoch = alice.engine.epoch(&gid).unwrap().0;
-    let again = alice.engine.send(enable(&gid)).await;
+    let again = alice.engine.send(enable(&gid));
     assert_activation_refused(&alice, &gid, again, Refusal::AlreadyRequired, epoch);
     // No account's devices are the reason any more.
     assert!(blockers(&alice, &gid).is_empty());
 }
 
-#[tokio::test]
-async fn a_member_that_is_not_an_admin_cannot_turn_it_on() {
-    let (alice, mut bob, gid) = eligible_group(true).await;
+#[test]
+fn a_member_that_is_not_an_admin_cannot_turn_it_on() {
+    let (alice, mut bob, gid) = eligible_group(true);
     // Nothing else holds the group back: it waits only on an admin.
     assert_eq!(refusal(&bob, &gid), Some(Refusal::NotAdmin));
     let epoch = bob.engine.epoch(&gid).unwrap().0;
     assert!(matches!(
-        bob.engine.send(enable(&gid)).await,
+        bob.engine.send(enable(&gid)),
         Err(EngineError::NotGroupAdmin { .. })
     ));
     assert_eq!(bob.engine.epoch(&gid).unwrap().0, epoch);
     assert!(!requires_account_devices(&alice.engine, &gid));
 }
 
-#[tokio::test]
-async fn a_leaf_without_support_refuses_before_staging() {
-    let (mut alice, mut bob, gid) = eligible_group(false).await;
+#[test]
+fn a_leaf_without_support_refuses_before_staging() {
+    let (mut alice, mut bob, gid) = eligible_group(false);
     let epoch = alice.engine.epoch(&gid).unwrap().0;
-    let result = alice.engine.send(enable(&gid)).await;
+    let result = alice.engine.send(enable(&gid));
     assert_activation_refused(&alice, &gid, result, Refusal::UnsupportedLeaves, epoch);
     // Bob, not an admin, sees the same group-wide reason.
-    let result = bob.engine.send(enable(&gid)).await;
+    let result = bob.engine.send(enable(&gid));
     assert_activation_refused(&bob, &gid, result, Refusal::UnsupportedLeaves, epoch);
     // The per-account read names Bob's account alone; the host decides who
     // may see it.
@@ -125,23 +125,20 @@ async fn a_leaf_without_support_refuses_before_staging() {
     );
 
     // Nothing was left staged: the admin's next Commit goes through.
-    let remove = alice
-        .engine
-        .send(SendIntent::RemoveMembers {
-            group_id: gid.clone(),
-            members: vec![bob.engine.self_id()],
-        })
-        .await;
+    let remove = alice.engine.send(SendIntent::RemoveMembers {
+        group_id: gid.clone(),
+        members: vec![bob.engine.self_id()],
+    });
     assert!(matches!(remove, Ok(SendResult::GroupEvolution { .. })));
 }
 
-#[tokio::test]
-async fn a_leaf_carrying_account_devices_data_refuses_before_staging() {
-    let (mut alice, mut bob, gid) = eligible_group(true).await;
+#[test]
+fn a_leaf_carrying_account_devices_data_refuses_before_staging() {
+    let (mut alice, mut bob, gid) = eligible_group(true);
     // Before activation an entry under 0x800d is unknown data, so a device
     // whose leaf carries one can join.
     let mut carol = device(b"carol", true);
-    let carol_kp = key_package_with_account_devices_data(&mut carol, true, false).await;
+    let carol_kp = key_package_with_account_devices_data(&mut carol, true, false);
     let invite = send_commit(
         &mut alice,
         SendIntent::Invite {
@@ -150,12 +147,11 @@ async fn a_leaf_carrying_account_devices_data_refuses_before_staging() {
             initial_admins: vec![],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut bob, &invite, &gid).await;
+    );
+    assert_accepted(&mut bob, &invite, &gid);
 
     let epoch = alice.engine.epoch(&gid).unwrap().0;
-    let result = alice.engine.send(enable(&gid)).await;
+    let result = alice.engine.send(enable(&gid));
     assert_activation_refused(&alice, &gid, result, Refusal::LeafCarriesData, epoch);
     assert_eq!(
         blockers(&alice, &gid),
@@ -163,21 +159,21 @@ async fn a_leaf_carrying_account_devices_data_refuses_before_staging() {
     );
 }
 
-#[tokio::test]
-async fn an_account_over_the_leaf_limit_refuses_before_staging() {
+#[test]
+fn an_account_over_the_leaf_limit_refuses_before_staging() {
     let mut alice = device(b"alice", true);
     let mut carol = device(b"carol", true);
-    let carol_kp = carol.engine.fresh_key_package().await.unwrap();
+    let carol_kp = carol.engine.fresh_key_package().unwrap();
     let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
     let members = [carol_kp, bob_kp.clone()]
         .into_iter()
         .chain((0..MAX_LEAVES_PER_ACCOUNT).map(|_| sibling_key_package(&bob_kp, b"bob")))
         .collect();
-    let gid = found_group(&mut alice, members, false, &mut [&mut carol]).await;
+    let gid = found_group(&mut alice, members, false, &mut [&mut carol]);
 
     let epoch = alice.engine.epoch(&gid).unwrap().0;
-    let result = alice.engine.send(enable(&gid)).await;
+    let result = alice.engine.send(enable(&gid));
     assert_activation_refused(&alice, &gid, result, Refusal::LeafLimitExceeded, epoch);
     assert_eq!(
         blockers(&alice, &gid),
@@ -187,9 +183,9 @@ async fn an_account_over_the_leaf_limit_refuses_before_staging() {
 
 /// account-devices-v1.md, "Data": if the GroupContext carries an entry under
 /// 0x800d, the activation Commit removes it.
-#[tokio::test]
-async fn activation_removes_a_group_context_entry_left_under_the_id() {
-    let (mut alice, mut bob, gid) = eligible_group(true).await;
+#[test]
+fn activation_removes_a_group_context_entry_left_under_the_id() {
+    let (mut alice, mut bob, gid) = eligible_group(true);
     let write = send_commit(
         &mut alice,
         SendIntent::UpdateAppComponents {
@@ -200,13 +196,12 @@ async fn activation_removes_a_group_context_entry_left_under_the_id() {
             }],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut bob, &write, &gid).await;
+    );
+    assert_accepted(&mut bob, &write, &gid);
     assert_eq!(refusal(&alice, &gid), None);
 
-    let commit = send_commit(&mut alice, enable(&gid), &gid).await;
-    assert_accepted(&mut bob, &commit, &gid).await;
+    let commit = send_commit(&mut alice, enable(&gid), &gid);
+    assert_accepted(&mut bob, &commit, &gid);
     for device in [&alice, &bob] {
         assert!(requires_account_devices(&device.engine, &gid));
         assert!(
@@ -225,25 +220,20 @@ async fn activation_removes_a_group_context_entry_left_under_the_id() {
 /// proposal, so its resulting state is the parent's leaves, all of which
 /// advertise 0x800d. The proposal names the parent epoch and cannot be
 /// committed on top of the activation.
-#[tokio::test]
-async fn a_pending_add_of_an_unsupported_device_stays_out_of_the_activation() {
+#[test]
+fn a_pending_add_of_an_unsupported_device_stays_out_of_the_activation() {
     let mut alice = device(b"alice", true);
     let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
     let gid = found_group_with_admins(
         &mut alice,
         vec![bob_kp],
         false,
         vec![bob.engine.self_id()],
         &mut [&mut bob],
-    )
-    .await;
+    );
 
-    let dave_kp = device(b"dave", false)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let dave_kp = device(b"dave", false).engine.fresh_key_package().unwrap();
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, bob.storage.mls_storage());
@@ -256,12 +246,12 @@ async fn a_pending_add_of_an_unsupported_device_stays_out_of_the_activation() {
         )
         .expect("raw OpenMLS builds the proposal");
     let proposal = group_transport(proposal, &gid, "standalone-add");
-    alice.engine.ingest(proposal).await.unwrap();
+    alice.engine.ingest(proposal).unwrap();
 
     assert_eq!(refusal(&alice, &gid), None);
     let members_before = alice.engine.group_record(&gid).unwrap().members.len();
-    let commit = send_commit(&mut alice, enable(&gid), &gid).await;
-    assert_accepted(&mut bob, &commit, &gid).await;
+    let commit = send_commit(&mut alice, enable(&gid), &gid);
+    assert_accepted(&mut bob, &commit, &gid);
     for device in [&alice, &bob] {
         assert!(requires_account_devices(&device.engine, &gid));
         assert_eq!(
@@ -273,9 +263,9 @@ async fn a_pending_add_of_an_unsupported_device_stays_out_of_the_activation() {
 
 /// Bob's activation is buffered at Alice, unsettled, so the send waits for
 /// convergence: `ingest` buffers it and the next send is queued behind it.
-pub(super) async fn buffer_unsettled(receiver: &mut Device, commit: &TransportMessage) {
+pub(super) fn buffer_unsettled(receiver: &mut Device, commit: &TransportMessage) {
     assert!(matches!(
-        receiver.engine.ingest(commit.clone()).await.unwrap(),
+        receiver.engine.ingest(commit.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
 }
@@ -292,20 +282,19 @@ pub(super) fn queued_intents(device: &Device, gid: &GroupId) -> Vec<SendIntent> 
 
 /// A send that waits for convergence is checked before it is queued, so a
 /// refusal the current state already shows is answered at once.
-#[tokio::test]
-async fn an_activation_the_current_state_refuses_is_not_queued() {
-    let (mut alice, mut bob, gid) = eligible_group(false).await;
+#[test]
+fn an_activation_the_current_state_refuses_is_not_queued() {
+    let (mut alice, mut bob, gid) = eligible_group(false);
     let update = send_commit(
         &mut bob,
         SendIntent::SelfUpdate {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
-    buffer_unsettled(&mut alice, &update).await;
+    );
+    buffer_unsettled(&mut alice, &update);
 
-    let result = alice.engine.send(enable(&gid)).await;
+    let result = alice.engine.send(enable(&gid));
     assert!(
         matches!(
             result,
@@ -318,12 +307,9 @@ async fn an_activation_the_current_state_refuses_is_not_queued() {
     );
     assert!(queued_intents(&alice, &gid).is_empty());
     // The group was waiting: another intent is queued, not sent.
-    let other = alice
-        .engine
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .await;
+    let other = alice.engine.send(SendIntent::SelfUpdate {
+        group_id: gid.clone(),
+    });
     assert!(matches!(other, Ok(SendResult::Queued { .. })), "{other:?}");
 }
 
@@ -331,33 +317,29 @@ async fn an_activation_the_current_state_refuses_is_not_queued() {
 /// state. When that refuses it (here another admin's activation won), the
 /// intent is retired: the drain succeeds, and the work queued after it still
 /// goes out.
-#[tokio::test]
-async fn a_queued_activation_refused_on_the_settled_state_is_retired() {
+#[test]
+fn a_queued_activation_refused_on_the_settled_state_is_retired() {
     let mut alice = device(b"alice", true);
     let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
     let gid = found_group_with_admins(
         &mut alice,
         vec![bob_kp],
         false,
         vec![bob.engine.self_id()],
         &mut [&mut bob],
-    )
-    .await;
+    );
 
-    let bobs = send_commit(&mut bob, enable(&gid), &gid).await;
-    buffer_unsettled(&mut alice, &bobs).await;
-    let queued = alice.engine.send(enable(&gid)).await;
+    let bobs = send_commit(&mut bob, enable(&gid), &gid);
+    buffer_unsettled(&mut alice, &bobs);
+    let queued = alice.engine.send(enable(&gid));
     assert!(
         matches!(queued, Ok(SendResult::Queued { .. })),
         "{queued:?}"
     );
-    let queued = alice
-        .engine
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .await;
+    let queued = alice.engine.send(SendIntent::SelfUpdate {
+        group_id: gid.clone(),
+    });
     assert!(
         matches!(queued, Ok(SendResult::Queued { .. })),
         "{queued:?}"
@@ -369,7 +351,6 @@ async fn a_queued_activation_refused_on_the_settled_state_is_retired() {
             alice
                 .engine
                 .converge_and_drain_queued_outbound_intents(&gid, 1_000_000)
-                .await
                 .expect("a refused activation must not fail the drain"),
         );
     }

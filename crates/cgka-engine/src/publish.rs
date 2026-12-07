@@ -66,14 +66,14 @@ pub(crate) struct DirectChangeRollback {
 use openmls_traits::OpenMlsProvider as _;
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) async fn do_confirm_published(
+    pub(crate) fn do_confirm_published(
         &mut self,
         pending: PendingStateRef,
     ) -> Result<GroupEvent, EngineError> {
-        self.do_confirm_published_with_fanout(pending, None).await
+        self.do_confirm_published_with_fanout(pending, None)
     }
 
-    pub(crate) async fn do_confirm_published_with_fanout(
+    pub(crate) fn do_confirm_published_with_fanout(
         &mut self,
         pending: PendingStateRef,
         mut fanout: Option<&mut OutboundFanout>,
@@ -499,7 +499,7 @@ impl<S: StorageProvider> Engine<S> {
         if let Some(prepared) = membership_effects {
             self.finish_canonical_membership_effects(&replay_group_id, prepared);
         }
-        if let Err(error) = self.replay_buffered_messages(&replay_group_id).await {
+        if let Err(error) = self.replay_buffered_messages(&replay_group_id) {
             // The pending slot is consumed and confirmation is durable. A
             // failed replay remains retained work, not a failed publication.
             tracing::warn!(
@@ -513,12 +513,11 @@ impl<S: StorageProvider> Engine<S> {
         Ok(event)
     }
 
-    pub(crate) async fn do_publish_failed(
+    pub(crate) fn do_publish_failed(
         &mut self,
         pending: PendingStateRef,
     ) -> Result<(), EngineError> {
         self.do_publish_failed_with_fanout(pending, None, None, None)
-            .await
     }
 
     /// Roll back `pending`, which no endpoint accepted. With `retired`, the
@@ -536,7 +535,7 @@ impl<S: StorageProvider> Engine<S> {
     /// The same transaction records a change whose caller was already given
     /// an unresolved result (mdk#2332): the retired intent, or, with
     /// `direct` on a later pass, the host's change `fanout` names.
-    pub(crate) async fn do_publish_failed_with_fanout(
+    pub(crate) fn do_publish_failed_with_fanout(
         &mut self,
         pending: PendingStateRef,
         mut fanout: Option<&mut OutboundFanout>,
@@ -755,7 +754,7 @@ impl<S: StorageProvider> Engine<S> {
             prior_epoch,
             self.convergence_now_ms(),
         )?;
-        self.replay_buffered_messages(&group_id).await?;
+        self.replay_buffered_messages(&group_id)?;
         Ok(())
     }
 

@@ -363,11 +363,11 @@ fn build_with_opaque_component(id: &[u8], component_id: u16) -> Engine<SqliteAcc
 /// stale on rotation, stranding the group until restart. Exercises the
 /// convergence-apply reindex site on the recipient; `confirm_published` calls
 /// the same `reindex_transport_group_id`.
-#[tokio::test]
-async fn routing_rotation_reindexes_inbound_transport_group_id() {
+#[test]
+fn routing_rotation_reindexes_inbound_transport_group_id() {
     let mut alice = build_with_routing(b"alice");
     let mut bob = build_with_routing(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     // Create with routing X and invite bob.
     let routing_x = NostrRoutingV1::new([0x41; 32], vec!["wss://x.example".into()]).unwrap();
@@ -383,17 +383,14 @@ async fn routing_rotation_reindexes_inbound_transport_group_id() {
             }],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
     // Alice rotates the routing X -> Y and confirms locally.
     let routing_y = NostrRoutingV1::new([0x59; 32], vec!["wss://y.example".into()]).unwrap();
     let res = alice
@@ -404,13 +401,12 @@ async fn routing_rotation_reindexes_inbound_transport_group_id() {
                 data: encode_nostr_routing_v1(&routing_y).unwrap(),
             }],
         })
-        .await
         .unwrap();
     let (rotate_commit, rotate_pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(rotate_pending).await.unwrap();
+    alice.confirm_published(rotate_pending).unwrap();
 
     // Bob receives the rotation commit. Per the overlap model it is published to
     // the PRIOR routing address X (peers still address the old id until they
@@ -421,7 +417,7 @@ async fn routing_rotation_reindexes_inbound_transport_group_id() {
         },
         ..rotate_commit
     };
-    bob.ingest(routed_rotation).await.unwrap();
+    bob.ingest(routed_rotation).unwrap();
     converge_buffered_commit(&mut bob, &gid);
 
     // Alice now renames the group; this commit is published to the NEW routing
@@ -434,13 +430,12 @@ async fn routing_rotation_reindexes_inbound_transport_group_id() {
             name: Some("after-rotation".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (rename_commit, rename_pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(rename_pending).await.unwrap();
+    alice.confirm_published(rename_pending).unwrap();
 
     let routed_rename = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
@@ -450,7 +445,7 @@ async fn routing_rotation_reindexes_inbound_transport_group_id() {
     };
     // Resolves to bob's real group (buffered for convergence), not dropped.
     assert!(matches!(
-        bob.ingest(routed_rename).await.unwrap(),
+        bob.ingest(routed_rename).unwrap(),
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
     ));
     converge_buffered_commit(&mut bob, &gid);
@@ -560,14 +555,14 @@ fn raw_commit(
     }
 }
 
-async fn create_pair() -> (
+fn create_pair() -> (
     Engine<SqliteAccountStorage>,
     Engine<SqliteAccountStorage>,
     GroupId,
 ) {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
             name: "original".into(),
@@ -577,16 +572,15 @@ async fn create_pair() -> (
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         _ => unreachable!(),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let welcome = welcomes.into_iter().next().unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     (alice, bob, gid)
 }
 
@@ -611,19 +605,19 @@ fn build_with_storage_and_peeler(
 /// Like [`create_pair`] but with storage handles and BOTH members as group
 /// admins, so either side can publish an admin-gated `UpdateGroupData` /
 /// `UpdateAppComponents` commit (the concurrent-committer fork scenarios).
-async fn create_admin_pair_with_storage() -> (
+fn create_admin_pair_with_storage() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
     GroupId,
 ) {
-    create_admin_pair_with_peeler(mock_peeler).await
+    create_admin_pair_with_peeler(mock_peeler)
 }
 
 /// [`create_admin_pair_with_storage`] with an explicit peeler per engine, so
 /// scenarios can run against production-shaped ids ([`EphemeralIdPeeler`]).
-async fn create_admin_pair_with_peeler(
+fn create_admin_pair_with_peeler(
     make_peeler: fn() -> Box<dyn TransportPeeler>,
 ) -> (
     Engine<SqliteAccountStorage>,
@@ -636,7 +630,7 @@ async fn create_admin_pair_with_peeler(
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_with_storage_and_peeler(b"alice", alice_storage.clone(), make_peeler());
     let mut bob = build_with_storage_and_peeler(b"bob", bob_storage.clone(), make_peeler());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
             name: "original".into(),
@@ -646,16 +640,15 @@ async fn create_admin_pair_with_peeler(
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         _ => unreachable!(),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let welcome = welcomes.into_iter().next().unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     (alice, alice_storage, bob, bob_storage, gid)
 }
 
@@ -734,9 +727,9 @@ fn surviving_state_changes(
 
 // ── Happy path ──────────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn update_group_data_renames_group_and_advances_epoch() {
-    let (mut alice, mut bob, gid) = create_pair().await;
+#[test]
+fn update_group_data_renames_group_and_advances_epoch() {
+    let (mut alice, mut bob, gid) = create_pair();
     assert_eq!(alice.epoch(&gid).unwrap().0, 1);
 
     let res = alice
@@ -745,7 +738,6 @@ async fn update_group_data_renames_group_and_advances_epoch() {
             name: Some("new name".into()),
             description: Some("new desc".into()),
         })
-        .await
         .unwrap();
     let (commit, pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
@@ -769,7 +761,7 @@ async fn update_group_data_renames_group_and_advances_epoch() {
     // Alice's projected epoch is 2 already (PendingPublish).
     assert_eq!(alice.epoch(&gid).unwrap().0, 2);
 
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(alice.epoch(&gid).unwrap().0, 2);
 
     assert_profile(&alice, &gid, "new name", "new desc");
@@ -780,7 +772,7 @@ async fn update_group_data_renames_group_and_advances_epoch() {
         },
         ..commit
     };
-    let outcome = bob.ingest(routed).await.unwrap();
+    let outcome = bob.ingest(routed).unwrap();
     assert!(matches!(
         outcome,
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
@@ -790,9 +782,9 @@ async fn update_group_data_renames_group_and_advances_epoch() {
     assert_profile(&bob, &gid, "new name", "new desc");
 }
 
-#[tokio::test]
-async fn non_admin_cannot_update_group_data() {
-    let (_alice, mut bob, gid) = create_pair().await;
+#[test]
+fn non_admin_cannot_update_group_data() {
+    let (_alice, mut bob, gid) = create_pair();
 
     let err = bob
         .send(SendIntent::UpdateGroupData {
@@ -800,16 +792,15 @@ async fn non_admin_cannot_update_group_data() {
             name: Some("mallory edit".into()),
             description: None,
         })
-        .await
         .err()
         .unwrap();
 
     assert!(matches!(err, EngineError::NotGroupAdmin { .. }));
 }
 
-#[tokio::test]
-async fn admin_policy_update_promotes_member_who_can_update_group_data() {
-    let (mut alice, mut bob, gid) = create_pair().await;
+#[test]
+fn admin_policy_update_promotes_member_who_can_update_group_data() {
+    let (mut alice, mut bob, gid) = create_pair();
     let alice_id = pad32(b"alice");
     let bob_id = pad32(b"bob");
 
@@ -821,13 +812,12 @@ async fn admin_policy_update_promotes_member_who_can_update_group_data() {
                 data: encode_admin_policy_for_test(&[alice_id, bob_id]),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let routed = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
@@ -835,29 +825,27 @@ async fn admin_policy_update_promotes_member_who_can_update_group_data() {
         },
         ..commit
     };
-    bob.ingest(routed).await.unwrap();
+    bob.ingest(routed).unwrap();
     converge_buffered_commit(&mut bob, &gid);
 
     assert_eq!(bob.admin_pubkeys(&gid).unwrap().len(), 2);
 
-    let bob_update = bob
-        .send(SendIntent::UpdateGroupData {
-            group_id: gid,
-            name: Some("bob can rename".into()),
-            description: None,
-        })
-        .await;
+    let bob_update = bob.send(SendIntent::UpdateGroupData {
+        group_id: gid,
+        name: Some("bob can rename".into()),
+        description: None,
+    });
     assert!(
         matches!(bob_update, Ok(SendResult::GroupEvolution { .. })),
         "promoted Bob should be allowed to update admin-gated group data: {bob_update:?}"
     );
 }
 
-#[tokio::test]
-async fn promoted_member_group_data_update_converges_for_original_admin() {
+#[test]
+fn promoted_member_group_data_update_converges_for_original_admin() {
     let (mut alice, alice_storage) = build_with_storage(b"alice");
     let (mut bob, _bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let alice_id = pad32(b"alice");
     let bob_id = pad32(b"bob");
 
@@ -870,16 +858,15 @@ async fn promoted_member_group_data_update_converges_for_original_admin() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         _ => unreachable!(),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let welcome = welcomes.into_iter().next().unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     let promoted = alice
         .send(SendIntent::UpdateAppComponents {
@@ -889,20 +876,18 @@ async fn promoted_member_group_data_update_converges_for_original_admin() {
                 data: encode_admin_policy_for_test(&[alice_id, bob_id]),
             }],
         })
-        .await
         .unwrap();
     let (promote_commit, pending) = match promoted {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     bob.ingest(TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: gid.as_slice().to_vec(),
         },
         ..promote_commit
     })
-    .await
     .unwrap();
     converge_buffered_commit(&mut bob, &gid);
 
@@ -912,31 +897,30 @@ async fn promoted_member_group_data_update_converges_for_original_admin() {
             name: Some("bob rename".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (bob_commit, pending) = match bob_update {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         _ => unreachable!(),
     };
-    bob.confirm_published(pending).await.unwrap();
+    bob.confirm_published(pending).unwrap();
     let routed_bob_commit = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: gid.as_slice().to_vec(),
         },
         ..bob_commit
     };
-    alice.ingest(routed_bob_commit).await.unwrap();
+    alice.ingest(routed_bob_commit).unwrap();
     converge_buffered_commit(&mut alice, &gid);
 
     let alice_group = alice_storage.get_group(&gid).unwrap();
     assert_eq!(alice_group.name, "bob rename");
 }
 
-#[tokio::test]
-async fn convergence_rejects_non_admin_admin_policy_update() {
+#[test]
+fn convergence_rejects_non_admin_admin_policy_update() {
     let (mut alice, alice_storage) = build_with_storage(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let alice_id = pad32(b"alice");
     let alice_admin: [u8; 32] = alice_id.clone().try_into().unwrap();
     let bob_id = pad32(b"bob");
@@ -950,16 +934,15 @@ async fn convergence_rejects_non_admin_admin_policy_update() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         _ => unreachable!(),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let welcome = welcomes.into_iter().next().unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     let malicious = malicious_app_component_commit(
         &bob_storage,
@@ -976,7 +959,6 @@ async fn convergence_rejects_non_admin_admin_policy_update() {
 
     alice
         .ingest(malicious.clone())
-        .await
         .expect("malicious commit enters convergence");
     let result = alice
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
@@ -1005,11 +987,11 @@ async fn convergence_rejects_non_admin_admin_policy_update() {
     );
 }
 
-#[tokio::test]
-async fn inbound_commit_cannot_unrequire_current_admin_policy() {
+#[test]
+fn inbound_commit_cannot_unrequire_current_admin_policy() {
     let (mut alice, alice_storage) = build_current_with_storage(b"alice");
     let mut bob = build_current(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
             name: "mandatory-invariants".into(),
@@ -1019,16 +1001,13 @@ async fn inbound_commit_cannot_unrequire_current_admin_policy() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcomes = match create {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
 
     let malicious = raw_app_data_commit(
         &alice_storage,
@@ -1047,7 +1026,6 @@ async fn inbound_commit_cannot_unrequire_current_admin_policy() {
         )],
     );
     bob.ingest(malicious.clone())
-        .await
         .expect("commit is retained for convergence");
     let result = bob
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
@@ -1072,8 +1050,8 @@ async fn inbound_commit_cannot_unrequire_current_admin_policy() {
     );
 }
 
-#[tokio::test]
-async fn current_profile_component_update_preserves_active_lifecycle_for_peer() {
+#[test]
+fn current_profile_component_update_preserves_active_lifecycle_for_peer() {
     let mut alice = build_current(b"alice-lifecycle-update");
     let clock = cgka_engine::ManualConvergenceClock::new(0, 1_800_000_000_000);
     let mut bob = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
@@ -1085,7 +1063,7 @@ async fn current_profile_component_update_preserves_active_lifecycle_for_peer() 
         .convergence_clock(std::sync::Arc::new(clock.clone()))
         .build()
         .unwrap();
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
             name: "before".into(),
@@ -1095,16 +1073,13 @@ async fn current_profile_component_update_preserves_active_lifecycle_for_peer() 
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcomes = match create {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
 
     let update = alice
         .send(SendIntent::UpdateAppComponents {
@@ -1120,20 +1095,19 @@ async fn current_profile_component_update_preserves_active_lifecycle_for_peer() 
                 .unwrap(),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = match update {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert!(matches!(
-        bob.ingest(commit).await.unwrap(),
+        bob.ingest(commit).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     for _ in 0..24 {
         clock.advance_ms(250);
-        bob.advance_convergence(&gid).await.unwrap();
+        bob.advance_convergence(&gid).unwrap();
         if bob.group_record(&gid).unwrap().name == "after" {
             break;
         }
@@ -1151,8 +1125,8 @@ async fn current_profile_component_update_preserves_active_lifecycle_for_peer() 
     );
 }
 
-#[tokio::test]
-async fn required_lifecycle_component_cannot_be_unrequired() {
+#[test]
+fn required_lifecycle_component_cannot_be_unrequired() {
     let mut alice = build_current(b"alice-required-lifecycle");
     let (gid, created) = alice
         .create_group(CreateGroupRequest {
@@ -1163,7 +1137,6 @@ async fn required_lifecycle_component_cannot_be_unrequired() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(matches!(
         created,
@@ -1184,7 +1157,6 @@ async fn required_lifecycle_component_cannot_be_unrequired() {
                 data: encode_components_list(&required.ids),
             }],
         })
-        .await
         .unwrap_err();
 
     assert!(
@@ -1195,8 +1167,8 @@ async fn required_lifecycle_component_cannot_be_unrequired() {
     );
 }
 
-#[tokio::test]
-async fn app_state_budget() {
+#[test]
+fn app_state_budget() {
     let mut alice = build_current(b"alice-app-budget");
     let (gid, _) = alice
         .create_group(CreateGroupRequest {
@@ -1207,7 +1179,6 @@ async fn app_state_budget() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     // The two entries encode to exactly 8192 bytes, including ids and lengths.
     for (id, len) in [(0xf000, 4096), (0xf001, 4088), (0xf001, 4088)] {
@@ -1219,12 +1190,11 @@ async fn app_state_budget() {
                     data: vec![1; len],
                 }],
             })
-            .await
             .unwrap();
         let SendResult::GroupEvolution { pending, .. } = sent else {
             panic!("expected commit");
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
     }
     let epoch = alice.epoch(&gid).unwrap();
     for (id, len) in [(0xf001, 4089), (0xf002, 0)] {
@@ -1236,7 +1206,6 @@ async fn app_state_budget() {
                     data: vec![2; len],
                 }],
             })
-            .await
             .unwrap_err();
         assert!(error.to_string().contains("application state exceeds"));
         assert_eq!(alice.epoch(&gid).unwrap(), epoch);
@@ -1257,12 +1226,11 @@ async fn app_state_budget() {
                 })
                 .collect(),
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, .. } = sent else {
         panic!("expected commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let error = alice
         .send(SendIntent::UpdateAppComponents {
             group_id: gid.clone(),
@@ -1271,7 +1239,6 @@ async fn app_state_budget() {
                 data: vec![],
             }],
         })
-        .await
         .unwrap_err();
     assert!(error.to_string().contains("application state exceeds"));
     assert_eq!(alice.app_component(&gid, 0xf020).unwrap(), None);
@@ -1284,12 +1251,11 @@ async fn app_state_budget() {
                 data: vec![3],
             }],
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, .. } = sent else {
         panic!("expected commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 }
 
 /// Carry opaque data for `component_id` through each place the engine once
@@ -1298,10 +1264,10 @@ async fn app_state_budget() {
 /// carries it, and a local update. Returns what alice holds after the peer
 /// commit, what carol holds after joining, and what alice holds after her
 /// own update.
-async fn carry_opaque_protocol_component(component_id: u16) -> Vec<Option<Vec<u8>>> {
+fn carry_opaque_protocol_component(component_id: u16) -> Vec<Option<Vec<u8>>> {
     let (mut alice, _) = build_current_with_storage(b"alice");
     let (mut bob, bob_storage) = build_current_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
             name: "original".into(),
@@ -1311,15 +1277,12 @@ async fn carry_opaque_protocol_component(component_id: u16) -> Vec<Option<Vec<u8
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = create else {
         panic!("expected FoundingGroupCreated, got {create:?}");
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
     let mut held = Vec::new();
 
     let epoch = alice.epoch(&gid).unwrap();
@@ -1332,20 +1295,19 @@ async fn carry_opaque_protocol_component(component_id: u16) -> Vec<Option<Vec<u8
             data: vec![1; 104],
         }],
     );
-    alice.ingest(peer_commit).await.unwrap();
+    alice.ingest(peer_commit).unwrap();
     converge_buffered_commit(&mut alice, &gid);
     assert_ne!(alice.epoch(&gid).unwrap(), epoch, "the peer commit applies");
     held.push(alice.app_component(&gid, component_id).unwrap());
 
     let mut carol = build_current(b"carol");
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invite = alice
         .send(SendIntent::Invite {
             group_id: gid.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution {
         pending, welcomes, ..
@@ -1354,10 +1316,8 @@ async fn carry_opaque_protocol_component(component_id: u16) -> Vec<Option<Vec<u8
         panic!("expected GroupEvolution, got {invite:?}");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut carol, welcomes.remove(0))
-        .await
-        .expect("carol joins from the Welcome");
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).expect("carol joins from the Welcome");
     held.push(carol.app_component(&gid, component_id).unwrap());
 
     let update = alice
@@ -1368,23 +1328,22 @@ async fn carry_opaque_protocol_component(component_id: u16) -> Vec<Option<Vec<u8
                 data: vec![2; 104],
             }],
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, .. } = update else {
         panic!("expected GroupEvolution, got {update:?}");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     held.push(alice.app_component(&gid, component_id).unwrap());
     held
 }
 
-#[tokio::test]
-async fn withdrawn_join_authorization_id_is_carried_like_an_unassigned_id() {
+#[test]
+fn withdrawn_join_authorization_id_is_carried_like_an_unassigned_id() {
     // 0x800a was the draft multi-device join authorization, which the registry
     // withdrew (marmot#427). The engine refused its data as ephemeral-only; it
     // now carries it exactly as an id the registry never assigned.
-    let withdrawn = carry_opaque_protocol_component(0x800a).await;
-    let unassigned = carry_opaque_protocol_component(0xefff).await;
+    let withdrawn = carry_opaque_protocol_component(0x800a);
+    let unassigned = carry_opaque_protocol_component(0xefff);
     assert_eq!(withdrawn, unassigned);
     assert_eq!(
         withdrawn,
@@ -1392,9 +1351,9 @@ async fn withdrawn_join_authorization_id_is_carried_like_an_unassigned_id() {
     );
 }
 
-#[tokio::test]
-async fn non_admin_cannot_update_admin_policy_component() {
-    let (_alice, mut bob, gid) = create_pair().await;
+#[test]
+fn non_admin_cannot_update_admin_policy_component() {
+    let (_alice, mut bob, gid) = create_pair();
     let alice_id = pad32(b"alice");
     let bob_id = pad32(b"bob");
 
@@ -1406,16 +1365,15 @@ async fn non_admin_cannot_update_admin_policy_component() {
                 data: encode_admin_policy_for_test(&[alice_id, bob_id]),
             }],
         })
-        .await
         .err()
         .unwrap();
 
     assert!(matches!(err, EngineError::NotGroupAdmin { .. }));
 }
 
-#[tokio::test]
-async fn invalid_admin_policy_component_is_rejected() {
-    let (mut alice, _bob, gid) = create_pair().await;
+#[test]
+fn invalid_admin_policy_component_is_rejected() {
+    let (mut alice, _bob, gid) = create_pair();
     // A key one byte short of 32: this payload is malformed, so the encoding
     // verdict is the right one. An *empty* admin policy is well-formed and
     // refused as MIP-03 §150 admin depletion instead — see
@@ -1432,7 +1390,6 @@ async fn invalid_admin_policy_component_is_rejected() {
                 data: short_key_admin_policy,
             }],
         })
-        .await
         .err()
         .unwrap();
 
@@ -1441,12 +1398,12 @@ async fn invalid_admin_policy_component_is_rejected() {
     );
 }
 
-#[tokio::test]
-async fn admin_policy_update_listing_non_member_is_rejected() {
+#[test]
+fn admin_policy_update_listing_non_member_is_rejected() {
     // admin-policy-v1.md: every admin key must correspond to an account with a
     // member leaf in the resulting epoch. Alice stays an admin (so this is not a
     // last-admin removal), but `carol` is not a member, so the update is invalid.
-    let (mut alice, _bob, gid) = create_pair().await;
+    let (mut alice, _bob, gid) = create_pair();
     let alice_id = pad32(b"alice");
     let carol_non_member = pad32(b"carol");
 
@@ -1458,7 +1415,6 @@ async fn admin_policy_update_listing_non_member_is_rejected() {
                 data: encode_admin_policy_for_test(&[alice_id, carol_non_member.clone()]),
             }],
         })
-        .await
         .expect_err("admin-policy listing a non-member must be rejected");
 
     // The refusal names the orphaned admin key. `EngineError::Other` — the old
@@ -1476,14 +1432,14 @@ async fn admin_policy_update_listing_non_member_is_rejected() {
 
 // ── Partial update ──────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_members() {
+#[test]
+fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_members() {
     const OPAQUE_COMPONENT_ID: u16 = 0xF301;
     const OPAQUE_BYTES: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
 
     let mut alice = build_with_opaque_component(b"alice", OPAQUE_COMPONENT_ID);
     let mut bob = build_with_opaque_component(b"bob", OPAQUE_COMPONENT_ID);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
             name: "original".into(),
@@ -1493,16 +1449,13 @@ async fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_membe
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcomes = match create {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
 
     // Add opaque state without listing it as required. Current-profile clients
     // fail closed on unknown required components, but must preserve unknown
@@ -1515,20 +1468,18 @@ async fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_membe
                 data: OPAQUE_BYTES.to_vec(),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = match result {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     bob.ingest(TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: gid.as_slice().to_vec(),
         },
         ..commit
     })
-    .await
     .unwrap();
     converge_buffered_commit(&mut bob, &gid);
 
@@ -1538,20 +1489,18 @@ async fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_membe
             name: Some("renamed".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (commit, pending) = match result {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     bob.ingest(TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: gid.as_slice().to_vec(),
         },
         ..commit
     })
-    .await
     .unwrap();
     converge_buffered_commit(&mut bob, &gid);
 
@@ -1568,14 +1517,13 @@ async fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_membe
     // profile update. The existing members and the new member must all retain
     // the exact opaque bytes.
     let mut carol = build_with_opaque_component(b"carol", OPAQUE_COMPONENT_ID);
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invite = alice
         .send(SendIntent::Invite {
             group_id: gid.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (commit, pending, welcomes) = match invite {
         SendResult::GroupEvolution {
@@ -1586,19 +1534,16 @@ async fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_membe
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     bob.ingest(TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: gid.as_slice().to_vec(),
         },
         ..commit
     })
-    .await
     .unwrap();
     converge_buffered_commit(&mut bob, &gid);
-    join_raw(&mut carol, welcomes.remove(0))
-        .await
-        .expect("new member joins from the invite Welcome");
+    join_raw(&mut carol, welcomes.remove(0)).expect("new member joins from the invite Welcome");
 
     for (name, engine) in [("alice", &alice), ("bob", &bob), ("carol", &carol)] {
         assert_eq!(
@@ -1609,12 +1554,12 @@ async fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_membe
     }
 }
 
-#[tokio::test]
-async fn inbound_commit_atomically_unrequires_and_removes_optional_component() {
+#[test]
+fn inbound_commit_atomically_unrequires_and_removes_optional_component() {
     let (mut alice, alice_storage) =
         build_with_storage_and_component(b"alice", GROUP_BLOSSOM_IMAGE_COMPONENT_ID);
     let mut bob = build_with_opaque_component(b"bob", GROUP_BLOSSOM_IMAGE_COMPONENT_ID);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let absent_image = encode_component_vectors(&[&[], &[], &[], &[], &[]]);
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
@@ -1628,16 +1573,13 @@ async fn inbound_commit_atomically_unrequires_and_removes_optional_component() {
             }],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcomes = match create {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
 
     let resulting_required = [
         GROUP_PROFILE_COMPONENT_ID,
@@ -1660,7 +1602,6 @@ async fn inbound_commit_atomically_unrequires_and_removes_optional_component() {
         ],
     );
     bob.ingest(commit)
-        .await
         .expect("atomic unrequire and remove is retained");
     let result = bob
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
@@ -1686,7 +1627,7 @@ async fn inbound_commit_atomically_unrequires_and_removes_optional_component() {
     );
     // Legacy profile state is removable; a later partial update starts with
     // the absent canonical profile, rather than reviving the old description.
-    let (alice, storage, mut bob, _, gid) = create_admin_pair_with_storage().await;
+    let (alice, storage, mut bob, _, gid) = create_admin_pair_with_storage();
     let mut required = alice
         .group_record(&gid)
         .unwrap()
@@ -1706,7 +1647,7 @@ async fn inbound_commit_atomically_unrequires_and_removes_optional_component() {
             AppDataUpdateProposal::remove(GROUP_PROFILE_COMPONENT_ID),
         ],
     );
-    bob.ingest(commit).await.unwrap();
+    bob.ingest(commit).unwrap();
     converge_buffered_commit(&mut bob, &gid);
     assert_eq!(
         bob.app_component(&gid, GROUP_PROFILE_COMPONENT_ID).unwrap(),
@@ -1723,18 +1664,17 @@ async fn inbound_commit_atomically_unrequires_and_removes_optional_component() {
             name: Some("fresh profile".into()),
             description: None,
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, .. } = result else {
         panic!("partial update");
     };
-    bob.confirm_published(pending).await.unwrap();
+    bob.confirm_published(pending).unwrap();
     assert_profile(&bob, &gid, "fresh profile", "");
 }
 
-#[tokio::test]
-async fn update_group_data_with_only_name_preserves_description() {
-    let (mut alice, _bob, gid) = create_pair().await;
+#[test]
+fn update_group_data_with_only_name_preserves_description() {
+    let (mut alice, _bob, gid) = create_pair();
     alice.drain_events();
 
     let res = alice
@@ -1743,13 +1683,12 @@ async fn update_group_data_with_only_name_preserves_description() {
             name: Some("renamed".into()),
             description: None,
         })
-        .await
         .unwrap();
     let pending = match res {
         SendResult::GroupEvolution { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(alice.epoch(&gid).unwrap().0, 2);
 
     assert_profile(&alice, &gid, "renamed", "orig description");
@@ -1771,9 +1710,9 @@ async fn update_group_data_with_only_name_preserves_description() {
 
 // ── Rollback ────────────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn update_group_data_publish_failed_rolls_back() {
-    let (mut alice, _bob, gid) = create_pair().await;
+#[test]
+fn update_group_data_publish_failed_rolls_back() {
+    let (mut alice, _bob, gid) = create_pair();
 
     assert_profile(&alice, &gid, "original", "orig description");
     let res = alice
@@ -1782,7 +1721,6 @@ async fn update_group_data_publish_failed_rolls_back() {
             name: Some("doomed".into()),
             description: Some("never published".into()),
         })
-        .await
         .unwrap();
     let pending = match res {
         SendResult::GroupEvolution { pending, .. } => pending,
@@ -1803,7 +1741,7 @@ async fn update_group_data_publish_failed_rolls_back() {
             b"orig description"
         ]))
     );
-    alice.publish_failed(pending).await.unwrap();
+    alice.publish_failed(pending).unwrap();
     assert_eq!(
         alice.prepare_convergence_cutoff_delay_ms(&gid).unwrap(),
         None
@@ -1819,10 +1757,9 @@ async fn update_group_data_publish_failed_rolls_back() {
             name: Some("kept".into()),
             description: None,
         })
-        .await
         .expect("post-rollback update must succeed");
     if let SendResult::GroupEvolution { pending, .. } = res {
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
     }
     assert_eq!(alice.epoch(&gid).unwrap().0, 2);
     assert_profile(&alice, &gid, "kept", "orig description");
@@ -1830,34 +1767,30 @@ async fn update_group_data_publish_failed_rolls_back() {
 
 /// A retried admin step-down has the same MLS bytes in a fresh transport
 /// envelope. Only the confirmed copy can represent this epoch transition.
-#[tokio::test]
-async fn confirmed_step_down_survives_convergence_after_a_refused_copy() {
-    let (mut alice, storage, mut bob, _, gid) =
-        create_admin_pair_with_peeler(ephemeral_peeler).await;
+#[test]
+fn confirmed_step_down_survives_convergence_after_a_refused_copy() {
+    let (mut alice, storage, mut bob, _, gid) = create_admin_pair_with_peeler(ephemeral_peeler);
     let parent = alice.epoch(&gid).unwrap();
     alice
         .send(SendIntent::StepDownAndLeave {
             group_id: gid.clone(),
         })
-        .await
         .unwrap();
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.advance_convergence(&gid).unwrap();
     let refused = alice.drain_auto_publish().pop().unwrap();
-    alice.publish_failed(refused.pending).await.unwrap();
+    alice.publish_failed(refused.pending).unwrap();
 
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.advance_convergence(&gid).unwrap();
     let accepted = alice.drain_auto_publish().pop().unwrap();
     assert_eq!(accepted.msg.payload, refused.msg.payload);
     assert_ne!(accepted.msg.id, refused.msg.id);
-    alice.confirm_published(accepted.pending).await.unwrap();
-    bob.ingest(route_to_group(&accepted.msg, &gid))
-        .await
-        .unwrap();
+    alice.confirm_published(accepted.pending).unwrap();
+    bob.ingest(route_to_group(&accepted.msg, &gid)).unwrap();
     converge_buffered_commit(&mut bob, &gid);
 
     alice.prepare_convergence_cutoff_delay_ms(&gid).unwrap();
     converge_buffered_commit(&mut alice, &gid);
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.advance_convergence(&gid).unwrap();
     assert!(
         alice.drain_auto_publish().is_empty(),
         "step-down already confirmed"
@@ -1876,16 +1809,15 @@ async fn confirmed_step_down_survives_convergence_after_a_refused_copy() {
 
 // ── Validation ──────────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn update_group_data_with_no_fields_errors() {
-    let (mut alice, _bob, gid) = create_pair().await;
+#[test]
+fn update_group_data_with_no_fields_errors() {
+    let (mut alice, _bob, gid) = create_pair();
     let err = alice
         .send(SendIntent::UpdateGroupData {
             group_id: gid.clone(),
             name: None,
             description: None,
         })
-        .await
         .err()
         .unwrap();
     assert!(
@@ -1902,11 +1834,11 @@ async fn update_group_data_with_no_fields_errors() {
 /// match the post-merge MlsGroup state. Before this fix the convergence
 /// path only refreshed `epoch` and `members`, leaving the Marmot record's
 /// human-readable fields stale.
-#[tokio::test]
-async fn convergence_refreshes_recipient_marmot_record_name_and_description() {
+#[test]
+fn convergence_refreshes_recipient_marmot_record_name_and_description() {
     let (mut alice, _alice_storage) = build_with_storage(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
@@ -1917,16 +1849,15 @@ async fn convergence_refreshes_recipient_marmot_record_name_and_description() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (alice_pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         _ => unreachable!(),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(alice_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
     let welcome = welcomes.into_iter().next().unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     // Bob's record reflects the create-time name.
     let bob_group = bob_storage.get_group(&gid).unwrap();
@@ -1940,13 +1871,12 @@ async fn convergence_refreshes_recipient_marmot_record_name_and_description() {
             name: Some("new-renamed".into()),
             description: Some("new-described".into()),
         })
-        .await
         .unwrap();
     let (commit, alice_pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
 
     // Bob ingests via convergence — NOT via `confirm_published`.
     let routed = TransportMessage {
@@ -1955,7 +1885,7 @@ async fn convergence_refreshes_recipient_marmot_record_name_and_description() {
         },
         ..commit
     };
-    bob.ingest(routed).await.unwrap();
+    bob.ingest(routed).unwrap();
     converge_buffered_commit(&mut bob, &gid);
 
     // Bob's epoch advanced (this already worked).
@@ -1974,11 +1904,11 @@ async fn convergence_refreshes_recipient_marmot_record_name_and_description() {
     );
 }
 
-#[tokio::test]
-async fn convergence_emits_attributed_profile_change_events() {
+#[test]
+fn convergence_emits_attributed_profile_change_events() {
     let (mut alice, _alice_storage) = build_with_storage(b"alice");
     let (mut bob, _bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
@@ -1989,17 +1919,14 @@ async fn convergence_emits_attributed_profile_change_events() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (alice_pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         _ => unreachable!(),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(alice_pending).await.unwrap();
-    join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    alice.confirm_published(alice_pending).unwrap();
+    join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
 
     let res = alice
         .send(SendIntent::UpdateGroupData {
@@ -2007,13 +1934,12 @@ async fn convergence_emits_attributed_profile_change_events() {
             name: Some("new-renamed".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (commit, alice_pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
 
     // Bob applies the rename via the convergence path, not the direct seam.
     let routed = TransportMessage {
@@ -2022,7 +1948,7 @@ async fn convergence_emits_attributed_profile_change_events() {
         },
         ..commit
     };
-    bob.ingest(routed).await.unwrap();
+    bob.ingest(routed).unwrap();
     bob.drain_events();
     converge_buffered_commit(&mut bob, &gid);
 
@@ -2045,9 +1971,9 @@ async fn convergence_emits_attributed_profile_change_events() {
     );
 }
 
-#[tokio::test]
-async fn convergence_emits_attributed_message_retention_change_events() {
-    let (mut alice, mut bob, gid) = create_pair().await;
+#[test]
+fn convergence_emits_attributed_message_retention_change_events() {
+    let (mut alice, mut bob, gid) = create_pair();
     let alice_id = alice.self_id();
 
     let res = alice
@@ -2058,13 +1984,12 @@ async fn convergence_emits_attributed_message_retention_change_events() {
                 data: 60u64.to_be_bytes().to_vec(),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let routed = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
@@ -2072,7 +1997,7 @@ async fn convergence_emits_attributed_message_retention_change_events() {
         },
         ..commit
     };
-    bob.ingest(routed).await.unwrap();
+    bob.ingest(routed).unwrap();
     bob.drain_events();
     converge_buffered_commit(&mut bob, &gid);
 
@@ -2093,9 +2018,9 @@ async fn convergence_emits_attributed_message_retention_change_events() {
     );
 }
 
-#[tokio::test]
-async fn delayed_app_messages_pin_retention_from_their_source_epoch() {
-    let (mut alice, mut bob, gid) = create_pair().await;
+#[test]
+fn delayed_app_messages_pin_retention_from_their_source_epoch() {
+    let (mut alice, mut bob, gid) = create_pair();
     let alice_pubkey = hex::encode(alice.self_id().as_slice());
 
     let before_enable_payload = MarmotAppEvent::new(
@@ -2115,7 +2040,6 @@ async fn delayed_app_messages_pin_retention_from_their_source_epoch() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage {
@@ -2146,20 +2070,17 @@ async fn delayed_app_messages_pin_retention_from_their_source_epoch() {
                 data: 60u64.to_be_bytes().to_vec(),
             }],
         })
-        .await
         .unwrap();
     let (enable_commit, enable_pending) = match enable {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(enable_pending).await.unwrap();
-    bob.ingest(route_to_group(&enable_commit, &gid))
-        .await
-        .unwrap();
+    alice.confirm_published(enable_pending).unwrap();
+    bob.ingest(route_to_group(&enable_commit, &gid)).unwrap();
     converge_buffered_commit(&mut bob, &gid);
     bob.drain_events();
 
-    bob.ingest(before_enable).await.unwrap();
+    bob.ingest(before_enable).unwrap();
     assert!(bob.drain_events().iter().any(|event| matches!(
         event,
         cgka_traits::engine::GroupEvent::MessageReceived {
@@ -2185,7 +2106,6 @@ async fn delayed_app_messages_pin_retention_from_their_source_epoch() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage {
@@ -2216,20 +2136,17 @@ async fn delayed_app_messages_pin_retention_from_their_source_epoch() {
                 data: 0u64.to_be_bytes().to_vec(),
             }],
         })
-        .await
         .unwrap();
     let (disable_commit, disable_pending) = match disable {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(disable_pending).await.unwrap();
-    bob.ingest(route_to_group(&disable_commit, &gid))
-        .await
-        .unwrap();
+    alice.confirm_published(disable_pending).unwrap();
+    bob.ingest(route_to_group(&disable_commit, &gid)).unwrap();
     converge_buffered_commit(&mut bob, &gid);
     bob.drain_events();
 
-    bob.ingest(before_disable).await.unwrap();
+    bob.ingest(before_disable).unwrap();
     assert!(bob.drain_events().iter().any(|event| matches!(
         event,
         cgka_traits::engine::GroupEvent::MessageReceived {
@@ -2250,10 +2167,10 @@ async fn delayed_app_messages_pin_retention_from_their_source_epoch() {
 /// attributed to the superseded commit via an explicit
 /// `GroupStateInvalidated` naming that commit — including the client's own
 /// published-and-confirmed commit.
-#[tokio::test]
-async fn concurrent_rename_withdraws_losing_committers_state_notification() {
-    let (alice, alice_storage, bob, bob_storage, gid) = create_admin_pair_with_storage().await;
-    assert_concurrent_rename_withdrawal(alice, alice_storage, bob, bob_storage, gid, false).await;
+#[test]
+fn concurrent_rename_withdraws_losing_committers_state_notification() {
+    let (alice, alice_storage, bob, bob_storage, gid) = create_admin_pair_with_storage();
+    assert_concurrent_rename_withdrawal(alice, alice_storage, bob, bob_storage, gid, false);
 }
 
 /// Same scenario with PRODUCTION-shaped ids: every wrap mints a fresh
@@ -2262,14 +2179,14 @@ async fn concurrent_rename_withdraws_losing_committers_state_notification() {
 /// id inbound processing rebinds to — exactly the split the Nostr adapter
 /// produces. The withdrawal must still name the id the rows were stamped
 /// with, or the tombstone is a silent no-op.
-#[tokio::test]
-async fn concurrent_rename_withdrawal_survives_distinct_transport_and_content_ids() {
+#[test]
+fn concurrent_rename_withdrawal_survives_distinct_transport_and_content_ids() {
     let (alice, alice_storage, bob, bob_storage, gid) =
-        create_admin_pair_with_peeler(ephemeral_peeler).await;
-    assert_concurrent_rename_withdrawal(alice, alice_storage, bob, bob_storage, gid, true).await;
+        create_admin_pair_with_peeler(ephemeral_peeler);
+    assert_concurrent_rename_withdrawal(alice, alice_storage, bob, bob_storage, gid, true);
 }
 
-async fn assert_concurrent_rename_withdrawal(
+fn assert_concurrent_rename_withdrawal(
     mut alice: Engine<SqliteAccountStorage>,
     alice_storage: SqliteAccountStorage,
     mut bob: Engine<SqliteAccountStorage>,
@@ -2290,7 +2207,6 @@ async fn assert_concurrent_rename_withdrawal(
             name: Some("New name from A".into()),
             description: None,
         })
-        .await
         .unwrap();
     let bob_res = bob
         .send(SendIntent::UpdateGroupData {
@@ -2298,7 +2214,6 @@ async fn assert_concurrent_rename_withdrawal(
             name: Some("New name from B".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (alice_commit, alice_pending) = match alice_res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
@@ -2308,8 +2223,8 @@ async fn assert_concurrent_rename_withdrawal(
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
-    bob.confirm_published(bob_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
+    bob.confirm_published(bob_pending).unwrap();
 
     // Each committer's own confirmed rename surfaced as an ATTRIBUTED state
     // notification — the attribution is what makes withdrawal targetable.
@@ -2344,14 +2259,8 @@ async fn assert_concurrent_rename_withdrawal(
 
     // Deliver both commits to both members. Each rival enters the receiving
     // committer's convergence pass; drive both passes to their settled state.
-    let alice_outcome = alice
-        .ingest(route_to_group(&bob_commit, &gid))
-        .await
-        .unwrap();
-    let bob_outcome = bob
-        .ingest(route_to_group(&alice_commit, &gid))
-        .await
-        .unwrap();
+    let alice_outcome = alice.ingest(route_to_group(&bob_commit, &gid)).unwrap();
+    let bob_outcome = bob.ingest(route_to_group(&alice_commit, &gid)).unwrap();
     assert!(
         matches!(alice_outcome, IngestOutcome::Buffered { .. }),
         "the rival rename must enter convergence on alice, got {alice_outcome:?}"
@@ -2473,13 +2382,13 @@ async fn assert_concurrent_rename_withdrawal(
 /// SAME id its confirm-time rows were stamped with (the wrap-time transport
 /// id of its own commit — preserved by the stored wire record), even though
 /// every inbound commit is keyed by the content dedup id.
-#[tokio::test]
-async fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_origin() {
+#[test]
+fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_origin() {
     use cgka_traits::engine::{CommitOrderingKey, CommitOrderingPriority, GroupStateChange};
     use cgka_traits::ingest::IngestOutcome;
 
     let (mut alice, alice_storage, mut bob, bob_storage, gid) =
-        create_admin_pair_with_peeler(ephemeral_peeler).await;
+        create_admin_pair_with_peeler(ephemeral_peeler);
     alice.drain_events();
     bob.drain_events();
 
@@ -2490,7 +2399,6 @@ async fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_or
             name: Some("New name from A".into()),
             description: None,
         })
-        .await
         .unwrap();
     let bob_res = bob
         .send(SendIntent::UpdateGroupData {
@@ -2498,7 +2406,6 @@ async fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_or
             name: Some("New name from B".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (alice_commit, alice_pending) = match alice_res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
@@ -2508,8 +2415,8 @@ async fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_or
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
-    bob.confirm_published(bob_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
+    bob.confirm_published(bob_pending).unwrap();
 
     let alice_own = attributed_state_changes(&alice.drain_events());
     let bob_own = attributed_state_changes(&bob.drain_events());
@@ -2602,10 +2509,7 @@ async fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_or
     // The winner never restarts: the losing commit routes into its
     // convergence pass, which keeps the winner's own confirmed commit
     // selected and withdraws nothing.
-    let winner_outcome = winner
-        .ingest(route_to_group(&loser_commit, &gid))
-        .await
-        .unwrap();
+    let winner_outcome = winner.ingest(route_to_group(&loser_commit, &gid)).unwrap();
     assert!(
         matches!(winner_outcome, IngestOutcome::Buffered { .. }),
         "the losing commit must enter the winner's convergence pass, got {winner_outcome:?}"
@@ -2692,13 +2596,13 @@ async fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_or
 /// reorged OFF the canonical branch its ordering key had won — withdrawing
 /// its own rename and diverging from every peer that resolved the same fork
 /// correctly on the direct seam.
-#[tokio::test]
-async fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_selection() {
+#[test]
+fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_selection() {
     use cgka_traits::engine::{CommitOrderingKey, CommitOrderingPriority, GroupStateChange};
     use cgka_traits::ingest::IngestOutcome;
 
     let (mut alice, alice_storage, mut bob, bob_storage, gid) =
-        create_admin_pair_with_peeler(ephemeral_peeler).await;
+        create_admin_pair_with_peeler(ephemeral_peeler);
     alice.drain_events();
     bob.drain_events();
 
@@ -2709,7 +2613,6 @@ async fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_sele
             name: Some("New name from A".into()),
             description: None,
         })
-        .await
         .unwrap();
     let bob_res = bob
         .send(SendIntent::UpdateGroupData {
@@ -2717,7 +2620,6 @@ async fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_sele
             name: Some("New name from B".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (alice_commit, alice_pending) = match alice_res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
@@ -2727,8 +2629,8 @@ async fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_sele
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
-    bob.confirm_published(bob_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
+    bob.confirm_published(bob_pending).unwrap();
     let alice_own = attributed_state_changes(&alice.drain_events());
     let bob_own = attributed_state_changes(&bob.drain_events());
 
@@ -2870,10 +2772,7 @@ async fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_sele
     // The never-restarted loser resolves the same fork through its own
     // convergence pass and lands on the same canonical branch — no
     // group-level fork.
-    let loser_outcome = loser
-        .ingest(route_to_group(&winner_commit, &gid))
-        .await
-        .unwrap();
+    let loser_outcome = loser.ingest(route_to_group(&winner_commit, &gid)).unwrap();
     assert!(
         matches!(loser_outcome, IngestOutcome::Buffered { .. }),
         "the winning commit must enter the loser's convergence pass, got {loser_outcome:?}"
@@ -2899,12 +2798,12 @@ async fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_sele
 /// group forked permanently (A ends on B's rename, B on A's). With the
 /// confirm-time stamp both devices score the same two candidates, pick the
 /// same winner by the authenticated ordering key, and converge.
-#[tokio::test]
-async fn mutually_rebuilt_engines_converge_on_same_branch_after_concurrent_renames() {
+#[test]
+fn mutually_rebuilt_engines_converge_on_same_branch_after_concurrent_renames() {
     use cgka_traits::engine::{CommitOrderingKey, CommitOrderingPriority, GroupStateChange};
 
     let (mut alice, alice_storage, mut bob, bob_storage, gid) =
-        create_admin_pair_with_peeler(ephemeral_peeler).await;
+        create_admin_pair_with_peeler(ephemeral_peeler);
     alice.drain_events();
     bob.drain_events();
 
@@ -2915,7 +2814,6 @@ async fn mutually_rebuilt_engines_converge_on_same_branch_after_concurrent_renam
             name: Some("New name from A".into()),
             description: None,
         })
-        .await
         .unwrap();
     let bob_res = bob
         .send(SendIntent::UpdateGroupData {
@@ -2923,7 +2821,6 @@ async fn mutually_rebuilt_engines_converge_on_same_branch_after_concurrent_renam
             name: Some("New name from B".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (alice_commit, alice_pending) = match alice_res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
@@ -2933,8 +2830,8 @@ async fn mutually_rebuilt_engines_converge_on_same_branch_after_concurrent_renam
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
-    bob.confirm_published(bob_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
+    bob.confirm_published(bob_pending).unwrap();
     let alice_own = attributed_state_changes(&alice.drain_events());
     let bob_own = attributed_state_changes(&bob.drain_events());
     let (alice_origin, bob_origin) = match (alice_own.as_slice(), bob_own.as_slice()) {
@@ -3099,17 +2996,17 @@ async fn mutually_rebuilt_engines_converge_on_same_branch_after_concurrent_renam
 /// whole apply — rolling back the convergence pass on every retry, a
 /// permanent livelock. The proposal's `Processed` disposition must still
 /// persist so it leaves the convergence input set.
-#[tokio::test]
-async fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_proposal() {
+#[test]
+fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_proposal() {
     use cgka_traits::engine::{CommitOrderingKey, CommitOrderingPriority};
 
-    async fn advance_selfremove_auto_commit(
+    fn advance_selfremove_auto_commit(
         engine: &mut Engine<SqliteAccountStorage>,
         group_id: &GroupId,
         clock: &cgka_engine::ManualConvergenceClock,
     ) {
         clock.advance_ms(75);
-        let results = engine.advance_convergence(group_id).await.unwrap();
+        let results = engine.advance_convergence(group_id).unwrap();
         assert!(
             results.is_empty(),
             "SelfRemove auto-commit should drain through auto-publish, got {results:?}"
@@ -3133,8 +3030,8 @@ async fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed
     let (mut alice, alice_storage) = clocked(b"alice");
     let (mut bob, bob_storage) = clocked(b"bob");
     let mut carol = build(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
 
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
@@ -3145,16 +3042,15 @@ async fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
-    join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
 
     // A settled rename round first, so every member holds a retained anchor at
     // the upcoming fork epoch: the committer retains it at confirm, each
@@ -3168,21 +3064,15 @@ async fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed
             name: Some("settled before fork".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (rename_commit, rename_pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(rename_pending).await.unwrap();
-    bob.ingest(route_to_group(&rename_commit, &gid))
-        .await
-        .unwrap();
+    alice.confirm_published(rename_pending).unwrap();
+    bob.ingest(route_to_group(&rename_commit, &gid)).unwrap();
     converge_buffered_commit(&mut bob, &gid);
-    carol
-        .ingest(route_to_group(&rename_commit, &gid))
-        .await
-        .unwrap();
+    carol.ingest(route_to_group(&rename_commit, &gid)).unwrap();
     converge_buffered_commit(&mut carol, &gid);
     assert_eq!(alice.epoch(&gid).unwrap().0, 2);
     assert_eq!(bob.epoch(&gid).unwrap().0, 2);
@@ -3194,24 +3084,23 @@ async fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed
         .send(SendIntent::Leave {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::Proposal { msg } => msg,
         other => panic!("expected Proposal, got {other:?}"),
     };
-    alice.ingest(route_to_group(&proposal, &gid)).await.unwrap();
-    bob.ingest(route_to_group(&proposal, &gid)).await.unwrap();
-    advance_selfremove_auto_commit(&mut alice, &gid, &clock).await;
-    advance_selfremove_auto_commit(&mut bob, &gid, &clock).await;
+    alice.ingest(route_to_group(&proposal, &gid)).unwrap();
+    bob.ingest(route_to_group(&proposal, &gid)).unwrap();
+    advance_selfremove_auto_commit(&mut alice, &gid, &clock);
+    advance_selfremove_auto_commit(&mut bob, &gid, &clock);
     let mut alice_auto = alice.drain_auto_publish();
     let mut bob_auto = bob.drain_auto_publish();
     assert_eq!(alice_auto.len(), 1);
     assert_eq!(bob_auto.len(), 1);
     let alice_auto = alice_auto.remove(0);
     let bob_auto = bob_auto.remove(0);
-    alice.confirm_published(alice_auto.pending).await.unwrap();
-    bob.confirm_published(bob_auto.pending).await.unwrap();
+    alice.confirm_published(alice_auto.pending).unwrap();
+    bob.confirm_published(bob_auto.pending).unwrap();
     alice.drain_events();
     bob.drain_events();
 
@@ -3316,12 +3205,11 @@ async fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed
 /// Sequential control: when the second rename builds on the first commit
 /// (no fork), both notifications are accurate history — two
 /// `GroupStateChanged` events, and no `GroupStateInvalidated` anywhere.
-#[tokio::test]
-async fn sequential_renames_emit_two_notifications_without_invalidation() {
+#[test]
+fn sequential_renames_emit_two_notifications_without_invalidation() {
     use cgka_traits::engine::GroupStateChange;
 
-    let (mut alice, alice_storage, mut bob, bob_storage, gid) =
-        create_admin_pair_with_storage().await;
+    let (mut alice, alice_storage, mut bob, bob_storage, gid) = create_admin_pair_with_storage();
     alice.drain_events();
     bob.drain_events();
 
@@ -3332,16 +3220,13 @@ async fn sequential_renames_emit_two_notifications_without_invalidation() {
             name: Some("first rename".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (alice_commit, alice_pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
-    bob.ingest(route_to_group(&alice_commit, &gid))
-        .await
-        .unwrap();
+    alice.confirm_published(alice_pending).unwrap();
+    bob.ingest(route_to_group(&alice_commit, &gid)).unwrap();
     converge_buffered_commit(&mut bob, &gid);
 
     // Now B renames on top of A's accepted commit.
@@ -3351,17 +3236,13 @@ async fn sequential_renames_emit_two_notifications_without_invalidation() {
             name: Some("second rename".into()),
             description: None,
         })
-        .await
         .unwrap();
     let (bob_commit, bob_pending) = match res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    bob.confirm_published(bob_pending).await.unwrap();
-    alice
-        .ingest(route_to_group(&bob_commit, &gid))
-        .await
-        .unwrap();
+    bob.confirm_published(bob_pending).unwrap();
+    alice.ingest(route_to_group(&bob_commit, &gid)).unwrap();
     converge_buffered_commit(&mut alice, &gid);
 
     assert_eq!(alice_storage.get_group(&gid).unwrap().name, "second rename");
@@ -3394,13 +3275,12 @@ async fn sequential_renames_emit_two_notifications_without_invalidation() {
 /// change type (message-retention update) must only withdraw the
 /// notifications attributed to the superseded commit; the winning commit's
 /// notification survives untouched.
-#[tokio::test]
-async fn concurrent_rename_and_retention_change_withdraw_only_superseded_commit() {
+#[test]
+fn concurrent_rename_and_retention_change_withdraw_only_superseded_commit() {
     use cgka_traits::engine::GroupStateChange;
     use cgka_traits::ingest::IngestOutcome;
 
-    let (mut alice, alice_storage, mut bob, bob_storage, gid) =
-        create_admin_pair_with_storage().await;
+    let (mut alice, alice_storage, mut bob, bob_storage, gid) = create_admin_pair_with_storage();
     alice.drain_events();
     bob.drain_events();
 
@@ -3411,7 +3291,6 @@ async fn concurrent_rename_and_retention_change_withdraw_only_superseded_commit(
             name: Some("renamed while racing".into()),
             description: None,
         })
-        .await
         .unwrap();
     let bob_res = bob
         .send(SendIntent::UpdateAppComponents {
@@ -3421,7 +3300,6 @@ async fn concurrent_rename_and_retention_change_withdraw_only_superseded_commit(
                 data: 60u64.to_be_bytes().to_vec(),
             }],
         })
-        .await
         .unwrap();
     let (alice_commit, alice_pending) = match alice_res {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
@@ -3431,8 +3309,8 @@ async fn concurrent_rename_and_retention_change_withdraw_only_superseded_commit(
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
-    bob.confirm_published(bob_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
+    bob.confirm_published(bob_pending).unwrap();
 
     let alice_own = attributed_state_changes(&alice.drain_events());
     let bob_own = attributed_state_changes(&bob.drain_events());
@@ -3445,14 +3323,8 @@ async fn concurrent_rename_and_retention_change_withdraw_only_superseded_commit(
         other => panic!("expected bob's attributed retention change, got {other:?}"),
     };
 
-    let alice_outcome = alice
-        .ingest(route_to_group(&bob_commit, &gid))
-        .await
-        .unwrap();
-    let bob_outcome = bob
-        .ingest(route_to_group(&alice_commit, &gid))
-        .await
-        .unwrap();
+    let alice_outcome = alice.ingest(route_to_group(&bob_commit, &gid)).unwrap();
+    let bob_outcome = bob.ingest(route_to_group(&alice_commit, &gid)).unwrap();
     assert!(
         matches!(alice_outcome, IngestOutcome::Buffered { .. }),
         "the rival commit must enter convergence on alice, got {alice_outcome:?}"
@@ -3574,11 +3446,11 @@ async fn concurrent_rename_and_retention_change_withdraw_only_superseded_commit(
     }
 }
 
-#[tokio::test]
-async fn unrelated_profile_update_preserves_unknown_optional_component_bytes() {
+#[test]
+fn unrelated_profile_update_preserves_unknown_optional_component_bytes() {
     const UNKNOWN_OPTIONAL_COMPONENT_ID: u16 = 0xf400;
     let unknown_bytes = vec![0xff, 0x00, 0x80, 0x01, 0x7f];
-    let (mut alice, _bob, gid) = create_pair().await;
+    let (mut alice, _bob, gid) = create_pair();
 
     let add_unknown = alice
         .send(SendIntent::UpdateAppComponents {
@@ -3588,13 +3460,12 @@ async fn unrelated_profile_update_preserves_unknown_optional_component_bytes() {
                 data: unknown_bytes.clone(),
             }],
         })
-        .await
         .unwrap();
     let pending = match add_unknown {
         SendResult::GroupEvolution { pending, .. } => pending,
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let rename = alice
         .send(SendIntent::UpdateGroupData {
@@ -3602,13 +3473,12 @@ async fn unrelated_profile_update_preserves_unknown_optional_component_bytes() {
             name: Some("renamed".into()),
             description: None,
         })
-        .await
         .unwrap();
     let pending = match rename {
         SendResult::GroupEvolution { pending, .. } => pending,
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     assert_eq!(
         alice
@@ -3620,12 +3490,12 @@ async fn unrelated_profile_update_preserves_unknown_optional_component_bytes() {
 
 // ── State guard ─────────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn update_group_data_during_pending_publish_is_rejected() {
+#[test]
+fn update_group_data_during_pending_publish_is_rejected() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
             name: "g".into(),
@@ -3635,23 +3505,21 @@ async fn update_group_data_during_pending_publish_is_rejected() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match create {
         SendResult::GroupCreated { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     // Start an invite (PendingPublish).
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let _invite = alice
         .send(SendIntent::Invite {
             group_id: gid.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     // Now try update — must reject.
@@ -3661,7 +3529,6 @@ async fn update_group_data_during_pending_publish_is_rejected() {
             name: Some("x".into()),
             description: None,
         })
-        .await
         .err()
         .unwrap();
     assert!(matches!(err, EngineError::InvalidTransition(transition)
@@ -3675,9 +3542,9 @@ async fn update_group_data_during_pending_publish_is_rejected() {
 
 // ── #105 group avatar-url component ──────────────────────────────────────────
 
-#[tokio::test]
-async fn valid_group_avatar_url_component_is_accepted_and_stored() {
-    let (mut alice, _bob, gid) = create_pair().await;
+#[test]
+fn valid_group_avatar_url_component_is_accepted_and_stored() {
+    let (mut alice, _bob, gid) = create_pair();
     let data = encode_group_avatar_url_v1(&GroupAvatarUrlV1 {
         url: "https://cdn.example.com/avatar.png".to_owned(),
         dim: b"512x512".to_vec(),
@@ -3693,13 +3560,12 @@ async fn valid_group_avatar_url_component_is_accepted_and_stored() {
                 data: data.clone(),
             }],
         })
-        .await
         .unwrap();
     let pending = match res {
         SendResult::GroupEvolution { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     assert_eq!(alice.epoch(&gid).unwrap().0, 2);
     let stored = alice
@@ -3709,9 +3575,9 @@ async fn valid_group_avatar_url_component_is_accepted_and_stored() {
     assert_eq!(stored, data);
 }
 
-#[tokio::test]
-async fn invalid_group_avatar_url_component_is_rejected() {
-    let (mut alice, _bob, gid) = create_pair().await;
+#[test]
+fn invalid_group_avatar_url_component_is_rejected() {
+    let (mut alice, _bob, gid) = create_pair();
     // http:// (not https) is rejected by the component validator.
     let mut bad = Vec::new();
     cgka_traits::app_components::encode_quic_varint(
@@ -3731,7 +3597,6 @@ async fn invalid_group_avatar_url_component_is_rejected() {
                 data: bad,
             }],
         })
-        .await
         .err()
         .unwrap();
 
@@ -3741,10 +3606,9 @@ async fn invalid_group_avatar_url_component_is_rejected() {
     );
 }
 
-#[tokio::test]
-async fn moderation_uses_authenticated_source_policy_after_admin_demotion() {
-    let (mut alice, _alice_storage, mut bob, bob_storage, gid) =
-        create_admin_pair_with_storage().await;
+#[test]
+fn moderation_uses_authenticated_source_policy_after_admin_demotion() {
+    let (mut alice, _alice_storage, mut bob, bob_storage, gid) = create_admin_pair_with_storage();
     alice.drain_events();
     bob.drain_events();
     let payload = MarmotAppEvent::new(
@@ -3763,7 +3627,6 @@ async fn moderation_uses_authenticated_source_policy_after_admin_demotion() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, authority, .. } => {
@@ -3780,17 +3643,16 @@ async fn moderation_uses_authenticated_source_policy_after_admin_demotion() {
                 data: encode_admin_policy_for_test(&[alice.self_id().as_slice().to_vec()]),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = match update {
         SendResult::GroupEvolution { msg, pending, .. } => (route_to_group(&msg, &gid), pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(commit).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    bob.ingest(commit).unwrap();
     bob.converge_stored_openmls_messages_at(&gid, 1_000_000)
         .unwrap();
-    alice.ingest(message).await.unwrap();
+    alice.ingest(message).unwrap();
     let received = alice
         .drain_events()
         .into_iter()
@@ -3821,15 +3683,13 @@ async fn moderation_uses_authenticated_source_policy_after_admin_demotion() {
             expected_epoch: None,
             only_to_members: None
         })
-        .await
         , Err(EngineError::InvalidAppMessagePayload(reason)) if reason == "group admin authority required"
     ));
 }
 
-#[tokio::test]
-async fn unavailable_moderation_authority_survives_restart_and_resolves_later() {
-    let (mut alice, alice_storage, mut bob, _bob_storage, gid) =
-        create_admin_pair_with_storage().await;
+#[test]
+fn unavailable_moderation_authority_survives_restart_and_resolves_later() {
+    let (mut alice, alice_storage, mut bob, _bob_storage, gid) = create_admin_pair_with_storage();
     alice_storage
         .create_group_state_snapshot(&gid, "test-authority-source")
         .unwrap();
@@ -3851,7 +3711,6 @@ async fn unavailable_moderation_authority_survives_restart_and_resolves_later() 
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, authority, .. } => {
@@ -3868,20 +3727,19 @@ async fn unavailable_moderation_authority_survives_restart_and_resolves_later() 
                 data: encode_admin_policy_for_test(&[alice.self_id().as_slice().to_vec()]),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = match update {
         SendResult::GroupEvolution { msg, pending, .. } => (route_to_group(&msg, &gid), pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(commit).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    bob.ingest(commit).unwrap();
     bob.converge_stored_openmls_messages_at(&gid, 1_000_000)
         .unwrap();
     alice_storage
         .release_group_snapshot(&gid, "openmls-retained-anchor-1")
         .unwrap();
-    alice.ingest(message).await.unwrap();
+    alice.ingest(message).unwrap();
     assert!(alice.drain_events().iter().any(|event| matches!(
         event,
         cgka_traits::engine::GroupEvent::MessageReceived {
@@ -3953,10 +3811,10 @@ async fn unavailable_moderation_authority_survives_restart_and_resolves_later() 
     assert_eq!(received, sent_authority);
 }
 
-#[tokio::test]
-async fn unresolved_moderation_proof_preserves_source_epoch_retention() {
+#[test]
+fn unresolved_moderation_proof_preserves_source_epoch_retention() {
     use tls_codec::Deserialize as _;
-    let (mut alice, storage, mut bob, _, gid) = create_admin_pair_with_storage().await;
+    let (mut alice, storage, mut bob, _, gid) = create_admin_pair_with_storage();
     let update = alice
         .send(SendIntent::UpdateAppComponents {
             group_id: gid.clone(),
@@ -3965,14 +3823,13 @@ async fn unresolved_moderation_proof_preserves_source_epoch_retention() {
                 data: 60u64.to_be_bytes().to_vec(),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = match update {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(route_to_group(&commit, &gid)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    bob.ingest(route_to_group(&commit, &gid)).unwrap();
     converge_buffered_commit(&mut bob, &gid);
     let payload = MarmotAppEvent::new(
         hex::encode(bob.self_id().as_slice()),
@@ -3998,7 +3855,6 @@ async fn unresolved_moderation_proof_preserves_source_epoch_retention() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage {
@@ -4040,13 +3896,12 @@ async fn unresolved_moderation_proof_preserves_source_epoch_retention() {
                 data: 0u64.to_be_bytes().to_vec(),
             }],
         })
-        .await
         .unwrap();
     let pending = match update {
         SendResult::GroupEvolution { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     storage
         .create_group_state_snapshot(&gid, "test-current-report-state")
         .unwrap();
@@ -4060,7 +3915,7 @@ async fn unresolved_moderation_proof_preserves_source_epoch_retention() {
         .rollback_group_state_to_snapshot(&gid, "test-current-report-state")
         .unwrap();
     alice.drain_events();
-    alice.ingest(message).await.unwrap();
+    alice.ingest(message).unwrap();
     let (authority, retention) = alice
         .drain_events()
         .into_iter()
@@ -4085,9 +3940,9 @@ async fn unresolved_moderation_proof_preserves_source_epoch_retention() {
     assert_eq!(pending[0].retention, retention);
 }
 
-#[tokio::test]
-async fn later_admin_promotion_does_not_authorize_an_earlier_removal() {
-    let (mut alice, _, mut bob, bob_storage, gid) = create_admin_pair_with_storage().await;
+#[test]
+fn later_admin_promotion_does_not_authorize_an_earlier_removal() {
+    let (mut alice, _, mut bob, bob_storage, gid) = create_admin_pair_with_storage();
     // Bob loses admin authority in the source epoch of the malicious removal.
     let demote = alice
         .send(SendIntent::UpdateAppComponents {
@@ -4097,14 +3952,13 @@ async fn later_admin_promotion_does_not_authorize_an_earlier_removal() {
                 data: encode_admin_policy_for_test(&[alice.self_id().as_slice().to_vec()]),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = match demote {
         SendResult::GroupEvolution { msg, pending, .. } => (route_to_group(&msg, &gid), pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(commit).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    bob.ingest(commit).unwrap();
     bob.converge_stored_openmls_messages_at(&gid, 1_000_000)
         .unwrap();
     alice.drain_events();
@@ -4124,8 +3978,7 @@ async fn later_admin_promotion_does_not_authorize_an_earlier_removal() {
             payload: payload.clone(),
             expected_epoch: None,
             only_to_members: None,
-        })
-        .await,
+        }),
         Err(EngineError::InvalidAppMessagePayload(_))
     ));
     // A hostile client can bypass send preflight. Authenticate its real MLS
@@ -4175,14 +4028,13 @@ async fn later_admin_promotion_does_not_authorize_an_earlier_removal() {
                 ]),
             }],
         })
-        .await
         .unwrap();
     let pending = match promote {
         SendResult::GroupEvolution { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    alice.ingest(message).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    alice.ingest(message).unwrap();
     let authority = alice
         .drain_events()
         .into_iter()
@@ -4195,9 +4047,9 @@ async fn later_admin_promotion_does_not_authorize_an_earlier_removal() {
     assert!(!authority.moderation_grant);
 }
 
-#[tokio::test]
-async fn ordinary_messages_and_author_deletion_omit_moderation_authority() {
-    let (mut alice, alice_storage, mut bob, _, gid) = create_admin_pair_with_storage().await;
+#[test]
+fn ordinary_messages_and_author_deletion_omit_moderation_authority() {
+    let (mut alice, alice_storage, mut bob, _, gid) = create_admin_pair_with_storage();
     alice.drain_events();
     for kind in [9, 7, 1009, 5, 1984] {
         let payload = MarmotAppEvent::new(
@@ -4216,7 +4068,6 @@ async fn ordinary_messages_and_author_deletion_omit_moderation_authority() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap();
         let message = match sent {
             SendResult::ApplicationMessage { msg, authority, .. } => {
@@ -4228,7 +4079,7 @@ async fn ordinary_messages_and_author_deletion_omit_moderation_authority() {
             }
             _ => unreachable!(),
         };
-        alice.ingest(message).await.unwrap();
+        alice.ingest(message).unwrap();
         assert!(alice.drain_events().iter().any(|event| matches!(
             event,
             cgka_traits::engine::GroupEvent::MessageReceived {
@@ -4245,22 +4096,21 @@ async fn ordinary_messages_and_author_deletion_omit_moderation_authority() {
     );
 }
 
-#[tokio::test]
-async fn engine_allows_moderation_in_unnamed_two_account_groups() {
-    let (mut alice, _, gid) = create_pair().await;
+#[test]
+fn engine_allows_moderation_in_unnamed_two_account_groups() {
+    let (mut alice, _, gid) = create_pair();
     let rename = alice
         .send(SendIntent::UpdateGroupData {
             group_id: gid.clone(),
             name: Some(" ".into()),
             description: None,
         })
-        .await
         .unwrap();
     let pending = match rename {
         SendResult::GroupEvolution { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     for kind in [1984, 1985, 4891] {
         let payload = MarmotAppEvent::new(
             hex::encode(alice.self_id().as_slice()),
@@ -4272,22 +4122,20 @@ async fn engine_allows_moderation_in_unnamed_two_account_groups() {
         .encode()
         .unwrap();
         assert!(matches!(
-            alice
-                .send(SendIntent::AppMessage {
-                    group_id: gid.clone(),
-                    payload,
-                    expected_epoch: None,
-                    only_to_members: None
-                })
-                .await,
+            alice.send(SendIntent::AppMessage {
+                group_id: gid.clone(),
+                payload,
+                expected_epoch: None,
+                only_to_members: None
+            }),
             Ok(SendResult::ApplicationMessage { .. })
         ));
     }
 }
 
-#[tokio::test]
-async fn moderation_authority_distinguishes_same_epoch_sibling_branches() {
-    let (mut alice, _a, mut bob, _b, gid) = create_admin_pair_with_storage().await;
+#[test]
+fn moderation_authority_distinguishes_same_epoch_sibling_branches() {
+    let (mut alice, _a, mut bob, _b, gid) = create_admin_pair_with_storage();
     for (engine, name) in [(&mut alice, "branch a"), (&mut bob, "branch b")] {
         let result = engine
             .send(SendIntent::UpdateGroupData {
@@ -4295,13 +4143,12 @@ async fn moderation_authority_distinguishes_same_epoch_sibling_branches() {
                 name: Some(name.into()),
                 description: None,
             })
-            .await
             .unwrap();
         let pending = match result {
             SendResult::GroupEvolution { pending, .. } => pending,
             _ => unreachable!(),
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
     }
     let mut contexts = Vec::new();
     for engine in [&mut alice, &mut bob] {
@@ -4321,7 +4168,6 @@ async fn moderation_authority_distinguishes_same_epoch_sibling_branches() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap()
         {
             SendResult::ApplicationMessage {
@@ -4340,12 +4186,12 @@ async fn moderation_authority_distinguishes_same_epoch_sibling_branches() {
 }
 
 /// Catch-up must retain intermediate activities even when the final values cancel.
-#[tokio::test]
-async fn batched_group_changes_preserve_each_members_reaction_targets() {
+#[test]
+fn batched_group_changes_preserve_each_members_reaction_targets() {
     use cgka_traits::engine::{GroupEvent, GroupStateChange};
-    let (mut alice, mut bob, gid) = create_pair().await;
+    let (mut alice, mut bob, gid) = create_pair();
     let mut charlie = build(b"charlie");
-    let kp = charlie.fresh_key_package().await.unwrap();
+    let kp = charlie.fresh_key_package().unwrap();
     alice.drain_events();
     bob.drain_events();
     let intents = vec![
@@ -4371,11 +4217,10 @@ async fn batched_group_changes_preserve_each_members_reaction_targets() {
     ];
     let mut commits = Vec::new();
     for intent in intents {
-        let SendResult::GroupEvolution { msg, pending, .. } = alice.send(intent).await.unwrap()
-        else {
+        let SendResult::GroupEvolution { msg, pending, .. } = alice.send(intent).unwrap() else {
             panic!("expected group evolution")
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         commits.push(msg);
     }
     let target_ids = |events: Vec<GroupEvent>| {
@@ -4428,12 +4273,12 @@ async fn batched_group_changes_preserve_each_members_reaction_targets() {
         )));
     }
     for commit in &commits {
-        bob.ingest(route_to_group(commit, &gid)).await.unwrap();
+        bob.ingest(route_to_group(commit, &gid)).unwrap();
     }
     converge_buffered_commit(&mut bob, &gid);
     assert_eq!(target_ids(bob.drain_events()), expected);
     for commit in &commits {
-        bob.ingest(route_to_group(commit, &gid)).await.unwrap();
+        bob.ingest(route_to_group(commit, &gid)).unwrap();
     }
     converge_buffered_commit(&mut bob, &gid);
     assert!(
@@ -4442,14 +4287,14 @@ async fn batched_group_changes_preserve_each_members_reaction_targets() {
     );
 }
 
-#[tokio::test]
-async fn inbound_lifecycle_commits_require_the_complete_terminal_shape() {
+#[test]
+fn inbound_lifecycle_commits_require_the_complete_terminal_shape() {
     use openmls::messages::proposals::RemoveProposal;
     use tls_codec::Deserialize as _;
     for case in 0..5 {
         let (mut alice, storage) = build_current_with_storage(b"lifecycle-shape-alice");
         let mut bob = build_current(b"lifecycle-shape-bob");
-        let bob_kp = bob.fresh_key_package().await.unwrap();
+        let bob_kp = bob.fresh_key_package().unwrap();
         let (gid, created) = alice
             .create_group(CreateGroupRequest {
                 name: "active".into(),
@@ -4459,13 +4304,12 @@ async fn inbound_lifecycle_commits_require_the_complete_terminal_shape() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::FoundingGroupCreated { welcomes } = created else {
             panic!("current creation");
         };
         let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+        join_raw(&mut bob, welcomes.remove(0)).unwrap();
         let before = bob.group_record(&gid).unwrap();
         let lifecycle = if case == 0 {
             GroupLifecycleV1::Active
@@ -4501,7 +4345,7 @@ async fn inbound_lifecycle_commits_require_the_complete_terminal_shape() {
             )));
         }
         let commit = raw_commit(&storage, &alice.self_id(), &gid, proposals);
-        bob.ingest(commit.clone()).await.unwrap();
+        bob.ingest(commit.clone()).unwrap();
         let result = bob
             .converge_stored_openmls_messages_at(&gid, 1_000_000)
             .unwrap();
@@ -4552,12 +4396,11 @@ async fn inbound_lifecycle_commits_require_the_complete_terminal_shape() {
                 .send(SendIntent::SelfUpdate {
                     group_id: gid.clone(),
                 })
-                .await
                 .unwrap();
             let SendResult::GroupEvolution { pending, .. } = update else {
                 panic!("receiver remains usable");
             };
-            bob.confirm_published(pending).await.unwrap();
+            bob.confirm_published(pending).unwrap();
             assert_eq!(bob.epoch(&gid).unwrap().0, before.epoch.0 + 1);
         }
     }
@@ -4666,13 +4509,13 @@ fn raw_update_path_commit(
     }
 }
 
-#[tokio::test]
-async fn inbound_update_path_keeps_the_authenticated_account_and_profile() {
+#[test]
+fn inbound_update_path_keeps_the_authenticated_account_and_profile() {
     let account = b"path-alice";
     for case in 0..3 {
         let (mut alice, storage) = build_current_with_storage(account);
         let mut bob = build_current(b"path-bob");
-        let bob_kp = bob.fresh_key_package().await.unwrap();
+        let bob_kp = bob.fresh_key_package().unwrap();
         let (gid, created) = alice
             .create_group(CreateGroupRequest {
                 name: "bound identity".into(),
@@ -4682,13 +4525,12 @@ async fn inbound_update_path_keeps_the_authenticated_account_and_profile() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::FoundingGroupCreated { welcomes } = created else {
             panic!("current creation");
         };
         let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+        join_raw(&mut bob, welcomes.remove(0)).unwrap();
         let before = bob.group_record(&gid).unwrap();
         let replacement = if case == 0 {
             b"path-another-account".as_slice()
@@ -4697,7 +4539,7 @@ async fn inbound_update_path_keeps_the_authenticated_account_and_profile() {
         };
         let commit =
             raw_update_path_commit(&storage, &alice.self_id(), &gid, replacement, case == 1);
-        bob.ingest(commit.clone()).await.unwrap();
+        bob.ingest(commit.clone()).unwrap();
         let result = bob
             .converge_stored_openmls_messages_at(&gid, 1_000_000)
             .unwrap();
@@ -4734,11 +4576,11 @@ async fn inbound_update_path_keeps_the_authenticated_account_and_profile() {
 /// Legacy-profile groups must reject any commit or standalone proposal that
 /// drops `GROUP_ADMIN_POLICY_COMPONENT_ID` (0x8003) or un-requires it from
 /// `0x0001` on both send and inbound/replay (mdk#3795).
-#[tokio::test]
-async fn legacy_profile_rejects_dropping_admin_policy_on_send_and_replay() {
+#[test]
+fn legacy_profile_rejects_dropping_admin_policy_on_send_and_replay() {
     let (mut alice, alice_storage) = build_with_storage(b"legacy-admin-drop-alice");
     let mut bob = build(b"legacy-admin-drop-bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, created) = alice
         .create_group(CreateGroupRequest {
             name: "legacy-admin-guard".into(),
@@ -4748,17 +4590,14 @@ async fn legacy_profile_rejects_dropping_admin_policy_on_send_and_replay() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (welcomes, pending) = match created {
         SendResult::GroupCreated { welcomes, pending } => (welcomes, pending),
         other => panic!("expected legacy GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
 
     let mut without_admin = alice
         .group_record(&gid)
@@ -4777,7 +4616,6 @@ async fn legacy_profile_rejects_dropping_admin_policy_on_send_and_replay() {
                 data: encoded_without_admin.clone(),
             }],
         })
-        .await
         .expect_err("legacy send must refuse un-requiring admin policy");
     assert!(
         matches!(send_err, EngineError::Other(ref msg) if msg.contains("admin-policy component cannot be un-required")),
@@ -4863,7 +4701,7 @@ async fn legacy_profile_rejects_dropping_admin_policy_on_send_and_replay() {
                 transport_group_id: gid.as_slice().to_vec(),
             },
         };
-        let outcome = bob.ingest(transport).await.unwrap();
+        let outcome = bob.ingest(transport).unwrap();
         assert!(
             matches!(
                 outcome,
@@ -4888,7 +4726,7 @@ async fn legacy_profile_rejects_dropping_admin_policy_on_send_and_replay() {
             AppDataUpdateProposal::remove(GROUP_ADMIN_POLICY_COMPONENT_ID),
         ],
     );
-    bob.ingest(drop_commit.clone()).await.unwrap();
+    bob.ingest(drop_commit.clone()).unwrap();
     let result = bob
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
         .unwrap();
@@ -4920,8 +4758,8 @@ async fn legacy_profile_rejects_dropping_admin_policy_on_send_and_replay() {
 /// transition and terminal disband Commit shape as Current-profile groups,
 /// rejecting incomplete disband commits, un-requiring `0x800c`, enabling while
 /// a leaf lacks `0x800c`, and transitions out of `Disbanded` (mdk#2455).
-#[tokio::test]
-async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
+#[test]
+fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
     use openmls::messages::proposals::RemoveProposal;
     use tls_codec::Deserialize as _;
 
@@ -4930,7 +4768,7 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
     for case in 0..6 {
         let (mut alice, alice_storage) = build_with_storage(b"legacy-lifecycle-alice");
         let mut bob = build(b"legacy-lifecycle-bob");
-        let bob_kp = bob.fresh_key_package().await.unwrap();
+        let bob_kp = bob.fresh_key_package().unwrap();
         let (gid, created) = alice
             .create_group(CreateGroupRequest {
                 name: "legacy-active".into(),
@@ -4940,17 +4778,14 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let (welcomes, pending) = match created {
             SendResult::GroupCreated { welcomes, pending } => (welcomes, pending),
             other => panic!("expected legacy GroupCreated, got {other:?}"),
         };
         let welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).await.unwrap();
-        join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-            .await
-            .unwrap();
+        alice.confirm_published(pending).unwrap();
+        join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
         let before = bob.group_record(&gid).unwrap();
 
         let proposals = if case == 5 {
@@ -5000,7 +4835,7 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
         };
 
         let commit = raw_commit(&alice_storage, &alice.self_id(), &gid, proposals);
-        bob.ingest(commit.clone()).await.unwrap();
+        bob.ingest(commit.clone()).unwrap();
         let result = bob
             .converge_stored_openmls_messages_at(&gid, 1_000_000)
             .unwrap();
@@ -5075,7 +4910,7 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
         .unwrap();
     let alice_kp = {
         use tls_codec::Deserialize as _;
-        let wire = alice_modern.fresh_key_package().await.unwrap();
+        let wire = alice_modern.fresh_key_package().unwrap();
         let msg = openmls::prelude::MlsMessageIn::tls_deserialize_exact(wire.bytes()).unwrap();
         let openmls::prelude::MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else {
             panic!("expected KeyPackage");
@@ -5085,7 +4920,7 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
     };
     let bob_kp = {
         use tls_codec::Deserialize as _;
-        let wire = old_bob.fresh_key_package().await.unwrap();
+        let wire = old_bob.fresh_key_package().unwrap();
         let msg = openmls::prelude::MlsMessageIn::tls_deserialize_exact(wire.bytes()).unwrap();
         let openmls::prelude::MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else {
             panic!("expected KeyPackage");
@@ -5095,7 +4930,7 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
     };
     let carol_kp = {
         use tls_codec::Deserialize as _;
-        let wire = carol.fresh_key_package().await.unwrap();
+        let wire = carol.fresh_key_package().unwrap();
         let msg = openmls::prelude::MlsMessageIn::tls_deserialize_exact(wire.bytes()).unwrap();
         let openmls::prelude::MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else {
             panic!("expected KeyPackage");
@@ -5172,7 +5007,7 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
     let welcome_bytes = welcome.tls_serialize_detached().unwrap();
     let wrapped_welcome =
         raw_welcome_message(hash_id(&welcome_bytes), welcome_bytes, carol.self_id());
-    assert_eq!(join_raw(&mut carol, wrapped_welcome).await.unwrap(), gid);
+    assert_eq!(join_raw(&mut carol, wrapped_welcome).unwrap(), gid);
 
     let with_lifecycle = [
         GROUP_PROFILE_COMPONENT_ID,
@@ -5196,7 +5031,7 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
             ),
         ],
     );
-    carol.ingest(enable_commit.clone()).await.unwrap();
+    carol.ingest(enable_commit.clone()).unwrap();
     let result = carol
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
         .unwrap();
@@ -5227,8 +5062,8 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
 /// Commit would otherwise satisfy the disband Commit shape, because terminal
 /// disbanding must go through the disband request/candidate/tombstone path
 /// (mdk#3795).
-#[tokio::test]
-async fn caller_update_app_components_cannot_mutate_lifecycle_component() {
+#[test]
+fn caller_update_app_components_cannot_mutate_lifecycle_component() {
     for legacy in [false, true] {
         let mut alice = if legacy {
             build(b"solo-lifecycle-legacy")
@@ -5244,10 +5079,9 @@ async fn caller_update_app_components_cannot_mutate_lifecycle_component() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         if let SendResult::GroupCreated { pending, .. } = created {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
         }
         let before_epoch = alice.epoch(&gid).unwrap();
 
@@ -5280,7 +5114,6 @@ async fn caller_update_app_components_cannot_mutate_lifecycle_component() {
                     group_id: gid.clone(),
                     updates,
                 })
-                .await
                 .expect_err("UpdateAppComponents must reject lifecycle mutations");
             assert!(
                 matches!(err, EngineError::Other(ref msg) if msg.contains("group lifecycle component cannot be updated through UpdateAppComponents")),
@@ -5312,7 +5145,6 @@ async fn caller_update_app_components_cannot_mutate_lifecycle_component() {
                 name: Some("in-flight".into()),
                 description: None,
             })
-            .await
             .unwrap();
         assert!(matches!(staged, SendResult::GroupEvolution { .. }));
         let queued_err = alice
@@ -5325,7 +5157,6 @@ async fn caller_update_app_components_cannot_mutate_lifecycle_component() {
                     ),
                 }],
             })
-            .await
             .expect_err("unsettled UpdateAppComponents targeting 0x800c must fail before queueing");
         assert!(
             matches!(queued_err, EngineError::Other(ref msg) if msg.contains("group lifecycle component cannot be updated through UpdateAppComponents")),

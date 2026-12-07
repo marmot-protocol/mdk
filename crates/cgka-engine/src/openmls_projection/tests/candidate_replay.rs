@@ -62,13 +62,13 @@ fn build_client_with_storage(
         .unwrap()
 }
 
-async fn group_with(
+fn group_with(
     creator: &mut Engine<SqliteAccountStorage>,
     joiners: &mut [&mut Engine<SqliteAccountStorage>],
 ) -> GroupId {
     let mut key_packages = Vec::new();
     for joiner in joiners.iter_mut() {
-        key_packages.push(joiner.fresh_key_package().await.unwrap());
+        key_packages.push(joiner.fresh_key_package().unwrap());
     }
     let (group_id, created) = creator
         .create_group(CreateGroupRequest {
@@ -79,24 +79,23 @@ async fn group_with(
             app_components: vec![],
             initial_admins: vec![creator.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("expected GroupCreated");
     };
     let welcomes = seal_and_bind(creator, &welcomes);
-    creator.confirm_published(pending).await.unwrap();
+    creator.confirm_published(pending).unwrap();
     for (joiner, welcome) in joiners.iter_mut().zip(welcomes) {
-        join_raw(joiner, welcome).await;
+        join_raw(joiner, welcome);
     }
     group_id
 }
 
-#[tokio::test]
-async fn graph_seed_keeps_stale_commits() {
+#[test]
+fn graph_seed_keeps_stale_commits() {
     let (mut alice, storage) = build_client(b"graph-seed");
     let (mut bob, _) = build_client(b"graph-seed-peer");
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
     let epoch = storage.get_group(&group_id).unwrap().epoch.0;
     let commit = rival_commit(&storage, &alice.self_id(), &group_id);
     admit_rival(&storage, &group_id, &commit, epoch);
@@ -126,11 +125,11 @@ async fn graph_seed_keeps_stale_commits() {
     );
 }
 
-#[tokio::test]
-async fn genuine_non_protocol_bodies_keep_their_projection_choices() {
+#[test]
+fn genuine_non_protocol_bodies_keep_their_projection_choices() {
     let (mut alice, storage) = build_client(b"projection-parser-alice");
     let (mut bob, _) = build_client(b"projection-parser-bob");
-    let package = bob.fresh_key_package().await.unwrap();
+    let package = bob.fresh_key_package().unwrap();
     let package_bytes = package.bytes.clone();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
@@ -141,13 +140,12 @@ async fn genuine_non_protocol_bodies_keep_their_projection_choices() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("legacy compatibility creation returns its real Welcome");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(welcomes.len(), 1);
     let welcome = welcomes.remove(0);
     let (projection, protocol) = super::project_protocol_message(&welcome.payload)
@@ -158,7 +156,7 @@ async fn genuine_non_protocol_bodies_keep_their_projection_choices() {
         protocol.is_none(),
         "a genuine Welcome is not a protocol message"
     );
-    join_raw(&mut bob, welcome).await;
+    join_raw(&mut bob, welcome);
 
     let crypto = new_crypto();
     let provider =
@@ -299,9 +297,9 @@ fn probe_path(
     .unwrap()
 }
 
-#[tokio::test]
-async fn candidate_probe_preserves_a_real_proposal_rejection() {
-    let (_root, storage, group_id, commits) = encrypted_replay_graph_fixture(2, 1, 1).await;
+#[test]
+fn candidate_probe_preserves_a_real_proposal_rejection() {
+    let (_root, storage, group_id, commits) = encrypted_replay_graph_fixture(2, 1, 1);
     assert_eq!(commits.len(), 1);
     let proposal = observer_self_update_proposal(&storage, &group_id);
     match probe_path(
@@ -329,9 +327,9 @@ async fn candidate_probe_preserves_a_real_proposal_rejection() {
 /// the same epoch, fails sender/membership-tag authentication there, and is
 /// that branch's evidence. It must not fail the rival path: that made the
 /// rival's commit terminal and stranded the device on its own branch.
-#[tokio::test]
-async fn a_proposal_sealed_on_a_rival_branch_does_not_fail_this_path() {
-    let (_root, storage, group_id, commits) = encrypted_replay_graph_fixture(2, 2, 1).await;
+#[test]
+fn a_proposal_sealed_on_a_rival_branch_does_not_fail_this_path() {
+    let (_root, storage, group_id, commits) = encrypted_replay_graph_fixture(2, 2, 1);
     let [rival, sealing_branch] = <[TransportMessage; 2]>::try_from(commits).unwrap();
     let fork_epoch = storage.get_group(&group_id).unwrap().epoch.0;
     // Seal the proposal at the sealing branch's tip, then return to the fork.
@@ -379,14 +377,14 @@ async fn a_proposal_sealed_on_a_rival_branch_does_not_fail_this_path() {
     ));
 }
 
-#[tokio::test]
-async fn strict_cutover_legacy_add_proposal_rejected_in_direct_replay() {
+#[test]
+fn strict_cutover_legacy_add_proposal_rejected_in_direct_replay() {
     let (mut alice, alice_storage) = build_client(b"strict-direct-alice");
     let (mut bob, bob_storage) = build_client(b"strict-direct-bob");
     let mut carol = build_client(b"strict-direct-carol").0;
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let crypto = new_crypto();
     let alice_provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
@@ -641,7 +639,7 @@ fn replay_state(
     )
 }
 
-async fn encrypted_replay_fixture(
+fn encrypted_replay_fixture(
     size: usize,
 ) -> (
     tempfile::TempDir,
@@ -649,10 +647,10 @@ async fn encrypted_replay_fixture(
     GroupId,
     Vec<TransportMessage>,
 ) {
-    encrypted_replay_graph_fixture(size, 3, 1).await
+    encrypted_replay_graph_fixture(size, 3, 1)
 }
 
-async fn encrypted_replay_graph_fixture(
+fn encrypted_replay_graph_fixture(
     size: usize,
     width: usize,
     depth: usize,
@@ -662,10 +660,10 @@ async fn encrypted_replay_graph_fixture(
     GroupId,
     Vec<TransportMessage>,
 ) {
-    encrypted_replay_graph_fixture_with_apps(size, width, depth, false).await
+    encrypted_replay_graph_fixture_with_apps(size, width, depth, false)
 }
 
-async fn encrypted_replay_graph_fixture_with_apps(
+fn encrypted_replay_graph_fixture_with_apps(
     size: usize,
     width: usize,
     depth: usize,
@@ -701,7 +699,7 @@ async fn encrypted_replay_graph_fixture_with_apps(
     }
     let mut packages = Vec::new();
     for joiner in &mut joiners {
-        packages.push(joiner.fresh_key_package().await.unwrap());
+        packages.push(joiner.fresh_key_package().unwrap());
     }
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
@@ -712,14 +710,13 @@ async fn encrypted_replay_graph_fixture_with_apps(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group");
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
     for (joiner, welcome) in joiners.iter_mut().zip(welcomes) {
-        join_raw(joiner, welcome).await;
+        join_raw(joiner, welcome);
     }
     let mut messages = Vec::new();
     for _ in 0..width {
@@ -786,9 +783,9 @@ async fn encrypted_replay_graph_fixture_with_apps(
     (root, storage, group_id, messages)
 }
 
-#[tokio::test]
-async fn resumable_search_matches_original_bfs_without_repeating_probes() {
-    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(10, 4, 3).await;
+#[test]
+fn resumable_search_matches_original_bfs_without_repeating_probes() {
+    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(10, 4, 3);
     for message in &messages {
         admit_rival(
             &storage,
@@ -869,11 +866,11 @@ fn reconstruction_state(epoch: u64) -> super::CanonicalizationState {
     }
 }
 
-#[tokio::test]
-async fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_results() {
+#[test]
+fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_results() {
     use cgka_traits::storage::OutboundIntentStorage;
     let (_root, storage, group_id, messages) =
-        encrypted_replay_graph_fixture_with_apps(10, 4, 3, true).await;
+        encrypted_replay_graph_fixture_with_apps(10, 4, 3, true);
     // Our own confirmed update forces checkpoint-based reconstruction as
     // well as a retained-anchor rewind on every slice.
     let mut observer = EngineBuilder::new(storage.clone())
@@ -889,12 +886,11 @@ async fn resumable_selection_and_peeling_restore_historical_state_and_match_comp
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("own update")
     };
-    observer.confirm_published(pending).await.unwrap();
+    observer.confirm_published(pending).unwrap();
     for message in &messages {
         admit_rival(
             &storage,
@@ -1018,9 +1014,9 @@ async fn resumable_selection_and_peeling_restore_historical_state_and_match_comp
 }
 
 #[cfg(feature = "test-policy-overrides")]
-#[tokio::test]
-async fn resumable_public_background_advance_retains_progress_until_complete() {
-    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 4, 3).await;
+#[test]
+fn resumable_public_background_advance_retains_progress_until_complete() {
+    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 4, 3);
     let writer = SqliteAccountStorage::open_encrypted(
         _root.path().join("observer.sqlite3"),
         &storage_sqlite::SqlCipherKey::raw([0x73; 32]),
@@ -1052,7 +1048,7 @@ async fn resumable_public_background_advance_retains_progress_until_complete() {
         row.state = MessageState::Created;
         storage.put_message(&row).unwrap();
     }
-    engine.advance_convergence_inputs(&group_id).await.unwrap();
+    engine.advance_convergence_inputs(&group_id).unwrap();
     clock.advance_ms(100_000);
     let mut progress = Vec::new();
     let mut unrelated_group = storage.get_group(&group_id).unwrap();
@@ -1065,7 +1061,7 @@ async fn resumable_public_background_advance_retains_progress_until_complete() {
         unrelated_group.name = format!("foreign-group-work-{iteration}");
         writer.put_group(&unrelated_group).unwrap();
         assert_ne!(generation, storage.mls_write_generation());
-        let settled = engine.advance_convergence_inputs(&group_id).await.unwrap();
+        let settled = engine.advance_convergence_inputs(&group_id).unwrap();
         if let Some(work) = engine.canonical_replays.get(&group_id) {
             progress.push(work.completed_probes());
         }
@@ -1087,9 +1083,9 @@ async fn resumable_public_background_advance_retains_progress_until_complete() {
     panic!("background advance never completed: {progress:?}");
 }
 
-#[tokio::test]
-async fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discards_progress() {
-    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 3, 2).await;
+#[test]
+fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discards_progress() {
+    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 3, 2);
     for message in &messages[..4] {
         admit_rival(
             &storage,
@@ -1172,9 +1168,9 @@ async fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discard
     assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == ledger_before);
 }
 
-#[tokio::test]
-async fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_state() {
-    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 3, 2).await;
+#[test]
+fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_state() {
+    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 3, 2);
     storage
         .create_group_state_snapshot(&group_id, &super::retained_anchor_snapshot_name(1))
         .unwrap();
@@ -1294,13 +1290,13 @@ async fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_sta
     assert!(unavailable.selected_branch_id.is_none());
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "isolated encrypted candidate reconstruction measurement; --nocapture"]
-async fn candidate_reconstruction_measurement() {
+fn candidate_reconstruction_measurement() {
     for size in [10, 20, 50] {
         for (width, depth) in [(10, 1), (1, 8), (8, 4)] {
             let (_root, storage, group_id, messages) =
-                encrypted_replay_graph_fixture(size, width, depth).await;
+                encrypted_replay_graph_fixture(size, width, depth);
             for message in &messages {
                 let epoch = super::project_mls_message(&message.payload)
                     .unwrap()
@@ -1403,10 +1399,10 @@ async fn candidate_reconstruction_measurement() {
     }
 }
 
-#[tokio::test]
-async fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
+#[test]
+fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
     use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent};
-    let (_root, storage, group_id, rivals) = encrypted_replay_fixture(4).await;
+    let (_root, storage, group_id, rivals) = encrypted_replay_fixture(4);
     admit_rival(&storage, &group_id, &rivals[0], 1);
     let queued = QueuedOutboundIntent {
         id: MessageId::new(b"retained-replay-work".to_vec()),
@@ -1551,10 +1547,10 @@ async fn replay_transaction_preserves_results_and_restores_after_error_and_panic
     check();
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "paired encrypted WAL/FULL replay measurement; --nocapture"]
-async fn replay_transaction_measurement() {
-    let (_root, storage, group_id, rivals) = encrypted_replay_fixture(20).await;
+fn replay_transaction_measurement() {
+    let (_root, storage, group_id, rivals) = encrypted_replay_fixture(20);
     let before = replay_state(&storage, &group_id);
     let own = super::PrevalidatedOwnCommits::default();
     let mut elapsed = [Vec::new(), Vec::new()];
@@ -1599,7 +1595,7 @@ async fn replay_transaction_measurement() {
 
 // --- The halts -----------------------------------------------------------
 
-async fn confirmed_update(
+fn confirmed_update(
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
 ) -> TransportMessage {
@@ -1607,20 +1603,19 @@ async fn confirmed_update(
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected self-update")
     };
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     msg
 }
 
-#[tokio::test]
-async fn own_checkpoint_apply_parity() {
+#[test]
+fn own_checkpoint_apply_parity() {
     let (mut alice, storage) = build_client(b"checkpoint-parity-alice");
     let (mut bob, peer) = build_client(b"checkpoint-parity-bob");
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
     let SendResult::GroupEvolution {
         msg: first,
         pending,
@@ -1629,7 +1624,6 @@ async fn own_checkpoint_apply_parity() {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected self-update")
@@ -1650,7 +1644,7 @@ async fn own_checkpoint_apply_parity() {
         "openmls-own-commit-v1-{}",
         hex::encode(Sha256::digest(&sent_wire.payload))
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let (resulting_epoch, expected_authenticator) = {
         let native = MlsGroup::load(
             storage.mls_storage(),
@@ -1712,19 +1706,18 @@ async fn own_checkpoint_apply_parity() {
             only_to_members: None,
             payload,
         })
-        .await
         .unwrap()
     else {
         panic!("expected application")
     };
     admit_rival(&storage, &group_id, &application, 2);
-    let remote = confirmed_update(&mut bob, &group_id).await;
+    let remote = confirmed_update(&mut bob, &group_id);
     adopt_branch(&storage, &group_id, &remote);
     admit_rival(&storage, &group_id, &remote, 2);
     let mut remote_row = storage.get_message(&remote.id).unwrap();
     remote_row.state = MessageState::Processed;
     storage.put_message(&remote_row).unwrap();
-    let last = confirmed_update(&mut alice, &group_id).await;
+    let last = confirmed_update(&mut alice, &group_id);
     adopt_branch(&peer, &group_id, &last);
     let expected = replay_state(&peer, &group_id).1;
 
@@ -1778,15 +1771,15 @@ async fn own_checkpoint_apply_parity() {
     }
 }
 
-#[tokio::test]
-async fn own_checkpoint_checks_parent() {
+#[test]
+fn own_checkpoint_checks_parent() {
     let (mut alice, storage) = build_client(b"checkpoint-parent-alice");
     let (mut bob, peer) = build_client(b"checkpoint-parent-bob");
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
     let source_epoch = storage.get_group(&group_id).unwrap().epoch.0;
     let sibling = rival_commit(&peer, &bob.self_id(), &group_id);
-    confirmed_update(&mut alice, &group_id).await;
-    let next = confirmed_update(&mut alice, &group_id).await;
+    confirmed_update(&mut alice, &group_id);
+    let next = confirmed_update(&mut alice, &group_id);
     let inputs = super::seed_stored_openmls_graph_inputs(
         &storage,
         &crate::snapshot_guard::Rewinds::default(),
@@ -1864,17 +1857,13 @@ enum OutboundCapacity {
     Full,
 }
 
-async fn check_restored_tip(
-    path: RestorePath,
-    lifecycle: SenderLifecycle,
-    capacity: OutboundCapacity,
-) {
+fn check_restored_tip(path: RestorePath, lifecycle: SenderLifecycle, capacity: OutboundCapacity) {
     let (mut alice, storage) = build_client(b"restored-tip-alice");
     let (mut bob, peer) = build_client(b"restored-tip-bob");
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
     let source_epoch = storage.get_group(&group_id).unwrap().epoch.0;
     let other = rival_commit(&peer, &bob.self_id(), &group_id);
-    let commit = confirmed_update(&mut alice, &group_id).await;
+    let commit = confirmed_update(&mut alice, &group_id);
     adopt_branch(&peer, &group_id, &commit);
     bob.hydrate_all_stored_groups().unwrap();
     let expected = replay_state(&peer, &group_id).1;
@@ -1898,13 +1887,12 @@ async fn check_restored_tip(
                 only_to_members: None,
                 payload: app_payload(content),
             })
-            .await
             .unwrap()
         else {
             panic!("expected application before replay")
         };
         assert!(matches!(
-            bob.ingest(msg).await.unwrap(),
+            bob.ingest(msg).unwrap(),
             cgka_traits::ingest::IngestOutcome::Processed
         ));
     }
@@ -1984,14 +1972,12 @@ async fn check_restored_tip(
     if matches!(capacity, OutboundCapacity::Available) {
         let pin = alice.epoch_pin(&group_id).unwrap();
         assert_eq!(pin.epoch, EpochId(source_epoch + 1));
-        let pinned = alice
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                expected_epoch: Some(pin),
-                only_to_members: None,
-                payload: payload.clone(),
-            })
-            .await;
+        let pinned = alice.send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            expected_epoch: Some(pin),
+            only_to_members: None,
+            payload: payload.clone(),
+        });
         assert!(matches!(
             pinned,
             Err(cgka_traits::error::EngineError::AppMessageEpochUnsettled { .. })
@@ -2011,18 +1997,15 @@ async fn check_restored_tip(
             };
             alice
                 .queue_app_message(group_id.clone(), queued_payload)
-                .await
                 .unwrap();
         }
     }
-    let sent = alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            expected_epoch: None,
-            only_to_members: None,
-            payload: payload.clone(),
-        })
-        .await;
+    let sent = alice.send(SendIntent::AppMessage {
+        group_id: group_id.clone(),
+        expected_epoch: None,
+        only_to_members: None,
+        payload: payload.clone(),
+    });
     match capacity {
         OutboundCapacity::Available => assert!(matches!(sent.unwrap(), SendResult::Queued { .. })),
         OutboundCapacity::Full => assert!(matches!(
@@ -2034,7 +2017,6 @@ async fn check_restored_tip(
     assert!(
         alice
             .converge_and_drain_queued_outbound_intents(&group_id, now)
-            .await
             .unwrap()
             .is_empty()
     );
@@ -2057,7 +2039,7 @@ async fn check_restored_tip(
         "staging must not merge before ACK"
     );
     if matches!(lifecycle, SenderLifecycle::Reopen) {
-        alice.publish_failed(rotation.pending).await.unwrap();
+        alice.publish_failed(rotation.pending).unwrap();
         drop(alice);
         alice = build_client_with_storage(b"restored-tip-alice", storage.clone());
         alice.hydrate_all_stored_groups().unwrap();
@@ -2068,7 +2050,6 @@ async fn check_restored_tip(
         assert!(
             alice
                 .converge_and_drain_queued_outbound_intents(&group_id, now)
-                .await
                 .unwrap()
                 .is_empty()
         );
@@ -2081,9 +2062,9 @@ async fn check_restored_tip(
         rotation = retried.remove(0);
         assert_eq!(replay_state(&storage, &group_id).1, expected);
     }
-    alice.confirm_published(rotation.pending).await.unwrap();
+    alice.confirm_published(rotation.pending).unwrap();
     assert!(matches!(
-        bob.ingest(rotation.msg).await.unwrap(),
+        bob.ingest(rotation.msg).unwrap(),
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
     ));
     bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
@@ -2091,7 +2072,6 @@ async fn check_restored_tip(
     let now = alice.convergence_now_ms();
     let drained = alice
         .converge_and_drain_queued_outbound_intents(&group_id, now)
-        .await
         .unwrap();
     let expected_count = match capacity {
         OutboundCapacity::Available => 1,
@@ -2112,7 +2092,7 @@ async fn check_restored_tip(
             .regenerated_queued_intent_for_message(&msg.id)
             .unwrap();
         assert!(matches!(
-            bob.ingest(msg).await.unwrap(),
+            bob.ingest(msg).unwrap(),
             cgka_traits::ingest::IngestOutcome::Processed
         ));
         alice.confirm_regenerated_queued_intent(&intent_id).unwrap();
@@ -2149,13 +2129,12 @@ async fn check_restored_tip(
             only_to_members: None,
             payload: peer_payload,
         })
-        .await
         .unwrap()
     else {
         panic!("peer traffic must not require another rotation")
     };
     assert!(matches!(
-        alice.ingest(msg).await.unwrap(),
+        alice.ingest(msg).unwrap(),
         cgka_traits::ingest::IngestOutcome::Processed
     ));
     let unchanged = super::canonicalize_stored_openmls_messages(
@@ -2190,13 +2169,12 @@ async fn check_restored_tip(
             only_to_members: None,
             payload: app_payload("after ordinary peer traffic"),
         })
-        .await
         .unwrap()
     else {
         panic!("ordinary traffic must not re-arm rotation")
     };
     assert!(matches!(
-        bob.ingest(msg).await.unwrap(),
+        bob.ingest(msg).unwrap(),
         cgka_traits::ingest::IngestOutcome::Processed
     ));
     assert!(alice.drain_auto_publish().is_empty());
@@ -2216,7 +2194,7 @@ async fn check_restored_tip(
             .put_maintenance_obligation(&wrong_length)
             .unwrap();
         for _ in 0..V1_MAX_REWIND_COMMITS - 1 {
-            confirmed_update(&mut alice, &group_id).await;
+            confirmed_update(&mut alice, &group_id);
         }
         assert!(
             maintenance
@@ -2232,7 +2210,7 @@ async fn check_restored_tip(
                 .iter()
                 .any(|entry| entry.id == checkpoint)
         );
-        confirmed_update(&mut alice, &group_id).await;
+        confirmed_update(&mut alice, &group_id);
         assert!(
             !storage
                 .list_group_state_checkpoints(&group_id)
@@ -2262,43 +2240,40 @@ async fn check_restored_tip(
     }
 }
 
-#[tokio::test]
-async fn own_tip_send_after_replay() {
+#[test]
+fn own_tip_send_after_replay() {
     check_restored_tip(
         RestorePath::Checkpoint,
         SenderLifecycle::Live,
         OutboundCapacity::Available,
-    )
-    .await;
+    );
 }
 
-#[tokio::test]
-async fn own_tip_reorg_send_reopen() {
+#[test]
+fn own_tip_reorg_send_reopen() {
     check_restored_tip(
         RestorePath::Sibling,
         SenderLifecycle::Reopen,
         OutboundCapacity::Available,
-    )
-    .await;
+    );
 }
 
-#[tokio::test]
-async fn own_tip_full_outbound_queue() {
+#[test]
+fn own_tip_full_outbound_queue() {
     check_restored_tip(
         RestorePath::Checkpoint,
         SenderLifecycle::Live,
         OutboundCapacity::Full,
-    )
-    .await;
+    );
 }
 
-#[tokio::test]
-async fn own_private_checkpoint_refused() {
+#[test]
+fn own_private_checkpoint_refused() {
     use openmls::group::{MlsGroupJoinConfig, PURE_CIPHERTEXT_WIRE_FORMAT_POLICY};
 
     let (mut alice, storage) = build_client(b"checkpoint-private-alice");
     let (mut bob, _) = build_client(b"checkpoint-private-bob");
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
     let source_epoch = storage.get_group(&group_id).unwrap().epoch.0;
     let mut selected = super::canonicalize_stored_openmls_messages(
         &storage,
@@ -2323,7 +2298,7 @@ async fn own_private_checkpoint_refused() {
         .build();
     mls.set_configuration(storage.mls_storage(), &config)
         .unwrap();
-    let message = confirmed_update(&mut alice, &group_id).await;
+    let message = confirmed_update(&mut alice, &group_id);
     assert!(matches!(
         MlsMessageIn::tls_deserialize_exact(message.payload.as_slice())
             .unwrap()
@@ -2389,14 +2364,14 @@ async fn own_private_checkpoint_refused() {
     );
 }
 
-#[tokio::test]
-async fn own_pathless_replay() {
+#[test]
+fn own_pathless_replay() {
     let (mut alice, storage) = build_client(b"checkpoint-pathless-alice");
     let (mut bob, peer) = build_client(b"checkpoint-pathless-bob");
     let (mut carol, _) = build_client(b"checkpoint-pathless-carol");
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
     let source_epoch = storage.get_group(&group_id).unwrap().epoch.0;
-    let key_package = carol.fresh_key_package().await.unwrap();
+    let key_package = carol.fresh_key_package().unwrap();
     let openmls::prelude::MlsMessageBodyIn::KeyPackage(key_package) =
         MlsMessageIn::tls_deserialize_exact(key_package.bytes())
             .unwrap()
@@ -2506,11 +2481,11 @@ async fn own_pathless_replay() {
     assert_eq!(storage.get_group(&group_id).unwrap().members, peer_members);
 }
 
-#[tokio::test]
-async fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
+#[test]
+fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
     let (mut alice, alice_storage) = build_client(b"peel-halt-alice");
     let (mut bob, bob_storage) = build_client(b"peel-halt-bob");
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
 
     // Keep an authentic unresolved epoch-1 rival below the retained anchor.
     // Losing a later own checkpoint must not discard this independent verdict.
@@ -2519,11 +2494,10 @@ async fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -2537,12 +2511,11 @@ async fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("expected GroupEvolution")
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         adopt_branch(&bob_storage, &group_id, &msg);
     }
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(fork_epoch));
@@ -2554,11 +2527,10 @@ async fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -2719,12 +2691,12 @@ const _: () = assert!(
         > CANDIDATE_REPLAY_BUDGET_SLACK * (WIDTH + DEPTH) as u64 + CANDIDATE_REPLAY_BUDGET_FLOOR
 );
 
-#[tokio::test]
-async fn an_exhausted_replay_budget_halts_enumeration_and_keeps_the_fork() {
+#[test]
+fn an_exhausted_replay_budget_halts_enumeration_and_keeps_the_fork() {
     let (mut alice, alice_storage) = build_client(b"peel-budget-alice");
     let (mut bob, bob_storage) = build_client(b"peel-budget-bob");
     let (mut carol, carol_storage) = build_client(b"peel-budget-carol");
-    let group_id = group_with(&mut alice, &mut [&mut bob, &mut carol]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob, &mut carol]);
 
     // Bob forks the epoch WIDTH ways. Alice never leaves epoch 1, so every
     // rival is a branch she has to enumerate.
@@ -2794,12 +2766,12 @@ const WIDE_FORK_WIDTH: usize = MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS + 2;
 /// on it, so each observer holds `WIDE_FORK_WIDTH - 1` one-commit branches
 /// plus one two-commit branch. Both observers are given the same evidence,
 /// which is what lets a peer comparison mean anything.
-async fn wide_fork_with_one_deep_branch() -> (GroupId, SqliteAccountStorage, SqliteAccountStorage) {
+fn wide_fork_with_one_deep_branch() -> (GroupId, SqliteAccountStorage, SqliteAccountStorage) {
     let (mut alice, alice_storage) = build_client(b"peel-rank-alice");
     let (mut bob, bob_storage) = build_client(b"peel-rank-bob");
     let (mut carol, carol_storage) = build_client(b"peel-rank-carol");
     let (mut dave, dave_storage) = build_client(b"peel-rank-dave");
-    let group_id = group_with(&mut alice, &mut [&mut bob, &mut carol, &mut dave]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob, &mut carol, &mut dave]);
 
     let bob_id = member_id(b"peel-rank-bob");
     let mut fork = Vec::new();
@@ -2828,9 +2800,9 @@ fn branch_ids(survey: &CandidateBranchPeel) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
-async fn a_fork_wider_than_the_cap_keeps_the_same_branches_on_every_peer() {
-    let (group_id, alice_storage, dave_storage) = wide_fork_with_one_deep_branch().await;
+#[test]
+fn a_fork_wider_than_the_cap_keeps_the_same_branches_on_every_peer() {
+    let (group_id, alice_storage, dave_storage) = wide_fork_with_one_deep_branch();
 
     let alice = peel(&alice_storage, &group_id, V1_MAX_REWIND_COMMITS);
     let dave = peel(&dave_storage, &group_id, V1_MAX_REWIND_COMMITS);
@@ -2858,11 +2830,11 @@ async fn a_fork_wider_than_the_cap_keeps_the_same_branches_on_every_peer() {
 
 /// mdk#2861: an evicted candidate offers no exporter context; readable
 /// rivals still do, and neither complete nor sliced enumeration adopts it.
-#[tokio::test]
-async fn an_evicted_candidate_is_silent_and_preserves_readable_rivals() {
+#[test]
+fn an_evicted_candidate_is_silent_and_preserves_readable_rivals() {
     let (mut alice, alice_storage) = build_client(b"evicted-candidate-alice");
     let (mut bob, storage) = build_client(b"evicted-candidate-bob");
-    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
     let source_epoch = storage.get_group(&group_id).unwrap().epoch.0;
     let readable = rival_commit(&alice_storage, &alice.self_id(), &group_id);
     let SendResult::GroupEvolution {
@@ -2874,15 +2846,14 @@ async fn an_evicted_candidate_is_silent_and_preserves_readable_rivals() {
             group_id: group_id.clone(),
             members: vec![bob.self_id()],
         })
-        .await
         .unwrap()
     else {
         panic!("expected removal commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     // Advance the observer on its own rival so enumeration must restore the
     // retained anchor as well as each candidate's temporary replay state.
-    confirmed_update(&mut bob, &group_id).await;
+    confirmed_update(&mut bob, &group_id);
     admit_rival(&storage, &group_id, &readable, source_epoch);
     admit_rival(&storage, &group_id, &removal, source_epoch);
     let before = replay_state(&storage, &group_id);
@@ -2933,9 +2904,9 @@ async fn an_evicted_candidate_is_silent_and_preserves_readable_rivals() {
     assert!(slot.is_none());
 }
 
-#[tokio::test]
-async fn uncontested_peel_skips_replay_state_fingerprint() {
-    let (_directory, storage, group_id, _) = encrypted_replay_graph_fixture(4, 1, 1).await;
+#[test]
+fn uncontested_peel_skips_replay_state_fingerprint() {
+    let (_directory, storage, group_id, _) = encrypted_replay_graph_fixture(4, 1, 1);
     super::resumable::REPLAY_FINGERPRINT_READS.with(|reads| reads.set(0));
     let result = super::candidate_peel_slice(
         &storage,
@@ -3000,9 +2971,9 @@ fn capture_native_fingerprint(observer: &rusqlite::Connection) -> [u8; 32] {
     hash.finalize().into()
 }
 
-#[tokio::test]
-async fn candidate_context_capture_keeps_a_late_native_storage_error() {
-    let (root, storage, group_id, messages) = encrypted_replay_graph_fixture(2, 2, 1).await;
+#[test]
+fn candidate_context_capture_keeps_a_late_native_storage_error() {
+    let (root, storage, group_id, messages) = encrypted_replay_graph_fixture(2, 2, 1);
     for message in &messages {
         admit_rival(&storage, &group_id, message, 1);
     }
@@ -3109,9 +3080,9 @@ async fn candidate_context_capture_keeps_a_late_native_storage_error() {
     assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
 }
 
-#[tokio::test]
-async fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
-    let (root, storage, group_id, messages) = encrypted_replay_graph_fixture(2, 2, 1).await;
+#[test]
+fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
+    let (root, storage, group_id, messages) = encrypted_replay_graph_fixture(2, 2, 1);
     storage
         .create_group_state_snapshot(&group_id, &super::retained_anchor_snapshot_name(1))
         .unwrap();

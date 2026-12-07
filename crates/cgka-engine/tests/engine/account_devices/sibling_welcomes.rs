@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex};
 /// A sibling's applied voluntary departure is not a missing-device gap.
 /// The commit's authenticated SelfRemove, rather than account disappearance,
 /// must hold another private Add while the observing device keeps this copy.
-#[tokio::test]
-async fn an_applied_sibling_self_remove_holds_private_adds() {
+#[test]
+fn an_applied_sibling_self_remove_holds_private_adds() {
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sibling-departures.sqlite");
@@ -50,18 +50,18 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
         Some(&clock),
     );
     let (mut phone, mut siblings, device_group) =
-        tag_devices(vec![phone, roster_device(b"bob"), roster_device(b"bob")]).await;
+        tag_devices(vec![phone, roster_device(b"bob"), roster_device(b"bob")]);
     let mut laptop = siblings.remove(0);
     let mut tablet = siblings.remove(0);
     let mut alice = chat_device(b"alice");
-    let gid = found_routed_group(&mut alice, &mut [&mut phone, &mut laptop, &mut tablet]).await;
+    let gid = found_routed_group(&mut alice, &mut [&mut phone, &mut laptop, &mut tablet]);
 
     // Ordinary Remove carries no voluntary-departure fact, even when its
     // committer is another leaf of the same account. Re-adding is permitted.
     let laptop_key = signature_key(&laptop, &gid);
-    let remove = send_commit(&mut phone, remove_own_devices(&gid, vec![laptop_key]), &gid).await;
+    let remove = send_commit(&mut phone, remove_own_devices(&gid, vec![laptop_key]), &gid);
     for receiver in [&mut alice, &mut laptop, &mut tablet] {
-        assert_accepted(receiver, &remove, &gid).await;
+        assert_accepted(receiver, &remove, &gid);
     }
     let replacement = handed(&mut laptop, slot(2), slot(1));
     assert_eq!(
@@ -78,13 +78,13 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
             .unwrap(),
         None
     );
-    let add = send_commit(&mut phone, add_own_devices(&gid, vec![replacement]), &gid).await;
+    let add = send_commit(&mut phone, add_own_devices(&gid, vec![replacement]), &gid);
     for receiver in [&mut alice, &mut tablet] {
-        assert_accepted(receiver, &add, &gid).await;
+        assert_accepted(receiver, &add, &gid);
     }
     let welcome = owed(&phone).remove(0);
     laptop.engine.drain_events();
-    assert_joins_from(&mut laptop, &welcome, &gid, &phone).await;
+    assert_joins_from(&mut laptop, &welcome, &gid, &phone);
     let replacement = handed(&mut laptop, slot(2), slot(1));
     let tablet_replacement = handed(&mut laptop, slot(2), slot(3));
     // A readable trusted roster can recognize the departing sibling while
@@ -97,16 +97,11 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
         .send(SendIntent::Leave {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("ordinary SelfRemove proposal")
     };
-    phone
-        .engine
-        .ingest(route_to_group(&msg, &gid))
-        .await
-        .unwrap();
+    phone.engine.ingest(route_to_group(&msg, &gid)).unwrap();
     assert!(
         phone
             .storage
@@ -127,7 +122,6 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
     phone
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, clock.now().monotonic_ms)
-        .await
         .unwrap();
     let publications = phone.engine.drain_auto_publish();
     assert_eq!(publications.len(), 1);
@@ -158,7 +152,6 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
     let error = phone
         .engine
         .confirm_published(publication.pending)
-        .await
         .unwrap_err();
     assert!(
         matches!(error, EngineError::Backend(ref message) if message.starts_with("load group:")),
@@ -183,7 +176,6 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
     let error = phone
         .engine
         .confirm_published(publication.pending)
-        .await
         .unwrap_err();
     assert!(
         error.to_string().contains("sibling fact commit held"),
@@ -202,11 +194,7 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
     observer
         .execute_batch("DROP TRIGGER reject_sibling_fact")
         .unwrap();
-    phone
-        .engine
-        .confirm_published(publication.pending)
-        .await
-        .unwrap();
+    phone.engine.confirm_published(publication.pending).unwrap();
     assert_eq!(phone.engine.members(&gid).unwrap().len(), 3);
     assert!(
         phone
@@ -227,12 +215,8 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
     );
     // Selected remote replay, not just the own-confirmation path, records the
     // authenticated proposal sender's slot before consuming its source leaf.
-    tablet
-        .engine
-        .ingest(route_to_group(&msg, &gid))
-        .await
-        .unwrap();
-    assert_accepted(&mut tablet, &route_to_group(&publication.msg, &gid), &gid).await;
+    tablet.engine.ingest(route_to_group(&msg, &gid)).unwrap();
+    assert_accepted(&mut tablet, &route_to_group(&publication.msg, &gid), &gid);
     assert_eq!(
         tablet
             .engine
@@ -328,7 +312,6 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
         .send(SendIntent::SelfUpdate {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("ordinary chat SelfUpdate stages");
@@ -336,7 +319,6 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
     phone
         .engine
         .confirm_published(pending)
-        .await
         .expect("unavailable sibling attribution must not block the chat's ordinary Commit");
     assert_eq!(load_group(&phone, &gid).epoch().as_u64(), before_update + 1);
     assert!(
@@ -376,7 +358,6 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
     let error = phone
         .engine
         .send(add_own_devices(&gid, vec![replacement.clone()]))
-        .await
         .unwrap_err();
     assert!(matches!(
         error,
@@ -385,19 +366,14 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
 
     // A fresh authenticated Welcome starts a new membership, even though
     // this device retains the removed prior copy and its departure knowledge.
-    alice
-        .engine
-        .ingest(route_to_group(&msg, &gid))
-        .await
-        .unwrap();
-    assert_accepted(&mut alice, &route_to_group(&publication.msg, &gid), &gid).await;
+    alice.engine.ingest(route_to_group(&msg, &gid)).unwrap();
+    assert_accepted(&mut alice, &route_to_group(&publication.msg, &gid), &gid);
     assert_accepted(
         &mut alice,
         &route_to_group(&post_quarantine_update, &gid),
         &gid,
-    )
-    .await;
-    let fresh = phone.engine.fresh_key_package().await.unwrap();
+    );
+    let fresh = phone.engine.fresh_key_package().unwrap();
     let remove_account = send_commit(
         &mut alice,
         SendIntent::RemoveMembers {
@@ -405,9 +381,8 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
             members: vec![phone.engine.self_id()],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut phone, &remove_account, &gid).await;
+    );
+    assert_accepted(&mut phone, &remove_account, &gid);
     assert!(
         phone
             .storage
@@ -425,16 +400,13 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
             key_packages: vec![fresh],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("fresh invitation");
     };
     let mut welcomes = seal_and_bind(&mut alice.engine, &welcomes);
-    alice.engine.confirm_published(pending).await.unwrap();
-    join_raw(&mut phone.engine, welcomes.remove(0))
-        .await
-        .unwrap();
+    alice.engine.confirm_published(pending).unwrap();
+    join_raw(&mut phone.engine, welcomes.remove(0)).unwrap();
     assert!(
         phone
             .storage
@@ -451,15 +423,14 @@ async fn an_applied_sibling_self_remove_holds_private_adds() {
 /// A historical anchor cannot undo current-membership knowledge. Only a
 /// target leaf in the final selected tree ends the hold; a losing candidate
 /// SelfRemove creates no hold of its own.
-#[tokio::test]
-async fn a_sibling_departure_hold_survives_rewind_until_a_selected_leaf_returns() {
+#[test]
+fn a_sibling_departure_hold_survives_rewind_until_a_selected_leaf_returns() {
     let clock = manual_convergence_clock();
     let (mut phone, mut siblings, _) = tag_devices(vec![
         clocked_roster_device(b"bob", &clock),
         roster_device(b"bob"),
         roster_device(b"bob"),
-    ])
-    .await;
+    ]);
     let mut laptop = siblings.remove(0);
     let mut tablet = siblings.remove(0);
     let mut alice = chat_device(b"alice");
@@ -467,71 +438,54 @@ async fn a_sibling_departure_hold_survives_rewind_until_a_selected_leaf_returns(
     let gid = found_routed_group(
         &mut alice,
         &mut [&mut phone, &mut laptop, &mut tablet, &mut dave],
-    )
-    .await;
+    );
     let replacement = handed(&mut laptop, slot(2), slot(1));
     let tablet_replacement = handed(&mut laptop, slot(2), slot(3));
     let key = signature_key(&laptop, &gid);
-    let ordinary = send_commit(&mut tablet, remove_own_devices(&gid, vec![key]), &gid).await;
+    let ordinary = send_commit(&mut tablet, remove_own_devices(&gid, vec![key]), &gid);
     let child = send_commit(
         &mut tablet,
         SendIntent::SelfUpdate {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
+    );
     // A real other account follows the original selected Remove branch.
     // It will later author the longer branch that contains no returning leaf.
-    assert_accepted(&mut alice, &ordinary, &gid).await;
-    assert_accepted(&mut alice, &child, &gid).await;
+    assert_accepted(&mut alice, &ordinary, &gid);
+    assert_accepted(&mut alice, &child, &gid);
     let SendResult::Proposal { msg } = laptop
         .engine
         .send(SendIntent::Leave {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("ordinary SelfRemove");
     };
-    phone
-        .engine
-        .ingest(route_to_group(&msg, &gid))
-        .await
-        .unwrap();
+    phone.engine.ingest(route_to_group(&msg, &gid)).unwrap();
     let delay = phone
         .engine
         .scheduled_self_remove_auto_commit_delay_ms(&gid)
         .unwrap()
         .unwrap();
     clock.advance_ms(delay);
-    phone.engine.advance_convergence(&gid).await.unwrap();
+    phone.engine.advance_convergence(&gid).unwrap();
     let publication = phone.engine.drain_auto_publish().remove(0);
-    phone
-        .engine
-        .confirm_published(publication.pending)
-        .await
-        .unwrap();
+    phone.engine.confirm_published(publication.pending).unwrap();
     // Dave follows this real SelfRemove branch, then extends it while phone
     // observes other branches. Its later depth will reselect phone's own C1.
-    dave.engine
-        .ingest(route_to_group(&msg, &gid))
-        .await
-        .unwrap();
-    assert_accepted(&mut dave, &route_to_group(&publication.msg, &gid), &gid).await;
+    dave.engine.ingest(route_to_group(&msg, &gid)).unwrap();
+    assert_accepted(&mut dave, &route_to_group(&publication.msg, &gid), &gid);
     let mut departing_branch = Vec::new();
     for _ in 0..4 {
-        departing_branch.push(
-            send_commit(
-                &mut dave,
-                SendIntent::SelfUpdate {
-                    group_id: gid.clone(),
-                },
-                &gid,
-            )
-            .await,
-        );
+        departing_branch.push(send_commit(
+            &mut dave,
+            SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            },
+            &gid,
+        ));
     }
     assert_eq!(
         phone
@@ -540,8 +494,8 @@ async fn a_sibling_departure_hold_survives_rewind_until_a_selected_leaf_returns(
             .unwrap(),
         Some(SiblingAddRefusal::SiblingLeft)
     );
-    phone.engine.ingest(ordinary).await.unwrap();
-    phone.engine.ingest(child).await.unwrap();
+    phone.engine.ingest(ordinary).unwrap();
+    phone.engine.ingest(child).unwrap();
     clock.advance_ms(1_000_000);
     phone
         .engine
@@ -563,15 +517,10 @@ async fn a_sibling_departure_hold_survives_rewind_until_a_selected_leaf_returns(
     );
     // Tablet only probes the losing SelfRemove. A candidate must not persist
     // a fact, or its otherwise legitimate Add below would be refused.
-    tablet
-        .engine
-        .ingest(route_to_group(&msg, &gid))
-        .await
-        .unwrap();
+    tablet.engine.ingest(route_to_group(&msg, &gid)).unwrap();
     tablet
         .engine
         .ingest(route_to_group(&publication.msg, &gid))
-        .await
         .unwrap();
     tablet
         .engine
@@ -600,23 +549,20 @@ async fn a_sibling_departure_hold_survives_rewind_until_a_selected_leaf_returns(
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
+    );
     let without_return_child = send_commit(
         &mut alice,
         SendIntent::SelfUpdate {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
+    );
     let added = send_commit(
         &mut tablet,
         add_own_devices(&gid, vec![tablet_replacement]),
         &gid,
-    )
-    .await;
-    phone.engine.ingest(added).await.unwrap();
+    );
+    phone.engine.ingest(added).unwrap();
     clock.advance_ms(1_000_000);
     phone
         .engine
@@ -640,8 +586,8 @@ async fn a_sibling_departure_hold_survives_rewind_until_a_selected_leaf_returns(
     // The selected return above has ended the current-membership hold.
     // A longer real fork starts before it and removes that leaf from the
     // selected tree, but contains no newly applied SelfRemove.
-    phone.engine.ingest(without_return).await.unwrap();
-    phone.engine.ingest(without_return_child).await.unwrap();
+    phone.engine.ingest(without_return).unwrap();
+    phone.engine.ingest(without_return_child).unwrap();
     clock.advance_ms(1_000_000);
     phone
         .engine
@@ -673,7 +619,7 @@ async fn a_sibling_departure_hold_survives_rewind_until_a_selected_leaf_returns(
     // descendants. This is a newly selected authenticated SelfRemove effect,
     // not permission to restore unrelated holds from its historical record.
     for commit in departing_branch {
-        phone.engine.ingest(commit).await.unwrap();
+        phone.engine.ingest(commit).unwrap();
     }
     clock.advance_ms(1_000_000);
     phone
@@ -848,8 +794,8 @@ fn with_another_mls_key_for_ciphersuite(
 /// A selected Add by another sibling defeats an earlier presence read,
 /// including when a device uses different MLS signers for its allocations.
 /// Re-check the slot before a direct send and at a queued Add's actual drain.
-#[tokio::test]
-async fn a_sibling_added_while_its_add_waits_is_not_added_again_at_drain() {
+#[test]
+fn a_sibling_added_while_its_add_waits_is_not_added_again_at_drain() {
     // Exercise authenticated-slot detection with both orientations of distinct MLS signers.
     for existing_uses_distinct_mls_key in [false, true] {
         // Send preflight reads this same clock. Slow setup must not settle
@@ -859,12 +805,11 @@ async fn a_sibling_added_while_its_add_waits_is_not_added_again_at_drain() {
             clocked_roster_device(b"bob", &clock),
             roster_device(b"bob"),
             roster_device(b"bob"),
-        ])
-        .await;
+        ]);
         let mut laptop = devices.remove(0);
         let mut tablet = devices.remove(0);
         let mut alice = chat_device(b"alice");
-        let gid = found_routed_group(&mut alice, &mut [&mut phone, &mut tablet]).await;
+        let gid = found_routed_group(&mut alice, &mut [&mut phone, &mut tablet]);
         let template = handed(&mut laptop, slot(2), slot(1));
         let roster = super::device_roster::roster_of(&phone, &device_group);
         let candidate = if existing_uses_distinct_mls_key {
@@ -882,7 +827,7 @@ async fn a_sibling_added_while_its_add_waits_is_not_added_again_at_drain() {
         } else {
             first
         };
-        let add = send_commit(&mut tablet, add_own_devices(&gid, vec![first]), &gid).await;
+        let add = send_commit(&mut tablet, add_own_devices(&gid, vec![first]), &gid);
         phone
             .engine
             .buffer_openmls_convergence_message_at(&gid, add, 1_000)
@@ -890,7 +835,6 @@ async fn a_sibling_added_while_its_add_waits_is_not_added_again_at_drain() {
         let SendResult::Queued { intent_id, .. } = phone
             .engine
             .send(add_own_devices(&gid, vec![candidate.clone()]))
-            .await
             .unwrap()
         else {
             panic!("expected the Add to queue while the competing Add settles")
@@ -905,7 +849,6 @@ async fn a_sibling_added_while_its_add_waits_is_not_added_again_at_drain() {
         let prepared = phone
             .engine
             .converge_and_drain_queued_outbound_intents(&gid, 1_000_100)
-            .await
             .unwrap();
         assert_eq!(prepared.len(), 0, "a stale queued Add must stage no Commit");
         assert!(
@@ -926,10 +869,7 @@ async fn a_sibling_added_while_its_add_waits_is_not_added_again_at_drain() {
             "the selected tree already holds this sibling under another MLS key"
         );
         assert_refused(
-            phone
-                .engine
-                .send(add_own_devices(&gid, vec![candidate]))
-                .await,
+            phone.engine.send(add_own_devices(&gid, vec![candidate])),
             "the chat already holds the sibling",
         );
     }
@@ -937,14 +877,14 @@ async fn a_sibling_added_while_its_add_waits_is_not_added_again_at_drain() {
 
 /// A chat can predate device-group tagging. Its old untagged leaf still
 /// names the linked device by the roster's signature key.
-#[tokio::test]
-async fn an_untagged_existing_sibling_is_refused_until_its_leaf_is_removed() {
+#[test]
+fn an_untagged_existing_sibling_is_refused_until_its_leaf_is_removed() {
     let mut alice = chat_device(b"alice");
     let mut phone = roster_device(b"bob");
     let mut laptop = roster_device(b"bob");
-    let gid = found_routed_group(&mut alice, &mut [&mut phone, &mut laptop]).await;
+    let gid = found_routed_group(&mut alice, &mut [&mut phone, &mut laptop]);
     let laptop_index = load_group(&laptop, &gid).own_leaf_index();
-    let (mut phone, mut siblings, device_group) = tag_devices(vec![phone, laptop]).await;
+    let (mut phone, mut siblings, device_group) = tag_devices(vec![phone, laptop]);
     let mut laptop = siblings.remove(0);
     let roster = super::device_roster::roster_of(&phone, &device_group);
     let group = load_group(&phone, &gid);
@@ -974,8 +914,7 @@ async fn an_untagged_existing_sibling_is_refused_until_its_leaf_is_removed() {
     assert_other_error(
         phone
             .engine
-            .send(add_own_devices(&gid, vec![candidate.clone()]))
-            .await,
+            .send(add_own_devices(&gid, vec![candidate.clone()])),
         "adding a sibling: the chat already holds the sibling",
     );
     assert_eq!(Untouched::of(&phone, &gid), before);
@@ -989,20 +928,20 @@ async fn an_untagged_existing_sibling_is_refused_until_its_leaf_is_removed() {
     );
 
     let laptop_key = signature_key(&laptop, &gid);
-    let remove = send_commit(&mut phone, remove_own_devices(&gid, vec![laptop_key]), &gid).await;
-    assert_accepted(&mut alice, &remove, &gid).await;
-    assert_accepted(&mut laptop, &remove, &gid).await;
+    let remove = send_commit(&mut phone, remove_own_devices(&gid, vec![laptop_key]), &gid);
+    assert_accepted(&mut alice, &remove, &gid);
+    assert_accepted(&mut laptop, &remove, &gid);
     assert!(laptop.engine.group_record(&gid).unwrap().removed);
     assert_eq!(
         phone.engine.sibling_add_refusal(&gid, &candidate).unwrap(),
         None
     );
-    let add = send_commit(&mut phone, add_own_devices(&gid, vec![candidate]), &gid).await;
-    assert_accepted(&mut alice, &add, &gid).await;
+    let add = send_commit(&mut phone, add_own_devices(&gid, vec![candidate]), &gid);
+    assert_accepted(&mut alice, &add, &gid);
     let [welcome] = &owed(&phone)[..] else {
         panic!("one owed sibling Welcome")
     };
-    assert_joins_from(&mut laptop, welcome, &gid, &phone).await;
+    assert_joins_from(&mut laptop, welcome, &gid, &phone);
 }
 
 /// `device`'s sibling Welcome rows in `gid`.
@@ -1034,9 +973,9 @@ fn rows(device: &Device, gid: &GroupId) -> Vec<MessageRecord> {
 /// handed KeyPackage and the chat's relay. Every member accepts the Commit,
 /// and the laptop joins through the sibling Welcome, consuming the private
 /// KeyPackage.
-#[tokio::test]
-async fn a_sibling_add_owes_its_sibling_welcome_once_its_commit_confirms() {
-    let (mut m, mut new) = siblings(1).await;
+#[test]
+fn a_sibling_add_owes_its_sibling_welcome_once_its_commit_confirms() {
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
     let laptop = &mut new[0];
     let sibling = handed(laptop, slot(2), slot(1));
@@ -1048,7 +987,6 @@ async fn a_sibling_add_owes_its_sibling_welcome_once_its_commit_confirms() {
         .bob
         .engine
         .send(add_own_devices(&gid, vec![sibling.clone()]))
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution")
@@ -1061,7 +999,7 @@ async fn a_sibling_add_owes_its_sibling_welcome_once_its_commit_confirms() {
         panic!("one staged sibling Welcome")
     };
 
-    m.bob.engine.confirm_published(pending).await.unwrap();
+    m.bob.engine.confirm_published(pending).unwrap();
     let [owed] = &owed(&m.bob)[..] else {
         panic!("one owed sibling Welcome")
     };
@@ -1078,9 +1016,9 @@ async fn a_sibling_add_owes_its_sibling_welcome_once_its_commit_confirms() {
 
     let add = route_to_group(&msg, &gid);
     for member in [&mut m.alice, &mut m.bob_sibling, &mut m.carol] {
-        assert_accepted(member, &add, &gid).await;
+        assert_accepted(member, &add, &gid);
     }
-    assert_joins_from(laptop, owed, &gid, &m.bob).await;
+    assert_joins_from(laptop, owed, &gid, &m.bob);
     assert!(
         laptop
             .engine
@@ -1095,10 +1033,10 @@ async fn a_sibling_add_owes_its_sibling_welcome_once_its_commit_confirms() {
 /// reads with that KeyPackage's `not_after` until the sibling commits there.
 /// A leaf counts for a slot by its tag, or by the tag signature key the
 /// caller names, and another of the account's leaves never does.
-#[tokio::test]
-async fn a_siblings_add_leaf_reads_as_unused_until_it_commits() {
-    let (bob, mut new, device_gid) = tagged_devices(b"bob", 1).await;
-    let mut m = routed_members(chat_device(b"alice"), bob).await;
+#[test]
+fn a_siblings_add_leaf_reads_as_unused_until_it_commits() {
+    let (bob, mut new, device_gid) = tagged_devices(b"bob", 1);
+    let mut m = routed_members(chat_device(b"alice"), bob);
     let gid = m.gid.clone();
     let laptop = &mut new[0];
     let sibling = handed(laptop, slot(2), slot(1));
@@ -1114,12 +1052,11 @@ async fn a_siblings_add_leaf_reads_as_unused_until_it_commits() {
         .bob
         .engine
         .send(add_own_devices(&gid, vec![sibling]))
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution")
     };
-    m.bob.engine.confirm_published(pending).await.unwrap();
+    m.bob.engine.confirm_published(pending).unwrap();
     let roster = super::device_roster::roster_of(&m.bob, &device_gid);
     let leaves = |bob: &Device, slot, key| {
         bob.engine
@@ -1140,16 +1077,15 @@ async fn a_siblings_add_leaf_reads_as_unused_until_it_commits() {
     let [owed] = &owed(&m.bob)[..] else {
         panic!("one owed sibling Welcome")
     };
-    assert_joins_from(laptop, owed, &gid, &m.bob).await;
+    assert_joins_from(laptop, owed, &gid, &m.bob);
     let update = send_commit(
         laptop,
         SendIntent::SelfUpdate {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut m.bob, &update, &gid).await;
+    );
+    assert_accepted(&mut m.bob, &update, &gid);
     let updated = leaves(&m.bob, slot(2), None);
     let [leaf] = &updated[..] else {
         panic!("the laptop's one leaf: {updated:?}")
@@ -1161,12 +1097,12 @@ async fn a_siblings_add_leaf_reads_as_unused_until_it_commits() {
 /// second carrier is refused while one is on its way; only the carrier that
 /// failed clears, and the row is owed again; only the carrier that went out
 /// marks it delivered, and a delivered row is owed no more.
-#[tokio::test]
-async fn a_sibling_welcome_is_delivered_only_by_its_carrier() {
-    let (mut m, mut new) = siblings(2).await;
+#[test]
+fn a_sibling_welcome_is_delivered_only_by_its_carrier() {
+    let (mut m, mut new) = siblings(2);
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
-    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let [owed_now] = &owed(&m.bob)[..] else {
         panic!("one owed sibling Welcome")
     };
@@ -1206,7 +1142,7 @@ async fn a_sibling_welcome_is_delivered_only_by_its_carrier() {
     // carrier-outcome assertion above. Its withdrawal is read by the
     // carried list before any other caller can retire it.
     let sibling = handed(&mut new[1], slot(3), slot(1));
-    let commit = send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    let commit = send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let [next] = &owed(&m.bob)[..] else {
         panic!("one new sibling Welcome")
     };
@@ -1325,15 +1261,15 @@ impl marmot_forensics::ForensicRecorder for StateRows {
 /// A delivered sibling Welcome writes the forensic row an invite Welcome's
 /// state change writes: from sent to processed, at its epoch. Carrying it
 /// and clearing a failed carrier change no state and write none.
-#[tokio::test]
-async fn a_delivered_sibling_welcome_writes_its_state_row() {
-    let (mut m, mut new) = siblings(2).await;
+#[test]
+fn a_delivered_sibling_welcome_writes_its_state_row() {
+    let (mut m, mut new) = siblings(2);
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
-    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let id = owed(&m.bob).remove(0).id;
     let sibling = handed(&mut new[1], slot(3), slot(1));
-    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let Device { engine, storage } = m.bob;
     drop(engine);
     let state_rows = StateRows::default();
@@ -1408,15 +1344,15 @@ async fn a_delivered_sibling_welcome_writes_its_state_row() {
 /// A sibling Welcome is owed until its KeyPackage expires, when the sibling
 /// drops the key. From then on nothing sends it; its row stays as it is, as
 /// an invite Welcome's does past its deadline.
-#[tokio::test]
-async fn a_sibling_welcome_is_owed_until_its_key_package_expires() {
-    let (mut m, mut new) = siblings(1).await;
+#[test]
+fn a_sibling_welcome_is_owed_until_its_key_package_expires() {
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
     let not_after = cgka_engine::key_package::key_package_metadata(&sibling.key_package)
         .unwrap()
         .not_after;
-    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let owed_at = |now| m.bob.engine.owed_sibling_welcomes(Timestamp(now)).unwrap();
     assert_eq!(owed_at(not_after - 1).len(), 1);
     assert!(owed_at(not_after).is_empty());
@@ -1438,33 +1374,32 @@ async fn a_sibling_welcome_is_owed_until_its_key_package_expires() {
 
 /// A disbanded chat owes no sibling Welcome: its sibling would join a group
 /// every other member has left.
-#[tokio::test]
-async fn a_disbanded_chat_owes_no_sibling_welcome() {
-    let (mut m, mut new) = siblings(1).await;
+#[test]
+fn a_disbanded_chat_owes_no_sibling_welcome() {
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
-    let add = send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    let add = send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     assert_eq!(owed(&m.bob).len(), 1);
-    assert_accepted(&mut m.alice, &add, &gid).await;
+    assert_accepted(&mut m.alice, &add, &gid);
     let SendResult::DisbandRequested { .. } = m
         .alice
         .engine
         .send(SendIntent::Disband {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected a disband request")
     };
     let [SendResult::GroupEvolution { msg, pending, .. }] =
-        &m.alice.engine.advance_convergence(&gid).await.unwrap()[..]
+        &m.alice.engine.advance_convergence(&gid).unwrap()[..]
     else {
         panic!("expected the disband commit")
     };
-    m.alice.engine.confirm_published(*pending).await.unwrap();
+    m.alice.engine.confirm_published(*pending).unwrap();
     let disband = route_to_group(msg, &gid);
-    m.bob.engine.ingest(disband).await.unwrap();
+    m.bob.engine.ingest(disband).unwrap();
     m.bob
         .engine
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
@@ -1475,9 +1410,9 @@ async fn a_disbanded_chat_owes_no_sibling_welcome() {
 
 /// A sibling Welcome fails with its Commit: when the publish fails, and when
 /// a restart rolls back the staged Commit. Neither is ever owed.
-#[tokio::test]
-async fn a_sibling_welcome_fails_with_its_commit() {
-    let (mut m, mut new) = siblings(2).await;
+#[test]
+fn a_sibling_welcome_fails_with_its_commit() {
+    let (mut m, mut new) = siblings(2);
     let gid = m.gid.clone();
     let laptop = handed(&mut new[0], slot(2), slot(1));
     let tablet = handed(&mut new[1], slot(3), slot(1));
@@ -1486,12 +1421,11 @@ async fn a_sibling_welcome_fails_with_its_commit() {
         .bob
         .engine
         .send(add_own_devices(&gid, vec![laptop]))
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution")
     };
-    m.bob.engine.publish_failed(pending).await.unwrap();
+    m.bob.engine.publish_failed(pending).unwrap();
     assert!(owed(&m.bob).is_empty());
     let [(MessageState::Failed, _)] = &sibling_rows(&m.bob, &gid)[..] else {
         panic!("one failed sibling Welcome")
@@ -1500,7 +1434,6 @@ async fn a_sibling_welcome_fails_with_its_commit() {
     m.bob
         .engine
         .send(add_own_devices(&gid, vec![tablet]))
-        .await
         .unwrap();
     let Device { engine, storage } = m.bob;
     drop(engine);
@@ -1517,9 +1450,9 @@ async fn a_sibling_welcome_fails_with_its_commit() {
 
 /// A losing Add can still be selected again. A reopen keeps its Welcome
 /// held, without publishing it or permanently retiring it from a lost event.
-#[tokio::test]
-async fn a_losing_sibling_add_holds_its_welcome_across_restart() {
-    let (mut m, mut new) = siblings(1).await;
+#[test]
+fn a_losing_sibling_add_holds_its_welcome_across_restart() {
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
     let rival = send_commit(
         &mut m.alice,
@@ -1529,10 +1462,9 @@ async fn a_losing_sibling_add_holds_its_welcome_across_restart() {
             description: None,
         },
         &gid,
-    )
-    .await;
+    );
     let sibling = handed(&mut new[0], slot(2), slot(1));
-    let own = send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    let own = send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let id = owed(&m.bob)[0].id.clone();
     assert!(m.bob.engine.carry_sibling_welcome(&id, b"carrier").unwrap());
     let Device { engine, storage } = m.bob;
@@ -1548,7 +1480,7 @@ async fn a_losing_sibling_add_holds_its_welcome_across_restart() {
     );
     m.bob.engine.hydrate_all_stored_groups().unwrap();
     assert_eq!(owed(&m.bob)[0].carrier.as_deref(), Some(&b"carrier"[..]));
-    m.bob.engine.ingest(rival).await.unwrap();
+    m.bob.engine.ingest(rival).unwrap();
     m.bob
         .engine
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
@@ -1580,12 +1512,12 @@ async fn a_losing_sibling_add_holds_its_welcome_across_restart() {
 
 /// Missing evidence and an unsettled chat hold new delivery. Proven terminal
 /// invalidation retires the row durably, even if the origin later reads live.
-#[tokio::test]
-async fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_after_reopen() {
-    let (mut m, mut new) = siblings(1).await;
+#[test]
+fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_after_reopen() {
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
-    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let id = owed(&m.bob)[0].id.clone();
     let StoredMessagePayload::OutboundSiblingWelcome {
         origin: cgka_traits::message::SiblingWelcomeOrigin::ConfirmedCommit(origin),
@@ -1640,7 +1572,6 @@ async fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_a
         .bob
         .engine
         .send(SendIntent::SelfUpdate { group_id: gid })
-        .await
         .unwrap()
     else {
         panic!("expected a pending Commit");
@@ -1663,7 +1594,7 @@ async fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_a
             .carry_sibling_welcome(&id, b"settling")
             .unwrap()
     );
-    m.bob.engine.publish_failed(pending).await.unwrap();
+    m.bob.engine.publish_failed(pending).unwrap();
     assert_eq!(owed(&m.bob).len(), 1);
     assert!(owed(&m.bob)[0].carrier.is_none());
     m.bob
@@ -1692,13 +1623,13 @@ async fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_a
 
 /// Development binaries once discarded an outbound Welcome's origin. Such
 /// persisted rows cannot guess that their Add remains selected after upgrade.
-#[tokio::test]
-async fn an_unproven_development_sibling_welcome_is_not_handed_off_after_reopen() {
+#[test]
+fn an_unproven_development_sibling_welcome_is_not_handed_off_after_reopen() {
     use cgka_traits::message::SiblingWelcomeOrigin;
-    let (mut m, mut new) = siblings(1).await;
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
-    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid).await;
+    send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let id = owed(&m.bob)[0].id.clone();
     let mut record = m.bob.storage.get_message(&id).unwrap();
     let mut legacy = StoredMessagePayload::decode(&record.payload).unwrap();
@@ -1730,10 +1661,10 @@ async fn an_unproven_development_sibling_welcome_is_not_handed_off_after_reopen(
 /// were, and no Commit is left staged, so a valid Add still goes through.
 /// The pre-check a host runs before it takes a KeyPackage names each refusal
 /// of one sibling, writing nothing either, and passes the valid Add.
-#[tokio::test]
-async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
-    let (bob, mut new, device_gid) = tagged_devices(b"bob", 2).await;
-    let mut m = routed_members(chat_device(b"alice"), bob).await;
+#[test]
+fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
+    let (bob, mut new, device_gid) = tagged_devices(b"bob", 2);
+    let mut m = routed_members(chat_device(b"alice"), bob);
     let gid = m.gid.clone();
     let laptop = handed(&mut new[0], slot(2), slot(1));
     let tablet = handed(&mut new[1], slot(3), slot(1));
@@ -1752,7 +1683,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
     };
     let untagged = SiblingKeyPackage {
         slot: slot(2),
-        key_package: new_sibling_key_package(&mut m.bob, b"bob").await,
+        key_package: new_sibling_key_package(&mut m.bob, b"bob"),
     };
     // The laptop's own last-resort KeyPackage carries its tag and names no
     // publication, but no sibling hands one over.
@@ -1761,7 +1692,6 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
         key_package: new[0]
             .engine
             .fresh_key_package()
-            .await
             .unwrap()
             .with_protocol_profile(ProtocolProfile::Current),
     };
@@ -1807,10 +1737,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
             );
             assert_untouched(&m.bob);
         }
-        assert_refused(
-            m.bob.engine.send(add_own_devices(&gid, siblings)).await,
-            reason,
-        );
+        assert_refused(m.bob.engine.send(add_own_devices(&gid, siblings)), reason);
         assert_untouched(&m.bob);
     }
 
@@ -1824,8 +1751,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
     assert_refused(
         m.bob
             .engine
-            .send(add_own_devices(&gid, vec![laptop.clone()]))
-            .await,
+            .send(add_own_devices(&gid, vec![laptop.clone()])),
         "this device is not tagged in a trusted device group",
     );
     assert_untouched(&m.bob);
@@ -1838,8 +1764,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
     assert_refused(
         m.bob
             .engine
-            .send(add_own_devices(&gid, vec![laptop.clone()]))
-            .await,
+            .send(add_own_devices(&gid, vec![laptop.clone()])),
         "this device is not tagged in a trusted device group",
     );
     assert_untouched(&m.bob);
@@ -1847,8 +1772,8 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
 
     // A chat that names no relay.
     let mut alice = chat_device(b"alice");
-    let bob_kp = m.bob.engine.fresh_key_package().await.unwrap();
-    let unrouted = found_group(&mut alice, vec![bob_kp], true, &mut [&mut m.bob]).await;
+    let bob_kp = m.bob.engine.fresh_key_package().unwrap();
+    let unrouted = found_group(&mut alice, vec![bob_kp], true, &mut [&mut m.bob]);
     let unrouted_before = (Untouched::of(&m.bob, &unrouted), rows(&m.bob, &unrouted));
     for refusal in [
         pre_check(&m.bob, &unrouted, &laptop),
@@ -1859,8 +1784,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
     assert_refused(
         m.bob
             .engine
-            .send(add_own_devices(&unrouted, vec![laptop.clone()]))
-            .await,
+            .send(add_own_devices(&unrouted, vec![laptop.clone()])),
         "the chat must name one to 16 relays, none repeated once parsed",
     );
     assert_eq!(
@@ -1875,8 +1799,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
         &mut alice,
         &mut [&mut m.bob],
         &[RELAY, &format!("{RELAY}/")],
-    )
-    .await;
+    );
     let twice_before = (Untouched::of(&m.bob, &twice), rows(&m.bob, &twice));
     for refusal in [
         pre_check(&m.bob, &twice, &laptop),
@@ -1887,8 +1810,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
     assert_refused(
         m.bob
             .engine
-            .send(add_own_devices(&twice, vec![laptop.clone()]))
-            .await,
+            .send(add_own_devices(&twice, vec![laptop.clone()])),
         "none repeated once parsed",
     );
     assert_eq!(
@@ -1898,8 +1820,8 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
 
     // A chat that does not require 0x800d takes no same-account Add.
     let mut alice = chat_device(b"alice");
-    let bob_kp = m.bob.engine.fresh_key_package().await.unwrap();
-    let legacy_chat = found_group(&mut alice, vec![bob_kp], false, &mut [&mut m.bob]).await;
+    let bob_kp = m.bob.engine.fresh_key_package().unwrap();
+    let legacy_chat = found_group(&mut alice, vec![bob_kp], false, &mut [&mut m.bob]);
     let legacy_before = (
         Untouched::of(&m.bob, &legacy_chat),
         rows(&m.bob, &legacy_chat),
@@ -1913,8 +1835,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
     assert_not_required(
         m.bob
             .engine
-            .send(add_own_devices(&legacy_chat, vec![laptop.clone()]))
-            .await,
+            .send(add_own_devices(&legacy_chat, vec![laptop.clone()])),
     );
     assert_eq!(
         (
@@ -1926,7 +1847,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
 
     // A chat where bob's account holds as many leaves as it may.
     let mut alice = chat_device(b"alice");
-    let template = m.bob.engine.fresh_key_package().await.unwrap();
+    let template = m.bob.engine.fresh_key_package().unwrap();
     let full = found_group_routed_with(
         &mut alice,
         &mut [&mut m.bob],
@@ -1934,8 +1855,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
             .map(|_| sibling_key_package(&template, b"bob"))
             .collect(),
         &[RELAY],
-    )
-    .await;
+    );
     let full_before = (Untouched::of(&m.bob, &full), rows(&m.bob, &full));
     for refusal in [
         pre_check(&m.bob, &full, &laptop),
@@ -1946,8 +1866,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
     assert_refused(
         m.bob
             .engine
-            .send(add_own_devices(&full, vec![laptop.clone()]))
-            .await,
+            .send(add_own_devices(&full, vec![laptop.clone()])),
         &limit_error(),
     );
     assert_eq!(
@@ -1962,8 +1881,7 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
         &mut m.bob,
         add_own_devices(&gid, vec![laptop, tablet]),
         &gid,
-    )
-    .await;
+    );
     assert_eq!(owed(&m.bob).len(), 2);
 }
 
@@ -1971,15 +1889,15 @@ async fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
 /// requires, as an older app's would not, cannot be added there. The
 /// pre-check names it before a host takes the KeyPackage, though the chat
 /// itself takes same-account Adds, and the send refuses it, writing nothing.
-#[tokio::test]
-async fn a_sibling_add_the_chat_requires_more_for_is_named_by_the_pre_check() {
+#[test]
+fn a_sibling_add_the_chat_requires_more_for_is_named_by_the_pre_check() {
     let older = device_advertising(
         b"bob",
         &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
         Box::new(MockPeeler),
     );
-    let (bob, mut new, _) = tag_devices(vec![roster_device(b"bob"), older]).await;
-    let mut m = routed_members(chat_device(b"alice"), bob).await;
+    let (bob, mut new, _) = tag_devices(vec![roster_device(b"bob"), older]);
+    let mut m = routed_members(chat_device(b"alice"), bob);
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
     let before = (Untouched::of(&m.bob, &gid), rows(&m.bob, &gid));
@@ -1989,11 +1907,7 @@ async fn a_sibling_add_the_chat_requires_more_for_is_named_by_the_pre_check() {
         m.bob.engine.sibling_add_refusal(&gid, &sibling).unwrap(),
         Some(SiblingAddRefusal::KeyPackage)
     );
-    let refused = m
-        .bob
-        .engine
-        .send(add_own_devices(&gid, vec![sibling]))
-        .await;
+    let refused = m.bob.engine.send(add_own_devices(&gid, vec![sibling]));
     assert!(
         matches!(
             refused,
@@ -2010,12 +1924,12 @@ async fn a_sibling_add_the_chat_requires_more_for_is_named_by_the_pre_check() {
 /// One that passes is queued and checked again when the drain prepares it:
 /// with bob's tag gone by then, the drain refuses it as `QueuedIntentRefused`
 /// and retires it with its KeyPackage, staging no sibling Welcome.
-#[tokio::test]
-async fn a_queued_sibling_add_is_checked_before_the_queue_and_at_drain() {
+#[test]
+fn a_queued_sibling_add_is_checked_before_the_queue_and_at_drain() {
     let clock = manual_convergence_clock();
     let bob = clocked_roster_device(b"bob", &clock);
-    let (bob, mut new, _) = tag_devices(vec![bob, roster_device(b"bob")]).await;
-    let mut m = routed_members(chat_device(b"alice"), bob).await;
+    let (bob, mut new, _) = tag_devices(vec![bob, roster_device(b"bob")]);
+    let mut m = routed_members(chat_device(b"alice"), bob);
     let gid = m.gid.clone();
     let laptop = handed(&mut new[0], slot(2), slot(1));
     let published = SiblingKeyPackage {
@@ -2033,8 +1947,7 @@ async fn a_queued_sibling_add_is_checked_before_the_queue_and_at_drain() {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
+    );
     m.bob
         .engine
         .buffer_openmls_convergence_message_at(&gid, carol_update, 1_000)
@@ -2043,16 +1956,13 @@ async fn a_queued_sibling_add_is_checked_before_the_queue_and_at_drain() {
     let before = (Untouched::of(&m.bob, &gid), rows(&m.bob, &gid));
 
     assert_other_error(
-        m.bob.engine.send(add_own_devices(&gid, vec![])).await,
+        m.bob.engine.send(add_own_devices(&gid, vec![])),
         "adding own account devices requires at least one KeyPackage",
     );
     assert_eq!((Untouched::of(&m.bob, &gid), rows(&m.bob, &gid)), before);
     assert!(queued(&m.bob).is_empty());
     assert_refused(
-        m.bob
-            .engine
-            .send(add_own_devices(&gid, vec![published]))
-            .await,
+        m.bob.engine.send(add_own_devices(&gid, vec![published])),
         "a published KeyPackage never adds a sibling",
     );
     assert_eq!((Untouched::of(&m.bob, &gid), rows(&m.bob, &gid)), before);
@@ -2062,7 +1972,6 @@ async fn a_queued_sibling_add_is_checked_before_the_queue_and_at_drain() {
         .bob
         .engine
         .send(add_own_devices(&gid, vec![laptop]))
-        .await
         .unwrap()
     else {
         panic!("expected the Add to queue")
@@ -2081,7 +1990,6 @@ async fn a_queued_sibling_add_is_checked_before_the_queue_and_at_drain() {
         .bob
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 1_000_100)
-        .await
         .unwrap();
     assert!(prepared.is_empty(), "{prepared:?}");
     let refusals: Vec<_> = m
@@ -2113,16 +2021,15 @@ async fn a_queued_sibling_add_is_checked_before_the_queue_and_at_drain() {
 /// device group has not reached him, as when a branch drops that commit
 /// after the KeyPackage arrived. Admission, shared by every send and queue
 /// drain, refuses the Add as `LinkPending` until that commit lands.
-#[tokio::test]
-async fn a_sibling_whose_link_is_not_made_is_not_added() {
+#[test]
+fn a_sibling_whose_link_is_not_made_is_not_added() {
     let mut bob = roster_device(b"bob");
     let mut laptop = roster_device(b"bob");
     let device_gid = super::device_roster::found_device_group(
         &mut bob,
         &super::device_roster::roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     for (device, own) in [(&mut bob, slot(1)), (&mut laptop, slot(2))] {
         hold_slot(device, own);
         device
@@ -2130,7 +2037,7 @@ async fn a_sibling_whose_link_is_not_made_is_not_added() {
             .set_device_tag_group(Some(device_gid.clone()))
             .unwrap();
     }
-    super::device_tag::set_own_key(&mut bob, slot(1), &device_gid, &mut [&mut laptop]).await;
+    super::device_tag::set_own_key(&mut bob, slot(1), &device_gid, &mut [&mut laptop]);
     let laptop_entry = roster_of(&laptop, &device_gid).devices[&slot(2)].clone();
     let first_commit = send_commit(
         &mut laptop,
@@ -2139,10 +2046,9 @@ async fn a_sibling_whose_link_is_not_made_is_not_added() {
             vec![DeviceRosterOperationV1::SetDevice(slot(2), laptop_entry)],
         ),
         &device_gid,
-    )
-    .await;
+    );
     let sibling = handed(&mut laptop, slot(2), slot(1));
-    let mut m = routed_members(chat_device(b"alice"), bob).await;
+    let mut m = routed_members(chat_device(b"alice"), bob);
     let gid = m.gid.clone();
 
     assert_eq!(
@@ -2153,13 +2059,12 @@ async fn a_sibling_whose_link_is_not_made_is_not_added() {
     assert_refused(
         m.bob
             .engine
-            .send(add_own_devices(&gid, vec![sibling.clone()]))
-            .await,
+            .send(add_own_devices(&gid, vec![sibling.clone()])),
         "the sibling's link is not made yet",
     );
     assert_eq!((Untouched::of(&m.bob, &gid), rows(&m.bob, &gid)), before);
 
-    assert_accepted(&mut m.bob, &first_commit, &device_gid).await;
+    assert_accepted(&mut m.bob, &first_commit, &device_gid);
     assert_eq!(
         m.bob.engine.sibling_add_refusal(&gid, &sibling).unwrap(),
         None
@@ -2170,11 +2075,11 @@ async fn a_sibling_whose_link_is_not_made_is_not_added() {
 /// Welcome separately from the ordinary invitee's transport Welcome. Both
 /// receivers join the same epoch, and the private key is consumed only by
 /// its sibling route.
-#[tokio::test]
-async fn a_founding_add_keeps_sibling_and_transport_welcomes_independent() {
-    let (mut creator, mut siblings, _) = tagged_devices(b"alice", 1).await;
+#[test]
+fn a_founding_add_keeps_sibling_and_transport_welcomes_independent() {
+    let (mut creator, mut siblings, _) = tagged_devices(b"alice", 1);
     let mut other = chat_device(b"bob");
-    let public = other.engine.fresh_key_package().await.unwrap();
+    let public = other.engine.fresh_key_package().unwrap();
     let private = handed(&mut siblings[0], slot(2), slot(1));
     let mut unusable = private.clone();
     unusable.key_package.source = Some(KeyPackageSource {
@@ -2190,7 +2095,6 @@ async fn a_founding_add_keeps_sibling_and_transport_welcomes_independent() {
             None,
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = result else {
         panic!("canonical founding create")
@@ -2220,12 +2124,10 @@ async fn a_founding_add_keeps_sibling_and_transport_welcomes_independent() {
         )]
     ));
     assert_eq!(
-        join_raw(&mut other.engine, welcomes[0].clone())
-            .await
-            .unwrap(),
+        join_raw(&mut other.engine, welcomes[0].clone()).unwrap(),
         gid
     );
-    assert_joins_from(&mut siblings[0], &deliveries[0], &gid, &creator).await;
+    assert_joins_from(&mut siblings[0], &deliveries[0], &gid, &creator);
     assert!(
         siblings[0]
             .engine
@@ -2241,11 +2143,11 @@ async fn a_founding_add_keeps_sibling_and_transport_welcomes_independent() {
 
 /// Published or group-incompatible KeyPackages never qualify for the optional
 /// private route. Their omission preserves the ordinary founder and its Welcome.
-#[tokio::test]
-async fn an_inadmissible_founding_sibling_does_not_block_other_accounts() {
-    let (mut creator, mut siblings, device_group) = tagged_devices(b"bob", 1).await;
+#[test]
+fn an_inadmissible_founding_sibling_does_not_block_other_accounts() {
+    let (mut creator, mut siblings, device_group) = tagged_devices(b"bob", 1);
     let mut other = chat_device(b"alice");
-    let public = other.engine.fresh_key_package().await.unwrap();
+    let public = other.engine.fresh_key_package().unwrap();
     let private = handed(&mut siblings[0], slot(2), slot(1));
     let roster = super::device_roster::roster_of(&creator, &device_group);
     let incompatible = with_another_mls_key_for_ciphersuite(
@@ -2282,7 +2184,6 @@ async fn an_inadmissible_founding_sibling_does_not_block_other_accounts() {
             None,
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = result else {
         panic!("canonical ordinary creation despite optional sibling refusal")
@@ -2291,9 +2192,7 @@ async fn an_inadmissible_founding_sibling_does_not_block_other_accounts() {
     assert_eq!(welcomes.len(), 1);
     assert_eq!(creator.engine.members(&gid).unwrap().len(), 2);
     assert_eq!(
-        join_raw(&mut other.engine, welcomes[0].clone())
-            .await
-            .unwrap(),
+        join_raw(&mut other.engine, welcomes[0].clone()).unwrap(),
         gid
     );
     assert!(sibling_rows(&creator, &gid).is_empty());
@@ -2323,12 +2222,12 @@ fn founding_request(members: Vec<KeyPackage>) -> CreateGroupRequest {
 /// Explicit founding siblings never bypass the ordinary founders' component
 /// negotiation: if another account's client lacks account-devices, the chat
 /// may still be created as before, but never with these sibling additions.
-#[tokio::test]
-async fn founding_siblings_cannot_bypass_the_other_founders_capabilities() {
+#[test]
+fn founding_siblings_cannot_bypass_the_other_founders_capabilities() {
     use cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID;
-    let (mut creator, mut siblings, _) = tagged_devices(b"alice", 1).await;
+    let (mut creator, mut siblings, _) = tagged_devices(b"alice", 1);
     let mut other = device_advertising(b"bob", &[NOSTR_ROUTING_COMPONENT_ID], Box::new(MockPeeler));
-    let public = other.engine.fresh_key_package().await.unwrap();
+    let public = other.engine.fresh_key_package().unwrap();
     let private = handed(&mut siblings[0], slot(2), slot(1));
     let request = founding_request(vec![public]);
     let (gid, _) = creator
@@ -2340,7 +2239,6 @@ async fn founding_siblings_cannot_bypass_the_other_founders_capabilities() {
             None,
             None,
         )
-        .await
         .unwrap();
     assert!(!requires_account_devices(&creator.engine, &gid));
     assert_eq!(creator.engine.members(&gid).unwrap().len(), 2);
@@ -2350,9 +2248,9 @@ async fn founding_siblings_cannot_bypass_the_other_founders_capabilities() {
 /// Eligibility can end after a caller selected private stock. The engine's
 /// authoritative clock omits that sibling before staging; the ordinary
 /// founder still receives and joins its canonical Welcome.
-#[tokio::test]
-async fn a_founding_sibling_expiring_at_engine_admission_is_omitted() {
-    let (creator, mut siblings, device_group) = tagged_devices(b"alice", 1).await;
+#[test]
+fn a_founding_sibling_expiring_at_engine_admission_is_omitted() {
+    let (creator, mut siblings, device_group) = tagged_devices(b"alice", 1);
     let private = handed(&mut siblings[0], slot(2), slot(1));
     let not_after = cgka_engine::key_package::key_package_metadata(&private.key_package)
         .unwrap()
@@ -2363,7 +2261,7 @@ async fn a_founding_sibling_expiring_at_engine_admission_is_omitted() {
         .set_device_tag_group(Some(device_group))
         .unwrap();
     let mut other = chat_device(b"bob");
-    let public = other.engine.fresh_key_package().await.unwrap();
+    let public = other.engine.fresh_key_package().unwrap();
     let (gid, result) = creator
         .engine
         .create_group_with_siblings_and_audit_context(
@@ -2373,7 +2271,6 @@ async fn a_founding_sibling_expiring_at_engine_admission_is_omitted() {
             None,
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = result else {
         panic!("ordinary founding creation")
@@ -2382,9 +2279,7 @@ async fn a_founding_sibling_expiring_at_engine_admission_is_omitted() {
     assert_eq!(welcomes.len(), 1);
     assert_eq!(creator.engine.members(&gid).unwrap().len(), 2);
     assert_eq!(
-        join_raw(&mut other.engine, welcomes[0].clone())
-            .await
-            .unwrap(),
+        join_raw(&mut other.engine, welcomes[0].clone()).unwrap(),
         gid
     );
     assert!(sibling_rows(&creator, &gid).is_empty());
@@ -2393,19 +2288,19 @@ async fn a_founding_sibling_expiring_at_engine_admission_is_omitted() {
 /// The Add's existing tagged KeyPackage leaf does not prove the lost Welcome
 /// arrived. Rearm preserves its exact bytes/ref/expiry and makes no Add; only
 /// the matching target's real MLS Update or Commit suppresses later repair.
-#[tokio::test]
-async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds_tag() {
+#[test]
+fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds_tag() {
     use cgka_engine::SiblingWelcomeResendOutcome::{Complete, Held, Rearmed};
     use cgka_traits::app_components::{DeviceRosterOperationV1, DeviceStatusV1};
     for target_uses_update_proposal in [false, true] {
-        let (mut phone, mut siblings, device_group) = tagged_devices(b"bob", 2).await;
+        let (mut phone, mut siblings, device_group) = tagged_devices(b"bob", 2);
         let mut laptop = siblings.remove(0);
         let mut tablet = siblings.remove(0);
-        let gid = found_routed_group(&mut phone, &mut [&mut tablet]).await;
+        let gid = found_routed_group(&mut phone, &mut [&mut tablet]);
         let roster = super::device_roster::roster_of(&phone, &device_group);
         let candidate = handed(&mut laptop, slot(2), slot(1));
-        let add = send_commit(&mut phone, add_own_devices(&gid, vec![candidate]), &gid).await;
-        assert_accepted(&mut tablet, &add, &gid).await;
+        let add = send_commit(&mut phone, add_own_devices(&gid, vec![candidate]), &gid);
+        assert_accepted(&mut tablet, &add, &gid);
         let original = owed(&phone).remove(0);
         phone
             .engine
@@ -2418,31 +2313,28 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
         let original_entry = roster.devices[&slot(2)].clone();
         let mut leaving = original_entry.clone();
         leaving.status = DeviceStatusV1::Leaving;
-        for entry in [leaving] {
-            let update = super::device_roster::roster_update(
-                &device_group,
-                vec![DeviceRosterOperationV1::SetDevice(slot(2), entry.clone())],
-            );
-            send_commit(&mut phone, update, &device_group).await;
-            let current_roster = super::device_roster::roster_of(&phone, &device_group);
-            assert_eq!(current_roster.devices[&slot(2)], entry);
-            let before = phone.storage.get_message(&original.id).unwrap();
-            assert_eq!(
-                phone
-                    .engine
-                    .rearm_sibling_welcome(&original.id, b"first", Timestamp(NOW), &current_roster)
-                    .unwrap(),
-                Held,
-                "an ineligible current target must not rearm: {:?}",
-                entry.status
-            );
-            assert_eq!(phone.storage.get_message(&original.id).unwrap(), before);
-        }
+        let update = super::device_roster::roster_update(
+            &device_group,
+            vec![DeviceRosterOperationV1::SetDevice(slot(2), leaving.clone())],
+        );
+        send_commit(&mut phone, update, &device_group);
+        let current_roster = super::device_roster::roster_of(&phone, &device_group);
+        assert_eq!(current_roster.devices[&slot(2)], leaving);
+        let before = phone.storage.get_message(&original.id).unwrap();
+        assert_eq!(
+            phone
+                .engine
+                .rearm_sibling_welcome(&original.id, b"first", Timestamp(NOW), &current_roster)
+                .unwrap(),
+            Held,
+            "a leaving target must not rearm"
+        );
+        assert_eq!(phone.storage.get_message(&original.id).unwrap(), before);
         let restore = super::device_roster::roster_update(
             &device_group,
             vec![DeviceRosterOperationV1::SetDevice(slot(2), original_entry)],
         );
-        send_commit(&mut phone, restore, &device_group).await;
+        send_commit(&mut phone, restore, &device_group);
         assert_eq!(
             super::device_roster::roster_of(&phone, &device_group),
             roster
@@ -2455,9 +2347,8 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
                 group_id: gid.clone(),
             },
             &gid,
-        )
-        .await;
-        assert_accepted(&mut phone, &tablet_update, &gid).await;
+        );
+        assert_accepted(&mut phone, &tablet_update, &gid);
         assert!(
             phone
                 .engine
@@ -2575,12 +2466,11 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
             laptop
                 .engine
                 .join_sibling_welcome(&hash_id(&original.content), &welcome, None)
-                .await
                 .unwrap(),
             cgka_traits::welcome::SiblingWelcomeJoin::Settled(IngestOutcome::Processed)
         );
         // Catch the joiner up with the other device's participation Commit.
-        assert_accepted(&mut laptop, &tablet_update, &gid).await;
+        assert_accepted(&mut laptop, &tablet_update, &gid);
         if target_uses_update_proposal {
             let crypto = new_crypto();
             let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
@@ -2596,7 +2486,7 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
                 .unwrap();
             let proposal = group_transport(proposal, &gid, "target-self-update");
             assert_eq!(
-                phone.engine.ingest(proposal.clone()).await.unwrap(),
+                phone.engine.ingest(proposal.clone()).unwrap(),
                 IngestOutcome::Processed
             );
             let (_, commit) = craft(
@@ -2607,7 +2497,7 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
                     ..Parts::default()
                 },
             );
-            assert_accepted(&mut phone, &commit, &gid).await;
+            assert_accepted(&mut phone, &commit, &gid);
         } else {
             let update = send_commit(
                 &mut laptop,
@@ -2615,9 +2505,8 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
                     group_id: gid.clone(),
                 },
                 &gid,
-            )
-            .await;
-            assert_accepted(&mut phone, &update, &gid).await;
+            );
+            assert_accepted(&mut phone, &update, &gid);
         }
         assert_eq!(
             phone
@@ -2636,7 +2525,7 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
                 DeviceRosterOperationV1::RemoveDevice(slot(2)),
             ]),
         };
-        send_commit(&mut phone, remove, &device_group).await;
+        send_commit(&mut phone, remove, &device_group);
         let absent_roster = super::device_roster::roster_of(&phone, &device_group);
         assert!(!absent_roster.devices.contains_key(&slot(2)));
         assert_eq!(
@@ -2655,14 +2544,14 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
 
 /// Ended metadata cannot outlive an unarmed/rearmed obligation or permit
 /// lower-timestamp registration after the host clock rolls backwards.
-#[tokio::test]
-async fn sibling_welcome_expiry_is_terminal_before_timing_and_highwater_retire() {
+#[test]
+fn sibling_welcome_expiry_is_terminal_before_timing_and_highwater_retire() {
     use cgka_engine::SiblingWelcomeResendOutcome::{Complete, Rearmed};
-    let (mut phone, mut siblings, device_group) = tagged_devices(b"expiry-owner", 1).await;
+    let (mut phone, mut siblings, device_group) = tagged_devices(b"expiry-owner", 1);
     let mut laptop = siblings.remove(0);
-    let gid = found_routed_group(&mut phone, &mut []).await;
+    let gid = found_routed_group(&mut phone, &mut []);
     let candidate = handed(&mut laptop, slot(2), slot(1));
-    send_commit(&mut phone, add_own_devices(&gid, vec![candidate]), &gid).await;
+    send_commit(&mut phone, add_own_devices(&gid, vec![candidate]), &gid);
     let original = owed(&phone).remove(0);
     phone
         .engine
@@ -2763,8 +2652,8 @@ async fn sibling_welcome_expiry_is_terminal_before_timing_and_highwater_retire()
 /// Multi-sibling Welcomes from both a founding create and a same-account Add
 /// Commit carry only the target sibling's `EncryptedGroupSecrets` entry, give
 /// each sibling distinct Welcome bytes, and let every sibling join (#3516 R11).
-#[tokio::test]
-async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
+#[test]
+fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn};
     use tls_codec::Deserialize as _;
 
@@ -2777,11 +2666,11 @@ async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
         assert_eq!(welcome.secrets()[0].new_member().as_slice(), expected_ref);
     };
 
-    let (mut creator, mut siblings, _) = tagged_devices(b"alice-multi-sib", 2).await;
+    let (mut creator, mut siblings, _) = tagged_devices(b"alice-multi-sib", 2);
     let mut other = chat_device(b"bob-multi-sib");
 
     // 1. Founding create with one ordinary member + two siblings.
-    let public = other.engine.fresh_key_package().await.unwrap();
+    let public = other.engine.fresh_key_package().unwrap();
     let founding_sib1 = handed(&mut siblings[0], slot(2), slot(1));
     let founding_sib2 = handed(&mut siblings[1], slot(3), slot(1));
     let (gid1, created) = creator
@@ -2793,7 +2682,6 @@ async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
             None,
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected FoundingGroupCreated");
@@ -2802,9 +2690,7 @@ async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     assert_single_recipient(&welcomes[0].payload.ciphertext, &key_package_ref(&public));
     let sealed = seal_and_bind(&mut creator.engine, &welcomes);
     assert_eq!(
-        join_raw(&mut other.engine, sealed[0].clone())
-            .await
-            .unwrap(),
+        join_raw(&mut other.engine, sealed[0].clone()).unwrap(),
         gid1
     );
 
@@ -2828,11 +2714,11 @@ async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
             );
             &mut siblings[1]
         };
-        assert_joins_from(target, entry, &gid1, &creator).await;
+        assert_joins_from(target, entry, &gid1, &creator);
     }
 
     // 2. Existing-group same-account Add Commit adding two siblings at once.
-    let gid2 = found_routed_group(&mut other, &mut [&mut creator]).await;
+    let gid2 = found_routed_group(&mut other, &mut [&mut creator]);
     let add_sib1 = handed(&mut siblings[0], slot(2), slot(1));
     let add_sib2 = handed(&mut siblings[1], slot(3), slot(1));
     let ref1 = key_package_ref(&add_sib1.key_package);
@@ -2847,7 +2733,6 @@ async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
                 siblings: vec![add_sib1, add_sib2],
                 forwarded: Default::default(),
             })
-            .await
             .unwrap(),
     );
     let SendResult::GroupEvolution {
@@ -2857,7 +2742,7 @@ async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
         panic!("expected GroupEvolution");
     };
     assert!(welcomes.is_empty());
-    creator.engine.confirm_published(pending).await.unwrap();
+    creator.engine.confirm_published(pending).unwrap();
 
     let add_owed: Vec<_> = owed(&creator)
         .into_iter()
@@ -2881,6 +2766,6 @@ async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
         } else {
             &mut siblings[1]
         };
-        assert_joins_from(target, entry, &gid2, &creator).await;
+        assert_joins_from(target, entry, &gid2, &creator);
     }
 }

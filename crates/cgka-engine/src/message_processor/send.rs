@@ -38,27 +38,23 @@ pub(crate) struct WrappedWelcome {
 const MAX_RECOVERY_MEMBERS: usize = 32;
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) async fn do_send_ready(
-        &mut self,
-        intent: SendIntent,
-    ) -> Result<SendResult, EngineError> {
-        self.do_send_ready_with_reissue_attempts(intent, 0).await
+    pub(crate) fn do_send_ready(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
+        self.do_send_ready_with_reissue_attempts(intent, 0)
     }
 
     /// `do_send_ready` for an intent that has already been re-queued
     /// `reissue_attempts` times after losing same-epoch races (mdk#1734).
-    pub(crate) async fn do_send_ready_with_reissue_attempts(
+    pub(crate) fn do_send_ready_with_reissue_attempts(
         &mut self,
         intent: SendIntent,
         reissue_attempts: u32,
     ) -> Result<SendResult, EngineError> {
         self.do_send_ready_staged(intent, reissue_attempts, PendingProposals::Consume)
-            .await
     }
 
     /// `do_send_ready`, choosing what an `UpdateAppComponents` Commit does with
     /// proposals pending in the store. Every other intent stages as usual.
-    async fn do_send_ready_staged(
+    fn do_send_ready_staged(
         &mut self,
         intent: SendIntent,
         reissue_attempts: u32,
@@ -128,18 +124,12 @@ impl<S: StorageProvider> Engine<S> {
                 payload,
                 expected_epoch,
                 only_to_members,
-            } => {
-                self.do_send_app_message(group_id, payload, expected_epoch, only_to_members)
-                    .await
-            }
+            } => self.do_send_app_message(group_id, payload, expected_epoch, only_to_members),
             SendIntent::Invite {
                 group_id,
                 key_packages,
                 initial_admins,
-            } => {
-                self.do_send_member_adds(group_id, key_packages, initial_admins, Vec::new())
-                    .await
-            }
+            } => self.do_send_member_adds(group_id, key_packages, initial_admins, Vec::new()),
             SendIntent::RecoverMembers { group_id, members } => {
                 if members.is_empty() || members.len() > MAX_RECOVERY_MEMBERS {
                     return Err(EngineError::Other(format!(
@@ -147,44 +137,34 @@ impl<S: StorageProvider> Engine<S> {
                     )));
                 }
                 self.do_send_member_adds(group_id, Vec::new(), Vec::new(), members)
-                    .await
             }
             SendIntent::RemoveMembers { group_id, members } => {
-                self.do_send_remove_members(group_id, members).await
+                self.do_send_remove_members(group_id, members)
             }
             SendIntent::AddOwnAccountDevices {
                 group_id,
                 siblings,
                 forwarded,
-            } => {
-                self.do_send_add_own_account_devices(group_id, siblings, forwarded)
-                    .await
-            }
+            } => self.do_send_add_own_account_devices(group_id, siblings, forwarded),
             SendIntent::RemoveOwnAccountDevices {
                 group_id,
                 leaf_signature_keys,
-            } => {
-                self.do_send_remove_own_account_devices(group_id, leaf_signature_keys)
-                    .await
-            }
-            SendIntent::Leave { group_id } => self.do_send_leave(group_id).await,
+            } => self.do_send_remove_own_account_devices(group_id, leaf_signature_keys),
+            SendIntent::Leave { group_id } => self.do_send_leave(group_id),
             // The drain reaching an admin's leave that `do_send` queued behind
             // earlier intents. Kept whole so no path can send it as a plain
             // Leave from an admin.
             SendIntent::StepDownAndLeave { group_id } => {
                 match self.do_request_admin_leave(&group_id, AdminLeaveEntry::Prepare)? {
                     Some(requested) => Ok(requested),
-                    None => self.do_send_leave(group_id).await,
+                    None => self.do_send_leave(group_id),
                 }
             }
-            SendIntent::SelfUpdate { group_id } => self.do_send_self_update(group_id).await,
+            SendIntent::SelfUpdate { group_id } => self.do_send_self_update(group_id),
             SendIntent::UpdateAppComponents { group_id, updates } => match pending_proposals {
-                PendingProposals::Consume => {
-                    self.do_send_update_app_components(group_id, updates).await
-                }
+                PendingProposals::Consume => self.do_send_update_app_components(group_id, updates),
                 PendingProposals::Keep => {
                     self.do_send_isolated_app_component_updates(group_id, updates)
-                        .await
                 }
             },
             SendIntent::ReplaceDeviceEntry {
@@ -192,71 +172,45 @@ impl<S: StorageProvider> Engine<S> {
                 slot,
                 expected,
                 entry,
-            } => {
-                self.do_send_replace_device_entry(group_id, slot, *expected, *entry)
-                    .await
-            }
+            } => self.do_send_replace_device_entry(group_id, slot, *expected, *entry),
             SendIntent::ReplaceAccountEntry {
                 group_id,
                 expected,
                 entry,
-            } => {
-                self.do_send_replace_account_entry(group_id, *expected, *entry)
-                    .await
-            }
+            } => self.do_send_replace_account_entry(group_id, *expected, *entry),
             SendIntent::UpdateGroupData {
                 group_id,
                 name,
                 description,
-            } => {
-                self.do_send_update_group_data(group_id, name, description)
-                    .await
-            }
-            SendIntent::EnableDisbanding { group_id } => {
-                self.do_enable_group_disbanding(group_id).await
-            }
+            } => self.do_send_update_group_data(group_id, name, description),
+            SendIntent::EnableDisbanding { group_id } => self.do_enable_group_disbanding(group_id),
             SendIntent::EnableAccountDevices { group_id } => {
-                self.do_enable_account_devices(group_id).await
+                self.do_enable_account_devices(group_id)
             }
             SendIntent::LinkDevice {
                 group_id,
                 key_package,
                 roster_update,
                 deliver_until,
-            } => {
-                self.do_send_link_device(group_id, key_package, roster_update, deliver_until)
-                    .await
-            }
+            } => self.do_send_link_device(group_id, key_package, roster_update, deliver_until),
             SendIntent::UnlinkDevice {
                 group_id,
                 leaf_signature_key,
                 roster_update,
-            } => {
-                self.do_send_unlink_device(group_id, leaf_signature_key, roster_update)
-                    .await
-            }
+            } => self.do_send_unlink_device(group_id, leaf_signature_key, roster_update),
             SendIntent::RecordRemovedSlot {
                 group_id,
                 roster_update,
-            } => {
-                self.do_send_record_removed_slot(group_id, roster_update)
-                    .await
-            }
+            } => self.do_send_record_removed_slot(group_id, roster_update),
             SendIntent::ImportDeviceGroupRejections {
                 group_id,
                 roster_update,
-            } => {
-                self.do_send_import_device_group_rejections(group_id, roster_update)
-                    .await
-            }
+            } => self.do_send_import_device_group_rejections(group_id, roster_update),
             SendIntent::MarkDeviceGroupMoved {
                 group_id,
                 slot,
                 expected,
-            } => {
-                self.do_send_mark_device_group_moved(group_id, slot, *expected)
-                    .await
-            }
+            } => self.do_send_mark_device_group_moved(group_id, slot, *expected),
             SendIntent::Disband { group_id } => self.do_request_disband(group_id),
         };
         if let (
@@ -276,13 +230,13 @@ impl<S: StorageProvider> Engine<S> {
             // Staging already acquired the pending publication slot. If
             // intent retention fails, the caller receives no handle with
             // which to release it, so compensate before returning.
-            Box::pin(self.do_publish_failed(*pending)).await?;
+            self.do_publish_failed(*pending)?;
             return Err(error);
         }
         result
     }
 
-    async fn do_send_member_adds(
+    fn do_send_member_adds(
         &mut self,
         group_id: GroupId,
         key_packages: Vec<cgka_traits::engine::KeyPackage>,
@@ -815,7 +769,7 @@ impl<S: StorageProvider> Engine<S> {
             .collect()
     }
 
-    async fn do_send_remove_members(
+    fn do_send_remove_members(
         &mut self,
         group_id: GroupId,
         members: Vec<MemberId>,
@@ -1055,7 +1009,7 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    async fn do_send_leave(&mut self, group_id: GroupId) -> Result<SendResult, EngineError> {
+    fn do_send_leave(&mut self, group_id: GroupId) -> Result<SendResult, EngineError> {
         let mut existing = self.load_leave_request_state(&group_id)?;
         let requested_at_ms = existing.as_ref().map_or_else(
             || self.convergence_now_ms(),
@@ -1088,8 +1042,7 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        let (msg, proposal_bytes, proposed_epoch) =
-            self.prepare_self_remove_proposal(&group_id).await?;
+        let (msg, proposal_bytes, proposed_epoch) = self.prepare_self_remove_proposal(&group_id)?;
         let request = existing.get_or_insert_with(|| LeaveRequest {
             group_id: group_id.clone(),
             requested_at_ms,
@@ -1212,7 +1165,7 @@ impl<S: StorageProvider> Engine<S> {
             .collect())
     }
 
-    pub(crate) async fn prepare_self_remove_proposal(
+    pub(crate) fn prepare_self_remove_proposal(
         &mut self,
         group_id: &GroupId,
     ) -> Result<(TransportMessage, Vec<u8>, EpochId), EngineError> {
@@ -1274,11 +1227,8 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Drive a durable leave request one step and report what it staged.
     /// A failure is logged and leaves the request for the next pass.
-    pub(crate) async fn try_auto_repropose_leave_request(
-        &mut self,
-        group_id: &GroupId,
-    ) -> LeaveRedrive {
-        match self.auto_repropose_leave_request(group_id).await {
+    pub(crate) fn try_auto_repropose_leave_request(&mut self, group_id: &GroupId) -> LeaveRedrive {
+        match self.auto_repropose_leave_request(group_id) {
             Ok(step) => step,
             Err(err) => {
                 tracing::warn!(
@@ -1292,7 +1242,7 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
-    async fn auto_repropose_leave_request(
+    fn auto_repropose_leave_request(
         &mut self,
         group_id: &GroupId,
     ) -> Result<LeaveRedrive, EngineError> {
@@ -1336,14 +1286,13 @@ impl<S: StorageProvider> Engine<S> {
         match step {
             LeaveStep::AwaitingCommit | LeaveStep::Blocked(_) => return Ok(LeaveRedrive::Idle),
             LeaveStep::StepDown => {
-                self.stage_leave_step_down(group_id).await?;
+                self.stage_leave_step_down(group_id)?;
                 return Ok(LeaveRedrive::SteppedDown);
             }
             LeaveStep::SelfRemove => {}
         }
 
-        let (msg, proposal_bytes, proposed_epoch) =
-            self.prepare_self_remove_proposal(group_id).await?;
+        let (msg, proposal_bytes, proposed_epoch) = self.prepare_self_remove_proposal(group_id)?;
         request.last_proposed_epoch = Some(proposed_epoch);
         self.record_sent_openmls_message_with_leave_request(
             &msg,
@@ -1388,7 +1337,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Stage the Commit that takes this account off the admin list for a
     /// pending leave, and hand it to the host to publish.
-    async fn stage_leave_step_down(&mut self, group_id: &GroupId) -> Result<(), EngineError> {
+    fn stage_leave_step_down(&mut self, group_id: &GroupId) -> Result<(), EngineError> {
         let self_pubkey =
             crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
         let admins = self.with_mls_group(group_id, |mls_group| {
@@ -1402,21 +1351,19 @@ impl<S: StorageProvider> Engine<S> {
             msg,
             pending,
             welcomes,
-        } = self
-            .do_send_ready_staged(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![cgka_traits::app_components::AppComponentData {
-                        component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
-                        data: crate::app_components::encode_admin_policy(&remaining)?,
-                    }],
-                },
-                0,
-                // An automatic Commit never executes another member's queued
-                // Add, Remove or roster update.
-                PendingProposals::Keep,
-            )
-            .await?
+        } = self.do_send_ready_staged(
+            SendIntent::UpdateAppComponents {
+                group_id: group_id.clone(),
+                updates: vec![cgka_traits::app_components::AppComponentData {
+                    component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    data: crate::app_components::encode_admin_policy(&remaining)?,
+                }],
+            },
+            0,
+            // An automatic Commit never executes another member's queued
+            // Add, Remove or roster update.
+            PendingProposals::Keep,
+        )?
         else {
             return Err(EngineError::Backend(
                 "leave step-down produced no commit".into(),
@@ -1430,7 +1377,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
-    async fn do_send_app_message(
+    fn do_send_app_message(
         &mut self,
         group_id: GroupId,
         payload: Vec<u8>,

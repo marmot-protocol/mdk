@@ -1286,19 +1286,16 @@ async fn drive_intents(
                 let gid = clients[idx].group_id();
                 let bus_id = clients[idx].bus_id;
                 let sender = clients[idx].member_id();
-                let res = clients[idx]
-                    .engine_mut()
-                    .send(SendIntent::AppMessage {
-                        group_id: gid.clone(),
-                        payload: cgka_conformance_simulator::client::encode_harness_app_payload(
-                            &sender,
-                            app_event_seq,
-                            payload.clone(),
-                        ),
-                        expected_epoch: None,
-                        only_to_members: None,
-                    })
-                    .await;
+                let res = clients[idx].engine_mut().send(SendIntent::AppMessage {
+                    group_id: gid.clone(),
+                    payload: cgka_conformance_simulator::client::encode_harness_app_payload(
+                        &sender,
+                        app_event_seq,
+                        payload.clone(),
+                    ),
+                    expected_epoch: None,
+                    only_to_members: None,
+                });
                 app_event_seq = app_event_seq
                     .checked_add(1)
                     .expect("app event sequence exhausted");
@@ -1925,7 +1922,6 @@ fn stored_convergence_restart_equivalence(name: String, committer_idx: usize) {
                 name: Some(name.clone()),
                 description: None,
             })
-            .await
             .expect("committer creates group-data update");
         let (commit, pending) = match res {
             SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
@@ -1936,7 +1932,6 @@ fn stored_convergence_restart_equivalence(name: String, committer_idx: usize) {
         clients[2]
             .engine_mut()
             .ingest(commit)
-            .await
             .expect("observer buffers stored convergence input");
         clients[2].freeze_convergence_pass(&group_id);
         clients[2].checkpoint_convergence(&group_id, "restart-equivalence");

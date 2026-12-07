@@ -429,7 +429,7 @@ fn tamper_ratchet_tree(valid_tree_bytes: &[u8]) -> Vec<u8> {
     tampered
 }
 
-async fn found_group_with(
+fn found_group_with(
     founder: &mut Engine<SqliteAccountStorage>,
     initial_members: Vec<&mut Engine<SqliteAccountStorage>>,
     name: &str,
@@ -437,7 +437,7 @@ async fn found_group_with(
     let mut member_kps = Vec::with_capacity(initial_members.len());
     let mut members_ref = Vec::with_capacity(initial_members.len());
     for member in initial_members {
-        member_kps.push(member.fresh_key_package().await.unwrap());
+        member_kps.push(member.fresh_key_package().unwrap());
         members_ref.push(member);
     }
     let (group_id, created) = founder
@@ -449,7 +449,6 @@ async fn found_group_with(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcomes = match created {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
@@ -467,7 +466,6 @@ async fn found_group_with(
         assert_eq!(
             member
                 .join_welcome_with_ratchet_tree(msg, unsealed, None)
-                .await
                 .unwrap(),
             group_id
         );
@@ -475,7 +473,7 @@ async fn found_group_with(
     group_id
 }
 
-async fn invite_inline(
+fn invite_inline(
     inviter: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     recipient: &MemberId,
@@ -487,7 +485,6 @@ async fn invite_inline(
             key_packages: vec![recipient_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (welcomes, pending) = match sent {
         SendResult::GroupEvolution {
@@ -495,7 +492,7 @@ async fn invite_inline(
         } => (welcomes, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    inviter.confirm_published(pending).await.unwrap();
+    inviter.confirm_published(pending).unwrap();
     assert_eq!(welcomes.len(), 1);
     let welcome_bytes = welcomes[0].payload.ciphertext.clone();
     let msg = raw_welcome_message(
@@ -584,18 +581,18 @@ impl WelcomeSeals {
     }
 }
 
-#[tokio::test]
-async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound() {
+#[test]
+fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound() {
     let (mut alice, alice_storage) = build_client(b"alice-supplied-join");
     let (mut carol, _) = build_client(b"carol-supplied-join");
-    let gid = found_group_with(&mut alice, vec![&mut carol], "supplied-tree-chat").await;
+    let gid = found_group_with(&mut alice, vec![&mut carol], "supplied-tree-chat");
 
     let alice_id = alice.self_id().clone();
 
     // Path 1: direct join via `join_welcome_with_ratchet_tree`.
     let (mut bob_direct, bob_direct_storage) = build_client(b"bob-direct-join");
     let bob_direct_id = bob_direct.self_id().clone();
-    let bob_direct_kp = bob_direct.fresh_key_package().await.unwrap();
+    let bob_direct_kp = bob_direct.fresh_key_package().unwrap();
     let add_direct = commit_treeless_add(
         &alice,
         &alice_storage,
@@ -604,7 +601,7 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
         Some(&[&alice_id, &bob_direct_id]),
     );
     assert!(matches!(
-        carol.ingest(add_direct.commit_msg).await.unwrap(),
+        carol.ingest(add_direct.commit_msg).unwrap(),
         IngestOutcome::Buffered { .. } | IngestOutcome::Processed
     ));
     carol
@@ -622,7 +619,6 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
                 raw_unseal(&direct_msg),
                 Some(&add_direct.ratchet_tree_bytes),
             )
-            .await
             .unwrap(),
         gid
     );
@@ -640,13 +636,11 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
         bob_direct_id.clone(),
     );
     assert!(matches!(
-        bob_direct
-            .join_welcome_with_ratchet_tree(
-                direct_dup.clone(),
-                raw_unseal(&direct_dup),
-                Some(&add_direct.ratchet_tree_bytes),
-            )
-            .await,
+        bob_direct.join_welcome_with_ratchet_tree(
+            direct_dup.clone(),
+            raw_unseal(&direct_dup),
+            Some(&add_direct.ratchet_tree_bytes),
+        ),
         Err(EngineError::WelcomeAlreadyProcessed)
     ));
     let direct_ingest_dup = raw_welcome_message(
@@ -665,7 +659,6 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
                 Ok(raw_unseal(&direct_ingest_dup)),
                 Some(&add_direct.ratchet_tree_bytes),
             )
-            .await
             .unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::Duplicate
@@ -680,13 +673,12 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     let SendResult::ApplicationMessage { msg: ping_msg, .. } = sent else {
         panic!("expected ApplicationMessage");
     };
     assert_eq!(
-        bob_direct.ingest(ping_msg).await.unwrap(),
+        bob_direct.ingest(ping_msg).unwrap(),
         IngestOutcome::Processed
     );
     assert!(bob_direct.drain_events().into_iter().any(|ev| matches!(
@@ -696,26 +688,25 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
 
     // Bob's subsequent outbound invite still carries inline `ratchet_tree` (Dave joins with `None`).
     let (mut dave, _) = build_client(b"dave-inline-check");
-    let dave_kp = dave.fresh_key_package().await.unwrap();
+    let dave_kp = dave.fresh_key_package().unwrap();
     let dave_id = dave.self_id().clone();
-    let (dave_welcome_msg, _) = invite_inline(&mut bob_direct, &gid, &dave_id, dave_kp).await;
+    let (dave_welcome_msg, _) = invite_inline(&mut bob_direct, &gid, &dave_id, dave_kp);
     assert_eq!(
         dave.join_welcome_with_ratchet_tree(
             dave_welcome_msg.clone(),
             raw_unseal(&dave_welcome_msg),
             None,
         )
-        .await
         .unwrap(),
         gid
     );
 
     // Path 2: `ingest_unsealed_with_ratchet_tree`.
     let (mut alice2, alice2_storage) = build_client(b"alice2-ingest");
-    let gid2 = found_group_with(&mut alice2, vec![], "ingest-path-chat").await;
+    let gid2 = found_group_with(&mut alice2, vec![], "ingest-path-chat");
     let (mut bob_ingest, bob_ingest_storage) = build_client(b"bob-ingest-join");
     let bob_ingest_id = bob_ingest.self_id().clone();
-    let bob_ingest_kp = bob_ingest.fresh_key_package().await.unwrap();
+    let bob_ingest_kp = bob_ingest.fresh_key_package().unwrap();
     let add_ingest =
         commit_treeless_add(&alice2, &alice2_storage, &gid2, bob_ingest_kp.bytes(), None);
     let ingest_msg = raw_welcome_message(
@@ -730,7 +721,6 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
                 Ok(raw_unseal(&ingest_msg)),
                 Some(&add_ingest.ratchet_tree_bytes),
             )
-            .await
             .unwrap(),
         IngestOutcome::Processed
     );
@@ -752,7 +742,6 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
                 Ok(raw_unseal(&replay_msg)),
                 Some(&add_ingest.ratchet_tree_bytes),
             )
-            .await
             .unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::Duplicate
@@ -762,7 +751,7 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
     // Path 3: `ingest_unsealed_with_ratchet_tree_and_audit_context`.
     let (mut bob_audit, bob_audit_storage) = build_client(b"bob-audit-join");
     let bob_audit_id = bob_audit.self_id().clone();
-    let bob_audit_kp = bob_audit.fresh_key_package().await.unwrap();
+    let bob_audit_kp = bob_audit.fresh_key_package().unwrap();
     let add_audit =
         commit_treeless_add(&alice2, &alice2_storage, &gid2, bob_audit_kp.bytes(), None);
     let audit_msg = raw_welcome_message(
@@ -772,7 +761,6 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
     );
     let AuditedIngest::InboxSealed(pending) = bob_audit
         .begin_ingest_with_audit_context(&audit_msg, None)
-        .await
         .unwrap()
     else {
         panic!("expected InboxSealed");
@@ -784,7 +772,6 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
                 Ok(raw_unseal(&audit_msg)),
                 Some(&add_audit.ratchet_tree_bytes),
             )
-            .await
             .unwrap(),
         IngestOutcome::Processed
     );
@@ -795,17 +782,17 @@ async fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outb
     );
 }
 
-#[tokio::test]
-async fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_package() {
+#[test]
+fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_package() {
     let (mut alice, alice_storage) = build_client(b"alice-dual-r1");
-    let gid = found_group_with(&mut alice, vec![], "dual-r1").await;
+    let gid = found_group_with(&mut alice, vec![], "dual-r1");
     let (mut bob, bob_storage) = build_client(b"bob-dual-r1");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let bob_id = bob.self_id().clone();
 
     // Ordinary inline Welcome (carries `ratchet_tree` extension).
     let (inline_msg_direct, inline_welcome_bytes) =
-        invite_inline(&mut alice, &gid, &bob_id, bob_kp).await;
+        invite_inline(&mut alice, &gid, &bob_id, bob_kp);
     let alice_tree_bytes = {
         let crypto = new_crypto();
         let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
@@ -830,8 +817,7 @@ async fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_p
             inline_msg_direct.clone(),
             raw_unseal(&inline_msg_direct),
             Some(&alice_tree_bytes),
-        )
-        .await,
+        ),
         Err(EngineError::InvalidWelcome)
     ));
     assert_refusal_marks_only_delivery_and_preserves_kp(
@@ -854,7 +840,6 @@ async fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_p
             Ok(raw_unseal(&inline_msg_ingest)),
             Some(&alice_tree_bytes),
         )
-        .await
         .unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::InvalidEncoding
@@ -876,7 +861,6 @@ async fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_p
     );
     assert_eq!(
         bob.join_welcome_with_ratchet_tree(honest_msg.clone(), raw_unseal(&honest_msg), None)
-            .await
             .unwrap(),
         gid
     );
@@ -887,13 +871,13 @@ async fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_p
     );
 }
 
-#[tokio::test]
-async fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_key_package() {
+#[test]
+fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_key_package() {
     let (mut alice, alice_storage) = build_client(b"alice-missing-r1");
-    let gid = found_group_with(&mut alice, vec![], "missing-r1").await;
+    let gid = found_group_with(&mut alice, vec![], "missing-r1");
     let (mut bob, bob_storage) = build_client(b"bob-missing-r1");
     let bob_id = bob.self_id().clone();
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let add = commit_treeless_add(&alice, &alice_storage, &gid, bob_kp.bytes(), None);
 
@@ -908,8 +892,7 @@ async fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_ke
             missing_direct.clone(),
             raw_unseal(&missing_direct),
             None
-        )
-        .await,
+        ),
         Err(EngineError::InvalidWelcome)
     ));
     assert_refusal_marks_only_delivery_and_preserves_kp(
@@ -932,7 +915,6 @@ async fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_ke
             Ok(raw_unseal(&missing_ingest)),
             None,
         )
-        .await
         .unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::InvalidEncoding
@@ -958,22 +940,21 @@ async fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_ke
             Ok(raw_unseal(&honest)),
             Some(&add.ratchet_tree_bytes),
         )
-        .await
         .unwrap(),
         IngestOutcome::Processed
     );
     assert!(bob.live_group_ids().unwrap().contains(&gid));
 }
 
-#[tokio::test]
-async fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redelivery_joins() {
+#[test]
+fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redelivery_joins() {
     let (mut alice, alice_storage) = build_client(b"alice-r3");
-    let gid = found_group_with(&mut alice, vec![], "r3-target").await;
-    let other_gid = found_group_with(&mut alice, vec![], "r3-unrelated").await;
+    let gid = found_group_with(&mut alice, vec![], "r3-target");
+    let other_gid = found_group_with(&mut alice, vec![], "r3-unrelated");
 
     let (mut bob, bob_storage) = build_client(b"bob-r3");
     let bob_id = bob.self_id().clone();
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let add = commit_treeless_add(&alice, &alice_storage, &gid, bob_kp.bytes(), None);
     let wrong_epoch_tree = commit_self_update_export_tree(&alice, &alice_storage, &gid);
@@ -1016,13 +997,11 @@ async fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redeliver
             add.welcome_bytes.clone(),
             bob_id.clone(),
         );
-        let outcome = bob
-            .join_welcome_with_ratchet_tree(
-                bad_msg.clone(),
-                raw_unseal(&bad_msg),
-                Some(bad_tree.as_slice()),
-            )
-            .await;
+        let outcome = bob.join_welcome_with_ratchet_tree(
+            bad_msg.clone(),
+            raw_unseal(&bad_msg),
+            Some(bad_tree.as_slice()),
+        );
         assert!(
             matches!(outcome, Err(EngineError::InvalidWelcome)),
             "bad tree {label:?} must refuse with InvalidWelcome, got {outcome:?}"
@@ -1048,7 +1027,6 @@ async fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redeliver
             Ok(raw_unseal(&tampered_ingest)),
             Some(&tamper_ratchet_tree(&add.ratchet_tree_bytes)),
         )
-        .await
         .unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::InvalidEncoding
@@ -1073,7 +1051,6 @@ async fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redeliver
             raw_unseal(&honest),
             Some(&add.ratchet_tree_bytes),
         )
-        .await
         .unwrap(),
         gid
     );
@@ -1084,15 +1061,15 @@ async fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redeliver
     );
 }
 
-#[tokio::test]
-async fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
+#[test]
+fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
     let (mut alice, alice_storage) = build_client(b"alice-r4-reset");
     let (mut carol, _) = build_client(b"carol-r4-reset");
     let bob_clock = FixedClock::at(1_000);
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_clock(b"bob-r4-reset", bob_storage.clone(), bob_clock.clone());
 
-    let gid = found_group_with(&mut alice, vec![&mut bob, &mut carol], "reset-group").await;
+    let gid = found_group_with(&mut alice, vec![&mut bob, &mut carol], "reset-group");
     let bob_sig_key = device_signature_key(&bob, &bob_storage);
     assert!(bob.forget_group_local(&gid).unwrap());
     assert!(bob.live_group_ids().unwrap().is_empty());
@@ -1100,7 +1077,7 @@ async fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only()
     // Remove Bob's stale leaf on Alice's side before re-adding Bob's fresh KeyPackage
     // with the same device signature key.
     let _ = commit_treeless_removal(&alice, &alice_storage, &gid, &bob_sig_key);
-    let bob_kp2 = bob.fresh_key_package().await.unwrap();
+    let bob_kp2 = bob.fresh_key_package().unwrap();
     let kp_count = bob_storage.stored_key_package_bundles().unwrap().len();
     let readd = commit_treeless_add(&alice, &alice_storage, &gid, bob_kp2.bytes(), None);
     let bob_id = bob.self_id().clone();
@@ -1117,8 +1094,7 @@ async fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only()
             no_time_msg.clone(),
             raw_unseal(&no_time_msg),
             Some(&readd.ratchet_tree_bytes),
-        )
-        .await,
+        ),
         Err(EngineError::InvalidWelcome)
     ));
     assert_refusal_marks_only_delivery_and_preserves_kp(
@@ -1142,8 +1118,7 @@ async fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only()
                 stale_msg.clone(),
                 seals.unseal(&stale_msg),
                 Some(&readd.ratchet_tree_bytes),
-            )
-            .await,
+            ),
             Err(EngineError::InvalidWelcome)
         ));
         assert_refusal_marks_only_delivery_and_preserves_kp(
@@ -1167,8 +1142,7 @@ async fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only()
             spoofed_sender_msg.clone(),
             seals.unseal(&spoofed_sender_msg),
             Some(&readd.ratchet_tree_bytes),
-        )
-        .await,
+        ),
         Err(EngineError::InvalidWelcome)
     ));
     assert_refusal_marks_only_delivery_and_preserves_kp(
@@ -1194,7 +1168,6 @@ async fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only()
             seals.unseal(&honest_msg),
             Some(&readd.ratchet_tree_bytes),
         )
-        .await
         .unwrap(),
         gid
     );
@@ -1205,8 +1178,8 @@ async fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only()
     );
 }
 
-#[tokio::test]
-async fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_refusal() {
+#[test]
+fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_refusal() {
     let (mut bob_primary, bob_primary_storage) = build_client(b"bob-account");
     let bob_sec_clock = FixedClock::at(1_000);
     let bob_sec_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -1222,8 +1195,7 @@ async fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_ref
         &mut bob_primary,
         vec![&mut bob_secondary],
         "sibling-treeless",
-    )
-    .await;
+    );
     let bob_sec_sig_key = device_signature_key(&bob_secondary, &bob_sec_storage);
     assert!(bob_secondary.forget_group_local(&gid_treeless).unwrap());
     let _ = commit_treeless_removal(
@@ -1233,7 +1205,7 @@ async fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_ref
         &bob_sec_sig_key,
     );
 
-    let gid_inline = found_group_with(&mut bob_primary, vec![], "sibling-inline").await;
+    let gid_inline = found_group_with(&mut bob_primary, vec![], "sibling-inline");
 
     // Issue one single-use non-last-resort private KeyPackage on `bob_secondary`.
     assert_eq!(
@@ -1272,8 +1244,7 @@ async fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_ref
         &bob_sec_id,
         cgka_traits::engine::KeyPackage::new(private_kp_record.key_package.clone())
             .with_protocol_profile(ProtocolProfile::Current),
-    )
-    .await;
+    );
     let wrong_tree =
         commit_self_update_export_tree(&bob_primary, &bob_primary_storage, &gid_inline);
 
@@ -1328,7 +1299,6 @@ async fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_ref
         let carrier_id = MessageId::new(tag.as_bytes().to_vec());
         let res = bob_secondary
             .join_sibling_welcome_with_ratchet_tree(&carrier_id, sibling, created_at, tree)
-            .await
             .unwrap();
         assert_eq!(
             res,
@@ -1376,7 +1346,6 @@ async fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_ref
             Some(Timestamp(1_001)),
             Some(&add_treeless.ratchet_tree_bytes),
         )
-        .await
         .unwrap();
     assert_eq!(
         joined,
@@ -1406,13 +1375,13 @@ async fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_ref
     );
 }
 
-#[tokio::test]
-async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
+#[test]
+fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     // Part 1: Active member receives a tree-less replacement Welcome, confirms
     // with missing/wrong/valid tree via `confirm_group_rejoin_with_ratchet_tree`.
     let (mut alice, alice_storage) = build_client(b"alice-rejoin-consent");
     let (mut bob, bob_storage) = build_client(b"bob-rejoin-consent");
-    let gid = found_group_with(&mut alice, vec![&mut bob], "rejoin-consent").await;
+    let gid = found_group_with(&mut alice, vec![&mut bob], "rejoin-consent");
     let initial_epoch = bob.group_record(&gid).unwrap().epoch;
     let bob_id = bob.self_id().clone();
     let bob_sig_key = device_signature_key(&bob, &bob_storage);
@@ -1420,7 +1389,7 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     // Remove Bob without delivering the Remove commit so Bob stays active,
     // then re-add Bob via a tree-less Welcome.
     let _remove_commit = commit_treeless_removal(&alice, &alice_storage, &gid, &bob_sig_key);
-    let bob_readd_kp = bob.fresh_key_package().await.unwrap();
+    let bob_readd_kp = bob.fresh_key_package().unwrap();
     let readd = commit_treeless_add(&alice, &alice_storage, &gid, bob_readd_kp.bytes(), None);
     let wrong_tree = commit_self_update_export_tree(&alice, &alice_storage, &gid);
 
@@ -1436,7 +1405,6 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
             Ok(raw_unseal(&bad_offer)),
             Some(&wrong_tree),
         )
-        .await
         .unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::InvalidEncoding
@@ -1455,7 +1423,6 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
             Ok(raw_unseal(&missing_offer)),
             None,
         )
-        .await
         .unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::InvalidEncoding
@@ -1475,7 +1442,6 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
             Ok(raw_unseal(&valid_offer)),
             Some(&readd.ratchet_tree_bytes),
         )
-        .await
         .unwrap(),
         IngestOutcome::LocalState {
             state: LocalIngestState::RejoinConfirmationRequired
@@ -1498,8 +1464,7 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
                 &token,
                 stored_unsealed.clone(),
                 bad,
-            )
-            .await,
+            ),
             Err(EngineError::InvalidWelcome)
         ));
         assert!(bob.has_rejoin_offers().unwrap());
@@ -1515,7 +1480,6 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
             stored_unsealed,
             Some(&readd.ratchet_tree_bytes),
         )
-        .await
         .unwrap(),
         gid
     );
@@ -1531,12 +1495,12 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     // Part 2: `PreparedRejoin::apply_with_ratchet_tree` after trusted removal.
     let (mut alice2, alice2_storage) = build_client(b"alice2-retry");
     let (mut eve, eve_storage) = build_client(b"eve-retry");
-    let gid2 = found_group_with(&mut alice2, vec![&mut eve], "retry-group").await;
+    let gid2 = found_group_with(&mut alice2, vec![&mut eve], "retry-group");
     let eve_id = eve.self_id().clone();
     let eve_sig_key = device_signature_key(&eve, &eve_storage);
 
     let remove_eve = commit_treeless_removal(&alice2, &alice2_storage, &gid2, &eve_sig_key);
-    let eve_readd_kp = eve.fresh_key_package().await.unwrap();
+    let eve_readd_kp = eve.fresh_key_package().unwrap();
     let eve_readd =
         commit_treeless_add(&alice2, &alice2_storage, &gid2, eve_readd_kp.bytes(), None);
 
@@ -1552,7 +1516,6 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
             Ok(raw_unseal(&offer_msg)),
             Some(&eve_readd.ratchet_tree_bytes),
         )
-        .await
         .unwrap(),
         IngestOutcome::LocalState {
             state: LocalIngestState::RejoinConfirmationRequired
@@ -1561,7 +1524,7 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
 
     // Now the removal commit arrives -> Eve is removed and offer becomes retryable.
     assert!(matches!(
-        eve.ingest(remove_eve).await.unwrap(),
+        eve.ingest(remove_eve).unwrap(),
         IngestOutcome::Buffered { .. } | IngestOutcome::Processed
     ));
     eve.converge_stored_openmls_messages_at(&gid2, 1_000_000)
@@ -1575,7 +1538,6 @@ async fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     assert!(
         prepared
             .apply_with_ratchet_tree(Ok(prepared_unsealed), Some(&eve_readd.ratchet_tree_bytes))
-            .await
             .unwrap()
     );
     assert!(!eve.group_record(&gid2).unwrap().removed);

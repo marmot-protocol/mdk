@@ -57,14 +57,10 @@ fn link(
 /// A link's Welcome keeps its delivery deadline, staged with the Commit and
 /// once the Commit confirms, and the linker counts it as settled from then
 /// on: it is never published once the new device stopped waiting (D40).
-#[tokio::test]
-async fn a_links_welcome_keeps_its_delivery_deadline() {
-    let (mut phone, _laptop, gid) = phone_and_laptop().await;
-    let key_package = roster_device(b"alice")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+#[test]
+fn a_links_welcome_keeps_its_delivery_deadline() {
+    let (mut phone, _laptop, gid) = phone_and_laptop();
+    let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     let deadline = Timestamp(1_700_000_600);
     let mut intent = link(
         &gid,
@@ -81,7 +77,7 @@ async fn a_links_welcome_keeps_its_delivery_deadline() {
 
     let SendResult::GroupEvolution {
         welcomes, pending, ..
-    } = phone.engine.send(intent).await.unwrap()
+    } = phone.engine.send(intent).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
@@ -93,7 +89,7 @@ async fn a_links_welcome_keeps_its_delivery_deadline() {
         Some(deadline)
     );
 
-    phone.engine.confirm_published(pending).await.unwrap();
+    phone.engine.confirm_published(pending).unwrap();
     assert!(!phone.engine.sent_welcome_awaits_commit(id).unwrap());
     assert_eq!(
         phone.engine.sent_welcome_deliver_until(id).unwrap(),
@@ -113,12 +109,12 @@ async fn a_links_welcome_keeps_its_delivery_deadline() {
     );
 }
 
-#[tokio::test]
-async fn a_link_adds_the_device_and_writes_its_entry_in_one_commit() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_link_adds_the_device_and_writes_its_entry_in_one_commit() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let mut expected = roster_of(&phone, &gid);
     let mut tablet = roster_device(b"alice");
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = tablet.engine.fresh_key_package().unwrap();
     let tablet_entry = linked_entry("Tablet", &key_package);
     let intent = link(
         &gid,
@@ -133,13 +129,13 @@ async fn a_link_adds_the_device_and_writes_its_entry_in_one_commit() {
         msg,
         welcomes,
         pending,
-    } = phone.engine.send(intent).await.unwrap()
+    } = phone.engine.send(intent).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
     assert_eq!(welcomes.len(), 1, "one Welcome, for the linked device");
-    phone.engine.confirm_published(pending).await.unwrap();
+    phone.engine.confirm_published(pending).unwrap();
     let commit = route_to_group(&msg, &gid);
 
     // The Commit writes the roster, so it needs an admin and is privileged.
@@ -149,10 +145,9 @@ async fn a_link_adds_the_device_and_writes_its_entry_in_one_commit() {
         &mut [&mut laptop],
         &gid,
         CommitOrderingPriority::Privileged,
-    )
-    .await;
+    );
     expect_link_welcome(&mut tablet, &gid, &phone, &key_package);
-    assert_joins(&mut tablet, &welcomes[0], &gid, &phone).await;
+    assert_joins(&mut tablet, &welcomes[0], &gid, &phone);
 
     expected.devices.insert(slot(3), tablet_entry);
     for device in [&phone, &laptop, &tablet] {
@@ -164,22 +159,14 @@ async fn a_link_adds_the_device_and_writes_its_entry_in_one_commit() {
 /// The link Commit carries its own Add and roster update, by value, and
 /// nothing else: an Add pending in the linker's proposal store stays there,
 /// while the Commit is staged and after its publish fails.
-#[tokio::test]
-async fn a_link_leaves_pending_proposals_alone() {
-    let (mut phone, _laptop, gid) = phone_and_laptop().await;
-    let pending_kp = roster_device(b"alice")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+#[test]
+fn a_link_leaves_pending_proposals_alone() {
+    let (mut phone, _laptop, gid) = phone_and_laptop();
+    let pending_kp = roster_device(b"alice").engine.fresh_key_package().unwrap();
     store_pending_add(&phone, &gid, &pending_kp);
     assert_eq!(pending_proposals(&phone, &gid), 1);
 
-    let key_package = roster_device(b"alice")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     let intent = link(
         &gid,
         &key_package,
@@ -190,7 +177,7 @@ async fn a_link_leaves_pending_proposals_alone() {
     );
     let SendResult::GroupEvolution {
         welcomes, pending, ..
-    } = phone.engine.send(intent).await.unwrap()
+    } = phone.engine.send(intent).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
@@ -211,16 +198,16 @@ async fn a_link_leaves_pending_proposals_alone() {
     );
     assert_eq!(pending_proposals(&phone, &gid), 1);
 
-    phone.engine.publish_failed(pending).await.unwrap();
+    phone.engine.publish_failed(pending).unwrap();
     assert!(load_group(&phone, &gid).pending_commit().is_none());
     assert_eq!(pending_proposals(&phone, &gid), 1);
 }
 
-#[tokio::test]
-async fn a_refused_link_leaves_the_group_as_it_was() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_refused_link_leaves_the_group_as_it_was() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = tablet.engine.fresh_key_package().unwrap();
     let set = |n: u8, entry: DeviceEntryV1| DeviceRosterOperationV1::SetDevice(slot(n), entry);
     let epoch = phone.engine.epoch(&gid).unwrap();
     let held = roster_of(&phone, &gid);
@@ -272,24 +259,18 @@ async fn a_refused_link_leaves_the_group_as_it_was() {
     ];
     for (operations, reason) in cases {
         assert_refused(
-            phone
-                .engine
-                .send(link(&gid, &key_package, operations))
-                .await,
+            phone.engine.send(link(&gid, &key_package, operations)),
             reason,
         );
     }
 
     let before = super::send_intents::Untouched::of(&phone, &gid);
-    let malformed = phone
-        .engine
-        .send(SendIntent::LinkDevice {
-            group_id: gid.clone(),
-            key_package: key_package.clone(),
-            roster_update: vec![],
-            deliver_until: NO_WELCOME_DEADLINE,
-        })
-        .await;
+    let malformed = phone.engine.send(SendIntent::LinkDevice {
+        group_id: gid.clone(),
+        key_package: key_package.clone(),
+        roster_update: vec![],
+        deliver_until: NO_WELCOME_DEADLINE,
+    });
     assert!(
         matches!(&malformed, Err(EngineError::Serialize(message)) if message.starts_with("invalid device roster update: ")),
         "{malformed:?}"
@@ -298,34 +279,29 @@ async fn a_refused_link_leaves_the_group_as_it_was() {
 
     // The KeyPackage is this account's, and not a device already here.
     let mut bob = roster_device(b"bob");
-    let bobs = bob.engine.fresh_key_package().await.unwrap();
+    let bobs = bob.engine.fresh_key_package().unwrap();
     assert_refused(
         phone
             .engine
-            .send(link(&gid, &bobs, vec![set(3, linked_entry("Bob", &bobs))]))
-            .await,
+            .send(link(&gid, &bobs, vec![set(3, linked_entry("Bob", &bobs))])),
         "the KeyPackage to link belongs to another account",
     );
-    let laptops = laptop.engine.fresh_key_package().await.unwrap();
+    let laptops = laptop.engine.fresh_key_package().unwrap();
     assert_refused(
-        phone
-            .engine
-            .send(link(
-                &gid,
-                &laptops,
-                vec![set(3, linked_entry("Laptop", &laptops))],
-            ))
-            .await,
+        phone.engine.send(link(
+            &gid,
+            &laptops,
+            vec![set(3, linked_entry("Laptop", &laptops))],
+        )),
         "the device to link is already in the device group",
     );
 
     // It advertises everything the device group requires.
     let mut old = device(b"alice", true);
-    let olds = old.engine.fresh_key_package().await.unwrap();
+    let olds = old.engine.fresh_key_package().unwrap();
     let refused = phone
         .engine
-        .send(link(&gid, &olds, vec![set(3, linked_entry("Old", &olds))]))
-        .await;
+        .send(link(&gid, &olds, vec![set(3, linked_entry("Old", &olds))]));
     assert!(
         matches!(
             refused,
@@ -346,48 +322,39 @@ async fn a_refused_link_leaves_the_group_as_it_was() {
             vec![set(3, linked_entry("Tablet", &key_package))],
         ),
         &gid,
-    )
-    .await;
+    );
 }
 
 /// A link, and a removed slot's lone record (mdk#2761), each need a group
 /// that requires the roster.
-#[tokio::test]
-async fn a_link_needs_a_device_group() {
+#[test]
+fn a_link_needs_a_device_group() {
     let mut alice = roster_device(b"alice");
     let mut bob = roster_device(b"bob");
     let (gid, _) = create(
         &mut alice,
-        vec![bob.engine.fresh_key_package().await.unwrap()],
+        vec![bob.engine.fresh_key_package().unwrap()],
         vec![],
     )
-    .await
     .unwrap();
     let mut tablet = roster_device(b"alice");
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
-    let refused = alice
-        .engine
-        .send(link(
-            &gid,
-            &key_package,
-            vec![DeviceRosterOperationV1::SetDevice(
-                slot(3),
-                linked_entry("Tablet", &key_package),
-            )],
-        ))
-        .await;
+    let key_package = tablet.engine.fresh_key_package().unwrap();
+    let refused = alice.engine.send(link(
+        &gid,
+        &key_package,
+        vec![DeviceRosterOperationV1::SetDevice(
+            slot(3),
+            linked_entry("Tablet", &key_package),
+        )],
+    ));
     let refused_record = alice
         .engine
-        .send(record_removed_slot(&gid, vec![removed_slot(3, None)]))
-        .await;
-    let refused_unlink = alice
-        .engine
-        .send(unlink(
-            &gid,
-            vec![0x44; 32],
-            vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
-        ))
-        .await;
+        .send(record_removed_slot(&gid, vec![removed_slot(3, None)]));
+    let refused_unlink = alice.engine.send(unlink(
+        &gid,
+        vec![0x44; 32],
+        vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
+    ));
     for refused in [refused, refused_record, refused_unlink] {
         assert!(
             matches!(
@@ -402,27 +369,27 @@ async fn a_link_needs_a_device_group() {
 
 /// A device joins the device group only through a link, never by an Invite
 /// or a same-account Add, whose Commit would write no roster entry.
-#[tokio::test]
-async fn a_device_joins_the_device_group_only_through_a_link() {
-    let (mut phone, _laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_device_joins_the_device_group_only_through_a_link() {
+    let (mut phone, _laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
     let epoch = phone.engine.epoch(&gid).unwrap();
     for intent in [
         SendIntent::Invite {
             group_id: gid.clone(),
-            key_packages: vec![tablet.engine.fresh_key_package().await.unwrap()],
+            key_packages: vec![tablet.engine.fresh_key_package().unwrap()],
             initial_admins: vec![],
         },
         SendIntent::AddOwnAccountDevices {
             group_id: gid.clone(),
             siblings: vec![SiblingKeyPackage {
                 slot: slot(3),
-                key_package: tablet.engine.fresh_key_package().await.unwrap(),
+                key_package: tablet.engine.fresh_key_package().unwrap(),
             }],
             forwarded: Default::default(),
         },
     ] {
-        let refused = phone.engine.send(intent).await;
+        let refused = phone.engine.send(intent);
         assert!(
             matches!(
                 &refused,
@@ -440,11 +407,11 @@ async fn a_device_joins_the_device_group_only_through_a_link() {
 /// A link is never queued: while convergence input is unsettled it is refused
 /// with `LinkDeviceUnsettled` and nothing is kept. Once the group settles the
 /// same link goes out.
-#[tokio::test]
-async fn a_link_is_refused_not_queued_while_convergence_is_unsettled() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_link_is_refused_not_queued_while_convergence_is_unsettled() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = tablet.engine.fresh_key_package().unwrap();
     let intent = link(
         &gid,
         &key_package,
@@ -459,11 +426,10 @@ async fn a_link_is_refused_not_queued_while_convergence_is_unsettled() {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
-    buffer_unsettled(&mut phone, &update).await;
+    );
+    buffer_unsettled(&mut phone, &update);
 
-    let refused = phone.engine.send(intent.clone()).await;
+    let refused = phone.engine.send(intent.clone());
     assert!(
         matches!(&refused, Err(EngineError::LinkDeviceUnsettled { group_id }) if *group_id == gid),
         "{refused:?}"
@@ -473,24 +439,19 @@ async fn a_link_is_refused_not_queued_while_convergence_is_unsettled() {
     phone
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 1_000_000)
-        .await
         .unwrap();
-    send_commit(&mut phone, intent, &gid).await;
+    send_commit(&mut phone, intent, &gid);
     assert!(roster_of(&phone, &gid).devices.contains_key(&slot(3)));
 }
 
 /// A link or an unlink made while an intent waits in the group's queue is
 /// refused the same way, and the waiting intent is kept: neither goes ahead
 /// of an intent queued before it (mdk#2842).
-#[tokio::test]
-async fn a_link_or_unlink_behind_a_queued_intent_is_refused() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
-    let tablet = link_tablet(&mut phone, &mut laptop, &gid).await;
-    let key_package = roster_device(b"alice")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+#[test]
+fn a_link_or_unlink_behind_a_queued_intent_is_refused() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
+    let tablet = link_tablet(&mut phone, &mut laptop, &gid);
+    let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     queue(
         &phone,
         &gid,
@@ -515,7 +476,7 @@ async fn a_link_or_unlink_behind_a_queued_intent_is_refused() {
             vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
         ),
     ] {
-        let refused = phone.engine.send(intent).await;
+        let refused = phone.engine.send(intent);
         assert!(
             matches!(&refused, Err(EngineError::LinkDeviceUnsettled { group_id }) if *group_id == gid),
             "{refused:?}"
@@ -526,11 +487,11 @@ async fn a_link_or_unlink_behind_a_queued_intent_is_refused() {
 
 /// A link while this device's own Commit awaits its publish is refused the
 /// same way, and goes out once that Commit is confirmed.
-#[tokio::test]
-async fn a_link_while_a_commit_is_in_flight_is_refused_as_unsettled() {
-    let (mut phone, _laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_link_while_a_commit_is_in_flight_is_refused_as_unsettled() {
+    let (mut phone, _laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = tablet.engine.fresh_key_package().unwrap();
     let intent = link(
         &gid,
         &key_package,
@@ -544,21 +505,20 @@ async fn a_link_while_a_commit_is_in_flight_is_refused_as_unsettled() {
         .send(SendIntent::SelfUpdate {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution")
     };
 
-    let refused = phone.engine.send(intent.clone()).await;
+    let refused = phone.engine.send(intent.clone());
     assert!(
         matches!(refused, Err(EngineError::LinkDeviceUnsettled { .. })),
         "{refused:?}"
     );
     assert!(queued_intents(&phone, &gid).is_empty());
 
-    phone.engine.confirm_published(pending).await.unwrap();
-    send_commit(&mut phone, intent, &gid).await;
+    phone.engine.confirm_published(pending).unwrap();
+    send_commit(&mut phone, intent, &gid);
 }
 
 fn reject_slot(n: u8) -> DeviceRosterOperationV1 {
@@ -574,24 +534,21 @@ fn reject_slot(n: u8) -> DeviceRosterOperationV1 {
 
 /// A link is checked against the roster it would leave: a slot the roster
 /// rejects, or a roster already at its device cap, refuses it.
-#[tokio::test]
-async fn a_link_the_resulting_roster_refuses_is_refused() {
-    let (mut phone, _laptop, gid) = phone_and_laptop().await;
-    send_commit(&mut phone, roster_update(&gid, vec![reject_slot(3)]), &gid).await;
+#[test]
+fn a_link_the_resulting_roster_refuses_is_refused() {
+    let (mut phone, _laptop, gid) = phone_and_laptop();
+    send_commit(&mut phone, roster_update(&gid, vec![reject_slot(3)]), &gid);
     let mut tablet = roster_device(b"alice");
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = tablet.engine.fresh_key_package().unwrap();
     assert_refused(
-        phone
-            .engine
-            .send(link(
-                &gid,
-                &key_package,
-                vec![DeviceRosterOperationV1::SetDevice(
-                    slot(3),
-                    linked_entry("Tablet", &key_package),
-                )],
-            ))
-            .await,
+        phone.engine.send(link(
+            &gid,
+            &key_package,
+            vec![DeviceRosterOperationV1::SetDevice(
+                slot(3),
+                linked_entry("Tablet", &key_package),
+            )],
+        )),
         "invalid device roster update",
     );
 
@@ -600,20 +557,17 @@ async fn a_link_the_resulting_roster_refuses_is_refused() {
         .map(|n| (n, format!("Device {n}")))
         .collect();
     let devices: Vec<(u8, &str)> = devices.iter().map(|(n, l)| (*n, l.as_str())).collect();
-    let full = found_device_group(&mut phone, &roster(&devices), &mut []).await;
+    let full = found_device_group(&mut phone, &roster(&devices), &mut []);
     let next = MAX_LEAVES_PER_ACCOUNT as u8 + 1;
     assert_refused(
-        phone
-            .engine
-            .send(link(
-                &full,
-                &key_package,
-                vec![DeviceRosterOperationV1::SetDevice(
-                    slot(next),
-                    linked_entry("Tablet", &key_package),
-                )],
-            ))
-            .await,
+        phone.engine.send(link(
+            &full,
+            &key_package,
+            vec![DeviceRosterOperationV1::SetDevice(
+                slot(next),
+                linked_entry("Tablet", &key_package),
+            )],
+        )),
         "invalid device roster update",
     );
 }
@@ -622,29 +576,22 @@ async fn a_link_the_resulting_roster_refuses_is_refused() {
 /// the store: an intent that would is refused by the sender rule, whether it
 /// would carry one such Add or two, the proposals stay pending, and a link
 /// still goes out.
-#[tokio::test]
-async fn a_device_group_commit_takes_no_add_from_the_proposal_store() {
-    let (mut phone, _laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_device_group_commit_takes_no_add_from_the_proposal_store() {
+    let (mut phone, _laptop, gid) = phone_and_laptop();
     let epoch = phone.engine.epoch(&gid).unwrap();
     for (stored, reason) in [
         (1, "a device group's Commit carries its Add by value"),
         (2, "a device group's Commit adds at most one device"),
     ] {
-        let pending_kp = roster_device(b"alice")
-            .engine
-            .fresh_key_package()
-            .await
-            .unwrap();
+        let pending_kp = roster_device(b"alice").engine.fresh_key_package().unwrap();
         store_pending_add(&phone, &gid, &pending_kp);
         assert_eq!(pending_proposals(&phone, &gid), stored);
-        let refused = phone
-            .engine
-            .send(SendIntent::UpdateGroupData {
-                group_id: gid.clone(),
-                name: Some("Devices".into()),
-                description: None,
-            })
-            .await;
+        let refused = phone.engine.send(SendIntent::UpdateGroupData {
+            group_id: gid.clone(),
+            name: Some("Devices".into()),
+            description: None,
+        });
         assert!(
             matches!(
                 &refused,
@@ -660,11 +607,7 @@ async fn a_device_group_commit_takes_no_add_from_the_proposal_store() {
         assert_eq!(pending_proposals(&phone, &gid), stored);
     }
 
-    let key_package = roster_device(b"alice")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     send_commit(
         &mut phone,
         link(
@@ -676,22 +619,17 @@ async fn a_device_group_commit_takes_no_add_from_the_proposal_store() {
             )],
         ),
         &gid,
-    )
-    .await;
+    );
 }
 
 /// A device group's founding Welcome its session could not seal yet (its
 /// signer failed, or the process stopped first) is found by its
 /// `KeyPackageRef` and withdrawn, so a link cancelled meanwhile leaves no
 /// Welcome for maintenance to seal and send later (mdk#3498).
-#[tokio::test]
-async fn an_unsealed_founding_welcome_is_withdrawn_by_its_key_package_ref() {
+#[test]
+fn an_unsealed_founding_welcome_is_withdrawn_by_its_key_package_ref() {
     let mut first = roster_device(b"alice");
-    let laptop_key_package = roster_device(b"alice")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let laptop_key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     let founding_ref = key_package_ref(&laptop_key_package);
     let (founded, created) = create_under(
         &mut first,
@@ -699,7 +637,6 @@ async fn an_unsealed_founding_welcome_is_withdrawn_by_its_key_package_ref() {
         vec![laptop_key_package],
         &GroupId::new(vec![0x43; 16]),
     )
-    .await
     .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
@@ -726,14 +663,10 @@ async fn an_unsealed_founding_welcome_is_withdrawn_by_its_key_package_ref() {
 /// still finds it by that KeyPackage (D40). A KeyPackage no relay published
 /// has one too. A link retried after its commit rolled back finds both of
 /// its Welcomes.
-#[tokio::test]
-async fn a_welcome_is_found_by_its_key_package_ref() {
+#[test]
+fn a_welcome_is_found_by_its_key_package_ref() {
     let mut first = roster_device(b"alice");
-    let laptop_key_package = roster_device(b"alice")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let laptop_key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     assert!(laptop_key_package.source.is_none());
     let founding_ref = key_package_ref(&laptop_key_package);
     let (founded, created) = create_under(
@@ -742,7 +675,6 @@ async fn a_welcome_is_found_by_its_key_package_ref() {
         vec![laptop_key_package],
         &GroupId::new(vec![0x42; 16]),
     )
-    .await
     .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
@@ -756,12 +688,8 @@ async fn a_welcome_is_found_by_its_key_package_ref() {
         vec![welcomes[0].id.clone()]
     );
 
-    let (mut phone, _laptop, gid) = phone_and_laptop().await;
-    let key_package = roster_device(b"alice")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let (mut phone, _laptop, gid) = phone_and_laptop();
+    let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     let link_ref = key_package_ref(&key_package);
     let intent = link(
         &gid,
@@ -777,10 +705,10 @@ async fn a_welcome_is_found_by_its_key_package_ref() {
             .sent_welcomes_for_key_package(&gid, &link_ref)
             .unwrap()
     };
-    let attempt = async |phone: &mut Device, carrier_id: MessageId| {
+    let attempt = |phone: &mut Device, carrier_id: MessageId| {
         let SendResult::GroupEvolution {
             welcomes, pending, ..
-        } = phone.engine.send(intent.clone()).await.unwrap()
+        } = phone.engine.send(intent.clone()).unwrap()
         else {
             panic!("expected GroupEvolution")
         };
@@ -798,13 +726,13 @@ async fn a_welcome_is_found_by_its_key_package_ref() {
             .unwrap();
         (carrier_id, pending)
     };
-    let (rolled_back, pending) = attempt(&mut phone, hash_id(b"rolled-back link")).await;
+    let (rolled_back, pending) = attempt(&mut phone, hash_id(b"rolled-back link"));
     assert_eq!(found(&phone), vec![rolled_back.clone()], "staged");
-    phone.engine.publish_failed(pending).await.unwrap();
-    let (welcome, pending) = attempt(&mut phone, hash_id(b"confirmed link")).await;
+    phone.engine.publish_failed(pending).unwrap();
+    let (welcome, pending) = attempt(&mut phone, hash_id(b"confirmed link"));
     let both = vec![rolled_back, welcome.clone()];
     assert_eq!(found(&phone), both, "retried");
-    phone.engine.confirm_published(pending).await.unwrap();
+    phone.engine.confirm_published(pending).unwrap();
     assert_eq!(found(&phone), both, "owed");
     phone.engine.withdraw_sent_welcome(&welcome).unwrap();
     assert_eq!(found(&phone), both, "withdrawn");
@@ -830,22 +758,22 @@ fn unlink(
 }
 
 /// Link a tablet into the phone and laptop's device group, and let it join.
-async fn link_tablet(phone: &mut Device, laptop: &mut Device, gid: &GroupId) -> Device {
+fn link_tablet(phone: &mut Device, laptop: &mut Device, gid: &GroupId) -> Device {
     let mut tablet = roster_device(b"alice");
-    let welcome = link_welcome(phone, laptop, &mut tablet, gid).await;
-    assert_joins(&mut tablet, &welcome, gid, phone).await;
+    let welcome = link_welcome(phone, laptop, &mut tablet, gid);
+    assert_joins(&mut tablet, &welcome, gid, phone);
     tablet
 }
 
 /// Link `tablet` at slot 3 by a fresh KeyPackage, the laptop accepting the
 /// Commit, and return the Welcome the tablet now waits for.
-async fn link_welcome(
+fn link_welcome(
     phone: &mut Device,
     laptop: &mut Device,
     tablet: &mut Device,
     gid: &GroupId,
 ) -> TransportMessage {
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = tablet.engine.fresh_key_package().unwrap();
     let intent = link(
         gid,
         &key_package,
@@ -858,13 +786,13 @@ async fn link_welcome(
         msg,
         welcomes,
         pending,
-    } = phone.engine.send(intent).await.unwrap()
+    } = phone.engine.send(intent).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
-    phone.engine.confirm_published(pending).await.unwrap();
-    assert_accepted(laptop, &route_to_group(&msg, gid), gid).await;
+    phone.engine.confirm_published(pending).unwrap();
+    assert_accepted(laptop, &route_to_group(&msg, gid), gid);
     expect_link_welcome(tablet, gid, phone, &key_package);
     welcomes.into_iter().next().expect("one Welcome")
 }
@@ -872,12 +800,12 @@ async fn link_welcome(
 /// A device an unlink removed forgets its copy of the device group (D40), so
 /// the next link's Welcome into that group joins as a first join, though no
 /// clock says it was made after the forget.
-#[tokio::test]
-async fn a_device_that_forgot_its_device_group_joins_it_through_the_next_link() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_device_that_forgot_its_device_group_joins_it_through_the_next_link() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
-    let installed = link_welcome(&mut phone, &mut laptop, &mut tablet, &gid).await;
-    assert_joins(&mut tablet, &installed, &gid, &phone).await;
+    let installed = link_welcome(&mut phone, &mut laptop, &mut tablet, &gid);
+    assert_joins(&mut tablet, &installed, &gid, &phone);
     let removal = send_commit(
         &mut phone,
         unlink(
@@ -886,27 +814,26 @@ async fn a_device_that_forgot_its_device_group_joins_it_through_the_next_link() 
             vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
         ),
         &gid,
-    )
-    .await;
-    assert_accepted(&mut laptop, &removal, &gid).await;
-    assert_accepted(&mut tablet, &removal, &gid).await;
+    );
+    assert_accepted(&mut laptop, &removal, &gid);
+    assert_accepted(&mut tablet, &removal, &gid);
     assert!(tablet.engine.forget_group_local(&gid).unwrap());
 
     assert!(tablet.engine.group_record(&gid).is_err());
 
-    let next = link_welcome(&mut phone, &mut laptop, &mut tablet, &gid).await;
-    assert_joins(&mut tablet, &next, &gid, &phone).await;
+    let next = link_welcome(&mut phone, &mut laptop, &mut tablet, &gid);
+    assert_joins(&mut tablet, &next, &gid, &phone);
     assert!(!tablet.engine.group_record(&gid).unwrap().removed);
 }
 
 /// The unlink removes the device's leaf and writes its roster entry away in
 /// one privileged Commit, with no Welcome. Every member accepts it, and the
 /// removed device sees itself removed.
-#[tokio::test]
-async fn an_unlink_removes_the_device_and_its_entry_in_one_commit() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn an_unlink_removes_the_device_and_its_entry_in_one_commit() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let expected = roster_of(&phone, &gid);
-    let mut tablet = link_tablet(&mut phone, &mut laptop, &gid).await;
+    let mut tablet = link_tablet(&mut phone, &mut laptop, &gid);
     let intent = unlink(
         &gid,
         signature_key(&tablet, &gid),
@@ -917,12 +844,12 @@ async fn an_unlink_removes_the_device_and_its_entry_in_one_commit() {
         msg,
         welcomes,
         pending,
-    } = phone.engine.send(intent).await.unwrap()
+    } = phone.engine.send(intent).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
     assert!(welcomes.is_empty());
-    phone.engine.confirm_published(pending).await.unwrap();
+    phone.engine.confirm_published(pending).unwrap();
     let commit = route_to_group(&msg, &gid);
     assert_priorities(
         &phone,
@@ -930,9 +857,8 @@ async fn an_unlink_removes_the_device_and_its_entry_in_one_commit() {
         &mut [&mut laptop],
         &gid,
         CommitOrderingPriority::Privileged,
-    )
-    .await;
-    assert_accepted(&mut tablet, &commit, &gid).await;
+    );
+    assert_accepted(&mut tablet, &commit, &gid);
     assert!(tablet.engine.group_record(&gid).unwrap().removed);
 
     for device in [&phone, &laptop] {
@@ -944,11 +870,11 @@ async fn an_unlink_removes_the_device_and_its_entry_in_one_commit() {
 /// The engine reads its own tree for the leaf: when the linked device's leaf
 /// is already gone (here an earlier Commit removed only the leaf), the
 /// unlink still removes its roster entry, in a Commit that removes no leaf.
-#[tokio::test]
-async fn an_unlink_whose_leaf_is_gone_removes_only_the_entry() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn an_unlink_whose_leaf_is_gone_removes_only_the_entry() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let expected = roster_of(&phone, &gid);
-    let tablet = link_tablet(&mut phone, &mut laptop, &gid).await;
+    let tablet = link_tablet(&mut phone, &mut laptop, &gid);
     let tablet_key = signature_key(&tablet, &gid);
     let leaf_only = send_commit(
         &mut phone,
@@ -957,9 +883,8 @@ async fn an_unlink_whose_leaf_is_gone_removes_only_the_entry() {
             leaf_signature_keys: vec![tablet_key.clone()],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut laptop, &leaf_only, &gid).await;
+    );
+    assert_accepted(&mut laptop, &leaf_only, &gid);
     assert_eq!(load_group(&phone, &gid).members().count(), 2);
     assert!(roster_of(&phone, &gid).devices.contains_key(&slot(3)));
 
@@ -971,9 +896,8 @@ async fn an_unlink_whose_leaf_is_gone_removes_only_the_entry() {
             vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
         ),
         &gid,
-    )
-    .await;
-    assert_accepted(&mut laptop, &commit, &gid).await;
+    );
+    assert_accepted(&mut laptop, &commit, &gid);
     for device in [&phone, &laptop] {
         assert_eq!(roster_of(device, &gid), expected);
         assert_eq!(load_group(device, &gid).members().count(), 2);
@@ -995,7 +919,7 @@ fn removed_slot(n: u8, tag_signature_key: Option<Vec<u8>>) -> DeviceRosterOperat
 /// Commit `tablet`'s self-update in the device group, so its leaf is no
 /// longer the one its link's Add built from its KeyPackage, and have the
 /// phone and laptop apply it.
-async fn commit_tablet_update(
+fn commit_tablet_update(
     tablet: &mut Device,
     phone: &mut Device,
     laptop: &mut Device,
@@ -1007,20 +931,19 @@ async fn commit_tablet_update(
             group_id: gid.clone(),
         },
         gid,
-    )
-    .await;
-    assert_accepted(phone, &update, gid).await;
-    assert_accepted(laptop, &update, gid).await;
+    );
+    assert_accepted(phone, &update, gid);
+    assert_accepted(laptop, &update, gid);
 }
 
 /// Removing a linked device (3.6b) is the unlink's Commit, whose update also
 /// records the slot as `removed` with the tag signature key its entry had.
 /// Every member accepts it, and the removed device sees itself removed.
-#[tokio::test]
-async fn a_removal_records_the_slot_as_removed_in_the_same_commit() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
-    let mut tablet = link_tablet(&mut phone, &mut laptop, &gid).await;
-    commit_tablet_update(&mut tablet, &mut phone, &mut laptop, &gid).await;
+#[test]
+fn a_removal_records_the_slot_as_removed_in_the_same_commit() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
+    let mut tablet = link_tablet(&mut phone, &mut laptop, &gid);
+    commit_tablet_update(&mut tablet, &mut phone, &mut laptop, &gid);
     // The tablet's Add bound its leaf's key to its entry.
     let tag_key = signature_key(&tablet, &gid);
     let mut expected = roster_of(&phone, &gid);
@@ -1036,10 +959,9 @@ async fn a_removal_records_the_slot_as_removed_in_the_same_commit() {
             ],
         ),
         &gid,
-    )
-    .await;
-    assert_accepted(&mut laptop, &commit, &gid).await;
-    assert_accepted(&mut tablet, &commit, &gid).await;
+    );
+    assert_accepted(&mut laptop, &commit, &gid);
+    assert_accepted(&mut tablet, &commit, &gid);
     assert!(tablet.engine.group_record(&gid).unwrap().removed);
 
     expected.devices.remove(&slot(3));
@@ -1060,8 +982,8 @@ async fn a_removal_records_the_slot_as_removed_in_the_same_commit() {
 /// The founder's leaf is the one OpenMLS built from a KeyPackage until it
 /// commits with a path, yet its link is made from creation. Removing it is
 /// an ordinary removal: the record keeps its key and its leaf goes.
-#[tokio::test]
-async fn the_founders_removal_records_its_slot_as_removed() {
+#[test]
+fn the_founders_removal_records_its_slot_as_removed() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     super::device_tag::hold_slot(&phone, slot(1));
@@ -1069,8 +991,7 @@ async fn the_founders_removal_records_its_slot_as_removed() {
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     let phone_key = signature_key(&phone, &gid);
     let founded = roster_of(&laptop, &gid);
     assert_eq!(
@@ -1089,9 +1010,8 @@ async fn the_founders_removal_records_its_slot_as_removed() {
             ],
         ),
         &gid,
-    )
-    .await;
-    assert_accepted(&mut phone, &commit, &gid).await;
+    );
+    assert_accepted(&mut phone, &commit, &gid);
 
     assert!(phone.engine.group_record(&gid).unwrap().removed);
     let roster = roster_of(&laptop, &gid);
@@ -1108,25 +1028,22 @@ async fn the_founders_removal_records_its_slot_as_removed() {
 /// the one its Add built from its KeyPackage. The unlink is refused with
 /// nothing staged, and undoing the link, which removes the leaf with the
 /// entry and records nothing, still goes ahead.
-#[tokio::test]
-async fn a_pending_links_leaf_is_never_recorded_as_removed() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
-    let tablet = link_tablet(&mut phone, &mut laptop, &gid).await;
+#[test]
+fn a_pending_links_leaf_is_never_recorded_as_removed() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
+    let tablet = link_tablet(&mut phone, &mut laptop, &gid);
     let tablet_key = signature_key(&tablet, &gid);
     let before = super::send_intents::Untouched::of(&phone, &gid);
 
     assert_refused(
-        phone
-            .engine
-            .send(unlink(
-                &gid,
-                tablet_key.clone(),
-                vec![
-                    DeviceRosterOperationV1::RemoveDevice(slot(3)),
-                    removed_slot(3, Some(tablet_key.clone())),
-                ],
-            ))
-            .await,
+        phone.engine.send(unlink(
+            &gid,
+            tablet_key.clone(),
+            vec![
+                DeviceRosterOperationV1::RemoveDevice(slot(3)),
+                removed_slot(3, Some(tablet_key.clone())),
+            ],
+        )),
         "the removed leaf is still its link's KeyPackage leaf",
     );
     assert_eq!(super::send_intents::Untouched::of(&phone, &gid), before);
@@ -1139,9 +1056,8 @@ async fn a_pending_links_leaf_is_never_recorded_as_removed() {
             vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
         ),
         &gid,
-    )
-    .await;
-    assert_accepted(&mut laptop, &undo, &gid).await;
+    );
+    assert_accepted(&mut laptop, &undo, &gid);
     for device in [&phone, &laptop] {
         let roster = roster_of(device, &gid);
         assert!(!roster.devices.contains_key(&slot(3)));
@@ -1153,23 +1069,20 @@ async fn a_pending_links_leaf_is_never_recorded_as_removed() {
 /// An unlink names one other leaf of the account and removes exactly one
 /// listed device entry, optionally recording that slot as `removed` with the
 /// entry's tag signature key; anything else is refused with nothing staged.
-#[tokio::test]
-async fn a_refused_unlink_leaves_the_group_as_it_was() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
-    let tablet = link_tablet(&mut phone, &mut laptop, &gid).await;
+#[test]
+fn a_refused_unlink_leaves_the_group_as_it_was() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
+    let tablet = link_tablet(&mut phone, &mut laptop, &gid);
     let tablet_key = signature_key(&tablet, &gid);
     let remove = |n: u8| DeviceRosterOperationV1::RemoveDevice(slot(n));
     let epoch = phone.engine.epoch(&gid).unwrap();
     let held = roster_of(&phone, &gid);
     let before = super::send_intents::Untouched::of(&phone, &gid);
-    let malformed = phone
-        .engine
-        .send(SendIntent::UnlinkDevice {
-            group_id: gid.clone(),
-            leaf_signature_key: tablet_key.clone(),
-            roster_update: vec![],
-        })
-        .await;
+    let malformed = phone.engine.send(SendIntent::UnlinkDevice {
+        group_id: gid.clone(),
+        leaf_signature_key: tablet_key.clone(),
+        roster_update: vec![],
+    });
     assert!(
         matches!(&malformed, Err(EngineError::Serialize(message)) if message.starts_with("invalid device roster update: ")),
         "{malformed:?}"
@@ -1235,7 +1148,7 @@ async fn a_refused_unlink_leaves_the_group_as_it_was() {
         ),
     ];
     for (intent, reason) in cases {
-        assert_refused(phone.engine.send(intent).await, reason);
+        assert_refused(phone.engine.send(intent), reason);
     }
     assert_eq!(phone.engine.epoch(&gid).unwrap(), epoch);
     assert_eq!(roster_of(&phone, &gid), held);
@@ -1245,10 +1158,10 @@ async fn a_refused_unlink_leaves_the_group_as_it_was() {
 
 /// Like a link, an unlink while the device group is unsettled is refused,
 /// not queued, and goes out once the group settles.
-#[tokio::test]
-async fn an_unlink_is_refused_not_queued_while_a_commit_is_in_flight() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
-    let tablet = link_tablet(&mut phone, &mut laptop, &gid).await;
+#[test]
+fn an_unlink_is_refused_not_queued_while_a_commit_is_in_flight() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
+    let tablet = link_tablet(&mut phone, &mut laptop, &gid);
     let intent = unlink(
         &gid,
         signature_key(&tablet, &gid),
@@ -1259,21 +1172,20 @@ async fn an_unlink_is_refused_not_queued_while_a_commit_is_in_flight() {
         .send(SendIntent::SelfUpdate {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution")
     };
 
-    let refused = phone.engine.send(intent.clone()).await;
+    let refused = phone.engine.send(intent.clone());
     assert!(
         matches!(&refused, Err(EngineError::LinkDeviceUnsettled { group_id }) if *group_id == gid),
         "{refused:?}"
     );
     assert!(queued_intents(&phone, &gid).is_empty());
 
-    phone.engine.confirm_published(pending).await.unwrap();
-    send_commit(&mut phone, intent, &gid).await;
+    phone.engine.confirm_published(pending).unwrap();
+    send_commit(&mut phone, intent, &gid);
     assert!(!roster_of(&phone, &gid).devices.contains_key(&slot(3)));
 }
 
@@ -1290,11 +1202,11 @@ fn record_removed_slot(gid: &GroupId, operations: Vec<DeviceRosterOperationV1>) 
 /// key. Anything else is refused with nothing staged.
 /// Like an unlink, it is refused, not queued, while this device's Commit is
 /// in flight or convergence input is unsettled, so no drain makes it later.
-#[tokio::test]
-async fn a_lone_removed_record_is_checked_and_never_queued() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
-    let commit = send_commit(&mut phone, roster_update(&gid, vec![reject_slot(5)]), &gid).await;
-    assert_accepted(&mut laptop, &commit, &gid).await;
+#[test]
+fn a_lone_removed_record_is_checked_and_never_queued() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
+    let commit = send_commit(&mut phone, roster_update(&gid, vec![reject_slot(5)]), &gid);
+    assert_accepted(&mut laptop, &commit, &gid);
     let epoch = phone.engine.epoch(&gid).unwrap();
     let held = roster_of(&phone, &gid);
 
@@ -1326,10 +1238,7 @@ async fn a_lone_removed_record_is_checked_and_never_queued() {
     ];
     for (operations, reason) in cases {
         assert_refused(
-            phone
-                .engine
-                .send(record_removed_slot(&gid, operations))
-                .await,
+            phone.engine.send(record_removed_slot(&gid, operations)),
             reason,
         );
     }
@@ -1347,22 +1256,20 @@ async fn a_lone_removed_record_is_checked_and_never_queued() {
     let self_update = || SendIntent::SelfUpdate {
         group_id: gid.clone(),
     };
-    let SendResult::GroupEvolution { msg, pending, .. } =
-        phone.engine.send(self_update()).await.unwrap()
+    let SendResult::GroupEvolution { msg, pending, .. } = phone.engine.send(self_update()).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
-    assert_unsettled(phone.engine.send(intent.clone()).await, &phone);
-    phone.engine.confirm_published(pending).await.unwrap();
-    assert_accepted(&mut laptop, &route_to_group(&msg, &gid), &gid).await;
+    assert_unsettled(phone.engine.send(intent.clone()), &phone);
+    phone.engine.confirm_published(pending).unwrap();
+    assert_accepted(&mut laptop, &route_to_group(&msg, &gid), &gid);
 
-    let update = send_commit(&mut laptop, self_update(), &gid).await;
-    buffer_unsettled(&mut phone, &update).await;
-    assert_unsettled(phone.engine.send(intent.clone()).await, &phone);
+    let update = send_commit(&mut laptop, self_update(), &gid);
+    buffer_unsettled(&mut phone, &update);
+    assert_unsettled(phone.engine.send(intent.clone()), &phone);
     phone
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 1_000_000)
-        .await
         .unwrap();
     assert!(
         !roster_of(&phone, &gid)
@@ -1370,8 +1277,8 @@ async fn a_lone_removed_record_is_checked_and_never_queued() {
             .contains_key(&slot(3))
     );
 
-    let commit = send_commit(&mut phone, intent, &gid).await;
-    assert_accepted(&mut laptop, &commit, &gid).await;
+    let commit = send_commit(&mut phone, intent, &gid);
+    assert_accepted(&mut laptop, &commit, &gid);
     for device in [&phone, &laptop] {
         assert_eq!(
             roster_of(device, &gid).rejected_slots[&slot(3)],
@@ -1388,9 +1295,9 @@ async fn a_lone_removed_record_is_checked_and_never_queued() {
 /// (marmot#520): the destination cannot check a key from another group. One
 /// that keeps a key is refused with nothing staged; one without goes in as
 /// it is.
-#[tokio::test]
-async fn a_carried_rejection_keeps_no_key() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_carried_rejection_keeps_no_key() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let rejected_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1409,13 +1316,13 @@ async fn a_carried_rejection_keeps_no_key() {
     };
     let epoch = phone.engine.epoch(&gid).unwrap();
     assert_refused(
-        phone.engine.send(carried(Some(vec![0x44; 32]))).await,
+        phone.engine.send(carried(Some(vec![0x44; 32]))),
         "carried rejection keeps a tag signature key",
     );
     assert_eq!(phone.engine.epoch(&gid).unwrap(), epoch);
 
-    let commit = send_commit(&mut phone, carried(None), &gid).await;
-    assert_accepted(&mut laptop, &commit, &gid).await;
+    let commit = send_commit(&mut phone, carried(None), &gid);
+    assert_accepted(&mut laptop, &commit, &gid);
     assert_eq!(
         roster_of(&laptop, &gid).rejected_slots[&slot(3)],
         record(None)
@@ -1425,18 +1332,18 @@ async fn a_carried_rejection_keeps_no_key() {
 /// A lone record that loses branch selection is not made again by the
 /// engine, even when the winning branch left the roster as it was: only its
 /// caller decides whether to send it again (mdk#2761).
-#[tokio::test]
-async fn a_lone_removed_record_a_lost_fork_drops_is_not_reissued() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_lone_removed_record_a_lost_fork_drops_is_not_reissued() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let record = record_removed_slot(&gid, vec![removed_slot(3, None)]);
-    send_commit(&mut phone, record, &gid).await;
+    send_commit(&mut phone, record, &gid);
     // The laptop's branch is longer, so it wins.
     let mut rivals = Vec::new();
     for _ in 0..2 {
         let intent = SendIntent::SelfUpdate {
             group_id: gid.clone(),
         };
-        rivals.push(send_commit(&mut laptop, intent, &gid).await);
+        rivals.push(send_commit(&mut laptop, intent, &gid));
     }
     for rival in rivals {
         phone
@@ -1467,7 +1374,6 @@ async fn a_lone_removed_record_a_lost_fork_drops_is_not_reissued() {
     phone
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 2_000_000)
-        .await
         .unwrap();
     assert!(
         !roster_of(&phone, &gid)

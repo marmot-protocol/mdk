@@ -5,7 +5,7 @@ between engine, peeler, transport adapter, storage, and caller imports from here
 
 ## What lives in here
 
-- `CgkaEngine` — the engine trait the rest of the system depends on.
+- `CgkaEngine` — the synchronous engine trait; calls return directly without an async runtime.
 - `TransportPeeler` — synchronous group-message crypto boundary: `prepare_group_message`, `peel_group_message`,
   `wrap_group_message`, plus `wrap_group_message_with_metadata` (defaults to the plain wrap).
 - `InboxSealer` — async account-inbox boundary the session owns, over the account signer: `unseal`, `seal_welcome`,

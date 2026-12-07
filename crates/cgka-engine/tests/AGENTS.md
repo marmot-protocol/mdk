@@ -49,9 +49,8 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   - **Owns:** `EngineBuilder` validation and empty-engine behavior
 
 - **File:** `engine/group_creation.rs`
-  - **Owns:** Fresh KeyPackage, create, join welcome, confirm; cancelled founding creation
-    in both profiles restores independently read encrypted MLS rows before reopen/retry; a late second Welcome-write
-    failure cleans group/message/route rows in both profiles and permits same-engine retry and recipient joins; creator component admission,
+  - **Owns:** Fresh KeyPackage, create, join welcome, confirm; a late second Welcome-write failure cleans
+    group/message/route rows in both profiles and permits same-engine retry and recipient joins; creator component admission,
     exact-length and staged-source exporter assembly, and snapshot-name privacy.
     Pure exporter prefix, overlength and unknown-label policy belongs in `../src/group_context_view.rs::tests`
 
@@ -485,7 +484,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 
 - **File:** `engine/audit_log.rs`
   - **Owns:** Append-only forensic audit log wiring — recorder install, JSONL round-trip, and
-    the in-flight operation context: a send or group creation dropped mid-await leaves no context for later rows.
+    the in-flight operation context: later rows do not inherit an ended operation's context.
     `ignored_replays_record_only_their_outcome` owns the inbound row set: a duplicate or own-echo replay writes only
     its `ingest_outcome`, with the delivery's transport context, while a processed message keeps
     `transport_received` → `ingest_entry` → `ingest_outcome` (mdk#3300). The app path's single row per replay is

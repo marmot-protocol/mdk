@@ -34,8 +34,8 @@ fn build(seed: &[u8], storage: SqliteAccountStorage) -> Engine<SqliteAccountStor
 /// device's removal when a late message arrives before the settle keeps it,
 /// and the settle that the reopened pass runs writes the same members from
 /// the tombstone.
-#[tokio::test]
-async fn kill_between_a_disbands_apply_and_its_settle_keeps_the_disbands_roster() {
+#[test]
+fn kill_between_a_disbands_apply_and_its_settle_keeps_the_disbands_roster() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("bob.sqlite");
     let (group, joined, late) = {
@@ -51,7 +51,7 @@ async fn kill_between_a_disbands_apply_and_its_settle_keeps_the_disbands_roster(
             .build()
             .unwrap();
         let mut bob = build(BOB, storage.clone());
-        let group = found_and_join(&mut alice, &mut bob).await;
+        let group = found_and_join(&mut alice, &mut bob);
         let joined = storage.committed_roster(&group).unwrap().unwrap();
         assert_eq!(joined.members.ids().len(), 2);
         let payload = app_payload_for(&alice, b"sent before the disband");
@@ -62,12 +62,11 @@ async fn kill_between_a_disbands_apply_and_its_settle_keeps_the_disbands_roster(
                 group_id: group.clone(),
                 payload,
             })
-            .await
             .unwrap()
         else {
             panic!("application send")
         };
-        let disband = published_disband(&mut alice, &clock, &group).await;
+        let disband = published_disband(&mut alice, &clock, &group);
         bob.buffer_openmls_convergence_message_at(&group, disband, 1_000)
             .unwrap();
         let late = route(late, &group);
@@ -119,7 +118,7 @@ async fn kill_between_a_disbands_apply_and_its_settle_keeps_the_disbands_roster(
     );
     let joined = storage.committed_roster(&group).unwrap().unwrap();
     assert!(matches!(
-        bob.ingest(late).await.unwrap(),
+        bob.ingest(late).unwrap(),
         cgka_traits::ingest::IngestOutcome::LocalState {
             state: cgka_traits::ingest::LocalIngestState::Removed
         }
@@ -145,7 +144,7 @@ async fn kill_between_a_disbands_apply_and_its_settle_keeps_the_disbands_roster(
     assert_eq!(storage.committed_roster(&group).unwrap(), Some(joined));
 }
 
-pub(super) async fn run_child(database: &Path) {
+pub(super) fn run_child(database: &Path) {
     let storage = SqliteAccountStorage::open_encrypted(database, &SqlCipherKey::raw(KEY)).unwrap();
     let group = storage.list_groups().unwrap().pop().expect("bob's group");
     let mut bob = build(BOB, storage.clone());

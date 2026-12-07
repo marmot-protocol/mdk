@@ -10,12 +10,8 @@
 //! explicit drains. They are simple to reason about in a single-threaded
 //! coordinator loop and do not force the engine to hold a broadcast channel.
 //!
-//! ### `#[async_trait]` vs. native AFIT
-//!
-//! Stable Rust's async-fn-in-traits + dyn-safety story is still unsettled.
-//! `#[async_trait]` is the pragmatic choice for 0.1.0 — it gives us
-//! `Box<dyn CgkaEngine + Send + Sync>` today and can be dropped later without
-//! breaking the contract.
+//! Engine calls are synchronous and need no async runtime. The caller handles
+//! transport I/O and account-inbox sealing separately.
 
 use crate::app_components::{
     AccountEntryV1, AppComponentData, AppComponentId, DeviceEntryV1, DeviceSlotId,
@@ -31,7 +27,6 @@ use crate::ingest::{IngestOutcome, PeeledMessage};
 use crate::transport::{EncryptedPayload, Timestamp, TransportMessage};
 use crate::transport_adapter::TransportEndpoint;
 use crate::types::{EpochId, GroupId, MemberId, MessageId};
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -1170,8 +1165,6 @@ pub struct CreateGroupRequest {
 /// The application-facing contract of the engine.
 ///
 /// Method docs describe legal state transitions and error classes.
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait CgkaEngine: Send + Sync {
     // ── Inbound ─────────────────────────────────────────────────────────────
 
@@ -1188,12 +1181,12 @@ pub trait CgkaEngine: Send + Sync {
     /// Duplicate/routing exclusions return `Ignored`, canonical local blocks
     /// return `LocalState`, and stale convergence dispositions return `Stale`;
     /// none are `Err`.
-    async fn ingest(&mut self, msg: TransportMessage) -> Result<IngestOutcome, EngineError>;
+    fn ingest(&mut self, msg: TransportMessage) -> Result<IngestOutcome, EngineError>;
 
     /// Finish ingesting an account-inbox delivery that [`Self::ingest`]
     /// returned as [`IngestOutcome::InboxSealed`]. `unsealed` is the caller's
     /// unseal result; a failed unseal gets the disposition a failed peel got.
-    async fn ingest_unsealed(
+    fn ingest_unsealed(
         &mut self,
         msg: TransportMessage,
         unsealed: Result<PeeledMessage, PeelerError>,
@@ -1264,9 +1257,9 @@ pub trait CgkaEngine: Send + Sync {
     /// under the post-repair epoch.
     ///
     /// Unresolved convergence input queues every intent kind the same way.
-    /// Foreground deferred-peel enforcement uses Tokio timers, so callers must
-    /// invoke this method inside a Tokio runtime with its time driver enabled
-    /// (for example, a runtime built with `enable_time` or `enable_all`).
+    /// Foreground deferred peels use a cooperative budget measured by the
+    /// engine's monotonic clock. A row that starts is allowed to finish even
+    /// if it runs past the deadline. No async runtime is required.
     ///
     /// [`SendIntent::Disband`] is not epoch-state gated at all: it only
     /// persists the irreversible request, so `PendingPublish`, `Merging`, and
@@ -1277,7 +1270,7 @@ pub trait CgkaEngine: Send + Sync {
     ///
     /// [`EpochState::is_resolving_local_publish`]:
     ///     crate::engine_state::EpochState::is_resolving_local_publish
-    async fn send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError>;
+    fn send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError>;
 
     /// Durably accept an application-message intent without preparing MLS or
     /// transport bytes yet.
@@ -1290,7 +1283,7 @@ pub trait CgkaEngine: Send + Sync {
     /// non-`Stable` state refuses it. On success the group is scheduled for
     /// convergence so the intent is regenerated from current canonical state
     /// before publication.
-    async fn queue_app_message(
+    fn queue_app_message(
         &mut self,
         group_id: GroupId,
         payload: Vec<u8>,
@@ -1315,10 +1308,7 @@ pub trait CgkaEngine: Send + Sync {
     /// [`Self::confirm_published`] or [`Self::publish_failed`]. Calls made
     /// while the group is already in `PendingPublish` / `Merging` return no
     /// publishable work.
-    async fn advance_convergence(
-        &mut self,
-        group_id: &GroupId,
-    ) -> Result<Vec<SendResult>, EngineError>;
+    fn advance_convergence(&mut self, group_id: &GroupId) -> Result<Vec<SendResult>, EngineError>;
 
     /// Retire a durable queued intent after its regenerated standalone
     /// message or proposal was accepted by the transport. Group-evolution
@@ -1346,10 +1336,7 @@ pub trait CgkaEngine: Send + Sync {
     ///
     /// **Errors.** `UnknownPending` if the ref has already been confirmed,
     /// rolled back, or was never issued.
-    async fn confirm_published(
-        &mut self,
-        pending: PendingStateRef,
-    ) -> Result<GroupEvent, EngineError>;
+    fn confirm_published(&mut self, pending: PendingStateRef) -> Result<GroupEvent, EngineError>;
 
     /// Report that a [`SendResult::GroupEvolution`] (or legacy-profile
     /// [`SendResult::GroupCreated`]) failed to publish. The engine discards
@@ -1360,7 +1347,7 @@ pub trait CgkaEngine: Send + Sync {
     ///
     /// **Errors.** `UnknownPending` if the ref has already been confirmed,
     /// rolled back, or was never issued.
-    async fn publish_failed(&mut self, pending: PendingStateRef) -> Result<(), EngineError>;
+    fn publish_failed(&mut self, pending: PendingStateRef) -> Result<(), EngineError>;
 
     // ── Lifecycle ───────────────────────────────────────────────────────────
 
@@ -1376,7 +1363,7 @@ pub trait CgkaEngine: Send + Sync {
     /// **Validation.** Every invitee's KeyPackage must advertise the union of
     /// capabilities required by `required_features`. On mismatch, returns
     /// `MissingRequiredCapabilities`.
-    async fn create_group(
+    fn create_group(
         &mut self,
         req: CreateGroupRequest,
     ) -> Result<(GroupId, SendResult), EngineError>;
@@ -1387,13 +1374,13 @@ pub trait CgkaEngine: Send + Sync {
     /// Optional state is useful for progressive presentation features such as
     /// group avatars: capable members can render it, while the state does not
     /// become a permanent membership gate.
-    async fn create_group_with_optional_app_components(
+    fn create_group_with_optional_app_components(
         &mut self,
         req: CreateGroupRequest,
         optional_app_components: Vec<AppComponentData>,
     ) -> Result<(GroupId, SendResult), EngineError> {
         if optional_app_components.is_empty() {
-            return self.create_group(req).await;
+            return self.create_group(req);
         }
         Err(EngineError::Other(
             "this engine does not support optional initial app-component state".into(),
@@ -1405,7 +1392,7 @@ pub trait CgkaEngine: Send + Sync {
     ///
     /// **Errors.** Returns `Peeler(...)` if the welcome was not addressed to
     /// us; `UnknownGroup` if the welcome references an already-joined group.
-    async fn join_welcome(
+    fn join_welcome(
         &mut self,
         welcome_msg: TransportMessage,
         unsealed: PeeledMessage,
@@ -1446,10 +1433,8 @@ pub trait CgkaEngine: Send + Sync {
     /// method and publish its second commit. Promotion fails closed without
     /// staging a commit when the component state is absent; there is currently
     /// no atomic require-and-populate API.
-    async fn upgrade_group_capabilities(
-        &mut self,
-        group_id: &GroupId,
-    ) -> Result<SendResult, EngineError>;
+    fn upgrade_group_capabilities(&mut self, group_id: &GroupId)
+    -> Result<SendResult, EngineError>;
 
     // ── Inspection ──────────────────────────────────────────────────────────
 
@@ -1557,7 +1542,7 @@ pub trait CgkaEngine: Send + Sync {
 
     /// Produce a fresh KeyPackage suitable for publishing to a KeyPackage
     /// directory. Expiry and refresh scheduling live above the engine.
-    async fn fresh_key_package(&mut self) -> Result<KeyPackage, EngineError>;
+    fn fresh_key_package(&mut self) -> Result<KeyPackage, EngineError>;
 
     /// Delete a previously generated KeyPackage bundle from storage.
     ///
@@ -1567,5 +1552,5 @@ pub trait CgkaEngine: Send + Sync {
     /// otherwise retries against a failing publisher accumulate unused private
     /// key material indefinitely (mdk#160). Deleting a KeyPackage that is
     /// not present in storage is a no-op, so this is safe to call idempotently.
-    async fn delete_key_package(&mut self, key_package: &KeyPackage) -> Result<(), EngineError>;
+    fn delete_key_package(&mut self, key_package: &KeyPackage) -> Result<(), EngineError>;
 }

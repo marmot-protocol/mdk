@@ -588,8 +588,8 @@ fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl AsRef<[u
     .expect("test app event encodes")
 }
 
-#[tokio::test]
-async fn create_group_rejects_invitee_keypackage_with_non_secp256k1_identity() {
+#[test]
+fn create_group_rejects_invitee_keypackage_with_non_secp256k1_identity() {
     // A peer with a non-conformant client sends a KeyPackage whose credential
     // identity is 32 bytes but not a valid x-only secp256k1 point. The engine
     // MUST reject it at parse time (foundation/key-packages.md).
@@ -607,7 +607,6 @@ async fn create_group_rejects_invitee_keypackage_with_non_secp256k1_identity() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("create_group must reject the malformed invitee");
     assert!(
         matches!(err, EngineError::InvalidCredentialIdentity(_)),
@@ -615,8 +614,8 @@ async fn create_group_rejects_invitee_keypackage_with_non_secp256k1_identity() {
     );
 }
 
-#[tokio::test]
-async fn create_group_rejects_invitee_keypackage_with_short_identity() {
+#[test]
+fn create_group_rejects_invitee_keypackage_with_short_identity() {
     // Same gate, length branch: a 3-byte identity is rejected.
     let mut alice = build_client(b"alice", selfremove_registry());
     let bad_kp = key_package_with_raw_identity(b"bob");
@@ -630,7 +629,6 @@ async fn create_group_rejects_invitee_keypackage_with_short_identity() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("create_group must reject the short invitee identity");
     assert!(
         matches!(err, EngineError::InvalidCredentialIdentity(_)),
@@ -638,14 +636,14 @@ async fn create_group_rejects_invitee_keypackage_with_short_identity() {
     );
 }
 
-#[tokio::test]
-async fn create_group_with_three_members_happy_path() {
+#[test]
+fn create_group_with_three_members_happy_path() {
     let mut alice = build_client(b"alice-identity", selfremove_registry());
     let mut bob = build_client(b"bob-identity", selfremove_registry());
     let mut carol = build_client(b"carol-identity", selfremove_registry());
 
-    let bob_kp = bob.fresh_key_package().await.expect("bob kp");
-    let carol_kp = carol.fresh_key_package().await.expect("carol kp");
+    let bob_kp = bob.fresh_key_package().expect("bob kp");
+    let carol_kp = carol.fresh_key_package().expect("carol kp");
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -656,7 +654,6 @@ async fn create_group_with_three_members_happy_path() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect("create_group");
 
     // Sanity on SendResult shape.
@@ -691,12 +688,12 @@ async fn create_group_with_three_members_happy_path() {
 /// instant a matching leaf appears, with no `AdminAdded` commit other members
 /// observe. Group creation must reject it, mirroring the admin-leaf-coupling
 /// check every commit seam enforces.
-#[tokio::test]
-async fn create_group_rejects_uninvited_initial_admin() {
+#[test]
+fn create_group_rejects_uninvited_initial_admin() {
     let mut alice = build_client_with_components(b"alice", default_group_components());
     let mut bob = build_client_with_components(b"bob", default_group_components());
     let mallory = build_client_with_components(b"mallory", default_group_components());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let err = alice
         .create_group(CreateGroupRequest {
@@ -707,7 +704,6 @@ async fn create_group_rejects_uninvited_initial_admin() {
             app_components: vec![],
             initial_admins: vec![mallory.self_id()],
         })
-        .await
         .expect_err("an uninvited initial admin must be rejected");
     // The refusal names the phantom admin rather than landing in
     // `EngineError::Other`, the unclassified bucket that gave this policy
@@ -723,11 +719,11 @@ async fn create_group_rejects_uninvited_initial_admin() {
 /// mdk#737 review: an `initial_admins` entry that is 32 bytes but not a valid
 /// x-only secp256k1 key is rejected (not accepted on length alone). Guards the
 /// new `validate_credential_identity` call on the co-admin path.
-#[tokio::test]
-async fn create_group_rejects_off_curve_initial_admin() {
+#[test]
+fn create_group_rejects_off_curve_initial_admin() {
     let mut alice = build_client_with_components(b"alice", default_group_components());
     let mut bob = build_client_with_components(b"bob", default_group_components());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let err = alice
         .create_group(CreateGroupRequest {
@@ -738,7 +734,6 @@ async fn create_group_rejects_off_curve_initial_admin() {
             app_components: vec![],
             initial_admins: vec![MemberId::new(vec![0xFF; 32])],
         })
-        .await
         .expect_err("an off-curve 32-byte admin identity must be rejected");
     assert!(
         matches!(err, EngineError::InvalidCredentialIdentity(_)),
@@ -747,11 +742,11 @@ async fn create_group_rejects_off_curve_initial_admin() {
 }
 
 /// mdk#737 positive control: a co-admin who IS an invited member is accepted.
-#[tokio::test]
-async fn create_group_accepts_invited_initial_admin() {
+#[test]
+fn create_group_accepts_invited_initial_admin() {
     let mut alice = build_client_with_components(b"alice", default_group_components());
     let mut bob = build_client_with_components(b"bob", default_group_components());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, _result) = alice
         .create_group(CreateGroupRequest {
@@ -762,7 +757,6 @@ async fn create_group_accepts_invited_initial_admin() {
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .expect("an invited co-admin is accepted");
     assert_eq!(alice.members(&group_id).unwrap().len(), 2);
     let mut expected_admins = vec![
@@ -777,12 +771,12 @@ async fn create_group_accepts_invited_initial_admin() {
 /// component (here admin policy) is rejected at creation, instead of the
 /// component being negotiated out — which would create a group with an empty
 /// admin set and permanently frozen membership.
-#[tokio::test]
-async fn create_group_rejects_invitee_missing_mandatory_component() {
+#[test]
+fn create_group_rejects_invitee_missing_mandatory_component() {
     let mut alice = build_client_with_components(b"alice", default_group_components());
     // Bob advertises only the profile component, NOT admin policy.
     let mut bob = build_client_with_components(b"bob", [GROUP_PROFILE_COMPONENT_ID]);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let err = alice
         .create_group(CreateGroupRequest {
@@ -793,7 +787,6 @@ async fn create_group_rejects_invitee_missing_mandatory_component() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("an invitee missing a mandatory component must be rejected");
     assert!(
         matches!(err, EngineError::MissingRequiredCapabilities { ref required, .. }
@@ -805,10 +798,10 @@ async fn create_group_rejects_invitee_missing_mandatory_component() {
 /// mdk#747: the transport-directory KeyPackage helpers validate the account
 /// identity proof against the KeyPackage's OWN ciphersuite (matching
 /// `parse_key_package`), so a validly-proofed KeyPackage passes both.
-#[tokio::test]
-async fn directory_key_package_helpers_validate_against_own_ciphersuite() {
+#[test]
+fn directory_key_package_helpers_validate_against_own_ciphersuite() {
     let mut alice = build_client(b"alice", selfremove_registry());
-    let kp = alice.fresh_key_package().await.unwrap();
+    let kp = alice.fresh_key_package().unwrap();
     let alternate = key_package_with_account_identity_proof_for_ciphersuite(
         b"directory-own-suite",
         Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519,
@@ -828,8 +821,8 @@ async fn directory_key_package_helpers_validate_against_own_ciphersuite() {
     }
 }
 
-#[tokio::test]
-async fn invite_path_validates_proof_against_key_package_ciphersuite() {
+#[test]
+fn invite_path_validates_proof_against_key_package_ciphersuite() {
     let mut alice = build_client(b"alice-own-suite", selfremove_registry());
     let alternate_suite = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
     let kp =
@@ -844,7 +837,6 @@ async fn invite_path_validates_proof_against_key_package_ciphersuite() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("the alternate-suite KeyPackage must be rejected at ciphersuite admission");
 
     assert!(
@@ -858,10 +850,10 @@ async fn invite_path_validates_proof_against_key_package_ciphersuite() {
     );
 }
 
-#[tokio::test]
-async fn current_key_package_uses_only_the_0x8009_proof_component() {
+#[test]
+fn current_key_package_uses_only_the_0x8009_proof_component() {
     let mut alice = build_current_client(b"alice-current");
-    let kp = alice.fresh_key_package().await.unwrap();
+    let kp = alice.fresh_key_package().unwrap();
 
     assert_eq!(kp.protocol_profile, ProtocolProfile::Current);
     let metadata = key_package_metadata(&kp).unwrap();
@@ -951,8 +943,8 @@ fn current_proof_rejects_missing_support_advertisement() {
     assert_invalid_current_proof(CurrentProofFault::MissingSupportAdvertisement);
 }
 
-#[tokio::test]
-async fn current_group_persists_profile_and_rejects_legacy_key_packages() {
+#[test]
+fn current_group_persists_profile_and_rejects_legacy_key_packages() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let current_components = default_group_components()
         .into_iter()
@@ -975,7 +967,7 @@ async fn current_group_persists_profile_and_rejects_legacy_key_packages() {
         .build()
         .unwrap();
     let mut legacy_carol = build_client(b"carol-legacy-group", FeatureRegistry::new());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -995,7 +987,6 @@ async fn current_group_persists_profile_and_rejects_legacy_key_packages() {
             }],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match result {
         SendResult::FoundingGroupCreated { welcomes } => {
@@ -1043,13 +1034,12 @@ async fn current_group_persists_profile_and_rejects_legacy_key_packages() {
     );
     let mut duplicate_welcome = welcome.clone();
     duplicate_welcome.id = MessageId::new(b"distinct-transport-id-same-welcome".to_vec());
-    let joined = join_raw(&mut bob, welcome).await.unwrap();
+    let joined = join_raw(&mut bob, welcome).unwrap();
     assert_eq!(
         bob.group_record(&joined).unwrap().protocol_profile,
         ProtocolProfile::Current
     );
     let duplicate_error = join_raw(&mut bob, duplicate_welcome)
-        .await
         .expect_err("a duplicate founding Welcome must not mutate joined state");
     assert!(matches!(
         duplicate_error,
@@ -1064,14 +1054,13 @@ async fn current_group_persists_profile_and_rejects_legacy_key_packages() {
             if created == &group_id
     ));
 
-    let legacy_kp = legacy_carol.fresh_key_package().await.unwrap();
+    let legacy_kp = legacy_carol.fresh_key_package().unwrap();
     let error = alice
         .send(cgka_traits::engine::SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![legacy_kp],
             initial_admins: vec![],
         })
-        .await
         .expect_err("current group must reject a legacy KeyPackage");
     assert!(matches!(error, EngineError::InvalidAccountIdentityProof(_)));
 
@@ -1112,8 +1101,8 @@ async fn current_group_persists_profile_and_rejects_legacy_key_packages() {
     assert_eq!(stored_welcome.id, welcome_id);
 }
 
-#[tokio::test]
-async fn welcome_scan_filters_rows() {
+#[test]
+fn welcome_scan_filters_rows() {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::cell::Cell;
 
@@ -1163,14 +1152,13 @@ async fn welcome_scan_filters_rows() {
             name: "welcome scan history".into(),
             description: String::new(),
             members: vec![
-                bob.fresh_key_package().await.unwrap(),
-                carol.fresh_key_package().await.unwrap(),
+                bob.fresh_key_package().unwrap(),
+                carol.fresh_key_package().unwrap(),
             ],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcomes = match result {
         SendResult::FoundingGroupCreated { welcomes } => seal_and_bind(&mut alice, &welcomes),
@@ -1187,7 +1175,6 @@ async fn welcome_scan_filters_rows() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     let application = match alice
@@ -1197,7 +1184,6 @@ async fn welcome_scan_filters_rows() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => msg,
@@ -1284,8 +1270,8 @@ async fn welcome_scan_filters_rows() {
     assert_eq!(index.tracked_ids, tracked_ids);
 }
 
-#[tokio::test]
-async fn welcome_index_keeps_lifecycle() {
+#[test]
+fn welcome_index_keeps_lifecycle() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_profile_client_on_storage(
         b"alice-welcome-lifecycle",
@@ -1298,12 +1284,11 @@ async fn welcome_index_keeps_lifecycle() {
         .create_group(CreateGroupRequest {
             name: "welcome delivery lifecycle".into(),
             description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
+            members: vec![bob.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let completed = match result {
         SendResult::FoundingGroupCreated { welcomes } => {
@@ -1320,10 +1305,9 @@ async fn welcome_index_keeps_lifecycle() {
     let (pending, staged) = match alice
         .send(SendIntent::Invite {
             group_id,
-            key_packages: vec![carol.fresh_key_package().await.unwrap()],
+            key_packages: vec![carol.fresh_key_package().unwrap()],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution {
@@ -1345,7 +1329,7 @@ async fn welcome_index_keeps_lifecycle() {
     assert!(alice.outstanding_sent_welcomes().unwrap().is_empty());
     assert_eq!(alice.tracked_outbound_welcome_ids().unwrap(), expected_ids);
 
-    alice.publish_failed(pending).await.unwrap();
+    alice.publish_failed(pending).unwrap();
     let canceled = storage.get_message(&staged.id).unwrap();
     assert_eq!(canceled.state, MessageState::Failed);
     assert!(
@@ -1388,8 +1372,8 @@ async fn welcome_index_keeps_lifecycle() {
     );
 }
 
-#[tokio::test]
-async fn current_group_initial_retention_is_canonical_for_creator_invitee_and_restart() {
+#[test]
+fn current_group_initial_retention_is_canonical_for_creator_invitee_and_restart() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("founding-retention.sqlite");
     let database_key = SqlCipherKey::raw([0x42; 32]);
@@ -1414,7 +1398,7 @@ async fn current_group_initial_retention_is_canonical_for_creator_invitee_and_re
         .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
@@ -1428,7 +1412,6 @@ async fn current_group_initial_retention_is_canonical_for_creator_invitee_and_re
             }],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match created {
         SendResult::FoundingGroupCreated { welcomes } => {
@@ -1443,7 +1426,7 @@ async fn current_group_initial_retention_is_canonical_for_creator_invitee_and_re
             .unwrap(),
         Some(300u64.to_be_bytes().to_vec())
     );
-    let joined = join_raw(&mut bob, welcome).await.unwrap();
+    let joined = join_raw(&mut bob, welcome).unwrap();
     assert_eq!(joined, group_id);
     assert_eq!(
         bob.app_component(&joined, GROUP_MESSAGE_RETENTION_COMPONENT_ID)
@@ -1471,8 +1454,8 @@ async fn current_group_initial_retention_is_canonical_for_creator_invitee_and_re
     );
 }
 
-#[tokio::test]
-async fn current_group_initial_retention_rejects_unsupported_invitee_before_state() {
+#[test]
+fn current_group_initial_retention_rejects_unsupported_invitee_before_state() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let supported = default_group_components()
         .into_iter()
@@ -1487,7 +1470,7 @@ async fn current_group_initial_retention_rejects_unsupported_invitee_before_stat
         .build()
         .unwrap();
     let mut bob = build_current_client(b"bob-unsupported-retention");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let error = alice
         .create_group(CreateGroupRequest {
@@ -1501,7 +1484,6 @@ async fn current_group_initial_retention_rejects_unsupported_invitee_before_stat
             }],
             initial_admins: vec![],
         })
-        .await
         .expect_err("retention must be supported by every founding member");
 
     assert!(matches!(
@@ -1517,8 +1499,8 @@ async fn current_group_initial_retention_rejects_unsupported_invitee_before_stat
 /// A second Welcome write fails only after the first Welcome, group projection
 /// and (on Legacy) route were persisted. No unfinished state survives the
 /// returned error or encrypted reopen, and the same creator can retry (mdk#3077).
-#[tokio::test]
-async fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
+#[test]
+fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
     for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("late-founding-welcome.sqlite");
@@ -1554,8 +1536,8 @@ async fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
             name: "late founding Welcome".into(),
             description: String::new(),
             members: vec![
-                bob.fresh_key_package().await.unwrap(),
-                carol.fresh_key_package().await.unwrap(),
+                bob.fresh_key_package().unwrap(),
+                carol.fresh_key_package().unwrap(),
             ],
             required_features: vec![],
             app_components: vec![AppComponentData {
@@ -1587,7 +1569,7 @@ async fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
               {late_route}
              BEGIN SELECT RAISE(ABORT, 'second-founding-welcome-fault'); END;",
         )).unwrap();
-        let failed = alice.create_group(request.clone()).await;
+        let failed = alice.create_group(request.clone());
         assert!(
             matches!(&failed, Err(EngineError::Storage(cgka_traits::storage::StorageError::Backend(detail)))
                 if detail.contains("second-founding-welcome-fault")),
@@ -1619,25 +1601,19 @@ async fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
         observer
             .execute_batch("DROP TRIGGER fail_second_founding_welcome")
             .unwrap();
-        let (group_id, retry) = alice.create_group(request).await.unwrap();
+        let (group_id, retry) = alice.create_group(request).unwrap();
         let mut welcomes = match retry {
             SendResult::GroupCreated { pending, welcomes } => {
                 let welcomes = seal_and_bind(&mut alice, &welcomes);
-                alice.confirm_published(pending).await.unwrap();
+                alice.confirm_published(pending).unwrap();
                 welcomes
             }
             SendResult::FoundingGroupCreated { welcomes } => seal_and_bind(&mut alice, &welcomes),
             other => panic!("expected founding result: {other:?}"),
         };
         assert_eq!(welcomes.len(), 2);
-        assert_eq!(
-            join_raw(&mut bob, welcomes.remove(0)).await.unwrap(),
-            group_id
-        );
-        assert_eq!(
-            join_raw(&mut carol, welcomes.remove(0)).await.unwrap(),
-            group_id
-        );
+        assert_eq!(join_raw(&mut bob, welcomes.remove(0)).unwrap(), group_id);
+        assert_eq!(join_raw(&mut carol, welcomes.remove(0)).unwrap(), group_id);
         let sent = bob
             .send(SendIntent::AppMessage {
                 group_id: group_id.clone(),
@@ -1645,13 +1621,12 @@ async fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap();
         let SendResult::ApplicationMessage { msg, .. } = sent else {
             panic!("expected peer application: {sent:?}")
         };
         assert_eq!(
-            alice.ingest(msg).await.unwrap(),
+            alice.ingest(msg).unwrap(),
             cgka_traits::ingest::IngestOutcome::Processed
         );
         drop(alice);
@@ -1691,8 +1666,8 @@ fn encrypted_openmls_rows(
         .unwrap()
 }
 
-#[tokio::test]
-async fn current_group_rejects_colliding_founding_welcome_delivery_ids_atomically() {
+#[test]
+fn current_group_rejects_colliding_founding_welcome_delivery_ids_atomically() {
     let mut alice = build_current_client(b"alice-colliding-welcomes");
     let mut bob = build_current_client(b"bob-colliding-welcomes");
     let mut carol = build_current_client(b"carol-colliding-welcomes");
@@ -1701,14 +1676,13 @@ async fn current_group_rejects_colliding_founding_welcome_delivery_ids_atomicall
             name: "colliding founding welcomes".into(),
             description: String::new(),
             members: vec![
-                bob.fresh_key_package().await.unwrap(),
-                carol.fresh_key_package().await.unwrap(),
+                bob.fresh_key_package().unwrap(),
+                carol.fresh_key_package().unwrap(),
             ],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = result else {
         panic!("expected a current-profile founding create");
@@ -1742,21 +1716,17 @@ async fn current_group_rejects_colliding_founding_welcome_delivery_ids_atomicall
 
     let mut deliveries = seal_and_bind(&mut alice, &welcomes).into_iter();
     assert_eq!(
-        join_raw(&mut bob, deliveries.next().unwrap())
-            .await
-            .unwrap(),
+        join_raw(&mut bob, deliveries.next().unwrap()).unwrap(),
         group_id
     );
     assert_eq!(
-        join_raw(&mut carol, deliveries.next().unwrap())
-            .await
-            .unwrap(),
+        join_raw(&mut carol, deliveries.next().unwrap()).unwrap(),
         group_id
     );
 }
 
-#[tokio::test]
-async fn current_solo_group_is_canonical_at_epoch_zero_without_confirmation() {
+#[test]
+fn current_solo_group_is_canonical_at_epoch_zero_without_confirmation() {
     let mut alice = build_current_client(b"alice-current-solo");
 
     let (group_id, result) = alice
@@ -1768,7 +1738,6 @@ async fn current_solo_group_is_canonical_at_epoch_zero_without_confirmation() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     assert!(matches!(
@@ -1807,13 +1776,12 @@ async fn current_solo_group_is_canonical_at_epoch_zero_without_confirmation() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("canonical solo group accepts work without confirm_published");
     assert!(matches!(sent, SendResult::ApplicationMessage { .. }));
 }
 
-#[tokio::test]
-async fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
+#[test]
+fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let identity = b"alice-current-solo-disband";
     let clock = ManualConvergenceClock::new(0, 10_000);
@@ -1834,7 +1802,6 @@ async fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(matches!(
         created,
@@ -1846,7 +1813,6 @@ async fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
         .send(cgka_traits::engine::SendIntent::Disband {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     assert!(matches!(requested, SendResult::DisbandRequested { .. }));
     assert!(matches!(
@@ -1857,20 +1823,18 @@ async fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
         alice.disbanding_in_progress(&group_id).unwrap(),
         "the client-facing gate becomes visible with the durable request"
     );
-    let refused = alice
-        .send(cgka_traits::engine::SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, "must be gated"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .await;
+    let refused = alice.send(cgka_traits::engine::SendIntent::AppMessage {
+        group_id: group_id.clone(),
+        payload: app_payload_for(&alice, "must be gated"),
+        expected_epoch: None,
+        only_to_members: None,
+    });
     assert!(
         matches!(refused, Err(EngineError::InvalidTransition(transition))
         if transition.from == "Disbanding" && transition.to == "app_message")
     );
 
-    let prepared = alice.advance_convergence(&group_id).await.unwrap();
+    let prepared = alice.advance_convergence(&group_id).unwrap();
     let pending = match prepared.as_slice() {
         [
             SendResult::GroupEvolution {
@@ -1882,7 +1846,7 @@ async fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
         }
         other => panic!("expected one prepared disband commit, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert!(
         !matches!(
             alice.epoch_state(&group_id),
@@ -1892,21 +1856,11 @@ async fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
     );
 
     assert!(
-        alice
-            .advance_convergence(&group_id)
-            .await
-            .unwrap()
-            .is_empty(),
+        alice.advance_convergence(&group_id).unwrap().is_empty(),
         "the post-confirmation tick opens the collecting pass"
     );
     clock.advance_ms(1_000);
-    assert!(
-        alice
-            .advance_convergence(&group_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(alice.advance_convergence(&group_id).unwrap().is_empty());
     assert!(
         matches!(
             alice.epoch_state(&group_id),
@@ -1940,7 +1894,7 @@ async fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
         },
     };
     assert!(matches!(
-        alice.ingest(late).await.unwrap(),
+        alice.ingest(late).unwrap(),
         cgka_traits::ingest::IngestOutcome::Ignored {
             category: cgka_traits::ingest::InputRejectionCategory::UnknownGroup,
         }
@@ -2020,8 +1974,8 @@ async fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
 /// not be judged against a canonical state nobody selected — they were
 /// published long before and must neither be withdrawn from the application
 /// nor stamped terminal.
-#[tokio::test]
-async fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
+#[test]
+fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let identity = b"alice-own-sends-before-disband";
     let clock = ManualConvergenceClock::new(0, 10_000);
@@ -2042,7 +1996,6 @@ async fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let mut own_sends = Vec::new();
     for body in ["first", "second", "third"] {
@@ -2053,7 +2006,6 @@ async fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap()
         {
             SendResult::ApplicationMessage { msg, .. } => own_sends.push(msg.id),
@@ -2066,21 +2018,15 @@ async fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
         .send(cgka_traits::engine::SendIntent::Disband {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
-    let pending = match alice
-        .advance_convergence(&group_id)
-        .await
-        .unwrap()
-        .as_slice()
-    {
+    let pending = match alice.advance_convergence(&group_id).unwrap().as_slice() {
         [SendResult::GroupEvolution { pending, .. }] => *pending,
         other => panic!("expected one prepared disband commit, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
-    alice.advance_convergence(&group_id).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    alice.advance_convergence(&group_id).unwrap();
     clock.advance_ms(1_000);
-    alice.advance_convergence(&group_id).await.unwrap();
+    alice.advance_convergence(&group_id).unwrap();
     assert!(
         matches!(
             alice.epoch_state(&group_id),
@@ -2109,7 +2055,7 @@ async fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
 
 /// Helper for the announce-once tests: drive one solo group all the way to a
 /// settled, durable disband and hand back the storage that outlives the engine.
-async fn settle_solo_disband(identity: &[u8]) -> (SqliteAccountStorage, cgka_traits::GroupId) {
+fn settle_solo_disband(identity: &[u8]) -> (SqliteAccountStorage, cgka_traits::GroupId) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(0, 10_000);
     let mut alice = EngineBuilder::new(storage.clone())
@@ -2129,7 +2075,6 @@ async fn settle_solo_disband(identity: &[u8]) -> (SqliteAccountStorage, cgka_tra
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     alice.drain_events();
 
@@ -2137,29 +2082,16 @@ async fn settle_solo_disband(identity: &[u8]) -> (SqliteAccountStorage, cgka_tra
         .send(cgka_traits::engine::SendIntent::Disband {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
-    let prepared = alice.advance_convergence(&group_id).await.unwrap();
+    let prepared = alice.advance_convergence(&group_id).unwrap();
     let pending = match prepared.as_slice() {
         [SendResult::GroupEvolution { pending, .. }] => *pending,
         other => panic!("expected one prepared disband commit, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
-    assert!(
-        alice
-            .advance_convergence(&group_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    alice.confirm_published(pending).unwrap();
+    assert!(alice.advance_convergence(&group_id).unwrap().is_empty());
     clock.advance_ms(1_000);
-    assert!(
-        alice
-            .advance_convergence(&group_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(alice.advance_convergence(&group_id).unwrap().is_empty());
     assert!(
         matches!(
             alice.epoch_state(&group_id),
@@ -2203,10 +2135,10 @@ fn disband_replays(engine: &mut Engine<SqliteAccountStorage>) -> usize {
 ///
 /// Without the marker every open re-emits, and the application's terminal arm
 /// forces a no-op route-refreshing sync for every disbanded group, forever.
-#[tokio::test]
-async fn a_disbanded_group_announces_itself_once_across_repeated_opens() {
+#[test]
+fn a_disbanded_group_announces_itself_once_across_repeated_opens() {
     let identity = b"alice-announce-once-record";
-    let (storage, group_id) = settle_solo_disband(identity).await;
+    let (storage, group_id) = settle_solo_disband(identity);
 
     let mut first =
         build_profile_client_on_storage(identity, storage.clone(), ProtocolProfile::Current);
@@ -2247,10 +2179,10 @@ async fn a_disbanded_group_announces_itself_once_across_repeated_opens() {
 /// history the group record is gone and only the anti-resurrection guard
 /// remains, so hydration reaches the tombstone through the orphan sweep rather
 /// than through a stored group record. Both hydration call sites must agree.
-#[tokio::test]
-async fn a_tombstone_only_group_announces_itself_once_across_repeated_opens() {
+#[test]
+fn a_tombstone_only_group_announces_itself_once_across_repeated_opens() {
     let identity = b"alice-announce-once-orphan";
-    let (storage, group_id) = settle_solo_disband(identity).await;
+    let (storage, group_id) = settle_solo_disband(identity);
     assert!(
         storage
             .delete_local_group_data(&hex::encode(group_id.as_slice()))
@@ -2290,8 +2222,8 @@ async fn a_tombstone_only_group_announces_itself_once_across_repeated_opens() {
     }
 }
 
-#[tokio::test]
-async fn current_configured_engine_reopens_and_uses_a_legacy_group() {
+#[test]
+fn current_configured_engine_reopens_and_uses_a_legacy_group() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut legacy = EngineBuilder::new(storage.clone())
         .legacy_compatibility_profile()
@@ -2309,13 +2241,12 @@ async fn current_configured_engine_reopens_and_uses_a_legacy_group() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match result {
         SendResult::GroupCreated { pending, .. } => pending,
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    legacy.confirm_published(pending).await.unwrap();
+    legacy.confirm_published(pending).unwrap();
     drop(legacy);
 
     let mut current = EngineBuilder::new(storage)
@@ -2337,7 +2268,6 @@ async fn current_configured_engine_reopens_and_uses_a_legacy_group() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("legacy group remains usable by current-configured engine");
 
     let updated = current
@@ -2346,13 +2276,12 @@ async fn current_configured_engine_reopens_and_uses_a_legacy_group() {
             name: Some("legacy renamed".into()),
             description: None,
         })
-        .await
         .expect("legacy group state changes remain usable");
     let pending = match updated {
         SendResult::GroupEvolution { pending, .. } => pending,
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    current.confirm_published(pending).await.unwrap();
+    current.confirm_published(pending).unwrap();
     assert_eq!(
         current.group_record(&group_id).unwrap().name,
         "legacy renamed"
@@ -2363,7 +2292,7 @@ async fn current_configured_engine_reopens_and_uses_a_legacy_group() {
     );
 
     let mut current_invitee = build_current_client(b"legacy-reopen-invitee");
-    let invitee_key_package = current_invitee.fresh_key_package().await.unwrap();
+    let invitee_key_package = current_invitee.fresh_key_package().unwrap();
     let invite_error = current
         .send(cgka_traits::engine::SendIntent::Invite {
             group_id,
@@ -2371,7 +2300,6 @@ async fn current_configured_engine_reopens_and_uses_a_legacy_group() {
 
             initial_admins: vec![],
         })
-        .await
         .expect_err("strict cutover must freeze legacy-group membership");
     assert!(
         matches!(invite_error, EngineError::InvalidTransition(ref transition)
@@ -2379,8 +2307,8 @@ async fn current_configured_engine_reopens_and_uses_a_legacy_group() {
     );
 }
 
-#[tokio::test]
-async fn group_commit_cannot_change_or_mix_the_protocol_profile() {
+#[test]
+fn group_commit_cannot_change_or_mix_the_protocol_profile() {
     let mut current = build_current_client(b"current-profile-lock");
     let (current_group, result) = current
         .create_group(CreateGroupRequest {
@@ -2391,7 +2319,6 @@ async fn group_commit_cannot_change_or_mix_the_protocol_profile() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(matches!(
         result,
@@ -2406,7 +2333,6 @@ async fn group_commit_cannot_change_or_mix_the_protocol_profile() {
             group_id: current_group,
             updates: vec![drop_current_proof],
         })
-        .await
         .expect_err("current group cannot drop its profile requirement");
     assert!(matches!(error, EngineError::InvalidAccountIdentityProof(_)));
 
@@ -2421,13 +2347,12 @@ async fn group_commit_cannot_change_or_mix_the_protocol_profile() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match result {
         SendResult::GroupCreated { pending, .. } => pending,
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    legacy.confirm_published(pending).await.unwrap();
+    legacy.confirm_published(pending).unwrap();
     let mut hybrid_requirements = default_group_components();
     hybrid_requirements.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
     let add_current_proof = AppComponentData {
@@ -2439,18 +2364,17 @@ async fn group_commit_cannot_change_or_mix_the_protocol_profile() {
             group_id: legacy_group,
             updates: vec![add_current_proof],
         })
-        .await
         .expect_err("legacy group cannot become hybrid");
     assert!(matches!(error, EngineError::InvalidAccountIdentityProof(_)));
 }
 
-#[tokio::test]
-async fn nostr_routing_component_drives_group_message_route() {
+#[test]
+fn nostr_routing_component_drives_group_message_route() {
     let mut supported = default_group_components();
     supported.insert(NOSTR_ROUTING_COMPONENT_ID);
     let mut alice = build_client_with_components(b"alice", supported.clone());
     let mut bob = build_client_with_components(b"bob", supported);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let routing = NostrRoutingV1::new(
         [0x41; 32],
         vec![
@@ -2473,13 +2397,12 @@ async fn nostr_routing_component_drives_group_message_route() {
             }],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match result {
         SendResult::GroupCreated { pending, .. } => pending,
         other => panic!("expected group created, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let group = alice.group_record(&group_id).unwrap();
     assert!(
@@ -2502,7 +2425,6 @@ async fn nostr_routing_component_drives_group_message_route() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     let msg = match sent {
         SendResult::ApplicationMessage { msg, .. } => msg,
@@ -2530,13 +2452,13 @@ async fn nostr_routing_component_drives_group_message_route() {
     );
 }
 
-#[tokio::test]
-async fn create_group_rejects_invitee_missing_required_capability() {
+#[test]
+fn create_group_rejects_invitee_missing_required_capability() {
     // Alice requires SelfRemove; "stripped" Bob advertises no required caps.
     let mut alice = build_client(b"alice", selfremove_registry());
     let mut stripped_bob = build_client(b"bob-no-caps", FeatureRegistry::new());
 
-    let kp = stripped_bob.fresh_key_package().await.unwrap();
+    let kp = stripped_bob.fresh_key_package().unwrap();
     let err = alice
         .create_group(CreateGroupRequest {
             name: "x".into(),
@@ -2546,7 +2468,6 @@ async fn create_group_rejects_invitee_missing_required_capability() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("should reject");
 
     match err {
@@ -2564,19 +2485,19 @@ async fn create_group_rejects_invitee_missing_required_capability() {
     }
 }
 
-#[tokio::test]
-async fn constructable_capabilities_is_intersection() {
+#[test]
+fn constructable_capabilities_is_intersection() {
     let alice = build_client(b"a", selfremove_registry());
     let mut empty_bob = build_client(b"b", FeatureRegistry::new());
 
-    let bob_kp = empty_bob.fresh_key_package().await.unwrap();
+    let bob_kp = empty_bob.fresh_key_package().unwrap();
     let caps = alice.constructable_capabilities(&[bob_kp]).unwrap();
     // Bob advertises no features → intersection can't include SelfRemove.
     assert!(!caps.proposals.contains(&10));
 }
 
-#[tokio::test]
-async fn create_group_rejects_invitee_keypackage_without_account_identity_proof() {
+#[test]
+fn create_group_rejects_invitee_keypackage_without_account_identity_proof() {
     let mut alice = build_client(b"alice", selfremove_registry());
     let bad_kp = key_package_with_raw_identity(&pad32(b"bob-no-proof"));
 
@@ -2589,14 +2510,13 @@ async fn create_group_rejects_invitee_keypackage_without_account_identity_proof(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap_err();
 
     assert!(matches!(err, EngineError::InvalidAccountIdentityProof(_)));
 }
 
-#[tokio::test]
-async fn create_group_rejects_invitee_keypackage_with_mismatched_account_identity_proof() {
+#[test]
+fn create_group_rejects_invitee_keypackage_with_mismatched_account_identity_proof() {
     let mut alice = build_client(b"alice", selfremove_registry());
     let bad_kp = key_package_with_mismatched_account_identity_proof(
         &pad32(b"bob-credential"),
@@ -2612,14 +2532,13 @@ async fn create_group_rejects_invitee_keypackage_with_mismatched_account_identit
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap_err();
 
     assert!(matches!(err, EngineError::InvalidAccountIdentityProof(_)));
 }
 
-#[tokio::test]
-async fn create_group_rejects_expired_invitee_keypackage() {
+#[test]
+fn create_group_rejects_expired_invitee_keypackage() {
     let mut alice = build_client(b"alice", selfremove_registry());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2639,7 +2558,6 @@ async fn create_group_rejects_expired_invitee_keypackage() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("create_group must reject an expired invitee KeyPackage");
     assert_eq!(err.to_string(), "invalid KeyPackage lifetime");
     assert!(
@@ -2654,12 +2572,12 @@ async fn create_group_rejects_expired_invitee_keypackage() {
     );
 }
 
-#[tokio::test]
-async fn fresh_key_package_lasts_thirty_days_and_invitees_may_last_eighty_four() {
+#[test]
+fn fresh_key_package_lasts_thirty_days_and_invitees_may_last_eighty_four() {
     let mut bob = build_client(b"bob", selfremove_registry());
     // The publishing target: 30 days plus an hour of clock-skew margin
     // (foundation/key-packages.md, "Refreshing a slot").
-    let published = key_package_metadata(&bob.fresh_key_package().await.unwrap()).unwrap();
+    let published = key_package_metadata(&bob.fresh_key_package().unwrap()).unwrap();
     assert_eq!(published.not_after - published.not_before, 2_595_600);
 
     // A receiver keeps the 84-day validity limit, so a longer range from
@@ -2676,8 +2594,8 @@ async fn fresh_key_package_lasts_thirty_days_and_invitees_may_last_eighty_four()
     assert_eq!(accepted.not_after - accepted.not_before, 7_261_200);
 }
 
-#[tokio::test]
-async fn create_group_rejects_invitee_keypackage_with_excessive_lifetime_range() {
+#[test]
+fn create_group_rejects_invitee_keypackage_with_excessive_lifetime_range() {
     let mut alice = build_client(b"alice", selfremove_registry());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2697,7 +2615,6 @@ async fn create_group_rejects_invitee_keypackage_with_excessive_lifetime_range()
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("create_group must reject an over-long invitee KeyPackage");
     assert_eq!(err.to_string(), "invalid KeyPackage lifetime");
     assert!(
@@ -2793,8 +2710,8 @@ fn key_package_with_lifetime(
 /// leaves already in it (RFC 9420 §7.3). Before this, every Welcome into such a
 /// group failed for every invitee, as an ignored delivery classed
 /// `invalid_encoding`.
-#[tokio::test]
-async fn welcome_joins_a_group_whose_dormant_member_key_package_lifetime_ended() {
+#[test]
+fn welcome_joins_a_group_whose_dormant_member_key_package_lifetime_ended() {
     let mut alice = build_current_client(b"alice");
     let mut dave = build_current_client(b"dave");
     let mut carol = build_current_client(b"carol");
@@ -2807,7 +2724,7 @@ async fn welcome_joins_a_group_whose_dormant_member_key_package_lifetime_ended()
     };
     // The lifetime must outlast the Add and end before the Welcome, so only
     // the re-signing and the Add run inside it.
-    let template = dave.fresh_key_package().await.unwrap();
+    let template = dave.fresh_key_package().unwrap();
     let not_after = unix_now() + 3;
     let dormant_kp = key_package_with_lifetime(
         &template,
@@ -2823,12 +2740,11 @@ async fn welcome_joins_a_group_whose_dormant_member_key_package_lifetime_ended()
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     // OpenMLS judges lifetimes on the system clock.
     while unix_now() <= not_after {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
     let SendResult::GroupEvolution {
@@ -2836,18 +2752,17 @@ async fn welcome_joins_a_group_whose_dormant_member_key_package_lifetime_ended()
     } = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
-            key_packages: vec![carol.fresh_key_package().await.unwrap()],
+            key_packages: vec![carol.fresh_key_package().unwrap()],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution");
     };
     let carol_welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
-    join_raw(&mut carol, carol_welcome).await.unwrap();
+    join_raw(&mut carol, carol_welcome).unwrap();
     assert_eq!(
         carol.epoch(&group_id).unwrap(),
         alice.epoch(&group_id).unwrap()
@@ -2878,10 +2793,10 @@ fn engine_builder_defaults_to_current_and_requires_explicit_legacy_fixture_seam(
     assert!(legacy_error.to_string().contains("strict cutover"));
 }
 
-#[tokio::test]
-async fn freshly_generated_key_package_is_durably_owned_before_publication() {
+#[test]
+fn freshly_generated_key_package_is_durably_owned_before_publication() {
     let mut engine = build_current_client(b"fresh-owned-package");
-    let generated = engine.fresh_key_package().await.unwrap();
+    let generated = engine.fresh_key_package().unwrap();
 
     assert_eq!(
         engine.durably_owned_key_packages().unwrap(),
@@ -2894,15 +2809,15 @@ async fn freshly_generated_key_package_is_durably_owned_before_publication() {
 /// fresh KeyPackage leaves it at its `not_after`, judged at one clock reading
 /// the list holds from, and a stored bundle that does not decode is
 /// reported, so a caller keeping the list reads it again.
-#[tokio::test]
-async fn the_owned_key_package_list_reports_how_long_it_holds() {
+#[test]
+fn the_owned_key_package_list_reports_how_long_it_holds() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut engine = build_profile_client_on_storage(
         b"owned-validity",
         storage.clone(),
         ProtocolProfile::Current,
     );
-    let generated = engine.fresh_key_package().await.unwrap();
+    let generated = engine.fresh_key_package().unwrap();
     let not_after = cgka_engine::key_package::key_package_metadata(&generated)
         .unwrap()
         .not_after;
@@ -2930,18 +2845,18 @@ async fn the_owned_key_package_list_reports_how_long_it_holds() {
     assert!(owned.skipped_undecodable);
 }
 
-#[tokio::test]
-async fn strict_cutover_retires_all_legacy_key_package_bundles_idempotently() {
+#[test]
+fn strict_cutover_retires_all_legacy_key_package_bundles_idempotently() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut legacy =
         build_profile_client_on_storage(b"retirement", storage.clone(), ProtocolProfile::Legacy);
-    legacy.fresh_key_package().await.unwrap();
-    legacy.fresh_key_package().await.unwrap();
+    legacy.fresh_key_package().unwrap();
+    legacy.fresh_key_package().unwrap();
     drop(legacy);
 
     let mut current =
         build_profile_client_on_storage(b"retirement", storage.clone(), ProtocolProfile::Current);
-    current.fresh_key_package().await.unwrap();
+    current.fresh_key_package().unwrap();
     assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 3);
 
     let first = current.retire_non_current_key_packages().unwrap();
@@ -2960,28 +2875,26 @@ async fn strict_cutover_retires_all_legacy_key_package_bundles_idempotently() {
 /// mdk#2628 D40: a legacy create holds its Welcomes with its pending commit,
 /// which keeps no delivery deadline, so a legacy engine never creates under a
 /// chosen id, and the refusal writes nothing.
-#[tokio::test]
-async fn a_legacy_engine_refuses_a_chosen_group_id() {
+#[test]
+fn a_legacy_engine_refuses_a_chosen_group_id() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut legacy =
         build_profile_client_on_storage(b"legacy-chosen", storage.clone(), ProtocolProfile::Legacy);
     let chosen = GroupId::new(vec![0x42; 16]);
-    let refused = legacy
-        .create_group_with_chosen_id_and_audit_context(
-            CreateGroupRequest {
-                name: String::new(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
-            chosen.clone(),
-            None,
-            Timestamp(u64::MAX),
-            None,
-        )
-        .await;
+    let refused = legacy.create_group_with_chosen_id_and_audit_context(
+        CreateGroupRequest {
+            name: String::new(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        },
+        chosen.clone(),
+        None,
+        Timestamp(u64::MAX),
+        None,
+    );
     assert!(
         refused
             .expect_err("a legacy engine refuses a chosen id")
@@ -2994,8 +2907,8 @@ async fn a_legacy_engine_refuses_a_chosen_group_id() {
     ));
 }
 
-#[tokio::test]
-async fn missing_welcome_key_package() {
+#[test]
+fn missing_welcome_key_package() {
     use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
     use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
 
@@ -3005,12 +2918,11 @@ async fn missing_welcome_key_package() {
         .create_group(CreateGroupRequest {
             name: "missing key package".into(),
             description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
+            members: vec![bob.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected founding welcome");
@@ -3019,9 +2931,7 @@ async fn missing_welcome_key_package() {
     let welcome = welcomes.remove(0);
 
     // The account identity matches, but these fresh stores lack Bob's bundle.
-    let error = join_raw(&mut build_current_client(b"bob"), welcome.clone())
-        .await
-        .unwrap_err();
+    let error = join_raw(&mut build_current_client(b"bob"), welcome.clone()).unwrap_err();
     assert!(matches!(error, EngineError::MissingWelcomeKeyPackage));
 
     let dir = tempfile::tempdir().unwrap();
@@ -3037,7 +2947,7 @@ async fn missing_welcome_key_package() {
         .build()
         .unwrap();
     assert!(matches!(
-        ingest_raw(&mut missing, welcome.clone()).await.unwrap(),
+        ingest_raw(&mut missing, welcome.clone()).unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::MissingWelcomeKeyPackage
         }
@@ -3054,26 +2964,26 @@ async fn missing_welcome_key_package() {
 
     let mut reopened = build_profile_client_on_storage(b"bob", storage, ProtocolProfile::Current);
     assert!(matches!(
-        ingest_raw(&mut reopened, welcome.clone()).await.unwrap(),
+        ingest_raw(&mut reopened, welcome.clone()).unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::Duplicate
         }
     ));
     assert!(matches!(
-        ingest_raw(&mut bob, welcome).await.unwrap(),
+        ingest_raw(&mut bob, welcome).unwrap(),
         IngestOutcome::Processed
     ));
 }
 
-#[tokio::test]
-async fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_state() {
+#[test]
+fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_state() {
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut legacy_bob = build_profile_client_on_storage(
         b"legacy-welcome-bob",
         bob_storage.clone(),
         ProtocolProfile::Legacy,
     );
-    let bob_key_package = legacy_bob.fresh_key_package().await.unwrap();
+    let bob_key_package = legacy_bob.fresh_key_package().unwrap();
     drop(legacy_bob);
 
     let mut legacy_alice = build_profile_client_on_storage(
@@ -3090,7 +3000,6 @@ async fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_s
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (welcome, pending) = match created {
         SendResult::GroupCreated { welcomes, pending } => (
@@ -3099,7 +3008,7 @@ async fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_s
         ),
         other => panic!("expected legacy GroupCreated, got {other:?}"),
     };
-    legacy_alice.confirm_published(pending).await.unwrap();
+    legacy_alice.confirm_published(pending).unwrap();
 
     let mut current_bob = build_profile_client_on_storage(
         b"legacy-welcome-bob",
@@ -3108,7 +3017,6 @@ async fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_s
     );
     let replay = welcome.clone();
     let profile_error = join_raw(&mut current_bob, welcome)
-        .await
         .expect_err("current client must reject a legacy Welcome even before retirement");
     assert!(matches!(profile_error, EngineError::InvalidWelcome));
     assert_eq!(
@@ -3126,19 +3034,17 @@ async fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_s
     assert!(bob_storage.stored_key_package_bundles().unwrap().is_empty());
 
     let replay_error = join_raw(&mut current_bob, replay)
-        .await
         .expect_err("cached/replayed legacy Welcome must remain terminal");
     assert!(matches!(replay_error, EngineError::WelcomeAlreadyProcessed));
     assert!(bob_storage.list_groups().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn create_group_rejects_relabelled_legacy_key_package_profile() {
+#[test]
+fn create_group_rejects_relabelled_legacy_key_package_profile() {
     let mut alice = build_client(b"alice-profile", selfremove_registry());
     let mut bob = build_client(b"bob-profile", selfremove_registry());
     let relabelled_key_package = bob
         .fresh_key_package()
-        .await
         .unwrap()
         .with_protocol_profile(ProtocolProfile::Current);
 
@@ -3151,7 +3057,6 @@ async fn create_group_rejects_relabelled_legacy_key_package_profile() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("legacy proof bytes must not be accepted as a Current-profile KeyPackage");
 
     assert!(
@@ -3243,8 +3148,8 @@ fn key_package_with_advertised_capabilities(
         .with_protocol_profile(profile)
 }
 
-#[tokio::test]
-async fn create_and_invite_reject_explicit_default_key_package_capabilities() {
+#[test]
+fn create_and_invite_reject_explicit_default_key_package_capabilities() {
     for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let mut alice = build_profile_client_on_storage(b"alice", storage.clone(), profile);
@@ -3253,7 +3158,7 @@ async fn create_and_invite_reject_explicit_default_key_package_capabilities() {
             SqliteAccountStorage::in_memory_for_test().unwrap(),
             profile,
         );
-        let valid_first = bob.fresh_key_package().await.unwrap();
+        let valid_first = bob.fresh_key_package().unwrap();
         let rejected_member = MemberId::new(pad32(b"capability-invitee"));
         // Test every forbidden id separately, including the historical 0x0003
         // RequiredCapabilities advertisement. Directory metadata stays usable
@@ -3273,7 +3178,6 @@ async fn create_and_invite_reject_explicit_default_key_package_capabilities() {
                     app_components: vec![],
                     initial_admins: vec![],
                 })
-                .await
                 .expect_err("forbidden advertisement must fail before group creation");
             assert!(
                 matches!(error, EngineError::InvalidKeyPackageCapabilities { ref member }
@@ -3291,10 +3195,9 @@ async fn create_and_invite_reject_explicit_default_key_package_capabilities() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         if let SendResult::GroupCreated { pending, .. } = result {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
         }
         let epoch = alice.epoch(&group_id).unwrap();
         let members = alice.members(&group_id).unwrap();
@@ -3309,7 +3212,6 @@ async fn create_and_invite_reject_explicit_default_key_package_capabilities() {
                     key_packages: vec![valid_first.clone(), kp],
                     initial_admins: vec![],
                 })
-                .await
                 .expect_err("forbidden advertisement must fail before an Add commit");
             assert!(
                 matches!(error, EngineError::InvalidKeyPackageCapabilities { ref member }
@@ -3328,25 +3230,24 @@ async fn create_and_invite_reject_explicit_default_key_package_capabilities() {
                 key_packages: vec![kp],
                 initial_admins: vec![],
             })
-            .await
             .expect("unknown capabilities remain usable");
         let SendResult::GroupEvolution { pending, .. } = result else {
             panic!("expected invite")
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         assert_eq!(alice.members(&group_id).unwrap().len(), 2);
     }
 }
 
-#[tokio::test]
-async fn fresh_key_packages_omit_default_mls_capabilities() {
+#[test]
+fn fresh_key_packages_omit_default_mls_capabilities() {
     for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
         let mut alice = build_profile_client_on_storage(
             b"alice",
             SqliteAccountStorage::in_memory_for_test().unwrap(),
             profile,
         );
-        let kp = alice.fresh_key_package().await.unwrap();
+        let kp = alice.fresh_key_package().unwrap();
         let message = MlsMessageIn::tls_deserialize_exact(kp.bytes()).unwrap();
         let key_package = match message.extract() {
             MlsMessageBodyIn::KeyPackage(key_package) => key_package,
@@ -3369,8 +3270,8 @@ async fn fresh_key_packages_omit_default_mls_capabilities() {
     }
 }
 
-#[tokio::test]
-async fn registry_defaults_are_implicit_for_key_packages_and_group_membership() {
+#[test]
+fn registry_defaults_are_implicit_for_key_packages_and_group_membership() {
     for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
         let mut registry = FeatureRegistry::new();
         for (index, name) in [
@@ -3439,7 +3340,7 @@ async fn registry_defaults_are_implicit_for_key_packages_and_group_membership() 
             builder
         };
         let mut alice = builder.build().unwrap();
-        let kp = alice.fresh_key_package().await.unwrap();
+        let kp = alice.fresh_key_package().unwrap();
         let metadata = key_package_metadata(&kp).unwrap();
         assert!(
             metadata
@@ -3474,7 +3375,7 @@ async fn registry_defaults_are_implicit_for_key_packages_and_group_membership() 
             SqliteAccountStorage::in_memory_for_test().unwrap(),
             profile,
         );
-        let bob_kp = bob.fresh_key_package().await.unwrap();
+        let bob_kp = bob.fresh_key_package().unwrap();
         let constructable = alice
             .constructable_capabilities(std::slice::from_ref(&bob_kp))
             .unwrap();
@@ -3489,20 +3390,17 @@ async fn registry_defaults_are_implicit_for_key_packages_and_group_membership() 
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let welcomes = match result {
             SendResult::FoundingGroupCreated { welcomes } => seal_and_bind(&mut alice, &welcomes),
             SendResult::GroupCreated { welcomes, pending } => {
                 let welcomes = seal_and_bind(&mut alice, &welcomes);
-                alice.confirm_published(pending).await.unwrap();
+                alice.confirm_published(pending).unwrap();
                 welcomes
             }
             other => panic!("expected founding result, got {other:?}"),
         };
-        join_raw(&mut bob, welcomes.into_iter().next().unwrap())
-            .await
-            .unwrap();
+        join_raw(&mut bob, welcomes.into_iter().next().unwrap()).unwrap();
         let group = openmls::group::MlsGroup::load(
             storage.mls_storage(),
             &openmls::group::GroupId::from_slice(group_id.as_slice()),
@@ -3529,10 +3427,9 @@ async fn registry_defaults_are_implicit_for_key_packages_and_group_membership() 
         let result = alice
             .send(SendIntent::Invite {
                 group_id: group_id.clone(),
-                key_packages: vec![carol.fresh_key_package().await.unwrap()],
+                key_packages: vec![carol.fresh_key_package().unwrap()],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupEvolution {
             welcomes, pending, ..
@@ -3541,16 +3438,14 @@ async fn registry_defaults_are_implicit_for_key_packages_and_group_membership() 
             panic!("expected invite")
         };
         let welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).await.unwrap();
-        join_raw(&mut carol, welcomes.into_iter().next().unwrap())
-            .await
-            .unwrap();
+        alice.confirm_published(pending).unwrap();
+        join_raw(&mut carol, welcomes.into_iter().next().unwrap()).unwrap();
         assert_eq!(carol.members(&group_id).unwrap().len(), 3);
     }
 }
 
-#[tokio::test]
-async fn founding_leaves_omit_default_mls_capabilities() {
+#[test]
+fn founding_leaves_omit_default_mls_capabilities() {
     for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let mut alice = build_profile_client_on_storage(b"alice", storage.clone(), profile);
@@ -3563,7 +3458,6 @@ async fn founding_leaves_omit_default_mls_capabilities() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let group = openmls::group::MlsGroup::load(
             storage.mls_storage(),
@@ -3624,10 +3518,10 @@ fn assert_non_default_mls_capabilities(capabilities: &Capabilities) {
     );
 }
 
-#[tokio::test]
-async fn fresh_key_package_uses_draft10_last_resort_component() {
+#[test]
+fn fresh_key_package_uses_draft10_last_resort_component() {
     let mut alice = build_client(b"a", selfremove_registry());
-    let kp = alice.fresh_key_package().await.unwrap();
+    let kp = alice.fresh_key_package().unwrap();
 
     assert!(is_last_resort_key_package(&kp).unwrap());
 
@@ -3674,8 +3568,8 @@ async fn fresh_key_package_uses_draft10_last_resort_component() {
     );
 }
 
-#[tokio::test]
-async fn create_group_rejects_malformed_last_resort_component() {
+#[test]
+fn create_group_rejects_malformed_last_resort_component() {
     let mut alice = build_client(b"alice", selfremove_registry());
     let key_package = key_package_with_malformed_last_resort_component(b"malformed-last-resort");
     let error = alice
@@ -3687,7 +3581,6 @@ async fn create_group_rejects_malformed_last_resort_component() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("create_group must reject non-empty last-resort component data");
     assert!(
         matches!(&error, EngineError::Backend(message) if message.contains("MalformedLastResortComponent")),
@@ -3704,19 +3597,19 @@ fn legacy_last_resort_extension_remains_decodable() {
     );
 }
 
-#[tokio::test]
-async fn delete_key_package_is_idempotent_noop_when_absent() {
+#[test]
+fn delete_key_package_is_idempotent_noop_when_absent() {
     // Deleting a KeyPackage that is not (or no longer) in storage must be a
     // no-op rather than an error, so the publisher-failure cleanup path is safe
     // to call idempotently across retries (mdk#160).
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_profile_client_on_storage(b"a", storage.clone(), ProtocolProfile::Legacy);
-    let kp = alice.fresh_key_package().await.unwrap();
-    let kept = alice.fresh_key_package().await.unwrap();
+    let kp = alice.fresh_key_package().unwrap();
+    let kept = alice.fresh_key_package().unwrap();
 
-    alice.delete_key_package(&kp).await.unwrap();
+    alice.delete_key_package(&kp).unwrap();
     // Second delete: the bundle is already gone, but this still succeeds.
-    alice.delete_key_package(&kp).await.unwrap();
+    alice.delete_key_package(&kp).unwrap();
     let owned =
         cgka_engine::key_package::durably_owned_key_packages(&storage, ProtocolProfile::Legacy)
             .unwrap();
@@ -3724,17 +3617,17 @@ async fn delete_key_package_is_idempotent_noop_when_absent() {
     assert_eq!(owned[0].bytes(), kept.bytes());
 }
 
-#[tokio::test]
-async fn delete_key_package_removes_bundle_so_welcome_cannot_be_joined() {
+#[test]
+fn delete_key_package_removes_bundle_so_welcome_cannot_be_joined() {
     // mdk#160: fresh_key_package persists the private bundle into
     // storage. After delete_key_package prunes it, a Welcome built against that
     // KeyPackage can no longer be joined because the private bundle is gone.
     let mut alice = build_client(b"alice", selfremove_registry());
     let mut bob = build_client(b"bob", selfremove_registry());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     // Bob prunes the just-generated bundle (as the orphan-cleanup path does).
-    bob.delete_key_package(&bob_kp).await.unwrap();
+    bob.delete_key_package(&bob_kp).unwrap();
 
     let (_gid, result) = alice
         .create_group(CreateGroupRequest {
@@ -3745,12 +3638,11 @@ async fn delete_key_package_removes_bundle_so_welcome_cannot_be_joined() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match result {
         SendResult::GroupCreated { welcomes, pending } => {
             let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.into_iter().next().unwrap()
         }
         _ => unreachable!(),
@@ -3759,19 +3651,18 @@ async fn delete_key_package_removes_bundle_so_welcome_cannot_be_joined() {
     // The private bundle was deleted, so Bob cannot join: OpenMLS finds no
     // matching KeyPackage in storage for the Welcome's referenced hash.
     let error = join_raw(&mut bob, welcome)
-        .await
         .expect_err("join must fail after the key package bundle was deleted");
     assert!(matches!(error, EngineError::MissingWelcomeKeyPackage));
 }
 
-#[tokio::test]
-async fn join_welcome_called_twice_for_same_welcome_errors_on_second_call() {
+#[test]
+fn join_welcome_called_twice_for_same_welcome_errors_on_second_call() {
     // Direct `CgkaEngine::join_welcome` callers skip the ingest-path
     // dedup. Without entry-level dedup, a re-call would re-stage a
     // Welcome on top of an existing group. The second call must error.
     let mut alice = build_client(b"alice", selfremove_registry());
     let mut bob = build_client(b"bob", selfremove_registry());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (_gid, result) = alice
         .create_group(CreateGroupRequest {
@@ -3782,33 +3673,30 @@ async fn join_welcome_called_twice_for_same_welcome_errors_on_second_call() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match result {
         SendResult::GroupCreated { welcomes, pending } => {
             let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.into_iter().next().unwrap()
         }
         _ => unreachable!(),
     };
 
-    join_raw(&mut bob, welcome.clone()).await.unwrap();
-    let err = join_raw(&mut bob, welcome)
-        .await
-        .expect_err("second join_welcome must error");
+    join_raw(&mut bob, welcome.clone()).unwrap();
+    let err = join_raw(&mut bob, welcome).expect_err("second join_welcome must error");
     assert!(matches!(err, EngineError::WelcomeAlreadyProcessed));
 }
 
-#[tokio::test]
-async fn join_welcome_dedup_survives_engine_rebuild_on_same_storage() {
+#[test]
+fn join_welcome_dedup_survives_engine_rebuild_on_same_storage() {
     // Direct `join_welcome` should persist the welcome's terminal state,
     // not rely only on in-memory `seen_message_ids`. A rebuilt engine on
     // the same storage must reject the duplicate before re-staging it.
     let mut alice = build_client(b"alice", selfremove_registry());
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_on_storage(b"bob", selfremove_registry(), bob_storage.clone());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (_gid, result) = alice
         .create_group(CreateGroupRequest {
@@ -3819,37 +3707,35 @@ async fn join_welcome_dedup_survives_engine_rebuild_on_same_storage() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match result {
         SendResult::GroupCreated { welcomes, pending } => {
             let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.into_iter().next().unwrap()
         }
         _ => unreachable!(),
     };
 
-    join_raw(&mut bob, welcome.clone()).await.unwrap();
+    join_raw(&mut bob, welcome.clone()).unwrap();
     drop(bob);
 
     let mut rebuilt_bob = build_client_on_storage(b"bob", selfremove_registry(), bob_storage);
     let err = join_raw(&mut rebuilt_bob, welcome)
-        .await
         .expect_err("rebuilt engine must reject duplicate welcome");
     assert!(matches!(err, EngineError::WelcomeAlreadyProcessed));
 }
 
-#[tokio::test]
-async fn join_welcome_rejected_when_client_no_longer_supports_required_capability() {
+#[test]
+fn join_welcome_rejected_when_client_no_longer_supports_required_capability() {
     // Each route refuses its own genuine Welcome, then joins it after an
     // upgrade.
     for through_ingest in [false, true] {
-        assert_required_capability_welcome_refusal(through_ingest).await;
+        assert_required_capability_welcome_refusal(through_ingest);
     }
 }
 
-async fn assert_required_capability_welcome_refusal(through_ingest: bool) {
+fn assert_required_capability_welcome_refusal(through_ingest: bool) {
     // joining.md:65 / convergence.md:19 — a client MUST reject a Welcome whose
     // resulting group has active required capabilities it cannot apply.
     //
@@ -3864,7 +3750,7 @@ async fn assert_required_capability_welcome_refusal(through_ingest: bool) {
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut capable_carol =
         build_client_on_storage(b"carol", selfremove_registry(), carol_storage.clone());
-    let carol_kp = capable_carol.fresh_key_package().await.unwrap();
+    let carol_kp = capable_carol.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -3875,12 +3761,11 @@ async fn assert_required_capability_welcome_refusal(through_ingest: bool) {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match result {
         SendResult::GroupCreated { welcomes, pending } => {
             let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.into_iter().next().unwrap()
         }
         other => panic!("expected GroupCreated, got {other:?}"),
@@ -3897,16 +3782,14 @@ async fn assert_required_capability_welcome_refusal(through_ingest: bool) {
         build_client_on_storage(b"carol", FeatureRegistry::new(), carol_storage.clone());
     if through_ingest {
         assert!(matches!(
-            ingest_raw(&mut downgraded_carol, welcome.clone())
-                .await
-                .unwrap(),
+            ingest_raw(&mut downgraded_carol, welcome.clone()).unwrap(),
             cgka_traits::ingest::IngestOutcome::Ignored {
                 category: cgka_traits::ingest::InputRejectionCategory::UnsupportedRequiredFeature
             }
         ));
         assert!(carol_storage.has_ingress_dedup_marker(&welcome.id).unwrap());
         assert!(matches!(
-            ingest_raw(&mut downgraded_carol, welcome).await.unwrap(),
+            ingest_raw(&mut downgraded_carol, welcome).unwrap(),
             cgka_traits::ingest::IngestOutcome::Ignored {
                 category: cgka_traits::ingest::InputRejectionCategory::Duplicate
             }
@@ -3919,7 +3802,6 @@ async fn assert_required_capability_welcome_refusal(through_ingest: bool) {
         );
     } else {
         let err = join_raw(&mut downgraded_carol, welcome)
-            .await
             .expect_err("join must be rejected for an unsupported required capability");
         match err {
             EngineError::MissingRequiredCapabilities { required, had } => {
@@ -3951,14 +3833,11 @@ async fn assert_required_capability_welcome_refusal(through_ingest: bool) {
         build_client_on_storage(b"carol", selfremove_registry(), carol_storage.clone());
     if through_ingest {
         assert_eq!(
-            ingest_raw(&mut upgraded_carol, resend).await.unwrap(),
+            ingest_raw(&mut upgraded_carol, resend).unwrap(),
             cgka_traits::ingest::IngestOutcome::Processed
         );
     } else {
-        assert_eq!(
-            join_raw(&mut upgraded_carol, resend).await.unwrap(),
-            group_id
-        );
+        assert_eq!(join_raw(&mut upgraded_carol, resend).unwrap(), group_id);
     }
     assert_eq!(
         upgraded_carol.epoch(&group_id).unwrap(),
@@ -3966,8 +3845,8 @@ async fn assert_required_capability_welcome_refusal(through_ingest: bool) {
     );
 }
 
-#[tokio::test]
-async fn join_welcome_rejected_when_client_lacks_required_app_component() {
+#[test]
+fn join_welcome_rejected_when_client_lacks_required_app_component() {
     // App-component variant of the join capability gate. carol publishes a KP
     // advertising a custom app component; alice requires it; carol then rejoins
     // with an engine that does not support that component.
@@ -3991,7 +3870,7 @@ async fn join_welcome_rejected_when_client_lacks_required_app_component() {
         .build()
         .expect("build capable carol");
     let mut capable_carol = capable_carol;
-    let carol_kp = capable_carol.fresh_key_package().await.unwrap();
+    let carol_kp = capable_carol.fresh_key_package().unwrap();
 
     let (_gid, result) = alice
         .create_group(CreateGroupRequest {
@@ -4005,12 +3884,11 @@ async fn join_welcome_rejected_when_client_lacks_required_app_component() {
             }],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match result {
         SendResult::GroupCreated { welcomes, pending } => {
             let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.into_iter().next().unwrap()
         }
         other => panic!("expected GroupCreated, got {other:?}"),
@@ -4026,7 +3904,6 @@ async fn join_welcome_rejected_when_client_lacks_required_app_component() {
         .build()
         .expect("build downgraded carol");
     let err = join_raw(&mut downgraded_carol, welcome)
-        .await
         .expect_err("join must be rejected for an unsupported required app component");
     assert!(
         matches!(err, EngineError::MissingRequiredCapabilities { ref required, .. }
@@ -4035,14 +3912,14 @@ async fn join_welcome_rejected_when_client_lacks_required_app_component() {
     );
 }
 
-#[tokio::test]
-async fn two_engine_happy_path_create_and_join() {
+#[test]
+fn two_engine_happy_path_create_and_join() {
     let mut alice = build_client(b"alice-id", selfremove_registry());
     let alice_id = alice.self_id();
     let transport_claimed_sender = MemberId::new(pad32(b"mallory-id"));
     let mut bob = build_client(b"bob-id", selfremove_registry());
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (alice_gid, result) = alice
         .create_group(CreateGroupRequest {
@@ -4053,7 +3930,6 @@ async fn two_engine_happy_path_create_and_join() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     // Alice confirms publish → Stable.
@@ -4063,7 +3939,7 @@ async fn two_engine_happy_path_create_and_join() {
         }
         _ => unreachable!(),
     };
-    let event = alice.confirm_published(pending).await.unwrap();
+    let event = alice.confirm_published(pending).unwrap();
     assert!(matches!(
         event,
         cgka_traits::engine::GroupEvent::GroupCreated { .. }
@@ -4076,10 +3952,7 @@ async fn two_engine_happy_path_create_and_join() {
 
     let mut unsealed = raw_unseal(&bob_welcome);
     unsealed.sender = Some(transport_claimed_sender.clone());
-    let bob_gid = bob
-        .join_welcome(bob_welcome, unsealed)
-        .await
-        .expect("bob joins");
+    let bob_gid = bob.join_welcome(bob_welcome, unsealed).expect("bob joins");
 
     assert_eq!(alice_gid, bob_gid, "group ids must match across clients");
     assert_eq!(
@@ -4105,13 +3978,13 @@ async fn two_engine_happy_path_create_and_join() {
     ));
 }
 
-#[tokio::test]
-async fn join_welcome_rejects_wrong_recipient() {
+#[test]
+fn join_welcome_rejects_wrong_recipient() {
     let mut alice = build_client(b"alice-id", selfremove_registry());
     let mut bob = build_client(b"bob-id", selfremove_registry());
     let mut eve = build_client(b"eve-id", selfremove_registry());
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (_gid, result) = alice
         .create_group(CreateGroupRequest {
             name: "".into(),
@@ -4121,7 +3994,6 @@ async fn join_welcome_rejects_wrong_recipient() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     let bob_welcome = match result {
@@ -4133,15 +4005,15 @@ async fn join_welcome_rejects_wrong_recipient() {
     };
 
     // Eve should not be able to consume bob's welcome.
-    let err = join_raw(&mut eve, bob_welcome).await.err().unwrap();
+    let err = join_raw(&mut eve, bob_welcome).err().unwrap();
     assert!(
         matches!(err, EngineError::Peeler(PeelerError::Malformed(reason))
         if reason == "welcome not addressed to this client")
     );
 }
 
-#[tokio::test]
-async fn audit_log_records_welcome_recipient_expectation() {
+#[test]
+fn audit_log_records_welcome_recipient_expectation() {
     // Requirement #9: a welcome targets only the added member, and the
     // create_group outcome carries the welcome in its outbound inventory.
     use marmot_forensics::{AuditEvent, AuditEventKind, MessageArtifactKind, RecipientScope};
@@ -4160,7 +4032,7 @@ async fn audit_log_records_welcome_recipient_expectation() {
         .build()
         .expect("build alice with recorder");
     let mut bob = build_client(b"bob", FeatureRegistry::new());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (gid, result) = alice
         .create_group_with_audit_context(
@@ -4174,11 +4046,10 @@ async fn audit_log_records_welcome_recipient_expectation() {
             },
             None,
         )
-        .await
         .expect("create group with bob");
     match result {
         SendResult::GroupCreated { pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
         }
         _ => panic!("expected GroupCreated"),
     }
@@ -4196,7 +4067,6 @@ async fn audit_log_records_welcome_recipient_expectation() {
             },
             None,
         )
-        .await
         .expect("send app message");
     drop(alice);
 
@@ -4259,8 +4129,8 @@ async fn audit_log_records_welcome_recipient_expectation() {
 
 /// An account with several devices is one recipient of the main message: its
 /// ref appears once and the count is of accounts, not leaves.
-#[tokio::test]
-async fn audit_log_recipient_expectation_counts_each_account_once() {
+#[test]
+fn audit_log_recipient_expectation_counts_each_account_once() {
     use marmot_forensics::{AuditEvent, AuditEventKind, MessageArtifactKind};
 
     let dir = tempfile::tempdir().unwrap();
@@ -4283,8 +4153,8 @@ async fn audit_log_recipient_expectation_counts_each_account_once() {
                 name: "g".into(),
                 description: String::new(),
                 members: vec![
-                    bob_phone.fresh_key_package().await.unwrap(),
-                    bob_laptop.fresh_key_package().await.unwrap(),
+                    bob_phone.fresh_key_package().unwrap(),
+                    bob_laptop.fresh_key_package().unwrap(),
                 ],
                 required_features: vec![],
                 app_components: vec![],
@@ -4292,13 +4162,12 @@ async fn audit_log_recipient_expectation_counts_each_account_once() {
             },
             None,
         )
-        .await
         .expect("create group with both of bob's devices");
     let SendResult::GroupCreated { pending, welcomes } = result else {
         panic!("expected GroupCreated")
     };
     assert_eq!(welcomes.len(), 2);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let payload = app_payload_for(&alice, b"hello");
     alice
         .send_with_audit_context(
@@ -4310,7 +4179,6 @@ async fn audit_log_recipient_expectation_counts_each_account_once() {
             },
             None,
         )
-        .await
         .expect("send app message");
     drop(alice);
 
@@ -4344,8 +4212,8 @@ async fn audit_log_recipient_expectation_counts_each_account_once() {
 /// The strict-cutover Invite gate reads the durable group record to check its
 /// profile. With no record (`get_group` -> `NotFound`) the gate must fail
 /// with that storage error rather than fall through to later stages.
-#[tokio::test]
-async fn current_invite_to_unknown_group_fails_on_missing_record() {
+#[test]
+fn current_invite_to_unknown_group_fails_on_missing_record() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut current = build_profile_client_on_storage(
         b"missing-record-invite",
@@ -4364,7 +4232,6 @@ async fn current_invite_to_unknown_group_fails_on_missing_record() {
             key_packages: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("invite to an unknown group must fail");
     assert!(
         matches!(
@@ -4377,8 +4244,8 @@ async fn current_invite_to_unknown_group_fails_on_missing_record() {
 
 /// A recipient replays both authenticated commits in one pass, including the
 /// earlier activity after the closing disband deletes live MLS state.
-#[tokio::test]
-async fn one_convergence_pass_preserves_rename_before_disband() {
+#[test]
+fn one_convergence_pass_preserves_rename_before_disband() {
     use cgka_traits::engine::{GroupEvent, GroupStateChange};
     use cgka_traits::types::EpochId;
     use sha2::{Digest, Sha256};
@@ -4400,12 +4267,11 @@ async fn one_convergence_pass_preserves_rename_before_disband() {
         .create_group(CreateGroupRequest {
             name: "before rename".into(),
             description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
+            members: vec![bob.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match created {
         SendResult::FoundingGroupCreated { welcomes } => {
@@ -4413,7 +4279,7 @@ async fn one_convergence_pass_preserves_rename_before_disband() {
         }
         other => panic!("expected founding Welcome, got {other:?}"),
     };
-    assert_eq!(join_raw(&mut bob, welcome).await.unwrap(), group_id);
+    assert_eq!(join_raw(&mut bob, welcome).unwrap(), group_id);
     alice.drain_events();
     bob.drain_events();
     let (mut rename, pending) = match alice
@@ -4422,13 +4288,12 @@ async fn one_convergence_pass_preserves_rename_before_disband() {
             name: Some("after rename".into()),
             description: None,
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected rename, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let author_events = alice.drain_events();
     let author_rename = author_events
         .iter()
@@ -4456,11 +4321,10 @@ async fn one_convergence_pass_preserves_rename_before_disband() {
         .send(SendIntent::Disband {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     let mut prepared = None;
     for _ in 0..8 {
-        let sends = alice.advance_convergence(&group_id).await.unwrap();
+        let sends = alice.advance_convergence(&group_id).unwrap();
         match sends.as_slice() {
             [] => clock.advance_ms(1_000),
             [
@@ -4478,7 +4342,7 @@ async fn one_convergence_pass_preserves_rename_before_disband() {
         }
     }
     let (mut disband, pending) = prepared.expect("scheduler prepared disband");
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     for msg in [&mut rename, &mut disband] {
         msg.envelope = TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
@@ -4553,16 +4417,16 @@ async fn one_convergence_pass_preserves_rename_before_disband() {
     assert!(terminal.disbanded.is_some());
     assert!(!terminal.removed);
     assert_eq!(terminal.members.len(), 2);
-    assert!(bob.advance_convergence(&group_id).await.unwrap().is_empty());
+    assert!(bob.advance_convergence(&group_id).unwrap().is_empty());
     assert!(bob.drain_events().is_empty());
 }
 
-#[tokio::test]
-async fn snapshot_names_do_not_embed_plaintext_group_id() {
+#[test]
+fn snapshot_names_do_not_embed_plaintext_group_id() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_client_on_storage(b"alice", FeatureRegistry::new(), storage.clone());
     let mut bob = build_client(b"bob", FeatureRegistry::new());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, created) = alice
         .create_group(CreateGroupRequest {
             name: "g".into(),
@@ -4572,40 +4436,37 @@ async fn snapshot_names_do_not_embed_plaintext_group_id() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("expected a legacy creation");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     // Exercise snapshot creation on founding, invitation and profile update.
     let mut carol = build_client(b"carol", FeatureRegistry::new());
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invited = alice
         .send(SendIntent::Invite {
             group_id: gid.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, .. } = invited else {
         panic!("expected an invitation commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let updated = alice
         .send(SendIntent::UpdateGroupData {
             group_id: gid.clone(),
             name: Some("renamed".into()),
             description: None,
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, .. } = updated else {
         panic!("expected a profile commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let snapshots = storage.list_group_snapshots(&gid).unwrap();
     assert!(
         !snapshots.is_empty(),
@@ -4620,8 +4481,8 @@ async fn snapshot_names_do_not_embed_plaintext_group_id() {
     }
 }
 
-#[tokio::test]
-async fn group_context_exports_the_staged_source_then_confirmation_or_rollback() {
+#[test]
+fn group_context_exports_the_staged_source_then_confirmation_or_rollback() {
     use cgka_traits::types::EpochId;
     const DOMAINS: [(&str, &[u8]); 2] = [
         ("marmot/group-event", b"group-event"),
@@ -4695,7 +4556,7 @@ async fn group_context_exports_the_staged_source_then_confirmation_or_rollback()
             .create_group(CreateGroupRequest {
                 name: "context sources".into(),
                 description: String::new(),
-                members: vec![bob.fresh_key_package().await.unwrap()],
+                members: vec![bob.fresh_key_package().unwrap()],
                 required_features: vec![],
                 app_components: vec![AppComponentData {
                     component_id: NOSTR_ROUTING_COMPONENT_ID,
@@ -4706,17 +4567,13 @@ async fn group_context_exports_the_staged_source_then_confirmation_or_rollback()
                 }],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupCreated { pending, welcomes } = created else {
             panic!("expected a legacy founding publication");
         };
         let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).await.unwrap();
-        assert_eq!(
-            join_raw(&mut bob, welcomes.remove(0)).await.unwrap(),
-            group_id
-        );
+        alice.confirm_published(pending).unwrap();
+        assert_eq!(join_raw(&mut bob, welcomes.remove(0)).unwrap(), group_id);
         assert_ne!(group_id.as_slice(), route);
         let before = checked_context(&alice, &storage, &group_id, 1, false, &route);
         let bob_context = bob.group_context(&group_id).unwrap();
@@ -4732,7 +4589,6 @@ async fn group_context_exports_the_staged_source_then_confirmation_or_rollback()
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("self update must stage an MLS commit");
@@ -4742,13 +4598,13 @@ async fn group_context_exports_the_staged_source_then_confirmation_or_rollback()
             assert!(before.exporter_secret(label) != staged.exporter_secret(label));
         }
         if confirm {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             assert_eq!(
                 checked_context(&alice, &storage, &group_id, 2, false, &route),
                 staged
             );
         } else {
-            alice.publish_failed(pending).await.unwrap();
+            alice.publish_failed(pending).unwrap();
             assert_eq!(
                 checked_context(&alice, &storage, &group_id, 1, false, &route),
                 before
@@ -4757,8 +4613,8 @@ async fn group_context_exports_the_staged_source_then_confirmation_or_rollback()
     }
 }
 
-#[tokio::test]
-async fn creator_refuses_unsupported_required_and_optional_components_before_state() {
+#[test]
+fn creator_refuses_unsupported_required_and_optional_components_before_state() {
     const UNSUPPORTED: u16 = 0xf411;
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_profile_client_on_storage(
@@ -4766,7 +4622,7 @@ async fn creator_refuses_unsupported_required_and_optional_components_before_sta
         storage.clone(),
         ProtocolProfile::Current,
     );
-    let retained = alice.fresh_key_package().await.unwrap();
+    let retained = alice.fresh_key_package().unwrap();
     for optional in [false, true] {
         let component = AppComponentData {
             component_id: UNSUPPORTED,
@@ -4784,12 +4640,10 @@ async fn creator_refuses_unsupported_required_and_optional_components_before_sta
             },
             initial_admins: vec![],
         };
-        let result = alice
-            .create_group_with_optional_app_components(
-                request,
-                if optional { vec![component] } else { vec![] },
-            )
-            .await;
+        let result = alice.create_group_with_optional_app_components(
+            request,
+            if optional { vec![component] } else { vec![] },
+        );
         assert!(
             matches!(result, Err(EngineError::MissingRequiredCapabilities { required, had })
             if required.app_components.contains(UNSUPPORTED) && !had.app_components.contains(UNSUPPORTED))
@@ -4822,15 +4676,14 @@ async fn creator_refuses_unsupported_required_and_optional_components_before_sta
             Timestamp(u64::MAX),
             None,
         )
-        .await
         .unwrap();
     assert_eq!(group_id, chosen);
     assert!(matches!(result, SendResult::FoundingGroupCreated { welcomes } if welcomes.is_empty()));
     assert_eq!(alice.group_record(&group_id).unwrap().epoch.0, 0);
 }
 
-#[tokio::test]
-async fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
+#[test]
+fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
     use cgka_engine::account_identity_proof::{
         AccountIdentityProofRequest, AccountIdentityProofSigner,
     };
@@ -4890,7 +4743,7 @@ async fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
             .peeler(Box::new(MockPeeler))
             .build()
             .unwrap();
-        let proof = proof_from_key_package(&engine.fresh_key_package().await.unwrap());
+        let proof = proof_from_key_package(&engine.fresh_key_package().unwrap());
         drop(engine);
         storage.close().unwrap();
         proof
@@ -4910,7 +4763,7 @@ async fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
         .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
-    let fresh = engine.fresh_key_package().await.unwrap();
+    let fresh = engine.fresh_key_package().unwrap();
     assert_eq!(proof_from_key_package(&fresh), original);
     assert_eq!(
         key_package_metadata(&fresh).unwrap().protocol_profile,
@@ -4921,8 +4774,8 @@ async fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
 
 /// Failed founding must not steal an existing group's transport route, even
 /// when the failed request names that already-used, valid routing handle.
-#[tokio::test]
-async fn failed_legacy_founding_preserves_an_existing_live_route() {
+#[test]
+fn failed_legacy_founding_preserves_an_existing_live_route() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("founding-route-rollback.sqlite");
     let key = SqlCipherKey::raw([0x86; 32]);
@@ -4967,20 +4820,19 @@ async fn failed_legacy_founding_preserves_an_existing_live_route() {
         .create_group(CreateGroupRequest {
             name: "existing routed group".into(),
             description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
+            members: vec![bob.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![component.clone()],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("expected legacy group")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(
-        join_raw(&mut bob, welcomes.remove(0)).await.unwrap(),
+        join_raw(&mut bob, welcomes.remove(0)).unwrap(),
         existing_group
     );
     alice.drain_events();
@@ -5006,19 +4858,17 @@ async fn failed_legacy_founding_preserves_an_existing_live_route() {
           AND (SELECT json_array_length(json_extract(record, '$.members')) FROM cgka_groups WHERE id = NEW.group_id) = 3
          BEGIN SELECT RAISE(ABORT, 'founding-route-welcome-fault'); END;"
     ).unwrap();
-    let failed = alice
-        .create_group(CreateGroupRequest {
-            name: "failed routed group".into(),
-            description: String::new(),
-            members: vec![
-                carol.fresh_key_package().await.unwrap(),
-                dave.fresh_key_package().await.unwrap(),
-            ],
-            required_features: vec![],
-            app_components: vec![component],
-            initial_admins: vec![],
-        })
-        .await;
+    let failed = alice.create_group(CreateGroupRequest {
+        name: "failed routed group".into(),
+        description: String::new(),
+        members: vec![
+            carol.fresh_key_package().unwrap(),
+            dave.fresh_key_package().unwrap(),
+        ],
+        required_features: vec![],
+        app_components: vec![component],
+        initial_admins: vec![],
+    });
     assert!(
         matches!(&failed, Err(EngineError::Storage(cgka_traits::storage::StorageError::Backend(detail)))
         if detail.contains("founding-route-welcome-fault")),
@@ -5039,7 +4889,6 @@ async fn failed_legacy_founding_preserves_an_existing_live_route() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     let SendResult::ApplicationMessage { msg, .. } = sent else {
         panic!("expected application")
@@ -5048,7 +4897,7 @@ async fn failed_legacy_founding_preserves_an_existing_live_route() {
         matches!(&msg.envelope, TransportEnvelope::GroupMessage {transport_group_id} if transport_group_id == &route)
     );
     assert_eq!(
-        alice.ingest(msg).await.unwrap(),
+        alice.ingest(msg).unwrap(),
         cgka_traits::ingest::IngestOutcome::Processed,
         "failed creation displaced a live group's route"
     );
@@ -5075,13 +4924,12 @@ async fn failed_legacy_founding_preserves_an_existing_live_route() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     let SendResult::ApplicationMessage { msg, .. } = sent else {
         panic!("expected application")
     };
     assert_eq!(
-        reopened.ingest(msg).await.unwrap(),
+        reopened.ingest(msg).unwrap(),
         cgka_traits::ingest::IngestOutcome::Processed
     );
 }
@@ -5089,8 +4937,8 @@ async fn failed_legacy_founding_preserves_an_existing_live_route() {
 /// A create whose founders' Welcomes the size check finds too large is refused
 /// before its canonical write: no group, no events, no orphaned OpenMLS state,
 /// and the same founders can be added once the Welcomes fit (mdk#2334).
-#[tokio::test]
-async fn create_whose_welcome_fails_the_size_check_writes_no_group() {
+#[test]
+fn create_whose_welcome_fails_the_size_check_writes_no_group() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Sizes {
@@ -5116,8 +4964,8 @@ async fn create_whose_welcome_fails_the_size_check_writes_no_group() {
     let mut bob = build_current_client(b"bob-oversized-welcome");
     let mut carol = build_current_client(b"carol-oversized-welcome");
     let founders = vec![
-        bob.fresh_key_package().await.unwrap(),
-        carol.fresh_key_package().await.unwrap(),
+        bob.fresh_key_package().unwrap(),
+        carol.fresh_key_package().unwrap(),
     ];
     let request = || CreateGroupRequest {
         name: "oversized welcome".into(),
@@ -5133,14 +4981,12 @@ async fn create_whose_welcome_fails_the_size_check_writes_no_group() {
         answer: Some(EventSizeClass::From64To128Kib),
         judged: AtomicUsize::new(0),
     };
-    let refused = alice
-        .create_group_with_optional_app_components_and_audit_context(
-            request(),
-            Vec::new(),
-            Some(&too_large),
-            None,
-        )
-        .await;
+    let refused = alice.create_group_with_optional_app_components_and_audit_context(
+        request(),
+        Vec::new(),
+        Some(&too_large),
+        None,
+    );
 
     assert!(
         matches!(
@@ -5175,7 +5021,6 @@ async fn create_whose_welcome_fails_the_size_check_writes_no_group() {
             Some(&fits),
             None,
         )
-        .await
         .unwrap();
     assert_eq!(fits.judged.load(Ordering::SeqCst), 2);
     assert_eq!(alice.members(&group_id).unwrap().len(), 3);
@@ -5199,7 +5044,7 @@ impl cgka_traits::EntropySource for AtTime {
 
 /// `alice`'s founding Welcome to `bob` and the staged Welcome of her invite
 /// of `carol` into the same group, as the KeyPackages they answer.
-async fn founding_and_invite_welcomes(
+fn founding_and_invite_welcomes(
     alice: &mut Engine<SqliteAccountStorage>,
     bob: &cgka_traits::engine::KeyPackage,
     carol: &cgka_traits::engine::KeyPackage,
@@ -5213,7 +5058,6 @@ async fn founding_and_invite_welcomes(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes: founding } = created else {
         panic!("a current-profile founding create")
@@ -5227,7 +5071,6 @@ async fn founding_and_invite_welcomes(
             key_packages: vec![carol.clone()],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("an invite commit")
@@ -5242,8 +5085,8 @@ async fn founding_and_invite_welcomes(
 /// then on (mdk#3589). A device link's Welcome keeps the deadline its link
 /// gives it (`a_links_welcome_keeps_its_delivery_deadline`,
 /// `a_founding_welcome_keeps_its_delivery_deadline`).
-#[tokio::test]
-async fn invite_and_founding_welcomes_are_deliverable_for_the_window_or_their_key_packages_life() {
+#[test]
+fn invite_and_founding_welcomes_are_deliverable_for_the_window_or_their_key_packages_life() {
     // Stated here, not read from the engine, so a changed policy fails it.
     const WINDOW: u64 = 7 * 24 * 60 * 60;
     use cgka_engine::engine::OutboundWelcomeStatus;
@@ -5255,16 +5098,14 @@ async fn invite_and_founding_welcomes_are_deliverable_for_the_window_or_their_ke
     };
     let bob = build_current_client(b"bob-window")
         .fresh_key_package()
-        .await
         .unwrap();
     let carol = build_current_client(b"carol-window")
         .fresh_key_package()
-        .await
         .unwrap();
 
     let mut alice = build_current_client(b"alice-window");
     let staged_after = unix_now();
-    let ids = founding_and_invite_welcomes(&mut alice, &bob, &carol).await;
+    let ids = founding_and_invite_welcomes(&mut alice, &bob, &carol);
     let staged_before = unix_now();
     for id in &ids {
         let deadline = alice.sent_welcome_deliver_until(id).unwrap().unwrap();
@@ -5294,7 +5135,7 @@ async fn invite_and_founding_welcomes_are_deliverable_for_the_window_or_their_ke
         .maintenance_sources(clock.clone(), clock)
         .build()
         .unwrap();
-    let ids = founding_and_invite_welcomes(&mut late, &bob, &carol).await;
+    let ids = founding_and_invite_welcomes(&mut late, &bob, &carol);
     for (id, key_package) in ids.iter().zip([&bob, &carol]) {
         assert_eq!(
             late.sent_welcome_deliver_until(id).unwrap(),
@@ -5311,17 +5152,15 @@ async fn invite_and_founding_welcomes_are_deliverable_for_the_window_or_their_ke
 /// with its pending commit is not, and its commit still confirms; once that
 /// promotes it, it is marked once. Recording its expiry is the mark's only
 /// later change.
-#[tokio::test]
-async fn an_owed_welcome_marked_expired_stays_expired_and_a_staged_one_is_not_marked() {
+#[test]
+fn an_owed_welcome_marked_expired_stays_expired_and_a_staged_one_is_not_marked() {
     use cgka_engine::engine::{OutboundWelcomeStatus, WelcomeSettlement};
     use cgka_traits::message::WelcomeExpiry;
     let bob = build_current_client(b"bob-expiry")
         .fresh_key_package()
-        .await
         .unwrap();
     let carol = build_current_client(b"carol-expiry")
         .fresh_key_package()
-        .await
         .unwrap();
     let mut alice = build_current_client(b"alice-expiry");
     let (group_id, created) = alice
@@ -5333,7 +5172,6 @@ async fn an_owed_welcome_marked_expired_stays_expired_and_a_staged_one_is_not_ma
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes: founding } = created else {
         panic!("a current-profile founding create")
@@ -5349,7 +5187,6 @@ async fn an_owed_welcome_marked_expired_stays_expired_and_a_staged_one_is_not_ma
             key_packages: vec![carol],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("an invite commit")
@@ -5370,7 +5207,7 @@ async fn an_owed_welcome_marked_expired_stays_expired_and_a_staged_one_is_not_ma
         Some(OutboundWelcomeStatus::PastDeadline)
     );
     assert!(alice.unrecorded_welcome_expiries().unwrap().ids.is_empty());
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     // Owed once its commit confirmed, it is marked like the founding one.
     for id in [&founding[0].id, invite] {
         let deadline = alice.sent_welcome_deliver_until(id).unwrap().unwrap();
@@ -5407,8 +5244,8 @@ async fn an_owed_welcome_marked_expired_stays_expired_and_a_staged_one_is_not_ma
 /// in both required (`CreateGroupRequest.app_components`) and optional
 /// (`optional_app_components`) inputs so a newly created group cannot install
 /// `Disbanded` without a disband commit or tombstone (mdk#2456).
-#[tokio::test]
-async fn create_group_rejects_lifecycle_override_in_required_and_optional_inputs() {
+#[test]
+fn create_group_rejects_lifecycle_override_in_required_and_optional_inputs() {
     use cgka_traits::app_components::encode_group_lifecycle_v1;
     for state in [GroupLifecycleV1::Disbanded, GroupLifecycleV1::Active] {
         let lifecycle_override = AppComponentData {
@@ -5426,7 +5263,6 @@ async fn create_group_rejects_lifecycle_override_in_required_and_optional_inputs
                 app_components: vec![lifecycle_override.clone()],
                 initial_admins: vec![],
             })
-            .await
             .expect_err("required initial app_components must reject lifecycle override");
         assert!(
             matches!(req_err, EngineError::Other(ref msg) if msg == "group creation request cannot override engine-owned app components"),
@@ -5446,7 +5282,6 @@ async fn create_group_rejects_lifecycle_override_in_required_and_optional_inputs
                 },
                 vec![lifecycle_override],
             )
-            .await
             .expect_err("optional initial app_components must reject lifecycle override");
         assert!(
             matches!(opt_err, EngineError::Other(ref msg) if msg == "group creation request cannot override engine-owned app components"),
@@ -5460,8 +5295,8 @@ async fn create_group_rejects_lifecycle_override_in_required_and_optional_inputs
 /// must be rejected with `EngineError::InvalidWelcome` in both Current and
 /// Legacy profiles, leaving no group state and preserving the invitee's
 /// KeyPackage, while an identical Welcome with `Active` joins cleanly (mdk#3795).
-#[tokio::test]
-async fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles() {
+#[test]
+fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles() {
     use cgka_engine::provider::EngineOpenMlsProvider;
     use cgka_traits::app_components::encode_group_lifecycle_v1;
     use cgka_traits::storage::AccountDeviceSignerStorage as _;
@@ -5485,7 +5320,7 @@ async fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles
                 bob_storage.clone(),
                 profile,
             );
-            let bob_kp = bob.fresh_key_package().await.unwrap();
+            let bob_kp = bob.fresh_key_package().unwrap();
             let (gid, created) = alice
                 .create_group(CreateGroupRequest {
                     name: "welcome-lifecycle".into(),
@@ -5495,10 +5330,9 @@ async fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles
                     app_components: vec![],
                     initial_admins: vec![],
                 })
-                .await
                 .unwrap();
             if let SendResult::GroupCreated { pending, .. } = created {
-                alice.confirm_published(pending).await.unwrap();
+                alice.confirm_published(pending).unwrap();
             }
 
             let crypto = cgka_engine::provider::new_crypto();
@@ -5562,7 +5396,7 @@ async fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles
             id_material.extend_from_slice(recipient.as_slice());
             let wrapped = raw_welcome_message(hash_id(&id_material), welcome_bytes, recipient);
 
-            let result = join_raw(&mut bob, wrapped).await;
+            let result = join_raw(&mut bob, wrapped);
             if lifecycle == GroupLifecycleV1::Disbanded {
                 assert!(
                     matches!(result, Err(EngineError::InvalidWelcome)),
@@ -5596,8 +5430,8 @@ async fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles
 /// Commits) carries only the target recipient's `EncryptedGroupSecrets` entry,
 /// removes the `153*k` secrets-list growth term before size checks run, and
 /// joins cleanly through unmodified receivers (#3516 PR 1, Rule R11).
-#[tokio::test]
-async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
+#[test]
+fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     use std::collections::BTreeSet;
     use std::sync::Mutex;
     use tls_codec::Size as _;
@@ -5636,7 +5470,7 @@ async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     ];
     let mut founder_kps = Vec::with_capacity(founders.len());
     for peer in &mut founders {
-        founder_kps.push(peer.fresh_key_package().await.unwrap());
+        founder_kps.push(peer.fresh_key_package().unwrap());
     }
 
     let size_check = CapturingSizeCheck {
@@ -5656,7 +5490,6 @@ async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
             Some(&size_check),
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected FoundingGroupCreated");
@@ -5690,8 +5523,8 @@ async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     }
 
     let sealed_founding = seal_and_bind(&mut alice, &welcomes);
-    for (peer, sealed) in founders.iter_mut().zip(sealed_founding.into_iter()) {
-        assert_eq!(join_raw(peer, sealed).await.unwrap(), group_id);
+    for (peer, sealed) in founders.iter_mut().zip(sealed_founding) {
+        assert_eq!(join_raw(peer, sealed).unwrap(), group_id);
         assert_eq!(
             peer.epoch(&group_id).unwrap(),
             alice.epoch(&group_id).unwrap()
@@ -5709,7 +5542,7 @@ async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     ];
     let mut later_kps = Vec::with_capacity(later_peers.len());
     for peer in &mut later_peers {
-        later_kps.push(peer.fresh_key_package().await.unwrap());
+        later_kps.push(peer.fresh_key_package().unwrap());
     }
 
     let SendResult::GroupEvolution {
@@ -5722,7 +5555,6 @@ async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
             key_packages: later_kps.clone(),
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution");
@@ -5730,7 +5562,7 @@ async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     assert_eq!(invite_welcomes.len(), 6);
 
     let sealed_invites = seal_and_bind(&mut alice, &invite_welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let mut distinct_invite_payloads = BTreeSet::new();
     for (idx, (outbound, kp)) in invite_welcomes.iter().zip(later_kps.iter()).enumerate() {
@@ -5756,8 +5588,8 @@ async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
         );
     }
 
-    for (peer, sealed) in later_peers.iter_mut().zip(sealed_invites.into_iter()) {
-        assert_eq!(join_raw(peer, sealed).await.unwrap(), group_id);
+    for (peer, sealed) in later_peers.iter_mut().zip(sealed_invites) {
+        assert_eq!(join_raw(peer, sealed).unwrap(), group_id);
         assert_eq!(
             peer.epoch(&group_id).unwrap(),
             alice.epoch(&group_id).unwrap()
