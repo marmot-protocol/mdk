@@ -609,7 +609,12 @@ impl<S: StorageProvider> Engine<S> {
 
         // 2. Build the group config with leaf capabilities, MLS
         //    RequiredCapabilities, and Marmot app-component state.
-        let leaf_caps = leaf_capabilities(&self.registry, ciphersuite, self.new_protocol_profile);
+        let leaf_caps = leaf_capabilities(
+            &self.registry,
+            &self.supported_ciphersuites,
+            ciphersuite,
+            self.new_protocol_profile,
+        );
         debug_assert_eq!(
             self.identity.protocol_profile(),
             self.new_protocol_profile,

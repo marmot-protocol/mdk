@@ -22,8 +22,9 @@ use super::ids::{
 };
 use super::published_records::{
     AccountRelayListStatus, DirectoryFreshness, FetchedKeyPackage, cache_watermarks_allow,
-    evidence_allows_key_package, key_package_from_record, merge_relay_list_status,
-    network_package_allows, push_unique_strings, relay_list_state_from_event,
+    evidence_allows_cached_key_package, evidence_allows_fetched_key_package,
+    key_package_from_record, merge_relay_list_status, network_package_allows, push_unique_strings,
+    relay_list_state_from_event,
 };
 use super::records::{
     DirectoryKeyPackage, FetchedFollowList, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA,
@@ -364,13 +365,7 @@ impl<R: DirectoryResources> Directory<R> {
             && let Some(cached) = record.key_package.as_ref()
         {
             let evidence = shared_storage.key_package_evidence_snapshot(account_id_hex)?;
-            if !evidence_allows_key_package(
-                &evidence,
-                Some(cached.key_package_id.as_str()),
-                &cached.key_package_event_id,
-                cached.created_at,
-                self.directory_freshness(),
-            ) {
+            if !evidence_allows_cached_key_package(&evidence, cached, self.directory_freshness()) {
                 record.key_package = None;
             }
         }
@@ -412,14 +407,10 @@ impl<R: DirectoryResources> Directory<R> {
             replace_cross_slot,
             freshness,
             |_, evidence| {
-                Ok(evidence_allows_key_package(
-                    evidence,
-                    Some(&fetched.key_package_id),
-                    &fetched.key_package_event_id,
-                    fetched.created_at,
-                    freshness,
+                Ok(
+                    evidence_allows_fetched_key_package(evidence, fetched, freshness)
+                        .then_some(fetched),
                 )
-                .then_some(fetched))
             },
         )
     }
@@ -492,13 +483,7 @@ impl<R: DirectoryResources> Directory<R> {
                 // Drop any cached KeyPackage that the shared journal now fences
                 // (deleted by kind-5 or superseded by a newer replacement).
                 if let Some(cached) = entry.key_package.as_ref()
-                    && !evidence_allows_key_package(
-                        &evidence,
-                        Some(cached.key_package_id.as_str()),
-                        &cached.key_package_event_id,
-                        cached.created_at,
-                        freshness,
-                    )
+                    && !evidence_allows_cached_key_package(&evidence, cached, freshness)
                 {
                     entry.key_package = None;
                     mutated = true;
@@ -561,13 +546,7 @@ impl<R: DirectoryResources> Directory<R> {
                     return Ok(false);
                 };
                 let evidence = shared.key_package_evidence_snapshot(&entry.account_id_hex)?;
-                if !evidence_allows_key_package(
-                    &evidence,
-                    Some(cached.key_package_id.as_str()),
-                    &cached.key_package_event_id,
-                    cached.created_at,
-                    freshness,
-                ) {
+                if !evidence_allows_cached_key_package(&evidence, cached, freshness) {
                     entry.key_package = None;
                     return Ok(true);
                 }

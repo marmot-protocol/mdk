@@ -246,8 +246,10 @@ mod pq {
     use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
     use cgka_traits::app_components::{
         ACCOUNT_DEVICES_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, AppComponentData,
-        DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, DeviceEntryV1, DeviceRosterV1,
-        DeviceSlotId, decode_components_list, default_group_components, encode_device_roster_v1,
+        DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, DeviceEntryV1,
+        DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId,
+        decode_components_list, default_group_components, encode_device_roster_update_v1,
+        encode_device_roster_v1,
     };
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::engine::{
@@ -258,7 +260,7 @@ mod pq {
     use cgka_traits::maintenance::{
         KeyPackageLifecycleState, MaintenancePhase, SystemWallClock, WallClock,
     };
-    use cgka_traits::storage::StorageProvider as _;
+    use cgka_traits::storage::{DeviceGroupWelcomeExpectation, StorageProvider as _};
     use cgka_traits::types::GroupId;
     use openmls::group::MlsGroup;
     use openmls::prelude::{
@@ -640,20 +642,36 @@ mod pq {
             .unwrap()
         );
 
-        // Phase B remains out of scope: each LeafNode advertises ONLY its own ciphersuite.
+        // Phase B: every LeafNode advertises ALL locally supported registered ciphersuites.
+        let expected_leaf_suites = [
+            VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE),
+            VerifiableCiphersuite::from(PQ_SUITE),
+        ];
         assert_eq!(
             parse_mls_key_package(&bob_kp_c)
                 .leaf_node()
                 .capabilities()
                 .ciphersuites(),
-            &[VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE)]
+            &expected_leaf_suites
         );
         assert_eq!(
             parse_mls_key_package(&bob_kp_pq)
                 .leaf_node()
                 .capabilities()
                 .ciphersuites(),
-            &[VerifiableCiphersuite::from(PQ_SUITE)]
+            &expected_leaf_suites
+        );
+        assert_eq!(
+            cgka_engine::key_package_metadata(&bob_kp_c)
+                .unwrap()
+                .advertised_ciphersuites,
+            vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(PQ_SUITE)]
+        );
+        assert_eq!(
+            cgka_engine::key_package_metadata(&bob_kp_pq)
+                .unwrap()
+                .advertised_ciphersuites,
+            vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(PQ_SUITE)]
         );
 
         // Create both 0x0001 and PQ groups from the SAME Alice engine, adding Bob inline.
@@ -702,14 +720,14 @@ mod pq {
         );
         assert_eq!(alice.group_ciphersuite(&pq_gid).unwrap(), PQ_SUITE);
 
-        // LeafNode capabilities in each group advertise strictly that group's single ciphersuite.
+        // LeafNode capabilities in each group advertise all locally supported suites.
         assert_eq!(
             load_mls_group(&alice_storage, &classical_gid)
                 .own_leaf_node()
                 .unwrap()
                 .capabilities()
                 .ciphersuites(),
-            &[VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE)]
+            &expected_leaf_suites
         );
         assert_eq!(
             load_mls_group(&alice_storage, &pq_gid)
@@ -717,7 +735,7 @@ mod pq {
                 .unwrap()
                 .capabilities()
                 .ciphersuites(),
-            &[VerifiableCiphersuite::from(PQ_SUITE)]
+            &expected_leaf_suites
         );
 
         // Bob joins both inline.
@@ -1861,6 +1879,404 @@ mod pq {
             &pq_gid,
             "hello-after-pq-recovery",
             1_700_000_100,
+        );
+    }
+
+    #[test]
+    fn full_list_ciphersuites_refresh_via_self_update_and_backward_compat_classical_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("alice.sqlite");
+        let bob_db = dir.path().join("bob.sqlite");
+
+        // Both start classical-only on 0x0001.
+        let (mut alice, _alice_storage, _) =
+            open_multi_suite_on_path(&alice_db, b"ms-refresh-alice", &[DEFAULT_CIPHERSUITE]);
+        let (mut bob, _bob_storage, _) =
+            open_multi_suite_on_path(&bob_db, b"ms-refresh-bob", &[DEFAULT_CIPHERSUITE]);
+
+        let old_alice_kp = alice.fresh_key_package().unwrap();
+        assert!(
+            alice
+                .key_package_advertises_current_capabilities(&old_alice_kp)
+                .unwrap()
+        );
+        let bob_kp = bob.fresh_key_package().unwrap();
+
+        let (gid, welcomes) = match alice
+            .create_group(CreateGroupRequest {
+                name: "Upgradeable Classical".into(),
+                description: String::new(),
+                members: vec![bob_kp],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(&mut alice, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        assert_eq!(join_raw(&mut bob, welcomes[0].clone()).unwrap(), gid);
+        assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            alice
+                .own_leaf_advertises_ciphersuite(&gid, DEFAULT_CIPHERSUITE)
+                .unwrap()
+        );
+        assert!(
+            !alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+
+        // Reopen Alice with [0x0001, 0x0020] while Bob remains classical-only [0x0001].
+        drop(alice);
+        let expanded = [DEFAULT_CIPHERSUITE, PQ_SUITE];
+        let (mut alice, alice_storage, _) =
+            open_multi_suite_on_path(&alice_db, b"ms-refresh-alice", &expanded);
+
+        assert!(
+            !alice
+                .key_package_advertises_current_capabilities(&old_alice_kp)
+                .unwrap(),
+            "old 0x0001 KeyPackage must be stale once supported_ciphersuites expands"
+        );
+        let refreshed_kp = alice.fresh_key_package().unwrap();
+        assert!(
+            alice
+                .key_package_advertises_current_capabilities(&refreshed_kp)
+                .unwrap()
+        );
+        assert_eq!(
+            parse_mls_key_package(&refreshed_kp)
+                .leaf_node()
+                .capabilities()
+                .ciphersuites(),
+            &[
+                VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE),
+                VerifiableCiphersuite::from(PQ_SUITE),
+            ]
+        );
+
+        // Existing group leaf is stale for ciphersuites without disturbing app_components contract.
+        assert!(alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            !alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+        assert!(
+            alice
+                .own_leaf_missing_app_components(&gid)
+                .unwrap()
+                .is_empty(),
+            "own_leaf_missing_app_components keeps its AppComponentSet contract"
+        );
+
+        // SelfUpdate refreshes Alice's active leaf ciphersuites, preserving extensions,
+        // and classical-only Bob ingests + communicates seamlessly.
+        let SendResult::GroupEvolution {
+            msg: refresh_commit,
+            pending,
+            ..
+        } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from SelfUpdate");
+        };
+        alice.confirm_published(pending).unwrap();
+        assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+        assert_eq!(
+            load_mls_group(&alice_storage, &gid)
+                .own_leaf_node()
+                .unwrap()
+                .capabilities()
+                .ciphersuites(),
+            &[
+                VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE),
+                VerifiableCiphersuite::from(PQ_SUITE),
+            ]
+        );
+
+        deliver_and_settle_commit(&mut bob, &gid, refresh_commit);
+        exchange_message_and_self_update(
+            &mut bob,
+            &mut alice,
+            &mut [],
+            &gid,
+            "classical-peer-still-ok",
+            1_700_000_200,
+        );
+
+        // Dropping PQ_SUITE back to [0x0001] marks the leaf stale again and SelfUpdate removes it.
+        drop(alice);
+        let (mut alice, alice_storage, _) =
+            open_multi_suite_on_path(&alice_db, b"ms-refresh-alice", &[DEFAULT_CIPHERSUITE]);
+        assert!(alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+        let SendResult::GroupEvolution {
+            msg: downgrade_commit,
+            pending,
+            ..
+        } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from SelfUpdate");
+        };
+        alice.confirm_published(pending).unwrap();
+        assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            !alice
+                .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
+                .unwrap()
+        );
+        assert_eq!(
+            load_mls_group(&alice_storage, &gid)
+                .own_leaf_node()
+                .unwrap()
+                .capabilities()
+                .ciphersuites(),
+            &[VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE)]
+        );
+        deliver_and_settle_commit(&mut bob, &gid, downgrade_commit);
+    }
+
+    #[test]
+    fn sibling_leaf_advertises_ciphersuite_reflects_device_group_self_update_and_preserves_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_db = dir.path().join("primary.sqlite");
+        let sibling_db = dir.path().join("sibling.sqlite");
+
+        let (mut primary, _primary_storage, _) = open_multi_suite_on_path_with_components(
+            &primary_db,
+            b"shared-account",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
+        );
+        let (mut sibling, _sibling_storage, _) = open_multi_suite_on_path_with_components(
+            &sibling_db,
+            b"shared-account",
+            &[DEFAULT_CIPHERSUITE],
+            &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
+        );
+
+        let primary_slot: DeviceSlotId = [0x11; 32];
+        let sibling_slot: DeviceSlotId = [0x22; 32];
+        for (engine, slot) in [(&mut primary, primary_slot), (&mut sibling, sibling_slot)] {
+            let mut lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(slot));
+            let _ = engine
+                .stage_key_package_replacement_for_ciphersuite(
+                    &mut lifecycle,
+                    SystemWallClock.now(),
+                    3600,
+                    Vec::new(),
+                    DEFAULT_CIPHERSUITE,
+                )
+                .unwrap();
+            lifecycle.phase = MaintenancePhase::Complete;
+            engine
+                .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle, DEFAULT_CIPHERSUITE)
+                .unwrap();
+        }
+        let mut devices = std::collections::BTreeMap::new();
+        devices.insert(
+            primary_slot,
+            DeviceEntryV1 {
+                label: "Primary".into(),
+                tag_signature_key: Some(
+                    primary
+                        .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                        .unwrap(),
+                ),
+                ..DeviceEntryV1::default()
+            },
+        );
+        let mut roster = DeviceRosterV1 {
+            leaf_tag_key: [0x79; 32].into(),
+            devices,
+            ..DeviceRosterV1::default()
+        };
+
+        let (device_gid, _) = primary
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "Device Group".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![AppComponentData {
+                        component_id: DEVICE_ROSTER_COMPONENT_ID,
+                        data: encode_device_roster_v1(&roster).unwrap(),
+                    }],
+                    initial_admins: vec![],
+                },
+                DEFAULT_CIPHERSUITE,
+            )
+            .unwrap();
+        primary
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+
+        let sibling_kp = sibling.fresh_key_package().unwrap();
+        let sibling_kp_ref = hex::decode(
+            cgka_engine::key_package_metadata(&sibling_kp)
+                .unwrap()
+                .key_package_ref_hex,
+        )
+        .unwrap();
+        sibling
+            .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
+                group_id: device_gid.clone(),
+                sender_signature_key: primary.own_signature_key(),
+                key_package_ref: sibling_kp_ref.clone(),
+                expires_at: u64::MAX,
+            })
+            .unwrap();
+        let sibling_entry = DeviceEntryV1 {
+            label: "Sibling".into(),
+            announced_key_package: Some(sibling_kp_ref),
+            tag_signature_key: Some(
+                sibling
+                    .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                    .unwrap(),
+            ),
+            ..DeviceEntryV1::default()
+        };
+        roster.devices.insert(sibling_slot, sibling_entry.clone());
+        let roster_update = encode_device_roster_update_v1(
+            &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+                sibling_slot,
+                sibling_entry,
+            )])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let SendResult::GroupEvolution {
+            msg: _,
+            welcomes,
+            pending,
+        } = primary
+            .send(SendIntent::LinkDevice {
+                group_id: device_gid.clone(),
+                key_package: sibling_kp,
+                roster_update,
+                deliver_until: Timestamp(u64::MAX),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from LinkDevice");
+        };
+        primary.confirm_published(pending).unwrap();
+        let welcomes = seal_and_bind(&mut primary, &welcomes);
+        assert_eq!(
+            join_raw(&mut sibling, welcomes[0].clone()).unwrap(),
+            device_gid
+        );
+        sibling
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+
+        // Sibling self-updates while classical-only so its device-group leaf carries
+        // a valid device tag for `sibling_slot` advertising only `0x0001`.
+        let SendResult::GroupEvolution {
+            msg: classical_tag_update,
+            pending,
+            ..
+        } = sibling
+            .send(SendIntent::SelfUpdate {
+                group_id: device_gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from sibling classical SelfUpdate");
+        };
+        sibling.confirm_published(pending).unwrap();
+        deliver_and_settle_commit(&mut primary, &device_gid, classical_tag_update);
+        assert!(
+            primary
+                .sibling_leaf_advertises_ciphersuite(
+                    &device_gid,
+                    &roster,
+                    &sibling_slot,
+                    DEFAULT_CIPHERSUITE
+                )
+                .unwrap()
+        );
+        assert!(
+            !primary
+                .sibling_leaf_advertises_ciphersuite(&device_gid, &roster, &sibling_slot, PQ_SUITE)
+                .unwrap()
+        );
+
+        // Reopen sibling with [0x0001, 0x0020] and self-update in the device group.
+        drop(sibling);
+        let (mut sibling, sibling_storage, _) = open_multi_suite_on_path_with_components(
+            &sibling_db,
+            b"shared-account",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
+        );
+        sibling
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+        assert!(sibling.own_leaf_ciphersuites_stale(&device_gid).unwrap());
+        let SendResult::GroupEvolution {
+            msg: sibling_refresh,
+            pending,
+            ..
+        } = sibling
+            .send(SendIntent::SelfUpdate {
+                group_id: device_gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from sibling SelfUpdate");
+        };
+        sibling.confirm_published(pending).unwrap();
+        assert!(!sibling.own_leaf_ciphersuites_stale(&device_gid).unwrap());
+        assert_eq!(
+            device_tag_claim(
+                load_mls_group(&sibling_storage, &device_gid)
+                    .own_leaf_node()
+                    .unwrap(),
+                &roster
+            ),
+            DeviceTagClaim::Device(sibling_slot)
+        );
+
+        deliver_and_settle_commit(&mut primary, &device_gid, sibling_refresh);
+        assert!(
+            primary
+                .sibling_leaf_advertises_ciphersuite(&device_gid, &roster, &sibling_slot, PQ_SUITE)
+                .unwrap()
+        );
+        assert!(
+            primary
+                .sibling_leaf_advertises_ciphersuite(
+                    &device_gid,
+                    &roster,
+                    &sibling_slot,
+                    DEFAULT_CIPHERSUITE
+                )
+                .unwrap()
         );
     }
 }

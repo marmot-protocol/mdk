@@ -6,17 +6,18 @@
 //! `MarmotApp` state. The account's own KeyPackage inventory stays in
 //! `crate::key_package_records`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cgka_engine::key_package::{KeyPackageMetadata, KeyPackageRequirements, key_package_metadata};
-use cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START;
+use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+use cgka_traits::app_components::{DeviceSlotId, PRIVATE_USE_APP_COMPONENT_ID_START};
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::{MessageId, TransportEndpoint};
+use cgka_traits::{MessageId, TransportEndpoint, derive_suite_slot, parse_canonical_slot_id};
 use serde::{Deserialize, Serialize};
 use transport_nostr_adapter::parse_nip65_relay_set;
 use transport_nostr_adapter::{
@@ -279,7 +280,35 @@ impl KeyPackageRecoveryTarget {
 
 impl KeyPackageRecoveryEvidence {
     pub(crate) fn allows_cached(&self, cached: &DirectoryKeyPackage) -> bool {
-        self.allows_target(&KeyPackageRecoveryTarget::from_cached(cached))
+        if !self.allows_target(&KeyPackageRecoveryTarget::from_cached(cached)) {
+            return false;
+        }
+        if has_canonical_primary_deletion_for_other_slot(
+            &self.account,
+            &cached.key_package_id,
+            cached.created_at,
+            &self.deletions,
+        )
+        .is_none()
+        {
+            return true;
+        }
+        let Ok(kp) = key_package_from_hex_with_optional_source(
+            &cached.key_package_hex,
+            &cached.key_package_event_id,
+        ) else {
+            return true;
+        };
+        let Ok(metadata) = key_package_metadata(&kp) else {
+            return true;
+        };
+        !derived_secondary_is_deleted(
+            &self.account,
+            &cached.key_package_id,
+            metadata.ciphersuite,
+            cached.created_at,
+            &self.deletions,
+        )
     }
     pub(crate) fn allows_target(&self, target: &KeyPackageRecoveryTarget) -> bool {
         !package_is_deleted(
@@ -332,13 +361,9 @@ pub(crate) fn without_revoked_slot_winners(
             }
             winners.push(event.clone());
         }
-        !package_is_deleted(
-            account,
-            &event.id,
-            event.tag_value("d").unwrap_or_default(),
-            event.created_at,
-            &deletions,
-        )
+        let slot = event.tag_value("d").unwrap_or_default();
+        !package_is_deleted(account, &event.id, slot, event.created_at, &deletions)
+            && !event_is_deleted_as_derived_secondary(account, event, &deletions)
     });
     (
         records,
@@ -366,6 +391,14 @@ pub(crate) fn verified_deletions(
         .collect()
 }
 
+pub(crate) fn key_package_a_tag_slot<'a>(reference: &'a str, account: &str) -> Option<&'a str> {
+    let mut parts = reference.splitn(3, ':');
+    let kind = parts.next()?.parse::<u16>().ok()?;
+    let author = parts.next()?;
+    let slot = parts.next()?;
+    (kind == KIND_MARMOT_KEY_PACKAGE as u16 && author.eq_ignore_ascii_case(account)).then_some(slot)
+}
+
 pub(crate) fn package_is_deleted(
     account: &str,
     event_id: &str,
@@ -379,16 +412,81 @@ pub(crate) fn package_is_deleted(
             .iter()
             .any(|reference| !event_id.is_empty() && reference.eq_ignore_ascii_case(event_id))
             || (created_at <= deletion.created_at
-                && deletion.tag_values("a").iter().any(|reference| {
-                    let mut parts = reference.splitn(3, ':');
-                    parts.next().and_then(|kind| kind.parse::<u16>().ok())
-                        == Some(KIND_MARMOT_KEY_PACKAGE as u16)
-                        && parts
-                            .next()
-                            .is_some_and(|author| author.eq_ignore_ascii_case(account))
-                        && parts.next() == Some(slot)
-                }))
+                && deletion
+                    .tag_values("a")
+                    .iter()
+                    .any(|reference| key_package_a_tag_slot(reference, account) == Some(slot)))
     })
+}
+
+/// Whether a derived secondary suite slot `d_s = derive_suite_slot(d_p, cs)`
+/// (`cs != 0x0001`) is covered by a NIP-09 `a`-tag deletion targeting `d_p` at
+/// or after `created_at` (`transports/nostr.md`, "Slot deletion").
+pub(crate) fn derived_secondary_is_deleted(
+    account: &str,
+    slot: &str,
+    ciphersuite: u16,
+    created_at: u64,
+    deletions: &[NostrTransportEvent],
+) -> bool {
+    if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+        return false;
+    }
+    let Some(secondary_slot) = parse_canonical_slot_id(slot) else {
+        return false;
+    };
+    deletions.iter().any(|deletion| {
+        created_at <= deletion.created_at
+            && deletion.tag_values("a").iter().any(|reference| {
+                key_package_a_tag_slot(reference, account)
+                    .and_then(parse_canonical_slot_id)
+                    .is_some_and(|primary_slot| {
+                        primary_slot != secondary_slot
+                            && derive_suite_slot(&primary_slot, ciphersuite) == secondary_slot
+                    })
+            })
+    })
+}
+
+fn has_canonical_primary_deletion_for_other_slot(
+    account: &str,
+    slot: &str,
+    created_at: u64,
+    deletions: &[NostrTransportEvent],
+) -> Option<DeviceSlotId> {
+    let secondary_slot = parse_canonical_slot_id(slot)?;
+    let has_primary = deletions.iter().any(|deletion| {
+        created_at <= deletion.created_at
+            && deletion.tag_values("a").iter().any(|reference| {
+                key_package_a_tag_slot(reference, account)
+                    .and_then(parse_canonical_slot_id)
+                    .is_some_and(|primary_slot| primary_slot != secondary_slot)
+            })
+    });
+    has_primary.then_some(secondary_slot)
+}
+
+pub(crate) fn event_is_deleted_as_derived_secondary(
+    account: &str,
+    event: &NostrTransportEvent,
+    deletions: &[NostrTransportEvent],
+) -> bool {
+    let slot = event.tag_value("d").unwrap_or_default();
+    if has_canonical_primary_deletion_for_other_slot(account, slot, event.created_at, deletions)
+        .is_none()
+    {
+        return false;
+    }
+    let Ok((_, metadata)) = key_package_and_metadata(event) else {
+        return false;
+    };
+    derived_secondary_is_deleted(
+        account,
+        slot,
+        metadata.ciphersuite,
+        event.created_at,
+        deletions,
+    )
 }
 
 pub(crate) fn merge_relay_list_status(
@@ -571,6 +669,8 @@ impl KeyPackageSelection {
 struct CheckedKeyPackage {
     fetched: FetchedKeyPackage,
     last_resort: bool,
+    ciphersuite: u16,
+    advertised_ciphersuites: Vec<u16>,
     signature_key: Vec<u8>,
     key_package_ref: Vec<u8>,
     lifetime: Range<u64>,
@@ -612,18 +712,37 @@ pub(crate) enum KeyPackageChecks<'a, 'r> {
 impl KeyPackageChecks<'_, '_> {
     fn candidate<'a>(
         &mut self,
+        account: &str,
+        slot: &str,
         record: &'a RelayEventRecord,
+        deletions: &[NostrTransportEvent],
+        fence: Option<&KeyPackageJournalFence>,
     ) -> Result<Option<Candidate<'a>>, DirectoryError> {
         let event = &record.event;
         let requirements = match self {
             Self::Direct(requirements) => *requirements,
             Self::Recovery(memo) | Self::Final(memo) => {
-                if memo.checked.get(&event.id).is_some_and(|entry| {
-                    entry.event == *event
-                        && SystemTime::UNIX_EPOCH
-                            .elapsed()
-                            .is_ok_and(|now| entry.checked.lifetime.contains(&now.as_secs()))
-                }) {
+                if let Some(entry) = memo.checked.get(&event.id)
+                    && entry.event == *event
+                    && SystemTime::UNIX_EPOCH
+                        .elapsed()
+                        .is_ok_and(|now| entry.checked.lifetime.contains(&now.as_secs()))
+                {
+                    if derived_secondary_is_deleted(
+                        account,
+                        slot,
+                        entry.checked.ciphersuite,
+                        event.created_at,
+                        deletions,
+                    ) || fence.is_some_and(|fence| {
+                        !fence.allows_derived_secondary(
+                            slot,
+                            entry.checked.ciphersuite,
+                            event.created_at,
+                        )
+                    }) {
+                        return Ok(None);
+                    }
                     return Ok(Some(Candidate {
                         record,
                         owned: None,
@@ -632,7 +751,9 @@ impl KeyPackageChecks<'_, '_> {
                 memo.requirements
             }
         };
-        let Some(checked) = validate_candidate(event, requirements)? else {
+        let Some(checked) =
+            validate_candidate(account, slot, event, requirements, deletions, fence)?
+        else {
             return Ok(None);
         };
         let owned = match self {
@@ -685,11 +806,26 @@ impl KeyPackageChecks<'_, '_> {
 }
 
 fn validate_candidate(
+    account: &str,
+    slot: &str,
     event: &NostrTransportEvent,
     requirements: Option<&KeyPackageRequirements>,
+    deletions: &[NostrTransportEvent],
+    fence: Option<&KeyPackageJournalFence>,
 ) -> Result<Option<CheckedKeyPackage>, DirectoryError> {
     let (fetched, metadata) = key_package_and_metadata(event)?;
     if fetched.key_package.protocol_profile != ProtocolProfile::Current {
+        return Ok(None);
+    }
+    if derived_secondary_is_deleted(
+        account,
+        slot,
+        metadata.ciphersuite,
+        event.created_at,
+        deletions,
+    ) || fence.is_some_and(|fence| {
+        !fence.allows_derived_secondary(slot, metadata.ciphersuite, event.created_at)
+    }) {
         return Ok(None);
     }
     if let Some(requirements) = requirements {
@@ -703,6 +839,8 @@ fn validate_candidate(
     Ok(Some(CheckedKeyPackage {
         fetched,
         last_resort: metadata.last_resort,
+        ciphersuite: metadata.ciphersuite,
+        advertised_ciphersuites: metadata.advertised_ciphersuites,
         signature_key: metadata.leaf_signature_key,
         key_package_ref,
         lifetime: metadata.not_before..metadata.not_after,
@@ -763,6 +901,32 @@ impl KeyPackageJournalFence {
             event_id,
             created_at,
         )
+    }
+
+    /// Whether journal deletion barriers on a primary slot `d_p` permit a
+    /// derived secondary slot `d_s = derive_suite_slot(d_p, ciphersuite)` at
+    /// `created_at`.
+    pub(crate) fn allows_derived_secondary(
+        &self,
+        slot: &str,
+        ciphersuite: u16,
+        created_at: u64,
+    ) -> bool {
+        barriers_allow_derived_secondary(self.barriers.iter(), slot, ciphersuite, created_at)
+    }
+
+    /// Event-level convenience wrapper over [`Self::allows_derived_secondary`]
+    /// that only decodes the KeyPackage when a canonical primary-slot deletion
+    /// barrier could apply.
+    pub(crate) fn allows_event_derived_secondary(&self, event: &NostrTransportEvent) -> bool {
+        let slot = event.tag_value("d").unwrap_or_default();
+        if !has_candidate_primary_barrier(self.barriers.iter(), slot, event.created_at) {
+            return true;
+        }
+        let Ok((_, metadata)) = key_package_and_metadata(event) else {
+            return true;
+        };
+        self.allows_derived_secondary(slot, metadata.ciphersuite, event.created_at)
     }
 }
 
@@ -938,6 +1102,62 @@ pub(crate) fn has_recovery_package(
     .is_ok_and(|ranked| !ranked.candidates.is_empty())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum LogicalDeviceKey<'a> {
+    Primary(DeviceSlotId),
+    StandaloneSlot(&'a str),
+    EventId(&'a str),
+}
+
+fn derived_primary_map(
+    candidates: &[Candidate<'_>],
+    checks: &KeyPackageChecks<'_, '_>,
+) -> BTreeMap<(DeviceSlotId, u16), DeviceSlotId> {
+    let mut map = BTreeMap::new();
+    for candidate in candidates {
+        let checked = checks.get(candidate);
+        if checked.ciphersuite != DEFAULT_CIPHERSUITE_ID {
+            continue;
+        }
+        let slot = candidate.record.event.tag_value("d").unwrap_or_default();
+        let Some(primary_slot) = parse_canonical_slot_id(slot) else {
+            continue;
+        };
+        for &cs in &checked.advertised_ciphersuites {
+            if cs == DEFAULT_CIPHERSUITE_ID {
+                continue;
+            }
+            let derived = derive_suite_slot(&primary_slot, cs);
+            if derived != primary_slot {
+                map.entry((derived, cs)).or_insert(primary_slot);
+            }
+        }
+    }
+    map
+}
+
+fn logical_device_key<'a>(
+    candidate: &Candidate<'a>,
+    checked: &CheckedKeyPackage,
+    derived_to_primary: &BTreeMap<(DeviceSlotId, u16), DeviceSlotId>,
+) -> LogicalDeviceKey<'a> {
+    let slot = candidate.record.event.tag_value("d").unwrap_or_default();
+    if checked.ciphersuite == DEFAULT_CIPHERSUITE_ID {
+        if let Some(primary_slot) = parse_canonical_slot_id(slot) {
+            return LogicalDeviceKey::Primary(primary_slot);
+        }
+    } else if let Some(secondary_slot) = parse_canonical_slot_id(slot)
+        && let Some(&primary_slot) = derived_to_primary.get(&(secondary_slot, checked.ciphersuite))
+    {
+        return LogicalDeviceKey::Primary(primary_slot);
+    }
+    if !slot.is_empty() {
+        LogicalDeviceKey::StandaloneSlot(slot)
+    } else {
+        LogicalDeviceKey::EventId(candidate.record.event.id.as_str())
+    }
+}
+
 fn rank_key_packages<'a>(
     account_id_hex: &str,
     records: &'a [RelayEventRecord],
@@ -974,9 +1194,11 @@ fn rank_key_packages<'a>(
             .then_with(|| b.record.event.created_at.cmp(&a.record.event.created_at))
             .then_with(|| a_checked.key_package_ref.cmp(&b_checked.key_package_ref))
     });
+    let derived_to_primary = derived_primary_map(&candidates, checks);
     let has_fresh = candidates
         .iter()
         .any(|candidate| freshness.is_fresh_key_package(candidate.record.event.created_at));
+    let mut logical_devices = BTreeSet::new();
     let mut signature_keys = BTreeSet::new();
     let mut remaining = if has_fresh {
         MAX_KEY_PACKAGES_PER_ACCOUNT
@@ -989,9 +1211,14 @@ fn rank_key_packages<'a>(
         {
             return false;
         }
-        if !signature_keys.insert(checks.get(candidate).signature_key.clone()) {
+        let checked = checks.get(candidate);
+        let device_key = logical_device_key(candidate, checked, &derived_to_primary);
+        if logical_devices.contains(&device_key) || signature_keys.contains(&checked.signature_key)
+        {
             return false;
         }
+        logical_devices.insert(device_key);
+        signature_keys.insert(checked.signature_key.clone());
         remaining -= 1;
         true
     });
@@ -1072,7 +1299,13 @@ fn slot_candidates<'a>(
         }) {
             continue;
         }
-        match checks.candidate(record) {
+        match checks.candidate(
+            account_id_hex,
+            slot,
+            record,
+            &deletions,
+            fence.map(|lookup| lookup.fence),
+        ) {
             Ok(Some(candidate)) => candidates.push(candidate),
             Ok(None) => {}
             // A legacy slot still supersedes its older publications, but is
@@ -1711,20 +1944,78 @@ fn journal_entries_allow<'a>(
             .all(|replacement| replacement_allows(event_id, created_at, replacement))
 }
 
+fn has_candidate_primary_barrier<'a>(
+    mut barriers: impl Iterator<Item = &'a PublicKeyPackageBarrierRecord>,
+    slot: &str,
+    created_at: u64,
+) -> bool {
+    let Some(secondary_slot) = parse_canonical_slot_id(slot) else {
+        return false;
+    };
+    barriers.any(|barrier| {
+        barrier.kind == PublicKeyPackageBarrierKind::Deletion
+            && barrier.deleted_event_id.is_none()
+            && created_at <= barrier.event_created_at
+            && parse_canonical_slot_id(&barrier.key_package_id)
+                .is_some_and(|primary_slot| primary_slot != secondary_slot)
+    })
+}
+
+fn barriers_allow_derived_secondary<'a>(
+    mut barriers: impl Iterator<Item = &'a PublicKeyPackageBarrierRecord>,
+    slot: &str,
+    ciphersuite: u16,
+    created_at: u64,
+) -> bool {
+    if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+        return true;
+    }
+    let Some(secondary_slot) = parse_canonical_slot_id(slot) else {
+        return true;
+    };
+    !barriers.any(|barrier| {
+        barrier.kind == PublicKeyPackageBarrierKind::Deletion
+            && barrier.deleted_event_id.is_none()
+            && created_at <= barrier.event_created_at
+            && parse_canonical_slot_id(&barrier.key_package_id).is_some_and(|primary_slot| {
+                primary_slot != secondary_slot
+                    && derive_suite_slot(&primary_slot, ciphersuite) == secondary_slot
+            })
+    })
+}
+
 /// A fresh relay result can only be fenced by evidence with a target.
 pub(super) fn network_package_allows(
     evidence: &PublicKeyPackageEvidenceSnapshot,
     fetched: &FetchedKeyPackage,
 ) -> bool {
-    let marker = evidence
-        .watermark
-        .iter()
-        .filter(|marker| network_marker_has_target(marker));
-    journal_entries_allow(
+    let barriers = || {
+        evidence.barriers.iter().chain(
+            evidence
+                .watermark
+                .iter()
+                .filter(|marker| network_marker_has_target(marker)),
+        )
+    };
+    if !journal_entries_allow(
         &evidence.replacements,
-        evidence.barriers.iter().chain(marker),
+        barriers(),
         Some(&fetched.key_package_id),
         &fetched.key_package_event_id,
+        fetched.created_at,
+    ) {
+        return false;
+    }
+    if !has_candidate_primary_barrier(barriers(), &fetched.key_package_id, fetched.created_at) {
+        return true;
+    }
+    let Ok(metadata) = key_package_metadata(&fetched.key_package) else {
+        return true;
+    };
+    barriers_allow_derived_secondary(
+        barriers(),
+        &fetched.key_package_id,
+        metadata.ciphersuite,
         fetched.created_at,
     )
 }
@@ -1772,6 +2063,82 @@ pub(crate) fn evidence_allows_key_package(
             event_id,
             created_at,
         )
+}
+
+/// Whether the shared journal permits a cached [`DirectoryKeyPackage`],
+/// including derived secondary suite slots whose primary slot has an active
+/// address-deletion barrier.
+pub(crate) fn evidence_allows_cached_key_package(
+    evidence: &PublicKeyPackageEvidenceSnapshot,
+    cached: &DirectoryKeyPackage,
+    freshness: DirectoryFreshness,
+) -> bool {
+    if !evidence_allows_key_package(
+        evidence,
+        Some(cached.key_package_id.as_str()),
+        &cached.key_package_event_id,
+        cached.created_at,
+        freshness,
+    ) {
+        return false;
+    }
+    if !has_candidate_primary_barrier(
+        evidence.barriers.iter(),
+        &cached.key_package_id,
+        cached.created_at,
+    ) {
+        return true;
+    }
+    let Ok(kp) = key_package_from_hex_with_optional_source(
+        &cached.key_package_hex,
+        &cached.key_package_event_id,
+    ) else {
+        return true;
+    };
+    let Ok(metadata) = key_package_metadata(&kp) else {
+        return true;
+    };
+    barriers_allow_derived_secondary(
+        evidence.barriers.iter(),
+        &cached.key_package_id,
+        metadata.ciphersuite,
+        cached.created_at,
+    )
+}
+
+/// Whether the shared journal permits a fetched [`FetchedKeyPackage`], including
+/// derived secondary suite slots whose primary slot has an active
+/// address-deletion barrier.
+pub(crate) fn evidence_allows_fetched_key_package(
+    evidence: &PublicKeyPackageEvidenceSnapshot,
+    fetched: &FetchedKeyPackage,
+    freshness: DirectoryFreshness,
+) -> bool {
+    if !evidence_allows_key_package(
+        evidence,
+        Some(fetched.key_package_id.as_str()),
+        &fetched.key_package_event_id,
+        fetched.created_at,
+        freshness,
+    ) {
+        return false;
+    }
+    if !has_candidate_primary_barrier(
+        evidence.barriers.iter(),
+        &fetched.key_package_id,
+        fetched.created_at,
+    ) {
+        return true;
+    }
+    let Ok(metadata) = key_package_metadata(&fetched.key_package) else {
+        return true;
+    };
+    barriers_allow_derived_secondary(
+        evidence.barriers.iter(),
+        &fetched.key_package_id,
+        metadata.ciphersuite,
+        fetched.created_at,
+    )
 }
 
 #[cfg(test)]
@@ -1937,5 +2304,134 @@ mod tests {
             }
             assert!(matches!(empty(expired), Ok(0)));
         }
+    }
+
+    #[test]
+    fn derived_secondary_is_deleted_propagates_canonical_primary_a_tags() {
+        let keys = Keys::generate();
+        let account = keys.public_key().to_hex();
+        let primary: DeviceSlotId = [0x11; 32];
+        let primary_hex = hex::encode(primary);
+        let pq_suite: u16 = 0x0020;
+        let other_suite: u16 = 0x0021;
+        let secondary_hex = cgka_traits::derive_suite_slot_hex(&primary, pq_suite);
+        let unrelated_hex = hex::encode([0x99; 32]);
+
+        let deletion = NostrTransportEvent::from_nostr_event(
+            &EventBuilder::new(Kind::from(5), "")
+                .tags([Tag::custom(
+                    "a",
+                    [format!("{KIND_MARMOT_KEY_PACKAGE}:{account}:{primary_hex}")],
+                )])
+                .custom_created_at(nostr::prelude::Timestamp::from(100))
+                .finalize(&keys)
+                .unwrap(),
+        )
+        .unwrap();
+        let deletions = [deletion];
+
+        // Primary deletion covers derived secondary up to deletion timestamp.
+        assert!(derived_secondary_is_deleted(
+            &account,
+            &secondary_hex,
+            pq_suite,
+            100,
+            &deletions
+        ));
+        assert!(derived_secondary_is_deleted(
+            &account,
+            &secondary_hex,
+            pq_suite,
+            90,
+            &deletions
+        ));
+        // Newer secondary publication survives.
+        assert!(!derived_secondary_is_deleted(
+            &account,
+            &secondary_hex,
+            pq_suite,
+            101,
+            &deletions
+        ));
+        // Wrong ciphersuite does not derive to the same slot; 0x0001 never derives.
+        assert!(!derived_secondary_is_deleted(
+            &account,
+            &secondary_hex,
+            other_suite,
+            90,
+            &deletions
+        ));
+        assert!(!derived_secondary_is_deleted(
+            &account,
+            &secondary_hex,
+            DEFAULT_CIPHERSUITE_ID,
+            90,
+            &deletions
+        ));
+        // Non-canonical (uppercase or wrong-length) or unrelated slot is unaffected.
+        assert!(!derived_secondary_is_deleted(
+            &account,
+            &secondary_hex.to_ascii_uppercase(),
+            pq_suite,
+            90,
+            &deletions
+        ));
+        assert!(!derived_secondary_is_deleted(
+            &account,
+            &unrelated_hex,
+            pq_suite,
+            90,
+            &deletions
+        ));
+    }
+
+    #[test]
+    fn journal_fence_allows_derived_secondary_respects_primary_address_deletion_barriers() {
+        let keys = Keys::generate();
+        let account = keys.public_key().to_hex();
+        let primary: DeviceSlotId = [0x11; 32];
+        let primary_hex = hex::encode(primary);
+        let pq_suite: u16 = 0x0020;
+        let secondary_hex = cgka_traits::derive_suite_slot_hex(&primary, pq_suite);
+
+        let address_deletion_barrier = PublicKeyPackageBarrierRecord {
+            account_id_hex: account.clone(),
+            key_package_id: primary_hex.clone(),
+            event_id_hex: "aa".repeat(32),
+            deleted_event_id: None,
+            event_created_at: 100,
+            observed_at: 110,
+            kind: PublicKeyPackageBarrierKind::Deletion,
+        };
+        let fence = KeyPackageJournalFence {
+            replacements: Vec::new(),
+            barriers: vec![address_deletion_barrier],
+        };
+        assert!(!fence.allows_derived_secondary(&secondary_hex, pq_suite, 100));
+        assert!(fence.allows_derived_secondary(&secondary_hex, pq_suite, 101));
+        assert!(fence.allows_derived_secondary(&secondary_hex, DEFAULT_CIPHERSUITE_ID, 100));
+        assert!(fence.allows_derived_secondary(&secondary_hex, 0x0021, 100));
+
+        // Single-event (`deleted_event_id: Some(...)`) deletions and Replacements do
+        // not cascade to derived secondary slots.
+        let event_only_and_replacement = KeyPackageJournalFence {
+            replacements: vec![PublicKeyPackageReplacementRecord {
+                account_id_hex: account.clone(),
+                key_package_id: primary_hex.clone(),
+                event_id_hex: "bb".repeat(32),
+                event_created_at: 200,
+                observed_at: 210,
+            }],
+            barriers: vec![PublicKeyPackageBarrierRecord {
+                account_id_hex: account,
+                key_package_id: primary_hex,
+                event_id_hex: "cc".repeat(32),
+                deleted_event_id: Some("dd".repeat(32)),
+                event_created_at: 200,
+                observed_at: 210,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            }],
+        };
+        assert!(event_only_and_replacement.allows_derived_secondary(&secondary_hex, pq_suite, 90));
     }
 }

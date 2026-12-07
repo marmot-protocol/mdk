@@ -142,14 +142,7 @@ impl<S: StorageProvider> Engine<S> {
         let pre_commit_ctx =
             crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
 
-        let leaf_node_parameters = self
-            .own_leaf_replacement(&mls_group)?
-            .map(|extensions| {
-                openmls::prelude::LeafNodeParameters::builder()
-                    .with_extensions(extensions)
-                    .build()
-            })
-            .unwrap_or_default();
+        let leaf_node_parameters = self.own_leaf_refresh_parameters(&mls_group)?;
         let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
         let commit_bundle = mls_group
             .commit_builder()

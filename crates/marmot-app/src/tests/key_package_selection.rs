@@ -4655,3 +4655,481 @@ async fn availability_deleted_stays_not_found() {
         "a stale relay cannot resurrect a deleted package"
     );
 }
+
+fn suite_key_package_event(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    suite: openmls::prelude::Ciphersuite,
+    advertised_ciphersuites: &[openmls::prelude::Ciphersuite],
+    slot_hex: &str,
+    created_at: u64,
+    last_resort: bool,
+) -> NostrTransportEvent {
+    use cgka_engine::account_identity_proof::{
+        AccountIdentityProofRequest, AccountIdentityProofSigner, account_identity_proof_component,
+    };
+    use cgka_traits::app_components::{
+        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
+        PRIVATE_USE_APP_COMPONENT_ID_START, SAFE_AAD_COMPONENT_ID, default_group_components,
+        encode_components_list,
+    };
+    use cgka_traits::group::ProtocolProfile;
+    use nostr::prelude::FinalizeEvent;
+    use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
+    use openmls::prelude::{
+        BasicCredential, Capabilities, CredentialType, CredentialWithKey, ExtensionType,
+        Extensions, KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider as _,
+        ProposalType,
+    };
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+    use std::collections::BTreeSet;
+    use tls_codec::Serialize as _;
+    use transport_nostr_adapter::NostrKeyPackagePublication;
+
+    struct AccountHomeProofSigner(nostr::prelude::Keys);
+    impl AccountIdentityProofSigner for AccountHomeProofSigner {
+        fn sign_account_identity_proof(
+            &self,
+            request: &AccountIdentityProofRequest,
+        ) -> Result<[u8; 64], String> {
+            Ok(request
+                .proof_event()?
+                .finalize(&self.0)
+                .map_err(|e| e.to_string())?
+                .sig
+                .to_bytes())
+        }
+    }
+
+    let keys = app
+        .account_home()
+        .load_signing_keys(&account.label)
+        .unwrap();
+    let proof_signer = AccountHomeProofSigner(keys);
+    let account_bytes = hex::decode(&account.account_id_hex).unwrap();
+    let crypto = OpenMlsRustCrypto::default();
+    let kp_signer =
+        SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
+    let proof = account_identity_proof_component(
+        &account_bytes,
+        kp_signer.public(),
+        suite,
+        suite.signature_algorithm(),
+        created_at,
+        &proof_signer,
+    )
+    .unwrap();
+
+    let mut advertised: BTreeSet<u16> = default_group_components().into_iter().collect();
+    advertised.insert(APP_COMPONENTS_COMPONENT_ID);
+    advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+    let mut dict = AppDataDictionary::new();
+    dict.insert(
+        APP_COMPONENTS_COMPONENT_ID,
+        encode_components_list(&advertised),
+    );
+    dict.insert(
+        SAFE_AAD_COMPONENT_ID,
+        encode_components_list(&BTreeSet::new()),
+    );
+    dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
+    let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
+        AppDataDictionaryExtension::new(dict),
+    )])
+    .unwrap();
+
+    let caps = Capabilities::new(
+        None,
+        Some(advertised_ciphersuites),
+        Some(&[ExtensionType::AppDataDictionary, ExtensionType::LastResort]),
+        Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
+        Some(&[CredentialType::Basic]),
+    );
+    let mut builder = MlsKeyPackage::builder()
+        .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
+        .leaf_node_capabilities(caps)
+        .leaf_node_extensions(leaf_extensions);
+    if last_resort {
+        builder = builder.mark_as_last_resort();
+    }
+    let bundle = builder
+        .build(
+            suite,
+            &crypto,
+            &kp_signer.signer(crypto.crypto()),
+            CredentialWithKey {
+                credential: BasicCredential::new(account_bytes.clone()).into(),
+                signature_key: kp_signer.public().into(),
+            },
+        )
+        .unwrap();
+    let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
+        .tls_serialize_detached()
+        .unwrap();
+    let kp = KeyPackage::new(kp_bytes).with_protocol_profile(ProtocolProfile::Current);
+    let meta = cgka_engine::key_package::key_package_metadata(&kp).unwrap();
+    let publication = NostrKeyPackagePublication {
+        client_name: None,
+        account_id: MemberId::new(account_bytes),
+        key_package: kp,
+        key_package_slot_id: slot_hex.to_owned(),
+        key_package_ref: meta.key_package_ref_hex,
+        mls_ciphersuite: format!("0x{:04x}", meta.ciphersuite),
+        mls_extensions: meta
+            .mls_extensions
+            .iter()
+            .map(|id| format!("0x{id:04x}"))
+            .collect(),
+        mls_proposals: meta
+            .mls_proposals
+            .iter()
+            .map(|id| format!("0x{id:04x}"))
+            .collect(),
+        app_components: meta
+            .app_components
+            .iter()
+            .copied()
+            .filter(|id| *id >= PRIVATE_USE_APP_COMPONENT_ID_START)
+            .map(|id| format!("0x{id:04x}"))
+            .collect(),
+        publish_endpoints: vec![TransportEndpoint("wss://shared.example".into())],
+    };
+    let unsigned = publication.to_event_at(created_at).unwrap();
+    signed(app, account, unsigned)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_suite_logical_device_dedup_selects_one_candidate_per_device() {
+    use openmls::prelude::Ciphersuite;
+
+    let (_dir, app, accounts, _) = member_resolution_fixture(1, false).await;
+    let bob = &accounts[0];
+    let now = unix_now_seconds();
+    let stale_at = now - KEY_PACKAGE_FRESHNESS.as_secs() - 60;
+    let suite_c = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+    let d_p: cgka_traits::app_components::DeviceSlotId = [0x11; 32];
+    let d_p_hex = hex::encode(d_p);
+    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+
+    // Both fresh: newer secondary wins and primary from the same logical device is deduped.
+    let kp_p_fresh = suite_key_package_event(
+        &app,
+        bob,
+        suite_c,
+        &[suite_c, suite_pq],
+        &d_p_hex,
+        now - 20,
+        true,
+    );
+    let kp_s_newer = suite_key_package_event(
+        &app,
+        bob,
+        suite_pq,
+        &[suite_c, suite_pq],
+        &d_s_hex,
+        now,
+        true,
+    );
+    assert_eq!(
+        selected(&app, bob, &[&kp_p_fresh, &kp_s_newer]),
+        ids(&[&kp_s_newer]),
+        "paired 0x0001 and 0x0020 slots from one logical device must deduplicate to 1 candidate"
+    );
+
+    // Primary stale, secondary fresh: secondary wins even when primary is outside 30-day freshness.
+    let kp_p_stale = suite_key_package_event(
+        &app,
+        bob,
+        suite_c,
+        &[suite_c, suite_pq],
+        &d_p_hex,
+        stale_at,
+        true,
+    );
+    assert_eq!(
+        selected(&app, bob, &[&kp_p_stale, &kp_s_newer]),
+        ids(&[&kp_s_newer]),
+        "stale primary must not eclipse fresh derived secondary of the same device"
+    );
+
+    // Secondary stale, primary fresh: fresh primary wins over stale derived secondary.
+    let kp_s_stale = suite_key_package_event(
+        &app,
+        bob,
+        suite_pq,
+        &[suite_c, suite_pq],
+        &d_s_hex,
+        stale_at,
+        true,
+    );
+    assert_eq!(
+        selected(&app, bob, &[&kp_p_fresh, &kp_s_stale]),
+        ids(&[&kp_p_fresh])
+    );
+
+    app.close_storage().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unadvertised_derived_secondary_does_not_pair_or_eclipse_primary() {
+    use openmls::prelude::Ciphersuite;
+
+    let (_dir, app, accounts, _) = member_resolution_fixture(2, false).await;
+    let alice = &accounts[0];
+    let bob = &accounts[1];
+    let now = unix_now_seconds();
+    let suite_c = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+    let d_p: cgka_traits::app_components::DeviceSlotId = [0x33; 32];
+    let d_p_hex = hex::encode(d_p);
+    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+
+    // Primary advertises only 0x0001, so a newer 0x0020 publication at `derive_suite_slot(d_p, 0x0020)`
+    // must NOT pair with `d_p` or suppress `d_p` under unparameterized selection.
+    let kp_p_classical_only =
+        suite_key_package_event(&app, bob, suite_c, &[suite_c], &d_p_hex, now - 10, true);
+    let kp_s_rogue = suite_key_package_event(&app, bob, suite_pq, &[suite_pq], &d_s_hex, now, true);
+    let picked = selected(&app, bob, &[&kp_p_classical_only, &kp_s_rogue]);
+    assert_eq!(
+        picked,
+        ids(&[&kp_s_rogue, &kp_p_classical_only]),
+        "unadvertised secondary slot must remain an independent candidate and never eclipse d_p"
+    );
+
+    let req_0001 = client_on_app_relay_plane(&app, &alice.label)
+        .await
+        .runtime
+        .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
+            name: "classical".into(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: Vec::new(),
+            initial_admins: Vec::new(),
+        })
+        .unwrap();
+    let records = vec![
+        RelayEventRecord {
+            event: kp_p_classical_only.clone(),
+            endpoints: vec![],
+        },
+        RelayEventRecord {
+            event: kp_s_rogue,
+            endpoints: vec![],
+        },
+    ];
+    let filtered = select_key_packages_from_records(
+        &bob.account_id_hex,
+        &records,
+        app.directory().directory_freshness_for_test(),
+        Some(&req_0001),
+    )
+    .unwrap();
+    assert_eq!(filtered.value.len(), 1);
+    assert_eq!(
+        filtered.value[0].key_package_event_id,
+        kp_p_classical_only.id
+    );
+
+    app.close_storage().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_a_tag_deletion_propagates_to_derived_secondary_across_selectors() {
+    use openmls::prelude::Ciphersuite;
+
+    let (_dir, app, accounts, _) = member_resolution_fixture(2, false).await;
+    let alice = &accounts[0];
+    let bob = &accounts[1];
+    let now = unix_now_seconds();
+    let t_old = now - 30;
+    let t_del = now - 20;
+    let t_new = now - 10;
+    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+    let d_p: cgka_traits::app_components::DeviceSlotId = [0x44; 32];
+    let d_p_hex = hex::encode(d_p);
+    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+
+    let kp_s_old = suite_key_package_event(&app, bob, suite_pq, &[suite_pq], &d_s_hex, t_old, true);
+    let kp_s_new = suite_key_package_event(&app, bob, suite_pq, &[suite_pq], &d_s_hex, t_new, true);
+    let deletion_primary = signed_deletion(&app, bob, vec![slot_address(bob, &d_p_hex)], t_del);
+
+    let freshness = app.directory().directory_freshness_for_test();
+    let old_records = vec![
+        RelayEventRecord {
+            event: kp_s_old.clone(),
+            endpoints: vec![],
+        },
+        RelayEventRecord {
+            event: deletion_primary.clone(),
+            endpoints: vec![],
+        },
+    ];
+    assert!(
+        select_key_packages_from_records(&bob.account_id_hex, &old_records, freshness, None)
+            .unwrap()
+            .value
+            .is_empty(),
+        "primary address deletion must cascade to derived secondary before t_del"
+    );
+
+    let req_0001 = client_on_app_relay_plane(&app, &alice.label)
+        .await
+        .runtime
+        .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
+            name: "classical".into(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: Vec::new(),
+            initial_admins: Vec::new(),
+        })
+        .unwrap();
+    let typed = select_key_packages_from_records(
+        &bob.account_id_hex,
+        &old_records,
+        freshness,
+        Some(&req_0001),
+    )
+    .unwrap();
+    assert!(
+        typed.value.is_empty(),
+        "deleted derived secondary must be dropped rather than returning KeyPackageRequirements"
+    );
+
+    let slots = nostr_directory::account_key_package_slots_from_records(
+        &bob.account_id_hex,
+        &old_records,
+        true,
+        &[TransportEndpoint("wss://shared.example".into())],
+        freshness,
+        None,
+    );
+    assert!(slots.key_packages.is_empty());
+    assert!(slots.current_slots.is_empty());
+
+    // Newer derived secondary published strictly after t_del survives.
+    let new_records = vec![
+        RelayEventRecord {
+            event: kp_s_new.clone(),
+            endpoints: vec![],
+        },
+        RelayEventRecord {
+            event: deletion_primary,
+            endpoints: vec![],
+        },
+    ];
+    let selected_new =
+        select_key_packages_from_records(&bob.account_id_hex, &new_records, freshness, None)
+            .unwrap();
+    assert_eq!(selected_new.value.len(), 1);
+    assert_eq!(selected_new.value[0].key_package_event_id, kp_s_new.id);
+
+    app.close_storage().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_address_deletion_barrier_fences_cached_and_fetched_derived_secondary() {
+    use openmls::prelude::Ciphersuite;
+
+    let (_dir, app, _, fetcher) = member_resolution_fixture(0, false).await;
+    let bob = app.account_home().create_account("bob").unwrap();
+    let now = unix_now_seconds();
+    let t_old = now - 30;
+    let t_del = now - 20;
+    let t_new = now - 10;
+    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+    let d_p: cgka_traits::app_components::DeviceSlotId = [0x55; 32];
+    let d_p_hex = hex::encode(d_p);
+    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+
+    let kp_s_old =
+        suite_key_package_event(&app, &bob, suite_pq, &[suite_pq], &d_s_hex, t_old, true);
+    let kp_s_new =
+        suite_key_package_event(&app, &bob, suite_pq, &[suite_pq], &d_s_hex, t_new, true);
+
+    let fetched_s_old = nostr_directory::key_package_from_record(RelayEventRecord {
+        event: kp_s_old.clone(),
+        endpoints: vec![TransportEndpoint("wss://shared.example".into())],
+    })
+    .unwrap();
+    app.directory()
+        .remember_directory_key_package(&fetched_s_old)
+        .unwrap();
+    assert_eq!(
+        app.directory()
+            .directory_entry_for_account_id(&bob.account_id_hex)
+            .unwrap()
+            .and_then(|entry| entry.key_package)
+            .map(|cached| cached.key_package_event_id),
+        Some(kp_s_old.id.clone())
+    );
+
+    app.shared_storage()
+        .unwrap()
+        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
+            account_id_hex: bob.account_id_hex.clone(),
+            key_package_id: d_p_hex,
+            event_id_hex: "cc".repeat(32),
+            deleted_event_id: None,
+            event_created_at: t_del,
+            observed_at: now,
+            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
+        })
+        .unwrap();
+    assert!(
+        app.directory()
+            .directory_entry_for_account_id(&bob.account_id_hex)
+            .unwrap()
+            .and_then(|entry| entry.key_package)
+            .is_none(),
+        "primary address-deletion barrier must invalidate cached derived secondary at read time"
+    );
+
+    let nip65 = NostrTransportEvent::new_unsigned_at(
+        bob.account_id_hex.clone(),
+        KIND_NIP65_RELAY_LIST,
+        vec![vec!["r".into(), "wss://shared.example".into()]],
+        String::new(),
+        t_old,
+    );
+    let inbox = NostrTransportEvent::new_unsigned_at(
+        bob.account_id_hex.clone(),
+        KIND_MARMOT_INBOX_RELAY_LIST,
+        vec![vec!["relay".into(), "wss://shared.example".into()]],
+        String::new(),
+        t_old,
+    );
+    *fetcher.events.lock().unwrap() = vec![nip65.clone(), inbox.clone(), kp_s_old.clone()];
+    let blocked = app
+        .directory()
+        .resolve_member_key_packages(&[bob.account_id_hex.as_str()])
+        .await;
+    assert!(
+        matches!(blocked, Err(DirectoryError::MissingKeyPackage { .. })),
+        "fenced fetch must reject stale derived secondary covered by primary barrier, got {blocked:?}"
+    );
+
+    *fetcher.events.lock().unwrap() = vec![nip65, inbox, kp_s_new.clone()];
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages(&[bob.account_id_hex.as_str()])
+        .await
+        .unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(
+        resolved[0]
+            .source
+            .as_ref()
+            .map(|source| hex::encode(source.event_id.as_slice())),
+        Some(kp_s_new.id)
+    );
+
+    app.close_storage().unwrap();
+}
