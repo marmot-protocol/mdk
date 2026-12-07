@@ -1132,25 +1132,7 @@ fn publication_refusal(
             |r| nonnegative(r, 0),
         )
         .storage()?;
-    let partial_used: u64 = conn
-        .query_row(
-            "SELECT reserved_bytes FROM attachment_partial_usage WHERE id=1",
-            [],
-            |r| nonnegative(r, 0),
-        )
-        .storage()?;
-    let own_partial: u64 = conn
-        .query_row(
-            "SELECT coalesce((SELECT total FROM attachment_partial WHERE token=?1),0)",
-            [&job.reference.token],
-            |r| nonnegative(r, 0),
-        )
-        .storage()?;
-    if used
-        .saturating_add(partial_used.saturating_sub(own_partial))
-        .saturating_add(len)
-        > byte_budget
-    {
+    if used.saturating_add(len) > byte_budget {
         conn.execute("UPDATE attachment_acquisition SET body_completed=1,state=4,due=NULL,attempt=NULL WHERE token=?1 AND automatic_history=1", [&job.reference.token]).storage()?;
         return Ok(Some(AttachmentPublishResult::CapacityBlocked));
     }

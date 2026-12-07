@@ -81,8 +81,8 @@ impl SqliteAppStorage {
             let conn=self.lock()?;
             let accepted: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex=?1)",[group],|row|row.get(0)).storage()?;
             if !accepted { return Err(invalid("outgoing attachment group unavailable")); }
-            let (used,partial,count):(u64,u64,i64)=conn.query_row("SELECT (SELECT byte_count FROM attachment_retention_usage WHERE id=1),(SELECT reserved_bytes FROM attachment_partial_usage WHERE id=1),(SELECT count(*) FROM outgoing_attachment_uploads)",[],|r|Ok((nonnegative(r,0)?,nonnegative(r,1)?,r.get(2)?))).storage()?;
-            if used.saturating_add(partial).saturating_add(incoming)>byte_budget || count+plaintext.len() as i64>MAX_STAGED_UPLOADS {
+            let (used,count):(u64,i64)=conn.query_row("SELECT (SELECT byte_count FROM attachment_retention_usage WHERE id=1),(SELECT count(*) FROM outgoing_attachment_uploads)",[],|r|Ok((nonnegative(r,0)?,r.get(1)?))).storage()?;
+            if used.saturating_add(incoming)>byte_budget || count+plaintext.len() as i64>MAX_STAGED_UPLOADS {
                 return Err(invalid("outgoing attachment retention capacity unavailable"));
             }
             let mut tokens=Vec::with_capacity(plaintext.len());
@@ -224,11 +224,11 @@ impl SqliteAppStorage {
                 if !eligible {continue;}
                 // The staged bytes already reserve their quota. Convert once the
                 // complete message is processed; repeated slots need extra quota.
-                let (used,partial,already,own_partial):(u64,u64,bool,u64)=conn.query_row("SELECT (SELECT byte_count FROM attachment_retention_usage WHERE id=1),(SELECT reserved_bytes FROM attachment_partial_usage WHERE id=1),(EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=?1) OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id WHERE mr.token=?1 AND mf.state=1)),coalesce((SELECT total FROM attachment_partial WHERE token=?1),0)",[&asset.token],|r|Ok((nonnegative(r,0)?,nonnegative(r,1)?,r.get(2)?,nonnegative(r,3)?))).storage()?;
+                let (used,already):(u64,bool)=conn.query_row("SELECT (SELECT byte_count FROM attachment_retention_usage WHERE id=1),(EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=?1) OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id WHERE mr.token=?1 AND mf.state=1))",[&asset.token],|r|Ok((nonnegative(r,0)?,r.get(1)?))).storage()?;
                 let budget:Option<u64>=conn.query_row("SELECT retained_bytes FROM attachment_download_policy WHERE id=1",[],|r|nonnegative(r,0)).optional().storage()?;
                 let keep_staged=staging_has_unfulfilled_owner(&conn,&token,now,Some((message,entry.attachment_index)))?;
                 let credit=if keep_staged || consumed.contains_key(&token) {0}else{size};
-                if !already && credit != size && used.saturating_add(partial.saturating_sub(own_partial)).saturating_add(size).saturating_sub(credit).saturating_sub(consumed.values().copied().sum::<u64>())>budget.unwrap_or(fallback_budget) {
+                if !already && credit != size && used.saturating_add(size).saturating_sub(credit).saturating_sub(consumed.values().copied().sum::<u64>())>budget.unwrap_or(fallback_budget) {
                     conn.execute("UPDATE attachment_acquisition SET automatic_history=1,body_completed=1,state=4,due=NULL,attempt=NULL WHERE token=?1",[&asset.token]).storage()?;
                     continue;
                 }
