@@ -630,20 +630,17 @@ async fn shutdown_and_close_stops_the_runner_mid_quantum() {
     let started = crate::unix_now_seconds();
     let worker = RunnerWorker::start(&url).await;
     worker.served_after(started).await;
-
-    // Owe an earlier day, and ask for the pass that sweeps it into the hold.
-    hold.arm(&worker.route_hex);
-    worker
-        .app
-        .account_storage(&worker.label)
-        .unwrap()
-        .app_storage()
-        .widen_recovery_coverage_goals(
-            std::slice::from_ref(&worker.route),
-            crate::unix_now_seconds() - 24 * HOUR,
-            storage_sqlite::CopyFloorReason::Clamp,
-        )
+    // Drain startup debt before arming the hold so no background lane can
+    // start on the widened day and be preempted by `drain_lanes` when the
+    // explicit pass below arrives (mdk#4054).
+    timeout(SETTLE, worker.pass().await)
+        .await
+        .expect("the pass ends within its budget")
         .unwrap();
+
+    // Lose the last day, and ask for the pass that sweeps it into the hold.
+    hold.arm(&worker.route_hex);
+    worker.lose_a_day();
     let pass = worker.pass().await;
     timeout(SETTLE, async {
         while hold.oldest_since.load(Ordering::SeqCst) >= started - HOUR {
@@ -713,6 +710,24 @@ async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
         }
     };
 
+    let inbox_served = || {
+        storage
+            .recovery_units()
+            .unwrap()
+            .into_iter()
+            .filter(|unit| unit.route == TransportReconciliationRoute::Inbox)
+            .filter_map(|unit| unit.last_served_at_seconds)
+            .max()
+    };
+    // Serves stamp whole seconds: advance past any startup serve before
+    // holding the group sweep so the reconnect does not burn the held
+    // request's timeout waiting for the clock to tick (mdk#3961).
+    let startup_inbox = inbox_served();
+    while startup_inbox.is_some_and(|served| crate::unix_now_seconds() <= served) {
+        sleep(Duration::from_millis(25)).await;
+    }
+    let after_startup = crate::unix_now_seconds();
+
     // Lose the last day, as a loss import would, and ask for the pass that
     // sweeps it into the hold: its first request waits there.
     hold.arm(&worker.route_hex);
@@ -726,30 +741,15 @@ async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
     let _pass = worker.pass().await;
     held(1).await;
     let in_flight = charged();
-    let inbox_served = || {
-        storage
-            .recovery_units()
-            .unwrap()
-            .into_iter()
-            .filter(|unit| unit.route == TransportReconciliationRoute::Inbox)
-            .filter_map(|unit| unit.last_served_at_seconds)
-            .max()
-    };
-    // Serves stamp whole seconds, and the runner serves nothing while its
-    // quantum is held: reconnect in a later second than any serve so far.
-    let before = crate::unix_now_seconds();
-    while crate::unix_now_seconds() == before {
-        sleep(Duration::from_millis(25)).await;
-    }
-    let reconnected_at = crate::unix_now_seconds();
+    let before_reconnect = hold.held.load(Ordering::SeqCst);
 
     worker
         .runtime
         .shared_services()
         .relay_plane()
         .simulate_notification_consumer_exit_for_test();
-    held(2).await;
-    let inbox = u64::from(inbox_served().is_some_and(|served| served >= reconnected_at));
+    held(before_reconnect + 1).await;
+    let inbox = u64::from(inbox_served().is_some_and(|served| served >= after_startup));
     assert_eq!(
         charged(),
         in_flight + inbox,
