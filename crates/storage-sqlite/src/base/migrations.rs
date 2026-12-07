@@ -469,6 +469,8 @@ mod migration_0238_local_submission_media_receipt;
 mod migration_0239_multi_suite_lifecycle_and_history_keys;
 #[path = "migrations/0240_durable_invite_plans.rs"]
 mod migration_0240_durable_invite_plans;
+#[path = "migrations/0241_drop_legacy_attachment_partials.rs"]
+mod migration_0241_drop_legacy_attachment_partials;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1763,6 +1765,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0240_durable_invite_plans",
         suspend_foreign_keys: &[],
         apply: migration_0240_durable_invite_plans::apply,
+    },
+    Migration {
+        version: 241,
+        name: "0241_drop_legacy_attachment_partials",
+        suspend_foreign_keys: &[],
+        apply: migration_0241_drop_legacy_attachment_partials::apply,
     },
 ];
 
@@ -5152,15 +5160,9 @@ mod tests {
     /// Each migration, interrupted by the runner after its body ran and before
     /// its commit, leaves the schema, the ledger and foreign-key enforcement as
     /// they were, and applies on the next attempt. The walk runs every body on
-    /// the schema before it, as an upgrade does, and ends with the singletons
-    /// a fresh database must hold.
+    /// the schema before it, as an upgrade does.
     #[test]
     fn every_migration_body_rolls_back_completely() {
-        // Rows that owners update in place and never insert.
-        const SEEDED: &[(&str, i64)] = &[(
-            "SELECT reserved_bytes FROM attachment_partial_usage WHERE id = 1",
-            0,
-        )];
         let foreign_keys = |conn: &Connection| -> bool {
             conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))
                 .unwrap()
@@ -5192,14 +5194,6 @@ mod tests {
             applied_migrations_from_connection(&conn),
             expected_migrations()
         );
-        for (query, expected) in SEEDED {
-            assert_eq!(
-                conn.query_row(query, [], |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                *expected,
-                "{query}"
-            );
-        }
     }
 
     fn foreign_key(

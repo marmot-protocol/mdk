@@ -3587,19 +3587,6 @@ fn storage_parked_prefixes_expire_after_the_maximum_parked_age() {
     )
     .unwrap();
     park(&store.app_storage(), &job, 8192, 12);
-    let reserved = |store: &SqliteAccountStorage| -> u64 {
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT reserved_bytes FROM attachment_partial_usage WHERE id=1",
-                [],
-                |r| nonnegative(r, 0),
-            )
-            .unwrap()
-    };
-    // Wire checkpoints live outside SQLCipher and reserve no retained budget.
-    assert_eq!(reserved(&store), 0);
     let limit = 12 + STORAGE_PARKED_PREFIX_MAX_AGE_SECONDS;
     assert_eq!(
         store
@@ -3617,7 +3604,6 @@ fn storage_parked_prefixes_expire_after_the_maximum_parked_age() {
         1
     );
     assert_eq!(partial_usage(&store), 0);
-    assert_eq!(reserved(&store), 0);
     assert_eq!(
         parked_headroom(&store, &asset),
         Some(8192),
