@@ -35,7 +35,7 @@ Put new code on the side that owns its tables. `src/base/boundary_tests.rs` fail
 or trigger) that is missing from `src/cross/allow-list.txt`, and on a listed one that no longer occurs. Do not add a
 line to make a change pass: code that must touch both sides goes in a named `cross/` function, and a new line needs its
 reason in the PR description. A new table needs an owner and a class in `src/base/table_owners.rs`; its doc comment
-says how to pick the class.
+says how to pick the class. A `Cache` table also needs its cache in `src/app/caches.rs`.
 
 ## Key files
 
@@ -44,6 +44,7 @@ says how to pick the class.
 | `src/base/connection.rs` | SQLCipher key application, operational PRAGMAs, options, the shared connection (`CloseableConnection`, plus the dedicated WAL read-only companion opened for file-backed WAL databases and closed before the read-write closing checkpoint so UI reads never block on writes or compaction while same-thread transactions keep reading uncommitted writes) and opening an account database. |
 | `src/protocol/handle.rs` | `SqliteAccountStorage`, the engine's handle: open, close and the lifecycle around the shared connection. |
 | `src/app/handle.rs` | `SqliteAppStorage`, the app side's handle over the same connection. |
+| `src/app/caches.rs` | The cache registry (`CACHES`) and `install_caches`, which rebuilds a cache whose version in `cache_schema_versions` differs from its registered one. A cache table changes shape by a version bump and new DDL here, never by a numbered migration; the DDL carries every index and trigger on its tables. |
 | `src/base/codec.rs` | JSON serialization helpers and SQLite error mapping. |
 | `src/base/migrations.rs` | Rust migration runner and migration tests. |
 | `src/base/migrations/baseline.rs` | Fresh-database baseline: an empty account/session database applies `baseline.sql` (the dumped result of migrations through `BASELINE_VERSION`, with `RENEWED_PER_DATABASE` expressions inline and triggers created after seed rows) in one transaction, then replays only later migrations. |
@@ -145,7 +146,8 @@ says how to pick the class.
   independently decoded blobs carry artifact-local versions; new `cgka_messages` writes use normalized format 2;
   legacy format-1 rows remain readable and promote atomically on mutation.
 - Keep history-wide format promotion out of account open. The app runtime owns bounded post-readiness scheduling;
-  storage owns only the atomic, idempotent batch and aggregate progress result.
+  storage owns only the atomic, idempotent batch and aggregate progress result. A cache version bump is the one
+  exception: readers need the new shape, so `install_caches` rebuilds the cache at open, before any reader.
 - Never make `record` and normalized message columns competing authorities. In format 2, scalar columns, `payload`,
   and `deferred_peel` are authoritative and `record` is `NULL`.
 - Migration file names use padded numeric prefixes, for example `0001_initial_schema.rs`. Never regenerate a

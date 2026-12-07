@@ -65,19 +65,6 @@ fn truth_follows_the_side() {
     );
 }
 
-/// A table becomes `Cache` only with a function that rebuilds every row from
-/// tables that are not `Cache`. Changing this set is the reviewer's cue to
-/// check that function.
-#[test]
-fn cache_tables_are_the_rebuilt_timeline() {
-    let cache: Vec<_> = TABLE_OWNERS
-        .iter()
-        .filter(|(.., class)| *class == TableClass::Cache)
-        .map(|(table, ..)| *table)
-        .collect();
-    assert_eq!(cache, ["message_timeline"]);
-}
-
 #[test]
 fn storage_boundary_matches_the_allow_list() {
     let mut found = source_crossings();

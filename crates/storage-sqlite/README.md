@@ -140,6 +140,15 @@ duplicates dropped. It only removes: chats that matched since are never added. B
 hosts keep the selection. A bulk action revalidates first, and each per-chat command still enforces its own
 preconditions: this read is not an atomic authorization for a later write.
 
+## Caches
+
+A cache is a set of tables that one function rebuilds in full from tables that are not caches. `message_timeline` is
+the only one so far, rebuilt from `app_events` as cache `timeline`. Call `SqliteAppStorage::install_caches` once per
+account open, before anything reads the storage; `marmot-app` does. When a cache's registered version differs from the
+one `cache_schema_versions` holds, it drops, recreates and rebuilds the cache in one transaction. A failed rebuild
+rolls back and returns its error, and the old tables stay. Migration 0242 records version 1 for the tables a database
+already has, so upgrading rebuilds nothing. Older binaries refuse schema 242; downgrade is unsupported.
+
 ## Migrations
 
 Migration 0212 adds the account-local attachment body-removal journal. `attachment_removals(cursor, limit)`
