@@ -848,24 +848,43 @@ mod tests {
             }
             assert!((*initial).header.capabilities.can_send);
             let missing = CString::new("00".repeat(32)).unwrap();
-            assert_eq!(
-                marmot_conversation_window_subscription_jump_to_message(
-                    window,
-                    &(*initial).revision,
-                    missing.as_ptr(),
-                    0,
-                    &mut update,
-                ),
-                MarmotStatus::ConversationWindowMessageNotRetained
-            );
-            assert!(update.is_null());
-            // The failed jump neither closes nor advances this window: same-revision
-            // paging below still succeeds and its stream echo remains available.
-            assert_eq!(
-                marmot_conversation_window_subscription_next(window, 10, &mut update),
-                MarmotStatus::Timeout
-            );
-            assert!(update.is_null());
+            match marmot_conversation_window_subscription_jump_to_message(
+                window,
+                &(*initial).revision,
+                missing.as_ptr(),
+                0,
+                &mut update,
+            ) {
+                MarmotStatus::ConversationWindowMessageNotRetained => {
+                    assert!(update.is_null());
+                    // The failed jump neither closes nor advances this window: same-revision
+                    // paging below still succeeds and its stream echo remains available.
+                    assert_eq!(
+                        marmot_conversation_window_subscription_next(window, 10, &mut update),
+                        MarmotStatus::Timeout
+                    );
+                    assert!(update.is_null());
+                }
+                MarmotStatus::ConversationWindowNotReady => {
+                    // The runtime kept the accepted jump and retries it in the background:
+                    // consume its stream error, then wait for the restored 2-message snapshot.
+                    assert!(update.is_null());
+                    assert_eq!(
+                        marmot_conversation_window_subscription_next(window, 5000, &mut update),
+                        MarmotStatus::ConversationWindowMessageNotRetained
+                    );
+                    assert!(update.is_null());
+                    assert_eq!(
+                        marmot_conversation_window_subscription_next(window, 5000, &mut update),
+                        MarmotStatus::Ok
+                    );
+                    assert_eq!((*update).messages_len, 2);
+                    marmot_conversation_window_snapshot_free(initial);
+                    initial = update;
+                    update = ptr::null_mut();
+                }
+                other => panic!("unexpected jump_to_message status: {other:?}"),
+            }
             assert_eq!(
                 marmot_conversation_window_subscription_page(
                     window,
@@ -896,25 +915,36 @@ mod tests {
                         marmot_conversation_window_subscription_next(sub, 5000, &mut received),
                         MarmotStatus::Ok
                     );
+                    let len = (*received).messages_len;
                     let sequence = (*received).revision.sequence;
                     marmot_conversation_window_snapshot_free(received);
-                    sequence
+                    (len, sequence)
                 });
-                assert_eq!(
-                    marmot_conversation_window_subscription_page(
-                        sub,
-                        &(*initial).revision,
-                        0,
-                        1,
-                        0,
-                        &mut update
-                    ),
-                    MarmotStatus::Ok
-                );
-                assert_eq!((*update).messages_len, 3);
-                assert_eq!(waiter.join().unwrap(), (*update).revision.sequence);
+                match marmot_conversation_window_subscription_page(
+                    sub,
+                    &(*initial).revision,
+                    0,
+                    1,
+                    0,
+                    &mut update,
+                ) {
+                    MarmotStatus::Ok => {
+                        assert_eq!((*update).messages_len, 3);
+                        assert_eq!(waiter.join().unwrap(), (3, (*update).revision.sequence));
+                        marmot_conversation_window_snapshot_free(update);
+                        update = ptr::null_mut();
+                    }
+                    MarmotStatus::ConversationWindowNotReady => {
+                        // The runtime kept the accepted page and publishes the
+                        // expanded replacement through `next` once ready.
+                        assert!(update.is_null());
+                        let (len, sequence) = waiter.join().unwrap();
+                        assert_eq!(len, 3);
+                        assert!(sequence > (*initial).revision.sequence);
+                    }
+                    other => panic!("unexpected page status: {other:?}"),
+                }
             });
-            marmot_conversation_window_snapshot_free(update);
             assert_eq!(
                 marmot_conversation_window_subscription_return_to_latest(
                     window,
