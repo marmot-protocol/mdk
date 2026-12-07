@@ -55,7 +55,9 @@ fn table_registry_names_every_table() {
 fn truth_follows_the_side() {
     let wrong: Vec<_> = TABLE_OWNERS
         .iter()
-        .filter(|(_, side, class)| (*side == Side::App) == (*class == TableClass::Truth))
+        .filter(|(_, side, class)| {
+            matches!(side, Side::Base | Side::Protocol) != (*class == TableClass::Truth)
+        })
         .collect();
     assert!(
         wrong.is_empty(),

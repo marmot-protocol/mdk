@@ -26,7 +26,8 @@ pub(crate) enum TableClass {
     /// What arrived and what is still owed. A drop loses history, evidence or
     /// queued work; some rows can be fetched again.
     Ledger,
-    /// Rows a function rebuilds in full. A drop loses nothing.
+    /// Rows a function rebuilds in full. A drop loses nothing, except a gap
+    /// the table's entry names.
     Cache,
 }
 
@@ -261,8 +262,8 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     // the only copy of tags that no longer decode (#3505).
     ("message_modifier_edges", Side::App, TableClass::Ledger),
     // `rebuild_message_timeline_for_group_tx` rebuilds a group's rows from
-    // `app_events`, except the media of an event whose tags no longer decode
-    // (#3505).
+    // `app_events`. One gap until #3505: a row whose event's tags no longer
+    // decode holds the only copy of its media, so nothing may drop this table.
     ("message_timeline", Side::App, TableClass::Cache),
     ("moderation_report_outbox", Side::App, TableClass::Ledger),
     ("notification_settings", Side::App, TableClass::LocalState),
