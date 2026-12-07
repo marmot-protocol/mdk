@@ -1,0 +1,232 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import g4_session_storage as g4  # noqa: E402
+
+
+class Tree:
+    def __init__(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name)
+
+    def write(self, rel: str, text: str) -> "Tree":
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return self
+
+    def close(self):
+        self._dir.cleanup()
+
+
+def rule_ids(violations):
+    return [v.rsplit("[", 1)[1].rstrip("]") for v in violations]
+
+
+class G4Case(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree()
+        self.addCleanup(self.tree.close)
+
+    def write(self, rel, text):
+        self.tree.write(rel, text)
+
+
+class CrateDeps(G4Case):
+    def test_clean_manifests_pass(self):
+        self.write("crates/traits/Cargo.toml", '[package]\nname = "cgka-traits"\n[dependencies]\nopenmls_traits.workspace = true\n')
+        self.write("crates/fs-private/Cargo.toml", '[package]\nname = "fs-private"\n[dependencies]\nlibc.workspace = true\n')
+        self.write(
+            "crates/marmot-session/Cargo.toml",
+            '[package]\nname = "marmot-session"\n[dependencies]\ncgka-engine.workspace = true\n'
+            "[dev-dependencies]\nnostr.workspace = true\ntransport-nostr-adapter.workspace = true\n",
+        )
+        self.assertEqual(g4.check_crate_deps(self.tree.root), [])
+
+    def test_forbidden_and_unlisted_dependencies_fail(self):
+        self.write("crates/traits/Cargo.toml", '[package]\nname = "cgka-traits"\n[dependencies]\nopenmls.workspace = true\n')
+        self.write("crates/fs-private/Cargo.toml", '[package]\nname = "fs-private"\n[dependencies]\nlibc.workspace = true\nserde = "1"\n')
+        self.write("crates/media-store/Cargo.toml", '[package]\nname = "media-store"\n[dev-dependencies]\nrusqlite = "0.3"\n')
+        self.write(
+            "crates/marmot-account/Cargo.toml",
+            '[package]\nname = "marmot-account"\n[target.\'cfg(unix)\'.dependencies]\ncgka-traits.workspace = true\n',
+        )
+        self.write("crates/marmot-pairing/Cargo.toml", '[package]\nname = "marmot-pairing"\n[dependencies]\ntokio = "1"\n')
+        self.write("crates/marmot-session/Cargo.toml", '[package]\nname = "marmot-session"\n[dependencies]\nnostr-sdk = "1"\n')
+        violations = g4.check_crate_deps(self.tree.root)
+        self.assertEqual(len(violations), 6, violations)
+        self.assertTrue(any("crates/fs-private/Cargo.toml:5:" in v and "`serde`" in v for v in violations), violations)
+
+
+SESSION = '[package]\nname = "marmot-session"\n[features]\ntest-support = []\n'
+
+
+class TestFeatures(G4Case):
+    def test_dev_dependency_and_named_forwarding_pass(self):
+        self.write("crates/marmot-session/Cargo.toml", SESSION)
+        self.write(
+            "crates/marmot-app/Cargo.toml",
+            '[package]\nname = "marmot-app"\n[features]\ntest-policy-overrides = ["marmot-session/test-policy-overrides"]\n'
+            "[dependencies]\nmarmot-session.workspace = true\n"
+            '[dev-dependencies]\nmarmot-session = { workspace = true, features = ["test-support"] }\n',
+        )
+        self.write(
+            "crates/cgka-conformance-simulator/Cargo.toml",
+            '[package]\nname = "sim"\n[dependencies]\nstorage-sqlite = { workspace = true, features = ["test-support"] }\n',
+        )
+        self.assertEqual(g4.check_test_features(self.tree.root), [])
+
+    def test_normal_dependency_misnamed_forwarder_and_default_fail(self):
+        self.write(
+            "crates/host/Cargo.toml",
+            '[package]\nname = "host"\n[features]\ndefault = ["fast"]\nfast = ["marmot-pairing/test-support"]\n'
+            '[dependencies]\nstorage-sqlite = { workspace = true, features = ["test-support"] }\n',
+        )
+        violations = g4.check_test_features(self.tree.root)
+        self.assertEqual(rule_ids(violations), ["g4-test-features"] * 3, violations)
+
+
+class SessionHostsNoEngine(G4Case):
+    def test_host_with_both_fails_and_dev_engine_passes(self):
+        self.write(
+            "crates/ok/Cargo.toml",
+            '[package]\nname = "ok"\n[dependencies]\nmarmot-session.workspace = true\n[dev-dependencies]\ncgka-engine.workspace = true\n',
+        )
+        self.assertEqual(g4.check_session_hosts_no_engine(self.tree.root), [])
+        self.write(
+            "crates/bad/Cargo.toml",
+            '[package]\nname = "bad"\n[dependencies]\nmarmot-session.workspace = true\ncgka-engine.workspace = true\n',
+        )
+        self.assertEqual(
+            rule_ids(g4.check_session_hosts_no_engine(self.tree.root)), ["g4-session-hosts-no-engine"]
+        )
+
+
+REGISTRY = """#[path = "migrations/0001_initial_schema.rs"]
+mod migration_0001_initial_schema;
+#[path = "migrations/0002_more.rs"]
+mod migration_0002_more;
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial_schema",
+        suspend_foreign_keys: &[],
+        apply: migration_0001_initial_schema::apply,
+    },
+    Migration {
+        version: VERSION_TWO,
+        name: "0002_more",
+        suspend_foreign_keys: &[],
+        apply: migration_0002_more::apply,
+    },
+];
+"""
+
+
+class MigrationRegistry(G4Case):
+    def setUp(self):
+        super().setUp()
+        self.write("crates/storage-sqlite/src/base/migrations/0001_initial_schema.rs", "")
+        self.write("crates/storage-sqlite/src/base/migrations/0002_more.rs", "")
+        self.write("crates/storage-sqlite/src/base/migrations/baseline.rs", "")
+
+    def registry(self, text):
+        self.write("crates/storage-sqlite/src/base/migrations.rs", text)
+        return g4.check_migration_registry(self.tree.root)
+
+    def test_consistent_registry_passes(self):
+        self.assertEqual(self.registry(REGISTRY.replace("VERSION_TWO", "2")), [])
+
+    def test_wrong_version_fails(self):
+        violations = self.registry(REGISTRY.replace("VERSION_TWO", "3"))
+        self.assertEqual(rule_ids(violations), ["g4-migration-registry"], violations)
+
+    def test_unpadded_or_unregistered_file_fails(self):
+        self.write("crates/storage-sqlite/src/base/migrations/3_short.rs", "")
+        self.write("crates/storage-sqlite/src/base/migrations/0003_orphan.rs", "")
+        violations = self.registry(REGISTRY.replace("VERSION_TWO", "2"))
+        self.assertEqual(len(violations), 2, violations)
+
+
+class DbOpenSite(G4Case):
+    def test_prepared_and_read_only_opens_pass(self):
+        self.write(
+            "crates/storage-sqlite/src/shared.rs",
+            "fn open(path: &Path) {\n    ensure_private_db_files(path)?;\n    let c = rusqlite::Connection::open(path);\n}\n"
+            "fn ro(path: &Path) {\n    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;\n"
+            "    let c = rusqlite::Connection::open_with_flags(path, flags);\n}\n"
+            "#[cfg(test)]\nmod tests {\n    fn t() { rusqlite::Connection::open(p); }\n}\n",
+        )
+        self.assertEqual(g4.check_db_open_site(self.tree.root), [])
+
+    def test_unprepared_open_fails(self):
+        self.write("crates/storage-sqlite/src/app/x.rs", "fn open(path: &Path) {\n    let c = Connection::open(path);\n}\n")
+        violations = g4.check_db_open_site(self.tree.root)
+        self.assertEqual(violations[0].split(": ")[0], "crates/storage-sqlite/src/app/x.rs:2", violations)
+
+
+class OctalModeParser(G4Case):
+    def test_only_fs_private_parses_octal(self):
+        self.write("crates/fs-private/src/lib.rs", "let m = u32::from_str_radix(d, 8);\n")
+        self.write("crates/a/src/lib.rs", "let m = u32::from_str_radix(d, 16);\n")
+        self.assertEqual(g4.check_octal_mode_parser(self.tree.root), [])
+        self.write("crates/b/src/lib.rs", "fn f() {\n    let m = u32::from_str_radix(\n        d,\n        8,\n    );\n}\n")
+        violations = g4.check_octal_mode_parser(self.tree.root)
+        self.assertEqual([v.split(": ")[0] for v in violations], ["crates/b/src/lib.rs:2"])
+
+
+class OpenMlsLabels(G4Case):
+    PATH = "crates/storage-sqlite/src/protocol/openmls_storage/provider.rs"
+
+    def test_test_module_byte_strings_pass_and_production_ones_fail(self):
+        self.write(self.PATH, 'fn f() { read(LABEL) }\n#[cfg(test)]\nmod tests {\n    fn t() { write(b"x") }\n}\n')
+        self.assertEqual(g4.check_openmls_labels(self.tree.root), [])
+        self.write(self.PATH, 'fn f() { read(b"Tree") }\n')
+        self.assertEqual(rule_ids(g4.check_openmls_labels(self.tree.root)), ["g4-openmls-labels"])
+
+
+class MessageDerivedColumns(G4Case):
+    def test_other_modules_can_read_but_not_write_derived_columns(self):
+        self.write("crates/storage-sqlite/src/protocol/storage/messages.rs", '"UPDATE cgka_messages SET openmls_content = ?1"\n')
+        self.write("crates/storage-sqlite/src/base/migrations/0111_x.rs", '"ALTER TABLE cgka_messages ADD openmls_epoch"\n')
+        self.write("crates/storage-sqlite/src/base/connection.rs", "let foreign_openmls_epoch = 1;\n")
+        self.write("crates/storage-sqlite/src/protocol/storage/epochs.rs", '"SELECT openmls_epoch FROM cgka_messages"\n')
+        self.assertEqual(g4.check_message_derived_columns(self.tree.root), [])
+        for statement in (
+            '"INSERT INTO cgka_messages (openmls_epoch) VALUES (?1)"',
+            'r#"UPDATE cgka_messages\nSET openmls_content = ?1"#',
+            '"UPDATE cgka_messages SET (openmls_content, openmls_epoch) = (?1, ?2) WHERE id = ?3"',
+        ):
+            with self.subTest(statement=statement):
+                self.write("crates/storage-sqlite/src/protocol/storage/snapshots.rs", statement + "\n")
+                self.assertEqual(rule_ids(g4.check_message_derived_columns(self.tree.root)), ["g4-message-derived-columns"])
+
+
+class AccountHomeWrites(G4Case):
+    def test_writes_outside_io_fail(self):
+        self.write("crates/marmot-account/src/io.rs", "fn w() { fs::write(p, b) }\n")
+        self.write(
+            "crates/marmot-account/src/home.rs",
+            "fn r() { fs::rename(a, b) }\n#[cfg(test)]\nmod tests {\n    fn t() { fs::write(p, b) }\n}\n",
+        )
+        self.assertEqual(g4.check_account_home_writes(self.tree.root), [])
+        self.write("crates/marmot-account/src/home.rs", "fn w() { std::fs::write(p, b) }\n")
+        self.assertEqual(rule_ids(g4.check_account_home_writes(self.tree.root)), ["g4-account-home-writes"])
+
+
+class SessionTraceTarget(G4Case):
+    def test_targets_name_their_top_level_module(self):
+        self.write("crates/marmot-session/src/runtime.rs", 'const TRACE_TARGET: &str = "marmot_session::runtime";\n')
+        self.write("crates/marmot-session/src/runtime/welcome.rs", 'tracing::info!(target: "marmot_session::runtime", method = "x");\n')
+        self.assertEqual(g4.check_session_trace_target(self.tree.root), [])
+        self.write("crates/marmot-session/src/session.rs", 'const TRACE_TARGET: &str = "marmot_session::runtime";\n')
+        self.assertEqual(rule_ids(g4.check_session_trace_target(self.tree.root)), ["g4-session-trace-target"])
+
+
+if __name__ == "__main__":
+    unittest.main()
