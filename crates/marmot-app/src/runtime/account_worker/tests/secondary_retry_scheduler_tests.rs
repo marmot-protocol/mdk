@@ -452,6 +452,113 @@ fn active_group_subscription(
     (endpoint, sub.subscription_id())
 }
 
+const CONTINUOUS_DELIVERY_TICK: Duration = Duration::from_millis(35);
+const CONTINUOUS_DELIVERY_MAX_IN_FLIGHT: usize = 6;
+
+struct PacedNovelDeliveryConfig {
+    app: MarmotApp,
+    relay: Arc<ScriptedPushRelayClient>,
+    endpoint: cgka_traits::TransportEndpoint,
+    subscription_id: String,
+    group_id_hex: String,
+    events: Vec<transport_nostr_peeler::NostrTransportEvent>,
+    batch_texts: std::collections::HashSet<String>,
+    initial_sent: usize,
+    first_sent: Option<Arc<tokio::sync::Notify>>,
+}
+
+struct PacedNovelDeliveryStream {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    sent: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PacedNovelDeliveryStream {
+    /// Stream strictly novel relay events faster than `EOSE_QUIET_WAIT` (100ms),
+    /// while bounding uningested in-flight deliveries to `CONTINUOUS_DELIVERY_MAX_IN_FLIGHT`.
+    ///
+    /// Bounding in-flight deliveries against Alice's ingested rows keeps the relay
+    /// queue non-empty throughout catch-up without exhausting the finite novel event
+    /// budget when the worker is paused servicing deferred commands/durable sends or
+    /// preempted under heavy CPU load (#4083). If catch-up fails to yield between
+    /// slices, it keeps ingesting and the stream drains the full budget before the
+    /// blocked command can run.
+    fn spawn(config: PacedNovelDeliveryConfig) -> Self {
+        let PacedNovelDeliveryConfig {
+            app,
+            relay,
+            endpoint,
+            subscription_id,
+            group_id_hex,
+            events,
+            batch_texts,
+            initial_sent,
+            first_sent,
+        } = config;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(initial_sent));
+        let mut cursor = app
+            .latest_message_insert_order("alice", Some(&group_id_hex))
+            .unwrap_or(0);
+        let query = crate::AppMessageQuery {
+            group_id_hex: Some(group_id_hex),
+            ..Default::default()
+        };
+        let task = tokio::spawn({
+            let stop = stop.clone();
+            let sent = sent.clone();
+            async move {
+                let mut ticker = tokio::time::interval(CONTINUOUS_DELIVERY_TICK);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut ingested = 0usize;
+                let mut sent_in_batch = initial_sent;
+                let mut events = events.into_iter().enumerate().peekable();
+                while !stop.load(std::sync::atomic::Ordering::Acquire) && events.peek().is_some() {
+                    ticker.tick().await;
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    match app.messages_after_insert_order("alice", query.clone(), cursor) {
+                        Ok(new_rows) => {
+                            for row in new_rows {
+                                cursor = cursor.max(row.insert_order);
+                                if batch_texts.contains(&row.plaintext) {
+                                    ingested += 1;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                    if sent_in_batch.saturating_sub(ingested) >= CONTINUOUS_DELIVERY_MAX_IN_FLIGHT {
+                        continue;
+                    }
+                    if let Some((index, event)) = events.next() {
+                        relay.deliver_relay_event(&endpoint, &subscription_id, &event);
+                        sent_in_batch += 1;
+                        sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        if index == 1
+                            && let Some(notify) = &first_sent
+                        {
+                            notify.notify_one();
+                        }
+                    }
+                }
+            }
+        });
+        Self { stop, sent, task }
+    }
+
+    fn sent_count(&self) -> usize {
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn stop(self) -> usize {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.task.await.unwrap();
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Continuous deliveries arriving faster than `EOSE_QUIET_WAIT` (100ms) must
 /// yield between bounded catch-up slices so queued mutations, snapshot reads,
 /// and shutdown all stay responsive without dropping any taken delivery.
@@ -467,6 +574,7 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
         "alice must start with 0 stored messages before controlled delivery stream"
     );
     let (group_endpoint, group_sub_id) = active_group_subscription(&relay, &group);
+    let group_id_hex = hex::encode(group.as_slice());
 
     // Phase 1: enter catch-up deterministically via the barrier, then stream
     // strictly novel relay events faster than EOSE_QUIET_WAIT (35ms < 100ms)
@@ -483,8 +591,6 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
         .await
         .expect("catch-up enters its hold before stream starts");
 
-    let stop_stream = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let novel_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let first_sent = Arc::new(tokio::sync::Notify::new());
     let first_sent_wait = first_sent.notified();
     tokio::pin!(first_sent_wait);
@@ -492,28 +598,18 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
 
     let novel_batch = events[..96].to_vec();
     let novel_batch_len = novel_batch.len();
-    let producer = tokio::spawn({
-        let relay = relay.clone();
-        let endpoint = group_endpoint.clone();
-        let sub_id = group_sub_id.clone();
-        let stop_stream = stop_stream.clone();
-        let novel_sent = novel_sent.clone();
-        let first_sent = first_sent.clone();
-        async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(35));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            for (index, event) in novel_batch.into_iter().enumerate() {
-                if stop_stream.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                ticker.tick().await;
-                relay.deliver_relay_event(&endpoint, &sub_id, &event);
-                novel_sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if index == 1 {
-                    first_sent.notify_one();
-                }
-            }
-        }
+    let novel_batch_texts: std::collections::HashSet<String> =
+        texts[..novel_batch_len].iter().cloned().collect();
+    let producer = PacedNovelDeliveryStream::spawn(PacedNovelDeliveryConfig {
+        app: app.clone(),
+        relay: relay.clone(),
+        endpoint: group_endpoint.clone(),
+        subscription_id: group_sub_id.clone(),
+        group_id_hex: group_id_hex.clone(),
+        events: novel_batch,
+        batch_texts: novel_batch_texts,
+        initial_sent: 0,
+        first_sent: Some(first_sent.clone()),
     });
     entry_pin.wait().await;
     timeout(Duration::from_secs(15), first_sent_wait)
@@ -532,7 +628,6 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
 
     // A queued mutation command must be serviced between drain slices while
     // novel deliveries are still arriving and before catch-up completes.
-    let group_id_hex = hex::encode(group.as_slice());
     let archived = timeout(
         Duration::from_secs(15),
         runtime.set_group_archived("alice", &group_id_hex, true),
@@ -541,7 +636,7 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
     .expect("queued mutation must run between catch-up slices under continuous deliveries")
     .unwrap();
     assert!(archived.archived);
-    let sent_at_mutation = novel_sent.load(std::sync::atomic::Ordering::Acquire);
+    let sent_at_mutation = producer.sent_count();
     assert!(
         sent_at_mutation < novel_batch_len,
         "mutation must run while novel events are still arriving ({sent_at_mutation}/{novel_batch_len})"
@@ -553,8 +648,7 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
 
     // Stop the stream and confirm catch-up finishes cleanly with every sent
     // novel delivery applied (zero dropped).
-    stop_stream.store(true, std::sync::atomic::Ordering::Release);
-    producer.await.unwrap();
+    let applied_count = producer.stop().await;
     relay.replies_handled().await;
     timeout(Duration::from_secs(15), catch_up)
         .await
@@ -562,7 +656,6 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
         .unwrap()
         .unwrap();
 
-    let applied_count = novel_sent.load(std::sync::atomic::Ordering::Acquire);
     assert!(applied_count >= 2);
     let stored_messages: std::collections::HashSet<String> = app
         .messages("alice")
@@ -581,7 +674,6 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
     // Phase 2: shutdown responsiveness during continuous novel catch-up traffic.
     let (tail_endpoint, tail_sub_id) = active_group_subscription(&relay, &group);
     let mut app_events = runtime.subscribe_events();
-    let stop_shutdown_stream = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shutdown_pin = Arc::new(tokio::sync::Barrier::new(2));
     runtime
         .shared_services()
@@ -601,22 +693,16 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
         tail_events_len >= 64,
         "expected enough remaining novel tail events for shutdown test, got {tail_events_len}",
     );
-    let producer2 = tokio::spawn({
-        let relay = relay.clone();
-        let endpoint = tail_endpoint;
-        let sub_id = tail_sub_id.clone();
-        let stop = stop_shutdown_stream.clone();
-        async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(35));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            for event in tail_events {
-                if stop.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                ticker.tick().await;
-                relay.deliver_relay_event(&endpoint, &sub_id, &event);
-            }
-        }
+    let producer2 = PacedNovelDeliveryStream::spawn(PacedNovelDeliveryConfig {
+        app: app.clone(),
+        relay: relay.clone(),
+        endpoint: tail_endpoint,
+        subscription_id: tail_sub_id.clone(),
+        group_id_hex: group_id_hex.clone(),
+        events: tail_events,
+        batch_texts: tail_texts.clone(),
+        initial_sent: 0,
+        first_sent: None,
     });
     shutdown_pin.wait().await;
     // Wait for a worker-side delivery checkpoint confirming the busy drain has
@@ -647,8 +733,7 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
         "cooperative shutdown should stop promptly without hitting graceful timeout, took {:?}",
         shutdown_started.elapsed()
     );
-    stop_shutdown_stream.store(true, std::sync::atomic::Ordering::Release);
-    producer2.await.unwrap();
+    let _ = producer2.stop().await;
     let catch_up_outcome = timeout(Duration::from_secs(5), shutdown_catch_up)
         .await
         .expect("in-flight catch-up task must settle on shutdown")
@@ -676,6 +761,7 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
         "alice must start with 0 stored messages before controlled delivery stream"
     );
     let (group_endpoint, group_sub_id) = active_group_subscription(&relay, &group);
+    let group_id_hex = hex::encode(group.as_slice());
 
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
     let mut window = runtime
@@ -750,34 +836,25 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     // Start continuous strictly novel deliveries arriving every 35ms
     // (< EOSE_QUIET_WAIT = 100ms) without cycling released event IDs, and
     // release catch-up. Seed 2 immediately so the first slice processes real
-    // deliveries before yielding.
-    let stop_stream = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let novel_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // deliveries before yielding, and bound in-flight uningested deliveries so
+    // CPU load cannot exhaust the novel budget while deferred commands run.
     for event in &events[..2] {
         relay.deliver_relay_event(&group_endpoint, &group_sub_id, event);
     }
     relay.replies_handled().await;
-    novel_sent.store(2, std::sync::atomic::Ordering::Release);
     let stream_events = events[2..].to_vec();
     let total_novel_budget = events.len();
-    let producer = tokio::spawn({
-        let relay = relay.clone();
-        let endpoint = group_endpoint.clone();
-        let sub_id = group_sub_id.clone();
-        let stop_stream = stop_stream.clone();
-        let novel_sent = novel_sent.clone();
-        async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(35));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            for event in stream_events {
-                if stop_stream.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                ticker.tick().await;
-                relay.deliver_relay_event(&endpoint, &sub_id, &event);
-                novel_sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            }
-        }
+    let novel_texts: std::collections::HashSet<String> = texts.iter().cloned().collect();
+    let producer = PacedNovelDeliveryStream::spawn(PacedNovelDeliveryConfig {
+        app: app.clone(),
+        relay: relay.clone(),
+        endpoint: group_endpoint.clone(),
+        subscription_id: group_sub_id.clone(),
+        group_id_hex: group_id_hex.clone(),
+        events: stream_events,
+        batch_texts: novel_texts,
+        initial_sent: 2,
+        first_sent: None,
     });
 
     let published_before = relay.published_events.lock().unwrap().len();
@@ -796,13 +873,12 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
         }
     })
     .await;
-    let sent_at_durable = novel_sent.load(std::sync::atomic::Ordering::Acquire);
+    let sent_at_durable = producer.sent_count();
     let catch_up_finished_before_durable = catch_up.is_finished();
     let observations = probe.observations.lock().unwrap().clone();
     drop(probe_guard);
 
-    stop_stream.store(true, std::sync::atomic::Ordering::Release);
-    producer.await.unwrap();
+    let total_sent = producer.stop().await;
     relay.replies_handled().await;
 
     durable_published
@@ -894,8 +970,6 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
         .unwrap()
         .unwrap();
 
-    let group_id_hex = hex::encode(group.as_slice());
-    let total_sent = novel_sent.load(std::sync::atomic::Ordering::Acquire);
     let stored_messages: std::collections::HashSet<String> = app
         .messages("alice")
         .unwrap()
