@@ -181,8 +181,10 @@ is unsettled, `MediaReferenceEpochUnsettled` (sync and send again).
 
 Use `send_prepared_media_with_client_token` for an uploaded ordinary-media
 snapshot. Pass its captured caption, ordered references, stable client token and
-optional original draft revision. The method has no reply target; use revisioned
-draft admission for replied media.
+optional original draft revision. For replied media, use
+`send_prepared_media_reply_with_client_token` with the captured reply target: it
+adds the `e` and `q` tags of `reply_to_message_with_client_token` and, like that
+method, refuses only a blank target.
 
 If that revision is still current, admission validates the caption, reply,
 ordered name/type descriptors and each attachment's plaintext SHA-256, then
