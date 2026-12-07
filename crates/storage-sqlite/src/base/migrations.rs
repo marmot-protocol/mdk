@@ -477,6 +477,8 @@ mod migration_0242_cache_schema_versions;
 mod migration_0243_chat_activity_anchors;
 #[path = "migrations/0244_sign_in_ciphersuite.rs"]
 mod migration_0244_sign_in_ciphersuite;
+#[path = "migrations/0245_ratchet_tree_reference_receive.rs"]
+mod migration_0245_ratchet_tree_reference_receive;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1795,6 +1797,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0244_sign_in_ciphersuite",
         suspend_foreign_keys: &[],
         apply: migration_0244_sign_in_ciphersuite::apply,
+    },
+    Migration {
+        version: 245,
+        name: "0245_ratchet_tree_reference_receive",
+        suspend_foreign_keys: &[],
+        apply: migration_0245_ratchet_tree_reference_receive::apply,
     },
 ];
 
@@ -5547,5 +5555,25 @@ mod poll_response_edge_tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn migration_0245_creates_ratchet_tree_reference_tables_at_version_245() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 245).unwrap();
+        for table in [
+            "held_ratchet_tree_welcomes",
+            "ratchet_tree_blobs",
+            "expired_ratchet_tree_invites",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing table {table} after run_through(245)");
+        }
     }
 }

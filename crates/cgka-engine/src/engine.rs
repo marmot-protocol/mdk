@@ -2066,6 +2066,84 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
+    /// Settle a deferred external-tree Welcome delivery whose reference or tree
+    /// failed verification (Rule R4). Records ingest audit rows and writes ONLY
+    /// the wrapper ingress dedup marker, leaving Welcome content and KeyPackages
+    /// untouched.
+    pub fn settle_rejected_welcome_delivery(
+        &mut self,
+        msg: &TransportMessage,
+        peeled: Option<&cgka_traits::ingest::PeeledMessage>,
+        error: EngineError,
+    ) -> Result<IngestOutcome, EngineError> {
+        self.last_ingest_left_object_unpersisted = false;
+        let mut context = self.ingest_audit_context(None);
+        if let Ok(Some(crate::message_processor::RecordedIngest::Outcome(recorded))) =
+            self.recorded_ingest(msg)
+            && crate::message_processor::is_ignored_replay(&recorded)
+        {
+            let outcome_event = crate::audit_helpers::ingest_outcome_event(
+                hex::encode(msg.id.as_slice()),
+                &recorded,
+            );
+            let group_ref = crate::audit_helpers::ingest_outcome_group_ref(&recorded);
+            self.recorder.record(AuditRecord {
+                group_ref,
+                context: Some(context),
+                kind: outcome_event,
+            });
+            return Ok(recorded);
+        }
+        self.record_ingest_entry(msg, &context);
+        let content_id = peeled.and_then(|p| crate::welcome_content::WelcomeContentId::of(p).ok());
+        let result = self.welcome_join_outcome(msg, content_id, peeled, Err(error));
+        let msg_id_hex = hex::encode(msg.id.as_slice());
+        match &result {
+            Ok(outcome) => {
+                let group_ref = crate::audit_helpers::ingest_outcome_group_ref(outcome);
+                self.recorder.record(AuditRecord {
+                    group_ref,
+                    context: Some(context),
+                    kind: crate::audit_helpers::ingest_outcome_event(msg_id_hex, outcome),
+                });
+            }
+            Err(err) => {
+                context.engine = Some(self.audit_engine_context_snapshot());
+                self.audit_with_context(
+                    None,
+                    Some(context),
+                    AuditEventKind::IngestError {
+                        msg_id: msg_id_hex,
+                        error_kind: crate::audit_helpers::engine_error_kind(err).to_string(),
+                        detail: crate::audit_helpers::engine_error_detail(err),
+                    },
+                );
+            }
+        }
+        result
+    }
+
+    /// Settle a rejected `SiblingWelcomeV4` delivery, marking only its wrapper
+    /// delivery id so another honest carrier can still join (Rule R4).
+    pub fn settle_rejected_sibling_welcome(
+        &mut self,
+        message_id: &MessageId,
+        error: EngineError,
+    ) -> Result<cgka_traits::welcome::SiblingWelcomeJoin, EngineError> {
+        let msg = TransportMessage {
+            id: crate::private_key_packages::sibling_welcome_id(message_id),
+            payload: Vec::new(),
+            timestamp: Default::default(),
+            causal_deps: Vec::new(),
+            source: cgka_traits::transport::TransportSource("device-group".into()),
+            envelope: TransportEnvelope::Welcome {
+                recipient: self.identity.self_id().clone(),
+            },
+        };
+        self.welcome_join_outcome(&msg, None, None, Err(error))
+            .map(cgka_traits::welcome::SiblingWelcomeJoin::Settled)
+    }
+
     fn ingest_audit_context(
         &mut self,
         transport_context: Option<marmot_forensics::AuditTransportContext>,

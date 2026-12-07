@@ -2,6 +2,7 @@ use std::net::IpAddr;
 
 use cgka_traits::app_components::{BLOSSOM_LOCATOR_KIND_V1, ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN};
 pub(crate) use cgka_traits::app_components::{is_loopback_host, reject_non_public_ip};
+use cgka_traits::{RATCHET_TREE_MAX_LOCATOR_VALUE_LEN, RatchetTreeReference};
 use url::{Host, Url};
 
 use super::{EncryptedMediaVersion, MediaLocator};
@@ -108,10 +109,52 @@ pub(crate) fn validate_blossom_fetch_url(
     url: &Url,
     allow_loopback_http: bool,
 ) -> Result<(), String> {
-    if url.as_str().len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN {
-        return Err(format!(
-            "URL exceeds {ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN} bytes"
-        ));
+    validate_blossom_fetch_url_with_max_len(
+        url,
+        allow_loopback_http,
+        ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
+    )
+}
+
+pub(crate) fn validate_ratchet_tree_fetch_url(
+    url: &Url,
+    allow_loopback_http: bool,
+) -> Result<(), String> {
+    validate_blossom_fetch_url_with_max_len(
+        url,
+        allow_loopback_http,
+        RATCHET_TREE_MAX_LOCATOR_VALUE_LEN,
+    )
+}
+
+pub(crate) fn usable_ratchet_tree_blossom_urls(
+    reference: &RatchetTreeReference,
+    allow_loopback_http: bool,
+) -> Vec<Url> {
+    let mut urls = Vec::new();
+    for locator in &reference.locators {
+        let Some(raw) = locator.canonical_blossom_v1_url(&reference.blob_sha256) else {
+            continue;
+        };
+        let Ok(url) = Url::parse(raw) else {
+            continue;
+        };
+        if validate_ratchet_tree_fetch_url(&url, allow_loopback_http).is_ok()
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+pub(crate) fn validate_blossom_fetch_url_with_max_len(
+    url: &Url,
+    allow_loopback_http: bool,
+    max_len: usize,
+) -> Result<(), String> {
+    if url.as_str().len() > max_len {
+        return Err(format!("URL exceeds {max_len} bytes"));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("URL must not include credentials".into());

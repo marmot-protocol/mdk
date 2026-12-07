@@ -888,6 +888,7 @@ dependencies = [
  "tracing",
  "web-time",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]

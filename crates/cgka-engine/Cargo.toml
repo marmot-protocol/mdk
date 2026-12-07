@@ -44,6 +44,8 @@ marmot-forensics.workspace = true
 nostr.workspace = true
 sha2.workspace = true
 web-time.workspace = true
+chacha20poly1305.workspace = true
+zeroize.workspace = true
 # Pure-Rust secp256k1 used only to validate that a Marmot credential identity
 # is a well-formed BIP-340 x-only public key (foundation/identity.md) via the
 # `schnorr` feature.
@@ -64,7 +66,6 @@ sha2.workspace = true
 # Tier-2 tests model the real transport's per-epoch sealing (see
 # `tests/support/epoch_sealed_peeler.rs`) with the same AEAD the Nostr kind-445
 # binding uses, so engine visibility in tests matches production.
-chacha20poly1305.workspace = true
 criterion.workspace = true
 openmls = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }

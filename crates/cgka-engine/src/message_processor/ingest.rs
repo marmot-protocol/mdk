@@ -438,7 +438,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Whether a delivery that hit the Welcome content dedup marker names a
     /// KeyPackage publication this device never held
     /// (`group_lifecycle::joined_welcome_names_another_key_package`).
-    fn joined_welcome_names_another_key_package(
+    pub(crate) fn joined_welcome_names_another_key_package(
         &self,
         content_id: Option<&WelcomeContentId>,
         peeled: Option<&cgka_traits::ingest::PeeledMessage>,
@@ -3609,6 +3609,7 @@ mod tests {
                     created_at: None,
                     bytes: b"welcome-bytes".to_vec(),
                     key_package_event_id: None,
+                    ratchet_tree_reference: None,
                 },
                 origin: TransportMessage {
                     id: delivery_id.clone(),

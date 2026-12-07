@@ -173,6 +173,11 @@ pub(crate) fn required_capabilities_extension_for_features(
         let req = registry
             .get(feature)
             .ok_or_else(|| EngineError::Other(format!("unknown feature {feature}")))?;
+        if req.requires == cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY {
+            return Err(EngineError::Other(format!(
+                "feature {feature} is per-leaf only and cannot enter RequiredCapabilities"
+            )));
+        }
         caps.insert(req.requires);
     }
     Ok((caps.clone(), extension_from_group_capabilities(&caps)))

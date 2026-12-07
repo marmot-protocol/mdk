@@ -17,14 +17,15 @@ use super::attachment_resume::BODY_IDLE_TIMEOUT;
 use super::attachment_resume::NetworkPollError;
 use super::host_safety::{
     is_loopback_host, parse_profile_image_fetch_url, parse_profile_image_redirect_url,
-    reject_non_public_ip, validate_blossom_fetch_url,
+    reject_non_public_ip, validate_blossom_fetch_url, validate_blossom_fetch_url_with_max_len,
+    validate_ratchet_tree_fetch_url,
 };
 use crate::performance_timer::PerformanceTimer;
 use crate::{AppError, unix_now_seconds};
 use marmot_observability::AppPerformanceOperation;
 use marmot_observability::PerformanceRecorder;
 
-#[cfg(test)]
+use cgka_traits::RATCHET_TREE_MAX_LOCATOR_VALUE_LEN;
 use cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN;
 
 const BLOSSOM_UPLOAD_AUTH_TTL: Duration = Duration::from_secs(10 * 60);
@@ -475,7 +476,16 @@ impl BlossomHttpTransport {
     /// Return a client pinned to a currently vetted address set for the URL's
     /// exact origin, refreshing it when the bounded lease expires.
     pub(super) async fn client_for_url(&self, url: &Url) -> Result<reqwest::Client, AppError> {
-        validate_blossom_fetch_url(url, self.allow_loopback_http)
+        self.client_for_url_with_max_len(url, ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN)
+            .await
+    }
+
+    pub(super) async fn client_for_url_with_max_len(
+        &self,
+        url: &Url,
+        max_len: usize,
+    ) -> Result<reqwest::Client, AppError> {
+        validate_blossom_fetch_url_with_max_len(url, self.allow_loopback_http, max_len)
             .map_err(|err| AppError::UnsafeMediaFetch(format!("unsafe Blossom URL: {err}")))?;
         let origin = MediaOrigin::from_url(url, self.kind)?;
         let generation = {
@@ -2056,10 +2066,176 @@ pub(super) fn validate_blossom_redirect_target(
     next: &Url,
     allow_loopback_http: bool,
 ) -> Result<(), AppError> {
-    validate_blossom_fetch_url(next, allow_loopback_http)
+    validate_blossom_fetch_url_with_max_len(
+        next,
+        allow_loopback_http,
+        ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
+    )
+    .map_err(|err| AppError::BlobStore(format!("unsafe Blossom redirect URL: {err}")))?;
+    validate_blossom_redirect_host(current, next)
+        .map_err(|err| AppError::BlobStore(format!("unsafe Blossom redirect host: {err}")))
+}
+
+pub(super) fn validate_ratchet_tree_redirect_target(
+    current: &Url,
+    next: &Url,
+    allow_loopback_http: bool,
+) -> Result<(), AppError> {
+    validate_ratchet_tree_fetch_url(next, allow_loopback_http)
         .map_err(|err| AppError::BlobStore(format!("unsafe Blossom redirect URL: {err}")))?;
     validate_blossom_redirect_host(current, next)
         .map_err(|err| AppError::BlobStore(format!("unsafe Blossom redirect host: {err}")))
+}
+
+/// Outcome of bounded Blossom retrieval for an external ratchet-tree blob.
+#[derive(Debug)]
+pub(crate) enum RatchetTreeBlobFetchResult {
+    /// Bytes matched exact declared length and SHA-256.
+    Fetched {
+        bytes: Vec<u8>,
+        downloaded_bytes: u64,
+    },
+    /// Candidate URLs were unavailable, returned mismatched/oversized bytes, or
+    /// timed out; hold & retry under Rule R4.
+    Unavailable { downloaded_bytes: u64 },
+}
+
+/// Dial-safe bounded HTTP fetch for one external ratchet-tree blob across its
+/// ordered usable `blossom-v1` candidate URLs. Never reads more than
+/// `expected_size` bytes from the response stream and verifies exact length and
+/// SHA-256 before returning `Fetched`.
+pub(crate) async fn fetch_ratchet_tree_blob(
+    transport: &BlossomHttpTransport,
+    urls: &[Url],
+    expected_sha256: [u8; 32],
+    expected_size: u32,
+) -> RatchetTreeBlobFetchResult {
+    use sha2::{Digest, Sha256};
+
+    let deadline = tokio::time::Instant::now() + transport.transfer_timeout;
+    let mut downloaded_bytes = 0u64;
+    let expected_size_u64 = u64::from(expected_size);
+    let expected_size_usize = expected_size as usize;
+
+    'candidates: for initial in urls {
+        let mut current = initial.clone();
+        if validate_ratchet_tree_fetch_url(&current, transport.allow_loopback_http).is_err() {
+            continue;
+        }
+        let mut redirects = 0usize;
+        let response = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break 'candidates;
+            }
+            let startup_remaining = remaining.min(transport.candidate_startup_timeout);
+            let client = match tokio::time::timeout(
+                startup_remaining,
+                transport.client_for_url_with_max_len(&current, RATCHET_TREE_MAX_LOCATOR_VALUE_LEN),
+            )
+            .await
+            {
+                Ok(Ok(client)) => client,
+                _ => continue 'candidates,
+            };
+            let request = client
+                .get(current.clone())
+                .timeout(remaining)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            let response = match tokio::time::timeout(startup_remaining, request.send()).await {
+                Ok(Ok(response)) => response,
+                _ => continue 'candidates,
+            };
+            if response.status().is_redirection() {
+                if redirects >= BLOSSOM_REDIRECT_LIMIT {
+                    continue 'candidates;
+                }
+                let Some(raw_location) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                else {
+                    continue 'candidates;
+                };
+                if raw_location.len() > RATCHET_TREE_MAX_LOCATOR_VALUE_LEN {
+                    continue 'candidates;
+                }
+                let Ok(next) = current.join(raw_location.trim()) else {
+                    continue 'candidates;
+                };
+                if validate_ratchet_tree_redirect_target(
+                    &current,
+                    &next,
+                    transport.allow_loopback_http,
+                )
+                .is_err()
+                {
+                    continue 'candidates;
+                }
+                redirects += 1;
+                current = next;
+                continue;
+            }
+            break response;
+        };
+
+        if response.status() != reqwest::StatusCode::OK {
+            continue;
+        }
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|value| value.as_bytes() != b"identity")
+        {
+            continue;
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len != expected_size_u64)
+        {
+            continue;
+        }
+
+        let mut response = response;
+        let mut buf = Vec::with_capacity(expected_size_usize.min(64 * 1024));
+        let mut mismatched = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break 'candidates;
+            }
+            let step_timeout = remaining.min(BODY_IDLE_TIMEOUT);
+            let chunk = match tokio::time::timeout(step_timeout, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                _ => {
+                    mismatched = true;
+                    break;
+                }
+            };
+            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+            let Some(next_len) = buf.len().checked_add(chunk.len()) else {
+                mismatched = true;
+                break;
+            };
+            if next_len > expected_size_usize {
+                mismatched = true;
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if !mismatched
+            && buf.len() == expected_size_usize
+            && <[u8; 32]>::from(Sha256::digest(&buf)) == expected_sha256
+        {
+            return RatchetTreeBlobFetchResult::Fetched {
+                bytes: buf,
+                downloaded_bytes,
+            };
+        }
+    }
+
+    RatchetTreeBlobFetchResult::Unavailable { downloaded_bytes }
 }
 
 fn validate_blossom_redirect_host(current: &Url, next: &Url) -> Result<(), String> {

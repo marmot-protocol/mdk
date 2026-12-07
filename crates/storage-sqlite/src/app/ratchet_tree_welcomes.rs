@@ -1,0 +1,981 @@
+//! Durable holds, verified encrypted blob cache, and expired-invite notices
+//! for receiving external ratchet-tree Welcomes by reference
+//! (`marmot-protocol/mdk#3516` PR 3, migration 0245).
+
+use crate::base::codec::usize_to_i64;
+use crate::base::connection::CachedSql;
+use crate::{SqliteAppStorage, SqliteResultExt, i64_to_u64, u64_to_i64};
+use cgka_traits::storage::{StorageError, StorageResult};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+/// Origin category for a held or expired external-ratchet-tree Welcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldRatchetTreeWelcomeKind {
+    External,
+    Sibling,
+    Rejoin,
+}
+
+impl HeldRatchetTreeWelcomeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Sibling => "sibling",
+            Self::Rejoin => "rejoin",
+        }
+    }
+}
+
+impl FromStr for HeldRatchetTreeWelcomeKind {
+    type Err = StorageError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "external" => Ok(Self::External),
+            "sibling" => Ok(Self::Sibling),
+            "rejoin" => Ok(Self::Rejoin),
+            other => Err(StorageError::Serialization(format!(
+                "unknown held ratchet tree welcome kind: {other}"
+            ))),
+        }
+    }
+}
+
+/// Durable external-ratchet-tree delivery awaiting Blossom fetch and
+/// cryptographic verification before consuming any KeyPackage or joining.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRatchetTreeWelcome {
+    pub delivery_id_hex: String,
+    pub kind: HeldRatchetTreeWelcomeKind,
+    pub transport_sender_hex: String,
+    pub blob_sha256_hex: String,
+    pub blob_size: u32,
+    pub available_until: u64,
+    pub received_at: u64,
+    pub next_attempt_at: u64,
+    pub attempts: u32,
+    pub payload_json: String,
+}
+
+/// Counts of older held deliveries evicted under R10 per-sender and
+/// per-account budgets when accepting a new held delivery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldRatchetTreeUpsertOutcome {
+    pub inserted_or_updated: bool,
+    pub evicted_sender: usize,
+    pub evicted_account: usize,
+}
+
+/// Durable expired-invite notice emitted when a held external-tree delivery
+/// outlives `available_until` without succeeding (Decision 7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpiredRatchetTreeInvite {
+    pub delivery_id_hex: String,
+    pub kind: HeldRatchetTreeWelcomeKind,
+    pub transport_sender_hex: String,
+    pub available_until: u64,
+    pub expired_at: u64,
+    pub dismissed: bool,
+}
+
+fn decode_held_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<StorageResult<HeldRatchetTreeWelcome>> {
+    let delivery_id_hex: String = row.get(0)?;
+    let kind_str: String = row.get(1)?;
+    let transport_sender_hex: String = row.get(2)?;
+    let blob_sha256_hex: String = row.get(3)?;
+    let blob_size_i64: i64 = row.get(4)?;
+    let available_until_i64: i64 = row.get(5)?;
+    let received_at_i64: i64 = row.get(6)?;
+    let next_attempt_at_i64: i64 = row.get(7)?;
+    let attempts_i64: i64 = row.get(8)?;
+    let payload_json: String = row.get(9)?;
+    Ok((|| {
+        let blob_size = u32::try_from(i64_to_u64(blob_size_i64)?).map_err(|_| {
+            StorageError::Serialization("held ratchet tree blob_size overflow".into())
+        })?;
+        let attempts = u32::try_from(i64_to_u64(attempts_i64)?).map_err(|_| {
+            StorageError::Serialization("held ratchet tree attempts overflow".into())
+        })?;
+        Ok(HeldRatchetTreeWelcome {
+            delivery_id_hex,
+            kind: kind_str.parse()?,
+            transport_sender_hex,
+            blob_sha256_hex,
+            blob_size,
+            available_until: i64_to_u64(available_until_i64)?,
+            received_at: i64_to_u64(received_at_i64)?,
+            next_attempt_at: i64_to_u64(next_attempt_at_i64)?,
+            attempts,
+            payload_json,
+        })
+    })())
+}
+
+fn decode_expired_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<StorageResult<ExpiredRatchetTreeInvite>> {
+    let delivery_id_hex: String = row.get(0)?;
+    let kind_str: String = row.get(1)?;
+    let transport_sender_hex: String = row.get(2)?;
+    let available_until_i64: i64 = row.get(3)?;
+    let expired_at_i64: i64 = row.get(4)?;
+    let dismissed_i64: i64 = row.get(5)?;
+    Ok((|| {
+        Ok(ExpiredRatchetTreeInvite {
+            delivery_id_hex,
+            kind: kind_str.parse()?,
+            transport_sender_hex,
+            available_until: i64_to_u64(available_until_i64)?,
+            expired_at: i64_to_u64(expired_at_i64)?,
+            dismissed: dismissed_i64 != 0,
+        })
+    })())
+}
+
+impl SqliteAppStorage {
+    /// Store a newly held external-ratchet-tree Welcome while enforcing R10
+    /// per-sender and per-account held caps by evicting the oldest entries
+    /// first. Does not overwrite an already-held delivery with the same id.
+    pub fn upsert_held_ratchet_tree_welcome(
+        &self,
+        row: &HeldRatchetTreeWelcome,
+        max_per_sender: usize,
+        max_per_account: usize,
+    ) -> StorageResult<HeldRatchetTreeUpsertOutcome> {
+        if max_per_sender == 0 || max_per_account == 0 {
+            return Ok(HeldRatchetTreeUpsertOutcome::default());
+        }
+        self.with_transaction(|| {
+            let conn = self.lock()?;
+            let already_exists: bool = conn
+                .query_row_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM held_ratchet_tree_welcomes WHERE delivery_id_hex = ?1
+                    )",
+                    params![&row.delivery_id_hex],
+                    |r| r.get(0),
+                )
+                .storage()?;
+            if already_exists {
+                return Ok(HeldRatchetTreeUpsertOutcome::default());
+            }
+
+            conn.execute_cached(
+                "INSERT INTO held_ratchet_tree_welcomes (
+                    delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
+                    blob_size, available_until, received_at, next_attempt_at,
+                    attempts, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    row.delivery_id_hex,
+                    row.kind.as_str(),
+                    row.transport_sender_hex,
+                    row.blob_sha256_hex,
+                    u64_to_i64(u64::from(row.blob_size))?,
+                    u64_to_i64(row.available_until)?,
+                    u64_to_i64(row.received_at)?,
+                    u64_to_i64(row.next_attempt_at)?,
+                    u64_to_i64(u64::from(row.attempts))?,
+                    row.payload_json,
+                ],
+            )
+            .storage()?;
+
+            let sender_count: usize = usize::try_from(i64_to_u64(
+                conn.query_row_cached(
+                    "SELECT COUNT(*) FROM held_ratchet_tree_welcomes
+                     WHERE transport_sender_hex = ?1",
+                    params![&row.transport_sender_hex],
+                    |r| r.get::<_, i64>(0),
+                )
+                .storage()?,
+            )?)
+            .map_err(|_| StorageError::Serialization("sender count overflow".into()))?;
+
+            let mut evicted_sender = 0usize;
+            if sender_count > max_per_sender {
+                let excess = sender_count - max_per_sender;
+                evicted_sender = conn
+                    .execute_cached(
+                        "DELETE FROM held_ratchet_tree_welcomes
+                         WHERE delivery_id_hex IN (
+                             SELECT delivery_id_hex FROM held_ratchet_tree_welcomes
+                             WHERE transport_sender_hex = ?1 AND delivery_id_hex != ?2
+                             ORDER BY received_at ASC, delivery_id_hex ASC
+                             LIMIT ?3
+                         )",
+                        params![
+                            &row.transport_sender_hex,
+                            &row.delivery_id_hex,
+                            usize_to_i64(excess)?,
+                        ],
+                    )
+                    .storage()?;
+            }
+
+            let total_count: usize = usize::try_from(i64_to_u64(
+                conn.query_row_cached("SELECT COUNT(*) FROM held_ratchet_tree_welcomes", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .storage()?,
+            )?)
+            .map_err(|_| StorageError::Serialization("account held count overflow".into()))?;
+
+            let mut evicted_account = 0usize;
+            if total_count > max_per_account {
+                let excess = total_count - max_per_account;
+                evicted_account = conn
+                    .execute_cached(
+                        "DELETE FROM held_ratchet_tree_welcomes
+                         WHERE delivery_id_hex IN (
+                             SELECT delivery_id_hex FROM held_ratchet_tree_welcomes
+                             WHERE delivery_id_hex != ?1
+                             ORDER BY received_at ASC, delivery_id_hex ASC
+                             LIMIT ?2
+                         )",
+                        params![&row.delivery_id_hex, usize_to_i64(excess)?],
+                    )
+                    .storage()?;
+            }
+
+            Ok(HeldRatchetTreeUpsertOutcome {
+                inserted_or_updated: true,
+                evicted_sender,
+                evicted_account,
+            })
+        })
+    }
+
+    /// Look up one held external-ratchet-tree Welcome by delivery id.
+    pub fn get_held_ratchet_tree_welcome(
+        &self,
+        delivery_id_hex: &str,
+    ) -> StorageResult<Option<HeldRatchetTreeWelcome>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row_cached(
+                "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
+                        blob_size, available_until, received_at, next_attempt_at,
+                        attempts, payload_json
+                 FROM held_ratchet_tree_welcomes
+                 WHERE delivery_id_hex = ?1",
+                params![delivery_id_hex],
+                decode_held_row,
+            )
+            .optional()
+            .storage()?;
+        row.transpose()
+    }
+
+    /// Return every held external-ratchet-tree Welcome ordered by due time,
+    /// receipt time, then delivery id.
+    pub fn list_held_ratchet_tree_welcomes(&self) -> StorageResult<Vec<HeldRatchetTreeWelcome>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
+                        blob_size, available_until, received_at, next_attempt_at,
+                        attempts, payload_json
+                 FROM held_ratchet_tree_welcomes
+                 ORDER BY next_attempt_at ASC, received_at ASC, delivery_id_hex ASC",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map([], decode_held_row)
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.into_iter().collect()
+    }
+
+    /// Return up to `limit` held deliveries whose `next_attempt_at <= now`.
+    pub fn due_held_ratchet_tree_welcomes(
+        &self,
+        now: u64,
+        limit: usize,
+    ) -> StorageResult<Vec<HeldRatchetTreeWelcome>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
+                        blob_size, available_until, received_at, next_attempt_at,
+                        attempts, payload_json
+                 FROM held_ratchet_tree_welcomes
+                 WHERE next_attempt_at <= ?1
+                 ORDER BY next_attempt_at ASC, received_at ASC, delivery_id_hex ASC
+                 LIMIT ?2",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map(
+                params![u64_to_i64(now)?, usize_to_i64(limit)?],
+                decode_held_row,
+            )
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.into_iter().collect()
+    }
+
+    /// Earliest unix-second timestamp at which a held external-ratchet-tree
+    /// delivery is next due for retry or expiry cleanup.
+    pub fn held_ratchet_tree_next_due(&self) -> StorageResult<Option<u64>> {
+        let conn = self.lock()?;
+        let next: Option<i64> = conn
+            .query_row_cached(
+                "SELECT MIN(next_attempt_at) FROM held_ratchet_tree_welcomes",
+                [],
+                |row| row.get(0),
+            )
+            .storage()?;
+        next.map(i64_to_u64).transpose()
+    }
+
+    /// Earliest unix-second timestamp at which a held external-ratchet-tree
+    /// delivery not in `excluded` is next due for retry or expiry cleanup.
+    pub fn held_ratchet_tree_next_due_excluding(
+        &self,
+        excluded: &std::collections::HashSet<String>,
+    ) -> StorageResult<Option<u64>> {
+        if excluded.is_empty() {
+            return self.held_ratchet_tree_next_due();
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT delivery_id_hex, next_attempt_at
+                 FROM held_ratchet_tree_welcomes
+                 ORDER BY next_attempt_at ASC",
+            )
+            .storage()?;
+        let mut rows = stmt.query([]).storage()?;
+        while let Some(row) = rows.next().storage()? {
+            let id: String = row.get(0).storage()?;
+            if excluded.contains(&id) {
+                continue;
+            }
+            let next_i64: i64 = row.get(1).storage()?;
+            return Ok(Some(i64_to_u64(next_i64)?));
+        }
+        Ok(None)
+    }
+
+    /// Update attempt counter and next retry timestamp after a failed fetch or
+    /// rate-limit deferral.
+    pub fn record_held_ratchet_tree_attempt(
+        &self,
+        delivery_id_hex: &str,
+        attempts: u32,
+        next_attempt_at: u64,
+    ) -> StorageResult<bool> {
+        let updated = self
+            .lock()?
+            .execute_cached(
+                "UPDATE held_ratchet_tree_welcomes
+                 SET attempts = ?2, next_attempt_at = ?3
+                 WHERE delivery_id_hex = ?1",
+                params![
+                    delivery_id_hex,
+                    u64_to_i64(u64::from(attempts))?,
+                    u64_to_i64(next_attempt_at)?,
+                ],
+            )
+            .storage()?;
+        Ok(updated > 0)
+    }
+
+    /// Remove a held delivery once joined, rejected, expired, or withdrawn.
+    pub fn delete_held_ratchet_tree_welcome(&self, delivery_id_hex: &str) -> StorageResult<bool> {
+        let deleted = self
+            .lock()?
+            .execute_cached(
+                "DELETE FROM held_ratchet_tree_welcomes WHERE delivery_id_hex = ?1",
+                params![delivery_id_hex],
+            )
+            .storage()?;
+        Ok(deleted > 0)
+    }
+
+    /// Look up cached encrypted blob bytes by SHA-256 hex and bump its LRU
+    /// access timestamp when found.
+    pub fn get_ratchet_tree_blob(
+        &self,
+        blob_sha256_hex: &str,
+        now: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        self.with_transaction(|| {
+            let conn = self.lock()?;
+            let bytes: Option<Vec<u8>> = conn
+                .query_row_cached(
+                    "SELECT blob_bytes FROM ratchet_tree_blobs WHERE blob_sha256_hex = ?1",
+                    params![blob_sha256_hex],
+                    |row| row.get(0),
+                )
+                .optional()
+                .storage()?;
+            if bytes.is_some() {
+                conn.execute_cached(
+                    "UPDATE ratchet_tree_blobs
+                     SET last_used_at = MAX(last_used_at, ?2)
+                     WHERE blob_sha256_hex = ?1",
+                    params![blob_sha256_hex, u64_to_i64(now)?],
+                )
+                .storage()?;
+            }
+            Ok(bytes)
+        })
+    }
+
+    /// Cache a SHA-256-verified encrypted ratchet-tree blob, evicting the
+    /// least-recently-used entries until total cached bytes fit within
+    /// `max_total_bytes`. Returns the number of evicted blobs.
+    pub fn put_ratchet_tree_blob(
+        &self,
+        blob_sha256_hex: &str,
+        blob_bytes: &[u8],
+        now: u64,
+        max_total_bytes: u64,
+    ) -> StorageResult<usize> {
+        if blob_bytes.len() < 64 {
+            return Err(StorageError::Serialization(
+                "ratchet tree blob smaller than 64 bytes".into(),
+            ));
+        }
+        let blob_size = u64::try_from(blob_bytes.len())
+            .map_err(|_| StorageError::Serialization("ratchet tree blob size overflow".into()))?;
+        if blob_size > max_total_bytes {
+            return Ok(0);
+        }
+        let now_i64 = u64_to_i64(now)?;
+        let size_i64 = u64_to_i64(blob_size)?;
+        self.with_transaction(|| {
+            let conn = self.lock()?;
+            conn.execute_cached(
+                "INSERT INTO ratchet_tree_blobs (
+                    blob_sha256_hex, blob_size, blob_bytes, cached_at, last_used_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(blob_sha256_hex) DO UPDATE SET
+                    blob_size = excluded.blob_size,
+                    blob_bytes = excluded.blob_bytes,
+                    cached_at = excluded.cached_at,
+                    last_used_at = excluded.last_used_at",
+                params![blob_sha256_hex, size_i64, blob_bytes, now_i64],
+            )
+            .storage()?;
+
+            let mut evicted = 0usize;
+            loop {
+                let total_bytes: i64 = conn
+                    .query_row_cached(
+                        "SELECT COALESCE(SUM(blob_size), 0) FROM ratchet_tree_blobs",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .storage()?;
+                if i64_to_u64(total_bytes)? <= max_total_bytes {
+                    break;
+                }
+                let deleted = conn
+                    .execute_cached(
+                        "DELETE FROM ratchet_tree_blobs
+                         WHERE blob_sha256_hex = (
+                             SELECT blob_sha256_hex FROM ratchet_tree_blobs
+                             WHERE blob_sha256_hex != ?1
+                             ORDER BY last_used_at ASC, cached_at ASC, blob_sha256_hex ASC
+                             LIMIT 1
+                         )",
+                        params![blob_sha256_hex],
+                    )
+                    .storage()?;
+                if deleted == 0 {
+                    break;
+                }
+                evicted += deleted;
+            }
+            Ok(evicted)
+        })
+    }
+
+    /// Remove a cached blob (for instance if a re-check detects local corruption).
+    pub fn delete_ratchet_tree_blob(&self, blob_sha256_hex: &str) -> StorageResult<bool> {
+        let deleted = self
+            .lock()?
+            .execute_cached(
+                "DELETE FROM ratchet_tree_blobs WHERE blob_sha256_hex = ?1",
+                params![blob_sha256_hex],
+            )
+            .storage()?;
+        Ok(deleted > 0)
+    }
+
+    /// Record a Decision 7 expired-invite notice idempotently (`INSERT OR IGNORE`
+    /// so duplicate processing never resurrects a dismissed notice).
+    pub fn record_expired_ratchet_tree_invite(
+        &self,
+        notice: &ExpiredRatchetTreeInvite,
+    ) -> StorageResult<bool> {
+        let inserted = self
+            .lock()?
+            .execute_cached(
+                "INSERT OR IGNORE INTO expired_ratchet_tree_invites (
+                    delivery_id_hex, kind, transport_sender_hex, available_until,
+                    expired_at, dismissed
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    notice.delivery_id_hex,
+                    notice.kind.as_str(),
+                    notice.transport_sender_hex,
+                    u64_to_i64(notice.available_until)?,
+                    u64_to_i64(notice.expired_at)?,
+                    i64::from(u8::from(notice.dismissed)),
+                ],
+            )
+            .storage()?;
+        Ok(inserted > 0)
+    }
+
+    /// List Decision 7 expired-invite notices, oldest first.
+    pub fn list_expired_ratchet_tree_invites(
+        &self,
+        include_dismissed: bool,
+    ) -> StorageResult<Vec<ExpiredRatchetTreeInvite>> {
+        let conn = self.lock()?;
+        let sql = if include_dismissed {
+            "SELECT delivery_id_hex, kind, transport_sender_hex, available_until,
+                    expired_at, dismissed
+             FROM expired_ratchet_tree_invites
+             ORDER BY expired_at ASC, delivery_id_hex ASC"
+        } else {
+            "SELECT delivery_id_hex, kind, transport_sender_hex, available_until,
+                    expired_at, dismissed
+             FROM expired_ratchet_tree_invites
+             WHERE dismissed = 0
+             ORDER BY expired_at ASC, delivery_id_hex ASC"
+        };
+        let mut stmt = conn.prepare_cached(sql).storage()?;
+        let rows = stmt
+            .query_map([], decode_expired_row)
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.into_iter().collect()
+    }
+
+    /// Dismiss one Decision 7 expired-invite notice.
+    pub fn dismiss_expired_ratchet_tree_invite(
+        &self,
+        delivery_id_hex: &str,
+    ) -> StorageResult<bool> {
+        let updated = self
+            .lock()?
+            .execute_cached(
+                "UPDATE expired_ratchet_tree_invites SET dismissed = 1 WHERE delivery_id_hex = ?1",
+                params![delivery_id_hex],
+            )
+            .storage()?;
+        Ok(updated > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DeviceGroupMovePhase, DeviceGroupMoveRecord, DeviceGroupRecord, DeviceGroupTrust,
+        FirstTrustedRoster, SqlCipherKey, SqliteAccountStorage,
+    };
+    use cgka_traits::GroupId;
+    use cgka_traits::app_components::{DeviceEntryV1, DeviceRosterV1};
+    use cgka_traits::storage::{
+        DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage as _, GroupStorage as _,
+    };
+
+    fn held_row(
+        id: usize,
+        sender: &str,
+        received_at: u64,
+        next_attempt_at: u64,
+        kind: HeldRatchetTreeWelcomeKind,
+    ) -> HeldRatchetTreeWelcome {
+        HeldRatchetTreeWelcome {
+            delivery_id_hex: format!("{id:064x}"),
+            kind,
+            transport_sender_hex: sender.to_owned(),
+            blob_sha256_hex: format!("{:064x}", id + 1),
+            blob_size: 128,
+            available_until: 10_000,
+            received_at,
+            next_attempt_at,
+            attempts: 0,
+            payload_json: format!("{{\"id\":{id}}}"),
+        }
+    }
+
+    #[test]
+    fn held_ratchet_tree_welcomes_evict_oldest_per_sender_and_account_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held_ratchet.sqlite");
+        let key = SqlCipherKey::raw([9; 32]);
+        let alice = "aa".repeat(32);
+        let bob = "bb".repeat(32);
+
+        {
+            let store = SqliteAccountStorage::open_encrypted(&path, &key)
+                .unwrap()
+                .app_storage();
+
+            // Per-sender limit = 2, per-account limit = 3.
+            let a1 = held_row(1, &alice, 10, 50, HeldRatchetTreeWelcomeKind::External);
+            let a2 = held_row(2, &alice, 20, 40, HeldRatchetTreeWelcomeKind::External);
+            let a3 = held_row(3, &alice, 30, 30, HeldRatchetTreeWelcomeKind::Sibling);
+            assert!(
+                store
+                    .upsert_held_ratchet_tree_welcome(&a1, 2, 3)
+                    .unwrap()
+                    .inserted_or_updated
+            );
+            // Duplicate insert does not modify or evict.
+            assert!(
+                !store
+                    .upsert_held_ratchet_tree_welcome(&a1, 2, 3)
+                    .unwrap()
+                    .inserted_or_updated
+            );
+            assert!(
+                store
+                    .upsert_held_ratchet_tree_welcome(&a2, 2, 3)
+                    .unwrap()
+                    .inserted_or_updated
+            );
+            let third = store.upsert_held_ratchet_tree_welcome(&a3, 2, 3).unwrap();
+            assert!(third.inserted_or_updated);
+            assert_eq!(third.evicted_sender, 1);
+            assert_eq!(third.evicted_account, 0);
+
+            // Adding two from bob reaches 4 -> account cap 3 evicts oldest overall (a2).
+            let b1 = held_row(4, &bob, 40, 20, HeldRatchetTreeWelcomeKind::External);
+            let b2 = held_row(5, &bob, 50, 10, HeldRatchetTreeWelcomeKind::Rejoin);
+            assert!(
+                store
+                    .upsert_held_ratchet_tree_welcome(&b1, 2, 3)
+                    .unwrap()
+                    .inserted_or_updated
+            );
+            let fifth = store.upsert_held_ratchet_tree_welcome(&b2, 2, 3).unwrap();
+            assert_eq!(fifth.evicted_sender, 0);
+            assert_eq!(fifth.evicted_account, 1);
+
+            let kept_ids: Vec<_> = store
+                .list_held_ratchet_tree_welcomes()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.delivery_id_hex)
+                .collect();
+            assert_eq!(
+                kept_ids,
+                vec![
+                    b2.delivery_id_hex.clone(),
+                    b1.delivery_id_hex,
+                    a3.delivery_id_hex
+                ]
+            );
+            assert_eq!(store.held_ratchet_tree_next_due().unwrap(), Some(10));
+            assert_eq!(
+                store.due_held_ratchet_tree_welcomes(20, 10).unwrap().len(),
+                2
+            );
+            assert!(
+                store
+                    .record_held_ratchet_tree_attempt(&b2.delivery_id_hex, 2, 99)
+                    .unwrap()
+            );
+            assert_eq!(store.held_ratchet_tree_next_due().unwrap(), Some(20));
+        }
+
+        let reopened = SqliteAccountStorage::open_encrypted(&path, &key)
+            .unwrap()
+            .app_storage();
+        let row5 = reopened
+            .get_held_ratchet_tree_welcome(&format!("{:064x}", 5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row5.attempts, 2);
+        assert_eq!(row5.next_attempt_at, 99);
+        assert_eq!(row5.kind, HeldRatchetTreeWelcomeKind::Rejoin);
+        assert!(
+            reopened
+                .delete_held_ratchet_tree_welcome(&row5.delivery_id_hex)
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .get_held_ratchet_tree_welcome(&row5.delivery_id_hex)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn blob_cache_evicts_lru_and_expired_notices_stay_idempotent_until_dismissed() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let h1 = "11".repeat(32);
+        let h2 = "22".repeat(32);
+        let h3 = "33".repeat(32);
+        let b1 = vec![0x11; 64];
+        let b2 = vec![0x22; 64];
+        let b3 = vec![0x33; 64];
+
+        // Cap = 128 bytes: insert b1 (t=10), b2 (t=20), touch b1 at t=30 -> b2 becomes LRU!
+        assert_eq!(store.put_ratchet_tree_blob(&h1, &b1, 10, 128).unwrap(), 0);
+        assert_eq!(store.put_ratchet_tree_blob(&h2, &b2, 20, 128).unwrap(), 0);
+        assert_eq!(
+            store.get_ratchet_tree_blob(&h1, 30).unwrap(),
+            Some(b1.clone())
+        );
+        assert_eq!(store.put_ratchet_tree_blob(&h3, &b3, 40, 128).unwrap(), 1);
+        assert_eq!(store.get_ratchet_tree_blob(&h1, 41).unwrap(), Some(b1));
+        assert_eq!(store.get_ratchet_tree_blob(&h2, 41).unwrap(), None);
+        assert_eq!(store.get_ratchet_tree_blob(&h3, 41).unwrap(), Some(b3));
+        assert!(store.delete_ratchet_tree_blob(&h1).unwrap());
+        assert_eq!(store.get_ratchet_tree_blob(&h1, 42).unwrap(), None);
+
+        // Over-cap blob is skipped without evicting existing entries.
+        assert_eq!(
+            store
+                .put_ratchet_tree_blob(&h2, &[0x99; 200], 50, 128)
+                .unwrap(),
+            0
+        );
+
+        let notice = ExpiredRatchetTreeInvite {
+            delivery_id_hex: "aa".repeat(32),
+            kind: HeldRatchetTreeWelcomeKind::External,
+            transport_sender_hex: "cc".repeat(32),
+            available_until: 500,
+            expired_at: 850,
+            dismissed: false,
+        };
+        assert!(store.record_expired_ratchet_tree_invite(&notice).unwrap());
+        assert!(!store.record_expired_ratchet_tree_invite(&notice).unwrap());
+        assert_eq!(
+            store.list_expired_ratchet_tree_invites(false).unwrap(),
+            vec![notice.clone()]
+        );
+        assert!(
+            store
+                .dismiss_expired_ratchet_tree_invite(&notice.delivery_id_hex)
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_expired_ratchet_tree_invites(false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list_expired_ratchet_tree_invites(true).unwrap().len(),
+            1
+        );
+        // Re-recording the same delivery does not resurrect a dismissed notice.
+        assert!(!store.record_expired_ratchet_tree_invite(&notice).unwrap());
+        assert!(
+            store
+                .list_expired_ratchet_tree_invites(false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sibling_wipe_and_device_group_move_clear_only_sibling_ratchet_rows() {
+        let store = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let app = store.app_storage();
+
+        let seed_rows = || {
+            app.upsert_held_ratchet_tree_welcome(
+                &held_row(
+                    1,
+                    &"aa".repeat(32),
+                    10,
+                    10,
+                    HeldRatchetTreeWelcomeKind::Sibling,
+                ),
+                10,
+                10,
+            )
+            .unwrap();
+            app.upsert_held_ratchet_tree_welcome(
+                &held_row(
+                    2,
+                    &"aa".repeat(32),
+                    11,
+                    11,
+                    HeldRatchetTreeWelcomeKind::External,
+                ),
+                10,
+                10,
+            )
+            .unwrap();
+            app.record_expired_ratchet_tree_invite(&ExpiredRatchetTreeInvite {
+                delivery_id_hex: format!("{:064x}", 10),
+                kind: HeldRatchetTreeWelcomeKind::Sibling,
+                transport_sender_hex: "aa".repeat(32),
+                available_until: 1,
+                expired_at: 2,
+                dismissed: false,
+            })
+            .unwrap();
+            app.record_expired_ratchet_tree_invite(&ExpiredRatchetTreeInvite {
+                delivery_id_hex: format!("{:064x}", 11),
+                kind: HeldRatchetTreeWelcomeKind::External,
+                transport_sender_hex: "aa".repeat(32),
+                available_until: 1,
+                expired_at: 2,
+                dismissed: false,
+            })
+            .unwrap();
+        };
+
+        // Case 1: forgetting an active trusted device group retires only sibling rows.
+        seed_rows();
+        let dg1 = GroupId::new(vec![1; 16]);
+        let dg1_hex = hex::encode(dg1.as_slice());
+        store
+            .put_group(&crate::base::test_support::sample_group(dg1.clone(), 1, 0))
+            .unwrap();
+        app.insert_device_group(&DeviceGroupRecord {
+            group_id_hex: dg1_hex.clone(),
+            trust: DeviceGroupTrust::Creating,
+            key_package_ref_hex: Some("01".into()),
+            recorded_at: 1,
+        })
+        .unwrap();
+        app.trust_device_group(
+            &dg1_hex,
+            DeviceGroupTrust::Creating,
+            DeviceGroupTrust::Created,
+            None,
+            1,
+            &FirstTrustedRoster {
+                own: &[],
+                roster: &[],
+                now: 1,
+            },
+        )
+        .unwrap();
+        store
+            .forget_group_local(&dg1, cgka_traits::Timestamp(100))
+            .unwrap();
+        assert_eq!(
+            app.list_held_ratchet_tree_welcomes()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.kind)
+                .collect::<Vec<_>>(),
+            vec![HeldRatchetTreeWelcomeKind::External]
+        );
+        assert_eq!(
+            app.list_expired_ratchet_tree_invites(false)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.kind)
+                .collect::<Vec<_>>(),
+            vec![HeldRatchetTreeWelcomeKind::External]
+        );
+
+        // Case 2: committing a device-group move clears only sibling rows.
+        app.upsert_held_ratchet_tree_welcome(
+            &held_row(
+                21,
+                &"bb".repeat(32),
+                20,
+                20,
+                HeldRatchetTreeWelcomeKind::Sibling,
+            ),
+            10,
+            10,
+        )
+        .unwrap();
+        app.record_expired_ratchet_tree_invite(&ExpiredRatchetTreeInvite {
+            delivery_id_hex: format!("{:064x}", 22),
+            kind: HeldRatchetTreeWelcomeKind::Sibling,
+            transport_sender_hex: "bb".repeat(32),
+            available_until: 1,
+            expired_at: 2,
+            dismissed: false,
+        })
+        .unwrap();
+        let dg2 = GroupId::new(vec![2; 16]);
+        let dg2_hex = hex::encode(dg2.as_slice());
+        app.insert_device_group(&DeviceGroupRecord {
+            group_id_hex: dg2_hex.clone(),
+            trust: DeviceGroupTrust::Creating,
+            key_package_ref_hex: Some("02".into()),
+            recorded_at: 2,
+        })
+        .unwrap();
+        app.trust_device_group(
+            &dg2_hex,
+            DeviceGroupTrust::Creating,
+            DeviceGroupTrust::Created,
+            None,
+            2,
+            &FirstTrustedRoster {
+                own: &[],
+                roster: &[],
+                now: 2,
+            },
+        )
+        .unwrap();
+        let expected = DeviceGroupWelcomeExpectation {
+            group_id: GroupId::new(vec![3; 16]),
+            sender_signature_key: vec![3; 32],
+            key_package_ref: vec![4; 32],
+            expires_at: 600,
+        };
+        app.prepare_device_group_move(&expected, &[5; 32], 3)
+            .unwrap();
+        store
+            .put_device_group_welcome_expectation(&expected)
+            .unwrap();
+        store
+            .accept_device_group_welcome(&expected, cgka_traits::Timestamp(4))
+            .unwrap();
+        let movement: DeviceGroupMoveRecord =
+            app.device_group_move(&expected.group_id).unwrap().unwrap();
+        assert_eq!(movement.phase, DeviceGroupMovePhase::Joined);
+        let roster = DeviceRosterV1 {
+            devices: [([5; 32], DeviceEntryV1::default())].into(),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .commit_device_group_move_made(&movement, &roster, &roster, 5)
+                .unwrap()
+        );
+        assert_eq!(
+            app.list_held_ratchet_tree_welcomes()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.kind)
+                .collect::<Vec<_>>(),
+            vec![HeldRatchetTreeWelcomeKind::External]
+        );
+        assert_eq!(
+            app.list_expired_ratchet_tree_invites(false)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.kind)
+                .collect::<Vec<_>>(),
+            vec![HeldRatchetTreeWelcomeKind::External]
+        );
+    }
+}

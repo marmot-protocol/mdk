@@ -63,6 +63,10 @@ pub fn validate_received_private_key_package_for_ciphersuite(
 }
 pub use cgka_engine::recovery_key::RECOVERY_ENTROPY_LEN;
 use cgka_engine::{Engine, EngineBuilder, RollbackPass};
+pub use cgka_engine::{
+    RatchetTreeBlobError, RatchetTreeBlobKey, RatchetTreeFetchInspection,
+    decrypt_and_verify_ratchet_tree_blob, encrypt_ratchet_tree_blob, padded_len,
+};
 use cgka_traits::app_components::{
     AppComponentId, AppComponentSet, DeviceRosterV1, DeviceSlotId, DeviceTagClaim,
     default_group_components,
@@ -539,6 +543,15 @@ pub struct CreateGroupEffects {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RejoinRatchetTreeResolution {
+    Inline,
+    Ready(Vec<u8>),
+    HoldPending,
+    Expired,
+    RejectDeliveryOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestEffects {
     pub outcome: IngestOutcome,
     /// The engine kept no durable trace of this delivery's transport object, so
@@ -551,6 +564,10 @@ pub struct IngestEffects {
     /// Groups for which an authenticated standalone proposal was accepted.
     /// Commits are represented by `GroupEvent::EpochChanged`.
     pub valid_proposal_groups: Vec<GroupId>,
+    /// Unsealed external-tree Welcome deferred by [`AccountDeviceSession::ingest_delivery`]
+    /// so the caller can perform pre-fetch inspection and bounded off-worker
+    /// Blossom fetch without marking wrappers or consuming KeyPackages.
+    pub deferred_ratchet_tree_welcome: Option<cgka_traits::ingest::PeeledMessage>,
 }
 
 impl AccountDeviceSession {
@@ -2140,6 +2157,7 @@ impl AccountDeviceSession {
             left_object_unpersisted,
             effects,
             valid_proposal_groups,
+            deferred_ratchet_tree_welcome: None,
         })
     }
 
@@ -2162,6 +2180,37 @@ impl AccountDeviceSession {
         let outcome = match outcome {
             Ok(AuditedIngest::InboxSealed(pending)) => {
                 let unsealed = self.sealer.unseal(&delivery.message).await;
+                if matches!(
+                    &unsealed,
+                    Ok(cgka_traits::ingest::PeeledMessage {
+                        content: cgka_traits::ingest::PeeledContent::Welcome {
+                            ratchet_tree_reference: Some(_),
+                            ..
+                        },
+                        ..
+                    })
+                ) {
+                    drop(pending);
+                    let peeled = unsealed.expect("matched Ok above");
+                    self.refresh_welcome_holds();
+                    tracing::debug!(
+                        target: TRACE_TARGET,
+                        method = "ingest_delivery",
+                        "deferring external ratchet-tree Welcome delivery for off-worker fetch"
+                    );
+                    return Ok(IngestEffects {
+                        outcome: IngestOutcome::InboxSealed,
+                        left_object_unpersisted: true,
+                        effects: SessionEffects {
+                            events: Vec::new(),
+                            publish: Vec::new(),
+                            queued: Vec::new(),
+                            pending_convergence: Vec::new(),
+                        },
+                        valid_proposal_groups: Vec::new(),
+                        deferred_ratchet_tree_welcome: Some(peeled),
+                    });
+                }
                 self.engine
                     .ingest_unsealed_with_audit_context(pending, unsealed)
             }
@@ -2181,6 +2230,7 @@ impl AccountDeviceSession {
                     pending_convergence: Vec::new(),
                 },
                 valid_proposal_groups: Vec::new(),
+                deferred_ratchet_tree_welcome: None,
             });
         }
         let left_object_unpersisted = self.engine.last_ingest_left_object_unpersisted();
@@ -2197,7 +2247,131 @@ impl AccountDeviceSession {
             left_object_unpersisted,
             effects,
             valid_proposal_groups,
+            deferred_ratchet_tree_welcome: None,
         })
+    }
+
+    /// Perform non-consuming pre-fetch Welcome inspection under Rules R1, R9,
+    /// and R11 (`features/ratchet-tree-reference.md`).
+    pub fn inspect_welcome_for_ratchet_tree_fetch(
+        &self,
+        msg: &TransportMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
+    ) -> SessionResult<RatchetTreeFetchInspection> {
+        Ok(self
+            .engine
+            .inspect_welcome_for_ratchet_tree_fetch(msg, peeled)?)
+    }
+
+    /// Non-consuming pre-fetch inspection for a stored rejoin Welcome offer
+    /// whose wrapper delivery is already recorded as seen in `cgka_messages`.
+    pub fn inspect_rejoin_welcome_for_ratchet_tree_fetch(
+        &self,
+        msg: &TransportMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
+    ) -> SessionResult<RatchetTreeFetchInspection> {
+        Ok(self
+            .engine
+            .inspect_rejoin_welcome_for_ratchet_tree_fetch(msg, peeled)?)
+    }
+
+    /// Non-consuming pre-fetch inspection for a `SiblingWelcomeV4` admitted
+    /// from the trusted device group.
+    pub fn inspect_sibling_welcome_for_ratchet_tree_fetch(
+        &self,
+        message_id: &MessageId,
+        welcome: &SiblingWelcome,
+        created_at: Option<Timestamp>,
+    ) -> SessionResult<RatchetTreeFetchInspection> {
+        Ok(self
+            .engine
+            .inspect_sibling_welcome_for_ratchet_tree_fetch(message_id, welcome, created_at)?)
+    }
+
+    /// Finish ingesting an unsealed external-tree Welcome once the verified
+    /// TLS ratchet tree is in hand.
+    pub async fn ingest_unsealed_welcome_with_ratchet_tree(
+        &mut self,
+        msg: TransportMessage,
+        peeled: cgka_traits::ingest::PeeledMessage,
+        ratchet_tree: Option<&[u8]>,
+    ) -> SessionResult<IngestEffects> {
+        let _selection = self.pause_welcome_publishes().await;
+        let outcome = self
+            .engine
+            .ingest_unsealed_with_ratchet_tree(msg, Ok(peeled), ratchet_tree);
+        self.refresh_welcome_holds();
+        let outcome = outcome?;
+        let left_object_unpersisted = self.engine.last_ingest_left_object_unpersisted();
+        let valid_proposal_groups = self.engine.drain_valid_proposal_groups();
+        let effects = self.collect_effects(vec![]);
+        Ok(IngestEffects {
+            outcome,
+            left_object_unpersisted,
+            effects,
+            valid_proposal_groups,
+            deferred_ratchet_tree_welcome: None,
+        })
+    }
+
+    /// Settle a rejected external-tree Welcome delivery (wrapper marker only,
+    /// leaving Welcome content and KeyPackages untouched per Rule R4).
+    pub async fn settle_rejected_welcome_delivery(
+        &mut self,
+        msg: &TransportMessage,
+        peeled: Option<&cgka_traits::ingest::PeeledMessage>,
+        error: EngineError,
+    ) -> SessionResult<IngestEffects> {
+        let _selection = self.pause_welcome_publishes().await;
+        let outcome = self
+            .engine
+            .settle_rejected_welcome_delivery(msg, peeled, error);
+        self.refresh_welcome_holds();
+        let outcome = outcome?;
+        let left_object_unpersisted = self.engine.last_ingest_left_object_unpersisted();
+        let valid_proposal_groups = self.engine.drain_valid_proposal_groups();
+        let effects = self.collect_effects(vec![]);
+        Ok(IngestEffects {
+            outcome,
+            left_object_unpersisted,
+            effects,
+            valid_proposal_groups,
+            deferred_ratchet_tree_welcome: None,
+        })
+    }
+
+    /// Join a chat from an admitted `SiblingWelcomeV4` using an optional
+    /// verified caller-supplied TLS ratchet tree.
+    pub async fn join_sibling_welcome_with_ratchet_tree(
+        &mut self,
+        message_id: &MessageId,
+        welcome: &SiblingWelcome,
+        created_at: Option<Timestamp>,
+        ratchet_tree: Option<&[u8]>,
+    ) -> SessionResult<SiblingWelcomeJoin> {
+        let _selection = self.pause_welcome_publishes().await;
+        let outcome = self.engine.join_sibling_welcome_with_ratchet_tree(
+            message_id,
+            welcome,
+            created_at,
+            ratchet_tree,
+        );
+        self.refresh_welcome_holds();
+        Ok(outcome?)
+    }
+
+    /// Settle a rejected `SiblingWelcomeV4` delivery, marking only its wrapper.
+    pub async fn settle_rejected_sibling_welcome(
+        &mut self,
+        message_id: &MessageId,
+        error: EngineError,
+    ) -> SessionResult<SiblingWelcomeJoin> {
+        let _selection = self.pause_welcome_publishes().await;
+        let outcome = self
+            .engine
+            .settle_rejected_sibling_welcome(message_id, error);
+        self.refresh_welcome_holds();
+        Ok(outcome?)
     }
 
     /// Join a chat from a sibling Welcome the caller admitted from the
@@ -2475,6 +2649,66 @@ impl AccountDeviceSession {
         Ok(result?)
     }
 
+    /// Evaluate each stored rejoin offer after trusted removal or Unrecoverable
+    /// repair, delegating external-tree resolution per delivery without mutating
+    /// unrelated offers (`marmot-protocol/mdk#3516` Round 4 carry-over).
+    pub async fn retry_rejoins_after_trusted_removal_with_ratchet_trees<E, F>(
+        &mut self,
+        mut resolve: F,
+    ) -> Result<bool, E>
+    where
+        E: From<SessionError> + From<EngineError>,
+        F: FnMut(
+            &TransportMessage,
+            &cgka_traits::ingest::PeeledMessage,
+            Option<&RatchetTreeFetchInspection>,
+        ) -> Result<RejoinRatchetTreeResolution, E>,
+    {
+        let _selection = self.pause_welcome_publishes().await;
+        let result = async {
+            let mut retry = self.engine.rejoin_retry()?;
+            let mut joined = false;
+            while let Some(offer) = retry.next_offer()? {
+                match self.sealer.unseal(offer.welcome()).await {
+                    Ok(peeled) => {
+                        let inspection = match &peeled.content {
+                            cgka_traits::ingest::PeeledContent::Welcome {
+                                ratchet_tree_reference: Some(_),
+                                ..
+                            } => Some(offer.inspect_for_ratchet_tree_fetch(&peeled)?),
+                            _ => None,
+                        };
+                        match resolve(offer.welcome(), &peeled, inspection.as_ref())? {
+                            RejoinRatchetTreeResolution::Inline => {
+                                joined |= offer.apply(Ok(peeled))?;
+                            }
+                            RejoinRatchetTreeResolution::Ready(tree_bytes) => {
+                                joined |=
+                                    offer.apply_with_ratchet_tree(Ok(peeled), Some(&tree_bytes))?;
+                            }
+                            RejoinRatchetTreeResolution::HoldPending => {
+                                offer.keep_pending();
+                            }
+                            RejoinRatchetTreeResolution::Expired => {
+                                offer.retire_expired()?;
+                            }
+                            RejoinRatchetTreeResolution::RejectDeliveryOnly => {
+                                offer.reject_delivery_only()?;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        joined |= offer.apply(Err(err))?;
+                    }
+                }
+            }
+            Ok::<_, E>(joined)
+        }
+        .await;
+        self.refresh_welcome_holds();
+        result
+    }
+
     async fn retry_rejoins_unsealed(&mut self) -> Result<bool, EngineError> {
         let mut retry = self.engine.rejoin_retry()?;
         let mut joined = false;
@@ -2514,6 +2748,58 @@ impl AccountDeviceSession {
         let result = self.confirm_rejoin_unsealed(welcome_id, token).await;
         self.refresh_welcome_holds();
         Ok(result?)
+    }
+
+    /// Unseal the stored rejoin offer `welcome_id` for `token` so the caller
+    /// can inspect and resolve any external `RatchetTreeReference` before calling
+    /// [`Self::confirm_group_rejoin_with_ratchet_tree`].
+    pub async fn prepare_confirm_group_rejoin(
+        &self,
+        welcome_id: &MessageId,
+        token: &[u8],
+    ) -> SessionResult<(TransportMessage, cgka_traits::ingest::PeeledMessage)> {
+        let welcome = self.engine.stored_welcome(welcome_id, token)?;
+        let peeled = self
+            .sealer
+            .unseal(&welcome)
+            .await
+            .map_err(EngineError::Peeler)?;
+        Ok((welcome, peeled))
+    }
+
+    /// Complete an explicit recipient-confirmed rejoin using the pre-unsealed
+    /// delivery and optional verified TLS ratchet tree.
+    pub async fn confirm_group_rejoin_with_ratchet_tree(
+        &mut self,
+        welcome_id: &MessageId,
+        token: &[u8],
+        peeled: cgka_traits::ingest::PeeledMessage,
+        ratchet_tree: Option<&[u8]>,
+    ) -> SessionResult<GroupId> {
+        let _selection = self.pause_welcome_publishes().await;
+        let result = self.engine.confirm_group_rejoin_with_ratchet_tree(
+            welcome_id,
+            token,
+            peeled,
+            ratchet_tree,
+        );
+        self.refresh_welcome_holds();
+        Ok(result?)
+    }
+
+    /// Retire an expired external-tree rejoin offer without recording a content
+    /// or wrapper validity claim.
+    pub fn retire_expired_rejoin_offer(&mut self, welcome_id: &MessageId) -> SessionResult<()> {
+        Ok(self.engine.retire_expired_rejoin_offer(welcome_id)?)
+    }
+
+    /// Reject ONLY the delivery wrapper of a stored external-tree rejoin offer
+    /// after reference verification failure (Rule R4).
+    pub fn reject_rejoin_offer_delivery_only(
+        &mut self,
+        welcome_id: &MessageId,
+    ) -> SessionResult<()> {
+        Ok(self.engine.reject_rejoin_offer_delivery_only(welcome_id)?)
     }
 
     async fn confirm_rejoin_unsealed(

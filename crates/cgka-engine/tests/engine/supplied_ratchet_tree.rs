@@ -1256,6 +1256,7 @@ fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_refusal()
         welcome: add_treeless.welcome_bytes.clone(),
         relays: vec![],
         forwarded: Default::default(),
+        ratchet_tree: None,
     };
     let sibling_inline = SiblingWelcome {
         welcome: inline_welcome_bytes.clone(),

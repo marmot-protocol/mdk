@@ -47,6 +47,14 @@ impl<S: StorageProvider> Engine<S> {
         // non-admin callers get the policy error instead of a cache-shaped
         // "nothing to upgrade" result.
         let upgradeable = self.do_upgradeable_capabilities(group_id)?;
+        if upgradeable
+            .extensions
+            .contains(&cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_EXTENSION_TYPE)
+        {
+            return Err(EngineError::Other(
+                "0xf2e1 cannot enter group RequiredCapabilities".into(),
+            ));
+        }
         if upgradeable.is_empty() {
             return Err(EngineError::Other(
                 "no upgradeable capabilities to apply".into(),

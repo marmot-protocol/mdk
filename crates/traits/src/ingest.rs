@@ -303,5 +303,10 @@ pub enum PeeledContent {
         /// transports that name none; the MLS Welcome alone then decides.
         #[serde(default)]
         key_package_event_id: Option<MessageId>,
+        /// Optional out-of-band ratchet tree reference carried on the delivery
+        /// (kind `444` `ratchet_tree` tag or `SiblingWelcomeV4`). Never
+        /// carried inside `GroupInfo`, and never includes decryption key material.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ratchet_tree_reference: Option<crate::ratchet_tree_reference::RatchetTreeReference>,
     },
 }

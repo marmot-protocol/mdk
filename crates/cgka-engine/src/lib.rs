@@ -81,6 +81,7 @@ pub mod private_key_packages;
 pub mod provider;
 pub mod publish;
 mod queued_intent_refusal;
+pub mod ratchet_tree_blob;
 pub mod recovery_key;
 mod roster_key_binding;
 mod roster_tag_keys;
@@ -105,10 +106,15 @@ pub use engine_metrics::{
     EngineMetrics, EngineMetricsSnapshot, HistogramBucket, HistogramSnapshot,
 };
 pub use feature_registry::FeatureRegistry;
+pub use group_lifecycle::RatchetTreeFetchInspection;
 pub use key_package::{
     KeyPackageMetadata, KeyPackageRetirementReport, key_package_member_id, key_package_metadata,
 };
 pub use publish::RollbackPass;
+pub use ratchet_tree_blob::{
+    RatchetTreeBlobError, RatchetTreeBlobKey, decrypt_and_verify_ratchet_tree_blob,
+    encrypt_ratchet_tree_blob, padded_len,
+};
 pub use wire_format::{
     DEFAULT_MAX_PAST_EPOCHS, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, WIRE_FORMAT_POLICY_REVIEW_REQUIRED,
     application_message_len, default_join_config, join_config,

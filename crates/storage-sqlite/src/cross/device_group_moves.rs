@@ -88,6 +88,8 @@ impl SqliteAccountStorage {
                     DELETE FROM private_key_packages_received WHERE taken_at IS NULL;
                     DELETE FROM private_key_package_requests;
                     DELETE FROM sibling_welcomes_received;
+                    DELETE FROM held_ratchet_tree_welcomes WHERE kind = 'sibling';
+                    DELETE FROM expired_ratchet_tree_invites WHERE kind = 'sibling';
                     DELETE FROM cgka_sibling_adds;
                     DELETE FROM history_deliveries_owed;
                     DELETE FROM history_deliveries_parked;

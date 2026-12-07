@@ -229,7 +229,11 @@ multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome deliv
   Add exposes the sealed bytes to the caller without replacing the unsealed rows before that write. A size refusal
   binds rejected invite Welcomes for the audit before retiring them without publication. If a call drops before
   handing off its prepared commit or writing the fanout, maintenance attempts the rollback and retries a failure.
-  The session unseals inbox deliveries the engine stops at `InboxSealed` (mdk#3498). A founding Welcome that fails
+  The session unseals inbox deliveries the engine stops at `InboxSealed` (mdk#3498); an unsealed external-tree
+  Welcome (`PeeledContent::Welcome { ratchet_tree_reference: Some(_), .. }`) is handed back on
+  `IngestEffects::deferred_ratchet_tree_welcome` with `left_object_unpersisted: true` before any KeyPackage
+  consumption or network fetch, so the app can run non-consuming `inspect_*_welcome_for_ratchet_tree_fetch`
+  checks and finish through `*_with_ratchet_tree` or `settle_rejected_*` after bounded Blossom retrieval. A founding Welcome that fails
   to seal stays out of `PublishWork::FoundingGroupCreated` without failing the create. Maintenance drives already
   sealed Welcomes before asking the signer for the ones still owed.
 - Surface engine effects as app events plus publishable transport work.

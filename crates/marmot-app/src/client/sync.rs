@@ -4187,6 +4187,28 @@ impl AppClient {
         } else {
             false
         };
+        let ingest = match ingest {
+            Ok(mut effects) => {
+                if let Some(deferred) = effects.deferred_ratchet_tree_welcome.take() {
+                    match client
+                        .handle_deferred_external_ratchet_tree_welcome(deferred, source_received_at)
+                        .await
+                    {
+                        Ok(super::DeferredRatchetTreeWelcomeResult::Immediate(resolved)) => {
+                            Ok(*resolved)
+                        }
+                        Ok(super::DeferredRatchetTreeWelcomeResult::HeldOrDiscarded) => {
+                            effects.left_object_unpersisted = false;
+                            Ok(effects)
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Ok(effects)
+                }
+            }
+            Err(err) => Err(err.into()),
+        };
         if let (Some(probe), Some(receive), Ok(effects)) =
             (&mut client.audit_v5_probe, probe_receive, &ingest)
             && !private_control
@@ -4257,14 +4279,7 @@ impl AppClient {
                 category: cgka_traits::InputRejectionCategory::NotAddressedToThisDevice,
             }
         ) {
-            let account_id_hex = hex::encode(client.runtime.self_id().as_slice());
-            if client.app.inner.sign_in_nudges.nudge(&account_id_hex) {
-                client
-                    .app
-                    .inner
-                    .device_group_wakes
-                    .sign_in_nudged(&account_id_hex);
-            }
+            client.nudge_sign_in_if_not_addressed();
         }
         let queued = client.pending_applied_effects.len();
         client.retain_effect_projection(
@@ -9055,6 +9070,7 @@ mod tests {
                 ..Default::default()
             },
             left_object_unpersisted: true,
+            deferred_ratchet_tree_welcome: None,
         };
         assert!(super::ingest_outcome_already_observed_as_capacity_refusal(
             &matching
@@ -9067,6 +9083,7 @@ mod tests {
             },
             effects: marmot_session::AccountDeviceEffects::default(),
             left_object_unpersisted: true,
+            deferred_ratchet_tree_welcome: None,
         };
         assert!(!super::ingest_outcome_already_observed_as_capacity_refusal(
             &without_event
@@ -9085,6 +9102,7 @@ mod tests {
                 ..Default::default()
             },
             left_object_unpersisted: true,
+            deferred_ratchet_tree_welcome: None,
         };
         assert!(!super::ingest_outcome_already_observed_as_capacity_refusal(
             &other_group
@@ -9103,6 +9121,7 @@ mod tests {
                 ..Default::default()
             },
             left_object_unpersisted: true,
+            deferred_ratchet_tree_welcome: None,
         };
         assert!(!super::ingest_outcome_already_observed_as_capacity_refusal(
             &other_limit

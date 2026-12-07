@@ -133,6 +133,7 @@ pub(crate) fn join_raw(engine: &mut Engine<SqliteAccountStorage>, welcome: Trans
             created_at: None,
             bytes: welcome.payload.clone(),
             key_package_event_id: None,
+            ratchet_tree_reference: None,
         },
         origin: welcome.clone(),
     };

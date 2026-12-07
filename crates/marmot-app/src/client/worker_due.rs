@@ -172,6 +172,38 @@ impl AppClient {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// When an external ratchet-tree fetch or expiry check is next due, in
+    /// unix seconds. Runs regardless of whether device groups are enabled.
+    pub(crate) fn ratchet_tree_fetch_next_at(&self) -> Option<u64> {
+        if self.signing_out()
+            || matches!(
+                self.maintenance_passes(),
+                Ok(super::MaintenancePasses::Unlinked
+                    | super::MaintenancePasses::SignOutHeld
+                    | super::MaintenancePasses::Frozen)
+            )
+            || self.ratchet_tree_receive.in_flight.len()
+                >= self.ratchet_tree_receive.budgets.max_concurrent_fetches
+        {
+            return None;
+        }
+        self.app
+            .account_storage(&self.state.label)
+            .and_then(|storage| {
+                Ok(storage
+                    .app_storage()
+                    .held_ratchet_tree_next_due_excluding(&self.ratchet_tree_receive.in_flight)?)
+            })
+            .unwrap_or(Some(0))
+    }
+
+    /// An external ratchet-tree delivery was held or changed: wake
+    /// `Job::RatchetTreeFetch` on the worker's next turn.
+    pub(crate) fn note_ratchet_tree_fetch_changed(&self) {
+        self.ratchet_tree_fetch_changed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Whether an app-owned local submission waits to be published.
     pub(crate) fn local_submission_pending(&self) -> bool {
         self.app

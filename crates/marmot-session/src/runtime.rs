@@ -70,9 +70,9 @@ use crate::routing::{
 use crate::session::{
     AccountDeviceSession, CanonicalGroupMembership, CreateGroupEffects, DetachedWelcomeHolds,
     GroupAuthorityView, HydrationProgress, IngestEffects, KeyPackageMetadata,
-    KeyPackageRequirements, PublishWork, QueuedIntentRef, SessionConfig, SessionEffects,
-    SessionError, SessionOpenTimings, SessionResult, WelcomeHold, WelcomeWithdrawal,
-    key_package_recipients,
+    KeyPackageRequirements, PublishWork, QueuedIntentRef, RatchetTreeFetchInspection,
+    RejoinRatchetTreeResolution, SessionConfig, SessionEffects, SessionError, SessionOpenTimings,
+    SessionResult, WelcomeHold, WelcomeWithdrawal, key_package_recipients,
 };
 use crate::time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,
@@ -1882,6 +1882,130 @@ where
         candidates: Vec<cgka_traits::welcome::PendingWelcome>,
     ) -> cgka_engine::group_lifecycle::RejoinOffers {
         self.session.rejoin_offers(candidates)
+    }
+
+    pub async fn retry_rejoins_after_trusted_removal_with_ratchet_trees<F>(
+        &mut self,
+        resolve: F,
+    ) -> AccountResult<bool>
+    where
+        F: FnMut(
+            &TransportMessage,
+            &cgka_traits::ingest::PeeledMessage,
+            Option<&RatchetTreeFetchInspection>,
+        ) -> AccountResult<RejoinRatchetTreeResolution>,
+    {
+        self.session
+            .retry_rejoins_after_trusted_removal_with_ratchet_trees(resolve)
+            .await
+    }
+
+    pub async fn prepare_confirm_group_rejoin(
+        &self,
+        welcome_id: &cgka_traits::MessageId,
+        token: &[u8],
+    ) -> AccountResult<(TransportMessage, cgka_traits::ingest::PeeledMessage)> {
+        Ok(self
+            .session
+            .prepare_confirm_group_rejoin(welcome_id, token)
+            .await?)
+    }
+
+    pub async fn confirm_group_rejoin_with_ratchet_tree(
+        &mut self,
+        welcome_id: &cgka_traits::MessageId,
+        token: &[u8],
+        peeled: cgka_traits::ingest::PeeledMessage,
+        ratchet_tree: Option<&[u8]>,
+    ) -> AccountResult<GroupId> {
+        Ok(self
+            .session
+            .confirm_group_rejoin_with_ratchet_tree(welcome_id, token, peeled, ratchet_tree)
+            .await?)
+    }
+
+    pub fn retire_expired_rejoin_offer(
+        &mut self,
+        welcome_id: &cgka_traits::MessageId,
+    ) -> AccountResult<()> {
+        Ok(self.session.retire_expired_rejoin_offer(welcome_id)?)
+    }
+
+    pub fn reject_rejoin_offer_delivery_only(
+        &mut self,
+        welcome_id: &cgka_traits::MessageId,
+    ) -> AccountResult<()> {
+        Ok(self.session.reject_rejoin_offer_delivery_only(welcome_id)?)
+    }
+
+    pub fn inspect_welcome_for_ratchet_tree_fetch(
+        &self,
+        msg: &TransportMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
+    ) -> AccountResult<RatchetTreeFetchInspection> {
+        Ok(self
+            .session
+            .inspect_welcome_for_ratchet_tree_fetch(msg, peeled)?)
+    }
+
+    pub fn inspect_rejoin_welcome_for_ratchet_tree_fetch(
+        &self,
+        msg: &TransportMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
+    ) -> AccountResult<RatchetTreeFetchInspection> {
+        Ok(self
+            .session
+            .inspect_rejoin_welcome_for_ratchet_tree_fetch(msg, peeled)?)
+    }
+
+    pub async fn ingest_unsealed_welcome_with_ratchet_tree(
+        &mut self,
+        msg: TransportMessage,
+        peeled: cgka_traits::ingest::PeeledMessage,
+        ratchet_tree: Option<&[u8]>,
+    ) -> AccountResult<AccountIngestEffects> {
+        let IngestEffects {
+            outcome,
+            left_object_unpersisted,
+            effects,
+            valid_proposal_groups: _,
+            deferred_ratchet_tree_welcome,
+        } = self
+            .session
+            .ingest_unsealed_welcome_with_ratchet_tree(msg, peeled, ratchet_tree)
+            .await?;
+        let effects = self.publish_session_effects(effects).await?;
+        Ok(AccountIngestEffects {
+            outcome,
+            left_object_unpersisted,
+            effects,
+            deferred_ratchet_tree_welcome,
+        })
+    }
+
+    pub async fn settle_rejected_welcome_delivery(
+        &mut self,
+        msg: &TransportMessage,
+        peeled: Option<&cgka_traits::ingest::PeeledMessage>,
+        error: EngineError,
+    ) -> AccountResult<AccountIngestEffects> {
+        let IngestEffects {
+            outcome,
+            left_object_unpersisted,
+            effects,
+            valid_proposal_groups: _,
+            deferred_ratchet_tree_welcome,
+        } = self
+            .session
+            .settle_rejected_welcome_delivery(msg, peeled, error)
+            .await?;
+        let effects = self.publish_session_effects(effects).await?;
+        Ok(AccountIngestEffects {
+            outcome,
+            left_object_unpersisted,
+            effects,
+            deferred_ratchet_tree_welcome,
+        })
     }
 
     pub async fn confirm_group_rejoin(
@@ -6219,6 +6343,7 @@ where
                     outcome: IngestOutcome::GroupRecovery { recovery },
                     left_object_unpersisted: !accepted,
                     effects: AccountDeviceEffects::default(),
+                    deferred_ratchet_tree_welcome: None,
                 };
                 let restored = self.session.drain();
                 if !restored.is_empty() {
@@ -6247,6 +6372,7 @@ where
             left_object_unpersisted,
             effects,
             valid_proposal_groups,
+            deferred_ratchet_tree_welcome,
         } = ingested?;
         let started = Instant::now();
         let published = self.publish_session_effects(effects).await;
@@ -6275,6 +6401,7 @@ where
             outcome,
             left_object_unpersisted,
             effects,
+            deferred_ratchet_tree_welcome,
         })
     }
 
@@ -10661,6 +10788,9 @@ pub struct AccountIngestEffects {
     /// Carried verbatim from the session's ingest effects.
     pub left_object_unpersisted: bool,
     pub effects: AccountDeviceEffects,
+    /// Unsealed external-tree Welcome deferred for pre-fetch inspection and
+    /// bounded off-worker fetch (`features/ratchet-tree-reference.md`).
+    pub deferred_ratchet_tree_welcome: Option<cgka_traits::ingest::PeeledMessage>,
 }
 
 /// The account's transport fanouts and confirmed group evolutions, by group.
@@ -11674,6 +11804,7 @@ mod tests {
                     created_at: None,
                     bytes: msg.payload.clone(),
                     key_package_event_id: None,
+                    ratchet_tree_reference: None,
                 },
                 origin: msg.clone(),
             })

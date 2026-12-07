@@ -566,6 +566,7 @@ fn sibling_welcome(
         welcome: welcome.payload.clone(),
         relays: vec![],
         forwarded: Default::default(),
+        ratchet_tree: None,
     }
 }
 
@@ -1122,7 +1123,7 @@ fn a_sibling_welcome_decodes_only_its_exact_encoding() {
     let mut trailing = bytes.clone();
     trailing.push(0);
     let mut version = bytes.clone();
-    version[0] = 4;
+    version[0] = 5;
     for refused in [&bytes[..bytes.len() - 1], &trailing, &version, &bytes[..65]] {
         assert_serialize_error(SiblingWelcome::decode(refused), "invalid sibling Welcome");
     }

@@ -247,7 +247,14 @@ pub(crate) fn app_data_dictionary_extension_for_group(
 pub(crate) fn required_app_components_of_group(
     mls_group: &MlsGroup,
 ) -> Result<AppComponentSet, EngineError> {
-    let Some(bytes) = app_component_bytes(mls_group, APP_COMPONENTS_COMPONENT_ID) else {
+    required_app_components_of_group_extensions(mls_group.extensions())
+}
+
+pub(crate) fn required_app_components_of_group_extensions(
+    extensions: &Extensions<GroupContext>,
+) -> Result<AppComponentSet, EngineError> {
+    let Some(bytes) = app_component_bytes_of_extensions(extensions, APP_COMPONENTS_COMPONENT_ID)
+    else {
         return Ok(AppComponentSet::default());
     };
     let ids = decode_components_list(bytes)
@@ -280,7 +287,14 @@ pub(crate) fn admins_of_group(mls_group: &MlsGroup) -> Result<Vec<[u8; 32]>, Eng
 pub(crate) fn lifecycle_of_group(
     mls_group: &MlsGroup,
 ) -> Result<Option<GroupLifecycleV1>, EngineError> {
-    let Some(bytes) = app_component_bytes(mls_group, GROUP_LIFECYCLE_COMPONENT_ID) else {
+    lifecycle_of_group_extensions(mls_group.extensions())
+}
+
+pub(crate) fn lifecycle_of_group_extensions(
+    extensions: &Extensions<GroupContext>,
+) -> Result<Option<GroupLifecycleV1>, EngineError> {
+    let Some(bytes) = app_component_bytes_of_extensions(extensions, GROUP_LIFECYCLE_COMPONENT_ID)
+    else {
         return Ok(None);
     };
     decode_group_lifecycle_v1(bytes).map(Some).map_err(|error| {
@@ -1469,10 +1483,19 @@ pub(crate) fn validate_current_profile_invariants_for_staged_commit(
 /// the legacy profile never does: its rules predate the component, so the id
 /// in a legacy required list changes nothing, as for clients that predate it.
 pub(crate) fn group_requires_account_devices(group: &MlsGroup) -> Result<bool, EngineError> {
-    if crate::account_identity_proof::protocol_profile_of_group(group)? == ProtocolProfile::Legacy {
+    group_requires_account_devices_extensions(group.extensions())
+}
+
+pub(crate) fn group_requires_account_devices_extensions(
+    extensions: &Extensions<GroupContext>,
+) -> Result<bool, EngineError> {
+    if crate::account_identity_proof::protocol_profile_of_group_extensions(extensions)?
+        == ProtocolProfile::Legacy
+    {
         return Ok(false);
     }
-    Ok(required_app_components_of_group(group)?.contains(ACCOUNT_DEVICES_COMPONENT_ID))
+    Ok(required_app_components_of_group_extensions(extensions)?
+        .contains(ACCOUNT_DEVICES_COMPONENT_ID))
 }
 
 /// Whether an `app_data_dictionary`, at any location, carries an entry under
@@ -1487,10 +1510,19 @@ pub(crate) fn carries_account_devices_data(
 /// it as a device group. A group on the legacy profile never does, as for
 /// account-devices.
 pub(crate) fn group_requires_device_roster(group: &MlsGroup) -> Result<bool, EngineError> {
-    if crate::account_identity_proof::protocol_profile_of_group(group)? == ProtocolProfile::Legacy {
+    group_requires_device_roster_extensions(group.extensions())
+}
+
+pub(crate) fn group_requires_device_roster_extensions(
+    extensions: &Extensions<GroupContext>,
+) -> Result<bool, EngineError> {
+    if crate::account_identity_proof::protocol_profile_of_group_extensions(extensions)?
+        == ProtocolProfile::Legacy
+    {
         return Ok(false);
     }
-    Ok(required_app_components_of_group(group)?.contains(DEVICE_ROSTER_COMPONENT_ID))
+    Ok(required_app_components_of_group_extensions(extensions)?
+        .contains(DEVICE_ROSTER_COMPONENT_ID))
 }
 
 /// The resulting GroupContext bytes of one AppDataUpdate operation, given the
@@ -1917,7 +1949,7 @@ fn validate_group_lifecycle_transition_inner(
     Ok(())
 }
 
-fn validate_current_profile_group_context(
+pub(crate) fn validate_current_profile_group_context(
     extensions: &Extensions<GroupContext>,
     context: &str,
 ) -> Result<AppComponentSet, EngineError> {
@@ -2395,8 +2427,14 @@ pub(crate) fn decode_admin_policy(bytes: &[u8]) -> Result<Vec<[u8; 32]>, EngineE
 }
 
 fn app_component_bytes(mls_group: &MlsGroup, component_id: AppComponentId) -> Option<&[u8]> {
-    mls_group
-        .extensions()
+    app_component_bytes_of_extensions(mls_group.extensions(), component_id)
+}
+
+pub(crate) fn app_component_bytes_of_extensions(
+    extensions: &Extensions<GroupContext>,
+    component_id: AppComponentId,
+) -> Option<&[u8]> {
+    extensions
         .app_data_dictionary()?
         .dictionary()
         .get(&component_id)
@@ -2460,7 +2498,13 @@ fn validate_initial_app_component(component: &AppComponentData) -> Result<(), En
 /// Validate every known component in a complete GroupContext dictionary.
 /// Unknown optional components remain opaque and are intentionally accepted.
 pub(crate) fn validate_app_component_dictionary(mls_group: &MlsGroup) -> Result<(), EngineError> {
-    let Some(dictionary) = mls_group.extensions().app_data_dictionary() else {
+    validate_app_component_dictionary_extensions(mls_group.extensions())
+}
+
+pub(crate) fn validate_app_component_dictionary_extensions(
+    extensions: &Extensions<GroupContext>,
+) -> Result<(), EngineError> {
+    let Some(dictionary) = extensions.app_data_dictionary() else {
         return Ok(());
     };
     for entry in dictionary.dictionary().entries() {

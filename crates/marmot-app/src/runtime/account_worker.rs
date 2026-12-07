@@ -1082,6 +1082,7 @@ impl AccountWorkerCommand {
         match self {
             Self::UploadPreparedGroupImage { .. }
             | Self::DownloadGroupImage { .. }
+            | Self::ConfirmGroupRejoin { .. }
             | Self::UploadMedia { .. }
             | Self::DownloadMedia { .. } => true,
             #[cfg(test)]
@@ -2109,6 +2110,12 @@ async fn run_app_runtime_account_worker(
         {
             schedule.wake(schedule::Job::HistoryDispatch);
         }
+        if client
+            .ratchet_tree_fetch_changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            schedule.wake(schedule::Job::RatchetTreeFetch);
+        }
         // Tests turn this wake off to show the watchdog finds owed timing.
         #[cfg(test)]
         let push_turn_wake = client.test_push_turn_wake();
@@ -2600,7 +2607,7 @@ async fn run_app_runtime_account_worker(
                 client.open_read_state_unit();
                 match done {
                     Some(done) => {
-                        let history_unsettled = crate::client::boxed(|| {
+                        let settled = crate::client::boxed(|| {
                             complete_media_http(&mut client, done, &shared, &media_http)
                         })
                         .await;
@@ -2611,10 +2618,17 @@ async fn run_app_runtime_account_worker(
                         // restore; resume only after completion released one.
                         dispatch_backup_restore(&mut client, &media_http);
                         dispatch_backup_pass(&mut client, &media_http);
+                        dispatch_ratchet_tree_fetches(&mut client, &media_http);
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
                         // maintenance pass.
                         publish_client_pending_projection_updates(
+                            &mut client,
+                            &events,
+                            &account_id_hex,
+                            &account_label,
+                        );
+                        publish_client_pending_applied_summary(
                             &mut client,
                             &events,
                             &account_id_hex,
@@ -2626,15 +2640,42 @@ async fn run_app_runtime_account_worker(
                             &account_id_hex,
                             &account_label,
                         );
+                        if let Some((respond, result)) = settled.confirm_rejoin_reply {
+                            let _ = reply(respond, result, &client);
+                        }
+                        scheduled_runtime_group_subscription_refresh.observe_pending(
+                            client.has_pending_runtime_group_subscription_refresh(),
+                            &command_tx,
+                        );
+                        scheduled_push_retry.observe_pending(
+                            client.has_pending_push_registration_work(),
+                            &command_tx,
+                        );
                         avatar_due = true;
                         attachment_due = true;
+                        if settled.ratchet_tree_joined {
+                            schedule.wake(schedule::Job::PostJoin);
+                            schedule.wake(schedule::Job::Recovery);
+                        }
+                        if settled.ratchet_tree_completed
+                            || client
+                                .ratchet_tree_fetch_changed
+                                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            schedule.arm_wall(
+                                schedule::Job::RatchetTreeFetch,
+                                client.ratchet_tree_fetch_next_at(),
+                                crate::unix_now_seconds(),
+                                TokioInstant::now(),
+                            );
+                        }
                         // A slot freed, and a history transfer may have
                         // finished or backed off. One that failed and could
                         // not record its deferral is still due now: retry it
                         // in 15 s, never in a tight loop. A later completion
                         // wakes dispatch and may retry it sooner; it is still
                         // never more than once per completion.
-                        if history_unsettled {
+                        if settled.history_unsettled {
                             schedule.arm(
                                 schedule::Job::HistoryDispatch,
                                 Some(TokioInstant::now() + schedule::RETRY_WHILE_OWED),
@@ -4100,6 +4141,17 @@ async fn run_app_runtime_account_worker(
                     TokioInstant::now(),
                 );
             }
+            if schedule.due(schedule::Job::RatchetTreeFetch, now, now_wall) {
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceRatchetTreeFetch);
+                dispatch_ratchet_tree_fetches(&mut client, &media_http);
+                step.finish(TelemetryOutcome::Success);
+                schedule.arm_wall(
+                    schedule::Job::RatchetTreeFetch,
+                    client.ratchet_tree_fetch_next_at(),
+                    crate::unix_now_seconds(),
+                    TokioInstant::now(),
+                );
+            }
             if schedule.due(schedule::Job::RelayConfig, now, now_wall) {
                 if relay_config_work == RelayConfigWork::Retry {
                     relay_config_work = RelayConfigWork::Ready;
@@ -4443,6 +4495,9 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
         schedule::Job::HistoryDispatch => client
             .history_dispatch_next_at()
             .is_some_and(|at| at <= crate::unix_now_seconds()),
+        schedule::Job::RatchetTreeFetch => client
+            .ratchet_tree_fetch_next_at()
+            .is_some_and(|at| at <= crate::unix_now_seconds()),
         schedule::Job::RelayConfig => flags.relay_config_retry,
         // Its own check compares its plan with its due time (mdk#3265).
         schedule::Job::SessionMaintenance => false,
@@ -4771,6 +4826,7 @@ fn watchdog_missed_wake_op(job: schedule::Job) -> RuntimeOp {
         Job::KeyPackageCatchUp => RuntimeOp::WatchdogMissedWakeKeyPackageCatchUp,
         Job::Push => RuntimeOp::WatchdogMissedWakePush,
         Job::HistoryDispatch => RuntimeOp::WatchdogMissedWakeHistoryDispatch,
+        Job::RatchetTreeFetch => RuntimeOp::WatchdogMissedWakeRatchetTreeFetch,
         Job::SessionMaintenance => RuntimeOp::WatchdogMissedWakeSessionMaintenance,
         Job::RelayConfig => RuntimeOp::WatchdogMissedWakeRelayConfig,
     }
@@ -6050,6 +6106,40 @@ fn dispatch_history_blobs(client: &mut AppClient, media_http: &MediaHttpContext)
     dispatch_backup_restore(client, media_http);
 }
 
+/// Start up to available background media permits of held external
+/// ratchet-tree fetches off the account worker, reserving one slot for
+/// foreground commands.
+fn dispatch_ratchet_tree_fetches(client: &mut AppClient, media_http: &MediaHttpContext) {
+    for _ in 0..MEDIA_HTTP_IN_FLIGHT_LIMIT {
+        if media_http.permits.available_permits() <= 1 {
+            break;
+        }
+        let Ok(permit) = media_http.permits.clone().try_acquire_owned() else {
+            break;
+        };
+        match client.prepare_ratchet_tree_fetch() {
+            Ok(Some(fetch)) => {
+                spawn_media_http(
+                    media_http,
+                    permit,
+                    fetch.run(),
+                    MediaHttpCompletion::RatchetTreeFetch,
+                );
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::runtime",
+                    method = "dispatch_ratchet_tree_fetches",
+                    error_kind = error.privacy_safe_kind(),
+                    "ratchet-tree fetch preparation deferred"
+                );
+                break;
+            }
+        }
+    }
+}
+
 /// Admit new background backup work only under currently reported host
 /// facts. Once admitted, the whole pass and its settlement finish unchanged.
 fn dispatch_backup_pass(client: &mut AppClient, media_http: &MediaHttpContext) {
@@ -6225,6 +6315,12 @@ enum MediaHttpCompletion {
     HistoryFetch(crate::client::HistoryFetchOutcome),
     BackupPass(crate::client::BackupPassOutcome),
     BackupRestore(crate::client::backup_restore::BackupRestoreOutcome),
+    RatchetTreeFetch(crate::client::RatchetTreeFetchOutcome),
+    ConfirmRejoinFetch {
+        state: Box<crate::client::PreparedConfirmRejoinFinish>,
+        result: crate::media::RatchetTreeBlobFetchResult,
+        respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+    },
 }
 
 fn schedule_avatar_acquisition(
@@ -6400,16 +6496,27 @@ fn prepared_group_image_upload_is_in_flight(
         .unwrap_or(false)
 }
 
-/// Settle one media completion on the worker. Returns whether it was a
-/// history upload or fetch that failed without settling: its deferral was not
-/// written, so it is still due now, and the caller retries it later rather
-/// than at once (mdk#2923).
+type ConfirmRejoinReply = (
+    oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+    Result<crate::GroupRecoveryStatus, AppError>,
+);
+
+#[derive(Default)]
+struct MediaHttpSettled {
+    history_unsettled: bool,
+    ratchet_tree_completed: bool,
+    ratchet_tree_joined: bool,
+    confirm_rejoin_reply: Option<ConfirmRejoinReply>,
+}
+
+/// Settle one media completion on the worker. Returns settlement flags and any
+/// deferred `ConfirmGroupRejoin` reply to send after projection publishing.
 async fn complete_media_http(
     client: &mut AppClient,
     done: MediaHttpDone,
     shared: &RuntimeSharedServices,
     media_http: &MediaHttpContext,
-) -> bool {
+) -> MediaHttpSettled {
     let MediaHttpDone {
         permit,
         completion,
@@ -6431,7 +6538,10 @@ async fn complete_media_http(
             if settled {
                 dispatch_history_blobs(client, media_http);
             }
-            return !settled;
+            return MediaHttpSettled {
+                history_unsettled: !settled,
+                ..Default::default()
+            };
         }
         MediaHttpCompletion::HistoryFetch(outcome) => {
             let settled = client.finish_history_fetch(outcome);
@@ -6445,7 +6555,10 @@ async fn complete_media_http(
             if settled {
                 dispatch_history_blobs(client, media_http);
             }
-            return !settled;
+            return MediaHttpSettled {
+                history_unsettled: !settled,
+                ..Default::default()
+            };
         }
         MediaHttpCompletion::BackupRestore(outcome) => {
             client.finish_backup_restore(outcome);
@@ -6455,7 +6568,7 @@ async fn complete_media_http(
                 .restore
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             dispatch_backup_restore(client, media_http);
-            return false;
+            return MediaHttpSettled::default();
         }
         MediaHttpCompletion::BackupPass(outcome) => {
             client.finish_backup_pass(outcome).await;
@@ -6464,7 +6577,34 @@ async fn complete_media_http(
             if let Some(completion) = completion {
                 completion.send_replace(true);
             }
-            return false;
+            return MediaHttpSettled::default();
+        }
+        MediaHttpCompletion::RatchetTreeFetch(outcome) => {
+            let joined = client.finish_ratchet_tree_fetch(outcome).await;
+            drop(permit);
+            dispatch_ratchet_tree_fetches(client, media_http);
+            return MediaHttpSettled {
+                ratchet_tree_completed: true,
+                ratchet_tree_joined: joined,
+                ..Default::default()
+            };
+        }
+        MediaHttpCompletion::ConfirmRejoinFetch {
+            state,
+            result,
+            respond,
+        } => {
+            let result = client
+                .finish_confirm_group_rejoin_step(*state, result)
+                .await;
+            drop(permit);
+            let joined = result.is_ok();
+            return MediaHttpSettled {
+                ratchet_tree_completed: true,
+                ratchet_tree_joined: joined,
+                confirm_rejoin_reply: Some((respond, result)),
+                ..Default::default()
+            };
         }
         MediaHttpCompletion::Attachment {
             job,
@@ -6507,7 +6647,7 @@ async fn complete_media_http(
                         cancellation: None,
                     });
                 });
-                return false;
+                return MediaHttpSettled::default();
             }
             if attachments::complete_acquired(client, &job, result).is_err() {
                 tracing::warn!(target: "marmot_app::runtime", method = "attachment_acquisition",
@@ -6558,7 +6698,7 @@ async fn complete_media_http(
                             cancellation: None,
                         });
                     });
-                    return false;
+                    return MediaHttpSettled::default();
                 }
                 Err(error) => {
                     if let Ok(storage) = client.app.account_storage(&client.state.label) {
@@ -6677,7 +6817,7 @@ async fn complete_media_http(
         }
     }
     drop(permit);
-    false
+    MediaHttpSettled::default()
 }
 
 /// Run `emit`, which only broadcasts what the turn already wrote, behind one
@@ -8481,15 +8621,53 @@ fn account_worker_command_future<'a>(
             token,
             respond,
         } => crate::client::boxed(move || async move {
-            let result = client.confirm_group_rejoin(&welcome_id, &token).await;
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
-            let _ = reply(respond, result, client);
+            let permit = reserve_media_http(media_http);
+            match client
+                .prepare_confirm_group_rejoin_step(&welcome_id, &token)
+                .await
+            {
+                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
+                    drop(permit);
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    let _ = reply(respond, result, client);
+                }
+                Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
+                    spawn_media_http(media_http, permit, fetch.run(), move |(state, result)| {
+                        MediaHttpCompletion::ConfirmRejoinFetch {
+                            state,
+                            result,
+                            respond,
+                        }
+                    });
+                }
+                Err(err) => {
+                    drop(permit);
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    let _ = reply(respond, Err(err), client);
+                }
+            }
             true
         }),
         AccountWorkerCommand::DeclineGroupRejoin {

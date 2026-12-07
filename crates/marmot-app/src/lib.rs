@@ -2740,6 +2740,8 @@ impl MarmotApp {
             post_join_advanced: false,
             key_package_lifecycle_changed: false,
             history_dispatch_changed: Default::default(),
+            ratchet_tree_fetch_changed: Default::default(),
+            ratchet_tree_receive: Box::default(),
             backups_configured: None,
             encrypted_media_not_required_epochs: HashMap::new(),
             checkpoint_route_refresh_recomputes: 0,
@@ -9234,6 +9236,14 @@ fn app_feature_registry() -> FeatureRegistry {
             requires: AGENT_TEXT_STREAM_QUIC_RECEIVE_CAPABILITY,
             level: RequirementLevel::Optional,
             description: "retired agent text stream receive role",
+        },
+    );
+    registry.register(
+        cgka_traits::RATCHET_TREE_REFERENCE_FEATURE,
+        CapabilityRequirement {
+            requires: cgka_traits::RATCHET_TREE_REFERENCE_CAPABILITY,
+            level: RequirementLevel::Optional,
+            description: "external ratchet-tree reference receive support",
         },
     );
     registry

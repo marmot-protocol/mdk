@@ -189,23 +189,16 @@ impl AppClient {
         welcome_id: &cgka_traits::MessageId,
         token: &[u8],
     ) -> Result<crate::GroupRecoveryStatus, AppError> {
-        // Rejoining unwraps the retained Welcome again. Keep block updates out
-        // until both the native replacement and its app projection have settled.
-        let policy_lock = self.app.block_update_lock(&self.state.label).await;
-        let _policy_guard = policy_lock.lock().await;
-        // A confirmation that fails can still retire offers: one whose
-        // carriers were all withdrawn, or a Welcome it refuses.
-        let offers = self.rejoin_offer_snapshot()?;
-        let confirmed = self.runtime.confirm_group_rejoin(welcome_id, token).await;
-        self.reconcile_rejoin_offer_changes(offers)?;
-        let group_id = confirmed?;
-        // GroupJoined is durably journaled by the engine, so a failed app
-        // projection refresh is repaired by the ordinary reopen/drain path.
-        let summary = self.drain_pending_session_events().await?;
-        self.pending_applied_sync_summary.merge(summary);
-        self.history_recovery.clear_recovered_group(&group_id);
-        self.mark_group_projection_dirty_hex(hex::encode(group_id.as_slice()));
-        self.group_recovery_status(&group_id)
+        match self
+            .prepare_confirm_group_rejoin_step(welcome_id, token)
+            .await?
+        {
+            super::ConfirmRejoinStep::Immediate(result) => result,
+            super::ConfirmRejoinStep::NeedsFetch(fetch) => {
+                let (state, fetched) = fetch.run().await;
+                self.finish_confirm_group_rejoin_step(*state, fetched).await
+            }
+        }
     }
 
     pub fn decline_group_rejoin(
@@ -398,7 +391,9 @@ impl AppClient {
             // The retry also retires offers it cannot join, which the host
             // shows until it is told.
             let offers = self.rejoin_offer_snapshot()?;
-            let joined = self.runtime.retry_rejoins_after_trusted_removal().await;
+            let joined = self
+                .retry_rejoins_after_trusted_removal_with_ratchet_trees_locked()
+                .await;
             self.reconcile_rejoin_offer_changes(offers)?;
             if joined? {
                 let summary = self.drain_pending_session_events().await?;

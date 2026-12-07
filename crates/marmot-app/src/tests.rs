@@ -38,6 +38,7 @@ mod push_snapshot;
 #[cfg(feature = "test-policy-overrides")]
 mod push_token_reshare;
 mod quarantine_receive;
+mod ratchet_tree_reference;
 mod read_state;
 mod relay_event_limits;
 mod relay_health_checks;

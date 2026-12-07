@@ -15,6 +15,7 @@ use crate::capabilities::{
 use crate::device_tag::{OwnDeviceTag, own_device_slot};
 use crate::engine::Engine;
 use crate::provider::EngineOpenMlsProvider;
+use crate::ratchet_tree_blob::RatchetTreeBlobKey;
 use crate::welcome_content::WelcomeContentId;
 use crate::wire_format::{
     PURE_PLAINTEXT_WIRE_FORMAT_POLICY, default_sender_ratchet_configuration, join_config,
@@ -22,7 +23,8 @@ use crate::wire_format::{
 use cgka_traits::TransportEndpoint;
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, AppComponentSet,
-    DEVICE_ROSTER_COMPONENT_ID, DeviceSlotId, decode_device_roster_v1, default_group_components,
+    DEVICE_ROSTER_COMPONENT_ID, DeviceSlotId, GroupLifecycleV1, decode_device_roster_v1,
+    default_group_components,
 };
 use cgka_traits::capabilities::GroupCapabilities;
 use cgka_traits::engine::{
@@ -36,6 +38,9 @@ use cgka_traits::maintenance::{
 };
 use cgka_traits::message::{
     MessageRecord, MessageState, StoredMessagePayload, UnsealedWelcomeOrigin,
+};
+use cgka_traits::ratchet_tree_reference::{
+    RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
 };
 use cgka_traits::storage::{StorageError, StorageProvider};
 use cgka_traits::transport::{EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage};
@@ -1482,6 +1487,29 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
+    /// Retire an expired external-tree rejoin offer without recording a content
+    /// or wrapper validity claim (Rules R4/R10).
+    pub fn retire_expired_rejoin_offer(
+        &mut self,
+        welcome_id: &MessageId,
+    ) -> Result<(), EngineError> {
+        self.storage.take_welcome(welcome_id)?;
+        Ok(())
+    }
+
+    /// Permanently reject ONLY the delivery wrapper of a stored external-tree
+    /// rejoin offer after reference verification failure (Rule R4).
+    pub fn reject_rejoin_offer_delivery_only(
+        &mut self,
+        welcome_id: &MessageId,
+    ) -> Result<(), EngineError> {
+        self.storage.with_transaction(|storage| {
+            storage.take_welcome(welcome_id)?;
+            storage.put_ingress_dedup_marker(welcome_id)?;
+            Ok(())
+        })
+    }
+
     /// Real implementation of `CgkaEngine::join_welcome`.
     ///
     /// Flow:
@@ -1527,6 +1555,10 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         // 2. Envelope check.
+        self.check_welcome_envelope(welcome_msg)
+    }
+
+    fn check_welcome_envelope(&self, welcome_msg: &TransportMessage) -> Result<(), EngineError> {
         match &welcome_msg.envelope {
             TransportEnvelope::Welcome { recipient } => {
                 if recipient != self.identity.self_id() {
@@ -1590,6 +1622,491 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
+    /// Perform non-consuming pre-fetch Welcome inspection under Rules R1, R9,
+    /// and R11 using a read-only storage snapshot and throwaway memory KeyPackage
+    /// store so zero SQLite writes or KeyPackage deletions happen before the
+    /// external ratchet tree blob is fetched and verified.
+    pub fn inspect_welcome_for_ratchet_tree_fetch(
+        &self,
+        welcome_msg: &TransportMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
+    ) -> Result<RatchetTreeFetchInspection, EngineError> {
+        self.inspect_welcome_route_for_ratchet_tree_fetch(
+            welcome_msg,
+            peeled,
+            WelcomeRoute::Delivery,
+            false,
+        )
+    }
+
+    /// Non-consuming pre-fetch inspection for a stored rejoin Welcome offer
+    /// whose wrapper delivery is already recorded as seen in `cgka_messages`.
+    pub fn inspect_rejoin_welcome_for_ratchet_tree_fetch(
+        &self,
+        welcome_msg: &TransportMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
+    ) -> Result<RatchetTreeFetchInspection, EngineError> {
+        self.inspect_welcome_route_for_ratchet_tree_fetch(
+            welcome_msg,
+            peeled,
+            WelcomeRoute::Delivery,
+            true,
+        )
+    }
+
+    /// Non-consuming pre-fetch inspection for a `SiblingWelcomeV4` received via
+    /// the trusted device group (`features/device-group.md#sibling-welcomes`).
+    pub fn inspect_sibling_welcome_for_ratchet_tree_fetch(
+        &self,
+        message_id: &MessageId,
+        welcome: &crate::private_key_packages::SiblingWelcome,
+        created_at: Option<Timestamp>,
+    ) -> Result<RatchetTreeFetchInspection, EngineError> {
+        let msg = TransportMessage {
+            id: crate::private_key_packages::sibling_welcome_id(message_id),
+            payload: welcome.welcome.clone(),
+            timestamp: created_at.unwrap_or_default(),
+            causal_deps: Vec::new(),
+            source: cgka_traits::transport::TransportSource("device-group".into()),
+            envelope: TransportEnvelope::Welcome {
+                recipient: self.identity.self_id().clone(),
+            },
+        };
+        let peeled = cgka_traits::ingest::PeeledMessage {
+            id: msg.id.clone(),
+            group_id: None,
+            sender: Some(self.identity.self_id().clone()),
+            content: cgka_traits::ingest::PeeledContent::Welcome {
+                bytes: welcome.welcome.clone(),
+                created_at,
+                key_package_event_id: None,
+                ratchet_tree_reference: welcome.ratchet_tree.clone(),
+            },
+            origin: msg.clone(),
+        };
+        if welcome.forwarded.confirmed && welcome.invitation_generation.is_some() {
+            return Ok(RatchetTreeFetchInspection::Rejected(
+                EngineError::InvalidWelcome,
+            ));
+        }
+        self.inspect_welcome_route_for_ratchet_tree_fetch(
+            &msg,
+            &peeled,
+            WelcomeRoute::Sibling {
+                from: welcome.from,
+                key_package_ref: welcome.key_package_ref.clone(),
+                invitation_generation: welcome.invitation_generation,
+                forwarded: welcome.forwarded.clone(),
+            },
+            false,
+        )
+    }
+
+    fn inspect_welcome_route_for_ratchet_tree_fetch(
+        &self,
+        welcome_msg: &TransportMessage,
+        peeled: &cgka_traits::ingest::PeeledMessage,
+        route: WelcomeRoute,
+        skip_delivery_dedup: bool,
+    ) -> Result<RatchetTreeFetchInspection, EngineError> {
+        let welcome_id = &welcome_msg.id;
+        let content_id = match WelcomeContentId::of(peeled) {
+            Ok(id) => id,
+            Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
+        };
+        let delivery_check = if skip_delivery_dedup {
+            self.check_welcome_envelope(welcome_msg)
+        } else {
+            self.check_welcome_delivery(welcome_msg)
+        };
+        match delivery_check {
+            Ok(()) => {}
+            Err(EngineError::WelcomeAlreadyProcessed) => {
+                let not_addressed_to_this_device =
+                    self.joined_welcome_names_another_key_package(Some(&content_id), Some(peeled))?;
+                return Ok(RatchetTreeFetchInspection::AlreadyProcessed {
+                    not_addressed_to_this_device,
+                });
+            }
+            Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
+        }
+        if content_id.is_settled(self.storage.as_ref())? {
+            let not_addressed_to_this_device =
+                self.joined_welcome_names_another_key_package(Some(&content_id), Some(peeled))?;
+            return Ok(RatchetTreeFetchInspection::AlreadyProcessed {
+                not_addressed_to_this_device,
+            });
+        }
+
+        let (welcome_bytes, welcome_created_at, key_package_claim, ratchet_tree_reference) =
+            match &peeled.content {
+                cgka_traits::ingest::PeeledContent::Welcome {
+                    bytes,
+                    created_at,
+                    key_package_event_id,
+                    ratchet_tree_reference,
+                } => (
+                    bytes.as_slice(),
+                    *created_at,
+                    key_package_event_id.as_ref(),
+                    ratchet_tree_reference.as_ref(),
+                ),
+                _ => {
+                    return Ok(RatchetTreeFetchInspection::Rejected(EngineError::Peeler(
+                        cgka_traits::error::PeelerError::Malformed(
+                            "peeled content was not a Welcome".into(),
+                        ),
+                    )));
+                }
+            };
+        let Some(reference) = ratchet_tree_reference else {
+            return Ok(RatchetTreeFetchInspection::Rejected(
+                EngineError::InvalidWelcome,
+            ));
+        };
+        if reference.validate().is_err() {
+            return Ok(RatchetTreeFetchInspection::Rejected(
+                EngineError::InvalidWelcome,
+            ));
+        }
+
+        let msg_in = match MlsMessageIn::tls_deserialize_exact(welcome_bytes) {
+            Ok(msg) => msg,
+            Err(e) => {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::Serialize(format!("welcome deserialize: {e:?}")),
+                ));
+            }
+        };
+        let welcome = match msg_in.extract() {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::Serialize("MLS message did not carry a Welcome".into()),
+                ));
+            }
+        };
+        let welcome_ciphersuite = welcome.ciphersuite();
+        if let Err(error) = self.ensure_ciphersuite_supported(welcome_ciphersuite) {
+            return Ok(RatchetTreeFetchInspection::Rejected(error));
+        }
+        // Rule R11: external-tree Welcomes must carry exactly one secret entry.
+        if welcome.secrets().len() != 1 {
+            return Ok(RatchetTreeFetchInspection::Rejected(
+                EngineError::InvalidWelcome,
+            ));
+        }
+
+        let join_config = join_config(self.max_past_epochs);
+        let inspect_at = self.wall_clock.now();
+        self.storage.with_read_snapshot(|storage| {
+            let mut matched: Option<(openmls::prelude::hash_ref::KeyPackageRef, KeyPackageBundle)> =
+                None;
+            for secret in welcome.secrets() {
+                let reference = secret.new_member();
+                let bundle: Option<KeyPackageBundle> =
+                    OpenMlsStorageProvider::key_package(storage.mls_storage(), &reference)
+                        .map_err(|error| {
+                            EngineError::Backend(format!("key_package lookup: {error:?}"))
+                        })?;
+                if let Some(bundle) = bundle {
+                    matched = Some((reference, bundle));
+                    break;
+                }
+            }
+            let lifecycle = match (key_package_claim, storage.maintenance_storage()) {
+                (Some(_), Some(maintenance)) => {
+                    maintenance.key_package_lifecycle(u16::from(welcome_ciphersuite))?
+                }
+                _ => None,
+            };
+            let first_held = matched.as_ref().map(|(r, _)| r.as_slice().to_vec());
+            let consumed_key_package_ref = match welcome_key_package_of_this_device(
+                lifecycle.as_ref(),
+                key_package_claim,
+                first_held,
+            ) {
+                Err(EngineError::WelcomeNotAddressedToThisDevice)
+                    if storage
+                        .list_welcomes()?
+                        .iter()
+                        .any(|offer| &offer.message_id == welcome_id) =>
+                {
+                    match matched.as_ref() {
+                        Some((r, _)) => r.as_slice().to_vec(),
+                        None => {
+                            return Ok(RatchetTreeFetchInspection::Rejected(
+                                EngineError::MissingWelcomeKeyPackage,
+                            ));
+                        }
+                    }
+                }
+                Ok(reference) => reference,
+                Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
+            };
+            let issued =
+                crate::private_key_packages::issued_record(storage, &consumed_key_package_ref)?;
+            let sibling_record = match (&route, issued) {
+                (WelcomeRoute::Delivery, None) => None,
+                (
+                    WelcomeRoute::Sibling {
+                        from,
+                        key_package_ref,
+                        ..
+                    },
+                    Some(record),
+                ) if &record.recipient_slot == from
+                    && key_package_ref == &consumed_key_package_ref =>
+                {
+                    Some(record)
+                }
+                _ => {
+                    return Ok(RatchetTreeFetchInspection::Rejected(
+                        EngineError::WelcomeNotAddressedToThisDevice,
+                    ));
+                }
+            };
+            let Some((matched_ref, matched_bundle)) = matched else {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::MissingWelcomeKeyPackage,
+                ));
+            };
+            let temp_storage = openmls_rust_crypto::MemoryStorage::default();
+            OpenMlsStorageProvider::write_key_package(&temp_storage, &matched_ref, &matched_bundle)
+                .map_err(|error| {
+                    EngineError::Backend(format!("inspect temp key_package write: {error:?}"))
+                })?;
+            let temp_provider = ReadOnlyWelcomeInspectProvider {
+                crypto: &self.crypto,
+                storage: &temp_storage,
+            };
+            let processed = match openmls::group::ProcessedWelcome::new_from_welcome(
+                &temp_provider,
+                &join_config,
+                welcome,
+            ) {
+                Ok(processed) => processed,
+                Err(error) => {
+                    return Ok(RatchetTreeFetchInspection::Rejected(
+                        classify_openmls_welcome_error(error),
+                    ));
+                }
+            };
+            // Rule R1: reject deliveries that carry both a reference and an inline tree.
+            if processed
+                .unverified_group_info()
+                .extensions()
+                .ratchet_tree()
+                .is_some()
+            {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::InvalidWelcome,
+                ));
+            }
+            let group_id = GroupId::new(
+                processed
+                    .unverified_group_info()
+                    .group_id()
+                    .as_slice()
+                    .to_vec(),
+            );
+            let group_info_app_data = processed
+                .unverified_group_info()
+                .extensions()
+                .app_data_dictionary();
+            let group_context_exts = processed
+                .unverified_group_info()
+                .group_context()
+                .extensions();
+            if storage.disband_tombstone(&group_id)?.is_some() {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::InvalidWelcome,
+                ));
+            }
+            // Round 4 carry-over: enforce reset date check pre-fetch (while
+            // keeping reset sender binding check after signer leaf is in hand
+            // inside `do_join_welcome`).
+            let reset_cutoff = storage.group_local_reset_cutoff(&group_id)?;
+            let awaited_by_a_link = storage
+                .device_group_welcome_expectation(&group_id)?
+                .is_some_and(|expected| expected.key_package_ref == consumed_key_package_ref);
+            let dated_reset = reset_cutoff.filter(|_| !awaited_by_a_link);
+            if let Some(cutoff) = dated_reset
+                && welcome_created_at.is_none_or(|created_at| created_at <= cutoff)
+            {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    if sibling_record.is_some() {
+                        EngineError::SiblingWelcomePredatesForget
+                    } else {
+                        EngineError::InvalidWelcome
+                    },
+                ));
+            }
+            if self.quarantined_reason(&group_id)
+                == Some(cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed)
+            {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "RewindRestoreFailed",
+                        to: "JoinWelcome",
+                        reason: "a failed rewind restore quarantines the group until the next open",
+                    },
+                ));
+            }
+            let protocol_profile =
+                match crate::account_identity_proof::protocol_profile_of_group_extensions(
+                    group_context_exts,
+                ) {
+                    Ok(profile) => profile,
+                    Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
+                };
+            if self.new_protocol_profile == ProtocolProfile::Current
+                && protocol_profile != ProtocolProfile::Current
+            {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::InvalidWelcome,
+                ));
+            }
+            if protocol_profile == ProtocolProfile::Current {
+                match crate::app_components::validate_current_profile_group_context(
+                    group_context_exts,
+                    "group state",
+                ) {
+                    Ok(_) => {}
+                    Err(storage @ EngineError::Storage(_)) => return Err(storage),
+                    Err(_) => {
+                        return Ok(RatchetTreeFetchInspection::Rejected(
+                            EngineError::InvalidWelcome,
+                        ));
+                    }
+                }
+            }
+            match crate::app_components::validate_app_component_dictionary_extensions(
+                group_context_exts,
+            ) {
+                Ok(()) => {}
+                Err(storage @ EngineError::Storage(_)) => return Err(storage),
+                Err(_) => {
+                    return Ok(RatchetTreeFetchInspection::Rejected(
+                        EngineError::InvalidWelcome,
+                    ));
+                }
+            }
+            match crate::app_components::lifecycle_of_group_extensions(group_context_exts) {
+                Ok(Some(GroupLifecycleV1::Disbanded)) | Err(_) => {
+                    return Ok(RatchetTreeFetchInspection::Rejected(
+                        EngineError::InvalidWelcome,
+                    ));
+                }
+                Ok(_) => {}
+            }
+            if crate::app_components::carries_account_devices_data(group_info_app_data)
+                && crate::app_components::group_requires_account_devices_extensions(
+                    group_context_exts,
+                )?
+            {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::InvalidWelcome,
+                ));
+            }
+            let mut group_required =
+                crate::capability_manager::required_capabilities_from_extensions(
+                    group_context_exts,
+                );
+            crate::capability_manager::merge_capabilities(
+                &mut group_required,
+                &crate::capability_manager::required_role_capabilities_from_extensions(
+                    group_context_exts,
+                ),
+            );
+            let had = crate::capabilities::self_supported_capabilities(
+                &self.registry,
+                welcome_ciphersuite,
+                &self.supported_app_components,
+            );
+            if !group_required.missing_from(&had).is_empty() {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::MissingRequiredCapabilities {
+                        required: Box::new(group_required),
+                        had: Box::new(had),
+                    },
+                ));
+            }
+            let roster_required =
+                crate::app_components::group_requires_device_roster_extensions(group_context_exts)?;
+            match storage.device_group_welcome_expectation(&group_id)? {
+                Some(expected)
+                    if roster_required
+                        && expected.key_package_ref == consumed_key_package_ref
+                        && inspect_at.0 < expected.expires_at => {}
+                Some(_) => {
+                    return Ok(RatchetTreeFetchInspection::Rejected(
+                        EngineError::UnexpectedDeviceGroupWelcome,
+                    ));
+                }
+                None if roster_required => {
+                    return Ok(RatchetTreeFetchInspection::Rejected(
+                        EngineError::UnexpectedDeviceGroupWelcome,
+                    ));
+                }
+                None => {}
+            }
+            if storage
+                .device_group_welcome_expectations()?
+                .iter()
+                .any(|waiting| {
+                    waiting.group_id != group_id
+                        && waiting.key_package_ref == consumed_key_package_ref
+                        && inspect_at.0 < waiting.expires_at
+                })
+            {
+                return Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::UnexpectedDeviceGroupWelcome,
+                ));
+            }
+            if sibling_record.is_some() {
+                #[allow(clippy::disallowed_methods)]
+                let existing = match storage.get_group(&group_id) {
+                    Ok(group) => Some(group),
+                    Err(StorageError::NotFound) => None,
+                    Err(error) => return Err(EngineError::Storage(error)),
+                };
+                if let Some(group) = existing {
+                    let self_is_recorded_member = group
+                        .members
+                        .iter()
+                        .any(|member| &member.id == self.identity.self_id());
+                    if self_is_recorded_member && !group.unrecoverable {
+                        let old = self
+                            .load_mls_group_in(storage.mls_storage(), &group_id)?
+                            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
+                        let trusted_removal =
+                            old.pending_commit().is_none() && group.removed && !old.is_active();
+                        if !trusted_removal {
+                            return Ok(RatchetTreeFetchInspection::SiblingHeld { group_id });
+                        }
+                    }
+                }
+            }
+            let exported = processed
+                .export_secret(
+                    &self.crypto,
+                    RATCHET_TREE_EXPORTER_LABEL,
+                    RATCHET_TREE_EXPORTER_CONTEXT,
+                    32,
+                )
+                .map_err(|error| {
+                    EngineError::Backend(format!("ratchet_tree export_secret: {error:?}"))
+                })?;
+            let tree_key = RatchetTreeBlobKey::try_from_slice(exported.as_slice())?;
+            Ok(RatchetTreeFetchInspection::Ready {
+                group_id,
+                tree_key,
+                consumed_key_package_ref,
+            })
+        })
+    }
+
     /// The token is supplied only by the explicit recipient-confirmation API.
     fn join_peeled_welcome_with_consent(
         &mut self,
@@ -1614,20 +2131,27 @@ impl<S: StorageProvider> Engine<S> {
             WelcomeRoute::Delivery => Default::default(),
         };
         let own_account = self.identity.self_id().clone();
-        let (welcome_bytes, welcome_created_at, key_package_claim) = match &peeled.content {
-            cgka_traits::ingest::PeeledContent::Welcome {
-                bytes,
-                created_at,
-                key_package_event_id,
-            } => (bytes.as_slice(), *created_at, key_package_event_id.as_ref()),
-            _ => {
-                return Err(EngineError::Peeler(
-                    cgka_traits::error::PeelerError::Malformed(
-                        "peeled content was not a Welcome".into(),
-                    ),
-                ));
-            }
-        };
+        let (welcome_bytes, welcome_created_at, key_package_claim, ratchet_tree_reference) =
+            match &peeled.content {
+                cgka_traits::ingest::PeeledContent::Welcome {
+                    bytes,
+                    created_at,
+                    key_package_event_id,
+                    ratchet_tree_reference,
+                } => (
+                    bytes.as_slice(),
+                    *created_at,
+                    key_package_event_id.as_ref(),
+                    ratchet_tree_reference.as_ref(),
+                ),
+                _ => {
+                    return Err(EngineError::Peeler(
+                        cgka_traits::error::PeelerError::Malformed(
+                            "peeled content was not a Welcome".into(),
+                        ),
+                    ));
+                }
+            };
 
         // 4. Deserialize.
         let msg_in = MlsMessageIn::tls_deserialize_exact(welcome_bytes)
@@ -1642,6 +2166,11 @@ impl<S: StorageProvider> Engine<S> {
         };
         let welcome_ciphersuite = welcome.ciphersuite();
         self.ensure_ciphersuite_supported(welcome_ciphersuite)?;
+        if let Some(reference) = ratchet_tree_reference
+            && (reference.validate().is_err() || welcome.secrets().len() != 1)
+        {
+            return Err(EngineError::InvalidWelcome);
+        }
 
         // 5. Stage + land.
         //
@@ -1768,6 +2297,9 @@ impl<S: StorageProvider> Engine<S> {
                 .extensions()
                 .ratchet_tree()
                 .is_some();
+            if ratchet_tree_reference.is_some() && has_inline_ratchet_tree {
+                return Err(EngineError::InvalidWelcome);
+            }
             let supplied_ratchet_tree =
                 resolve_welcome_ratchet_tree(has_inline_ratchet_tree, ratchet_tree)?;
             let group_id = GroupId::new(
@@ -2915,6 +3447,43 @@ impl<S: StorageProvider> RejoinRetry<'_, S> {
     }
 }
 
+/// Result of non-consuming pre-fetch Welcome inspection under Rules R1, R9,
+/// and R11 (`features/ratchet-tree-reference.md`).
+#[derive(Debug)]
+pub enum RatchetTreeFetchInspection {
+    /// Welcome passed all pre-fetch checks and yielded its decryption key.
+    Ready {
+        group_id: GroupId,
+        tree_key: RatchetTreeBlobKey,
+        consumed_key_package_ref: Vec<u8>,
+    },
+    /// This wrapper or Welcome content has already been settled.
+    AlreadyProcessed { not_addressed_to_this_device: bool },
+    /// A sibling Welcome targets an active local copy and waits locally
+    /// until that copy becomes removed or unrecoverable without dialing.
+    SiblingHeld { group_id: GroupId },
+    /// Delivery failed a pre-fetch check and should settle only its wrapper.
+    Rejected(EngineError),
+}
+
+struct ReadOnlyWelcomeInspectProvider<'a> {
+    crypto: &'a crate::provider::EngineCrypto,
+    storage: &'a openmls_rust_crypto::MemoryStorage,
+}
+
+impl openmls_traits::OpenMlsProvider for ReadOnlyWelcomeInspectProvider<'_> {
+    type CryptoProvider = crate::provider::EngineCrypto;
+    type StorageProvider = openmls_rust_crypto::MemoryStorage;
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        self.crypto
+    }
+
+    fn storage(&self) -> &Self::StorageProvider {
+        self.storage
+    }
+}
+
 /// An automatic rejoin ready for the caller to unseal.
 pub struct PreparedRejoin<'a, S: StorageProvider> {
     engine: &'a mut Engine<S>,
@@ -2923,9 +3492,40 @@ pub struct PreparedRejoin<'a, S: StorageProvider> {
 }
 
 impl<S: StorageProvider> PreparedRejoin<'_, S> {
+    pub fn message_id(&self) -> &MessageId {
+        &self.message_id
+    }
+
     pub fn welcome(&self) -> &TransportMessage {
         &self.welcome
     }
+
+    /// Run non-consuming pre-fetch ratchet-tree inspection for this offer's
+    /// unsealed payload while the engine reference is held.
+    pub fn inspect_for_ratchet_tree_fetch(
+        &self,
+        peeled: &cgka_traits::ingest::PeeledMessage,
+    ) -> Result<RatchetTreeFetchInspection, EngineError> {
+        self.engine
+            .inspect_rejoin_welcome_for_ratchet_tree_fetch(&self.welcome, peeled)
+    }
+
+    /// Retire an expired external-tree rejoin offer without recording a content
+    /// or wrapper validity claim (Rules R4/R10).
+    pub fn retire_expired(self) -> Result<(), EngineError> {
+        self.engine.retire_expired_rejoin_offer(&self.message_id)
+    }
+
+    /// Permanently reject ONLY this delivery wrapper (leaving Welcome content
+    /// and KeyPackages untouched) after a reference verification failure.
+    pub fn reject_delivery_only(self) -> Result<(), EngineError> {
+        self.engine
+            .reject_rejoin_offer_delivery_only(&self.message_id)
+    }
+
+    /// Leave this rejoin offer pending (for example while its external ratchet
+    /// tree fetch is in flight or retrying after transient unavailability).
+    pub fn keep_pending(self) {}
 
     /// Apply the unseal result. Returns true if the offer joined.
     pub fn apply(

@@ -1195,6 +1195,7 @@ pub(crate) fn build_sibling_welcomes(
                 key_package_ref: key_package_ref.clone(),
                 welcome: welcome.for_key_package_ref(&key_package_ref)?,
                 relays: plan.relays.clone(),
+                ratchet_tree: None,
             }
             .encode()?;
             Ok(BuiltSiblingWelcome {
