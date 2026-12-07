@@ -166,7 +166,7 @@ impl RunnerRoute {
 }
 
 /// Routes the caller wants served first. Not `Debug`: it carries routes.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PriorityHints {
     /// Groups whose live frames are held behind a fence. Each survey adds
     /// every route of each group its own fences hold.
@@ -443,6 +443,12 @@ struct Signals {
     /// Generation counter incremented on genuine `ConnectivityRestored` edges
     /// so the runner clears per-spell reconnect-probe memory across relays.
     connectivity_restored: Arc<AtomicU64>,
+    /// Generation counter incremented only by explicit
+    /// [`RecoveryRunnerHandle::bump`] calls so routine non-window wakes (live
+    /// EOSE fence tickets, single-relay reconnects, route changes) wake the
+    /// runner without wiping unrelated tail-less units' proved background
+    /// windows.
+    renew_windows: AtomicU64,
 }
 
 impl Signals {
@@ -451,6 +457,7 @@ impl Signals {
             reconnected: Mutex::default(),
             late_findings: AtomicU64::new(0),
             connectivity_restored,
+            renew_windows: AtomicU64::new(0),
         }
     }
 }
@@ -568,9 +575,14 @@ pub(crate) struct RecoveryRunnerHandle {
 }
 
 impl RecoveryRunnerHandle {
-    /// Debt or retry state changed: a loss import, a goal change, routes or
-    /// relays added or removed, a re-arm, a dismissal, a rejoin. Coalesces.
+    /// Explicit external wake: renews background windows and wakes the runner
+    /// to re-read the ledger. Coalesces.
     pub(crate) fn bump(&self) {
+        self.signals.renew_windows.fetch_add(1, Ordering::Release);
+        self.wake_only();
+    }
+
+    fn wake_only(&self) {
         self.wake
             .send_modify(|count| *count = count.wrapping_add(1));
     }
@@ -581,14 +593,15 @@ impl RecoveryRunnerHandle {
     }
 
     /// The relay plane reconnected `relay`: its cooldown ends, its caps are
-    /// read again, and the next selection reads fresh tails.
+    /// read again, and the next selection reads fresh tails. Only `relay`'s
+    /// own background windows renew (in `record_reconnected_relay`).
     pub(crate) fn relay_reconnected(&self, relay: &str) {
         self.signals
             .reconnected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(relay.to_owned());
-        self.bump();
+        self.wake_only();
     }
 
     /// Signal a genuine OS connectivity restoration: refreshes per-spell
@@ -598,7 +611,7 @@ impl RecoveryRunnerHandle {
         self.signals
             .connectivity_restored
             .fetch_add(1, Ordering::Release);
-        self.bump();
+        self.wake_only();
     }
 
     /// Stop the runner. A quantum in flight is cancelled and settled as
@@ -656,8 +669,14 @@ pub(crate) struct RecoveryRunner<H> {
     signals: Arc<Signals>,
     // Bounds passive polling for units without a standing live tail.
     windows: select::BackgroundWindows,
+    /// Last ledger un-cover mark observed when updating `windows`, so route-
+    /// scoped loss or released receipts renew only affected routes' windows.
+    windows_uncover_mark: Option<storage_sqlite::RecoveryCoverageMark>,
     wake: watch::Receiver<u64>,
     hints: watch::Receiver<PriorityHints>,
+    /// Last observed `PriorityHints`, so changing chat windows only renews
+    /// newly prioritized routes instead of all background groups.
+    seen_hints: PriorityHints,
     passes: mpsc::Receiver<Request>,
     cancel: CancellationToken,
     memory: Memory,
@@ -685,6 +704,8 @@ pub(crate) struct RecoveryRunner<H> {
     suspended: Arc<Mutex<Option<BTreeSet<TransportReconciliationRoute>>>>,
     /// Last observed `Signals::connectivity_restored` generation.
     seen_connectivity_restored: u64,
+    /// Last observed `Signals::renew_windows` generation.
+    seen_renew_windows: u64,
 }
 
 /// Result of awaiting a future bounded by runner cancellation and an optional
@@ -1916,8 +1937,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             credits,
             signals: signals.clone(),
             windows: BTreeMap::new(),
+            windows_uncover_mark: None,
             wake: wake.subscribe(),
             hints,
+            seen_hints: PriorityHints::default(),
             passes,
             cancel: cancel.clone(),
             memory: Memory::default(),
@@ -1931,6 +1954,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             unwritten_races: Arc::default(),
             suspended: Arc::default(),
             seen_connectivity_restored,
+            seen_renew_windows: 0,
         };
         let handle = RecoveryRunnerHandle {
             wake,
@@ -2131,6 +2155,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         *lane_cancel = self.cancel.child_token();
         self.serve(request).await;
         self.windows.clear();
+        self.windows_uncover_mark = None;
         false
     }
 
@@ -2202,13 +2227,11 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     if changed.is_err() {
                         break;
                     }
-                    self.windows.clear();
                 }
                 changed = self.hints.changed() => {
                     if changed.is_err() {
                         break;
                     }
-                    self.windows.clear();
                 }
                 () = Connections::published(&mut self.connections) => {}
                 () = sleep_for(sleep) => {}
@@ -2230,16 +2253,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         active: Option<(&mut JoinSet<LaneOutcome>, &mut InFlightLanes)>,
     ) -> Result<PreparedPick, PrepareExit> {
         if pass.is_none() {
-            let woken = self.wake.borrow_and_update().has_changed();
-            let reprioritized = self.hints.borrow_and_update().has_changed();
-            if woken || reprioritized {
-                self.windows.clear();
-            }
+            let _ = self.wake.borrow_and_update();
         }
         if self.cancel.is_cancelled() {
             return Err(PrepareExit::Stopped);
         }
         self.take_connectivity_restored();
+        if pass.is_none() {
+            self.take_window_renewals();
+        }
         self.note_reconnects();
         self.take_reconnects_with_lanes(pass, active).await?;
         self.survey_for_pick(pass).await
@@ -2265,8 +2287,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let allow_epoch_gap = wake_scope == WakeScope::AllDebt;
         let local_holds =
             background.then(|| self.memory.active_local_holds(self.host.now_seconds()));
-        let mut windows = std::mem::take(&mut self.windows);
-        let (mut survey, epoch_gap_due, windows) = match self
+        let mut windows = self.windows.clone();
+        let mut uncover_mark = self.windows_uncover_mark;
+        let (mut survey, epoch_gap_due, windows, uncover_mark) = match self
             .debt_turn(pass, move |turn, admission| {
                 // Each row is written where what it records is: whatever
                 // fails later in the turn, none of them is written again.
@@ -2303,11 +2326,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         .map(|local_holds| select::BackgroundSurvey {
                             visit_ends: &visits.visit_ends,
                             windows: &mut windows,
+                            uncover_mark: &mut uncover_mark,
                             local_holds,
                         }),
                 )?;
                 survey.epoch_gap_groups = visits.active_groups;
-                Ok((survey, visits.next_due, windows))
+                Ok((survey, visits.next_due, windows, uncover_mark))
             })
             .await
         {
@@ -2329,6 +2353,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
         };
         self.windows = windows;
+        self.windows_uncover_mark = uncover_mark;
         let admission_due = sooner(admission_due, epoch_gap_due);
         self.host.surveyed(std::mem::take(&mut survey.catching_up));
         let now = self.host.now_seconds();
@@ -2401,9 +2426,6 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         ) {
             PickMany::Units { units, next_due } => (units, sooner(next_due, admission_due)),
             PickMany::Idle { next_due } => {
-                if lanes.is_empty() {
-                    self.windows.clear();
-                }
                 return PrepareExit::Idle {
                     next_due: sooner(next_due, admission_due),
                 };
@@ -2444,11 +2466,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
 
     /// One step: admit, then select, caps, credit, begin, quantum, stage, settle.
     pub(crate) async fn step(&mut self) -> Step {
-        let step = self.step_within(None, true).await;
-        if matches!(step, Step::Idle { .. }) {
-            self.windows.clear();
-        }
-        step
+        self.step_within(None, true).await
     }
 
     /// One explicit pass in place, as a directly owned client's `sync()` and
@@ -2526,6 +2544,34 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             self.seen_connectivity_restored = current;
             self.memory.connectivity_restored();
             self.windows.clear();
+            self.windows_uncover_mark = None;
+        }
+    }
+
+    /// Observe explicit `handle.bump()` renewals (all background windows) and
+    /// `PriorityHints` additions (only newly opened conversation windows or
+    /// newly held routes, never unrelated background groups).
+    fn take_window_renewals(&mut self) {
+        let current = self.signals.renew_windows.load(Ordering::Acquire);
+        if current != self.seen_renew_windows {
+            self.seen_renew_windows = current;
+            self.windows.clear();
+            self.windows_uncover_mark = None;
+        }
+        let current = self.hints.borrow_and_update().clone();
+        if current != self.seen_hints {
+            let renewed: BTreeSet<TransportReconciliationRoute> = current
+                .window
+                .difference(&self.seen_hints.window)
+                .chain(current.held.difference(&self.seen_hints.held))
+                .cloned()
+                .collect();
+            self.seen_hints = current;
+            if !renewed.is_empty() {
+                for units in self.windows.values_mut() {
+                    units.retain(|key, _| !renewed.contains(&key.route));
+                }
+            }
         }
     }
 

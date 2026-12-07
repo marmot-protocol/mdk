@@ -51,9 +51,11 @@ use crate::{
 };
 
 const SDK_RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
-/// Keep the SDK's own reconnect sleep aligned with MDK's durable transport
-/// retry budget. The SDK default adaptively grows to 60 seconds, which leaves
-/// queued messages idle long after mobile connectivity has returned.
+/// Starting SDK reconnect sleep for transient drops. Adaptive backoff with
+/// jitter (`adjust_retry_interval(true)`) scales persistently unreachable
+/// relays up to the SDK's 60-second ceiling so dead group relays do not hammer
+/// DNS/TCP connects every 5 seconds forever, while `wake_disconnected_relays`
+/// interrupts backoff immediately on host `ConnectivityRestored` edges.
 const SDK_RELAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Per-attempt SDK `OK` / authentication wait passed explicitly to `nostr-sdk`.
 /// Kept strictly below `SDK_RELAY_PUBLISH_WAIT` so SDK endpoint-level
@@ -1441,10 +1443,13 @@ pub struct NostrSdkRelayClient {
     publish_release_attempts: Arc<Mutex<HashMap<RelayUrl, usize>>>,
     #[cfg(test)]
     publish_relay_pin_failure_stage: Arc<AtomicU8>,
-    /// Test-only: the reconnect interval new relays get in place of
-    /// [`SDK_RELAY_RETRY_INTERVAL`], so unreachable-relay tests run faster.
+    /// Test-only: the reconnect interval and adaptive-backoff flag new relays
+    /// get in place of [`SDK_RELAY_RETRY_INTERVAL`], so unreachable-relay tests
+    /// run faster without second-granularity SDK jitter.
     #[cfg(test)]
     relay_retry_interval: Duration,
+    #[cfg(test)]
+    adjust_retry_interval: bool,
     /// Per-account, per-relay subscription-registration outcomes accumulated
     /// since that account's last
     /// [`take_subscription_registrations`](Self::take_subscription_registrations)
@@ -1951,6 +1956,8 @@ impl NostrSdkRelayClient {
             publish_relay_pin_failure_stage: Arc::new(AtomicU8::new(0)),
             #[cfg(test)]
             relay_retry_interval: SDK_RELAY_RETRY_INTERVAL,
+            #[cfg(test)]
+            adjust_retry_interval: true,
             registration_log: Arc::new(Mutex::new(HashMap::new())),
             neg_credits: Arc::default(),
             eose_hints: None,
@@ -2257,6 +2264,43 @@ impl NostrSdkRelayClient {
         self.publish_relay_cache.start_expiration(&mut state);
         self.publish_relay_cache.evict_idle(&mut state).await;
         Ok(())
+    }
+
+    /// Wake every `Disconnected` relay in this account pool out of adaptive
+    /// reconnect backoff so a host `ConnectivityRestored` edge reconnects
+    /// promptly without disturbing `Connected`, `Connecting`, terminal, or
+    /// actively publishing relays.
+    pub async fn wake_disconnected_relays(&self) -> usize {
+        if self.require_account_context {
+            return 0;
+        }
+        let lifecycle = self.publish_relay_cache.lifecycle.lock().await;
+        let shutdown = self
+            .frontier
+            .observations
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shutdown;
+        if shutdown {
+            return 0;
+        }
+        let relays = self.client.relays().await;
+        let mut woken = 0usize;
+        for (endpoint, relay) in relays {
+            if relay.status() == RelayStatus::Disconnected
+                && relay.capabilities().can_read()
+                && lifecycle
+                    .relays
+                    .get(&endpoint)
+                    .is_none_or(|entry| entry.leases == 0)
+            {
+                relay.disconnect();
+                relay.connect();
+                woken += 1;
+            }
+        }
+        woken
     }
 
     /// Restart one relay after the caller's safety check. A missing relay joins
@@ -3754,14 +3798,15 @@ impl NostrSdkRelayClient {
             .ok_or(())?;
         let capabilities = relay.capabilities().load();
         #[cfg(not(test))]
-        let retry_interval = SDK_RELAY_RETRY_INTERVAL;
+        let (retry_interval, adjust_retry_interval) = (SDK_RELAY_RETRY_INTERVAL, true);
         #[cfg(test)]
-        let retry_interval = self.relay_retry_interval;
+        let (retry_interval, adjust_retry_interval) =
+            (self.relay_retry_interval, self.adjust_retry_interval);
         let options = relay
             .opts()
             .clone()
             .retry_interval(retry_interval)
-            .adjust_retry_interval(false);
+            .adjust_retry_interval(adjust_retry_interval);
         self.client
             .remove_relay(endpoint.clone())
             .await
@@ -12876,7 +12921,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
 
-        timeout(Duration::from_secs(8), async {
+        timeout(Duration::from_secs(12), async {
             loop {
                 let status = client
                     .relays()
@@ -12891,7 +12936,7 @@ mod tests {
             }
         })
         .await
-        .expect("relay must reconnect on the fixed five-second transport interval");
+        .expect("relay must reconnect within the first adaptive retry window");
 
         server.abort();
         client.shutdown().await;
@@ -13360,6 +13405,7 @@ mod tests {
     fn fast_retry_sdk() -> NostrSdkRelayClient {
         let mut sdk = NostrSdkRelayClient::new(Client::default());
         sdk.relay_retry_interval = Duration::from_millis(200);
+        sdk.adjust_retry_interval = false;
         sdk
     }
 
@@ -13973,5 +14019,116 @@ mod tests {
         }
 
         sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn subscription_relay_enables_adaptive_retry_backoff_and_wakes_on_connectivity_restored()
+    {
+        // 1. Default subscription relays enable adaptive backoff with jitter so
+        //    persistently dead relays do not hammer connects every 5s forever.
+        let default_endpoint = RelayUrl::parse("ws://127.0.0.1:9").unwrap();
+        let default_client = Client::builder().build();
+        let default_sdk = NostrSdkRelayClient::new(default_client.clone());
+        default_sdk
+            .add_subscription_relay(
+                default_endpoint.clone(),
+                &SubscriptionId::new("backoff-test"),
+            )
+            .await
+            .unwrap();
+        let default_relay = default_client
+            .relay(default_endpoint)
+            .await
+            .unwrap()
+            .expect("subscription relay registered");
+        let opts = format!("{:?}", default_relay.opts());
+        assert!(
+            opts.contains("adjust_retry_interval: true"),
+            "subscription relays must enable adaptive retry backoff so unreachable relays do not hammer connects every 5s: {opts}"
+        );
+        default_client.shutdown().await;
+
+        // 2. `wake_disconnected_relays` immediately wakes a relay sleeping in
+        //    long backoff without disturbing an already-connected relay.
+        let healthy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap();
+        let healthy_server = tokio::spawn(async move {
+            let (stream, _) = healthy_listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let waking_addr = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let healthy_url = RelayUrl::parse(&format!("ws://{healthy_addr}")).unwrap();
+        let waking_url = RelayUrl::parse(&format!("ws://{waking_addr}")).unwrap();
+
+        let client = Client::builder().build();
+        let mut sdk = NostrSdkRelayClient::new(client.clone());
+        sdk.relay_retry_interval = Duration::from_secs(60);
+        sdk.add_subscription_relay(healthy_url.clone(), &SubscriptionId::new("healthy"))
+            .await
+            .unwrap();
+        sdk.add_subscription_relay(waking_url.clone(), &SubscriptionId::new("waking"))
+            .await
+            .unwrap();
+        let healthy_relay = client.relay(healthy_url.clone()).await.unwrap().unwrap();
+        let waking_relay = client.relay(waking_url.clone()).await.unwrap().unwrap();
+        async fn wait_for_relay_status(relay: &Relay, expected: RelayStatus) {
+            let mut notifications = crate::with_gaps(relay.notifications());
+            while relay.status() != expected {
+                match notifications.next().await {
+                    Some(NotificationUpdate::Notification(RelayNotification::RelayStatus {
+                        status,
+                    })) if status == expected => break,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            assert_eq!(relay.status(), expected);
+        }
+
+        client.connect_relay(healthy_url.clone()).await.unwrap();
+        client.connect_relay(waking_url.clone()).await.unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            wait_for_relay_status(&healthy_relay, RelayStatus::Connected).await;
+            wait_for_relay_status(&waking_relay, RelayStatus::Disconnected).await;
+        })
+        .await
+        .expect("healthy relay connects and unavailable relay enters Disconnected backoff");
+
+        let healthy_attempts_before = healthy_relay.stats().attempts();
+
+        let waking_listener = TcpListener::bind(waking_addr).await.unwrap();
+        let waking_server = tokio::spawn(async move {
+            let (stream, _) = waking_listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        assert_eq!(sdk.wake_disconnected_relays().await, 1);
+
+        timeout(
+            Duration::from_secs(3),
+            wait_for_relay_status(&waking_relay, RelayStatus::Connected),
+        )
+        .await
+        .expect(
+            "wake_disconnected_relays must reconnect a sleeping relay well before its 60s backoff",
+        );
+
+        assert_eq!(healthy_relay.status(), RelayStatus::Connected);
+        assert_eq!(
+            healthy_relay.stats().attempts(),
+            healthy_attempts_before,
+            "already-connected relays must not be disconnected or redialed"
+        );
+
+        waking_server.abort();
+        healthy_server.abort();
+        client.shutdown().await;
     }
 }

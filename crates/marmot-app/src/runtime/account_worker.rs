@@ -7016,6 +7016,7 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::ConnectivityRestored { respond } => {
             crate::client::boxed(move || async move {
                 let result = client.note_connectivity_restored().map(|_| ());
+                client.wake_disconnected_relays().await;
                 scheduled_convergence.wake_after_connectivity_restored();
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
