@@ -68,6 +68,7 @@ pub use session::{
     MAX_HAND_OFF_KEY_PACKAGES, MAX_PRIVATE_KEY_PACKAGE_WANT, PRIVATE_KEY_PACKAGE_STOCK_LOW,
     PRIVATE_KEY_PACKAGE_STOCK_TARGET, PrivateKeyPackageHandOff, PrivateKeyPackageRequest,
     SiblingWelcome, private_key_package_stock, validate_received_private_key_package,
+    validate_received_private_key_package_for_ciphersuite,
 };
 pub use time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,

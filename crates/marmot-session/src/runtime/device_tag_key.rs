@@ -149,7 +149,7 @@ where
         };
         // The commit carries this device's history key (4.1), when it can be
         // read; the first Commit never waits for it.
-        let history_key = self.own_history_key("set_device_tag_key");
+        let history_key = self.own_history_key_for_group(group_id, "set_device_tag_key");
         match self
             .edit_device_roster_entry(group_id, &slot, held, |entry| {
                 if let Some(history_key) = history_key {
@@ -218,7 +218,12 @@ where
         let Some(slot) = self.own_device_slot()? else {
             return Ok(TagKey::Blocked("slot_unavailable"));
         };
-        let own_key = self.session.own_signature_key();
+        let Ok(ciphersuite) = self.session.group_ciphersuite_id(group_id) else {
+            return Ok(TagKey::Blocked("device_group_unreadable"));
+        };
+        let Ok(own_key) = self.session.own_signature_key_for_ciphersuite(ciphersuite) else {
+            return Ok(TagKey::Blocked("device_group_unreadable"));
+        };
         let Some(entry) = roster.devices.get(&slot) else {
             return Ok(TagKey::Blocked("no_roster_entry"));
         };

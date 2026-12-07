@@ -546,7 +546,11 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<bool, EngineError> {
         self.ensure_group_live(group_id)?;
         let profile = self.live_group_record(group_id)?.protocol_profile;
+        let named_scheme = self.device_tag_group_signature_scheme(group_id);
         self.with_mls_group(group_id, |group| {
+            let Some(scheme) = Self::tag_signature_scheme_for_group(group, named_scheme) else {
+                return Ok(false);
+            };
             let own_leaf = group.own_leaf_index();
             Ok(group.members().any(|member| {
                 member.index != own_leaf
@@ -555,7 +559,7 @@ impl<S: StorageProvider> Engine<S> {
                             credential.identity() == self.identity.self_id().as_slice()
                         })
                     && group.public_group().leaf(member.index).is_some_and(|leaf| {
-                        crate::device_tag::device_tag_claim(leaf, roster)
+                        crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme)
                             == cgka_traits::app_components::DeviceTagClaim::Device(*slot)
                             && predicate(group, profile, leaf)
                     })
@@ -954,12 +958,14 @@ impl<S: StorageProvider> Engine<S> {
 pub(crate) fn key_package_device_tag_claim(
     key_package: &MlsKeyPackage,
     roster: &cgka_traits::app_components::DeviceRosterV1,
+    device_group_ciphersuite: openmls_traits::types::Ciphersuite,
 ) -> Result<cgka_traits::app_components::DeviceTagClaim, EngineError> {
     let member = crate::identity::validated_member_id_of_leaf(key_package.leaf_node())?;
     validate_invitee_capabilities(key_package, member)?;
-    Ok(crate::device_tag::device_tag_claim(
+    Ok(crate::device_tag::device_tag_claim_for_ciphersuite(
         key_package.leaf_node(),
         roster,
+        device_group_ciphersuite,
     ))
 }
 

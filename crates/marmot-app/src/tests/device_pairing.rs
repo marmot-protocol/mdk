@@ -3476,3 +3476,346 @@ async fn next_device_link_changed(
     .await
     .expect("DeviceLinkChanged");
 }
+
+async fn send_pq_pairing_request_and_assert_refusal(
+    phone: &mut Device,
+    relay: &ScriptedPushRelayClient,
+    slot_byte: u8,
+    paired_with_primary: bool,
+    expected_missing: &str,
+) {
+    let account = phone.app.account_home().account("alice").unwrap();
+    let account_bytes: [u8; 32] = hex::decode(&account.account_id_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner> =
+        Arc::new(phone.app.account_home().load_signing_keys("alice").unwrap());
+    let (prompt_slot, event_id, kp_ref) = if paired_with_primary {
+        let (d_primary, _d_s, _pq_kp, event_id, kp_ref) =
+            super::device_group::publish_paired_pq_key_package_events(
+                &phone.app, "alice", relay, slot_byte,
+            );
+        (d_primary, event_id, kp_ref)
+    } else {
+        let (_pq_kp, event_id, kp_ref) = super::device_group::publish_pq_key_package_event(
+            &phone.app, "alice", relay, slot_byte,
+        );
+        ([slot_byte; 32], event_id, kp_ref)
+    };
+    let now = unix_now_seconds();
+    let (mut new_pairing, request) = marmot_pairing::NewDevicePairing::start(
+        marmot_pairing::AccountKey::new(account_bytes),
+        marmot_pairing::KeyPackageEventId::new(event_id),
+        marmot_pairing::KeyPackageRef::new(kp_ref).unwrap(),
+        now,
+    );
+    let request_event = transport_nostr_adapter::pairing::wrap_pairing_message(
+        signer.clone(),
+        &marmot_pairing::PairingMessage::Request(request),
+        now,
+    )
+    .await
+    .unwrap();
+    relay.published_events.lock().unwrap().push(request_event);
+    let before_len = relay.published_events.lock().unwrap().len();
+
+    let snap = phone.step(relay).await;
+    let slot_hex = hex::encode(prompt_slot);
+    let prompt = snap
+        .prompt_for_slot(&slot_hex)
+        .expect("prompt for PQ sign-in");
+    assert_eq!(
+        prompt.state,
+        DeviceLinkPromptState::CannotLink {
+            missing: vec![expected_missing.to_string()],
+        }
+    );
+
+    let outbound: Vec<NostrTransportEvent> =
+        relay.published_events.lock().unwrap()[before_len..].to_vec();
+    let mut saw_cancel = false;
+    for event in &outbound {
+        if let Some(inbound) =
+            transport_nostr_adapter::pairing::unwrap_pairing_message(signer.clone(), event)
+                .await
+                .unwrap()
+        {
+            if let marmot_pairing::PairingMessage::Cancel(ref cancel) = inbound.message
+                && cancel.session_id == *new_pairing.session_id()
+            {
+                assert_eq!(cancel.reason, marmot_pairing::CancelReason::CannotLink);
+                saw_cancel = true;
+            }
+            let _ = new_pairing.receive(&inbound.message, unix_now_seconds());
+        }
+    }
+    assert!(saw_cancel, "expected Cancel(cannot_link) on relay");
+    assert_eq!(
+        new_pairing.end_reason(),
+        Some(&marmot_pairing::EndReason::Cancelled(
+            marmot_pairing::CancelReason::CannotLink,
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_refuses_unsupported_ciphersuite_before_answering() {
+    let (relay, [mut phone]) = alice_devices::<1>().await;
+    send_pq_pairing_request_and_assert_refusal(
+        &mut phone,
+        &relay,
+        0xa1,
+        true,
+        "mls_ciphersuite:0x0020",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_refuses_ciphersuite_mismatch_with_existing_device_group() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    send_pq_pairing_request_and_assert_refusal(
+        &mut phone,
+        &relay,
+        0xa2,
+        true,
+        "mls_ciphersuite:0x0001",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaired() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let phone_dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(phone_dir.path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let cfg = MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_device_groups(true)
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
+    let phone_app =
+        MarmotApp::with_relay_and_config(phone_dir.path(), "wss://relay.example", cfg.clone())
+            .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
+
+    let phone_client = match boxed(|| phone_app.client("alice")).await {
+        Ok(client) => client,
+        Err(error) => {
+            assert!(
+                matches!(
+                    error.as_engine_error(),
+                    Some(cgka_traits::error::EngineError::UnsupportedCiphersuite {
+                        got: PQ_SUITE,
+                        ..
+                    })
+                ),
+                "unexpected error without pq-ciphersuites-experimental: {error:?}"
+            );
+            return;
+        }
+    };
+    let mut phone = Device {
+        _dir: phone_dir,
+        app: phone_app,
+        client: phone_client,
+        cursor: 0,
+    };
+    boxed(|| published_key_package(&mut phone.client, &relay)).await;
+
+    // 1. An unpaired 0x0020 secondary slot with no matching 0x0001 primary
+    // KeyPackage must fail closed with `primary_key_package_slot` + Cancel.
+    send_pq_pairing_request_and_assert_refusal(
+        &mut phone,
+        &relay,
+        0xa3,
+        false,
+        "primary_key_package_slot",
+    )
+    .await;
+
+    // 2. Paired (d_primary, d_s) 0x0020 KeyPackage links through pairing
+    // (Confirm carrying Phone's 1,312B ML-DSA-44 signature_key), founds a
+    // 0x0020 device group keyed by d_primary, admits Laptop's Welcome, and
+    // marks the link Linked once Laptop's ML-DSA-44-tagged commit lands.
+    let laptop_dir = tempfile::tempdir().unwrap();
+    AccountHome::open(laptop_dir.path())
+        .import_account("alice", &secret)
+        .unwrap();
+    let laptop_app2 = MarmotApp::with_relay_and_config(
+        laptop_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&laptop_app2, &alice_id, "wss://relay.example");
+    let laptop_client = boxed(|| laptop_app2.client("alice")).await.unwrap();
+    let mut laptop = Device {
+        _dir: laptop_dir,
+        app: laptop_app2,
+        client: laptop_client,
+        cursor: 0,
+    };
+    boxed(|| published_key_package(&mut laptop.client, &relay)).await;
+    let d_primary_hex = laptop.slot_hex();
+    let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
+    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+    let pq_kp = laptop
+        .client
+        .runtime
+        .session_mut()
+        .fresh_key_package_for_ciphersuite(PQ_SUITE)
+        .unwrap();
+    let (_kp, pq_event_id, pq_kp_ref) = super::device_group::sign_and_publish_key_package_event(
+        &laptop.app,
+        "alice",
+        &relay,
+        pq_kp,
+        d_s,
+        unix_now_seconds(),
+    );
+
+    let account = phone.app.account_home().account("alice").unwrap();
+    let account_bytes: [u8; 32] = hex::decode(&account.account_id_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner> =
+        Arc::new(phone.app.account_home().load_signing_keys("alice").unwrap());
+    let now = unix_now_seconds();
+    let (mut new_pairing, request) = marmot_pairing::NewDevicePairing::start(
+        marmot_pairing::AccountKey::new(account_bytes),
+        marmot_pairing::KeyPackageEventId::new(pq_event_id),
+        marmot_pairing::KeyPackageRef::new(pq_kp_ref).unwrap(),
+        now,
+    );
+    let req_event = transport_nostr_adapter::pairing::wrap_pairing_message(
+        signer.clone(),
+        &marmot_pairing::PairingMessage::Request(request),
+        now,
+    )
+    .await
+    .unwrap();
+    relay.published_events.lock().unwrap().push(req_event);
+    let after_req_len = relay.published_events.lock().unwrap().len();
+
+    let snap_answer = phone.step(&relay).await;
+    let prompt_id = snap_answer
+        .prompt_for_slot(&d_primary_hex)
+        .expect("paired PQ prompt must use canonical primary slot")
+        .prompt_id
+        .clone();
+
+    // Feed Phone's Answer to NewDevicePairing -> sends Reveal.
+    let answer_events: Vec<NostrTransportEvent> =
+        relay.published_events.lock().unwrap()[after_req_len..].to_vec();
+    let mut reveal_opt = None;
+    for event in &answer_events {
+        if let Some(inbound) =
+            transport_nostr_adapter::pairing::unwrap_pairing_message(signer.clone(), event)
+                .await
+                .unwrap()
+            && let marmot_pairing::NewDeviceEvent::Reveal(reveal) =
+                new_pairing.receive(&inbound.message, unix_now_seconds())
+        {
+            reveal_opt = Some(reveal);
+        }
+    }
+    let reveal = reveal_opt.expect("CodeReady with Reveal");
+    let reveal_event = transport_nostr_adapter::pairing::wrap_pairing_message(
+        signer.clone(),
+        &marmot_pairing::PairingMessage::Reveal(reveal),
+        unix_now_seconds(),
+    )
+    .await
+    .unwrap();
+    relay.published_events.lock().unwrap().push(reveal_event);
+    let _ = phone.step(&relay).await;
+
+    // Phone approves link -> sends Confirm with Phone's 1,312B ML-DSA-44 signature key.
+    let before_confirm_len = relay.published_events.lock().unwrap().len();
+    let _ = phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("PQ Laptop"),
+        })
+        .await;
+    let confirm_events: Vec<NostrTransportEvent> =
+        relay.published_events.lock().unwrap()[before_confirm_len..].to_vec();
+    for event in &confirm_events {
+        if let Some(inbound) =
+            transport_nostr_adapter::pairing::unwrap_pairing_message(signer.clone(), event)
+                .await
+                .unwrap()
+        {
+            let _ = new_pairing.receive(&inbound.message, unix_now_seconds());
+        }
+    }
+    let (new_confirm, confirmed_link) = match new_pairing
+        .confirm_match(unix_now_seconds())
+        .expect("confirm_match after existing Confirm")
+    {
+        marmot_pairing::NewDeviceConfirmation::Linked { confirm, link } => (confirm, link),
+        other => panic!("expected Linked, got {other:?}"),
+    };
+    assert_eq!(confirmed_link.welcome_sender_key.as_slice().len(), 1312);
+    laptop
+        .client
+        .dev_record_confirmed_device_link(crate::client::device_group::ConfirmedDeviceLink {
+            key_package_event_id_hex: hex::encode(confirmed_link.key_package_event_id.as_bytes()),
+            key_package_ref_hex: hex::encode(confirmed_link.key_package_ref.as_slice()),
+            device_group_id: confirmed_link.device_group_id.clone(),
+            welcome_sender_key: confirmed_link.welcome_sender_key.as_slice().to_vec(),
+        })
+        .unwrap();
+    let new_confirm_event = transport_nostr_adapter::pairing::wrap_pairing_message(
+        signer,
+        &marmot_pairing::PairingMessage::Confirm(new_confirm),
+        unix_now_seconds(),
+    )
+    .await
+    .unwrap();
+    relay
+        .published_events
+        .lock()
+        .unwrap()
+        .push(new_confirm_event);
+
+    // Phone receives NewDevice's Confirm, founds 0x0020 device group, and sends Welcome.
+    let _ = phone.step(&relay).await;
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    let roster = phone.roster(&group);
+    assert!(roster.devices.contains_key(&d_primary));
+    assert!(!roster.devices.contains_key(&d_s));
+
+    // Laptop joins Welcome, commits first ML-DSA-44-tagged UpdatePath, and Phone marks Linked.
+    let _ = laptop.step(&relay).await;
+    assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    let final_snap = phone.step(&relay).await;
+    assert_eq!(
+        final_snap.prompt_for_slot(&d_primary_hex).unwrap().state,
+        DeviceLinkPromptState::Linked
+    );
+}

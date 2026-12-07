@@ -38,9 +38,9 @@ pub const PAIRING_KINDS: [u16; 5] = [
     KIND_PAIRING_CANCEL,
 ];
 
-/// Largest content a reader parses, in bytes. The largest valid message, a
-/// confirmation naming a 255-byte group id, is under 800.
-pub const MAX_CONTENT_LEN: usize = 1024;
+/// Largest content a reader parses, in bytes (10 KiB). Accommodates confirmations
+/// naming up to a 255-byte group id and a 4,096-byte signature key.
+pub const MAX_CONTENT_LEN: usize = 10_240;
 
 /// The content version every message carries as `v`.
 const CONTENT_VERSION: u8 = 1;
@@ -768,5 +768,77 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn widened_signature_key_and_content_bounds_accept_pq_and_exact_limits() {
+        // ML-DSA-44 (1,312 B), ML-DSA-87 (2,592 B), and max 4,096 B keys are accepted;
+        // 4,097 B is rejected.
+        for key_len in [32_usize, 133, 1312, 1952, 2592, 4096] {
+            assert!(
+                SignatureKey::new(vec![0x7a; key_len]).is_some(),
+                "expected {key_len}-byte SignatureKey to be accepted"
+            );
+        }
+        assert!(SignatureKey::new(vec![0x7a; 4097]).is_none());
+
+        // Spec length checks (features/device-pairing.md):
+        // - 16-byte device_group + 1,312-byte ML-DSA-44 key Confirm = 2,875 bytes
+        // - 255-byte device_group + 4,096-byte key Confirm = 8,921 bytes
+        let mldsa44_confirm = PairingMessage::Confirm(PairingConfirm {
+            session_id: SessionId::new([1; 32]),
+            sender: ConfirmSender::ExistingDevice {
+                device_group_id: GroupId::new(vec![9; 16]),
+                signature_key: SignatureKey::new(vec![7; 1312]).expect("1312-byte key"),
+            },
+            mac: [5; 32],
+        });
+        let mldsa44_json = mldsa44_confirm.to_content();
+        assert_eq!(mldsa44_json.len(), 2875);
+        assert_eq!(
+            PairingMessage::from_content(KIND_PAIRING_CONFIRM, &mldsa44_json),
+            Ok(mldsa44_confirm)
+        );
+
+        let max_confirm = PairingMessage::Confirm(PairingConfirm {
+            session_id: SessionId::new([1; 32]),
+            sender: ConfirmSender::ExistingDevice {
+                device_group_id: GroupId::new(vec![9; 255]),
+                signature_key: SignatureKey::new(vec![7; 4096]).expect("4096-byte key"),
+            },
+            mac: [5; 32],
+        });
+        let max_json = max_confirm.to_content();
+        assert_eq!(max_json.len(), 8921);
+        assert_eq!(
+            PairingMessage::from_content(KIND_PAIRING_CONFIRM, &max_json),
+            Ok(max_confirm.clone())
+        );
+
+        // Exact 10,240-byte content limit accepts 10,240 and rejects 10,241.
+        let at_limit = format!("{max_json}{}", " ".repeat(10_240 - max_json.len()));
+        assert_eq!(at_limit.len(), 10_240);
+        assert_eq!(
+            PairingMessage::from_content(KIND_PAIRING_CONFIRM, &at_limit),
+            Ok(max_confirm)
+        );
+        let over_limit = format!("{at_limit} ");
+        assert_eq!(over_limit.len(), 10_241);
+        assert_eq!(
+            PairingMessage::from_content(KIND_PAIRING_CONFIRM, &over_limit),
+            Err(PairingMessageError::TooLarge)
+        );
+
+        // 4,097-byte key hex fits within 10,240 bytes yet is rejected as Malformed.
+        let oversized_key_json = confirm_json(
+            "existing_device",
+            Some(&format!(r#""{}""#, hex_of(9, 16))),
+            Some(&format!(r#""{}""#, hex_of(7, 4097))),
+        );
+        assert!(oversized_key_json.len() <= 10_240);
+        assert_eq!(
+            PairingMessage::from_content(KIND_PAIRING_CONFIRM, &oversized_key_json),
+            Err(PairingMessageError::Malformed)
+        );
     }
 }

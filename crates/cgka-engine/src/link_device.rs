@@ -535,9 +535,14 @@ fn validate_unlink_roster_update(
                     .into(),
             ));
         }
-        if removed_leaf
-            .is_some_and(|leaf| !crate::device_tag::committed_or_founded(leaf, &roster, slot))
-        {
+        if removed_leaf.is_some_and(|leaf| {
+            !crate::device_tag::committed_or_founded(
+                leaf,
+                &roster,
+                slot,
+                mls_group.ciphersuite().signature_algorithm(),
+            )
+        }) {
             return Err(EngineError::Other(
                 "invalid unlink roster update: the removed leaf is still its link's KeyPackage \
                  leaf, so the slot is not recorded as removed"

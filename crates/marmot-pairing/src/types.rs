@@ -9,10 +9,10 @@ pub const KEY_PACKAGE_REF_MAX_LEN: usize = 64;
 /// Largest MLS group id a confirmation can name, in bytes.
 pub const GROUP_ID_MAX_LEN: usize = 255;
 
-/// Largest MLS signature public key a confirmation can name, in bytes: the
-/// longest MLS signature scheme's, P-521's uncompressed point. With the
-/// longest group id it keeps a confirmation under the content limit.
-pub const SIGNATURE_KEY_MAX_LEN: usize = 133;
+/// Largest MLS signature public key a confirmation can name, in bytes: covers
+/// classical keys and post-quantum schemes such as ML-DSA-44/65/87 while
+/// keeping a full confirmation within [`crate::MAX_CONTENT_LEN`].
+pub const SIGNATURE_KEY_MAX_LEN: usize = 4096;
 
 macro_rules! fixed_id {
     ($(#[$meta:meta])* $name:ident) => {
@@ -100,8 +100,8 @@ impl fmt::Debug for KeyPackageRef {
 }
 
 /// An MLS signature public key, as a leaf node's `signature_key`: opaque
-/// bytes, 1 to [`SIGNATURE_KEY_MAX_LEN`]. Marmot's ciphersuite makes it a
-/// 32-byte Ed25519 key.
+/// bytes, 1 to [`SIGNATURE_KEY_MAX_LEN`]. Covers both classical Ed25519 keys
+/// and post-quantum MLS leaf signature keys (ML-DSA-44/65/87).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SignatureKey(Vec<u8>);
 

@@ -387,7 +387,10 @@ fn is_one_welcome(mut bytes: &[u8]) -> bool {
 /// Validate a KeyPackage a sibling handed over, as decoded: a current-profile
 /// KeyPackage of `account`, single-use, unexpired at `now`, whose leaf
 /// carries a device tag that reads as `from`'s in `roster`, the device
-/// group's current roster (mdk#2628 D33). The tag binds the KeyPackage to the
+/// group's current roster (mdk#2628 D33). Assumes the device group uses
+/// [`crate::DEFAULT_CIPHERSUITE`] (`0x0001`); prefer
+/// [`validate_received_private_key_package_for_ciphersuite`] when the device
+/// group's active ciphersuite is known. The tag binds the KeyPackage to the
 /// sibling that handed it over. It is the device group's rule for accepting
 /// a hand-off, not a validity rule: an untagged KeyPackage stays valid
 /// everywhere else.
@@ -398,13 +401,36 @@ pub fn validate_received_private_key_package(
     from: &DeviceSlotId,
     now: u64,
 ) -> Result<KeyPackageMetadata, EngineError> {
+    validate_received_private_key_package_for_ciphersuite(
+        key_package,
+        account,
+        roster,
+        from,
+        now,
+        crate::DEFAULT_CIPHERSUITE,
+    )
+}
+
+/// [`validate_received_private_key_package`] using `device_group_ciphersuite`
+/// as the signature scheme to verify the sender's `0x800f` device tag against
+/// `roster`.
+pub fn validate_received_private_key_package_for_ciphersuite(
+    key_package: &KeyPackage,
+    account: &MemberId,
+    roster: &DeviceRosterV1,
+    from: &DeviceSlotId,
+    now: u64,
+    device_group_ciphersuite: openmls_traits::types::Ciphersuite,
+) -> Result<KeyPackageMetadata, EngineError> {
     let refused =
         |reason: &str| EngineError::Other(format!("private KeyPackage refused: {reason}"));
     let (decoded, metadata) = decoded_key_package_metadata(key_package)?;
     if metadata.credential_identity_hex != hex::encode(account.as_slice()) {
         return Err(refused("another account"));
     }
-    if key_package_device_tag_claim(&decoded, roster)? != DeviceTagClaim::Device(*from) {
+    if key_package_device_tag_claim(&decoded, roster, device_group_ciphersuite)?
+        != DeviceTagClaim::Device(*from)
+    {
         return Err(refused("not tagged as the sender's"));
     }
     if metadata.last_resort {

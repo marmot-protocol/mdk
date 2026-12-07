@@ -529,12 +529,13 @@ impl<S: StorageProvider> Engine<S> {
                     "two KeyPackages name the same sibling",
                 );
             }
-            let metadata = match crate::private_key_packages::validate_received_private_key_package(
+            let metadata = match crate::private_key_packages::validate_received_private_key_package_for_ciphersuite(
                 &sibling.key_package,
                 self.identity.self_id(),
                 own.roster(),
                 &sibling.slot,
                 self.wall_clock.now().0,
+                own.tag_ciphersuite(),
             ) {
                 Ok(metadata) => metadata,
                 Err(error) => return refused(SiblingAddRefusal::KeyPackage, &error.to_string()),
@@ -563,8 +564,11 @@ impl<S: StorageProvider> Engine<S> {
                         .public_group()
                         .leaf(member.index)
                         .is_some_and(|leaf| {
-                            crate::device_tag::device_tag_claim(leaf, own.roster())
-                                == cgka_traits::app_components::DeviceTagClaim::Device(sibling.slot)
+                            crate::device_tag::device_tag_claim_for_ciphersuite(
+                                leaf,
+                                own.roster(),
+                                own.tag_ciphersuite(),
+                            ) == cgka_traits::app_components::DeviceTagClaim::Device(sibling.slot)
                         })
             });
             if present {

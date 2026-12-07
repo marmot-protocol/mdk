@@ -286,19 +286,21 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("device_group_exists"));
         }
         let account = self.app.account_home().account(&self.state.label)?;
-        let sibling = self
+        let fetched = self
             .app
             .fetch_validated_account_key_packages(
                 &self.state.label,
                 Vec::new(),
                 "create_device_group",
             )
-            .await?
-            .into_iter()
-            .find(|fetched| {
-                fetched.key_package_event_id == link.key_package_event_id_hex
-                    && fetched.key_package_ref_hex == link.key_package_ref_hex
+            .await?;
+        let sibling = fetched
+            .iter()
+            .find(|candidate| {
+                candidate.key_package_event_id == link.key_package_event_id_hex
+                    && candidate.key_package_ref_hex == link.key_package_ref_hex
             })
+            .cloned()
             .ok_or(AppError::DeviceGroupRefused("key_package_not_published"))?;
         // The founding exception: this account's own device, through exactly
         // the confirmed KeyPackage. Directory validation already bound the
@@ -311,14 +313,36 @@ impl AppClient {
         {
             return Err(AppError::DeviceGroupRefused("key_package_not_confirmed"));
         }
+        let target_ciphersuite = metadata.ciphersuite;
+        if !self
+            .runtime
+            .supported_ciphersuite_ids()
+            .contains(&target_ciphersuite)
+        {
+            return Err(AppError::DeviceGroupRefused("unsupported_ciphersuite"));
+        }
+        let own_tag_signature_key = self
+            .runtime
+            .own_signature_key_for_ciphersuite(target_ciphersuite)
+            .map_err(|_| AppError::DeviceGroupRefused("unsupported_ciphersuite"))?;
+        let sibling_slot =
+            resolve_canonical_roster_slot(&account.account_id_hex, &sibling, &metadata, &fetched)
+                .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
         let own_lifecycle = self
             .app
             .account_storage(&self.state.label)?
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
         let own_slot = device_slot(&own_lifecycle.stable_slot_id)?;
-        let sibling_slot = device_slot(&sibling.key_package_id)?;
-        if own_slot == sibling_slot {
+        let published_sibling_slot = device_slot(&sibling.key_package_id)?;
+        if own_slot == sibling_slot
+            || (target_ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
+                && published_sibling_slot
+                    == cgka_traits::app_components::derive_suite_slot(
+                        &own_slot,
+                        target_ciphersuite,
+                    ))
+        {
             return Err(AppError::DeviceGroupRefused("key_package_not_confirmed"));
         }
 
@@ -351,8 +375,10 @@ impl AppClient {
                     keep_while_inactive: false,
                 },
                 announced_key_package: own_lifecycle.current_key_package_ref,
-                tag_signature_key: Some(self.runtime.own_signature_key()),
-                history_key: self.runtime.history_public_key().ok(),
+                tag_signature_key: Some(own_tag_signature_key),
+                history_key: (target_ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                    .then(|| self.runtime.history_public_key().ok())
+                    .flatten(),
                 ..DeviceEntryV1::default()
             },
         );
@@ -423,9 +449,10 @@ impl AppClient {
         );
         let prepared = match self
             .runtime
-            .prepare_create_group_with_chosen_id_and_audit_context(
+            .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
                 request,
                 link.device_group_id.clone(),
+                target_ciphersuite,
                 Some(roster_update),
                 Timestamp(wait_ends),
                 audit_context.clone(),
@@ -1468,6 +1495,51 @@ fn requires_roster(group: &Group) -> bool {
         .required_capabilities
         .app_components
         .contains(DEVICE_ROSTER_COMPONENT_ID)
+}
+
+/// Resolve a fetched KeyPackage publication to the canonical device roster slot
+/// (`0x0001` primary slot). For `0x0001` KeyPackages, the publication's `d` tag
+/// is the slot directly. For non-`0x0001` KeyPackages published under a derived
+/// secondary suite slot `d_s`, find the unique valid `0x0001` primary
+/// KeyPackage of the same account whose `derive_suite_slot(d_primary, cs) == d_s`
+/// and whose `LeafNode.capabilities.ciphersuites` advertises `cs`.
+pub(crate) fn resolve_canonical_roster_slot(
+    account_id_hex: &str,
+    target: &nostr_directory::FetchedKeyPackage,
+    target_metadata: &marmot_session::KeyPackageMetadata,
+    all_fetched: &[nostr_directory::FetchedKeyPackage],
+) -> Option<DeviceSlotId> {
+    let published_slot = device_slot(&target.key_package_id).ok()?;
+    if target_metadata.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        return Some(published_slot);
+    }
+    let target_cs = target_metadata.ciphersuite;
+    let mut matched_slot: Option<DeviceSlotId> = None;
+    for candidate in all_fetched {
+        let Ok(candidate_slot) = device_slot(&candidate.key_package_id) else {
+            continue;
+        };
+        if cgka_traits::app_components::derive_suite_slot(&candidate_slot, target_cs)
+            != published_slot
+        {
+            continue;
+        }
+        let Ok(candidate_meta) = marmot_session::key_package_metadata(&candidate.key_package)
+        else {
+            continue;
+        };
+        if candidate_meta.credential_identity_hex == account_id_hex
+            && candidate_meta.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID
+            && candidate_meta.advertised_ciphersuites.contains(&target_cs)
+        {
+            match matched_slot {
+                Some(prev) if prev != candidate_slot => return None,
+                Some(_) => {}
+                None => matched_slot = Some(candidate_slot),
+            }
+        }
+    }
+    matched_slot
 }
 
 /// A KeyPackage slot as the roster keys it: 32 bytes, the Nostr `d`.

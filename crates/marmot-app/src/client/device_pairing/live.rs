@@ -293,6 +293,7 @@ enum LinkVerdict {
 
 struct FoundKeyPackage {
     slot: DeviceSlotId,
+    canonical_slot: Option<DeviceSlotId>,
     /// The KeyPackage's `d` as published, which a sign-in rejection names.
     published_slot: String,
     key_package: KeyPackage,
@@ -1024,6 +1025,18 @@ impl AppClient {
                 return;
             }
         };
+        let account_id_hex = match self.app.account_home().account(&self.state.label) {
+            Ok(account) => account.account_id_hex,
+            Err(error) => {
+                tracing::debug!(
+                    target: TARGET,
+                    method = "find_requested_key_packages",
+                    error_kind = AppError::from(error).privacy_safe_kind(),
+                    "could not read this account's id"
+                );
+                return;
+            }
+        };
         let mut missing = false;
         for prompt in &mut self.device_pairing.prompts {
             if !matches!(prompt.stage, Stage::Checking) || prompt.found.is_some() {
@@ -1033,15 +1046,27 @@ impl AppClient {
             let ref_hex = hex::encode(prompt.key_package_ref.as_slice());
             prompt.found = fetched
                 .iter()
-                .find(|fetched| {
-                    fetched.key_package_event_id == event_id_hex
-                        && fetched.key_package_ref_hex == ref_hex
+                .find(|candidate| {
+                    candidate.key_package_event_id == event_id_hex
+                        && candidate.key_package_ref_hex == ref_hex
                 })
-                .and_then(|fetched| {
+                .and_then(|matched| {
+                    let published_slot_id = device_slot(&matched.key_package_id).ok()?;
+                    let canonical_slot = marmot_session::key_package_metadata(&matched.key_package)
+                        .ok()
+                        .and_then(|meta| {
+                            crate::client::device_group::resolve_canonical_roster_slot(
+                                &account_id_hex,
+                                matched,
+                                &meta,
+                                &fetched,
+                            )
+                        });
                     Some(FoundKeyPackage {
-                        slot: device_slot(&fetched.key_package_id).ok()?,
-                        published_slot: fetched.key_package_id.clone(),
-                        key_package: fetched.key_package.clone(),
+                        slot: canonical_slot.unwrap_or(published_slot_id),
+                        canonical_slot,
+                        published_slot: matched.key_package_id.clone(),
+                        key_package: matched.key_package.clone(),
                     })
                 });
             missing |= prompt.found.is_none();
@@ -1079,6 +1104,11 @@ impl AppClient {
             .account(&self.state.label)?
             .account_id_hex;
         let device_group = self.trusted_device_roster()?;
+        let existing_group_ciphersuite = match &device_group {
+            Some((group_id, _)) => Some(self.runtime.group_ciphersuite_id(group_id)?),
+            None => None,
+        };
+        let supported_ciphersuites = self.runtime.supported_ciphersuite_ids();
         let required = match &device_group {
             Some((group_id, _)) => self
                 .stored_group(group_id)?
@@ -1105,7 +1135,15 @@ impl AppClient {
         };
         let metadata = marmot_session::key_package_metadata(&found.key_package)
             .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?;
-        if metadata.credential_identity_hex != account_id_hex || found.slot == own_slot {
+        let is_own_slot = found.slot == own_slot
+            || (metadata.ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
+                && device_slot(&found.published_slot).is_ok_and(|raw| {
+                    raw == cgka_traits::app_components::derive_suite_slot(
+                        &own_slot,
+                        metadata.ciphersuite,
+                    )
+                }));
+        if metadata.credential_identity_hex != account_id_hex || is_own_slot {
             // Not a sign-in this device could link: drop it unanswered.
             self.device_pairing
                 .prompts
@@ -1129,7 +1167,17 @@ impl AppClient {
             // This device rejected the slot itself, or the roster rejects it.
             Some(Stage::Rejected)
         } else {
-            let missing = missing_capabilities(&required, &metadata);
+            let mut missing: Vec<String> = missing_ciphersuite(
+                existing_group_ciphersuite,
+                &supported_ciphersuites,
+                metadata.ciphersuite,
+            )
+            .into_iter()
+            .collect();
+            missing.extend(missing_capabilities(&required, &metadata));
+            if missing.is_empty() && found.canonical_slot.is_none() {
+                missing.push("primary_key_package_slot".to_string());
+            }
             if !missing.is_empty() {
                 Some(Stage::CannotLink(missing))
             } else if roster
@@ -1205,7 +1253,7 @@ impl AppClient {
         if choices.label.trim().is_empty() || choices.label.len() > DEVICE_ROSTER_TEXT_MAX_LEN {
             return Err(AppError::DeviceGroupRefused("label_invalid"));
         }
-        let (session_id, slot, published_slot) = self
+        let (session_id, canonical_slot, published_slot, key_package) = self
             .device_pairing
             .prompts
             .iter()
@@ -1213,9 +1261,15 @@ impl AppClient {
             .filter(|prompt| matches!(prompt.stage, Stage::Answered))
             .and_then(|prompt| {
                 let found = prompt.found.as_ref()?;
-                Some((prompt.session_id, found.slot, found.published_slot.clone()))
+                Some((
+                    prompt.session_id,
+                    found.canonical_slot,
+                    found.published_slot.clone(),
+                    found.key_package.clone(),
+                ))
             })
             .ok_or(AppError::DeviceGroupRefused("unknown_prompt"))?;
+        let slot = canonical_slot.ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
         let device_group = self.trusted_device_roster()?;
         let roster = device_group.as_ref().map(|(_, roster)| roster);
         if roster.is_some_and(|roster| roster.devices.contains_key(&slot)) {
@@ -1245,6 +1299,18 @@ impl AppClient {
         if roster.is_some_and(|roster| roster.devices.len() >= MAX_LEAVES_PER_ACCOUNT) {
             return Err(AppError::DeviceGroupRefused("too_many_devices"));
         }
+        let metadata = marmot_session::key_package_metadata(&key_package)
+            .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?;
+        let existing_group_ciphersuite = match &device_group {
+            Some((group_id, _)) => Some(self.runtime.group_ciphersuite_id(group_id)?),
+            None => None,
+        };
+        let target_ciphersuite = resolve_link_ciphersuite(
+            existing_group_ciphersuite,
+            &self.runtime.supported_ciphersuite_ids(),
+            metadata.ciphersuite,
+        )
+        .ok_or(AppError::DeviceGroupRefused("unsupported_ciphersuite"))?;
         let device_group_id = device_group
             .map(|(group_id, _)| group_id)
             .unwrap_or_else(|| {
@@ -1255,8 +1321,12 @@ impl AppClient {
         // This device's leaf key in the device group: its MLS signer never
         // rotates, so a first link names the key it will create the group
         // with (D28, D33).
-        let signature_key = SignatureKey::new(self.runtime.own_signature_key())
-            .ok_or(AppError::DeviceGroupRefused("signature_key_invalid"))?;
+        let signature_key = SignatureKey::new(
+            self.runtime
+                .own_signature_key_for_ciphersuite(target_ciphersuite)
+                .map_err(|_| AppError::DeviceGroupRefused("signature_key_invalid"))?,
+        )
+        .ok_or(AppError::DeviceGroupRefused("signature_key_invalid"))?;
         let existing = self
             .device_pairing
             .existing
@@ -1340,8 +1410,10 @@ impl AppClient {
         let (Stage::Linking(choices), Some(found)) = (&prompt.stage, prompt.found.as_ref()) else {
             return;
         };
+        let Some(slot) = found.canonical_slot else {
+            return;
+        };
         let choices = choices.clone();
-        let slot = found.slot;
         let key_package = found.key_package.clone();
         // Past the new device's Welcome wait, a link would add a device that
         // no longer waits for it.
@@ -2566,6 +2638,43 @@ fn missing_capabilities(
         .collect()
 }
 
+/// Which MLS ciphersuite a link uses when joining an existing device group or
+/// founding a new one matching the confirmed KeyPackage.
+fn resolve_link_ciphersuite(
+    existing_group_ciphersuite: Option<u16>,
+    supported_ciphersuites: &[u16],
+    key_package_ciphersuite: u16,
+) -> Option<u16> {
+    match existing_group_ciphersuite {
+        Some(group_ciphersuite) => (key_package_ciphersuite == group_ciphersuite
+            && supported_ciphersuites.contains(&group_ciphersuite))
+        .then_some(group_ciphersuite),
+        None => supported_ciphersuites
+            .contains(&key_package_ciphersuite)
+            .then_some(key_package_ciphersuite),
+    }
+}
+
+/// If the confirmed KeyPackage's ciphersuite cannot be linked, return the
+/// required `mls_ciphersuite:0x....` capability label.
+fn missing_ciphersuite(
+    existing_group_ciphersuite: Option<u16>,
+    supported_ciphersuites: &[u16],
+    key_package_ciphersuite: u16,
+) -> Option<String> {
+    if resolve_link_ciphersuite(
+        existing_group_ciphersuite,
+        supported_ciphersuites,
+        key_package_ciphersuite,
+    )
+    .is_some()
+    {
+        return None;
+    }
+    let needed = existing_group_ciphersuite.unwrap_or(key_package_ciphersuite);
+    Some(format!("mls_ciphersuite:{needed:#06x}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2638,5 +2747,62 @@ mod tests {
             verdict(&DeviceRosterV1::default(), true, 1_000),
             LinkVerdict::Lost
         );
+    }
+
+    #[test]
+    fn missing_ciphersuite_and_resolve_link_ciphersuite_match_device_group_or_supported_suites() {
+        const CLASSICAL: u16 = cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        const PQ: u16 = 0x0020;
+
+        assert_eq!(missing_ciphersuite(None, &[CLASSICAL], CLASSICAL), None);
+        assert_eq!(
+            resolve_link_ciphersuite(None, &[CLASSICAL], CLASSICAL),
+            Some(CLASSICAL)
+        );
+        assert_eq!(
+            missing_ciphersuite(None, &[CLASSICAL], PQ),
+            Some("mls_ciphersuite:0x0020".to_string())
+        );
+        assert_eq!(resolve_link_ciphersuite(None, &[CLASSICAL], PQ), None);
+
+        assert_eq!(missing_ciphersuite(None, &[CLASSICAL, PQ], PQ), None);
+        assert_eq!(
+            resolve_link_ciphersuite(None, &[CLASSICAL, PQ], PQ),
+            Some(PQ)
+        );
+        assert_eq!(missing_ciphersuite(None, &[CLASSICAL, PQ], CLASSICAL), None);
+        assert_eq!(
+            resolve_link_ciphersuite(None, &[CLASSICAL, PQ], CLASSICAL),
+            Some(CLASSICAL)
+        );
+
+        assert_eq!(
+            missing_ciphersuite(Some(CLASSICAL), &[CLASSICAL, PQ], PQ),
+            Some("mls_ciphersuite:0x0001".to_string())
+        );
+        assert_eq!(
+            resolve_link_ciphersuite(Some(CLASSICAL), &[CLASSICAL, PQ], PQ),
+            None
+        );
+
+        assert_eq!(missing_ciphersuite(Some(PQ), &[CLASSICAL, PQ], PQ), None);
+        assert_eq!(
+            resolve_link_ciphersuite(Some(PQ), &[CLASSICAL, PQ], PQ),
+            Some(PQ)
+        );
+        assert_eq!(
+            missing_ciphersuite(Some(PQ), &[CLASSICAL, PQ], CLASSICAL),
+            Some("mls_ciphersuite:0x0020".to_string())
+        );
+        assert_eq!(
+            resolve_link_ciphersuite(Some(PQ), &[CLASSICAL, PQ], CLASSICAL),
+            None
+        );
+
+        assert_eq!(
+            missing_ciphersuite(Some(PQ), &[CLASSICAL], PQ),
+            Some("mls_ciphersuite:0x0020".to_string())
+        );
+        assert_eq!(resolve_link_ciphersuite(Some(PQ), &[CLASSICAL], PQ), None);
     }
 }

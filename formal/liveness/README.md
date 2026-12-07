@@ -73,11 +73,12 @@ reconciliation, epoch-gap visits, retained-send wakes, and Welcome retries on op
 
 All restart-rehydration and recovery-availability claims in `ConvergenceLifecycle.tla`, `DeviceLinking.tla`,
 `OutboundFanout.tla`, and `InboundRecovery.tla` further assume that the reopened `Engine` continues to include each
-stored group's MLS ciphersuite in `supported_ciphersuites` (and retains an Ed25519 primary suite for
-`device-roster-v1` / `device-tag-v1` device groups until `#3975`). Opening storage with a group's ciphersuite
-unconfigured intentionally quarantines that group at hydration (`GroupHydrationQuarantineReason::UnsupportedCiphersuite` in
+stored group's MLS ciphersuite (including the trusted device group's ciphersuite, whether Ed25519 or PQ) in
+`supported_ciphersuites`. Opening storage with a stored group's ciphersuite unconfigured intentionally quarantines that
+group at hydration (`GroupHydrationQuarantineReason::UnsupportedCiphersuite` in
 `crates/cgka-engine/src/engine.rs::hydrate_one_stored_group`, after indexing its `transport_group_id` route per
-`mdk#364`) until reopened with that suite enabled.
+`mdk#364`) until reopened with that suite enabled; when the trusted device group itself is quarantined or otherwise
+not live, device-tag reads in other chats fail closed as `Unclaimed` until the device group is live again.
 
 App-layer durable batched invite plans ([`crates/marmot-app/src/client/invite_plans.rs`](../../crates/marmot-app/src/client/invite_plans.rs))
 sit strictly above the engine/session layer modeled in `ConvergenceLifecycle.tla`: each batch submits at most one

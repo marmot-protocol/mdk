@@ -84,7 +84,7 @@ use marmot_session::{
     KeyPackageMetadata, KeyPackageRequirements, MAX_HAND_OFF_KEY_PACKAGES,
     MAX_PRIVATE_KEY_PACKAGE_WANT, PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET,
     PrivateKeyPackageHandOff, PrivateKeyPackageRequest, SiblingWelcome, private_key_package_stock,
-    validate_received_private_key_package,
+    validate_received_private_key_package_for_ciphersuite,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use storage_sqlite::{PrivateKeyPackageNeed, ReceivedPrivateKeyPackage, StashedSiblingWelcome};
@@ -283,18 +283,20 @@ impl AppClient {
         self.ensure_sent_by(&exchange.group_id, &exchange.roster, sender, &hand_off.from)?;
         let account = self.app.account_home().account(&self.state.label)?;
         let account = MemberId::new(hex::decode(&account.account_id_hex)?);
+        let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
         let now = unix_now_seconds();
         let issuer_slot_hex = hex::encode(hand_off.from);
         let received = hand_off
             .key_packages
             .iter()
             .map(|key_package| {
-                let metadata = validate_received_private_key_package(
+                let metadata = validate_received_private_key_package_for_ciphersuite(
                     key_package,
                     &account,
                     &exchange.roster,
                     &hand_off.from,
                     now,
+                    device_group_ciphersuite,
                 )
                 .map_err(|_| AppError::DeviceGroupRefused("private_key_package_refused"))?;
                 Ok(ReceivedPrivateKeyPackage {
@@ -856,6 +858,7 @@ impl AppClient {
         if !fresh {
             let account = self.app.account_home().account(&self.state.label)?;
             let account = MemberId::new(hex::decode(account.account_id_hex)?);
+            let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
             let records = self
                 .app
                 .account_storage(&self.state.label)?
@@ -871,12 +874,13 @@ impl AppClient {
             };
             for record in records {
                 let package = Self::received_private_key_package(&record);
-                let Ok(metadata) = validate_received_private_key_package(
+                let Ok(metadata) = validate_received_private_key_package_for_ciphersuite(
                     &package,
                     &account,
                     &exchange.roster,
                     issuer,
                     now,
+                    device_group_ciphersuite,
                 ) else {
                     continue;
                 };

@@ -89,6 +89,7 @@ impl MembershipSnapshot {
 pub(crate) struct SiblingSelfRemovalContext {
     account: MemberId,
     roster: cgka_traits::app_components::DeviceRosterV1,
+    signature_scheme: openmls_traits::types::SignatureScheme,
 }
 
 impl SiblingSelfRemovalContext {
@@ -125,7 +126,11 @@ impl SiblingSelfRemovalContext {
         {
             return None;
         }
-        match crate::device_tag::device_tag_claim(leaf, &self.roster) {
+        match crate::device_tag::device_tag_claim_for_scheme(
+            leaf,
+            &self.roster,
+            self.signature_scheme,
+        ) {
             DeviceTagClaim::Device(slot) => Some(slot),
             _ => None,
         }
@@ -176,11 +181,13 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(None);
         }
+        let signature_scheme = device_group.ciphersuite().signature_algorithm();
         Ok(
             crate::app_components::device_roster_of_group(&device_group).map(|roster| {
                 SiblingSelfRemovalContext {
                     account: self.identity.self_id().clone(),
                     roster,
+                    signature_scheme,
                 }
             }),
         )

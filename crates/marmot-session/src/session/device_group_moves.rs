@@ -35,14 +35,20 @@ impl AccountDeviceSession {
         }
         self.storage
             .with_transaction(|store| -> SessionResult<bool> {
+                let original_suite = self.engine.group_ciphersuite(&original_id)?;
+                let own_key = self
+                    .engine
+                    .own_signature_key_for_ciphersuite(original_suite)?;
                 let roster = self
                     .engine
                     .app_component(&original_id, DEVICE_ROSTER_COMPONENT_ID)?
                     .and_then(|bytes| decode_device_roster_v1(&bytes).ok())
                     .ok_or_else(|| EngineError::Other("move original roster unavailable".into()))?;
-                if !roster.devices.get(&own_slot).is_some_and(|entry| {
-                    entry.tag_signature_key.as_ref() == Some(&self.engine.own_signature_key())
-                }) {
+                if !roster
+                    .devices
+                    .get(&own_slot)
+                    .is_some_and(|entry| entry.tag_signature_key.as_ref() == Some(&own_key))
+                {
                     return Err(EngineError::Other(
                         "move original does not authenticate this device".into(),
                     )
@@ -96,6 +102,8 @@ impl AccountDeviceSession {
                 if record.is_terminal() || record.unrecoverable {
                     return Ok(false);
                 }
+                let dest_suite = self.engine.group_ciphersuite(destination)?;
+                let own_key = self.engine.own_signature_key_for_ciphersuite(dest_suite)?;
                 let roster = self
                     .engine
                     .app_component(destination, DEVICE_ROSTER_COMPONENT_ID)?
@@ -103,13 +111,16 @@ impl AccountDeviceSession {
                     .ok_or_else(|| {
                         EngineError::Other("move destination roster unavailable".into())
                     })?;
-                if !roster.devices.get(&movement.own_slot).is_some_and(|entry| {
-                    entry.tag_signature_key.as_ref() == Some(&self.engine.own_signature_key())
-                }) || !self.engine.own_device_tag_commit_landed(
-                    destination,
-                    &roster,
-                    &movement.own_slot,
-                )? {
+                if !roster
+                    .devices
+                    .get(&movement.own_slot)
+                    .is_some_and(|entry| entry.tag_signature_key.as_ref() == Some(&own_key))
+                    || !self.engine.own_device_tag_commit_landed(
+                        destination,
+                        &roster,
+                        &movement.own_slot,
+                    )?
+                {
                     return Ok(false);
                 }
                 let original = self

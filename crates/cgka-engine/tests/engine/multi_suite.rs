@@ -488,25 +488,32 @@ mod pq {
 
     use cgka_engine::Engine;
     use cgka_engine::canonicalization::ConvergenceStatus;
-    use cgka_engine::device_tag::{DeviceTagClaim, device_tag_claim};
+    use cgka_engine::device_tag::{
+        DeviceTagClaim, device_tag_claim, device_tag_claim_for_ciphersuite,
+    };
+    use cgka_engine::private_key_packages::{
+        validate_received_private_key_package,
+        validate_received_private_key_package_for_ciphersuite,
+    };
     use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
     use cgka_traits::app_components::{
         ACCOUNT_DEVICES_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, AppComponentData,
         DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, DeviceEntryV1,
         DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId,
-        decode_components_list, default_group_components, encode_device_roster_update_v1,
-        encode_device_roster_v1,
+        NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, decode_components_list,
+        default_group_components, encode_device_roster_update_v1, encode_device_roster_v1,
+        encode_nostr_routing_v1,
     };
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::engine::{
         CgkaEngine as _, CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason,
-        KeyPackage, SendIntent, SendResult,
+        KeyPackage, SendIntent, SendResult, SiblingKeyPackage,
     };
     use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
     use cgka_traits::maintenance::{
         KeyPackageLifecycleState, MaintenancePhase, SystemWallClock, WallClock,
     };
-    use cgka_traits::storage::{DeviceGroupWelcomeExpectation, StorageProvider as _};
+    use cgka_traits::storage::{DeviceGroupWelcomeExpectation, RosterTagKey, StorageProvider as _};
     use cgka_traits::types::GroupId;
     use openmls::group::MlsGroup;
     use openmls::prelude::{
@@ -1589,9 +1596,8 @@ mod pq {
             Some(DeviceTagClaim::Device(slot))
         );
 
-        // A PQ device group (`device-roster-v1` requires 1..=255B keys, before `#3975`
-        // lands `device-tag-v2`) stays cleanly untagged rather than failing Ed25519
-        // signing.
+        // A PQ device group whose roster entry carries `tag_signature_key: None`
+        // stays cleanly untagged rather than failing signing or claiming a slot.
         let mut lifecycle_pq = KeyPackageLifecycleState::slot_only(hex::encode(slot));
         let _ = alice
             .stage_key_package_replacement_for_ciphersuite(
@@ -2691,5 +2697,386 @@ mod pq {
             remaining_bundle.is_none(),
             "expired disabled 0x0020 bundle must be deleted"
         );
+    }
+
+    #[test]
+    fn pq_device_group_tags_classical_and_pq_chat_groups_and_private_kps() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone_db = dir.path().join("phone-pq-dg.sqlite");
+        let laptop_db = dir.path().join("laptop-pq-dg.sqlite");
+        let suites = [DEFAULT_CIPHERSUITE, PQ_SUITE];
+        let components = [
+            NOSTR_ROUTING_COMPONENT_ID,
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+        ];
+
+        let (mut phone, phone_storage, _) = open_multi_suite_on_path_with_components(
+            &phone_db,
+            b"pq-dg-acct",
+            &suites,
+            &components,
+        );
+        let (mut laptop, laptop_storage, _) = open_multi_suite_on_path_with_components(
+            &laptop_db,
+            b"pq-dg-acct",
+            &suites,
+            &components,
+        );
+
+        // Populate ONLY canonical `0x0001` KeyPackage lifecycles to verify
+        // `own_device_slot` resolves `d_primary` even under a `0x0020` device group.
+        let phone_slot: DeviceSlotId = [0x11; 32];
+        let laptop_slot: DeviceSlotId = [0x22; 32];
+        for (engine, slot) in [(&mut phone, phone_slot), (&mut laptop, laptop_slot)] {
+            let mut lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(slot));
+            let _ = engine
+                .stage_key_package_replacement_for_ciphersuite(
+                    &mut lifecycle,
+                    SystemWallClock.now(),
+                    3600,
+                    Vec::new(),
+                    DEFAULT_CIPHERSUITE,
+                )
+                .unwrap();
+            lifecycle.phase = MaintenancePhase::Complete;
+            engine
+                .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle, DEFAULT_CIPHERSUITE)
+                .unwrap();
+        }
+
+        let phone_pq_sig_key = phone.own_signature_key_for_ciphersuite(PQ_SUITE).unwrap();
+        let laptop_pq_sig_key = laptop.own_signature_key_for_ciphersuite(PQ_SUITE).unwrap();
+        assert!(phone_pq_sig_key.len() > 255);
+        assert!(laptop_pq_sig_key.len() > 255);
+
+        let laptop_dg_kp = laptop.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
+        let laptop_dg_kp_ref = key_package_ref_of(&laptop_dg_kp).as_slice().to_vec();
+
+        let mut devices = std::collections::BTreeMap::new();
+        devices.insert(
+            phone_slot,
+            DeviceEntryV1 {
+                label: "Phone PQ".into(),
+                linked_at: 1,
+                tag_signature_key: Some(phone_pq_sig_key.clone()),
+                ..DeviceEntryV1::default()
+            },
+        );
+        let mut roster = DeviceRosterV1 {
+            leaf_tag_key: [0x91; 32].into(),
+            devices,
+            ..DeviceRosterV1::default()
+        };
+        let laptop_entry = DeviceEntryV1 {
+            label: "Laptop PQ".into(),
+            linked_at: 1,
+            linked_by: Some(phone_slot),
+            announced_key_package: Some(laptop_dg_kp_ref.clone()),
+            tag_signature_key: Some(laptop_pq_sig_key.clone()),
+            ..DeviceEntryV1::default()
+        };
+        let add_laptop_update = encode_device_roster_update_v1(
+            &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+                laptop_slot,
+                laptop_entry.clone(),
+            )])
+            .unwrap(),
+        )
+        .unwrap();
+
+        let chosen_dg_id = GroupId::new(vec![0xd9; 16]);
+        let (device_gid, create_result) = phone
+            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                CreateGroupRequest {
+                    name: String::new(),
+                    description: String::new(),
+                    members: vec![laptop_dg_kp],
+                    required_features: vec![],
+                    app_components: vec![
+                        AppComponentData {
+                            component_id: NOSTR_ROUTING_COMPONENT_ID,
+                            data: encode_nostr_routing_v1(&NostrRoutingV1 {
+                                nostr_group_id: [0x77; 32],
+                                relays: vec!["wss://relay.example".into()],
+                            })
+                            .unwrap(),
+                        },
+                        AppComponentData {
+                            component_id: DEVICE_ROSTER_COMPONENT_ID,
+                            data: encode_device_roster_v1(&roster).unwrap(),
+                        },
+                    ],
+                    initial_admins: vec![],
+                },
+                chosen_dg_id.clone(),
+                PQ_SUITE,
+                Some(add_laptop_update),
+                Timestamp(u64::MAX),
+                None,
+            )
+            .unwrap();
+        assert_eq!(device_gid, chosen_dg_id);
+        assert_eq!(phone.group_ciphersuite(&device_gid).unwrap(), PQ_SUITE);
+
+        roster.devices.insert(laptop_slot, laptop_entry);
+        let founder_made = phone.made_device_links(&device_gid, &roster).unwrap();
+        assert!(founder_made.contains(&phone_slot));
+        assert!(!founder_made.contains(&laptop_slot));
+
+        let SendResult::FoundingGroupCreated { welcomes } = create_result else {
+            panic!("expected FoundingGroupCreated");
+        };
+        laptop
+            .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
+                group_id: device_gid.clone(),
+                sender_signature_key: phone_pq_sig_key.clone(),
+                key_package_ref: laptop_dg_kp_ref,
+                expires_at: u64::MAX,
+            })
+            .unwrap();
+        let sealed_welcomes = seal_and_bind(&mut phone, &welcomes);
+        assert_eq!(
+            join_raw(&mut laptop, sealed_welcomes[0].clone()).unwrap(),
+            device_gid
+        );
+        assert_eq!(laptop.group_ciphersuite(&device_gid).unwrap(), PQ_SUITE);
+
+        phone
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+        laptop
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+
+        // Laptop's first SelfUpdate in the PQ device group tags its ML-DSA-44
+        // leaf and completes its link.
+        let SendResult::GroupEvolution {
+            msg: laptop_dg_update,
+            pending,
+            ..
+        } = laptop
+            .send(SendIntent::SelfUpdate {
+                group_id: device_gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from laptop SelfUpdate");
+        };
+        laptop.confirm_published(pending).unwrap();
+        deliver_and_settle_commit(&mut phone, &device_gid, laptop_dg_update);
+
+        let both_made = phone.made_device_links(&device_gid, &roster).unwrap();
+        assert!(both_made.contains(&phone_slot));
+        assert!(both_made.contains(&laptop_slot));
+
+        let laptop_dg_leaf = load_mls_group(&laptop_storage, &device_gid)
+            .own_leaf_node()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            device_tag_claim(&laptop_dg_leaf, &roster),
+            DeviceTagClaim::Unclaimed,
+            "default 0x0001 verifier must reject PQ device-group tag"
+        );
+        assert_eq!(
+            device_tag_claim_for_ciphersuite(&laptop_dg_leaf, &roster, PQ_SUITE),
+            DeviceTagClaim::Device(laptop_slot)
+        );
+        assert_eq!(
+            phone
+                .member_device_tag_claim(
+                    &device_gid,
+                    phone.epoch(&device_gid).unwrap(),
+                    load_mls_group(&laptop_storage, &device_gid)
+                        .own_leaf_index()
+                        .u32(),
+                    &roster
+                )
+                .unwrap(),
+            Some(DeviceTagClaim::Device(laptop_slot))
+        );
+
+        let remembered = [
+            RosterTagKey {
+                slot: phone_slot,
+                tag_signature_key: phone_pq_sig_key.clone(),
+                held_as_removed: false,
+            },
+            RosterTagKey {
+                slot: laptop_slot,
+                tag_signature_key: laptop_pq_sig_key.clone(),
+                held_as_removed: false,
+            },
+        ];
+        let now = SystemWallClock.now().0;
+        let phone_account = phone.self_id();
+        let phone_routing = |route_byte: u8| AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: encode_nostr_routing_v1(&NostrRoutingV1 {
+                nostr_group_id: [route_byte; 32],
+                relays: vec!["wss://relay.example".into()],
+            })
+            .unwrap(),
+        };
+
+        // Under the PQ (0x0020) device group, both a classical (0x0001) chat
+        // and a PQ (0x0020) chat carry verifiable ML-DSA-44-signed device tags.
+        for (chat_idx, chat_suite) in [DEFAULT_CIPHERSUITE, PQ_SUITE].into_iter().enumerate() {
+            let before_issued = laptop.issued_private_key_packages().unwrap();
+            assert_eq!(
+                laptop
+                    .issue_private_key_packages_for_ciphersuite(
+                        &phone_slot,
+                        1,
+                        None,
+                        now,
+                        chat_suite
+                    )
+                    .unwrap(),
+                1
+            );
+            let issued_record = laptop
+                .issued_private_key_packages()
+                .unwrap()
+                .into_iter()
+                .find(|record| !before_issued.contains(record))
+                .expect("newly issued private key package");
+            let laptop_chat_kp = KeyPackage::new(issued_record.key_package)
+                .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
+            assert!(
+                validate_received_private_key_package(
+                    &laptop_chat_kp,
+                    &phone_account,
+                    &roster,
+                    &laptop_slot,
+                    now
+                )
+                .is_err(),
+                "default 0x0001 verifier must not accept PQ-device-group-tagged KeyPackage"
+            );
+            validate_received_private_key_package_for_ciphersuite(
+                &laptop_chat_kp,
+                &phone_account,
+                &roster,
+                &laptop_slot,
+                now,
+                PQ_SUITE,
+            )
+            .expect("explicit PQ device group verifier must accept tagged KeyPackage");
+
+            let (chat_gid, _) = phone
+                .create_group_with_ciphersuite(
+                    CreateGroupRequest {
+                        name: format!("Chat {chat_idx}"),
+                        description: String::new(),
+                        members: vec![],
+                        required_features: vec![],
+                        app_components: vec![phone_routing(0x50 + chat_idx as u8)],
+                        initial_admins: vec![],
+                    },
+                    chat_suite,
+                )
+                .unwrap();
+            let SendResult::GroupEvolution { pending, .. } = phone
+                .send(SendIntent::AddOwnAccountDevices {
+                    group_id: chat_gid.clone(),
+                    siblings: vec![SiblingKeyPackage {
+                        slot: laptop_slot,
+                        key_package: laptop_chat_kp,
+                    }],
+                    forwarded: Default::default(),
+                })
+                .unwrap()
+            else {
+                panic!("expected GroupEvolution on AddOwnAccountDevices");
+            };
+            phone.confirm_published(pending).unwrap();
+
+            let owed = phone.owed_sibling_welcomes(Timestamp(now)).unwrap();
+            let owed_for_chat = owed
+                .into_iter()
+                .find(|w| w.group_id == chat_gid)
+                .expect("owed sibling Welcome for chat");
+            let sw =
+                cgka_engine::private_key_packages::SiblingWelcome::decode(&owed_for_chat.content)
+                    .unwrap();
+            let sw_id = sha256_id(&owed_for_chat.content);
+            assert!(laptop.join_sibling_welcome(&sw_id, &sw, None).is_ok());
+
+            let chat_epoch_before = laptop.epoch(&chat_gid).unwrap();
+            let laptop_chat_leaf_idx = load_mls_group(&laptop_storage, &chat_gid)
+                .own_leaf_index()
+                .u32();
+            assert_eq!(
+                phone
+                    .member_device_tag_claim(
+                        &chat_gid,
+                        chat_epoch_before,
+                        laptop_chat_leaf_idx,
+                        &roster
+                    )
+                    .unwrap(),
+                Some(DeviceTagClaim::Device(laptop_slot))
+            );
+
+            // Advance epoch via laptop SelfUpdate so historical anchor rewind is exercised.
+            let SendResult::GroupEvolution {
+                msg: chat_update,
+                pending,
+                ..
+            } = laptop
+                .send(SendIntent::SelfUpdate {
+                    group_id: chat_gid.clone(),
+                })
+                .unwrap()
+            else {
+                panic!("expected GroupEvolution from laptop chat SelfUpdate");
+            };
+            laptop.confirm_published(pending).unwrap();
+            deliver_and_settle_commit(&mut phone, &chat_gid, chat_update);
+
+            let chat_epoch_after = phone.epoch(&chat_gid).unwrap();
+            assert!(chat_epoch_after.0 > chat_epoch_before.0);
+            assert_eq!(
+                phone
+                    .member_device_tag_claim(
+                        &chat_gid,
+                        chat_epoch_after,
+                        laptop_chat_leaf_idx,
+                        &roster
+                    )
+                    .unwrap(),
+                Some(DeviceTagClaim::Device(laptop_slot))
+            );
+            assert_eq!(
+                phone
+                    .member_device_tag_claim_at(
+                        &chat_gid,
+                        chat_epoch_before,
+                        laptop_chat_leaf_idx,
+                        &roster
+                    )
+                    .unwrap(),
+                Some(DeviceTagClaim::Device(laptop_slot))
+            );
+
+            let leaf_claims = phone.own_account_leaf_claims(&chat_gid, &roster).unwrap();
+            assert_eq!(leaf_claims.len(), 1);
+            assert_eq!(leaf_claims[0].1, DeviceTagClaim::Device(laptop_slot));
+
+            let owned_leaves = phone
+                .own_device_leaves(&chat_gid, &roster, &laptop_slot, None)
+                .unwrap();
+            assert_eq!(owned_leaves.len(), 1);
+
+            let tagged_by = phone
+                .own_account_leaves_tagged_by(&chat_gid, &roster.leaf_tag_key, &remembered)
+                .unwrap();
+            assert_eq!(tagged_by.len(), 1);
+            assert_eq!(tagged_by[0].1, laptop_slot);
+
+            let _ = phone_storage;
+        }
     }
 }
