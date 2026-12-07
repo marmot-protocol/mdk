@@ -196,6 +196,11 @@ class OctalModeParser(G4Case):
         violations = g4.check_octal_mode_parser(self.tree.root)
         self.assertEqual([v.split(": ")[0] for v in violations], ["crates/b/src/lib.rs:2"])
 
+    def test_comments_and_strings_naming_the_call_pass(self):
+        self.write("crates/a/src/lib.rs", "// never u32::from_str_radix(value, 8);\n"
+                   'const HINT: &str = "u32::from_str_radix(value, 8)";\n')
+        self.assertEqual(g4.check_octal_mode_parser(self.tree.root), [])
+
 
 class OpenMlsLabels(G4Case):
     PATH = "crates/storage-sqlite/src/protocol/openmls_storage/provider.rs"

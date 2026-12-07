@@ -38,7 +38,7 @@ import tomllib
 from pathlib import Path
 from typing import Iterator
 
-from _common import leaked_test_features, numbered_lines, production_lines, tracked_files
+from _common import attributes_above, leaked_test_features, numbered_lines, production_lines, tracked_files
 
 SAFETY_RS = "crates/transport-nostr/src/safety.rs"
 RETIRED_LIST = re.compile(r"RETIRED_RELAY_HOSTS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", re.S)
@@ -223,24 +223,19 @@ def _test_hooks_gated(root: Path) -> list[str]:
             lines = lib.read_text(encoding="utf-8").splitlines()
             for index, line in enumerate(lines):
                 if re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+test_support\s*;", line):
-                    gate = lines[index - 1] if index else ""
+                    gate = attributes_above(lines, index)
                     if "test" not in gate or "cfg" not in gate:
                         out.append(
                             f"crates/{crate}/src/lib.rs:{index + 1}: test_support module must be "
                             "cfg(any(test, feature = \"test-support\")) [g3-test-hook-gated]"
                         )
         for rel in _production_rust(root, f"crates/{crate}/src"):
-            lines = list(production_lines(root / rel))
-            for position, (number, line) in enumerate(lines):
+            texts = (root / rel).read_text(encoding="utf-8").splitlines()
+            for number, line in production_lines(root / rel):
                 if not FOR_TEST_FN.search(line):
                     continue
-                gated = False
-                back = position - 1
-                while back >= 0 and lines[back][1].strip().startswith(("#[", "///", "//")):
-                    text = lines[back][1]
-                    if "cfg(" in text and "test" in text:
-                        gated = True
-                    back -= 1
+                above = attributes_above(texts, number - 1)
+                gated = "cfg(" in above and "test" in above
                 if not gated:
                     out.append(
                         f"{rel.as_posix()}:{number}: _for_test hook without "

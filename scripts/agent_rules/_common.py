@@ -117,6 +117,24 @@ def default_features(features: dict[str, list[str]]) -> set[str]:
     return reach(features, features.get("default", ()))
 
 
+def attributes_above(lines: list[str], index: int) -> str:
+    """The comments and attributes directly above `lines[index]`, joined; an
+    attribute may span lines (`#[cfg(\\n    test,\\n)]`)."""
+    found = []
+    depth = 0
+    back = index - 1
+    while back >= 0:
+        stripped = lines[back].strip()
+        closes = stripped.count("]") - stripped.count("[")
+        if depth == 0 and not stripped.startswith(("//", "#[")) and not (stripped.endswith("]") and closes > 0):
+            break
+        if not stripped.startswith("//"):
+            depth += closes
+        found.append(stripped)
+        back -= 1
+    return " ".join(reversed(found))
+
+
 def github_slug(heading: str) -> str:
     """The anchor GitHub gives a Markdown heading."""
     text = re.sub(r"`([^`]*)`", r"\1", heading)

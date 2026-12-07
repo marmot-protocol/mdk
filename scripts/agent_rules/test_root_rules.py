@@ -14,7 +14,7 @@ README = "| [`a`](crates/a/README.md) |\n| [`b`](crates/b/README.md) |\n"
 
 class RootRulesTest(unittest.TestCase):
     def tree(self, readme: str = README, skills: bool = True, link: str | None = "../.agents/skills") -> Path:
-        root = Path(tempfile.mkdtemp())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "Cargo.toml").write_text(MANIFEST)
         (root / "README.md").write_text(readme)
         if skills:
@@ -31,6 +31,12 @@ class RootRulesTest(unittest.TestCase):
         [violation] = root_rules.check(self.tree(readme="| [`a`](crates/a/README.md) |\n"))
         self.assertIn("crates/b", violation)
         self.assertIn("[readme-crate-map]", violation)
+
+    def test_crate_map_links_may_carry_an_anchor(self):
+        root = self.tree(readme="| [`a`](crates/a/README.md#a) |\n| [`b`](crates/b/README.md) |\n")
+        self.assertEqual(root_rules.check(root), [])
+        [violation] = root_rules.check(self.tree(readme="| [`a`](crates/a/README.mdx) |\n| [`b`](crates/b/README.md) |\n"))
+        self.assertIn("no `](crates/a/README.md)` crate-map link", violation)
 
     def test_member_without_a_readme_links_its_enclosing_crate(self):
         root = self.tree(readme=README + "| [`a-tests`](crates/a/README.md#tests) |\n")

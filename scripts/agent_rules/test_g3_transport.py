@@ -146,6 +146,12 @@ class G3TransportTest(unittest.TestCase):
             "crates/transport-nostr/src/test_support.rs": "pub fn free_for_test() {}\n",
         }
         self.assertEqual(self.run_rule(gated, "g3-test-hook-gated"), [])
+        spaced = {
+            "crates/transport-nostr/src/lib.rs": '#[cfg(any(test, feature = "test-support"))]\n#[doc(hidden)]\n'
+            "pub mod test_support;\n    #[cfg(any(\n        test,\n        feature = \"test-support\",\n    ))]\n"
+            "    #[doc(hidden)]\n    pub fn poke_for_test() {}\n",
+        }
+        self.assertEqual(self.run_rule(spaced, "g3-test-hook-gated"), [])
         violations = self.run_rule(
             {
                 "crates/transport-nostr/src/lib.rs": "pub mod test_support;\n    #[doc(hidden)]\n"

@@ -25,7 +25,8 @@ Run `bash .agents/skills/demo/scripts/go.sh` then `just known`.
 
 class Tree:
     def __init__(self, files: dict[str, str], executable: tuple[str, ...] = ()):
-        self.root = Path(tempfile.mkdtemp())
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name)
         for name, body in files.items():
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,6 +47,7 @@ def clean_files(**overrides: str) -> dict[str, str]:
 
 class SkillRulesTest(unittest.TestCase):
     def check(self, tree: Tree) -> list[str]:
+        self.addCleanup(tree._dir.cleanup)
         return g8_skills.check(tree.root)
 
     def assertOnly(self, violations: list[str], rule: str, fragment: str) -> None:

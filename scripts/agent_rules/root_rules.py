@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from pathlib import Path
 
@@ -23,16 +24,17 @@ def check(root: Path) -> list[str]:
         members = tomllib.loads(manifest.read_text())["workspace"]["members"]
         text = readme.read_text()
         for member in members:
-            target = f"]({member}/README.md)"
+            target = Path(member)
             if not (root / member / "README.md").is_file():
-                parent = Path(member).parent
+                parent = target.parent
                 while parent != Path(".") and not (root / parent / "README.md").is_file():
                     parent = parent.parent
                 if parent != Path("."):
-                    target = f"]({parent.as_posix()}/README.md"
-            if target not in text:
+                    target = parent
+            link = f"]({target.as_posix()}/README.md"
+            if not re.search(re.escape(link) + r"(?:#[^)\s]*)?\)", text):
                 violations.append(
-                    f"README.md:1: workspace member {member} has no `{target}` crate-map link [readme-crate-map]"
+                    f"README.md:1: workspace member {member} has no `{link})` crate-map link [readme-crate-map]"
                 )
     for rel in tracked_files(root, "*CLAUDE.md"):
         if rel.name == "CLAUDE.md":

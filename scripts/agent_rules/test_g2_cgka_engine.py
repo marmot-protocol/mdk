@@ -61,7 +61,7 @@ class G2CgkaEngineTest(unittest.TestCase):
             "crates/cgka-engine/tests/engine/clock.rs": "// no sleep(…) here\nclock.advance(1);\n",
         }
         files.update(overrides or {})
-        root = Path(tempfile.mkdtemp())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name, body in files.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)

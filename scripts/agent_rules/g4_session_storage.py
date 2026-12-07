@@ -40,7 +40,9 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import leaked_test_features, numbered_lines, production_lines, tracked_files
+from _common import (
+    leaked_test_features, numbered_lines, production_lines, strip_comments_and_strings, tracked_files,
+)
 
 # --- shared helpers ---------------------------------------------------------
 
@@ -307,7 +309,7 @@ def check_octal_mode_parser(root: Path) -> list[str]:
             text = (root / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for match in OCTAL_PARSE.finditer(text):
+        for match in OCTAL_PARSE.finditer(strip_comments_and_strings(text)):
             violations.append(
                 f"{rel.as_posix()}:{text.count(chr(10), 0, match.start()) + 1}: parse octal modes with "
                 "fs_private::parse_octal_mode [g4-octal-mode-parser]"

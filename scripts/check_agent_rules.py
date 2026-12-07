@@ -8,10 +8,12 @@ root and fails when any (rule, file) pair has more violations than
 `scripts/agent_rules_baseline.json` records. The baseline holds the
 violations that predate the gate; it only shrinks.
 
-The rules are best-effort textual checks, not parsers, held to one standard:
-a rule may miss a case, but it must never fail correct code. A false positive
-is a rule bug, fixed in the rule, never baselined. A missed case is an
-accepted limit until someone needs it closed; review still catches it. The
+The rules are best-effort textual checks, not parsers. A rule may miss a
+case; it must not fail correct code that is in the tree, and every baselined
+violation is a real one: a false positive there is a rule bug, fixed in the
+rule, never baselined. Correct code a rule would wrongly reject but that is
+not in the tree yet gets the rule fixed when it arrives; until then the
+author records a reviewed exception with `--update --allow-increase`. The
 known limits:
 
 - Rust is read line by line, without macro expansion or `use ... as` aliases;
