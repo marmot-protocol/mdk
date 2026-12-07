@@ -164,6 +164,10 @@ fn copy(template: &Path, options: &SqliteStorageOptions) -> StorageResult<Connec
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::SqliteAccountStorage;

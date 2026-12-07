@@ -371,7 +371,7 @@ pub(crate) async fn start_daemon(
     // and the readiness hint point at the requested directory, not the default.
     let log_path = match &logs_dir {
         Some(dir) => {
-            if let Err(err) = std::fs::create_dir_all(dir) {
+            if let Err(err) = create_private_dir_all(dir) {
                 return daemon_error(cli.json, "daemon_start_failed", err.to_string());
             }
             dir.join("wnd.log")

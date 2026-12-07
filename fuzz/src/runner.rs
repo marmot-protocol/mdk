@@ -388,6 +388,10 @@ pub fn run_replay_one_bounded(
 pub fn write_worker_progress_file(path: &Path, started: u64, completed: u64) -> Result<(), String> {
     ensure_private_parent(path)?;
     let mut opts = OpenOptions::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the handle is rewritten in place; fs_private::set_private_file_mode creates it 0600"
+    )]
     opts.write(true).create(true).truncate(true);
     set_private_file_mode(&mut opts);
     let mut file = opts
@@ -745,6 +749,10 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
     ensure_private_parent(&spec.result_path)?;
 
     let mut progress_opts = OpenOptions::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the handle is rewritten in place; fs_private::set_private_file_mode creates it 0600"
+    )]
     progress_opts.write(true).create(true).truncate(true);
     set_private_file_mode(&mut progress_opts);
     let mut progress_file = progress_opts.open(&spec.progress_path).map_err(|err| {
@@ -786,6 +794,10 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
             Some(file) => file,
             None => {
                 let mut inflight_opts = OpenOptions::new();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the handle is rewritten in place; fs_private::set_private_file_mode creates it 0600"
+                )]
                 inflight_opts.write(true).create(true).truncate(true);
                 set_private_file_mode(&mut inflight_opts);
                 let opened = inflight_opts.open(&spec.inflight_path).map_err(|err| {
@@ -1428,6 +1440,10 @@ fn seam_tokens(target: TargetId) -> &'static [&'static [u8]] {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::privacy::check_report_json;

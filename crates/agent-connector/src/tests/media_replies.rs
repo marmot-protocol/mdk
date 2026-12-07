@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

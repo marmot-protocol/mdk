@@ -23,6 +23,11 @@
 //! diff, commit if intentional. Re-run without the env var to confirm the
 //! goldens lock in.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use std::fs;
 use std::path::PathBuf;
 

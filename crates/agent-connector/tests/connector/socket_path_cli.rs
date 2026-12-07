@@ -1,5 +1,10 @@
 //! Exercise the released CLI's privacy-safe startup diagnostic.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 #[cfg(unix)]
 #[test]
 fn socket_path_too_long_cli_reports_actionable_error_without_private_path() {

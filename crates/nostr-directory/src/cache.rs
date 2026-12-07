@@ -3,7 +3,6 @@ mod migrations;
 use super::unix_now_seconds;
 use crate::error::DirectoryError;
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-support"))]
@@ -62,7 +61,7 @@ impl DirectoryCache {
     pub fn open(path: PathBuf, key: &SqlCipherKey) -> Result<Self, DirectoryError> {
         record_directory_cache_open();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs_private::create_missing_dirs_private(parent)?;
         }
         // Pre-create 0600 so SQLite's -wal/-shm sidecars (which copy the main
         // file's mode) never appear at umask-default permissions, and tighten
@@ -1254,6 +1253,10 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::ids::npub_for_account_id_lossy;

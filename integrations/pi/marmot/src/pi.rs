@@ -366,6 +366,10 @@ fn assistant_text(content: Option<&Value>) -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use marmot_terminal_harness::ExecutionProfile;
     use std::fs;

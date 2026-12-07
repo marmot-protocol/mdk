@@ -1,5 +1,10 @@
 //! Exercise `wn-agent doctor` as an operator runs it.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 #[cfg(unix)]
 fn doctor(home: &std::path::Path, extra: &[&str]) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_wn-agent"));

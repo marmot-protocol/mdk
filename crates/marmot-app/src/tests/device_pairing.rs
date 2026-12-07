@@ -5,6 +5,11 @@
 //! confirmation named, and the commit's Welcome goes out only once the
 //! commit is confirmed.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::canonical_membership::{deliver_new, published_key_package};
 use super::*;
 use crate::client::boxed;

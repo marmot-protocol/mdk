@@ -1,4 +1,10 @@
 //! Failed outgoing cleanup must not change the host-visible primary failure.
+
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use marmot_account::AccountHome;
 use sha2::Digest;

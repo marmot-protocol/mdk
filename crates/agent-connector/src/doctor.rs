@@ -1461,6 +1461,10 @@ fn check_replay(report: &AgentControlDiagnosticStatus) -> DoctorCheck {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::bootstrap::DEFAULT_RELAYS;

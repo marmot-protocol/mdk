@@ -343,6 +343,10 @@ pub(crate) fn stored_secret_backend() -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::io::overwrite_file_with_zeros;

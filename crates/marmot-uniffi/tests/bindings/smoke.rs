@@ -8,6 +8,11 @@
 //! integration tests against a built-in nostr-relay-builder relay. The job
 //! here is just to prove the FFI boundary itself is alive.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use std::sync::{Arc, Once};
 
 use marmot_account::AccountHome;

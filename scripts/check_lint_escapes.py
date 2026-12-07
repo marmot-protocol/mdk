@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Hold Rust lint escapes to the workspace lint policy.
 
-Two checks:
+Three checks:
 
 - Every workspace member inherits `[workspace.lints]`, or sets the same clippy
   lints in its own `[lints.clippy]`. Clippy then rejects `#[allow(...)]` and any
   `#[expect(...)]` without a `reason`.
-- Escapes from a crate's `clippy.toml` bans (`clippy::disallowed_methods` and
-  `clippy::disallowed_types`) do not grow. Each member's count may not rise
-  above `scripts/lint_escape_baseline.json`; a new escape means a new caller of
-  an API the crate routes elsewhere, so call the sanctioned API instead.
+- Every member gets the workspace-wide bans in the root `clippy.toml`. Clippy
+  reads only the nearest `clippy.toml`, so a member whose nearest file is not
+  the root one must repeat every root `disallowed-methods` path, unless
+  `SHARED_BAN_EXEMPT` names it.
+- Escapes from `clippy.toml` bans (`clippy::disallowed_methods` and
+  `clippy::disallowed_types`) in production code do not grow. Each member's
+  count may not rise above `scripts/lint_escape_baseline.json`; a new escape
+  means a new caller of an API the crate routes elsewhere, so call the
+  sanctioned API instead. Escapes in test code are not counted: they still
+  need a reason, but tests may reach past a ban to set up or inspect state.
 
 This is a textual scan of tracked and untracked-but-not-ignored Rust files
 (comments and string literals ignored). A file belongs to the workspace member
 whose directory is its longest prefix; files outside every member are skipped.
+Test code is what `check_test_timing_ratchet.py` treats as test code.
 """
 
 from __future__ import annotations
@@ -25,7 +32,8 @@ import sys
 import tomllib
 from pathlib import Path
 
-from check_test_timing_ratchet import rust_files, strip_comments_and_strings
+from check_test_timing_ratchet import (
+    brace_pairs, child_modules, rust_files, strip_comments_and_strings, test_ranges)
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "scripts" / "lint_escape_baseline.json"
@@ -35,6 +43,9 @@ ENFORCING_LEVELS = {"warn", "deny", "forbid"}
 # One `expect(...)` or `allow(...)` lint list naming a ban, whether written as
 # `#[...]`, `#![...]` or inside `cfg_attr(...)`. Counted once per list.
 BAN_ESCAPE = re.compile(r"\b(?:expect|allow)\s*\([^()]*\bclippy\s*::\s*disallowed_(?:methods|types)\b")
+# Members that implement what the root clippy.toml bans, and why.
+SHARED_BAN_EXEMPT = {"crates/fs-private": "implements the owner-only file, directory and socket creation"}
+TARGET_ROOT = re.compile(r"(?:^|/)(?:src/bin/[^/]+|src/main\.rs|build\.rs)$|(?:^|/)src/bin/[^/]+/main\.rs$")
 
 
 def _level(value: object) -> str | None:
@@ -67,17 +78,56 @@ def check_policy(root: Path) -> list[str]:
     return errors
 
 
+def _ban_paths(path: Path) -> set[str]:
+    entries = tomllib.loads(path.read_text(encoding="utf-8")).get("disallowed-methods", [])
+    return {entry["path"] if isinstance(entry, dict) else entry for entry in entries}
+
+
+def check_shared_bans(root: Path) -> list[str]:
+    shared = _ban_paths(root / "clippy.toml") if (root / "clippy.toml").is_file() else set()
+    if not shared:
+        return []
+    errors, checked = [], set()
+    for member in members(root):
+        if member in SHARED_BAN_EXEMPT:
+            continue
+        directory = Path(member)
+        while directory != Path(".") and not (root / directory / "clippy.toml").is_file():
+            directory = directory.parent
+        config = directory / "clippy.toml"
+        if directory == Path(".") or config in checked:
+            continue
+        checked.add(config)
+        missing = sorted(shared - _ban_paths(root / config))
+        if missing:
+            errors.append(f"{config.as_posix()}: repeat the root clippy.toml bans it shadows: " + ", ".join(missing))
+    return errors
+
+
 def scan(root: Path) -> dict[str, int]:
     prefixes = sorted(members(root), key=len, reverse=True)
+    files = rust_files(root)
+    sources = {path: (root / path).read_text(encoding="utf-8", errors="replace") for path in files}
+    # Test-only modules declared out of line, followed down to their own children.
+    # A binary or build script that a test also includes by `#[path]` still
+    # builds on its own, so it stays production code.
+    test_only: set[str] = set()
+    pending = [(path, False) for path in files]
+    while pending:
+        path, whole = pending.pop()
+        for child in child_modules(path, sources[path], whole):
+            if child in sources and child not in test_only and not TARGET_ROOT.search(child):
+                test_only.add(child)
+                pending.append((child, True))
     counts: dict[str, int] = {}
-    for path in rust_files(root):
+    for path in files:
         owner = next((member for member in prefixes if path.startswith(member + "/")), None)
-        if owner is None:
+        if owner is None or "disallowed_" not in sources[path]:
             continue
-        source = (root / path).read_text(encoding="utf-8", errors="replace")
-        if "disallowed_" not in source:
-            continue
-        found = len(BAN_ESCAPE.findall(strip_comments_and_strings(source)))
+        code = strip_comments_and_strings(sources[path])
+        tests = test_ranges(path, code, brace_pairs(code), path in test_only)
+        found = sum(1 for match in BAN_ESCAPE.finditer(code)
+                    if not any(start <= match.start() < end for start, end in tests))
         if found:
             counts[owner] = counts.get(owner, 0) + found
     return counts
@@ -127,7 +177,7 @@ def main(argv: list[str] | None = None, root: Path = ROOT, baseline_path: Path |
     if args.allow_increase and not args.update:
         parser.error("--allow-increase only applies with --update")
 
-    policy = check_policy(root)
+    policy = check_policy(root) + check_shared_bans(root)
     if policy:
         print("lint escapes: workspace lint policy not inherited:", file=sys.stderr)
         print("\n".join(f"  {error}" for error in policy), file=sys.stderr)

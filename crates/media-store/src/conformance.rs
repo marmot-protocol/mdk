@@ -661,6 +661,10 @@ pub fn a_missing_or_short_wire_file_discards_the_checkpoint<H: Harness>(harness:
 
 /// A wire checkpoint survives the sweep while its row exists and is unlinked
 /// once the domain deletes the row; a wire file no row owns is unlinked.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "plants a stray wire file the sweep must remove"
+)]
 pub fn wire_checkpoints_live_exactly_as_long_as_their_rows<H: Harness>(harness: H) {
     let store = store(&harness);
     let target = harness.checkpoint(0);

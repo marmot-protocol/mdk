@@ -1,8 +1,8 @@
 //! Persisted, bounded idempotency receipts for durable sends.
 
 use std::collections::HashMap;
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -407,25 +407,14 @@ impl SendIdempotencyStore {
             // Create missing directories privately, but preserve an existing
             // operator-selected mode: this is also the control-socket parent
             // and may intentionally be group-traversable with token auth.
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700).create(parent)?;
+            fs_private::create_missing_dirs_private(parent)?;
         }
         let temp_path = self.path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(&PersistedSendIdempotencyFile {
             version: SEND_IDEMPOTENCY_FILE_VERSION,
             entries,
         })?;
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp_path)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
+        fs_private::write_private(&temp_path, &bytes)?;
         if let Err(err) = std::fs::rename(&temp_path, &self.path) {
             let _ = std::fs::remove_file(&temp_path);
             return Err(err.into());

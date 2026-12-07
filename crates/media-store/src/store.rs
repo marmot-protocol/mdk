@@ -1081,6 +1081,10 @@ impl<C: MediaCatalog> MediaStore<C> {
         let path = self.wire_path(id);
         remove_if_present(&path).map_err(|e| io_error(&e))?;
         let mut options = std::fs::OpenOptions::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the wire file is read back; fs_private::set_private_file_mode creates it 0600"
+        )]
         options.read(true).write(true).create_new(true);
         fs_private::set_private_file_mode(&mut options);
         let file = options.open(&path).map_err(|e| io_error(&e))?;

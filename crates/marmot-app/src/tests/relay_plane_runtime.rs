@@ -3,6 +3,11 @@
 //! become its own crate (relay-plane brief, PR 2); they reach plane state only
 //! through its `_for_test` accessors.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 

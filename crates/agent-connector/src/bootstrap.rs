@@ -699,6 +699,10 @@ fn clean_values(values: Vec<String>) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use std::sync::Arc;
 

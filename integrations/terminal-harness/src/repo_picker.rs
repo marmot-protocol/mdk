@@ -100,6 +100,10 @@ fn repo_error(message: impl Into<String>) -> HarnessError {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
 

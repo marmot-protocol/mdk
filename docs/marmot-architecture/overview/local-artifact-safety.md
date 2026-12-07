@@ -1,7 +1,7 @@
 ---
 title: "Local Artifact Safety"
 created: 2026-07-02
-updated: 2026-10-23
+updated: 2026-12-07
 tags: [marmot, overview, security, filesystem, permissions]
 status: overview
 ---
@@ -47,8 +47,9 @@ mdk#357, mdk#367, mdk#396).
 
 `crates/fs-private` owns the shared implementations: `write_private`, `open_private_append`, `create_new_private`,
 `ensure_private_file`, `tighten_existing_private_file`, `ensure_private_db_files` (SQLite databases only),
-`create_dir_all_private`, `set_private_file_mode`, `parse_octal_mode`, `bind_unix_listener_private`, and
-`rename_noreplace_with_lock`.
+`create_dir_all_private`, `create_missing_dirs_private`, `set_private_file_mode`, `parse_octal_mode`,
+`bind_unix_listener_private`, and `rename_noreplace_with_lock`. `create_dir_all_private` tightens an existing leaf to
+0700; `create_missing_dirs_private` creates only the missing directories and leaves existing ones as found.
 
 **Coverage rule:** new code that creates a local file, socket, or database calls these helpers (or proves equivalent
 restrictive-by-construction posture with an on-disk mode test) instead of re-deriving umask/chmod/PRAGMA ordering.
@@ -203,6 +204,13 @@ of secret contents in memory, logs, and FFI is tracked separately under the sens
 rules live in [`observability.md`](./observability.md).
 
 ## Current enforcement
+
+The root `clippy.toml` bans the std and tokio calls that create files, directories and Unix sockets (`File::create`,
+`OpenOptions::create`/`create_new`, `fs::write`, `fs::copy`, `create_dir`/`create_dir_all`, `DirBuilder::create`,
+`UnixListener::bind`) in every crate except `fs-private`. A crate with its own `clippy.toml` repeats those entries,
+which `just lint-escape-gate` checks. A call that must stay, such as an async open with `OpenOptionsExt::mode`, carries
+`#[expect(clippy::disallowed_methods, reason = "...")]` naming its mode at creation, and the gate keeps the number of
+such escapes in production code from growing. Test modules escape the ban as a whole for their fixtures.
 
 On-disk mode tests accompany each artifact path: `fs-private` unit tests, the daemon/connector socket tests, the
 `storage-sqlite` DB/sidecar and media-store mode tests, the `marmot-forensics` audit-file tests, and the `marmot-app`

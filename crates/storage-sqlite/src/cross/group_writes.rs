@@ -1054,6 +1054,10 @@ fn trigger_sql() -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::expect_uncounted_writes_for_test;
     use crate::SqliteAccountStorage;
