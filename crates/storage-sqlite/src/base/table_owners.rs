@@ -45,7 +45,7 @@ pub(crate) enum TableClass {
 ///
 /// A table derived from other tables is not `Cache` until a function rebuilds
 /// it. Until then it keeps the class its content gives it, and a comment names
-/// its source.
+/// its source. `message_timeline` is `Cache` with one gap, named at its entry.
 #[rustfmt::skip]
 pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     // The migration ledger, and whether the database was created empty.
@@ -156,8 +156,8 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("attachment_acquisition", Side::App, TableClass::Ledger),
     ("attachment_body_removal_meta", Side::App, TableClass::Ledger),
     ("attachment_body_removals", Side::App, TableClass::Ledger),
-    // Derived: the nonces of `retained_attachment_files` and
-    // `outgoing_attachment_upload_files`.
+    // The body identity that `retained_attachment_files` and
+    // `outgoing_attachment_upload_files` reference; its rows repeat their nonces.
     ("attachment_chunk_bodies", Side::App, TableClass::Ledger),
     ("attachment_download_policy", Side::App, TableClass::LocalState),
     // Derived from `message_timeline` by three triggers.
@@ -192,9 +192,9 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("blocked_welcome_dismissals", Side::App, TableClass::LocalState),
     ("chat_list_navigation_meta", Side::App, TableClass::Ledger),
     ("chat_list_projection_meta", Side::App, TableClass::Ledger),
-    // Derived from `account_groups`, `message_timeline` and
-    // `conversation_read_state`, except the activity anchors kept after pruning
-    // (#3506).
+    // Derived from `account_groups`, `message_timeline`,
+    // `conversation_read_state` and the peer profile names its presentation
+    // reads, except the activity anchors kept after pruning (#3506).
     ("chat_list_rows", Side::App, TableClass::Ledger),
     // Derived from `message_timeline` by three triggers.
     ("chat_list_unread_dirty_messages", Side::App, TableClass::Ledger),
@@ -262,8 +262,10 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     // the only copy of tags that no longer decode (#3505).
     ("message_modifier_edges", Side::App, TableClass::Ledger),
     // `rebuild_message_timeline_for_group_tx` rebuilds a group's rows from
-    // `app_events`. One gap until #3505: a row whose event's tags no longer
-    // decode holds the only copy of its media, so nothing may drop this table.
+    // `app_events`. One gap until #3505: it reads an event's tags as empty once
+    // they no longer decode, losing the media only this table holds and the
+    // targets (deletes, edits, reactions) only `message_modifier_edges` holds.
+    // Nothing may drop this table until then.
     ("message_timeline", Side::App, TableClass::Cache),
     ("moderation_report_outbox", Side::App, TableClass::Ledger),
     ("notification_settings", Side::App, TableClass::LocalState),
