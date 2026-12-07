@@ -280,35 +280,14 @@ impl KeyPackageRecoveryTarget {
 
 impl KeyPackageRecoveryEvidence {
     pub(crate) fn allows_cached(&self, cached: &DirectoryKeyPackage) -> bool {
-        if !self.allows_target(&KeyPackageRecoveryTarget::from_cached(cached)) {
-            return false;
-        }
-        if has_canonical_primary_deletion_for_other_slot(
-            &self.account,
-            &cached.key_package_id,
-            cached.created_at,
-            &self.deletions,
-        )
-        .is_none()
-        {
-            return true;
-        }
-        let Ok(kp) = key_package_from_hex_with_optional_source(
-            &cached.key_package_hex,
-            &cached.key_package_event_id,
-        ) else {
-            return true;
-        };
-        let Ok(metadata) = key_package_metadata(&kp) else {
-            return true;
-        };
-        !derived_secondary_is_deleted(
-            &self.account,
-            &cached.key_package_id,
-            metadata.ciphersuite,
-            cached.created_at,
-            &self.deletions,
-        )
+        self.allows_target(&KeyPackageRecoveryTarget::from_cached(cached))
+            && !derived_secondary_deleted_with(
+                &self.account,
+                &cached.key_package_id,
+                cached.created_at,
+                &self.deletions,
+                || cached_key_package_ciphersuite(cached),
+            )
     }
     pub(crate) fn allows_target(&self, target: &KeyPackageRecoveryTarget) -> bool {
         !package_is_deleted(
@@ -448,22 +427,57 @@ pub(crate) fn derived_secondary_is_deleted(
     })
 }
 
+fn event_mls_ciphersuite_tag(event: &NostrTransportEvent) -> Option<u16> {
+    let raw = event.tag_value("mls_ciphersuite")?;
+    let hex_digits = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))?;
+    u16::from_str_radix(hex_digits, 16).ok()
+}
+
+/// Read the authoritative ciphersuite of a cached KeyPackage. Undecodable bytes
+/// fail validation independently at selection/use time, so callers fail open.
+pub(crate) fn cached_key_package_ciphersuite(cached: &DirectoryKeyPackage) -> Option<u16> {
+    let kp = key_package_from_hex_with_optional_source(
+        &cached.key_package_hex,
+        &cached.key_package_event_id,
+    )
+    .ok()?;
+    Some(key_package_metadata(&kp).ok()?.ciphersuite)
+}
+
 fn has_canonical_primary_deletion_for_other_slot(
     account: &str,
     slot: &str,
     created_at: u64,
     deletions: &[NostrTransportEvent],
-) -> Option<DeviceSlotId> {
-    let secondary_slot = parse_canonical_slot_id(slot)?;
-    let has_primary = deletions.iter().any(|deletion| {
+) -> bool {
+    let Some(secondary_slot) = parse_canonical_slot_id(slot) else {
+        return false;
+    };
+    deletions.iter().any(|deletion| {
         created_at <= deletion.created_at
             && deletion.tag_values("a").iter().any(|reference| {
                 key_package_a_tag_slot(reference, account)
                     .and_then(parse_canonical_slot_id)
                     .is_some_and(|primary_slot| primary_slot != secondary_slot)
             })
-    });
-    has_primary.then_some(secondary_slot)
+    })
+}
+
+fn derived_secondary_deleted_with(
+    account: &str,
+    slot: &str,
+    created_at: u64,
+    deletions: &[NostrTransportEvent],
+    ciphersuite: impl FnOnce() -> Option<u16>,
+) -> bool {
+    if !has_canonical_primary_deletion_for_other_slot(account, slot, created_at, deletions) {
+        return false;
+    }
+    // Undecodable KeyPackages fail validation independently elsewhere.
+    let Some(ciphersuite) = ciphersuite() else {
+        return false;
+    };
+    derived_secondary_is_deleted(account, slot, ciphersuite, created_at, deletions)
 }
 
 pub(crate) fn event_is_deleted_as_derived_secondary(
@@ -472,21 +486,16 @@ pub(crate) fn event_is_deleted_as_derived_secondary(
     deletions: &[NostrTransportEvent],
 ) -> bool {
     let slot = event.tag_value("d").unwrap_or_default();
-    if has_canonical_primary_deletion_for_other_slot(account, slot, event.created_at, deletions)
-        .is_none()
+    if let Some(tag_cs) = event_mls_ciphersuite_tag(event)
+        && !derived_secondary_is_deleted(account, slot, tag_cs, event.created_at, deletions)
     {
         return false;
     }
-    let Ok((_, metadata)) = key_package_and_metadata(event) else {
-        return false;
-    };
-    derived_secondary_is_deleted(
-        account,
-        slot,
-        metadata.ciphersuite,
-        event.created_at,
-        deletions,
-    )
+    derived_secondary_deleted_with(account, slot, event.created_at, deletions, || {
+        key_package_and_metadata(event)
+            .ok()
+            .map(|(_, metadata)| metadata.ciphersuite)
+    })
 }
 
 pub(crate) fn merge_relay_list_status(
@@ -916,17 +925,20 @@ impl KeyPackageJournalFence {
     }
 
     /// Event-level convenience wrapper over [`Self::allows_derived_secondary`]
-    /// that only decodes the KeyPackage when a canonical primary-slot deletion
-    /// barrier could apply.
+    /// that only decodes the KeyPackage when its `mls_ciphersuite` tag (or
+    /// fallback when absent) matches a canonical primary-slot deletion barrier.
     pub(crate) fn allows_event_derived_secondary(&self, event: &NostrTransportEvent) -> bool {
         let slot = event.tag_value("d").unwrap_or_default();
-        if !has_candidate_primary_barrier(self.barriers.iter(), slot, event.created_at) {
+        if let Some(tag_cs) = event_mls_ciphersuite_tag(event)
+            && self.allows_derived_secondary(slot, tag_cs, event.created_at)
+        {
             return true;
         }
-        let Ok((_, metadata)) = key_package_and_metadata(event) else {
-            return true;
-        };
-        self.allows_derived_secondary(slot, metadata.ciphersuite, event.created_at)
+        derived_secondary_allowed_by_barriers(self.barriers.iter(), slot, event.created_at, || {
+            key_package_and_metadata(event)
+                .ok()
+                .map(|(_, metadata)| metadata.ciphersuite)
+        })
     }
 }
 
@@ -1944,7 +1956,7 @@ fn journal_entries_allow<'a>(
             .all(|replacement| replacement_allows(event_id, created_at, replacement))
 }
 
-fn has_candidate_primary_barrier<'a>(
+pub(crate) fn has_candidate_primary_barrier<'a>(
     mut barriers: impl Iterator<Item = &'a PublicKeyPackageBarrierRecord>,
     slot: &str,
     created_at: u64,
@@ -1961,7 +1973,7 @@ fn has_candidate_primary_barrier<'a>(
     })
 }
 
-fn barriers_allow_derived_secondary<'a>(
+pub(crate) fn barriers_allow_derived_secondary<'a>(
     mut barriers: impl Iterator<Item = &'a PublicKeyPackageBarrierRecord>,
     slot: &str,
     ciphersuite: u16,
@@ -1984,39 +1996,48 @@ fn barriers_allow_derived_secondary<'a>(
     })
 }
 
+fn derived_secondary_allowed_by_barriers<'a>(
+    barriers: impl Iterator<Item = &'a PublicKeyPackageBarrierRecord> + Clone,
+    slot: &str,
+    created_at: u64,
+    ciphersuite: impl FnOnce() -> Option<u16>,
+) -> bool {
+    if !has_candidate_primary_barrier(barriers.clone(), slot, created_at) {
+        return true;
+    }
+    // Undecodable KeyPackages are rejected independently at validation/use time.
+    let Some(ciphersuite) = ciphersuite() else {
+        return true;
+    };
+    barriers_allow_derived_secondary(barriers, slot, ciphersuite, created_at)
+}
+
 /// A fresh relay result can only be fenced by evidence with a target.
 pub(super) fn network_package_allows(
     evidence: &PublicKeyPackageEvidenceSnapshot,
     fetched: &FetchedKeyPackage,
 ) -> bool {
-    let barriers = || {
-        evidence.barriers.iter().chain(
-            evidence
-                .watermark
-                .iter()
-                .filter(|marker| network_marker_has_target(marker)),
-        )
-    };
-    if !journal_entries_allow(
+    let barriers = evidence.barriers.iter().chain(
+        evidence
+            .watermark
+            .iter()
+            .filter(|marker| network_marker_has_target(marker)),
+    );
+    journal_entries_allow(
         &evidence.replacements,
-        barriers(),
+        barriers.clone(),
         Some(&fetched.key_package_id),
         &fetched.key_package_event_id,
         fetched.created_at,
-    ) {
-        return false;
-    }
-    if !has_candidate_primary_barrier(barriers(), &fetched.key_package_id, fetched.created_at) {
-        return true;
-    }
-    let Ok(metadata) = key_package_metadata(&fetched.key_package) else {
-        return true;
-    };
-    barriers_allow_derived_secondary(
-        barriers(),
+    ) && derived_secondary_allowed_by_barriers(
+        barriers,
         &fetched.key_package_id,
-        metadata.ciphersuite,
         fetched.created_at,
+        || {
+            key_package_metadata(&fetched.key_package)
+                .ok()
+                .map(|metadata| metadata.ciphersuite)
+        },
     )
 }
 
@@ -2073,36 +2094,17 @@ pub(crate) fn evidence_allows_cached_key_package(
     cached: &DirectoryKeyPackage,
     freshness: DirectoryFreshness,
 ) -> bool {
-    if !evidence_allows_key_package(
+    evidence_allows_key_package(
         evidence,
         Some(cached.key_package_id.as_str()),
         &cached.key_package_event_id,
         cached.created_at,
         freshness,
-    ) {
-        return false;
-    }
-    if !has_candidate_primary_barrier(
+    ) && derived_secondary_allowed_by_barriers(
         evidence.barriers.iter(),
         &cached.key_package_id,
         cached.created_at,
-    ) {
-        return true;
-    }
-    let Ok(kp) = key_package_from_hex_with_optional_source(
-        &cached.key_package_hex,
-        &cached.key_package_event_id,
-    ) else {
-        return true;
-    };
-    let Ok(metadata) = key_package_metadata(&kp) else {
-        return true;
-    };
-    barriers_allow_derived_secondary(
-        evidence.barriers.iter(),
-        &cached.key_package_id,
-        metadata.ciphersuite,
-        cached.created_at,
+        || cached_key_package_ciphersuite(cached),
     )
 }
 
@@ -2114,30 +2116,21 @@ pub(crate) fn evidence_allows_fetched_key_package(
     fetched: &FetchedKeyPackage,
     freshness: DirectoryFreshness,
 ) -> bool {
-    if !evidence_allows_key_package(
+    evidence_allows_key_package(
         evidence,
         Some(fetched.key_package_id.as_str()),
         &fetched.key_package_event_id,
         fetched.created_at,
         freshness,
-    ) {
-        return false;
-    }
-    if !has_candidate_primary_barrier(
+    ) && derived_secondary_allowed_by_barriers(
         evidence.barriers.iter(),
         &fetched.key_package_id,
         fetched.created_at,
-    ) {
-        return true;
-    }
-    let Ok(metadata) = key_package_metadata(&fetched.key_package) else {
-        return true;
-    };
-    barriers_allow_derived_secondary(
-        evidence.barriers.iter(),
-        &fetched.key_package_id,
-        metadata.ciphersuite,
-        fetched.created_at,
+        || {
+            key_package_metadata(&fetched.key_package)
+                .ok()
+                .map(|metadata| metadata.ciphersuite)
+        },
     )
 }
 

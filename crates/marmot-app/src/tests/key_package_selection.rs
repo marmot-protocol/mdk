@@ -4813,8 +4813,10 @@ async fn multi_suite_logical_device_dedup_selects_one_candidate_per_device() {
     let d_p: cgka_traits::app_components::DeviceSlotId = [0x11; 32];
     let d_p_hex = hex::encode(d_p);
     let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+    let d_other_hex = hex::encode([0x22; 32]);
 
-    // Both fresh: newer secondary wins and primary from the same logical device is deduped.
+    // All fresh across two logical devices: paired `d_p`/`d_s` collapse to `d_s`
+    // (newest) while the second device `d_other` stays an independent candidate.
     let kp_p_fresh = suite_key_package_event(
         &app,
         bob,
@@ -4833,41 +4835,37 @@ async fn multi_suite_logical_device_dedup_selects_one_candidate_per_device() {
         now,
         true,
     );
+    let kp_other_device = suite_key_package_event(
+        &app,
+        bob,
+        suite_c,
+        &[suite_c, suite_pq],
+        &d_other_hex,
+        now - 10,
+        true,
+    );
     assert_eq!(
-        selected(&app, bob, &[&kp_p_fresh, &kp_s_newer]),
-        ids(&[&kp_s_newer]),
-        "paired 0x0001 and 0x0020 slots from one logical device must deduplicate to 1 candidate"
+        selected(&app, bob, &[&kp_p_fresh, &kp_s_newer, &kp_other_device]),
+        ids(&[&kp_s_newer, &kp_other_device]),
+        "paired 0x0001 and 0x0020 slots from one logical device must deduplicate while keeping a second device"
     );
 
-    // Primary stale, secondary fresh: secondary wins even when primary is outside 30-day freshness.
-    let kp_p_stale = suite_key_package_event(
+    // Non-last-resort stale primary sorts BEFORE last-resort fresh secondary, yet
+    // freshness filtering (`has_fresh`) must keep `d_s` rather than dropping the
+    // logical device when the stale primary sorts first.
+    let kp_p_stale_non_last_resort = suite_key_package_event(
         &app,
         bob,
         suite_c,
         &[suite_c, suite_pq],
         &d_p_hex,
         stale_at,
-        true,
+        false,
     );
     assert_eq!(
-        selected(&app, bob, &[&kp_p_stale, &kp_s_newer]),
+        selected(&app, bob, &[&kp_p_stale_non_last_resort, &kp_s_newer]),
         ids(&[&kp_s_newer]),
-        "stale primary must not eclipse fresh derived secondary of the same device"
-    );
-
-    // Secondary stale, primary fresh: fresh primary wins over stale derived secondary.
-    let kp_s_stale = suite_key_package_event(
-        &app,
-        bob,
-        suite_pq,
-        &[suite_c, suite_pq],
-        &d_s_hex,
-        stale_at,
-        true,
-    );
-    assert_eq!(
-        selected(&app, bob, &[&kp_p_fresh, &kp_s_stale]),
-        ids(&[&kp_p_fresh])
+        "stale non-last-resort primary sorting before fresh last-resort secondary must not consume the logical device"
     );
 
     app.close_storage().unwrap();
@@ -5129,6 +5127,112 @@ async fn primary_address_deletion_barrier_fences_cached_and_fetched_derived_seco
             .as_ref()
             .map(|source| hex::encode(source.event_id.as_slice())),
         Some(kp_s_new.id)
+    );
+
+    app.close_storage().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn availability_primary_deletion_invalidates_derived_secondary_across_stale_refresh() {
+    use openmls::prelude::Ciphersuite;
+
+    let (_dir, app, _, fetcher) = member_resolution_fixture(0, false).await;
+    let owner = app
+        .account_home()
+        .create_account("availability-derived-owner")
+        .unwrap();
+    let bob = app
+        .account_home()
+        .create_account("availability-derived-bob")
+        .unwrap();
+    let now = unix_now_seconds();
+    let t_old = now - 30;
+    let t_del = now - 20;
+    let t_new = now - 10;
+    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+    let d_p: cgka_traits::app_components::DeviceSlotId = [0x66; 32];
+    let d_p_hex = hex::encode(d_p);
+    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+
+    let kp_s_old =
+        suite_key_package_event(&app, &bob, suite_pq, &[suite_pq], &d_s_hex, t_old, true);
+    let kp_s_new =
+        suite_key_package_event(&app, &bob, suite_pq, &[suite_pq], &d_s_hex, t_new, true);
+    let nip65 = NostrTransportEvent::new_unsigned_at(
+        bob.account_id_hex.clone(),
+        KIND_NIP65_RELAY_LIST,
+        vec![vec!["r".into(), "wss://shared.example".into()]],
+        String::new(),
+        t_old,
+    );
+    let inbox = NostrTransportEvent::new_unsigned_at(
+        bob.account_id_hex.clone(),
+        KIND_MARMOT_INBOX_RELAY_LIST,
+        vec![vec!["relay".into(), "wss://shared.example".into()]],
+        String::new(),
+        t_old,
+    );
+    *fetcher.events.lock().unwrap() = vec![nip65.clone(), inbox.clone(), kp_s_old.clone()];
+
+    app.directory()
+        .remember_directory_follow_list_for_test(
+            &owner.account_id_hex,
+            &nostr_directory::FetchedFollowList {
+                follows: vec![bob.account_id_hex.clone()],
+                source_relays: Vec::new(),
+                created_at: 0,
+            },
+        )
+        .unwrap();
+    app.directory()
+        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
+        .await
+        .unwrap();
+    assert_eq!(
+        selection_availability_states(&app, &owner)[&bob.account_id_hex],
+        FollowAvailabilityState::Ready
+    );
+
+    // Live kind-5 `a`-tag deletion targeting primary `d_p` must invalidate `Ready` for `d_s`.
+    let deletion_primary = signed_deletion(&app, &bob, vec![slot_address(&bob, &d_p_hex)], t_del);
+    app.directory()
+        .ingest_directory_relay_event(transport_nostr::DirectoryRelayEventRecord {
+            endpoints: Vec::new(),
+            event: deletion_primary,
+        })
+        .unwrap();
+    assert_eq!(
+        selection_availability_states(&app, &owner)[&bob.account_id_hex],
+        FollowAvailabilityState::Unknown,
+        "primary deletion barrier must immediately clear Ready for derived secondary"
+    );
+
+    // A later refresh against a stale relay still serving `kp_s_old` without the
+    // deletion must stay Unknown, never resurrecting Ready.
+    app.directory()
+        .reset_availability_for_test(&owner.account_id_hex);
+    app.directory()
+        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
+        .await
+        .unwrap();
+    assert_eq!(
+        selection_availability_states(&app, &owner)[&bob.account_id_hex],
+        FollowAvailabilityState::Unknown,
+        "stale relay serving deleted derived secondary must not resurrect Ready"
+    );
+
+    // A newer derived secondary published strictly after `t_del` restores Ready.
+    *fetcher.events.lock().unwrap() = vec![nip65, inbox, kp_s_new];
+    app.directory()
+        .reset_availability_for_test(&owner.account_id_hex);
+    app.directory()
+        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
+        .await
+        .unwrap();
+    assert_eq!(
+        selection_availability_states(&app, &owner)[&bob.account_id_hex],
+        FollowAvailabilityState::Ready
     );
 
     app.close_storage().unwrap();

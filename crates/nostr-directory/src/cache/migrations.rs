@@ -36,6 +36,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0005_public_event_share_reference",
         apply: version_5,
     },
+    Migration {
+        version: 6,
+        name: "0006_follow_availability_ciphersuite",
+        apply: version_6,
+    },
 ];
 
 const VERSION_1_SQL: &str = include_str!("v1.sql");
@@ -43,6 +48,7 @@ const VERSION_2_SQL: &str = include_str!("v2.sql");
 const VERSION_3_SQL: &str = include_str!("v3.sql");
 const VERSION_4_SQL: &str = include_str!("v4.sql");
 const VERSION_5_SQL: &str = include_str!("v5.sql");
+const VERSION_6_SQL: &str = include_str!("v6.sql");
 
 /// Open the cache's independent migration domain without exposing stored values.
 pub(super) fn run_all(conn: &mut Connection) -> Result<(), DirectoryError> {
@@ -169,6 +175,11 @@ fn version_4(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
 
 fn version_5(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
     tx.execute_batch(VERSION_5_SQL)?;
+    Ok(())
+}
+
+fn version_6(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
+    tx.execute_batch(VERSION_6_SQL)?;
     Ok(())
 }
 
@@ -427,7 +438,12 @@ mod tests {
             },
             Migration {
                 version: 6,
-                name: "0006_test",
+                name: MIGRATIONS[5].name,
+                apply: version_6,
+            },
+            Migration {
+                version: 7,
+                name: "0007_test",
                 apply: |tx| {
                     tx.execute_batch(
                         "CREATE TABLE rollback_probe (value INTEGER);
@@ -456,7 +472,31 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
+    }
+
+    #[test]
+    fn migration_preserves_follow_availability_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, &MIGRATIONS[..5]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO follow_availability
+                 (follow_account_id_hex, state, checked_at, fresh_until, key_package_event_id, key_package_id, key_package_created_at, source, evidence_revision, updated_at)
+             VALUES ('aa', 'ready', 100, 200, 'ev', 'slot', 90, 1, 0, 100);",
+        )
+        .unwrap();
+
+        run_all(&mut conn).unwrap();
+
+        let (state, ciphersuite): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT state, key_package_ciphersuite FROM follow_availability WHERE follow_account_id_hex = 'aa'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "ready");
+        assert_eq!(ciphersuite, None);
     }
 }
 

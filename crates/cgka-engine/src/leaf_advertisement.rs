@@ -214,6 +214,12 @@ impl<S: StorageProvider> Engine<S> {
     /// (device-tag-v1.md, "Producing tags"). The parameters also update
     /// `capabilities.ciphersuites` if the local leaf is stale relative to
     /// `self.supported_ciphersuites`. Otherwise they stay empty.
+    ///
+    /// Standalone background refresh scheduling for stale ciphersuites
+    /// ([`Self::own_leaf_ciphersuites_stale`]) belongs to higher-layer
+    /// maintenance (`mdk#3974` Phase B2), keeping
+    /// [`Self::own_leaf_missing_app_components`] scoped to app components and
+    /// device tags.
     pub(crate) fn own_commit_leaf_parameters(
         &self,
         mls_group: &MlsGroup,
