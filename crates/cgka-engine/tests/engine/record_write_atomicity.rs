@@ -4615,6 +4615,7 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
     let deferred_release_read_fault = DeferredReleaseReadFault::default();
     let failed_state_fault = FailedStateWriteFault::default();
     let backend_unavailable = Arc::new(AtomicBool::new(false));
+    let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
     let mut carol = EngineBuilder::new(FaultStorage {
@@ -4637,6 +4638,7 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
     .identity(pad32(b"carol-retire-atomic"))
     .account_identity_proof_signer(proof_signer(b"carol-retire-atomic"))
     .feature_registry(selfremove_registry())
+    .convergence_clock(Arc::new(clock.clone()))
     .peeler(Box::new(MarkerOpaquePeeler {
         backend_unavailable: backend_unavailable.clone(),
     }))
@@ -4688,7 +4690,7 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
                 .local_copy_welcome_created_at,
             Some(Timestamp(1_000_000_000))
         );
-        carol.set_deferred_peel_residence_ms(0);
+        carol.set_deferred_peel_residence_ms(1_000);
     }
 
     // Two retained rows in group A.
@@ -4724,6 +4726,10 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
     carol.set_deferred_peel_limits_for_tests(512, usize::MAX, row_bytes.saturating_mul(2));
 
     if let DeferredRetirementCase::ExpiredRelease { fail_group_read } = case {
+        // Attempt the rows once before residence expiry so they record
+        // `last_context_fingerprint` and then take the immediate due-release path.
+        assert_eq!(carol.retry_deferred_peels(&group_a).unwrap(), 0);
+        clock.advance_ms(1_500);
         let before_group = handle.get_group(&group_a).unwrap();
         let before_mls = handle.group_replay_state_fingerprint(&group_a).unwrap();
         assert!(before_mls.is_some());

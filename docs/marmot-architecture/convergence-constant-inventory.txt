@@ -40,6 +40,7 @@ A2|crates/marmot-app/src/runtime/account_worker.rs|MIN_CONVERGENCE_SETTLEMENT_DE
 A3|crates/marmot-app/src/runtime/account_worker.rs|CONVERGENCE_RETRY_BASE_DELAY
 A3|crates/marmot-app/src/runtime/account_worker.rs|CONVERGENCE_RETRY_MAX_DELAY
 A4|crates/marmot-app/src/runtime/account_worker.rs|CONVERGENCE_UNSETTLED_MAX_REARMS
+A4|crates/marmot-app/src/runtime/account_worker.rs|CONVERGENCE_READY_NOOP_MAX_REARMS
 A5|crates/marmot-app/src/runtime/account_worker.rs|IDLE_CONVERGENCE_TIMER_DELAY
 A6|crates/marmot-app/src/client/history_recovery/epoch_stall.rs|EPOCH_STALL_BACKFILL_THRESHOLD
 A7|crates/marmot-app/src/lib.rs|APP_RUNTIME_RELAY_REBUILD_LOOKBACK
