@@ -1647,10 +1647,16 @@ async fn app_worker_completes_quorum_secondary_relay_in_background() {
     let storage = app.account_storage("alice").unwrap();
     timeout(SETTLE, async {
         loop {
+            // Fence through the worker rather than spinning on `list_outbound_fanouts()`
+            // with `yield_now()`: the test handle shares SQLite's connection mutex with
+            // the worker, so a tight polling loop on this 2-thread runtime can starve
+            // `run_scheduled` / `fanout_tail_runs.settle` under lock barging.
+            crate::worker_fences::worker_round_trip(&runtime, "alice")
+                .await
+                .unwrap();
             if storage.list_outbound_fanouts().unwrap().is_empty() {
                 break;
             }
-            tokio::task::yield_now().await;
         }
     })
     .await

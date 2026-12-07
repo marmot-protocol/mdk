@@ -743,6 +743,7 @@ class ClassifierTests(unittest.TestCase):
         )
         self.assertEqual(both_fail_unknown.bucket, Bucket.INFRA_ERROR)
         self.assertIn("baseline break:", both_fail_unknown.reason)
+        self.assertIn(sig.failed_test, both_fail_unknown.reason)
 
     def test_sanitized_predicate_env_and_live_mode_requires_isolation_prefix(self):
         with tempfile.TemporaryDirectory() as tmp_str:
