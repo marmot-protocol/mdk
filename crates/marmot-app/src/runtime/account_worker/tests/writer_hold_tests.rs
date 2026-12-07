@@ -307,6 +307,12 @@ async fn a_held_key_package_resolution_holds_every_command() {
         crate::worker_fences::worker_startup_finished(&runtime, account)
             .await
             .unwrap();
+        // Device groups are on by default, so each worker's opening maintenance
+        // pass runs a detached sign-in slot read over the shared directory
+        // fetcher. Drive (or join) that check now so its schedule advances past
+        // the test and no background slot read can steal the fetch gate meant
+        // for `create_group` (mdk#4096).
+        runtime.check_sign_ins(account).await.unwrap();
     }
 
     let (entered, release) = fetcher.hold_fetches();
