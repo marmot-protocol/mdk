@@ -83,8 +83,14 @@ def _ban_paths(path: Path) -> set[str]:
     return {entry["path"] if isinstance(entry, dict) else entry for entry in entries}
 
 
+def _clippy_config(directory: Path) -> Path | None:
+    """The clippy configuration file in `directory`, as Clippy looks for one."""
+    return next((directory / name for name in (".clippy.toml", "clippy.toml") if (directory / name).is_file()), None)
+
+
 def check_shared_bans(root: Path) -> list[str]:
-    shared = _ban_paths(root / "clippy.toml") if (root / "clippy.toml").is_file() else set()
+    root_config = _clippy_config(root)
+    shared = _ban_paths(root_config) if root_config else set()
     if not shared:
         return []
     errors, checked = [], set()
@@ -92,15 +98,16 @@ def check_shared_bans(root: Path) -> list[str]:
         if member in SHARED_BAN_EXEMPT:
             continue
         directory = Path(member)
-        while directory != Path(".") and not (root / directory / "clippy.toml").is_file():
+        while directory != Path(".") and _clippy_config(root / directory) is None:
             directory = directory.parent
-        config = directory / "clippy.toml"
-        if directory == Path(".") or config in checked:
+        if directory == Path(".") or directory in checked:
             continue
-        checked.add(config)
-        missing = sorted(shared - _ban_paths(root / config))
+        checked.add(directory)
+        config = _clippy_config(root / directory)
+        missing = sorted(shared - _ban_paths(config))
         if missing:
-            errors.append(f"{config.as_posix()}: repeat the root clippy.toml bans it shadows: " + ", ".join(missing))
+            errors.append(f"{config.relative_to(root).as_posix()}: repeat the root clippy.toml bans it shadows: "
+                          + ", ".join(missing))
     return errors
 
 
@@ -177,11 +184,12 @@ def main(argv: list[str] | None = None, root: Path = ROOT, baseline_path: Path |
     if args.allow_increase and not args.update:
         parser.error("--allow-increase only applies with --update")
 
-    policy = check_policy(root) + check_shared_bans(root)
-    if policy:
-        print("lint escapes: workspace lint policy not inherited:", file=sys.stderr)
-        print("\n".join(f"  {error}" for error in policy), file=sys.stderr)
-        return 1
+    for header, errors in (("workspace lint policy not inherited", check_policy(root)),
+                           ("workspace clippy.toml bans not repeated", check_shared_bans(root))):
+        if errors:
+            print(f"lint escapes: {header}:", file=sys.stderr)
+            print("\n".join(f"  {error}" for error in errors), file=sys.stderr)
+            return 1
 
     baseline_path = baseline_path or BASELINE
     baseline = load_baseline(baseline_path)

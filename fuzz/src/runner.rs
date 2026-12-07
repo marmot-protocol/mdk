@@ -390,7 +390,7 @@ pub fn write_worker_progress_file(path: &Path, started: u64, completed: u64) -> 
     let mut opts = OpenOptions::new();
     #[expect(
         clippy::disallowed_methods,
-        reason = "the handle is rewritten in place; fs_private::set_private_file_mode creates it 0600"
+        reason = "one 16-byte write per progress step, without fs_private::write_private's fsync; set_private_file_mode creates it 0600"
     )]
     opts.write(true).create(true).truncate(true);
     set_private_file_mode(&mut opts);

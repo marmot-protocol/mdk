@@ -980,8 +980,12 @@ pub fn create_dir_all_private(path: &Path) -> io::Result<()> {
 
 /// Create `path` and any missing ancestors as 0700 directories without
 /// traversing untrusted symlinks, leaving every directory that already exists,
-/// the leaf included, at the mode it has.
+/// the leaf included, at the mode it has. An empty path (the parent of a bare
+/// file name) names the current directory and creates nothing.
 pub fn create_missing_dirs_private(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         prepare_directory_path(path, PRIVATE_DIR_MODE, ExistingDirectoryMode::Preserve).map(|_| ())
@@ -2011,6 +2015,10 @@ mod unix_tests {
 
         create_missing_dirs_private(&shared).unwrap();
         assert_eq!(mode_of(&shared), 0o755);
+
+        let before = mode_of(Path::new("."));
+        create_missing_dirs_private(Path::new("")).unwrap();
+        assert_eq!(mode_of(Path::new(".")), before);
     }
 
     #[test]

@@ -10,7 +10,7 @@
     "crates/marmot-markdown": 1,
     "crates/marmot-observability": 1,
     "crates/marmot-uniffi": 1,
-    "crates/media-store": 2,
+    "crates/media-store": 1,
     "crates/nostr-directory": 1,
     "crates/transport-nostr-adapter": 1,
     "fuzz": 3
