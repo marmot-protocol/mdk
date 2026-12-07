@@ -23,8 +23,8 @@ use super::error::{DirectoryError, MissingKeyPackageReason, blocking_directory_t
 use super::key_package_recovery::KeyPackageRecoveryRequest;
 use super::observer::DirectoryObserver;
 use super::published_records::{
-    KEY_PACKAGE_FRESHNESS, barrier_allows, barriers_allow_derived_secondary,
-    cached_key_package_ciphersuite, has_candidate_primary_barrier, key_package_queries,
+    KEY_PACKAGE_FRESHNESS, barrier_allows, cached_key_package_ciphersuite,
+    derived_barriers_allow_slot, has_candidate_primary_barrier, key_package_queries,
     key_package_read_page_full, replacement_allows, select_key_packages_from_records,
     watermark_allows,
 };
@@ -481,13 +481,17 @@ impl StoredAvailability {
         let derived_barrier_allows_for_selected = self
             .key_package_id
             .as_deref()
-            .zip(self.key_package_ciphersuite)
             .zip(
                 self.key_package_created_at
                     .and_then(|value| u64::try_from(value).ok()),
             )
-            .is_none_or(|((slot, cs), created_at)| {
-                barriers_allow_derived_secondary(self.barriers.iter(), slot, cs, created_at)
+            .is_none_or(|(slot, created_at)| {
+                derived_barriers_allow_slot(
+                    self.barriers.iter(),
+                    slot,
+                    self.key_package_ciphersuite,
+                    created_at,
+                )
             });
         let selected_allows = |barrier: &PublicKeyPackageBarrierRecord| {
             self.key_package_event_id
@@ -1190,18 +1194,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                 created_at,
                                 freshness,
                             )
-                            && value
-                                .key_package_id
-                                .as_deref()
-                                .zip(value.key_package_ciphersuite)
-                                .is_none_or(|(slot, cs)| {
-                                    barriers_allow_derived_secondary(
-                                        evidence.barriers.iter(),
-                                        slot,
-                                        cs,
-                                        created_at,
-                                    )
-                                })
+                            && value.key_package_id.as_deref().is_none_or(|slot| {
+                                derived_barriers_allow_slot(
+                                    evidence.barriers.iter(),
+                                    slot,
+                                    value.key_package_ciphersuite,
+                                    created_at,
+                                )
+                            })
                     }),
                 FollowAvailabilityState::NotFound => {
                     let read_started_at = value.checked_at;
@@ -1762,6 +1762,137 @@ mod tests {
             project(951),
             FollowAvailabilityState::Ready,
             "derived secondary published strictly after primary barrier remains Ready"
+        );
+    }
+
+    #[test]
+    fn pre_v6_upgraded_availability_fails_closed_when_caches_hold_other_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("directory.sqlite3");
+        let key = SqlCipherKey::raw([0x54; 32]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let kp_created_at = now - 100;
+        let owner = account_id(1);
+        let follow = account_id(2);
+        let primary = [0x11; 32];
+        let primary_hex = hex::encode(primary);
+        let secondary_hex = cgka_traits::derive_suite_slot_hex(&primary, 0x0020);
+        let other_slot_hex = hex::encode([0x22; 32]);
+        let ev_secondary = "aa".repeat(32);
+        let ev_other = "bb".repeat(32);
+
+        let cache = DirectoryCache::open(path.clone(), &key).unwrap();
+        insert_follow(&cache, &owner, &follow, 0);
+        let other_kp_json = serde_json::to_string(&DirectoryKeyPackage {
+            key_package_id: other_slot_hex,
+            key_package_ref_hex: "ee".repeat(32),
+            key_package_event_id: ev_other,
+            key_package_hex: "00".into(),
+            created_at: kp_created_at - 50,
+            source_relays: Vec::new(),
+        })
+        .unwrap();
+        cache
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO directory_users (
+                     account_id_hex, npub, relay_lists_json, key_package_json, updated_at
+                 ) VALUES (?1, 'npub', '{}', ?2, 0)",
+                params![follow, other_kp_json],
+            )
+            .unwrap();
+        // Roll back v6, insert a pre-v6 Ready row for the secondary slot, and upgrade via reopen.
+        cache
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM app_cache_schema_migrations WHERE version = 6;
+                 ALTER TABLE follow_availability DROP COLUMN key_package_ciphersuite;",
+            )
+            .unwrap();
+        cache
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO follow_availability (
+                     follow_account_id_hex, state, checked_at, fresh_until,
+                     key_package_event_id, key_package_id, key_package_created_at,
+                     source, evidence_revision, updated_at
+                 ) VALUES (?1, 'ready', ?2, ?3, ?4, ?5, ?6, 1, 0, ?2)",
+                params![
+                    follow,
+                    now as i64,
+                    (now + 1_000) as i64,
+                    ev_secondary,
+                    secondary_hex,
+                    kp_created_at as i64,
+                ],
+            )
+            .unwrap();
+        cache.close().unwrap();
+
+        let cache = DirectoryCache::open(path, &key).unwrap();
+        let shared = SqliteSharedStorage::in_memory().unwrap();
+        shared
+            .put_public_directory_user(&storage_sqlite::PublicDirectoryUserRecord {
+                account_id_hex: follow.clone(),
+                npub: "npub".into(),
+                profile_json: None,
+                relay_lists_json: "{}".into(),
+                key_package_json: Some(other_kp_json),
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: Vec::new(),
+                follows_created_at: 0,
+            })
+            .unwrap();
+        shared
+            .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                account_id_hex: follow.clone(),
+                key_package_id: primary_hex.clone(),
+                event_id_hex: "cc".repeat(32),
+                deleted_event_id: None,
+                event_created_at: kp_created_at - 1,
+                observed_at: kp_created_at,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            })
+            .unwrap();
+
+        let before = cache
+            .follow_availability_page_with_shared(&owner, None, 100, now, 0, Some(&shared))
+            .unwrap();
+        assert_eq!(before.rows.len(), 1);
+        assert_eq!(
+            before.rows[0].state,
+            FollowAvailabilityState::Ready,
+            "primary barrier strictly older than selected publication must allow Ready"
+        );
+
+        shared
+            .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                account_id_hex: follow,
+                key_package_id: primary_hex,
+                event_id_hex: "dd".repeat(32),
+                deleted_event_id: None,
+                event_created_at: kp_created_at + 50,
+                observed_at: kp_created_at + 60,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            })
+            .unwrap();
+
+        let after = cache
+            .follow_availability_page_with_shared(&owner, None, 100, now, 0, Some(&shared))
+            .unwrap();
+        assert_eq!(after.rows.len(), 1);
+        assert_eq!(
+            after.rows[0].state,
+            FollowAvailabilityState::Unknown,
+            "upgraded Ready row must fail closed when caches hold another slot and a candidate primary barrier applies"
         );
     }
 }

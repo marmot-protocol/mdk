@@ -4,7 +4,7 @@
 
 ### Added
 
-- Implemented derived KeyPackage suite-slot helpers (`SUITE_SLOT_DERIVATION_DOMAIN`, `derive_suite_slot`, `derive_suite_slot_hex`, `parse_canonical_slot_id`) in `cgka-traits` for deterministic secondary `0x0001`-primary-slot derivation (`#3974`).
+- Implemented derived KeyPackage suite-slot helpers (`SUITE_SLOT_DERIVATION_DOMAIN`, `derive_suite_slot`, `derive_suite_slot_hex`, `parse_canonical_slot_id`) in `cgka-traits` for deterministic derivation of secondary slots from the `0x0001` primary slot (`#3974`).
 - Added full-list `LeafNode.capabilities.ciphersuites` advertisement on KeyPackages and own commits, and `Engine::{own_leaf_ciphersuites_stale, own_leaf_advertises_ciphersuite, sibling_leaf_advertises_ciphersuite}` in `cgka-engine` while keeping the default runtime suite gate unchanged (`#3974`, `#3973`).
 
 ### Changed

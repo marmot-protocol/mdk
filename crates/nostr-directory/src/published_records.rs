@@ -1973,7 +1973,7 @@ pub(crate) fn has_candidate_primary_barrier<'a>(
     })
 }
 
-pub(crate) fn barriers_allow_derived_secondary<'a>(
+fn barriers_allow_derived_secondary<'a>(
     mut barriers: impl Iterator<Item = &'a PublicKeyPackageBarrierRecord>,
     slot: &str,
     ciphersuite: u16,
@@ -1994,6 +1994,20 @@ pub(crate) fn barriers_allow_derived_secondary<'a>(
                     && derive_suite_slot(&primary_slot, ciphersuite) == secondary_slot
             })
     })
+}
+
+/// Applies primary-slot address-deletion cascading when `ciphersuite` is known,
+/// and fails closed when an unrecovered pre-v6 selection faces a candidate primary barrier.
+pub(crate) fn derived_barriers_allow_slot<'a>(
+    barriers: impl Iterator<Item = &'a PublicKeyPackageBarrierRecord> + Clone,
+    slot: &str,
+    ciphersuite: Option<u16>,
+    created_at: u64,
+) -> bool {
+    match ciphersuite {
+        Some(cs) => barriers_allow_derived_secondary(barriers, slot, cs, created_at),
+        None => !has_candidate_primary_barrier(barriers, slot, created_at),
+    }
 }
 
 fn derived_secondary_allowed_by_barriers<'a>(
