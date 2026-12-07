@@ -73,7 +73,7 @@ mod tests {
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        const CAPACITY: usize = 12;
+        const CAPACITY: usize = 24;
         struct Slot {
             pointer: AtomicUsize,
             length: AtomicUsize,
@@ -192,12 +192,12 @@ mod tests {
         let _lock = audit::test_lock();
         let before = audit::live_allocations();
         let words = boxed(MarmotRecoveryWords::from(RecoveryWordsFfi {
-            words: std::iter::repeat_n("abandon".to_owned(), 11)
-                .chain(["about".into()])
+            words: std::iter::repeat_n("abandon".to_owned(), 23)
+                .chain(["art".into()])
                 .collect(),
-            confirm_positions: vec![1, 12],
+            confirm_positions: vec![1, 24],
         }));
-        assert_eq!(audit::live_allocations(), before + 15);
+        assert_eq!(audit::live_allocations(), before + 27);
         let status = boxed(MarmotBackupRestoreStatus::from(BackupRestoreStatusFfi {
             operation: Some("ab".repeat(16)),
             phase: BackupRestorePhaseFfi::Partial,
@@ -210,7 +210,7 @@ mod tests {
         }));
         let hints = boxed(MarmotBackupHistoryAvailabilityList::from(vec![
             BackupHistoryAvailabilityFfi {
-                recovery_public_key_hex: "cd".repeat(32),
+                recovery_public_key_hex: "cd".repeat(1223),
                 newest_written_at: 17,
                 backups: 2,
             },
@@ -225,7 +225,7 @@ mod tests {
         let backup = boxed(MarmotHistoryImportProvenance::from(
             HistoryImportProvenanceFfi::Backup {
                 source: BackupHistorySourceFfi {
-                    recovery_public_key_hex: "22".repeat(32),
+                    recovery_public_key_hex: "22".repeat(1223),
                     backup_id_hex: "33".repeat(16),
                     head_sha256_hex: "44".repeat(32),
                     written_at: 27,
@@ -244,8 +244,8 @@ mod tests {
             // Same free_boxed/CFree boundary used by the parent's opt_rec.
             crate::memory::free_boxed(device);
             crate::memory::free_boxed(backup);
-            assert_eq!((*words).words_len, 12);
-            assert_eq!(*(*words).confirm_positions.add(1), 12);
+            assert_eq!((*words).words_len, 24);
+            assert_eq!(*(*words).confirm_positions.add(1), 24);
             assert_eq!(
                 std::ffi::CStr::from_ptr(*(*words).words).to_str().unwrap(),
                 "abandon"
@@ -280,13 +280,13 @@ mod tests {
                 std::ffi::CStr::from_ptr((*(*hints).items).recovery_public_key_hex)
                     .to_str()
                     .unwrap(),
-                "cd".repeat(32)
+                "cd".repeat(1223)
             );
             let observation = root_erasure_observer::watch(&*words);
             marmot_recovery_words_free(words);
             let outcome = observation.finish();
             assert_eq!(
-                outcome.watched, 11,
+                outcome.watched, 23,
                 "the root still owns the remaining words"
             );
             assert_eq!(

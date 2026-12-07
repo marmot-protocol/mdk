@@ -176,7 +176,7 @@ pub(super) async fn read_backup_pointer_discovery(
     account_id_hex: &str,
     key: &[u8],
 ) -> Result<BackupPointerDiscovery, AppError> {
-    let address = backup_address(key);
+    let address = backup_address(key)?;
     let query = DirectoryEventQuery::address(
         KIND_BACKUP_POINTER,
         account_id_hex,
@@ -302,6 +302,12 @@ impl BackupPass {
     }
 
     async fn pass(&self) -> Result<PassReport, AppError> {
+        if marmot_session::recovery_key_version(&self.key).is_none() {
+            return Ok(PassReport {
+                newest: None,
+                pointer: None,
+            });
+        }
         let (listed, replaces) = self.fetch_pointer().await?;
         self.delete_condemned(&listed).await;
         let newest = listed.first().map(|entry| entry.written_at);
@@ -487,8 +493,10 @@ impl BackupPass {
         write: &BackupWrite,
         now: u64,
     ) -> Result<(PointerEntry, BackupIndex), AppError> {
+        let version = marmot_session::recovery_key_version(&self.key)
+            .ok_or_else(|| backup_error("backup_recovery_key"))?;
         let id = new_backup_id();
-        let archive_key = Arc::new(ArchiveKey::generate());
+        let archive_key = Arc::new(ArchiveKey::generate(version));
         let key = self.key.clone();
         self.ledger(move |storage| Ok(storage.app_storage().begin_backup_run(&id, &key, now)?))
             .await?;
@@ -692,8 +700,13 @@ impl BackupPass {
             Ok(())
         })
         .await?;
-        let content = BackupPointer::new(kept.into_iter().map(|backup| backup.entry).collect())
-            .seal(&self.key)?;
+        let version = marmot_session::recovery_key_version(&self.key)
+            .ok_or_else(|| backup_error("backup_recovery_key"))?;
+        let content = BackupPointer::new(
+            version,
+            kept.into_iter().map(|backup| backup.entry).collect(),
+        )
+        .seal(&self.key)?;
         let mut run = [0_u8; BACKUP_ID_LEN];
         hex::decode_to_slice(&own.id, &mut run).map_err(|_| backup_error("backup_format"))?;
         Ok(PendingPointer {
@@ -1028,7 +1041,7 @@ impl AppClient {
                 &NostrTransportEvent::new_unsigned_at(
                     summary.account_id_hex.clone(),
                     KIND_BACKUP_POINTER,
-                    vec![vec!["d".to_owned(), backup_address(key)]],
+                    vec![vec!["d".to_owned(), backup_address(key)?]],
                     content,
                     created_at,
                 ),

@@ -829,7 +829,7 @@ async fn a_partial_backup_restore_keeps_its_prefix_and_retries_older_unique_hist
     // derived key; no fixed AEAD key/nonce pair is reused for changed bytes.
     old_index.written_at -= 2 * DAY;
     let key_bytes = zeroize::Zeroizing::new(opened_archive_key(&head, &words));
-    let key = ArchiveKey::from_opened(&key_bytes).unwrap();
+    let key = ArchiveKey::from_opened(head.version, &key_bytes).unwrap();
     let older_id = crate::backup_archive::new_backup_id();
     let old_head = BackupHead::seal(older_id, &key, &words.public, &old_index)
         .unwrap()
@@ -921,4 +921,126 @@ async fn a_partial_backup_restore_keeps_its_prefix_and_retries_older_unique_hist
     assert!(
         matches!(row.history_import_provenance, Some(HistoryImportProvenance::Backup(source)) if source.backup_id == older_id)
     );
+}
+
+/// A legacy 12-word v1 key in storage/roster continues writing `"v": 1` backups
+/// that restore cleanly via the 12-word BIP-39 phrase on another device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_12_word_v1_backup_writes_and_restores_end_to_end() {
+    let blossom = local_blossom();
+    let mut devices = phone_and_laptop_on(MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    })
+    .await;
+    let v1_words = legacy_v1_words([0x15; RECOVERY_V1_ENTROPY_LEN]);
+    storage(&devices.phone_app)
+        .keep_recovery_key(&v1_words.public)
+        .unwrap();
+    let chat = devices
+        .phone
+        .create_group("legacy v1 chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let message_id = send_text(&mut devices.phone, &chat, "from legacy v1 backup").await;
+    write_backup(&mut devices.phone).await;
+
+    add_laptop(&mut devices, &chat).await;
+    let status = restore(&mut devices.laptop, &v1_words).await;
+    assert_eq!(status.phase, BackupRestorePhase::Complete);
+    assert_eq!(status.imported_events, 1);
+
+    let reader = storage(&devices.laptop_app);
+    let row = reader
+        .timeline_message(&hex::encode(chat.as_slice()), &message_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.plaintext, "from legacy v1 backup");
+    assert!(matches!(
+        row.history_import_provenance,
+        Some(HistoryImportProvenance::Backup(source))
+            if source.recovery_public_key == v1_words.public
+    ));
+    let availability = devices.laptop.backup_history_availability(&chat).unwrap();
+    assert_eq!(availability.len(), 1);
+    assert_eq!(availability[0].recovery_public_key, v1_words.public);
+    assert_eq!(availability[0].recovery_public_key.len(), 32);
+}
+
+/// Upgrading recovery words from 12-word v1 to 24-word v2 keeps both keys'
+/// backup catalogs and provenance independent: restoring old v1 words and new
+/// v2 words both work on the same account and expose distinct availability hints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrading_v1_to_v2_preserves_independent_catalogs_and_restores_both() {
+    let blossom = local_blossom();
+    let mut devices = phone_and_laptop_on(MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    })
+    .await;
+    let v1_words = legacy_v1_words([0x21; RECOVERY_V1_ENTROPY_LEN]);
+    storage(&devices.phone_app)
+        .keep_recovery_key(&v1_words.public)
+        .unwrap();
+    let chat = devices
+        .phone
+        .create_group("upgraded chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let v1_message_id = send_text(&mut devices.phone, &chat, "history before v2 upgrade").await;
+    write_backup(&mut devices.phone).await;
+
+    // Upgrade to 24-word v2 recovery words and write a fresh v2 backup with new history.
+    let v2_words = confirm_words(&mut devices.phone).await;
+    assert_eq!(
+        v2_words.public.len(),
+        cgka_engine::recovery_key::RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN
+    );
+    let v2_message_id = send_text(&mut devices.phone, &chat, "history after v2 upgrade").await;
+    due_now(&devices.phone);
+    write_backup(&mut devices.phone).await;
+
+    add_laptop(&mut devices, &chat).await;
+    let v1_status = restore(&mut devices.laptop, &v1_words).await;
+    assert_eq!(v1_status.phase, BackupRestorePhase::Complete);
+    assert_eq!(v1_status.imported_events, 1);
+
+    let v2_status = restore(&mut devices.laptop, &v2_words).await;
+    assert_eq!(v2_status.phase, BackupRestorePhase::Complete);
+    assert_eq!(v2_status.imported_events, 1);
+
+    let reader = storage(&devices.laptop_app);
+    let chat_hex = hex::encode(chat.as_slice());
+    let row_v1 = reader
+        .timeline_message(&chat_hex, &v1_message_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_v1.plaintext, "history before v2 upgrade");
+    assert!(matches!(
+        row_v1.history_import_provenance,
+        Some(HistoryImportProvenance::Backup(source)) if source.recovery_public_key == v1_words.public
+    ));
+    let row_v2 = reader
+        .timeline_message(&chat_hex, &v2_message_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_v2.plaintext, "history after v2 upgrade");
+    assert!(matches!(
+        row_v2.history_import_provenance,
+        Some(HistoryImportProvenance::Backup(source)) if source.recovery_public_key == v2_words.public
+    ));
+
+    let availability = devices.laptop.backup_history_availability(&chat).unwrap();
+    let mut keys: Vec<Vec<u8>> = availability
+        .into_iter()
+        .map(|entry| entry.recovery_public_key)
+        .collect();
+    let mut expected = vec![v1_words.public, v2_words.public];
+    keys.sort();
+    expected.sort();
+    assert_eq!(keys, expected);
 }

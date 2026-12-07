@@ -23,7 +23,11 @@ use crate::backup_archive::{
 };
 use crate::client::backup_writer::KIND_BACKUP_POINTER;
 use crate::history_bundle::HISTORY_BUNDLE_MAX_PLAINTEXT;
-use cgka_engine::recovery_key::{RECOVERY_ENTROPY_LEN, open_with_recovery_key};
+use cgka_engine::recovery_key::{
+    RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN, RecoveryKeyHpkeSuite, RecoveryKeyVersion,
+    derive_recovery_key_pair_v1, open_with_recovery_key_v1, open_with_recovery_key_v2,
+    recovery_key_version, recovery_v2_tagged_public_key,
+};
 use cgka_traits::app_components::AccountEntryV1;
 use openmls_rust_crypto::RustCrypto;
 use sha2::{Digest as _, Sha256};
@@ -36,8 +40,9 @@ const ANY_TIME: u64 = i64::MAX as u64;
 /// Confirmed recovery words: their public half, entropy, private half and
 /// phrase.
 struct Words {
+    version: RecoveryKeyVersion,
     public: Vec<u8>,
-    entropy: [u8; RECOVERY_ENTROPY_LEN],
+    entropy: Vec<u8>,
     private: Vec<u8>,
     phrase: String,
 }
@@ -50,10 +55,23 @@ async fn confirm_words(device: &mut AppClient) -> Words {
         .unwrap();
     let (public, private) = key_pair_of(&shown);
     Words {
+        version: RecoveryKeyVersion::V2,
         public,
-        entropy: entropy_of(&shown),
+        entropy: entropy_of(&shown).to_vec(),
         private,
         phrase: shown.words.join(" "),
+    }
+}
+
+fn legacy_v1_words(entropy: [u8; RECOVERY_V1_ENTROPY_LEN]) -> Words {
+    let pair = derive_recovery_key_pair_v1(&RustCrypto::default(), &entropy).unwrap();
+    let mnemonic = bip39::Mnemonic::from_entropy(&entropy).unwrap();
+    Words {
+        version: RecoveryKeyVersion::V1,
+        public: pair.public,
+        entropy: entropy.to_vec(),
+        private: pair.private.to_vec(),
+        phrase: mnemonic.words().collect::<Vec<_>>().join(" "),
     }
 }
 
@@ -101,7 +119,7 @@ async fn linked_writer(blossom: &LocalBlossom) -> (Devices, GroupId, GroupId, Wo
 
 /// The newest backup pointer the relay holds under `key`.
 fn pointer_event(relay: &ScriptedPushRelayClient, key: &[u8]) -> Option<NostrTransportEvent> {
-    let address = backup_address(key);
+    let address = backup_address(key).unwrap();
     relay
         .published_events
         .lock()
@@ -165,8 +183,10 @@ async fn publish_pointer_at(
     let unsigned = NostrTransportEvent::new_unsigned_at(
         summary.account_id_hex,
         KIND_BACKUP_POINTER,
-        vec![vec!["d".to_owned(), backup_address(key)]],
-        BackupPointer::new(backups).seal(key).unwrap(),
+        vec![vec!["d".to_owned(), backup_address(key).unwrap()]],
+        BackupPointer::new(recovery_key_version(key).unwrap(), backups)
+            .seal(key)
+            .unwrap(),
         at,
     );
     let event = device
@@ -249,7 +269,24 @@ fn blobs_of(blossom: &LocalBlossom, entry: &PointerEntry, key: &[u8]) -> BTreeSe
 
 fn opened_archive_key(head: &BackupHead, words: &Words) -> Vec<u8> {
     let (context, sealed) = head.sealed_archive_key();
-    open_with_recovery_key(&RustCrypto::default(), &words.entropy, &context, sealed)
+    let crypto = RustCrypto::default();
+    let opened = match words.version {
+        RecoveryKeyVersion::V1 => {
+            let entropy: [u8; RECOVERY_V1_ENTROPY_LEN] = words.entropy.clone().try_into().unwrap();
+            open_with_recovery_key_v1(&crypto, &entropy, &context, sealed)
+        }
+        RecoveryKeyVersion::V2 => {
+            let entropy: [u8; RECOVERY_V2_ENTROPY_LEN] = words.entropy.clone().try_into().unwrap();
+            open_with_recovery_key_v2(
+                &crypto,
+                &entropy,
+                RecoveryKeyHpkeSuite::DEFAULT_V2,
+                &context,
+                sealed,
+            )
+        }
+    };
+    opened
         .unwrap()
         .expect("the words open the archive key")
         .to_vec()
@@ -296,7 +333,9 @@ async fn the_writer_lists_its_backup_once_a_relay_accepts_the_pointer() {
         blobs_of(&blossom, &listed[0], &words.public)
     );
 
-    let archive_key = ArchiveKey::from_opened(&opened_archive_key(&head, &words)).unwrap();
+    assert_eq!(head.version, words.version);
+    let archive_key =
+        ArchiveKey::from_opened(head.version, &opened_archive_key(&head, &words)).unwrap();
     let blobs = blossom.blobs.lock().unwrap().clone();
     let bundles = index
         .blobs()
@@ -773,7 +812,10 @@ async fn far_future_floor_blocks_rotated_recovery_key_without_upload_sign_or_adv
     let unsigned = NostrTransportEvent::new_unsigned_at(
         summary.account_id_hex.clone(),
         KIND_BACKUP_POINTER,
-        vec![vec!["d".to_owned(), backup_address(&rotated.public)]],
+        vec![vec![
+            "d".to_owned(),
+            backup_address(&rotated.public).unwrap(),
+        ]],
         "ciphertext".to_owned(),
         now,
     );
@@ -827,12 +869,12 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
         .lock()
         .unwrap()
         .insert(victim_hash.clone(), victim_bytes.clone());
-    let wrong_public = cgka_engine::recovery_key::derive_recovery_key_pair(
+    let wrong_public = recovery_v2_tagged_public_key(
         &RustCrypto::default(),
-        &[0x99; RECOVERY_ENTROPY_LEN],
+        &[0x99; RECOVERY_V2_ENTROPY_LEN],
+        RecoveryKeyHpkeSuite::DEFAULT_V2,
     )
-    .unwrap()
-    .public;
+    .unwrap();
     let mut unauth_index = BackupIndex::new(100, &slot_of(&phone));
     unauth_index.small_state = Some(BlobLocator {
         sha256: victim_hash.clone(),
@@ -842,7 +884,7 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
     let unauth_id = [0xee; 16];
     let unauth_head = BackupHead::seal(
         unauth_id,
-        &ArchiveKey::generate(),
+        &ArchiveKey::generate(RecoveryKeyVersion::V2),
         &wrong_public,
         &unauth_index,
     )
@@ -860,7 +902,7 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
         let id = [index; 16];
         let head = BackupHead::seal(
             id,
-            &ArchiveKey::generate(),
+            &ArchiveKey::generate(RecoveryKeyVersion::V2),
             &key,
             &BackupIndex::new(1_000 + u64::from(index), &slot_of(&phone)),
         )
@@ -1776,6 +1818,103 @@ async fn the_runtime_writes_a_due_backup() {
     assert_eq!(ledger.backup_runs().unwrap(), after_stop);
     assert_eq!(pointers_published(&relay), 1);
     replacement.shutdown().await;
+}
+
+/// An account whose roster still holds an unreplaced 32-byte legacy v1
+/// `recovery_public_key` keeps writing v1 backups (`"v": 1` head and pointer)
+/// until recovery words are replaced, after which the writer writes v2
+/// (`"v": 2` head and pointer, 1,223-byte `tagged_pk`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreplaced_v1_roster_key_keeps_writing_v1_until_replaced_with_v2_words() {
+    let blossom = local_blossom();
+    let mut devices = phone_and_laptop_on(MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    })
+    .await;
+    let v1_words = legacy_v1_words([0x12; RECOVERY_V1_ENTROPY_LEN]);
+    storage(&devices.phone_app)
+        .keep_recovery_key(&v1_words.public)
+        .unwrap();
+    let chat = devices
+        .phone
+        .create_group("v1-then-v2", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    send_text(&mut devices.phone, &chat, "under v1 key").await;
+    devices
+        .laptop
+        .dev_record_confirmed_device_link(devices.link.clone())
+        .unwrap();
+    let group = devices
+        .phone
+        .dev_create_device_group(devices.link.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        roster(&devices.phone, &group).account.recovery_public_key,
+        Some(v1_words.public.clone())
+    );
+
+    due_now(&devices.phone);
+    devices.phone.drive_backup_pass().await;
+    let v1_event = pointer_event(&devices.relay, &v1_words.public).expect("v1 pointer published");
+    let v1_pointer = BackupPointer::open(&v1_event.content, &v1_words.public).unwrap();
+    assert_eq!(v1_pointer.v, 1);
+    assert_eq!(v1_pointer.backups.len(), 1);
+    let (v1_head, v1_index) = read_backup(&blossom, &v1_pointer.backups[0], &v1_words.public);
+    assert_eq!(v1_head.version, RecoveryKeyVersion::V1);
+    assert!(v1_head.encode().starts_with(br#"{"v":1,"#));
+    let v1_archive_key = ArchiveKey::from_opened(
+        RecoveryKeyVersion::V1,
+        &opened_archive_key(&v1_head, &v1_words),
+    )
+    .unwrap();
+    let blobs = blossom.blobs.lock().unwrap().clone();
+    let (_, v1_chat, v1_blob) = v1_index.blobs().next().unwrap();
+    assert_eq!(
+        open_backup_bundle(
+            &v1_archive_key,
+            0,
+            v1_chat,
+            v1_blob,
+            &blobs[&v1_blob.sha256]
+        )
+        .unwrap()
+        .events[0]
+            .event
+            .content,
+        "under v1 key"
+    );
+
+    // Replacing words upgrades to 24-word v2 while keeping writer and writing v2 archives.
+    let v2_words = confirm_words(&mut devices.phone).await;
+    assert_eq!(
+        v2_words.public.len(),
+        cgka_engine::recovery_key::RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN
+    );
+    assert_eq!(
+        roster(&devices.phone, &group).account.recovery_public_key,
+        Some(v2_words.public.clone())
+    );
+    due_now(&devices.phone);
+    devices.phone.drive_backup_pass().await;
+    let v2_event = pointer_event(&devices.relay, &v2_words.public).expect("v2 pointer published");
+    let v2_pointer = BackupPointer::open(&v2_event.content, &v2_words.public).unwrap();
+    assert_eq!(v2_pointer.v, 2);
+    assert_eq!(v2_pointer.backups.len(), 1);
+    let (v2_head, _) = read_backup(&blossom, &v2_pointer.backups[0], &v2_words.public);
+    assert_eq!(v2_head.version, RecoveryKeyVersion::V2);
+    assert!(v2_head.encode().starts_with(br#"{"v":2,"#));
+    assert!(
+        ArchiveKey::from_opened(
+            RecoveryKeyVersion::V2,
+            &opened_archive_key(&v2_head, &v2_words)
+        )
+        .is_some()
+    );
 }
 
 #[path = "backup_restore.rs"]

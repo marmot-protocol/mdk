@@ -45,13 +45,13 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 hashbrown = { version = "0.17" }
 hex = { version = "0.4" }
 hpke-rs = { version = "0.8", features = ["hazmat", "serialization"] }
-hpke-rs-rust-crypto = { version = "0.8", default-features = false, features = ["experimental"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["alloc", "ctutils", "extra-sizes", "subtle", "zeroize"] }
 k256 = { version = "0.14", default-features = false, features = ["ecdh", "schnorr"] }
 libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["default-no-std"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
 miniz_oxide = { version = "0.8", features = ["simd"] }
+module-lattice = { version = "0.2", default-features = false, features = ["alloc", "ctutils"] }
 nostr-246d23c3039e19de = { package = "nostr", git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["nip46", "nip49", "nip59", "os-rng", "std"] }
 nostr-8e56bb57e3bdefa1 = { package = "nostr", version = "0.44", features = ["nip59"] }
 num-traits = { version = "0.2", features = ["i128"] }

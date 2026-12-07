@@ -349,7 +349,7 @@ fn prepared_conversion_reuses_rows_and_text_but_keeps_all_visible_changes() {
         for written_at in [41, 42] {
             rows[0].history_import_provenance = Some(app::HistoryImportProvenance::Backup(
                 app::BackupHistorySource {
-                    recovery_public_key: [2; 32],
+                    recovery_public_key: vec![2; 32],
                     backup_id: [3; 16],
                     head_sha256: [4; 32],
                     written_at,

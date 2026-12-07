@@ -3575,7 +3575,7 @@ Replace the largest event, in bytes of serialized event JSON, each listed relay 
 
 ### `marmot_backup_history_availability`
 
-Read current-chat private availability hints. The MLS id is variable-length; no hint creates membership or proves content is downloadable. Free the returned list with `marmot_backup_history_availability_list_free`.
+Read current-chat private availability hints. The MLS id is variable-length; `recovery_public_key_hex` is variable-length hex (2,446 hex chars for Recovery Key v2 `tagged_pk`, 64 hex chars for legacy v1 X25519 keys), with no C ABI change. No hint creates membership or proves content is downloadable. Free the returned list with `marmot_backup_history_availability_list_free`.
 
 ### `marmot_backup_history_availability_list_free`
 
@@ -3619,11 +3619,11 @@ Deep-free an owned settings record; NULL is allowed. This changes no backup sett
 
 ### `marmot_begin_backup_restore`
 
-Start one manual current-membership history restore with borrowed recovery words. Keep input valid until this blocking call returns, then clear host copies; MDK never retains its pointer. Free the returned status and retain its opaque account-scoped token if cancellation is needed. This never joins chats or changes the current recovery key.
+Start one manual current-membership history restore with borrowed recovery words; accepts both 24-word Recovery Key v2 and legacy 12-word v1 phrases and rejects other word counts. Keep input valid until this blocking call returns, then clear host copies; MDK never retains its pointer. Free the returned status and retain its opaque account-scoped token if cancellation is needed. This never joins chats or changes the current recovery key.
 
 ### `marmot_begin_recovery_words`
 
-Generate twelve setup words and two 1-based confirmation positions. Display once, never log/persist, and free output with `marmot_recovery_words_free`, which erases the returned word buffers before release. Clear host copies separately; earlier managed/FFI copies are outside that free's scope.
+Generate twenty-four Recovery Key v2 setup words (`MLKEM768-X25519` / `HKDF-SHA384` / `ChaCha20Poly1305`) and two 1-based confirmation positions. Display once, never log/persist, and free output with `marmot_recovery_words_free`, which erases the returned word buffers before release. Clear host copies separately; earlier managed/FFI copies are outside that free's scope.
 
 ### `marmot_cancel_backup_restore`
 

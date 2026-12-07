@@ -61,7 +61,7 @@ pub fn validate_received_private_key_package_for_ciphersuite(
         suite,
     )
 }
-pub use cgka_engine::recovery_key::RECOVERY_ENTROPY_LEN;
+pub use cgka_engine::recovery_key::{RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN};
 use cgka_engine::{Engine, EngineBuilder, RollbackPass};
 pub use cgka_engine::{
     RatchetTreeBlobError, RatchetTreeBlobKey, RatchetTreeFetchInspection,
@@ -3542,12 +3542,20 @@ impl AccountDeviceSession {
             .open_history_for_ciphersuite(context, sealed, suite)?)
     }
 
-    /// See [`cgka_engine::engine::Engine::recovery_public_key`].
-    pub fn recovery_public_key(
+    /// See [`cgka_engine::engine::Engine::recovery_public_key_v1`].
+    pub fn recovery_public_key_v1(
         &self,
-        entropy: &[u8; RECOVERY_ENTROPY_LEN],
+        entropy: &[u8; RECOVERY_V1_ENTROPY_LEN],
     ) -> SessionResult<Vec<u8>> {
-        Ok(self.engine.recovery_public_key(entropy)?)
+        Ok(self.engine.recovery_public_key_v1(entropy)?)
+    }
+
+    /// See [`cgka_engine::engine::Engine::recovery_public_key_v2`].
+    pub fn recovery_public_key_v2(
+        &self,
+        entropy: &[u8; RECOVERY_V2_ENTROPY_LEN],
+    ) -> SessionResult<Vec<u8>> {
+        Ok(self.engine.recovery_public_key_v2(entropy)?)
     }
 
     /// See [`cgka_engine::engine::Engine::seal_to_recovery_key`].
@@ -3561,16 +3569,28 @@ impl AccountDeviceSession {
             .seal_to_recovery_key(recovery_public_key, context, plaintext)
     }
 
-    /// See [`cgka_engine::engine::Engine::open_with_recovery_key`].
-    pub fn open_with_recovery_key(
+    /// See [`cgka_engine::engine::Engine::open_with_recovery_key_v1`].
+    pub fn open_with_recovery_key_v1(
         &self,
-        entropy: &[u8; RECOVERY_ENTROPY_LEN],
+        entropy: &[u8; RECOVERY_V1_ENTROPY_LEN],
         context: &[u8],
         sealed: &[u8],
     ) -> SessionResult<Option<SecretBytes>> {
         Ok(self
             .engine
-            .open_with_recovery_key(entropy, context, sealed)?)
+            .open_with_recovery_key_v1(entropy, context, sealed)?)
+    }
+
+    /// See [`cgka_engine::engine::Engine::open_with_recovery_key_v2`].
+    pub fn open_with_recovery_key_v2(
+        &self,
+        entropy: &[u8; RECOVERY_V2_ENTROPY_LEN],
+        context: &[u8],
+        sealed: &[u8],
+    ) -> SessionResult<Option<SecretBytes>> {
+        Ok(self
+            .engine
+            .open_with_recovery_key_v2(entropy, context, sealed)?)
     }
 
     /// See `CgkaEngine::withdraw_device_group_welcome`.

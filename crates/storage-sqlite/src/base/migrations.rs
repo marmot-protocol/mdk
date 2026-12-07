@@ -479,6 +479,8 @@ mod migration_0243_chat_activity_anchors;
 mod migration_0244_sign_in_ciphersuite;
 #[path = "migrations/0245_ratchet_tree_reference_receive.rs"]
 mod migration_0245_ratchet_tree_reference_receive;
+#[path = "migrations/0246_widen_backup_recovery_keys.rs"]
+mod migration_0246_widen_backup_recovery_keys;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1803,6 +1805,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0245_ratchet_tree_reference_receive",
         suspend_foreign_keys: &[],
         apply: migration_0245_ratchet_tree_reference_receive::apply,
+    },
+    Migration {
+        version: 246,
+        name: "0246_widen_backup_recovery_keys",
+        suspend_foreign_keys: migration_0246_widen_backup_recovery_keys::SUSPEND_FOREIGN_KEYS,
+        apply: migration_0246_widen_backup_recovery_keys::apply,
     },
 ];
 

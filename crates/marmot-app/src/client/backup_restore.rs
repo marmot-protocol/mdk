@@ -4,6 +4,9 @@
 
 use crate::AppError;
 use bip39::{Language, Mnemonic};
+use marmot_session::{
+    RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN, RecoveryKeyVersion, recovery_key_version,
+};
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -79,7 +82,7 @@ pub enum BackupRestorePhase {
 /// identity distinguishes old words without retaining those words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupHistoryAvailability {
-    pub recovery_public_key: [u8; 32],
+    pub recovery_public_key: Vec<u8>,
     pub newest_written_at: u64,
     pub backups: u32,
 }
@@ -124,7 +127,21 @@ fn restore_error(reason: &'static str) -> AppError {
     AppError::DeviceGroupRefused(reason)
 }
 
-fn recovery_entropy(words: BackupRestoreWords) -> Result<Zeroizing<[u8; 16]>, AppError> {
+enum RestoreEntropy {
+    V1(Zeroizing<[u8; RECOVERY_V1_ENTROPY_LEN]>),
+    V2(Zeroizing<[u8; RECOVERY_V2_ENTROPY_LEN]>),
+}
+
+impl RestoreEntropy {
+    const fn version(&self) -> RecoveryKeyVersion {
+        match self {
+            Self::V1(_) => RecoveryKeyVersion::V1,
+            Self::V2(_) => RecoveryKeyVersion::V2,
+        }
+    }
+}
+
+fn recovery_entropy(words: BackupRestoreWords) -> Result<RestoreEntropy, AppError> {
     // Bound the normalized copy by the actual English dictionary rather than
     // accepting an arbitrarily long host-provided token. Our owned phrase,
     // Mnemonic (bip39's zeroize feature) and returned entropy buffers zeroize.
@@ -136,11 +153,11 @@ fn recovery_entropy(words: BackupRestoreWords) -> Result<Zeroizing<[u8; 16]>, Ap
         .map(|word| word.len())
         .max()
         .unwrap_or(0);
-    let mut normalized = Zeroizing::new(String::with_capacity(max_word * 12 + 11));
+    let mut normalized = Zeroizing::new(String::with_capacity(max_word * 24 + 23));
     let mut count = 0;
     for word in words.0.split_whitespace() {
         count += 1;
-        if count > 12
+        if count > 24
             || word.len() > max_word
             || !word.bytes().all(|byte| byte.is_ascii_alphabetic())
         {
@@ -153,20 +170,30 @@ fn recovery_entropy(words: BackupRestoreWords) -> Result<Zeroizing<[u8; 16]>, Ap
             normalized.push(char::from(byte.to_ascii_lowercase()));
         }
     }
-    if count != 12 {
+    if !matches!(count, 12 | 24) {
         return Err(restore_error("backup_recovery_words"));
     }
     let mnemonic = Zeroizing::new(
         Mnemonic::parse_in_normalized(Language::English, &normalized)
             .map_err(|_| restore_error("backup_recovery_words"))?,
     );
-    // Twelve validated words encode exactly sixteen entropy bytes. Guard the
-    // returned array directly rather than to_entropy's extra plain-array/Vec
-    // copy, and keep only the fixed-size recovery-key input.
+    // Twelve or twenty-four validated words encode 16 or 32 entropy bytes.
+    // Guard the returned array directly rather than to_entropy's extra
+    // plain-array/Vec copy, and keep only the fixed-size recovery-key input.
     let entropy = Zeroizing::new(mnemonic.to_entropy_array().0);
-    let mut fixed = Zeroizing::new([0; 16]);
-    fixed.copy_from_slice(&entropy[..16]);
-    Ok(fixed)
+    match count {
+        12 => {
+            let mut fixed = Zeroizing::new([0; RECOVERY_V1_ENTROPY_LEN]);
+            fixed.copy_from_slice(&entropy[..RECOVERY_V1_ENTROPY_LEN]);
+            Ok(RestoreEntropy::V1(fixed))
+        }
+        24 => {
+            let mut fixed = Zeroizing::new([0; RECOVERY_V2_ENTROPY_LEN]);
+            fixed.copy_from_slice(&entropy[..RECOVERY_V2_ENTROPY_LEN]);
+            Ok(RestoreEntropy::V2(fixed))
+        }
+        _ => Err(restore_error("backup_recovery_words")),
+    }
 }
 
 use super::AppClient;
@@ -228,8 +255,8 @@ impl BackupRestore {
 // the archive key. Dropping its sender cancels any media future in flight.
 struct RestoreJob {
     id: BackupRestoreId,
-    entropy: Zeroizing<[u8; 16]>,
-    public_key: [u8; 32],
+    entropy: RestoreEntropy,
+    public_key: Vec<u8>,
     discovering: bool,
     discovery_complete: bool,
     pending: VecDeque<PointerEntry>,
@@ -280,14 +307,14 @@ enum RestoreWorkKind {
         plane: MarmotRelayPlane,
         endpoints: Vec<TransportEndpoint>,
         account: String,
-        key: [u8; 32],
+        key: Vec<u8>,
     },
     Head {
         entry: PointerEntry,
-        key: [u8; 32],
+        key: Vec<u8>,
     },
     Blob {
-        item: RestoreBlob,
+        item: Box<RestoreBlob>,
         key: ArchiveKey,
     },
 }
@@ -304,7 +331,7 @@ enum RestoreDone {
         result: Result<OpenedHead, AppError>,
     },
     Blob {
-        item: RestoreBlob,
+        item: Box<RestoreBlob>,
         key: Option<ArchiveKey>,
         result: Result<HistoryBundle, AppError>,
     },
@@ -312,6 +339,7 @@ enum RestoreDone {
 }
 
 struct OpenedHead {
+    version: RecoveryKeyVersion,
     index: BackupIndex,
     context: Vec<u8>,
     sealed_key: Vec<u8>,
@@ -368,12 +396,14 @@ impl BackupRestoreWork {
                             if hex::encode(head.id) != expected.id {
                                 return Err(restore_error("backup_head_id"));
                             }
+                            let version = head.version;
                             let index = head.open_index(&key)?;
                             if index.written_at != expected.written_at {
                                 return Err(restore_error("backup_written_at"));
                             }
                             let (context, sealed) = head.sealed_archive_key();
                             Ok(OpenedHead {
+                                version,
                                 index,
                                 context,
                                 sealed_key: sealed.to_vec(),
@@ -439,11 +469,13 @@ impl AppClient {
             return Err(restore_error("backup_restore_busy"));
         }
         let entropy = recovery_entropy(words)?;
-        let public_key: [u8; 32] = self
-            .runtime
-            .recovery_public_key(&entropy)?
-            .try_into()
-            .map_err(|_| restore_error("backup_recovery_key"))?;
+        let public_key = match &entropy {
+            RestoreEntropy::V1(bytes) => self.runtime.recovery_public_key_v1(bytes)?,
+            RestoreEntropy::V2(bytes) => self.runtime.recovery_public_key_v2(bytes)?,
+        };
+        if recovery_key_version(&public_key) != Some(entropy.version()) {
+            return Err(restore_error("backup_recovery_key"));
+        }
         let id = BackupRestoreId(crate::backup_archive::new_backup_id());
         let (cancellation, _) = watch::channel(());
         self.backup_restore.job = Some(RestoreJob {
@@ -548,20 +580,20 @@ impl AppClient {
         if !self.app.device_groups_enabled() || !self.restore_chat_is_member(chat) {
             return Ok(Vec::new());
         }
-        let mut by_key = BTreeMap::<[u8; 32], BackupHistoryAvailability>::new();
+        let mut by_key = BTreeMap::<Vec<u8>, BackupHistoryAvailability>::new();
         for archive in self
             .app
             .account_storage(&self.state.label)?
             .app_storage()
             .backup_restore_archives_for_chat(chat)?
         {
-            let found = by_key.entry(archive.source.recovery_public_key).or_insert(
-                BackupHistoryAvailability {
+            let found = by_key
+                .entry(archive.source.recovery_public_key.clone())
+                .or_insert(BackupHistoryAvailability {
                     recovery_public_key: archive.source.recovery_public_key,
                     newest_written_at: 0,
                     backups: 0,
-                },
-            );
+                });
             found.newest_written_at = found.newest_written_at.max(archive.source.written_at);
             found.backups = found.backups.saturating_add(1);
         }
@@ -613,7 +645,7 @@ impl AppClient {
                 plane: self.app.inner.relay_plane.clone(),
                 endpoints: self.app.backup_pointer_endpoints(&account.account_id_hex),
                 account: account.account_id_hex,
-                key: job.public_key,
+                key: job.public_key.clone(),
             })
         } else {
             loop {
@@ -627,7 +659,10 @@ impl AppClient {
                         let Some(key) = current.key.take() else {
                             return Err(restore_error("backup_restore_key"));
                         };
-                        break Some(RestoreWorkKind::Blob { item, key });
+                        break Some(RestoreWorkKind::Blob {
+                            item: Box::new(item),
+                            key,
+                        });
                     }
                     job.current = None;
                 }
@@ -635,7 +670,7 @@ impl AppClient {
                     Some(entry) => {
                         break Some(RestoreWorkKind::Head {
                             entry,
-                            key: job.public_key,
+                            key: job.public_key.clone(),
                         });
                     }
                     None => break None,
@@ -813,8 +848,11 @@ impl AppClient {
         entry: &PointerEntry,
         head: OpenedHead,
     ) -> Result<Option<RestoreArchive>, AppError> {
+        if head.version != job.entropy.version() {
+            return Err(restore_error("backup_format"));
+        }
         let source = BackupHistorySource {
-            recovery_public_key: job.public_key,
+            recovery_public_key: job.public_key.clone(),
             backup_id: hex::decode(&entry.id)?
                 .try_into()
                 .map_err(|_| restore_error("backup_format"))?,
@@ -866,12 +904,19 @@ impl AppClient {
         if blobs.is_empty() {
             return Ok(None);
         }
-        let opened = self
-            .runtime
-            .open_with_recovery_key(&job.entropy, &head.context, &head.sealed_key)?
+        let opened = match &job.entropy {
+            RestoreEntropy::V1(bytes) => {
+                self.runtime
+                    .open_with_recovery_key_v1(bytes, &head.context, &head.sealed_key)?
+            }
+            RestoreEntropy::V2(bytes) => {
+                self.runtime
+                    .open_with_recovery_key_v2(bytes, &head.context, &head.sealed_key)?
+            }
+        }
+        .ok_or_else(|| restore_error("backup_archive_key"))?;
+        let key = ArchiveKey::from_opened(head.version, &opened)
             .ok_or_else(|| restore_error("backup_archive_key"))?;
-        let key =
-            ArchiveKey::from_opened(&opened).ok_or_else(|| restore_error("backup_archive_key"))?;
         Ok(Some(RestoreArchive {
             source,
             key: Some(key),
@@ -917,32 +962,81 @@ mod tests {
     }
 
     #[test]
-    fn recovery_input_is_redacted_and_only_twelve_checksum_valid_english_words_open() {
-        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let input = BackupRestoreWords::new(words.to_uppercase());
+    fn recovery_input_is_redacted_and_accepts_only_valid_12_or_24_english_words() {
+        let v1_words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let input = BackupRestoreWords::new(v1_words.to_uppercase());
         let debug = format!("{input:?}");
         assert!(!debug.to_lowercase().contains("abandon"));
-        assert_eq!(*recovery_entropy(input).unwrap(), [0; 16]);
-        assert_eq!(
-            *recovery_entropy(BackupRestoreWords::new(
-                "  LEGAL\twinner thank year wave sausage worth useful legal winner thank YELLOW\n"
-                    .into()
-            ))
-            .unwrap(),
-            [0x7f; 16],
-            "the published nonzero 128-bit vector keeps the input case/whitespace contract"
-        );
+        match recovery_entropy(input).unwrap() {
+            RestoreEntropy::V1(bytes) => assert_eq!(*bytes, [0; RECOVERY_V1_ENTROPY_LEN]),
+            RestoreEntropy::V2(_) => panic!("expected v1 entropy"),
+        }
+        match recovery_entropy(BackupRestoreWords::new(
+            "  LEGAL\twinner thank year wave sausage worth useful legal winner thank YELLOW\n"
+                .into(),
+        ))
+        .unwrap()
+        {
+            RestoreEntropy::V1(bytes) => assert_eq!(
+                *bytes, [0x7f; RECOVERY_V1_ENTROPY_LEN],
+                "the published nonzero 128-bit vector keeps the input case/whitespace contract"
+            ),
+            RestoreEntropy::V2(_) => panic!("expected v1 entropy"),
+        }
+
+        let v2_zero_words = std::iter::repeat_n("abandon", 23)
+            .chain(["art"])
+            .collect::<Vec<_>>()
+            .join(" ");
+        match recovery_entropy(BackupRestoreWords::new(v2_zero_words.to_uppercase())).unwrap() {
+            RestoreEntropy::V2(bytes) => assert_eq!(*bytes, [0; RECOVERY_V2_ENTROPY_LEN]),
+            RestoreEntropy::V1(_) => panic!("expected v2 entropy"),
+        }
+        let v2_mid_words = "  legal winner thank year wave sausage worth useful legal winner thank year \
+             wave sausage worth useful legal winner thank year wave sausage worth TITLE ";
+        match recovery_entropy(BackupRestoreWords::new(v2_mid_words.into())).unwrap() {
+            RestoreEntropy::V2(bytes) => assert_eq!(*bytes, [0x7f; RECOVERY_V2_ENTROPY_LEN]),
+            RestoreEntropy::V1(_) => panic!("expected v2 entropy"),
+        }
+
+        // Valid BIP-39 15-, 18-, and 21-word phrases must be rejected alongside malformed 12/24-word inputs.
+        let words_15 = Mnemonic::from_entropy(&[0x11_u8; 20])
+            .unwrap()
+            .words()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let words_18 = Mnemonic::from_entropy(&[0x22_u8; 24])
+            .unwrap()
+            .words()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let words_21 = Mnemonic::from_entropy(&[0x33_u8; 28])
+            .unwrap()
+            .words()
+            .collect::<Vec<_>>()
+            .join(" ");
+
         for bad in [
             "abandon".repeat(12),
-            words.replace("about", "abandon"),
-            words
+            v1_words.replace("about", "abandon"),
+            v1_words
                 .split_whitespace()
                 .take(11)
                 .collect::<Vec<_>>()
                 .join(" "),
-            words.replace("about", "notaword"),
-            words.replace("about", "ábout"),
-            format!("{words} about"),
+            v1_words.replace("about", "notaword"),
+            v1_words.replace("about", "ábout"),
+            format!("{v1_words} about"),
+            v2_zero_words.replace("art", "abandon"),
+            v2_zero_words
+                .split_whitespace()
+                .take(23)
+                .collect::<Vec<_>>()
+                .join(" "),
+            format!("{v2_zero_words} art"),
+            words_15,
+            words_18,
+            words_21,
         ] {
             assert!(matches!(
                 recovery_entropy(BackupRestoreWords::new(bad)),
@@ -955,54 +1049,56 @@ mod tests {
     /// two-chat archive makes renumbering the eligible second chat fail AEAD.
     #[test]
     fn filtering_restore_chats_preserves_the_global_blob_number() {
-        let key = ArchiveKey::generate();
-        let mut index = BackupIndex::new(50, &[7; 32]);
-        let chats = [GroupId::new(vec![1; 16]), GroupId::new(vec![2; 16])];
-        let mut ciphertexts = Vec::new();
-        for (number, chat) in chats.iter().enumerate() {
-            let event = MarmotAppEvent::new(
-                "aa".repeat(32),
-                10,
-                9,
-                Vec::new(),
-                format!("history {number}"),
-            );
-            let position = ChatPosition::of(&event, 0);
-            let mut bundle = HistoryBundle::new(chat.as_slice(), position.clone(), position);
-            bundle.events.push(BundledEvent {
-                event,
-                epoch: 0,
-                retention: None,
-                grant: None,
-                keys: None,
-            });
-            let sealed = seal_backup_bundle(&key, number as u32, &bundle).unwrap();
-            index
-                .push_blob(
-                    chat.as_slice(),
-                    IndexBlob::new(&bundle, &sealed, "https://blossom.example".into()),
-                )
-                .unwrap();
-            ciphertexts.push(sealed.ciphertext);
+        for version in [RecoveryKeyVersion::V1, RecoveryKeyVersion::V2] {
+            let key = ArchiveKey::generate(version);
+            let mut index = BackupIndex::new(50, &[7; 32]);
+            let chats = [GroupId::new(vec![1; 16]), GroupId::new(vec![2; 16])];
+            let mut ciphertexts = Vec::new();
+            for (number, chat) in chats.iter().enumerate() {
+                let event = MarmotAppEvent::new(
+                    "aa".repeat(32),
+                    10,
+                    9,
+                    Vec::new(),
+                    format!("history {number}"),
+                );
+                let position = ChatPosition::of(&event, 0);
+                let mut bundle = HistoryBundle::new(chat.as_slice(), position.clone(), position);
+                bundle.events.push(BundledEvent {
+                    event,
+                    epoch: 0,
+                    retention: None,
+                    grant: None,
+                    keys: None,
+                });
+                let sealed = seal_backup_bundle(&key, number as u32, &bundle).unwrap();
+                index
+                    .push_blob(
+                        chat.as_slice(),
+                        IndexBlob::new(&bundle, &sealed, "https://blossom.example".into()),
+                    )
+                    .unwrap();
+                ciphertexts.push(sealed.ciphertext);
+            }
+            let selected_membership = plan_blobs(&index, &HashSet::from([chats[1].clone()]), 0);
+            assert_eq!(selected_membership.len(), 1);
+            assert_eq!(selected_membership[0].number, 1);
+            index.chats[0].blobs[0].expires = Some(50);
+            let mut selected = plan_blobs(&index, &HashSet::from(chats.clone()), 50);
+            assert_eq!(selected.len(), 1, "an all-expired blob is not fetched");
+            let item = selected.pop_front().unwrap();
+            let opened = open_backup_bundle(
+                &key,
+                item.number,
+                &IndexChat {
+                    chat: item.chat_hex,
+                    blobs: Vec::new(),
+                },
+                &item.blob,
+                &ciphertexts[1],
+            )
+            .unwrap();
+            assert_eq!(opened.events[0].event.content, "history 1");
         }
-        let selected_membership = plan_blobs(&index, &HashSet::from([chats[1].clone()]), 0);
-        assert_eq!(selected_membership.len(), 1);
-        assert_eq!(selected_membership[0].number, 1);
-        index.chats[0].blobs[0].expires = Some(50);
-        let mut selected = plan_blobs(&index, &HashSet::from(chats.clone()), 50);
-        assert_eq!(selected.len(), 1, "an all-expired blob is not fetched");
-        let item = selected.pop_front().unwrap();
-        let opened = open_backup_bundle(
-            &key,
-            item.number,
-            &IndexChat {
-                chat: item.chat_hex,
-                blobs: Vec::new(),
-            },
-            &item.blob,
-            &ciphertexts[1],
-        )
-        .unwrap();
-        assert_eq!(opened.events[0].event.content, "history 1");
     }
 }

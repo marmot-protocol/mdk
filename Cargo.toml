@@ -65,6 +65,9 @@ openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev
 openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
 openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
 openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
+hpke-rs = { version = "0.8", default-features = false, features = ["hazmat", "serialization"] }
+hpke-rs-crypto = "0.8"
+hpke-rs-rust-crypto = { version = "0.8", default-features = false, features = ["experimental"] }
 tls_codec = "~0.5"
 
 # async

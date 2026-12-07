@@ -1,7 +1,12 @@
-//! Sealing to a recovery key without a session (mdk#2628 4.4b). A backup is
-//! written off the account worker, where no session is at hand. The sealing
-//! is the engine's ([`cgka_engine::recovery_key`]), under the OpenMLS
+//! Sealing to a recovery key without a session (mdk#2628 4.4b, marmot#545).
+//! A backup is written off the account worker, where no session is at hand. The
+//! sealing is the engine's ([`cgka_engine::recovery_key`]), under the OpenMLS
 //! crypto provider the engine itself uses.
+
+pub use cgka_engine::recovery_key::{
+    DecodedRecoveryPublicKey, RECOVERY_KEY_V1_PUBLIC_LEN, RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN,
+    RecoveryKeyHpkeSuite, RecoveryKeyVersion, parse_recovery_public_key, recovery_key_version,
+};
 
 /// `plaintext` sealed to a recovery key's public half, as the roster's
 /// account entry holds it, for `context`; `None` when that key is not one a

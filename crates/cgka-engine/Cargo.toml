@@ -30,6 +30,9 @@ pq-ciphersuites-experimental = [
 
 [dependencies]
 cgka-traits.workspace = true
+hpke-rs.workspace = true
+hpke-rs-crypto.workspace = true
+hpke-rs-rust-crypto.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true
