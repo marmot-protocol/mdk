@@ -2982,8 +2982,12 @@ where
 
     /// Ask relays to stop serving any derived secondary slot whose ciphersuite
     /// is no longer locally configured (`foundation/key-packages.md`, "Stopping
-    /// publication"). Best-effort per slot: a failure rolls back that slot's
-    /// withdrawal timestamp and backs off before retrying.
+    /// publication"). Best-effort per slot: `slot_withdrawal_pending_at` is
+    /// persisted before awaiting relays and retained across ambiguous failures
+    /// so re-enabling the suite always publishes strictly newer than any
+    /// deletion a relay may have applied, while confirmed `slot_withdrawn_at`
+    /// stays unset until at least one relay accepts so disabled retries
+    /// continue with backoff.
     async fn withdraw_disabled_secondary_slots(&mut self) -> AccountResult<()> {
         if self.maintenance_paused || self.key_package_slot_withdrawn {
             return Ok(());
@@ -3050,8 +3054,6 @@ where
                     );
                 }
                 Ok(_) | Err(_) => {
-                    self.session
-                        .put_key_package_lifecycle_for(ciphersuite, &previous)?;
                     let attempts = self
                         .disabled_secondary_withdrawal_retry
                         .get(&ciphersuite)

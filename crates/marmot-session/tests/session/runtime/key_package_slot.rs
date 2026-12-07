@@ -2532,14 +2532,17 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
         publisher.withdrawals.lock().unwrap()[0].slot_id,
         derived_pq_slot
     );
+    let status_after_refusal = disabled
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap();
     assert!(
-        disabled
-            .key_package_maintenance_status_for(PQ_ID)
-            .unwrap()
-            .unwrap()
-            .slot_withdrawn_at
-            .is_none(),
-        "refused withdrawal must roll back slot_withdrawn_at"
+        status_after_refusal.slot_withdrawn_at.is_none(),
+        "refused withdrawal must not confirm slot_withdrawn_at"
+    );
+    assert!(
+        status_after_refusal.slot_withdrawal_pending_at.is_some(),
+        "refused withdrawal must retain slot_withdrawal_pending_at floor"
     );
     let due_backoff = disabled.maintenance_due(&[]).unwrap();
     assert!(
@@ -2558,14 +2561,12 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
     publisher.refuse.store(false, Ordering::Relaxed);
     disabled.run_due_maintenance().await.unwrap();
     assert_eq!(publisher.withdrawals.lock().unwrap().len(), 2);
-    assert!(
-        disabled
-            .key_package_maintenance_status_for(PQ_ID)
-            .unwrap()
-            .unwrap()
-            .slot_withdrawn_at
-            .is_some()
-    );
+    let status_after_accept = disabled
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap();
+    assert!(status_after_accept.slot_withdrawn_at.is_some());
+    assert!(status_after_accept.slot_withdrawal_pending_at.is_none());
 
     // OpenMLS `Lifetime::new` reads OS time, so all packages built in this test share
     // nearly identical `not_after`. Advancing past the latest `not_after` deterministically
@@ -2803,4 +2804,168 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
     assert!(pq_reenabled.authored_event_created_at.unwrap() > pending_at);
     assert!(pq_reenabled.slot_withdrawn_at.is_none());
     assert!(pq_reenabled.slot_withdrawal_pending_at.is_none());
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test]
+async fn ambiguous_failed_disabled_secondary_withdrawal_keeps_pending_floor_on_reenable() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+
+    const PQ_ID: u16 = 0x0020;
+
+    #[derive(Clone, Copy)]
+    enum FailureMode {
+        Accept,
+        EmptyReceipt,
+        ExposedError,
+    }
+
+    #[derive(Clone)]
+    struct AmbiguousWithdrawalPublisher {
+        inner: RecordingKeyPackages,
+        withdrawals: Arc<Mutex<Vec<KeyPackageSlotWithdrawal>>>,
+        mode: Arc<Mutex<FailureMode>>,
+    }
+
+    impl AmbiguousWithdrawalPublisher {
+        fn new(mode: FailureMode) -> Self {
+            Self {
+                inner: RecordingKeyPackages::default(),
+                withdrawals: Arc::new(Mutex::new(Vec::new())),
+                mode: Arc::new(Mutex::new(mode)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl KeyPackagePublisher for AmbiguousWithdrawalPublisher {
+        fn legacy_slot_id(
+            &self,
+            account_id: &MemberId,
+        ) -> Result<Option<String>, KeyPackagePublishError> {
+            self.inner.legacy_slot_id(account_id)
+        }
+
+        async fn prepare_key_package(
+            &self,
+            publication: KeyPackagePublication,
+        ) -> Result<cgka_traits::SignedPublicationArtifact, KeyPackagePublishError> {
+            self.inner.prepare_key_package(publication).await
+        }
+
+        async fn publish_prepared_key_package(
+            &self,
+            publication: &KeyPackagePublication,
+            artifact: &cgka_traits::SignedPublicationArtifact,
+        ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
+            self.inner
+                .publish_prepared_key_package(publication, artifact)
+                .await
+        }
+
+        async fn withdraw_key_package_slot(
+            &self,
+            withdrawal: &KeyPackageSlotWithdrawal,
+        ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
+            self.withdrawals.lock().unwrap().push(withdrawal.clone());
+            match *self.mode.lock().unwrap() {
+                FailureMode::Accept => Ok(KeyPackagePublishReceipt {
+                    accepted: withdrawal.endpoints.clone(),
+                    failed: Vec::new(),
+                }),
+                FailureMode::EmptyReceipt => Ok(KeyPackagePublishReceipt {
+                    accepted: Vec::new(),
+                    failed: withdrawal.endpoints.clone(),
+                }),
+                FailureMode::ExposedError => Err(KeyPackagePublishError::exposed("relay ack lost")),
+            }
+        }
+    }
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("pq ambiguous failed withdrawal").unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+
+    let open_session = |db: &std::path::Path, suites: &[u16]| {
+        let mut cfg = mock_session_config(db, &key, b"alice", Arc::new(MockSealer));
+        if !suites.is_empty() {
+            cfg = cfg.supported_ciphersuites(suites.iter().copied());
+        }
+        AccountDeviceSession::open(cfg).unwrap()
+    };
+
+    for (label, mode) in [
+        ("empty_receipt", FailureMode::EmptyReceipt),
+        ("exposed_error", FailureMode::ExposedError),
+    ] {
+        wall.set(now);
+        let db = dir.path().join(format!("{label}.sqlite"));
+        let publisher = AmbiguousWithdrawalPublisher::new(FailureMode::Accept);
+        let mut enabled = slot_runtime(
+            open_session(&db, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+            publisher.clone(),
+            &wall,
+            0,
+            &[KEY_ENDPOINT],
+        );
+        enabled.run_due_maintenance().await.unwrap();
+        assert_eq!(publisher.inner.publications().len(), 2, "{label}");
+        drop(enabled);
+
+        wall.set(now + 100);
+        *publisher.mode.lock().unwrap() = mode;
+        let mut disabled = slot_runtime(
+            open_session(&db, &[]),
+            publisher.clone(),
+            &wall,
+            0,
+            &[KEY_ENDPOINT],
+        );
+        disabled.run_due_maintenance().await.unwrap();
+        let withdrawals = publisher.withdrawals.lock().unwrap().clone();
+        assert_eq!(withdrawals.len(), 1, "{label}");
+        let withdrawal_created_at = withdrawals[0].created_at;
+        assert_eq!(withdrawal_created_at, Timestamp(now + 100), "{label}");
+
+        let status_after_failure = disabled
+            .key_package_maintenance_status_for(PQ_ID)
+            .unwrap()
+            .unwrap();
+        assert!(status_after_failure.slot_withdrawn_at.is_none(), "{label}");
+        assert_eq!(
+            status_after_failure.slot_withdrawal_pending_at,
+            Some(withdrawal_created_at),
+            "{label}"
+        );
+        let due_backoff = disabled.maintenance_due(&[]).unwrap();
+        assert!(!due_backoff.retry_while_owed, "{label}");
+        assert_eq!(due_backoff.at, Some(Timestamp(now + 130)), "{label}");
+        drop(disabled);
+
+        wall.set(now + 105);
+        *publisher.mode.lock().unwrap() = FailureMode::Accept;
+        let mut reenabled = slot_runtime(
+            open_session(&db, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+            publisher.clone(),
+            &wall,
+            0,
+            &[KEY_ENDPOINT],
+        );
+        assert!(
+            reenabled.key_package_network_maintenance_due().unwrap(),
+            "{label}"
+        );
+        reenabled.run_due_maintenance().await.unwrap();
+        let pq_reenabled = reenabled
+            .key_package_maintenance_status_for(PQ_ID)
+            .unwrap()
+            .unwrap();
+        assert!(
+            pq_reenabled.authored_event_created_at.unwrap() > withdrawal_created_at,
+            "{label}: re-enable replacement must outrank ambiguous withdrawal floor"
+        );
+        assert!(pq_reenabled.slot_withdrawn_at.is_none(), "{label}");
+        assert!(pq_reenabled.slot_withdrawal_pending_at.is_none(), "{label}");
+    }
 }

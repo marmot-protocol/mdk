@@ -217,20 +217,35 @@ impl SqliteAppStorage {
     }
 
     /// Remove previously-unpaired secondary sign-in rows once a check pairs them
-    /// with a primary device (`PairedSecondary`). Returns whether any row went.
-    pub fn dismiss_paired_secondary_sign_ins(&self, slots: &[String]) -> StorageResult<bool> {
+    /// with a primary device (`PairedSecondary`). Matches both the slot id and
+    /// the paired non-default ciphersuite so a stored decoded `0x0001` sign-in
+    /// row in that slot is never deleted. Returns whether any row went.
+    pub fn dismiss_paired_secondary_sign_ins(
+        &self,
+        slots: &[(String, u16)],
+    ) -> StorageResult<bool> {
         if slots.is_empty() {
             return Ok(false);
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction().storage()?;
         let mut changed = false;
-        for slot_id_hex in slots {
+        for (slot_id_hex, ciphersuite) in slots {
+            if *ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+                continue;
+            }
             changed |= tx
                 .execute_cached(
                     "DELETE FROM account_sign_ins
-                     WHERE slot_id_hex = ?1 AND answer != 'rejected'",
-                    params![slot_id_hex],
+                     WHERE slot_id_hex = ?1
+                       AND ciphersuite = ?2
+                       AND ciphersuite != ?3
+                       AND answer != 'rejected'",
+                    params![
+                        slot_id_hex,
+                        i64::from(*ciphersuite),
+                        i64::from(cgka_traits::DEFAULT_CIPHERSUITE_ID),
+                    ],
                 )
                 .storage()?
                 != 0;
@@ -892,5 +907,65 @@ mod tests {
         let stored = store.sign_in("aa").unwrap().unwrap();
         assert_eq!(stored.key_package_ref_hex, sha384_ref_hex);
         assert_eq!(stored.ciphersuite, 0x0020);
+    }
+
+    #[test]
+    fn dismiss_paired_secondary_sign_ins_matches_secondary_ciphersuite_only() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let mut primary = observed("aa", 10, "e1");
+        primary.ciphersuite = cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        let mut sec_unanswered = observed("bb", 10, "e2");
+        sec_unanswered.ciphersuite = 0x0020;
+        let mut sec_not_now = observed("cc", 10, "e3");
+        sec_not_now.ciphersuite = 0x0020;
+        let mut sec_rejected = observed("dd", 10, "e4");
+        sec_rejected.ciphersuite = 0x0020;
+        assert!(check(
+            &store,
+            &[primary, sec_unanswered, sec_not_now, sec_rejected],
+            true,
+            100,
+        ));
+        assert!(
+            store
+                .answer_sign_in("cc", &[Unanswered], NotNow, 110)
+                .unwrap()
+        );
+        assert!(
+            store
+                .answer_sign_in("dd", &[Unanswered], Rejected, 110)
+                .unwrap()
+        );
+
+        assert!(!store.dismiss_paired_secondary_sign_ins(&[]).unwrap());
+        // Decoded `0x0001` rows never dismiss, even if paired under `0x0020` or `0x0001`.
+        assert!(
+            !store
+                .dismiss_paired_secondary_sign_ins(&[
+                    ("aa".into(), cgka_traits::DEFAULT_CIPHERSUITE_ID),
+                    ("aa".into(), 0x0020),
+                ])
+                .unwrap()
+        );
+        // Mismatched secondary ciphersuite or rejected rows stay intact.
+        assert!(
+            !store
+                .dismiss_paired_secondary_sign_ins(&[("bb".into(), 0x0021), ("dd".into(), 0x0020)])
+                .unwrap()
+        );
+        assert!(store.sign_in("aa").unwrap().is_some());
+        assert!(store.sign_in("bb").unwrap().is_some());
+        assert!(store.sign_in("dd").unwrap().is_some());
+
+        // Matching `(slot, secondary_ciphersuite)` dismisses unanswered and not-now rows only.
+        assert!(
+            store
+                .dismiss_paired_secondary_sign_ins(&[("bb".into(), 0x0020), ("cc".into(), 0x0020)])
+                .unwrap()
+        );
+        assert_eq!(store.sign_in("bb").unwrap(), None);
+        assert_eq!(store.sign_in("cc").unwrap(), None);
+        assert!(store.sign_in("aa").unwrap().is_some());
+        assert!(store.sign_in("dd").unwrap().is_some());
     }
 }

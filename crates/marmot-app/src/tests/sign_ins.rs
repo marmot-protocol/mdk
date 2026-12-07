@@ -3009,5 +3009,65 @@ mod pq_sign_ins {
                 "reopened: expected {expected} in {persisted_slots:?}"
             );
         }
+
+        // Overwrite `hostile_listed_slot` with a real `0x0020` secondary for `listed_base_a`
+        // (now advertising `0x0020`) AND update `listed_base_b` to advertise `0x0020` so
+        // `unadvertised_sec_slot` pairs. Both classify as `PairedSecondary`: the stored
+        // `0x0001` row in `hostile_listed_slot` MUST survive, while the stored `0x0020`
+        // row in `unadvertised_sec_slot` is dismissed.
+        publish_custom_key_package(
+            &account,
+            DEFAULT_CIPHERSUITE,
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &listed_base_a_hex,
+            now + 2,
+        );
+        publish_custom_key_package(
+            &account,
+            PQ_SUITE,
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &hostile_listed_slot,
+            now + 2,
+        );
+        publish_custom_key_package(
+            &account,
+            DEFAULT_CIPHERSUITE,
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &listed_base_b_hex,
+            now + 2,
+        );
+        let report_paired = phone_reopened.check_sign_ins().await.unwrap();
+        assert_eq!(
+            report_paired.slots.get(&hostile_listed_slot),
+            Some(&SlotOutcome::PairedSecondary)
+        );
+        assert_eq!(
+            report_paired.slots.get(&unadvertised_sec_slot),
+            Some(&SlotOutcome::PairedSecondary)
+        );
+        let app_storage = pq_app.account_storage("alice").unwrap().app_storage();
+        assert_eq!(
+            app_storage
+                .sign_in(&hostile_listed_slot)
+                .unwrap()
+                .expect("stored 0x0001 sign-in row must survive PairedSecondary overwrite")
+                .ciphersuite,
+            DEFAULT_CIPHERSUITE_ID
+        );
+        assert!(
+            app_storage
+                .sign_in(&unadvertised_sec_slot)
+                .unwrap()
+                .is_none(),
+            "previously unpaired 0x0020 secondary row must be dismissed once paired"
+        );
+        let final_listed: BTreeSet<String> = phone_reopened
+            .unrecognized_sign_ins()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.slot_id_hex)
+            .collect();
+        assert!(final_listed.contains(&hostile_listed_slot));
+        assert!(!final_listed.contains(&unadvertised_sec_slot));
     }
 }

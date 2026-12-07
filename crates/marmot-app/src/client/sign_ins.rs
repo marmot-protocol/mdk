@@ -702,7 +702,7 @@ impl AppClient {
                     && derive_suite_slot(&primary.bytes, cs) == sec_bytes
                     && primary.kp.advertised_ciphersuites.contains(&cs)
             }) {
-                paired_secondary_slots.push(sec_slot_hex.clone());
+                paired_secondary_slots.push((sec_slot_hex.clone(), cs));
                 report
                     .slots
                     .insert(sec_slot_hex, SlotOutcome::PairedSecondary);
@@ -718,7 +718,7 @@ impl AppClient {
                 .iter()
                 .find(|(bytes, _)| *bytes != sec_bytes && derive_suite_slot(bytes, cs) == sec_bytes)
             {
-                paired_secondary_slots.push(sec_slot_hex.clone());
+                paired_secondary_slots.push((sec_slot_hex.clone(), cs));
                 report
                     .slots
                     .insert(sec_slot_hex, SlotOutcome::PairedSecondary);
