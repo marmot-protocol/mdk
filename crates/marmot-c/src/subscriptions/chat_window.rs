@@ -847,13 +847,34 @@ mod tests {
                 update = ptr::null_mut();
             }
             assert!((*initial).header.capabilities.can_send);
+            // Live conversation-window commands return retryable NotReady while
+            // account_worker runs a transient background sync or maintenance unit.
+            fn retry_not_ready(
+                mut call: impl FnMut(&mut *mut MarmotConversationWindowSnapshot) -> MarmotStatus,
+                out: &mut *mut MarmotConversationWindowSnapshot,
+            ) -> MarmotStatus {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let status = call(out);
+                    if status != MarmotStatus::ConversationWindowNotReady
+                        || std::time::Instant::now() >= deadline
+                    {
+                        return status;
+                    }
+                    assert!(out.is_null());
+                    std::thread::yield_now();
+                }
+            }
             let missing = CString::new("00".repeat(32)).unwrap();
             assert_eq!(
-                marmot_conversation_window_subscription_jump_to_message(
-                    window,
-                    &(*initial).revision,
-                    missing.as_ptr(),
-                    0,
+                retry_not_ready(
+                    |out| marmot_conversation_window_subscription_jump_to_message(
+                        window,
+                        &(*initial).revision,
+                        missing.as_ptr(),
+                        0,
+                        out,
+                    ),
                     &mut update,
                 ),
                 MarmotStatus::ConversationWindowMessageNotRetained
@@ -891,23 +912,31 @@ mod tests {
             let sub = &*window;
             std::thread::scope(|scope| {
                 let waiter = scope.spawn(|| {
-                    let mut received = ptr::null_mut();
-                    assert_eq!(
-                        marmot_conversation_window_subscription_next(sub, 5000, &mut received),
-                        MarmotStatus::Ok
-                    );
-                    let sequence = (*received).revision.sequence;
-                    marmot_conversation_window_snapshot_free(received);
-                    sequence
+                    loop {
+                        let mut received = ptr::null_mut();
+                        assert_eq!(
+                            marmot_conversation_window_subscription_next(sub, 5000, &mut received),
+                            MarmotStatus::Ok
+                        );
+                        let len = (*received).messages_len;
+                        let sequence = (*received).revision.sequence;
+                        marmot_conversation_window_snapshot_free(received);
+                        if len == 3 {
+                            return sequence;
+                        }
+                    }
                 });
                 assert_eq!(
-                    marmot_conversation_window_subscription_page(
-                        sub,
-                        &(*initial).revision,
-                        0,
-                        1,
-                        0,
-                        &mut update
+                    retry_not_ready(
+                        |out| marmot_conversation_window_subscription_page(
+                            sub,
+                            &(*initial).revision,
+                            0,
+                            1,
+                            0,
+                            out,
+                        ),
+                        &mut update,
                     ),
                     MarmotStatus::Ok
                 );
