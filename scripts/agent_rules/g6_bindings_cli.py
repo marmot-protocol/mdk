@@ -30,8 +30,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import numbered_lines, skip_attributes, tracked_files
-from markdown_links import github_slug
+from _common import github_slug, numbered_lines, skip_attributes, tracked_files
 
 # --- marmot-c -----------------------------------------------------------------
 

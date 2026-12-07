@@ -117,6 +117,16 @@ def default_features(features: dict[str, list[str]]) -> set[str]:
     return reach(features, features.get("default", ()))
 
 
+def github_slug(heading: str) -> str:
+    """The anchor GitHub gives a Markdown heading."""
+    text = re.sub(r"`([^`]*)`", r"\1", heading)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.strip().lower()
+    text = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE)
+    return text.replace(" ", "-")
+
+
 def manifest_line(path: Path, pattern: str) -> int:
     needle = re.compile(pattern)
     return next((number for number, line in numbered_lines(path) if needle.search(line)), 1)

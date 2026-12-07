@@ -32,6 +32,18 @@ class RootRulesTest(unittest.TestCase):
         self.assertIn("crates/b", violation)
         self.assertIn("[readme-crate-map]", violation)
 
+    def test_member_without_a_readme_links_its_enclosing_crate(self):
+        root = self.tree(readme=README + "| [`a-tests`](crates/a/README.md#tests) |\n")
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/a", "crates/b", "crates/a/tests"]\n')
+        for crate in ("crates/a", "crates/b"):
+            (root / crate).mkdir(parents=True)
+            (root / crate / "README.md").write_text("x")
+        (root / "crates/a/tests").mkdir()
+        self.assertEqual(root_rules.check(root), [])
+        (root / "README.md").write_text("| [`b`](crates/b/README.md) |\n")
+        self.assertEqual([v.split(" has ")[0] for v in root_rules.check(root)],
+                         ["README.md:1: workspace member crates/a", "README.md:1: workspace member crates/a/tests"])
+
     def test_claude_md_is_refused(self):
         root = self.tree()
         (root / "crates").mkdir()
