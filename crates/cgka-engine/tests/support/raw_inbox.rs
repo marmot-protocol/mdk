@@ -2,8 +2,10 @@
 //! does to Welcomes, without a signer. The engine never seals; these helpers
 //! stand in for the session around it.
 
-// Shared by every engine test binary; each uses only some of these.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by every engine test binary; each uses only some of these"
+)]
 
 use cgka_engine::Engine;
 use cgka_traits::engine::{CgkaEngine, OutboundWelcome, SealedWelcome};

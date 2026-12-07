@@ -153,7 +153,10 @@ fn stderr_pairing_offer_callback() -> PairingOfferCallback<'static> {
     Box::new(|uri| Box::pin(async move { write_pairing_offer_to_stderr(&uri) }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per NIP-46 CLI flag and daemon default"
+)]
 pub(crate) async fn nip46_command(
     account_home: &AccountHome,
     app: &MarmotApp,
@@ -185,7 +188,10 @@ pub(crate) async fn nip46_command(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per NIP-46 CLI flag and daemon default"
+)]
 pub(crate) async fn nip46_command_with_runtime<'a>(
     account_home: &AccountHome,
     app: &MarmotApp,
@@ -332,7 +338,10 @@ pub(crate) async fn nip46_login_with_runtime<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per NIP-46 register CLI flag"
+)]
 pub(crate) async fn nip46_register_with_runtime<'a>(
     account_home: &AccountHome,
     runtime: &MarmotAppRuntime,

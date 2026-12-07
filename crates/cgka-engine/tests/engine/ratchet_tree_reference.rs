@@ -5,7 +5,10 @@
 //! - `SiblingWelcomeV4` wire codec & sibling pre-fetch/hold/join handling
 //! - Rejoin-offer per-delivery helpers
 
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests inspect stored records and OpenMLS state directly"
+)]
 
 use std::sync::{
     Arc,

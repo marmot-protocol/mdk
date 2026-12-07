@@ -1570,7 +1570,6 @@ async fn empty_routes_do_not_announce_unsigned_or_stale_pending_replacement() {
     );
 }
 
-#[allow(clippy::type_complexity)]
 async fn unsettled_laptop_device_group(
     dir: &tempfile::TempDir,
     wall: &Arc<TestWallClock>,

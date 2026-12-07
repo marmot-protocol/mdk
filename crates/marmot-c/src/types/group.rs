@@ -77,18 +77,13 @@ c_mirror! {
 
 c_enum! {
     /// What MDK was publishing when a relay refused the event as too large.
+    #[derive(Default)]
     MarmotOversizedArtifact from marmot_uniffi::OversizedArtifactFfi {
         Commit,
         Welcome,
         ApplicationMessage,
+        #[default]
         Other,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotOversizedArtifact {
-    fn default() -> Self {
-        Self::Other
     }
 }
 
@@ -118,16 +113,11 @@ c_enum! {
 
 c_enum! {
     /// Admission-gate reason pausing an active invite plan while waiting for acknowledgement.
+    #[derive(Default)]
     MarmotAppInvitePlanHoldReason from AppInvitePlanHoldReasonFfi {
+        #[default]
         GroupCommitUndelivered,
         GroupCatchingUp,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotAppInvitePlanHoldReason {
-    fn default() -> Self {
-        Self::GroupCommitUndelivered
     }
 }
 
@@ -141,6 +131,7 @@ c_enum! {
 
 c_enum! {
     /// Typed per-invitee failure kind recorded on a durable invite plan member.
+    #[derive(Default)]
     MarmotAppInvitePlanMemberFailureKind {
         MissingKeyPackage,
         ObsoleteKeyPackage,
@@ -153,14 +144,8 @@ c_enum! {
         GroupTerminal,
         GroupUnavailable,
         NoUsableRelay,
+        #[default]
         StageFailed,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotAppInvitePlanMemberFailureKind {
-    fn default() -> Self {
-        Self::StageFailed
     }
 }
 
@@ -382,7 +367,9 @@ use crate::memory::{CFree, optional_str, required_str};
 c_enum! {
     /// Coarse serialized event size, not an inferred relay limit. Only read
     /// when the corresponding has_size_class flag is true.
+    #[derive(Default)]
     MarmotEventSizeClass from marmot_uniffi::EventSizeClassFfi {
+        #[default]
         Under64Kib,
         From64To128Kib,
         From128To256Kib,
@@ -391,13 +378,6 @@ c_enum! {
         From1To2Mib,
         From2To4Mib,
         Over4Mib,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotEventSizeClass {
-    fn default() -> Self {
-        Self::Under64Kib
     }
 }
 
@@ -422,7 +402,9 @@ c_enum! {
     /// usable inbox relay is known for the recipient and MDK's latest lookup
     /// of their inbox relay list failed; MDK looks it up again at its next
     /// retry.
+    #[derive(Default)]
     MarmotInviteDeliveryProblem from marmot_uniffi::conversions::InviteDeliveryProblemFfi {
+        #[default]
         NoInboxRelays,
         RefusedByRelays,
         RelaysUnreachable,
@@ -430,13 +412,6 @@ c_enum! {
         TooLarge,
         KeyPackageRetired,
         InboxLookupFailed,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotInviteDeliveryProblem {
-    fn default() -> Self {
-        Self::NoInboxRelays
     }
 }
 
@@ -678,7 +653,6 @@ c_enum! {
 }
 
 /// The unset value under `has_own_account == false`; read it only when set.
-#[allow(clippy::derivable_impls)]
 impl Default for MarmotAccountDevicesBlock {
     fn default() -> Self {
         Self::NeedsUpdate
@@ -718,16 +692,11 @@ c_enum! {
 
 c_enum! {
     /// Encrypted-media component version.
+    #[derive(Default)]
     MarmotEncryptedMediaVersion from EncryptedMediaVersionFfi {
+        #[default]
         V1,
         V2,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotEncryptedMediaVersion {
-    fn default() -> Self {
-        Self::V1
     }
 }
 

@@ -158,7 +158,10 @@ impl Marmot {
     }
 
     /// Durably admit a NIP-22 thread message using [`Marmot::send_thread_message`]'s input rules.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
     pub async fn submit_thread_message(
         &self,
         account_ref: String,

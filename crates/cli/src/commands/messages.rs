@@ -948,7 +948,10 @@ fn timeline_group_system_json(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per field of the system message being summarized"
+)]
 fn group_system_summary(
     system_type: &str,
     actor: Option<&str>,

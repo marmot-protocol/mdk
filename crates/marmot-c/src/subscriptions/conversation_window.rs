@@ -1,5 +1,6 @@
 //! Fallible replacement streams use blocking next; paging has independent ownership.
 use super::*;
+use crate::macros::CEnum;
 use crate::types::conversation_window::*;
 use crate::types::presentation::MarmotChatListDraftVersion;
 

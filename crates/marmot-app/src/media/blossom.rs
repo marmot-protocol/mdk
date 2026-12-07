@@ -714,7 +714,10 @@ pub(crate) async fn upload_blossom_file(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each upload input is a distinct request parameter"
+)]
 async fn upload_blossom_body(
     server: &str,
     body: reqwest::Body,
@@ -1662,7 +1665,10 @@ where
     .map(|blob| blob.bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "redirect state, limits, deadline and client factory are separate loop inputs"
+)]
 async fn fetch_http_resumable<C, CFut, R>(
     mut current: Url,
     max_body_bytes: u64,
@@ -2315,8 +2321,10 @@ async fn resolve_pinned_media_host_for_url(
     resolve_media_host_with(url, allow_loopback, &system_dns_resolver()).await
 }
 
-// `media_http_builder` applies the process proxy policy and PQ-capable HTTP/1.1 TLS.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`media_http_builder` applies the process proxy policy and PQ-capable HTTP/1.1 TLS"
+)]
 fn build_shared_media_http_client(
     resolver: VettedMediaResolver,
     read_timeout: Option<Duration>,
@@ -2357,7 +2365,10 @@ fn media_http_builder(
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test client that sets an explicit proxy instead of the process policy"
+)]
 pub(super) fn build_pinned_media_http_client_with_proxy_for_test(
     pin: Option<(String, Vec<SocketAddr>)>,
     proxy_url: &str,
@@ -2948,7 +2959,10 @@ mod resolver_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test builds a raw client against a local SOCKS5 proxy"
+    )]
     async fn vetted_media_resolver_sends_vetted_ip_through_socks5_proxy() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;

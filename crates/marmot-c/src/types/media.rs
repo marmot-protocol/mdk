@@ -10,7 +10,7 @@ use marmot_uniffi::conversions::{
 use super::account::MarmotSendSummary;
 use super::group::MarmotEncryptedMediaVersion;
 use crate::MarmotStatus;
-use crate::macros::{c_enum, c_mirror};
+use crate::macros::{CEnum, c_enum, c_mirror};
 use crate::memory::{CFree, c_bool, optional_str, required_str};
 use crate::status::set_last_error;
 

@@ -8,7 +8,10 @@
 //! failing transition leaves no orphaned SQLite state and cleans up OpenMLS's
 //! staged commit via `PendingCommitCleanupGuard` (or `NewGroupCleanupGuard`).
 
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state to check rollback leaves no orphaned state"
+)]
 
 use super::test_support::{
     PassthroughPeeler, SeedProofSigner, join_raw, seal_and_bind, signing_key,

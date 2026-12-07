@@ -3,7 +3,10 @@ use marmot_markdown::{Inline, NostrEntity, NostrHrp};
 use crate::common;
 use common::{parse_inlines, t};
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the shared identity vectors include fixtures these tests do not use"
+)]
 mod identities {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

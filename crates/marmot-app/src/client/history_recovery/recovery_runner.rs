@@ -47,7 +47,13 @@
 //! await, a quantum or a wake.
 //!
 //! Logs carry aggregates only: no route, relay, group or account identity.
-#![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "parts of the runner are reachable only from its tests"
+    )
+)]
 
 mod admission;
 pub(crate) mod audit;

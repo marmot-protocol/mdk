@@ -21,7 +21,10 @@ use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID,
     NostrRoutingV1, default_group_components,
 };
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "re-exports the deprecated component ids so hosts keep compiling"
+)]
 pub use cgka_traits::app_components::{
     GROUP_ADMIN_POLICY_COMPONENT, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT, GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
@@ -1831,9 +1834,13 @@ impl MarmotApp {
     /// caller sees a change by comparing a known read with the caps it
     /// planned with. An unknown read means no information, not a change: a
     /// failed fetch reads as unknown until a later one succeeds.
-    // The recovery runner reads the cache through its host; this is the
-    // app-level read the dial-gate tests pin.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the recovery runner reads the cache through its host; only dial-gate tests read it here"
+        )
+    )]
     pub(crate) async fn relay_caps(
         &self,
         endpoint: &str,
@@ -8180,7 +8187,10 @@ impl MarmotApp {
 
     /// Finalize accepted source authority and retry outgoing byte promotion even
     /// when retention metadata was already committed by an earlier fanout pass.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source authority, retention metadata and promotion inputs come from separate fanout steps"
+    )]
     pub(crate) fn finalize_account_app_event_source_retention(
         &self,
         label: &str,
@@ -8866,8 +8876,10 @@ impl MarmotApp {
         if let Some(client) = &self.inner.test_relay_client {
             return guard(client.clone());
         }
-        // The one place an account publisher is built (see clippy.toml).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the one place an account publisher is built, after the unlink check"
+        )]
         let client = self
             .inner
             .relay_plane

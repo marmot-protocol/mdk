@@ -165,6 +165,12 @@ no merge queue. The shipping flow is:
 - Keep multi-step state changes torn-write-free: validate before mutating, compensate every applied step on the error
   path, record intent before external side effects, and never confirm work that reached no one. See
   `docs/marmot-architecture/overview/multi-step-state-changes.md`.
+- Escape a lint with `#[expect(lint, reason = "...")]`, never `#[allow]`: the reason says why the code cannot follow
+  the lint, and the escape fails once the code no longer trips it, so delete it then. Only a module whose builds
+  disagree, such as test support shared by several test binaries that each use part of it, takes a module-wide
+  `#![allow(lint, reason = "...")]`. Every workspace member, new crates included, opts in with
+  `[lints] workspace = true`. Escapes from a crate's `clippy.toml` bans (`clippy::disallowed_methods`/`disallowed_types`)
+  only shrink: `just lint-escape-gate` checks both. Call the API the ban names instead of adding one.
 - Treat workspace and conformance-fixture version bumps as manual release operations. Never change the root workspace
   version, workspace package versions in `Cargo.lock`, or vector `conformance_version` values during feature, fix,
   binding, or review-feedback work unless the user explicitly requests that version bump. The post-release move of

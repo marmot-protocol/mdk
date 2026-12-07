@@ -49,3 +49,6 @@ tokio = { workspace = true, features = ["test-util"] }
 transport-nostr = { workspace = true, features = ["test-support"] }
 transport-nostr-adapter = { workspace = true, features = ["test-support"] }
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

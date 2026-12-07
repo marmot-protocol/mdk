@@ -244,13 +244,11 @@ impl BlobLocator {
     }
 
     /// Whether `ciphertext` is the blob this names, by size and hash.
-    #[cfg_attr(not(test), allow(dead_code))] // Restoring backups (mdk#2628 4.4c) opens them.
     fn names(&self, ciphertext: &[u8]) -> bool {
         ciphertext.len() as u64 == self.size
             && hex::encode(Sha256::digest(ciphertext)) == self.sha256
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // Restoring backups (mdk#2628 4.4c) opens them.
     fn sha256_bytes(&self) -> Result<[u8; 32], AppError> {
         let mut hash = [0_u8; 32];
         hex::decode_to_slice(&self.sha256, &mut hash).map_err(|_| backup_error("backup_format"))?;
@@ -454,7 +452,6 @@ pub(crate) fn seal_backup_bundle(
 /// Open bundle blob `number`, which the index lists as `blob` of `chat`.
 /// Refused unless it is the blob the index names, it decrypts under that
 /// number's key, and its bundle names that chat and that stretch.
-#[cfg_attr(not(test), allow(dead_code))] // Restoring backups (mdk#2628 4.4c) opens them.
 pub(crate) fn open_backup_bundle(
     archive_key: &ArchiveKey,
     number: u32,
@@ -503,7 +500,13 @@ pub(crate) fn seal_backup_small_state(
 /// Open the small-state blob `locator` names. Refused unless it is that
 /// blob, it decrypts, and it is an items object; an item that breaks the
 /// item rules is skipped, as in an update.
-#[cfg_attr(not(test), allow(dead_code))] // Restoring backups (mdk#2628 4.4c) opens them.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "restoring backups (mdk#2628 4.4c) opens them; only tests do so far"
+    )
+)]
 pub(crate) fn open_backup_small_state(
     archive_key: &ArchiveKey,
     locator: &BlobLocator,

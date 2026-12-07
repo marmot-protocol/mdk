@@ -7,8 +7,10 @@
 //! tests stop it at fixed debug-only crash points, then reopen and hydrate the
 //! database without running child destructors.
 
-// Tests read stored records and OpenMLS state directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
+)]
 
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};

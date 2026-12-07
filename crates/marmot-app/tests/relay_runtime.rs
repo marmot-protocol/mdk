@@ -1,8 +1,11 @@
-// Test fixtures dial local relays directly; the proxy policy is crate-private.
-#![allow(clippy::disallowed_methods)]
-// These tests read a relay's stored events with nostr-sdk's `fetch_events`,
-// which upstream deprecates in favour of `stream_events`.
-#![allow(deprecated)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the fixture dials local relays directly; the proxy policy is crate-private"
+)]
+#![expect(
+    deprecated,
+    reason = "reads a relay's stored events with nostr-sdk's deprecated `fetch_events`"
+)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

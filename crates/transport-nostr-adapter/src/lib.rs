@@ -4184,8 +4184,6 @@ impl RelayReplay {
 }
 
 impl AccountReplayCoverage {
-    // Drop prevents a struct-update expression with Self::default().
-    #[allow(clippy::field_reassign_with_default)]
     fn new(
         account: MemberId,
         losses: Arc<ReplayLosses>,

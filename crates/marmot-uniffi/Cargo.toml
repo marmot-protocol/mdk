@@ -57,3 +57,6 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 required-features = ["cli"]
 test = false
+
+[lints]
+workspace = true

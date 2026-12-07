@@ -3658,7 +3658,10 @@ impl AccountSetup<'_> {
         }
         (status, findings)
     }
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checkpoint, step and each route source are separate evaluation inputs"
+    )]
     async fn evaluate_onboarding_relay_routes(
         &self,
         c: &mut OnboardingCheckpoint,
@@ -4496,7 +4499,10 @@ impl AccountSetup<'_> {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checkpoint, step and each event field are separate signing inputs"
+    )]
     async fn sign_onboarding_event(
         &self,
         c: &OnboardingCheckpoint,

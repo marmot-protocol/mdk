@@ -338,7 +338,6 @@ impl MarmotApp {
     }
 
     // Explicit event time makes collision tests independent of wall-clock edges.
-    #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     pub(crate) fn admit_local_message_at(
         &self,
@@ -360,7 +359,10 @@ impl MarmotApp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test entry that passes every admission input, including the edit and clock"
+    )]
     #[cfg(test)]
     pub(crate) fn admit_local_message_with_edit_at(
         &self,
@@ -383,7 +385,10 @@ impl MarmotApp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each admission input is a separate column of the outbox row"
+    )]
     pub(crate) fn admit_local_message_with_draft_policy_at(
         &self,
         account_ref: &str,

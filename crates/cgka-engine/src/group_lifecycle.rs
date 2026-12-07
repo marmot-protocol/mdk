@@ -315,8 +315,10 @@ impl<S: StorageProvider> Drop for NewGroupCleanupGuard<S> {
         let cleanup = self.storage.with_transaction(|storage| {
             let crypto = crate::provider::new_crypto();
             let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
-            // Deletes the group its own create just made (see clippy.toml).
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "deletes the group its own create just made"
+            )]
             let loaded = MlsGroup::load(provider.storage(), &mls_gid);
             if let Some(mut group) = loaded
                 .map_err(|error| StorageError::Backend(format!("load new group: {error:?}")))?
@@ -359,10 +361,10 @@ impl<S: StorageProvider> Engine<S> {
     /// OpenMLS refuses an id with live state on its own, but a removed or
     /// forgotten copy can keep a Marmot record without it, and the cleanup
     /// guard of a failed creation would delete that record.
-    // A quarantined group's id is taken too, so this reads the record and
-    // the OpenMLS state of any group, only to see whether they exist (see
-    // clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a quarantined group's id is taken too, so this checks any group's record and state exist"
+    )]
     fn ensure_chosen_group_id_is_free(&self, group_id: &GroupId) -> Result<(), EngineError> {
         if !(1..=MAX_CHOSEN_GROUP_ID_LEN).contains(&group_id.as_slice().len()) {
             return Err(EngineError::Other(format!(
@@ -2120,7 +2122,10 @@ impl<S: StorageProvider> Engine<S> {
                 };
             }
             if sibling_record.is_some() {
-                #[allow(clippy::disallowed_methods)]
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "sibling welcome inspection checks whether a local copy exists even when quarantined"
+                )]
                 let existing = match storage.get_group(&group_id) {
                     Ok(group) => Some(group),
                     Err(StorageError::NotFound) => None,
@@ -2344,7 +2349,7 @@ impl<S: StorageProvider> Engine<S> {
             // and epoch in the post-commit tail. A re-join replaces a copy in
             // any other quarantine, so this reads the record the gate refuses
             // (see clippy.toml).
-            #[allow(clippy::disallowed_methods)]
+            #[expect(clippy::disallowed_methods, reason = "a re-join replaces a copy in any quarantine, so it reads the record the gate refuses")]
             let discarded = match storage.get_group(&group_id) {
                 Ok(group) => Some(group),
                 Err(cgka_traits::storage::StorageError::NotFound) if consent.is_some() => {
@@ -3606,7 +3611,10 @@ mod tests {
         ));
     }
 
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test reads stored records and OpenMLS state directly"
+    )]
     #[test]
     fn resolve_welcome_ratchet_tree_enforces_single_source_and_exact_decoding() {
         use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};

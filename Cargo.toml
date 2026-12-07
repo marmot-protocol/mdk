@@ -43,6 +43,13 @@ version = "0.23.0-dev"
 license = "MIT"
 publish = false
 
+[workspace.lints.clippy]
+# Members inherit these with `[lints] workspace = true`. A lint escape is
+# `#[expect(lint, reason = "...")]`: the reason stays on the escape, and the
+# escape fails once the code it excused no longer trips the lint.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
 [workspace.dependencies]
 # Offline audit-schema validation; never enable remote reference resolution.
 jsonschema = { version = "0.56.0", default-features = false }

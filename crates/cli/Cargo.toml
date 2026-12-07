@@ -49,3 +49,6 @@ nostr-sdk.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

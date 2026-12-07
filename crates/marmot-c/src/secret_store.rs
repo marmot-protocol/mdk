@@ -40,7 +40,7 @@ use marmot_uniffi::{MarmotKitError, SecretStore};
 use zeroize::Zeroizing;
 
 use crate::MarmotStatus;
-use crate::macros::c_enum;
+use crate::macros::{CEnum, c_enum};
 use crate::status::set_last_error;
 
 c_enum! {

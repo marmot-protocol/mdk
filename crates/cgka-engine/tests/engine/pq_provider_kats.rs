@@ -8,8 +8,10 @@
 //! builds of `cgka-engine` and `marmot-uniffi` exclude both
 //! `openmls_libcrux_crypto` and `draft-ietf-mls-pq-ciphersuites`.
 
-// Inspects underlying OpenMLS state to assert group and LeafNode ciphersuites.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "inspects underlying OpenMLS state to assert group and LeafNode ciphersuites"
+)]
 
 use crate::support;
 use cgka_engine::account_identity_proof::account_identity_proof_component;

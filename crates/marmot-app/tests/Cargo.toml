@@ -76,3 +76,6 @@ path = "relay_runtime.rs"
 [[test]]
 name = "relay_telemetry_otlp"
 path = "relay_telemetry_otlp.rs"
+
+[lints]
+workspace = true

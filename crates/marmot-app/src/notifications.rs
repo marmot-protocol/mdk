@@ -135,7 +135,10 @@ impl PushPlatform {
         }
     }
 
-    #[allow(clippy::should_implement_trait)]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "fails with AppError and rejects case-folded input; FromStr would hide both"
+    )]
     pub fn from_str(value: &str) -> Result<Self, AppError> {
         // Lowercase-only per spec/features/push-notifications.md ("platform is the
         // string apns or fcm") and the no-case-fold canonical-decoding rule. Do NOT
@@ -726,7 +729,10 @@ fn normalized_relay_hint(relay_hint: Option<&str>) -> Option<&str> {
 /// Canonical `SignedRecord` bytes from the spec's "Owner authentication" section.
 /// `encrypted_token` is `Some` for token entries (kinds 447/448, `PUSH_RECORD_DOMAIN`)
 /// and `None` for removals (kind 449, `PUSH_REMOVAL_DOMAIN`), which omit the field.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per field of the signed record encoding"
+)]
 fn push_signed_record_bytes(
     domain: &[u8],
     group_id_hex: &str,

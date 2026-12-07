@@ -20,3 +20,6 @@ libc.workspace = true
 jsonschema.workspace = true
 tempfile.workspace = true
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

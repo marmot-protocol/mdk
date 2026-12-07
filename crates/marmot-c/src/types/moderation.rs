@@ -68,6 +68,7 @@ impl MarmotReportReason {
 #[cfg(all(test, feature = "alloc-audit"))]
 mod tests {
     use super::*;
+    use crate::macros::CEnum;
     use crate::memory::{audit, boxed};
     #[test]
     fn individual_report_and_label_pages_deep_free() {

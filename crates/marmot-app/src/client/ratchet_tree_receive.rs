@@ -1548,7 +1548,10 @@ impl AppClient {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal retry-recording helper takes the held row, payload, and retry bounds directly"
+    )]
     fn record_ratchet_tree_unavailable(
         &mut self,
         storage: &SqliteAppStorage,

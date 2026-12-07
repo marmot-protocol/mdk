@@ -162,7 +162,10 @@ impl AccountManager {
     /// answers from the version that acknowledges the request. There each
     /// named group is live, quarantined or gone. `answer` gives `None` for a
     /// published failure with no exact copy, which the worker then answers.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lane, read class and per-state answers stay separate callbacks and inputs"
+    )]
     async fn read_group_from_state<T, Fut>(
         &self,
         lane: &WorkerLane,

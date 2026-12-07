@@ -33,7 +33,7 @@
 //! All AST types implement `Serialize` and `Deserialize` unconditionally.
 
 pub use marmot_markdown_ast as ast;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "the native module wraps the parser's C ABI")]
 mod native;
 
 /// Maximum nested block-container depth emitted by the parser.

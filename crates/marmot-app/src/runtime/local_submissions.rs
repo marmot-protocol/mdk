@@ -461,7 +461,10 @@ impl MarmotAppRuntime {
     /// Durable token admission after a completed upload. Shared validation in
     /// admission rejects a reference whose source epoch is no longer current.
     /// Any failure before acceptance releases the exact bound staging.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "owner, group, staging and message fields are separate admission inputs"
+    )]
     async fn admit_uploaded_media(
         &self,
         owner: AccountSummary,
@@ -732,7 +735,10 @@ impl MarmotAppRuntime {
 
     /// Durably admit a NIP-22 thread message using [`Self::send_thread_message`]'s
     /// placement and tag rules. Attachment references must be in display order.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per thread message field"
+    )]
     pub async fn submit_thread_message(
         &self,
         account: &str,
@@ -824,7 +830,10 @@ impl MarmotAppRuntime {
     /// [`crate::LocalSendStatus::RefusedNewMembers`]. A listed account's
     /// devices, including ones it links later, receive it. The list is part
     /// of the request.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per custom event field plus the member list"
+    )]
     pub async fn submit_custom_event_to_members(
         &self,
         account: &str,
@@ -927,7 +936,10 @@ impl MarmotAppRuntime {
 
     /// [`Self::submit_tagged_edit_for_local_send`] for an edit only `members`
     /// may receive, under [`Self::submit_custom_event_to_members`]'s rules.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per edit field plus the member list"
+    )]
     pub async fn submit_tagged_edit_for_local_send_to_members(
         &self,
         account: &str,

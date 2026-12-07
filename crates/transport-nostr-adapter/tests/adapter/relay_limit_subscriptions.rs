@@ -1,6 +1,8 @@
 #![cfg(feature = "sdk")]
-// Test fixtures dial local relays directly.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures dial local relays directly"
+)]
 
 //! Subscription behaviour against a relay that enforces the production
 //! per-connection limits (see `support/limit_relay.rs`): at most 200 live
@@ -1326,8 +1328,10 @@ async fn banned_relay(sdk: &NostrSdkRelayClient) -> String {
     url
 }
 
-// Fields are read through `Debug` in the failure messages.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "fields are read only through `Debug` in the failure messages"
+)]
 #[derive(Debug)]
 struct LeakCheck {
     /// Live REQs once a clean activation of G groups settles.

@@ -104,7 +104,10 @@ fn due_at(pass: RecoveryRecheckPass, policy: &RecoveryRunnerPolicy) -> u64 {
 /// have no unit row yet are seeded once via `seed_recovery_recheck_baselines`
 /// so their first periodic re-check defers by one full interval; steady-state
 /// turns take zero SQLite write locks.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn, policy and stall state are separate survey inputs"
+)]
 pub(super) fn survey(
     turn: &DebtTurn<'_>,
     policy: &RecoveryRunnerPolicy,

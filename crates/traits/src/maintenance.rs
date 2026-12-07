@@ -33,8 +33,6 @@ pub trait WallClock: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemWallClock;
 
-// The system clock itself (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
 impl WallClock for SystemWallClock {
     fn now(&self) -> Timestamp {
         Timestamp(

@@ -29,7 +29,9 @@ c_enum! {
 
 c_enum! {
     /// Privacy-safe signer error vocabulary; distinct from the legacy status code.
+    #[derive(Default)]
     MarmotNip46Error from Nip46ErrorFfi {
+        #[default]
         Invalid,
         ProxyConfig,
         Unavailable,
@@ -45,13 +47,6 @@ c_enum! {
         Busy,
         Disconnected,
         RequestNotFound,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotNip46Error {
-    fn default() -> Self {
-        Self::Invalid
     }
 }
 

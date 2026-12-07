@@ -40,3 +40,6 @@ workspace-hack.workspace = true
 app-performance-telemetry = ["marmot-app/app-performance-telemetry"]
 otlp-export = ["marmot-app/otlp-export"]
 product-analytics-export = ["marmot-app/product-analytics-export"]
+
+[lints]
+workspace = true

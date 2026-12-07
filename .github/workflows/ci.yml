@@ -393,6 +393,11 @@ jobs:
           python3 scripts/check_test_hygiene.py
           python3 -B scripts/test_check_test_hygiene.py
 
+      - name: Lint escape gate
+        run: |
+          python3 scripts/check_lint_escapes.py
+          python3 -B scripts/test_check_lint_escapes.py
+
       - name: Tracing and direct-output source audit
         run: |
           ./scripts/check_tracing_audit.sh

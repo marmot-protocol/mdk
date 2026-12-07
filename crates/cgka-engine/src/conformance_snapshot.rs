@@ -313,10 +313,10 @@ pub struct ConformanceStructuralProgressSnapshot {
     pub terminal_unrecoverable: bool,
 }
 
-// The conformance snapshot reports the stored record as it is (see
-// clippy.toml). Its OpenMLS state loads through the engine's gate, so a group
-// whose rewind restore failed never reports its anchor's epoch.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the snapshot reports the stored record as it is; OpenMLS state loads through the gate"
+)]
 pub(crate) fn capture_group_snapshot<S: StorageProvider>(
     engine: &crate::Engine<S>,
     group_id: &GroupId,
@@ -557,8 +557,10 @@ fn capture_pending_work_snapshot_from<S: StorageProvider>(
     // quiescent. Content-derived `Retryable` rows on the same copy still count:
     // they are convergence inputs the re-join's pass owns, and removal never
     // retires them.
-    // The snapshot reports stored state as it is (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the snapshot reports stored state as it is"
+    )]
     let removed = match engine.storage.get_group(group_id) {
         Ok(group) => group.removed,
         Err(StorageError::NotFound) => false,

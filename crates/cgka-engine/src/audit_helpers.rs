@@ -93,7 +93,10 @@ pub(crate) fn ingest_outcome_kind_str(outcome: &IngestOutcome) -> &'static str {
     }
 }
 
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "maps every StaleReason variant, deprecated ones included, to its audit string"
+)]
 pub(crate) fn stale_reason_str(reason: &StaleReason) -> &'static str {
     match reason {
         StaleReason::AlreadySeen => "already_seen",

@@ -556,7 +556,10 @@ async fn daemon_status_output(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per piece of daemon state the connection handler needs"
+)]
 async fn handle_execute_connection(
     mut cli: Box<Cli>,
     mut import_nsec: Option<crate::ImportNsec>,

@@ -17,3 +17,8 @@ workspace-hack.workspace = true
 
 [lints.rust]
 unsafe_code = "deny"
+
+[lints.clippy]
+# Same as [workspace.lints.clippy]; this crate keeps its own [lints.rust].
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

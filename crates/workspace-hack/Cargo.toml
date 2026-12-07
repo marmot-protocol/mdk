@@ -138,3 +138,6 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 libc = { version = "0.2" }
 
 ### END HAKARI SECTION
+
+[lints]
+workspace = true

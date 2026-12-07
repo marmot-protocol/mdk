@@ -697,11 +697,17 @@ coverage-conformance-html:
     cargo llvm-cov -p cgka-conformance-simulator --test simulator --test proptest_invariants --ignore-filename-regex 'src/bin/' --html --open
 
 dead-code-audit:
-    @rg -n '#\[allow\(([^]]*dead_code|dead_code)' crates docs plans Cargo.toml || true
+    @rg -n '(allow|expect)\([^]]*dead_code' crates docs plans Cargo.toml || true
 
 test-hygiene-gate:
     python3 scripts/check_test_hygiene.py
     python3 -B scripts/test_check_test_hygiene.py
+
+# Every workspace member inherits the lint policy (`#[expect]` with a reason,
+# never `#[allow]`), and escapes from clippy.toml bans only shrink.
+lint-escape-gate:
+    python3 scripts/check_lint_escapes.py
+    python3 -B scripts/test_check_lint_escapes.py
 
 # Guard against retired legacy naming reappearing (see PR #725).
 naming-gate:
@@ -821,6 +827,6 @@ release-profile-gate:
 # passes, and the release pin proof. Run it once for shared build-input or
 # workflow changes; ordinary pushes use the scoped checks in AGENTS.md.
 # GitHub CI invokes the static gates directly and runs the full test matrix.
-fast-ci: fmt-check naming-gate test-hygiene-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test-pq-ciphersuites-experimental
+fast-ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test-pq-ciphersuites-experimental
 
-ci: fmt-check naming-gate test-hygiene-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test-pq-ciphersuites-experimental test
+ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test-pq-ciphersuites-experimental test

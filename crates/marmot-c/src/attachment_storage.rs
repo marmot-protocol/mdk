@@ -2,7 +2,7 @@
 //! borrowed opaque cursors, and bulk removal. Calls block: use off the UI
 //! thread.
 use crate::commands::{deliver, deliver_scalar, try_arg};
-use crate::macros::{c_enum, c_mirror};
+use crate::macros::{CEnum, c_enum, c_mirror};
 use crate::memory::{
     CFree, boxed_opt, free_boxed, free_c_string, free_guard, free_vec, optional_str,
     owned_c_string, owned_vec, required_str,

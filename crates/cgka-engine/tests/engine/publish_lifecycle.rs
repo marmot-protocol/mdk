@@ -12,8 +12,10 @@
 //! 4. Double-confirm and confirm-after-fail both error with
 //!    `EngineError::UnknownPending`.
 
-// Tests read stored records and OpenMLS state directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
+)]
 
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 #[cfg(feature = "test-policy-overrides")]

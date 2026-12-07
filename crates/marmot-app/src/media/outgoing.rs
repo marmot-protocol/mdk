@@ -512,7 +512,10 @@ fn stream_staged<C: MediaCatalog + 'static>(
 /// Uploads every staged body with ordered server fallback, streaming each
 /// wire ciphertext from its staged file in two passes. The descriptors carry
 /// the staged digests; nothing is written to disk.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "store, sources, servers and upload controls are separate inputs"
+)]
 pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     media: &MediaStore<C>,
     sources: Vec<StagedSource>,

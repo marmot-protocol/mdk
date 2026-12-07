@@ -480,7 +480,10 @@ fn invalidation_reason(reason: AppMessageInvalidationReason) -> &'static str {
 }
 
 fn stale_reason(reason: &StaleReason) -> &'static str {
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "the exhaustive match still names deprecated `StaleReason` variants"
+    )]
     match reason {
         StaleReason::AlreadySeen => "already_seen",
         StaleReason::AlreadyAtEpoch { .. } => "already_at_epoch",

@@ -1,8 +1,10 @@
 //! A two-member current-profile group its founder disbands, for tests of what
 //! the other member's copy holds before and after the disband settles.
 
-// Shared by every engine test binary; only some disband.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by every engine test binary; only some disband"
+)]
 
 use cgka_engine::{Engine, ManualConvergenceClock};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};

@@ -383,8 +383,10 @@ impl MarmotApp {
         );
     }
 
-    // `publish_moderation_wrap` checks the unlink before using this publisher.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`publish_moderation_wrap` checks the unlink before using this anonymous publisher"
+    )]
     fn moderation_report_publisher(&self) -> Arc<dyn NostrRelayClient> {
         self.inner
             .moderation_reports
@@ -445,7 +447,10 @@ impl MarmotApp {
 
     /// [`Self::submit_moderation_report`] at an explicit clock. Returns whether the outcome
     /// was an idempotent repeat of an earlier report.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each report field plus the explicit clock the tests drive"
+    )]
     pub(crate) async fn submit_moderation_report_at(
         &self,
         label: &str,

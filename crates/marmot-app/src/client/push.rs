@@ -1091,8 +1091,10 @@ impl AppClient {
                             "trigger",
                             crate::ProductUnit::Attempt,
                         );
-                        // This function refuses an unlinked account above.
-                        #[allow(clippy::disallowed_methods)]
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "this function refuses an unlinked account above"
+                        )]
                         let result = self
                             .adapter
                             .publish_signed_event(fallback, endpoints, &event, 1)

@@ -628,7 +628,6 @@ pub fn observation_from_node_capsule(
     observation
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn observation_from_scenario_failure(
     fingerprint: String,
     classification: FailureClassificationV1,

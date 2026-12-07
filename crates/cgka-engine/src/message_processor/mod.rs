@@ -10,8 +10,10 @@
 
 mod application_replay;
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 #[path = "tests/application_replay.rs"]
 mod application_replay_tests;
 mod ingest;
@@ -95,8 +97,10 @@ pub(crate) struct LocalGroupTermination {
 
 /// Persist the entire terminal transition inside the caller's transaction.
 /// No engine events, caches, or capacity counters change before commit.
-// Runs inside a termination its caller reached through a gated read: eviction, the pass's membership effects, or a live group's queue discard (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs inside a termination its caller reached through a gated read"
+)]
 pub(crate) fn prepare_local_group_termination<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -3974,7 +3978,10 @@ impl<S: StorageProvider> Engine<S> {
     // which the gated read refuses (see clippy.toml). After a failed rewind
     // restore it is the anchor's record: a halted group never enters a rewind
     // window, and a window that halts the group writes the marker.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "counts a quarantined group's charged bytes, which the gated read refuses"
+    )]
     fn charged_deferred_peel_bytes(&self, group_id: &GroupId) -> usize {
         if !self.deferred_peel_account.counted {
             return 0;

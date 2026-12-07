@@ -19,8 +19,10 @@
 //! `epoch_backfill_pending` branch, and it does not prove the burst armed the
 //! backfill.
 
-// Test fixtures dial local relays directly; the proxy policy is crate-private.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the fixture dials local relays directly; the proxy policy is crate-private"
+)]
 
 use std::time::{Duration, Instant};
 

@@ -9,8 +9,10 @@
 //! - Validation: empty intent (no fields) errors with `EngineError::Other`.
 //! - State guard: not allowed during PendingPublish.
 
-// Tests read stored records and OpenMLS state directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
+)]
 
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::canonicalization::{
@@ -2455,7 +2457,10 @@ fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_origin()
     } else {
         bob_origin.clone()
     };
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "destructures the winner and loser halves of a race set up by one branch"
+    )]
     let (
         mut winner,
         winner_commit,
@@ -2649,7 +2654,10 @@ fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_selection(
         &bob_commit.payload,
     );
     let alice_wins = alice_key < bob_key;
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "destructures the winner and loser halves of a race set up by one branch"
+    )]
     let (
         winner,
         winner_storage,

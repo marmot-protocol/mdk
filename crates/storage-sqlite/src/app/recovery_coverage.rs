@@ -424,7 +424,10 @@ pub(crate) fn reopen_goal(
 /// the widening also opens the seconds between it and the lower of the two,
 /// which lay outside the goal and were never owed, so they retire as before
 /// the copy ([`retire_opened_before_copy_tx`]) and only the second is owed.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input bounds a different dimension of the un-covered window"
+)]
 fn uncover_on_route_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,

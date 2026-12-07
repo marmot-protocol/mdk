@@ -753,7 +753,10 @@ fn admin_policy_commit(
     settle(steps, settle_clients);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scenario builders and each wave parameter are separate inputs"
+)]
 fn competing_profile_wave(
     steps: &mut Vec<ScenarioStep>,
     expected: &mut Vec<TraceExpectation>,
@@ -798,7 +801,6 @@ fn competing_profile_wave(
     settle(steps, clients);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn send_application_batch(
     steps: &mut Vec<ScenarioStep>,
     clients: &[String],

@@ -117,3 +117,6 @@ required-features = ["media-benchmarks"]
 name = "android_media_download"
 harness = false
 required-features = ["media-benchmarks"]
+
+[lints]
+workspace = true

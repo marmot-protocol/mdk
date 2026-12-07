@@ -414,9 +414,10 @@ c_enum! {
 }
 
 /// One timeline row change.
-// The variant size skew is inherent to the C ABI: a boxed Upsert would
-// change the exported layout.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a boxed Upsert would change the exported C layout"
+)]
 #[repr(C)]
 pub enum MarmotTimelineMessageChange {
     Upsert {

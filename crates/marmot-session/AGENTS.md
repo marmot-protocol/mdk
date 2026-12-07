@@ -274,8 +274,8 @@ multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome deliv
 - Keep the session private (mdk#2602). The root re-exports `AccountDeviceSession`, and any session type that only the
   session's own API hands out, only under `test-support`; a session type the runtime's public API, the facade or
   `marmot-app`'s production build names stays public. A session method the normal build never calls is deleted, unless
-  tests call it through the re-export: then it keeps `#[cfg_attr(not(feature = "test-support"), allow(dead_code))]`
-  on the method itself.
+  tests call it through the re-export: then it keeps
+  `#[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "..."))]` on the method itself.
 - Keep `AccountDeviceRuntime` the only production way to the session (mdk#2602). Hosts open it with
   `AccountDeviceRuntime::open`, which opens the session before it builds the host's transport. A session method a host
   needs becomes a runtime forward with the session's exact signature: same return type, error type and generics.

@@ -1,7 +1,10 @@
 //! Integration tests for `#3974` Phase A2: multi-suite `cgka-engine` and the
 //! non-default `pq-ciphersuites-experimental` Cargo feature.
 
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read the stored group record and OpenMLS state the engine persisted"
+)]
 
 use std::sync::{Arc, Mutex};
 

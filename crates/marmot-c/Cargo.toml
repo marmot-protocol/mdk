@@ -41,3 +41,6 @@ tempfile.workspace = true
 keyring-core.workspace = true
 nostr-relay-builder.workspace = true
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

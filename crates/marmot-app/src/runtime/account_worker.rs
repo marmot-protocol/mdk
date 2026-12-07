@@ -5451,7 +5451,10 @@ fn run_legacy_message_promotion_batch_with(
 /// pipeline failure stops the pipeline but not the worker: remaining groups
 /// stay gated with the retryable not-hydrated state and still promote on
 /// demand from send/ingest paths.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the worker loop state the hydration pipeline borrows while it runs"
+)]
 async fn run_startup_hydration_pipeline(
     app: &MarmotApp,
     client: &mut AppClient,
@@ -5701,7 +5704,10 @@ pub(crate) async fn drain_deferred_hydration(client: &mut AppClient) -> Result<(
 /// subscribers through their `GroupHydrationQuarantined` events. Invite
 /// acceptance and a local forget also run live; everything else joins the
 /// startup deferral in arrival order.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the worker loop state each deferred startup command borrows"
+)]
 async fn handle_startup_hydration_command(
     client: &mut AppClient,
     queued: QueuedCommand,
@@ -9799,7 +9805,10 @@ async fn publish_next_local_submission(
     Some(retry)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the send request plus the worker timing and observation it carries"
+)]
 async fn send_message_on_worker(
     client: &mut AppClient,
     enqueued_at: PerformanceTimer,
@@ -11752,7 +11761,13 @@ pub(crate) enum Emit<'a> {
     /// so a host that sees the event reads at least the state it describes.
     Quiescent(&'a AppClient),
     /// Without publishing A first, for the named reason.
-    Unpublished(#[allow(dead_code)] Unpublished),
+    Unpublished(
+        #[expect(
+            dead_code,
+            reason = "names the cause at each emit site; nothing reads it back"
+        )]
+        Unpublished,
+    ),
 }
 
 /// Why an event goes out without publishing A first.

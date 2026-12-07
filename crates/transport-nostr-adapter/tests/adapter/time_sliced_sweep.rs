@@ -1,6 +1,8 @@
 #![cfg(feature = "sdk")]
-// Test fixtures dial local relays directly.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures dial local relays directly"
+)]
 
 //! The time-sliced sweep over the wire: `SdkSweepRelay` against a local relay
 //! behind the strfry-limits proxy (`support/limit_relay.rs`, 500 clamp, no
