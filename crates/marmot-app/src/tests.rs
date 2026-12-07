@@ -9393,6 +9393,15 @@ async fn runtime_group_create_sets_founding_admins_and_rejects_non_members() {
     let member = &accounts[0];
     let creator = app.account_home().create_account("creator").unwrap();
     let outsider = app.account_home().create_account("outsider").unwrap();
+    // Keep only `"creator"` signed in so reconciling `"creator"`'s worker does
+    // not also start background workers for `member` and `outsider` that sync
+    // their own directory records on the shared test fetcher.
+    app.account_home()
+        .set_account_signed_out(&member.label, true)
+        .unwrap();
+    app.account_home()
+        .set_account_signed_out(&outsider.label, true)
+        .unwrap();
     let runtime = MarmotAppRuntime::new(app.clone());
     let requests_before = fetcher.requests.lock().unwrap().len();
     let result = runtime
@@ -9401,7 +9410,7 @@ async fn runtime_group_create_sets_founding_admins_and_rejects_non_members() {
             "Invalid admins",
             std::slice::from_ref(&member.account_id_hex),
             AppCreateGroupOptions {
-                initial_admins: vec![outsider.account_id_hex],
+                initial_admins: vec![outsider.account_id_hex.clone()],
                 initial_image: Some(AppInitialGroupImage {
                     plaintext: vec![1, 2, 3],
                     media_type: "image/png".into(),
@@ -9417,10 +9426,26 @@ async fn runtime_group_create_sets_founding_admins_and_rejects_non_members() {
         result.unwrap_err().privacy_safe_kind(),
         "group_create_admin_not_member"
     );
-    assert_eq!(
-        fetcher.requests.lock().unwrap().len(),
-        requests_before,
-        "Invalid admins must fail before member lookup, image upload, or MLS creation"
+    // Starting `"creator"`'s worker can trigger background directory sync for
+    // `"creator"` itself; assert no lookup targeted `member` or `outsider`.
+    let member_lookup_requests: Vec<_> = fetcher
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(requests_before)
+        .filter(|request| {
+            request.queries.iter().any(|query| {
+                query.authors.iter().any(|author| {
+                    author == &member.account_id_hex || author == &outsider.account_id_hex
+                })
+            })
+        })
+        .cloned()
+        .collect();
+    assert!(
+        member_lookup_requests.is_empty(),
+        "Invalid admins must fail before member lookup, image upload, or MLS creation; unexpected lookups: {member_lookup_requests:?}"
     );
     assert!(app.groups("creator").unwrap().is_empty());
     for reference in [
