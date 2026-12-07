@@ -5115,6 +5115,10 @@ impl AccountReplayCoverage {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        // Owe any buffered history copy that only this retiring subscription's
+        // unfinished streams claim when a replacement stream already asks for
+        // it again, before abandoning those streams.
+        self.owe_retired_subscription_history(id);
         // Decide every unavailable peer while all completed peers still exist.
         // Hash iteration order must not invent loss for an entirely silent peer.
         for (group_id, owner) in &owners {
