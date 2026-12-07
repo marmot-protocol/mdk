@@ -203,15 +203,14 @@ fn every_cache_table_is_in_exactly_one_cache() {
     );
 }
 
-/// While no cache has changed version since its tables were adopted,
-/// installing changes nothing, so this also holds each DDL to the shape the
-/// migrations leave.
+/// Each cache's DDL recreates exactly the shape the migrations leave, which a
+/// database adopts without a rebuild: compared before any install.
 #[test]
-fn a_forced_cache_rebuild_recreates_the_installed_schema() {
-    let store = fresh();
-    let installed = schema(&store);
+fn a_forced_cache_rebuild_recreates_the_migrated_schema() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let migrated = schema(&store);
     force_rebuild(&store);
-    assert_eq!(schema(&store), installed);
+    assert_eq!(schema(&store), migrated);
 }
 
 /// A real writer's history, rebuilt, gives back the rows the projector and

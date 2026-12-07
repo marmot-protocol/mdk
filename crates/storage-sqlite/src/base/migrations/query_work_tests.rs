@@ -477,7 +477,8 @@ fn query_indexes_upgrade() {
     seed_query_history(&conn, 256);
     conn.execute_batch("INSERT INTO openmls_values VALUES (1, x'01', x'02', x'03', x'04');")
         .unwrap();
-    // Keep comparing every pre-upgrade column, even when later migrations add new ones.
+    // Keep comparing every pre-upgrade column, even when later migrations add new ones;
+    // 0243 moves the chat-list activity anchors to `chat_activity_anchors`.
     let tables: Vec<_> = [
         "cgka_messages",
         "app_events",
@@ -496,7 +497,16 @@ fn query_indexes_upgrade() {
             .query_map([], |row| row.get::<_, String>(1))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .filter(|column| {
+                !(table == "chat_list_rows"
+                    && matches!(
+                        column.as_str(),
+                        "retained_activity_sort_at" | "accepted_activity_insert_order"
+                    ))
+            })
+            .collect::<Vec<_>>();
         (table, columns.join(", "))
     })
     .collect();

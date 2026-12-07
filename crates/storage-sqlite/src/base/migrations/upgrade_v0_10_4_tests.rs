@@ -140,10 +140,17 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
                 // 0200 invalidates every stored presentation once, so its
                 // search text is written; checked separately below. 0218 drops
                 // the retired agent stream column, which v0.10.4 left empty.
+                // 0243 moves the activity anchors to `chat_activity_anchors`.
                 let columns = table_columns(&conn, table)
                     .into_iter()
                     .filter(|column| {
-                        !(*table == "chat_list_rows" && column == "presentation_source_revision"
+                        !(*table == "chat_list_rows"
+                            && matches!(
+                                column.as_str(),
+                                "presentation_source_revision"
+                                    | "retained_activity_sort_at"
+                                    | "accepted_activity_insert_order"
+                            )
                             || *table == "message_timeline" && column == "agent_stream_json")
                     })
                     .collect::<Vec<_>>();
@@ -193,9 +200,11 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
         assert_eq!(schema(&conn), schema(&fresh.lock().unwrap()));
         assert!(fresh.was_created_empty().unwrap());
         // The member-capability cache v0.10.4 kept is dropped (0121), the dead
-        // Gen-1/Gen-2 epoch-gap tables are dropped (0232), and the remaining
-        // dead Gen-2 recovery tables are dropped (0233).
+        // Gen-1/Gen-2 epoch-gap tables are dropped (0232), the remaining dead
+        // Gen-2 recovery tables are dropped (0233), and the chat-list version
+        // moves to `cache_schema_versions` (0243).
         for dropped in [
+            "chat_list_projection_meta",
             "cgka_member_capabilities",
             "app_epoch_stall_evidence",
             "app_group_recovery_failures",
