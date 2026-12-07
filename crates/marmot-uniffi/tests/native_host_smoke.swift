@@ -113,7 +113,17 @@ final class NativeHostSmoke: XCTestCase {
       try bob.chatList(accountRef: bobId.label, includeArchived: false)
         .contains { $0.groupIdHex == group }
     }
-    _ = try await bob.acceptGroupInvite(accountRef: bobId.label, groupIdHex: group)
+    // Initial catch-up may still own Bob's live client when the Welcome
+    // projection appears; AccountWorkerBusy guarantees acceptance has not
+    // started and is safe to retry.
+    try await waitUntil("Bob Welcome acceptance") {
+      do {
+        _ = try await bob.acceptGroupInvite(accountRef: bobId.label, groupIdHex: group)
+        return true
+      } catch MarmotKitError.AccountWorkerBusy {
+        return false
+      }
+    }
 
     print("Native host smoke: deliver message to Bob")
     let text = "Synthetic native-host message"
@@ -275,11 +285,11 @@ final class NativeHostSmoke: XCTestCase {
     return state == .networkReady
   }
 
-  private func waitUntil(_ stage: String, ready: () throws -> Bool) async throws {
+  private func waitUntil(_ stage: String, ready: () async throws -> Bool) async throws {
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: .seconds(30))
     while true {
-      if try ready() {
+      if try await ready() {
         return
       }
       if clock.now >= deadline {
