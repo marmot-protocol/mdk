@@ -110,6 +110,39 @@ not select an older surviving message automatically; an expired selected message
 can be rendered as an empty preview until an authoritative replacement arrives.
 Keep the row itself, ordering and unread state authoritative to MDK.
 
+## Agent session title
+
+`row.agent_session` (`AgentSessionTitleFfi`, C `MarmotAgentSessionTitle *`) and
+`ConversationPresentationFfi.agent_session` carry the title an agent gave its own
+session: `title`, the session item's `started_at` and the sending `agent_pubkey_hex`.
+The title is the agent's plaintext, decrypted message content: trimmed, one line and
+at most 200 characters. Treat it like message text: render it as plain text, and keep
+it out of logs. `Debug` output omits it.
+
+It is display-only. Show it beside or under `title` as you choose; MDK never changes
+the chat title, group name, avatar, activity order, unread counts or last-message
+preview because of it.
+
+MDK picks the session whose shown version is newest: an edit counts at the time
+of the version it makes visible, so editing an older session brings it back in
+front of a newer one. Deleted and invalidated session items, and edits that do not
+replace the shown version, are ignored. Equal times break ties by message ID.
+
+The field is null when:
+
+- the chat has no session item, or the selected session item has no usable title;
+- the selected session's agent is blocked, as the row's previews are hidden. The next
+  read after unblocking shows it again.
+
+New session items, edits, deletions, invalidations and history pruning refresh only
+that chat's row and arrive through the usual row updates.
+
+After upgrading, existing rows stay readable at once. MDK indexes older history in
+bounded background steps, and until a chat's history is fully indexed its row shows
+no session title, even after new activity in that chat. When the chat's indexing
+finishes the title appears through a normal row update. MDK never shows a title
+picked from part of a chat's history.
+
 ## Existing row gestures
 
 `actions` is local display availability for existing client gestures. It is not

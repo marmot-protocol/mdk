@@ -2165,3 +2165,261 @@ async fn mute_expiry_changes_windows_at_expiry_even_off_screen() {
     assert!(!row.rows[0].row.muted);
     f.runtime.shutdown_and_close().await.unwrap();
 }
+
+/// A `session` agent item with `fields`, recorded in `group` with
+/// `retention`. Its message id repeats `id`.
+fn record_session_item(
+    f: &Fixture,
+    group: &str,
+    id: &str,
+    at: u64,
+    fields: &str,
+    retention: Option<cgka_traits::AppMessageRetentionDecision>,
+) {
+    let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    let session = storage_sqlite::StoredAppEvent {
+        group_id_hex: group.into(),
+        message_id_hex: id.repeat(32),
+        source_message_id_hex: Some(format!("{id}{id}").repeat(16)),
+        source_epoch: Some(0),
+        direction: "received".into(),
+        sender: "ee".repeat(32),
+        plaintext: String::new(),
+        kind: cgka_traits::MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+        tags: vec![
+            tag(&["v", "1"]),
+            tag(&["state", "running"]),
+            tag(&["title", "Session"]),
+            tag(&["harness", "codex"]),
+            tag(&["item_id", "item-1"]),
+            tag(&["seq", "1"]),
+            tag(&["fields", fields]),
+        ],
+        recorded_at: at,
+        received_at: at,
+        origin_commit_id: None,
+        moderation_grant: false,
+    };
+    f.store
+        .app_storage()
+        .record_app_event_with_retention(&session, retention)
+        .unwrap();
+}
+
+fn session_fields(title: &str) -> String {
+    format!(r#"{{"type":"session","body":{{"title":"{title}"}}}}"#)
+}
+
+/// Project the recorded items onto the chat-list rows and finish the title
+/// backfill.
+fn project_sessions(f: &Fixture) {
+    let storage = f.store.app_storage();
+    storage
+        .refresh_chat_list_rows(&f.account_id, &|_, _| false)
+        .unwrap();
+    while storage.backfill_chat_list_agent_sessions().unwrap().more {}
+}
+
+/// A titled session item in group `0000`, recorded with `retention` and
+/// projected onto its chat-list row.
+fn record_titled_session(f: &Fixture, retention: Option<cgka_traits::AppMessageRetentionDecision>) {
+    record_session_item(
+        f,
+        "0000",
+        "01",
+        1,
+        &session_fields("Fix the build"),
+        retention,
+    );
+    project_sessions(f);
+}
+
+fn session_title(rows: &[storage_sqlite::ChatListRow]) -> Option<String> {
+    rows.iter()
+        .find(|row| row.group_id_hex == "0000")
+        .and_then(|row| row.agent_session.as_ref())
+        .map(|session| session.title.clone())
+}
+
+/// Start the account worker with a command on another group, so its first
+/// passes are not what refreshes a view opened afterwards.
+async fn start_account_worker(f: &Fixture) {
+    f.runtime
+        .secure_delete_expired_plaintext("alice", &GroupId::new(vec![0, 1]))
+        .await
+        .unwrap();
+}
+
+/// mdk#3892: a prune that removes the item a row's agent session title came
+/// from is the only change, so the open window must hear of it from the
+/// prune itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pruning_a_session_title_updates_an_open_chat_list_window() {
+    let f = Fixture::new(3);
+    // Long expired: the prune below removes it.
+    record_titled_session(
+        &f,
+        Some(cgka_traits::AppMessageRetentionDecision::new(1, 1)),
+    );
+    let title = |window: &ChatListWindowSnapshot| {
+        session_title(
+            &window
+                .rows
+                .iter()
+                .map(|r| r.row.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    start_account_worker(&f).await;
+    let mut sub = f
+        .runtime
+        .open_chat_list_window("alice", ChatListView::Chats, Some(20))
+        .await
+        .unwrap();
+    assert_eq!(title(&sub.snapshot).as_deref(), Some("Fix the build"));
+
+    let mut events = f.runtime.subscribe();
+    f.runtime
+        .secure_delete_expired_plaintext("alice", &GroupId::new(vec![0, 0]))
+        .await
+        .unwrap();
+    // The row goes out after the prune commits and before its reply.
+    let mut published = None;
+    while let Ok(event) = events.try_recv() {
+        if let MarmotAppEvent::ProjectionUpdated(update) = event
+            && update.account_id_hex == f.account_id
+            && update.update.group_id_hex == "0000"
+        {
+            published = Some(update.update);
+        }
+    }
+    let published = published.expect("the prune publishes the group's row");
+    assert_eq!(
+        published.chat_list_trigger,
+        ChatListUpdateTrigger::SnapshotRefresh
+    );
+    assert_eq!(
+        published.chat_list_row.expect("chat row").agent_session,
+        None
+    );
+    let pruned = next_where(&mut sub, |window| title(window).is_none()).await;
+    assert!(ids(&pruned).contains(&"0000"));
+    f.runtime.shutdown_and_close().await.unwrap();
+}
+
+/// mdk#3892: after the upgrade, an account whose rows are otherwise current
+/// opens its chat list on the stored rows, with no rebuild and no title,
+/// before the backfill runs. The titles the backfill then fills reach the
+/// open list, the legacy one included, which hears only row updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfilled_session_titles_reach_an_open_legacy_chat_list() {
+    let f = Fixture::new(3);
+    record_titled_session(&f, None);
+    // The upgraded state: nothing ranked or titled until the backfill runs.
+    // The account worker, which runs the backfill, starts only after both
+    // views are open.
+    let storage = f.store.app_storage();
+    storage.restart_agent_session_backfill_for_test().unwrap();
+    // A rebuild would recount the stored unread count, which the
+    // completeness check does not compare.
+    storage
+        .execute_batch_for_test(
+            "UPDATE chat_list_rows SET unread_count = 77 WHERE group_id_hex = '0000'",
+        )
+        .unwrap();
+    let mut legacy = f.runtime.subscribe_chat_list("alice", false).await.unwrap();
+    let row = legacy
+        .snapshot
+        .iter()
+        .find(|row| row.group_id_hex == "0000")
+        .expect("the stored row");
+    assert_eq!(row.unread_count, 77);
+    assert_eq!(row.agent_session, None);
+    let window = f
+        .runtime
+        .open_chat_list_window("alice", ChatListView::Chats, Some(20))
+        .await
+        .unwrap();
+    let rows = window
+        .snapshot
+        .rows
+        .iter()
+        .map(|r| r.row.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(session_title(&rows), None);
+    start_account_worker(&f).await;
+    f.app.inner.presentation_signals.wake();
+    loop {
+        let update = tokio::time::timeout(Duration::from_secs(10), legacy.recv())
+            .await
+            .expect("the backfill publishes the row")
+            .expect("subscription open");
+        if let RuntimeChatListUpdate::Row { trigger, row } = update
+            && row.group_id_hex == "0000"
+        {
+            assert_eq!(trigger, ChatListUpdateTrigger::SnapshotRefresh);
+            assert_eq!(
+                row.agent_session.map(|session| session.title).as_deref(),
+                Some("Fix the build")
+            );
+            break;
+        }
+    }
+    f.runtime.shutdown_and_close().await.unwrap();
+}
+
+/// mdk#3892: an older titled session the backfill ranks in one step and the
+/// newer untitled one it ranks in a later step never put the older title on
+/// an open chat list, though the worker publishes after every step. Group
+/// `0002`'s title arriving shows the backfill has passed group `0000`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backfill_split_inside_a_group_never_publishes_its_older_title() {
+    let f = Fixture::new(3);
+    record_session_item(&f, "0000", "01", 1, &session_fields("Old title"), None);
+    record_session_item(&f, "0000", "03", 2, r#"{"type":"session","body":{}}"#, None);
+    record_session_item(&f, "0002", "05", 1, &session_fields("Marker"), None);
+    // Rows between the two session items, more than one step reads.
+    let storage = f.store.app_storage();
+    storage
+        .execute_batch_for_test(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 600)
+             INSERT INTO message_timeline(group_id_hex, message_id_hex, direction, sender,
+                 plaintext, kind, tags_json, timeline_at, received_at, reactions_json)
+             SELECT '0000', printf('02%062d', x), 'received', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'text', 9, '[]', 1, 1, '{}'
+             FROM n;",
+        )
+        .unwrap();
+    project_sessions(&f);
+    storage.restart_agent_session_backfill_for_test().unwrap();
+    // Subscribed before the account worker, which runs the backfill, starts.
+    let mut legacy = f.runtime.subscribe_chat_list("alice", false).await.unwrap();
+    assert!(
+        legacy
+            .snapshot
+            .iter()
+            .all(|row| row.agent_session.is_none())
+    );
+    start_account_worker(&f).await;
+    f.app.inner.presentation_signals.wake();
+    loop {
+        let update = tokio::time::timeout(Duration::from_secs(10), legacy.recv())
+            .await
+            .expect("the backfill publishes group 0002's row")
+            .expect("subscription open");
+        let RuntimeChatListUpdate::Row { row, .. } = update else {
+            continue;
+        };
+        let title = row.agent_session.map(|session| session.title);
+        match row.group_id_hex.as_str() {
+            "0000" => assert_eq!(title, None, "a partial winner was published"),
+            "0002" if title.is_some() => {
+                assert_eq!(title.as_deref(), Some("Marker"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let row = storage.chat_list_row("0000").unwrap().expect("chat row");
+    assert_eq!(row.agent_session, None);
+    f.runtime.shutdown_and_close().await.unwrap();
+}

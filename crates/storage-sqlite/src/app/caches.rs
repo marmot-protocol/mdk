@@ -12,7 +12,10 @@
 //!
 //! The DDL carries every index and trigger on the cache's tables, since
 //! SQLite drops those with the table. Views that name a cache table survive
-//! the drop and read the recreated table.
+//! the drop and read the recreated table, and so do foreign keys into it:
+//! emptying the table runs their `ON DELETE` actions first, and the new DDL
+//! must keep the key they reference (`chat_list_agent_session_ranks` names
+//! the `message_timeline` primary key).
 
 use crate::SqliteResultExt;
 use crate::app::chat_list::{MentionClassifier, rebuild_all_chat_list_rows_tx};
@@ -146,7 +149,9 @@ fn rebuild_timeline(conn: &Connection, _: &CacheRebuildContext<'_>) -> StorageRe
     for group_id_hex in groups {
         rebuild_message_timeline_for_group_tx(conn, &group_id_hex)?;
     }
-    Ok(())
+    // Every row was written back with its agent session rank, so the ranks
+    // are complete and each chat-list row takes its title from them.
+    crate::app::chat_list::timeline_rebuilt_tx(conn)
 }
 
 fn rebuild_chat_list(conn: &Connection, context: &CacheRebuildContext<'_>) -> StorageResult<()> {

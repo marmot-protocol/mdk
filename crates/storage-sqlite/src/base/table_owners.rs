@@ -196,6 +196,15 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     // The latest pruned activity and the accepted-activity high water of each
     // chat: what the chat list's order keeps after its history is gone.
     ("chat_activity_anchors", Side::App, TableClass::Ledger),
+    // The upgrade backfill's cursor over `message_timeline` and whether
+    // `chat_list_agent_session_ranks` is complete.
+    ("chat_list_agent_session_backfill", Side::App, TableClass::Ledger),
+    // Derived from `message_timeline` and the edits in `app_events`: the
+    // timeline projection writes it with each row, the upgrade backfill fills
+    // older rows, and its foreign key deletes a rank with its timeline row.
+    // Not `Cache`: the timeline cache's rebuild rewrites it, but it is not
+    // one of that cache's tables, and migration 0247 creates it.
+    ("chat_list_agent_session_ranks", Side::App, TableClass::Ledger),
     ("chat_list_navigation_meta", Side::App, TableClass::Cache),
     // Derived from `account_groups`, `message_timeline`,
     // `conversation_read_state`, `chat_activity_anchors` and `chat_pin_positions`,

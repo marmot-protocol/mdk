@@ -939,10 +939,8 @@ impl MarmotAppRuntime {
                 let app = app.clone();
                 let label = account.label.clone();
                 let epoch = blocking_app_task(move || {
-                    Ok(app
-                        .account_storage(&label)?
-                        .app_storage().chat_presentation_version()?
-                        .store_epoch)
+                    let storage = app.account_storage(&label)?.app_storage();
+                    Ok(storage.chat_presentation_version()?.store_epoch)
                 })
                 .await?;
                 let (ready, worker) = watch::channel(None);

@@ -598,6 +598,7 @@ mod budget_tests {
         let header = ConversationHeader {
             avatar_asset: None,
             selected: ConversationPresentation {
+                agent_session: None,
                 // safe_name takes <=4096 Unicode scalars (<=16384 UTF-8
                 // bytes), with <=2x escaping after stripping controls.
                 title: crate::PresentationText::Literal("\"".repeat(4096 * 4)),

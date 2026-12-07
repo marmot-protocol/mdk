@@ -481,6 +481,8 @@ mod migration_0244_sign_in_ciphersuite;
 mod migration_0245_ratchet_tree_reference_receive;
 #[path = "migrations/0246_widen_backup_recovery_keys.rs"]
 mod migration_0246_widen_backup_recovery_keys;
+#[path = "migrations/0247_chat_list_agent_session_title.rs"]
+mod migration_0247_chat_list_agent_session_title;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1811,6 +1813,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0246_widen_backup_recovery_keys",
         suspend_foreign_keys: migration_0246_widen_backup_recovery_keys::SUSPEND_FOREIGN_KEYS,
         apply: migration_0246_widen_backup_recovery_keys::apply,
+    },
+    Migration {
+        version: 247,
+        name: "0247_chat_list_agent_session_title",
+        suspend_foreign_keys: &[],
+        apply: migration_0247_chat_list_agent_session_title::apply,
     },
 ];
 
@@ -3158,6 +3166,7 @@ mod tests {
         run(&mut conn, &MIGRATIONS[..77]).unwrap();
         let value = crate::StoredChatPresentation {
             presentation: crate::ConversationPresentation {
+                agent_session: None,
                 title: crate::PresentationText::Literal("Chat".into()),
                 avatar: crate::SelectedAvatar::RemoteImage {
                     url: "https://example.com/avatar.png".into(),

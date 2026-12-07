@@ -1,3 +1,7 @@
+mod agent_session;
+pub(crate) use agent_session::{
+    agent_session_rank, refresh_agent_session_tx, store_agent_session_rank_tx, timeline_rebuilt_tx,
+};
 mod attention;
 mod pages;
 mod query;
@@ -322,6 +326,28 @@ pub struct ChatListMessagePreview {
     pub media_json: Option<String>,
 }
 
+/// The title of a group's latest agent session (mdk#3892): display-only, kept
+/// out of group state, taken from the usable `session` agent item whose shown
+/// version is newest.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentSessionTitle {
+    pub title: String,
+    /// The session item's timeline time, in Unix seconds.
+    pub started_at: u64,
+    /// The agent that sent the session item, as lowercase hex.
+    pub agent_pubkey_hex: String,
+}
+
+/// What one [`SqliteAppStorage::backfill_chat_list_agent_sessions`] step did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentSessionBackfillStep {
+    /// The groups whose stored session title changed, in group order. Their
+    /// rows have no other change for open views to hear of.
+    pub changed_groups: Vec<String>,
+    /// Rows remain; call again after yielding.
+    pub more: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatListRow {
     pub group_id_hex: String,
@@ -350,6 +376,12 @@ pub struct ChatListRow {
     pub group_name: String,
     pub avatar_url: Option<String>,
     pub avatar: Option<ChatListAvatar>,
+    /// The title of the group's newest session item that is not deleted or
+    /// invalidated, latest edit version, across every agent sender. `None`
+    /// when there is none or its title is blank. It never affects activity
+    /// order, unread state or the last-message preview.
+    #[serde(default)]
+    pub agent_session: Option<AgentSessionTitle>,
     pub last_message: Option<ChatListMessagePreview>,
     pub unread_count: u64,
     pub has_unread: bool,
@@ -826,6 +858,92 @@ impl SqliteAppStorage {
         })
     }
 
+    /// One bounded step of filling the agent session rank and title on rows
+    /// projected before they existed, so an upgrade shows titles without
+    /// rebuilding the timeline. The account's presentation worker calls this
+    /// until it reports no more work; no read path waits for it, and rows stay
+    /// readable meanwhile. Each step is its own transaction over at most a
+    /// fixed number of timeline rows and resumes from a stored cursor, so the
+    /// writer lock is held briefly and a restart continues where it stopped.
+    /// A group's title appears in the step whose cursor moves past the group,
+    /// never earlier, and the step reports it in
+    /// [`AgentSessionBackfillStep::changed_groups`]. Readiness is tracked apart
+    /// from the `chat_list` cache version, which this never reads or moves. Once
+    /// done, checks readiness on the read-only connection.
+    pub fn backfill_chat_list_agent_sessions(&self) -> StorageResult<AgentSessionBackfillStep> {
+        if self.connection.with_read_only(agent_sessions_ready_tx)? {
+            return Ok(AgentSessionBackfillStep::default());
+        }
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            if agent_sessions_ready_tx(&conn)? {
+                return Ok(AgentSessionBackfillStep::default());
+            }
+            let (group, message) = conn
+                .query_row_cached(
+                    "SELECT agent_sessions_backfill_group, agent_sessions_backfill_message
+                     FROM chat_list_agent_session_backfill WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .optional()
+                .storage()?
+                .unwrap_or_default();
+            let (next, reached) = agent_session::backfill_agent_session_ranks_tx(
+                &conn,
+                (
+                    group.as_deref().unwrap_or_default(),
+                    message.as_deref().unwrap_or_default(),
+                ),
+            )?;
+            conn.execute_cached(
+                "UPDATE chat_list_agent_session_backfill
+                 SET agent_sessions_backfill_group = ?1, agent_sessions_backfill_message = ?2,
+                     agent_sessions_ready = ?3
+                 WHERE id = 1",
+                params![
+                    next.as_ref().map(|(group, _)| group.as_str()),
+                    next.as_ref().map(|(_, message)| message.as_str()),
+                    next.is_none(),
+                ],
+            )
+            .storage()?;
+            // With the cursor stored, each group it has passed is complete and
+            // takes its title; the group it stops in keeps none.
+            let mut changed_groups = Vec::new();
+            for group_id_hex in reached {
+                if agent_session::refresh_agent_session_tx(&conn, &group_id_hex)? {
+                    changed_groups.push(group_id_hex);
+                }
+            }
+            Ok(AgentSessionBackfillStep {
+                changed_groups,
+                more: next.is_some(),
+            })
+        })
+    }
+
+    /// Put the agent session state back as migration 0247 leaves an upgraded
+    /// database with history: no ranks, no titles and the backfill not
+    /// started. Test support only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn restart_agent_session_backfill_for_test(&self) -> StorageResult<()> {
+        self.lock()?
+            .execute_batch(
+                "DELETE FROM chat_list_agent_session_ranks;
+                 UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
+                    agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
+                 UPDATE chat_list_agent_session_backfill SET agent_sessions_ready = 0,
+                    agent_sessions_backfill_group = NULL, agent_sessions_backfill_message = NULL;",
+            )
+            .storage()
+    }
+
     pub fn refresh_chat_list_rows(
         &self,
         local_account_id_hex: &str,
@@ -878,13 +996,15 @@ impl SqliteAppStorage {
 
     /// Refresh and classify a selected body change in one transaction. Comparing the
     /// stored preview avoids treating older edits or invalidations as content-only updates.
+    /// The third value is whether the agent session title is all that changed on
+    /// the row: its last message, activity and unread state are as they were.
     pub fn refresh_chat_list_row_for_messages_with_content_change(
         &self,
         local_account_id_hex: &str,
         group_id_hex: &str,
         message_ids_hex: &[String],
         mention_classifier: &MentionClassifier<'_>,
-    ) -> StorageResult<(Option<ChatListRow>, bool)> {
+    ) -> StorageResult<(Option<ChatListRow>, bool, bool)> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let group_id_hex = group_id_hex.as_ref();
         self.connection.with_transaction(|| {
@@ -900,15 +1020,22 @@ impl SqliteAppStorage {
                 ],
                 |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
             ).optional().storage()?;
+            let shown_before = agent_session::row_activity_and_session_tx(&conn, group_id_hex)?;
             let row = refresh_chat_list_row_for_messages_tx(
                 &conn, local_account_id_hex, group_id_hex, message_ids_hex, mention_classifier,
             )?;
+            let shown_after = agent_session::row_activity_and_session_tx(&conn, group_id_hex)?;
+            let only_agent_session_changed = matches!(
+                (shown_before, shown_after),
+                (Some((activity_before, session_before)), Some((activity_after, session_after)))
+                    if activity_before == activity_after && session_before != session_after
+            );
             let changed = before.is_some_and(|(id, body, at, activity)| {
                 row.as_ref().is_some_and(|r| Some(r.activity_sort_at) == u64::try_from(activity).ok() &&
                     r.last_message.as_ref().is_some_and(|m| is_chat_text(m.kind) && !m.deleted &&
                         m.message_id_hex == id && Some(m.timeline_at) == u64::try_from(at).ok() && m.plaintext != body))
             });
-            Ok((row, changed))
+            Ok((row, changed, only_agent_session_changed))
         })
     }
 
@@ -1253,6 +1380,7 @@ fn refresh_chat_list_row_for_messages_tx(
             mention_classifier,
         )?;
         write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
+        agent_session::refresh_agent_session_tx(tx, &group.group_id_hex)?;
     }
     chat_list_row_tx(tx, group_id_hex)
 }
@@ -1490,6 +1618,20 @@ struct LatestChatListMessage {
     canonical_order_prefix: (u8, u64, u8, u64),
 }
 
+/// Whether every timeline row has its agent session rank: the upgrade
+/// backfill finished or there was nothing to fill.
+fn agent_sessions_ready_tx(tx: &Connection) -> StorageResult<bool> {
+    Ok(tx
+        .query_row_cached(
+            "SELECT agent_sessions_ready FROM chat_list_agent_session_backfill WHERE id = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .storage()?
+        .is_some_and(|ready| ready != 0))
+}
+
 /// Deliberately does not consider pending-leave state.
 /// `ChatListRow::leave_requested_at_ms` is derived at read time rather than
 /// materialized, so there is no stored value that can drift out of date — and
@@ -1725,6 +1867,7 @@ fn rebuild_chat_list_row_for_group_tx(
         mention_classifier,
     )?;
     write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
+    agent_session::refresh_agent_session_tx(tx, &group.group_id_hex)?;
     tx.execute_cached(
         "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
         params![group.group_id_hex],
@@ -2889,6 +3032,10 @@ macro_rules! chat_list_columns {
                 AND system_source.recorded_at = row.last_message_timeline_at
             ) ELSE 0 END AS authenticated_group_system,
             row.last_message_deletion_source AS deletion_source,
+            CASE WHEN row.agent_session_title IS NULL
+                   OR row.agent_session_agent_hex IN (SELECT public_key FROM user_blocks) THEN NULL
+                 ELSE row.agent_session_title END AS agent_session_title,
+            row.agent_session_at, row.agent_session_agent_hex,
             preview_source.retention_seconds, preview_source.retention_expires_at,"
         )
     };
@@ -3036,6 +3183,7 @@ fn chat_list_row_from_row(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Res
             image_upload_key_hex,
             media_type,
         }),
+        agent_session: agent_session_from_row(row)?,
         last_message,
         unread_count,
         has_unread: unread_count > 0 || manually_marked_unread,
@@ -3058,6 +3206,20 @@ fn chat_list_row_from_row(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Res
         // `cgka_leave_requests` after the row is decoded.
         leave_requested_at_ms: None,
         leave_blocked: false,
+    })
+}
+
+fn agent_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<AgentSessionTitle>> {
+    let title: Option<String> = row.get("agent_session_title")?;
+    let at: Option<i64> = row.get("agent_session_at")?;
+    let agent: Option<String> = row.get("agent_session_agent_hex")?;
+    Ok(match (title, at, agent) {
+        (Some(title), Some(at), Some(agent_pubkey_hex)) => Some(AgentSessionTitle {
+            title,
+            started_at: at.try_into().unwrap_or_default(),
+            agent_pubkey_hex,
+        }),
+        _ => None,
     })
 }
 

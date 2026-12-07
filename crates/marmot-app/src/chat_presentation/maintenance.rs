@@ -68,8 +68,10 @@ fn prepare(
                     },
                 )
             };
-            let presentation =
+            let mut presentation =
                 select_chat_presentation(&input, local, peer.as_deref().zip(profile.as_ref()));
+            // The session title is read from the row, never retained here.
+            presentation.agent_session = None;
             input.search_peer_names = super::search_peer_names(&presentation, profile.as_ref());
             Ok((
                 input,

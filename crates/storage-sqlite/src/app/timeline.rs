@@ -496,6 +496,10 @@ pub struct SecurePruneAppEventsResult {
     /// it finds no additional rows to delete.
     #[serde(default)]
     pub erasure_pending: bool,
+    /// The prune changed the group's stored agent session title, so a shown
+    /// chat-list row is out of date.
+    #[serde(default)]
+    pub agent_session_changed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -609,6 +613,9 @@ struct TimelineRow {
     /// An agent item's `seq`, from its first event, which orders a turn's
     /// rows within one second; 0 for every other row.
     order_seq: u64,
+    /// When an agent item's shown version took effect: the time of the edit
+    /// that supplied it, or `None` while no edit applies.
+    agent_version_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2278,12 +2285,16 @@ fn secure_prune_selected_app_events_tx(
         group_id_hex,
         mention_classifier,
     )?;
+    // The pruned events may have held the session title, or the edit that
+    // gave it its current version.
+    let agent_session_changed = crate::app::chat_list::refresh_agent_session_tx(tx, group_id_hex)?;
 
     Ok(SecurePruneAppEventsResult {
         pruned_messages: pruned.saturating_add(pruned_controls),
         pruned_media_epoch_secrets,
         media_ciphertext_sha256: media_ciphertext_sha256.into_iter().collect(),
         erasure_pending: false,
+        agent_session_changed,
     })
 }
 
@@ -2798,6 +2809,37 @@ fn upsert_message_modifier_edges_tx(tx: &Connection, event: &StoredAppEvent) -> 
     Ok(())
 }
 
+/// When an agent item took the version its row shows: the time of the edit
+/// that supplied it, by the same resolution the projection applies, or `None`
+/// when no edit applies and the row is the item's first event (or, for an item
+/// whose first event this device does not hold, the edit standing in for it).
+pub(crate) fn agent_item_version_at_tx(
+    tx: &Connection,
+    group_id_hex: &str,
+    message_id_hex: &str,
+) -> StorageResult<Option<u64>> {
+    let edits = app_events_targeting_message_tx(
+        tx,
+        group_id_hex,
+        MARMOT_APP_EVENT_KIND_EDIT,
+        message_id_hex,
+    )?;
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let deleted = deleted_reaction_ids_for_target_tx(tx, group_id_hex, &edits)?;
+    let row = match raw_app_event_tx(tx, group_id_hex, message_id_hex)? {
+        Some(event) => timeline_row_from_app_event(&event),
+        None => match edits::held_agent_item_row(message_id_hex, edits.iter(), &deleted) {
+            Some(row) => row,
+            None => return Ok(None),
+        },
+    };
+    Ok(edits::resolve(&row, edits.iter(), &deleted)
+        .last()
+        .map(|accepted| accepted.version.edited_at))
+}
+
 fn apply_targeted_modifiers_tx(tx: &Connection, row: &mut TimelineRow) -> StorageResult<()> {
     let edits = edits::accepted_versions_tx(tx, row)?;
     edits::apply(row, &edits);
@@ -3100,6 +3142,18 @@ fn write_message_timeline_row_tx(tx: &Connection, row: &TimelineRow) -> StorageR
         ],
     )
     .storage()?;
+    crate::app::chat_list::store_agent_session_rank_tx(
+        tx,
+        &row.group_id_hex,
+        &row.message_id_hex,
+        crate::app::chat_list::agent_session_rank(
+            row.kind,
+            &row.tags,
+            !row.deleted && row.invalidation_status.is_none(),
+            row.timeline_at,
+            row.agent_version_at,
+        ),
+    )?;
     Ok(())
 }
 
@@ -4986,6 +5040,7 @@ fn timeline_row_from_chat(event: &RawAppEvent) -> TimelineRow {
         recipient_confirmed: false,
         deleted_peer_reaction: false,
         order_seq: 0,
+        agent_version_at: None,
     }
 }
 
@@ -5019,6 +5074,7 @@ fn timeline_row_from_app_event(event: &RawAppEvent) -> TimelineRow {
         recipient_confirmed: false,
         deleted_peer_reaction: false,
         order_seq: cgka_traits::agent_events::agent_item_order_seq(event.kind, &event.tags),
+        agent_version_at: None,
     }
 }
 

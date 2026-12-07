@@ -3813,6 +3813,7 @@ async fn run_app_runtime_account_worker(
                 avatar_due = true;
                 let step = shared.observer.performance().observe(RuntimeOp::WorkerPresentationPass);
                 let presentation = presentation_maintenance.run(&client, &account_id_hex);
+                publish_agent_session_row_updates(&mut client, &events, &account_id_hex, &account_label);
                 step.finish_app(&presentation);
                 let failed = presentation.is_err();
                 presentation_due = match presentation {
@@ -9290,6 +9291,7 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::SecureDeleteExpiredPlaintext { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let result = client.secure_delete_expired_plaintext_for_group(&group_id);
+                publish_agent_session_row_updates(client, events, account_id_hex, account_label);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -9323,6 +9325,7 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::SweepExpiredRetention { now_ms, respond } => {
             crate::client::boxed(move || async move {
                 let result = client.sweep_expired_retention(now_ms);
+                publish_agent_session_row_updates(client, events, account_id_hex, account_label);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -11266,6 +11269,27 @@ fn publish_settled_invitations(
             account_id_hex,
             account_label,
             &group_id,
+        );
+    }
+}
+
+/// A prune or upgrade backfill that moved a group's agent session title
+/// queues that group's row; publish it after the change commits (and before a
+/// command's reply), so an open chat-list window, presented or legacy chat
+/// list, or conversation header re-reads with no other activity.
+fn publish_agent_session_row_updates(
+    client: &mut AppClient,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    for update in client.take_agent_session_row_updates() {
+        publish_app_runtime_projection_update(
+            Emit::Quiescent(client),
+            events,
+            account_id_hex,
+            account_label,
+            update,
         );
     }
 }

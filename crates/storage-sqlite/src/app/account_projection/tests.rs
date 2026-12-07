@@ -2004,6 +2004,8 @@ fn secure_prune_retry_after_reopen_recovers_committed_outcome() {
         pruned_media_epoch_secrets: 0,
         media_ciphertext_sha256: vec![media_hash.clone(), later_hash.clone()],
         erasure_pending: true,
+
+        agent_session_changed: false,
     };
     assert_eq!(
         store
@@ -2050,6 +2052,8 @@ fn competing_storage_handles_consume_one_checkpoint_intent_once() {
         pruned_media_epoch_secrets: 0,
         media_ciphertext_sha256: vec!["ab".repeat(32)],
         erasure_pending: false,
+
+        agent_session_changed: false,
     };
     {
         let conn = store_a.lock().unwrap();
