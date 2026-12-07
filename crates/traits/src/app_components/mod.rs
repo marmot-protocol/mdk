@@ -52,8 +52,9 @@ pub use device_roster::{
     DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN, DEVICE_ROSTER_TEXT_MAX_LEN, DeviceEntryV1,
     DeviceRenameId, DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1,
     DeviceSettingsV1, DeviceSlotId, DeviceStatusV1, RejectedSlotReasonV1, RejectedSlotV1,
-    apply_device_roster_update_v1, decode_device_roster_update_v1, decode_device_roster_v1,
-    encode_device_roster_update_v1, encode_device_roster_v1,
+    SUITE_SLOT_DERIVATION_DOMAIN, apply_device_roster_update_v1, decode_device_roster_update_v1,
+    decode_device_roster_v1, derive_suite_slot, derive_suite_slot_hex,
+    encode_device_roster_update_v1, encode_device_roster_v1, parse_canonical_slot_id,
 };
 pub use device_tag::{
     DEVICE_TAG_NONCE_LEN, DEVICE_TAG_VECTOR_MAX_LEN, DeviceTagClaim, DeviceTagContentV1,

@@ -229,6 +229,7 @@ mod tests {
             .ciphersuite(engine.ciphersuite)
             .capabilities(crate::capabilities::leaf_capabilities(
                 &engine.registry,
+                &engine.supported_ciphersuites,
                 engine.ciphersuite,
                 ProtocolProfile::Legacy,
             ))

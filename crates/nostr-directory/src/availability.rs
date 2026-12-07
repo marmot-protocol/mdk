@@ -23,8 +23,10 @@ use super::error::{DirectoryError, MissingKeyPackageReason, blocking_directory_t
 use super::key_package_recovery::KeyPackageRecoveryRequest;
 use super::observer::DirectoryObserver;
 use super::published_records::{
-    KEY_PACKAGE_FRESHNESS, barrier_allows, key_package_queries, key_package_read_page_full,
-    replacement_allows, select_key_packages_from_records, watermark_allows,
+    KEY_PACKAGE_FRESHNESS, barrier_allows, cached_key_package_ciphersuite,
+    derived_barriers_allow_slot, has_candidate_primary_barrier, key_package_queries,
+    key_package_read_page_full, replacement_allows, select_availability_key_packages_from_records,
+    watermark_allows,
 };
 use super::resources::{DirectoryAccount, DirectoryResources};
 use super::{Directory, DirectoryKeyPackage, FetchedKeyPackage};
@@ -124,6 +126,7 @@ struct AvailabilityWrite {
     key_package_event_id: Option<String>,
     key_package_id: Option<String>,
     key_package_created_at: Option<u64>,
+    key_package_ciphersuite: Option<u16>,
     source: FollowAvailabilitySource,
     failed: bool,
     observed_event_ids: HashSet<String>,
@@ -140,6 +143,7 @@ impl AvailabilityWrite {
             key_package_event_id: None,
             key_package_id: None,
             key_package_created_at: None,
+            key_package_ciphersuite: None,
             source: FollowAvailabilitySource::None,
             failed: true,
             observed_event_ids: HashSet::new(),
@@ -188,9 +192,9 @@ impl DirectoryCache {
             "INSERT INTO follow_availability (
                  follow_account_id_hex, state, checked_at, fresh_until,
                  key_package_event_id, key_package_id, key_package_created_at,
-                 source, evidence_revision, updated_at
+                 key_package_ciphersuite, source, evidence_revision, updated_at
              )
-             SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?4
+             SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?4
              WHERE EXISTS (
                  SELECT 1 FROM directory_user_follows
                  WHERE account_id_hex = ?1 AND follow_account_id_hex = ?2
@@ -202,6 +206,7 @@ impl DirectoryCache {
                  key_package_event_id = excluded.key_package_event_id,
                  key_package_id = excluded.key_package_id,
                  key_package_created_at = excluded.key_package_created_at,
+                 key_package_ciphersuite = excluded.key_package_ciphersuite,
                  source = excluded.source,
                  evidence_revision = excluded.evidence_revision,
                  updated_at = excluded.updated_at",
@@ -216,6 +221,7 @@ impl DirectoryCache {
                 value
                     .key_package_created_at
                     .map(|timestamp| timestamp as i64),
+                value.key_package_ciphersuite.map(i64::from),
                 availability_source_token(value.source),
                 value.evidence_revision,
             ],
@@ -252,7 +258,9 @@ impl DirectoryCache {
                     availability.source, availability.evidence_revision,
                     json_extract(users.key_package_json, '$.key_package_id'),
                     json_extract(users.key_package_json, '$.key_package_event_id'),
-                    json_extract(users.key_package_json, '$.created_at')
+                    json_extract(users.key_package_json, '$.created_at'),
+                    availability.key_package_ciphersuite,
+                    users.key_package_json
              FROM directory_user_follows AS follows
              LEFT JOIN follow_availability AS availability
                ON availability.follow_account_id_hex = follows.follow_account_id_hex
@@ -270,39 +278,47 @@ impl DirectoryCache {
                 (limit + 1) as i64,
             ],
             |row| {
-                Ok(StoredAvailability {
-                    account_id_hex: row.get(0)?,
-                    state: row.get(1)?,
-                    checked_at: row.get(2)?,
-                    fresh_until: row.get(3)?,
-                    key_package_event_id: row.get(4)?,
-                    key_package_id: row.get(5)?,
-                    key_package_created_at: row.get(6)?,
-                    evidence_revision: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                    source: row.get(7)?,
-                    current: Publication {
-                        key_package_id: row.get(9)?,
-                        event_id: row.get(10)?,
-                        created_at: row.get(11)?,
+                let ciphersuite = row
+                    .get::<_, Option<i64>>(12)?
+                    .and_then(|value| u16::try_from(value).ok());
+                let cached_json: Option<String> = row.get(13)?;
+                Ok((
+                    StoredAvailability {
+                        account_id_hex: row.get(0)?,
+                        state: row.get(1)?,
+                        checked_at: row.get(2)?,
+                        fresh_until: row.get(3)?,
+                        key_package_event_id: row.get(4)?,
+                        key_package_id: row.get(5)?,
+                        key_package_created_at: row.get(6)?,
+                        key_package_ciphersuite: ciphersuite,
+                        evidence_revision: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                        source: row.get(7)?,
+                        current: Publication {
+                            key_package_id: row.get(9)?,
+                            event_id: row.get(10)?,
+                            created_at: row.get(11)?,
+                        },
+                        shared: None,
+                        replacements: Vec::new(),
+                        replacement_evicted_at: None,
+                        global_eviction: None,
+                        shared_evidence_revision: None,
+                        barriers: Vec::new(),
+                        eviction_watermark: None,
                     },
-                    shared: None,
-                    replacements: Vec::new(),
-                    replacement_evicted_at: None,
-                    global_eviction: None,
-                    shared_evidence_revision: None,
-                    barriers: Vec::new(),
-                    eviction_watermark: None,
-                })
+                    cached_json,
+                ))
             },
         )?;
         let mut stored = rows.collect::<Result<Vec<_>, _>>()?;
         let has_more = stored.len() > limit;
         stored.truncate(limit);
         let next_cursor = has_more
-            .then(|| stored.last().map(|row| row.account_id_hex.clone()))
+            .then(|| stored.last().map(|(row, _)| row.account_id_hex.clone()))
             .flatten();
         if let Some(shared) = shared {
-            for row in &mut stored {
+            for (row, cached_json) in &mut stored {
                 if !matches!(row.state.as_deref(), Some("ready" | "not_found")) {
                     continue;
                 }
@@ -329,23 +345,48 @@ impl DirectoryCache {
                 row.barriers = snapshot.barriers;
                 row.eviction_watermark = snapshot.watermark;
                 row.replacements = snapshot.replacements;
+                let mut shared_pkg: Option<DirectoryKeyPackage> = None;
                 if let Some(record) = shared.public_directory_user(&row.account_id_hex)?
                     && let Some(json) = record.key_package_json
                 {
                     let package: DirectoryKeyPackage = serde_json::from_str(&json)?;
                     if !package.key_package_event_id.is_empty() {
                         row.shared = Some(Publication {
-                            event_id: Some(package.key_package_event_id),
-                            key_package_id: Some(package.key_package_id),
+                            event_id: Some(package.key_package_event_id.clone()),
+                            key_package_id: Some(package.key_package_id.clone()),
                             created_at: Some(package.created_at as i64),
                         });
                     }
+                    shared_pkg = Some(package);
+                }
+                // Pre-v6 Ready rows lack `key_package_ciphersuite`: lazily recover it
+                // from cached JSON when a candidate primary-slot deletion barrier applies.
+                if row.state.as_deref() == Some("ready")
+                    && row.key_package_ciphersuite.is_none()
+                    && let (Some(slot), Some(created_at), Some(event_id)) = (
+                        row.key_package_id.as_deref(),
+                        row.key_package_created_at
+                            .and_then(|value| u64::try_from(value).ok()),
+                        row.key_package_event_id.as_deref(),
+                    )
+                    && has_candidate_primary_barrier(row.barriers.iter(), slot, created_at)
+                {
+                    let cached_pkg = cached_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<DirectoryKeyPackage>(json).ok())
+                        .filter(|pkg| pkg.key_package_event_id == event_id);
+                    let matching_shared = shared_pkg
+                        .as_ref()
+                        .filter(|pkg| pkg.key_package_event_id == event_id);
+                    row.key_package_ciphersuite = matching_shared
+                        .or(cached_pkg.as_ref())
+                        .and_then(cached_key_package_ciphersuite);
                 }
             }
         }
         let rows = stored
             .into_iter()
-            .map(|row| row.project(now, future_skew_secs))
+            .map(|(row, _)| row.project(now, future_skew_secs))
             .collect();
         Ok(FollowAvailabilityPage { rows, next_cursor })
     }
@@ -366,6 +407,7 @@ struct StoredAvailability {
     key_package_event_id: Option<String>,
     key_package_id: Option<String>,
     key_package_created_at: Option<i64>,
+    key_package_ciphersuite: Option<u16>,
     source: Option<i64>,
     evidence_revision: i64,
     shared_evidence_revision: Option<i64>,
@@ -436,6 +478,21 @@ impl StoredAvailability {
                 };
                 barrier_allows(event_id, created_at, barrier)
             });
+        let derived_barrier_allows_for_selected = self
+            .key_package_id
+            .as_deref()
+            .zip(
+                self.key_package_created_at
+                    .and_then(|value| u64::try_from(value).ok()),
+            )
+            .is_none_or(|(slot, created_at)| {
+                derived_barriers_allow_slot(
+                    self.barriers.iter(),
+                    slot,
+                    self.key_package_ciphersuite,
+                    created_at,
+                )
+            });
         let selected_allows = |barrier: &PublicKeyPackageBarrierRecord| {
             self.key_package_event_id
                 .as_ref()
@@ -492,6 +549,7 @@ impl StoredAvailability {
                     && current_publication_allows
                     && replacement_allows
                     && barrier_allows_for_selected
+                    && derived_barrier_allows_for_selected
                     && watermark_allows =>
             {
                 FollowAvailabilityState::Ready
@@ -970,25 +1028,16 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             return Ok(AvailabilityWrite::unknown(self.directory_freshness().now));
         }
 
-        let direct_selection = select_key_packages_from_records(
+        let direct_selection = select_availability_key_packages_from_records(
             account_id_hex,
             &outcome.records,
             self.directory_freshness(),
-            None,
         );
         let (selection, complete_negative) = if direct_selection
             .as_ref()
             .is_ok_and(|selection| !selection.value.is_empty())
         {
-            (
-                select_key_packages_from_records(
-                    account_id_hex,
-                    &outcome.records,
-                    self.directory_freshness(),
-                    None,
-                ),
-                false,
-            )
+            (direct_selection, false)
         } else {
             let mut recovered = self
                 .recover_key_package_records(KeyPackageRecoveryRequest {
@@ -1015,7 +1064,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.journal_key_package_records(account_id_hex, &recovered.records)
                 .await?;
             (
-                recovered.select_raw(account_id_hex, None),
+                recovered.select_availability_raw(account_id_hex),
                 used_safe_nip65 && !coverage_truncated && recovered.cache_evidence.is_some(),
             )
         };
@@ -1042,6 +1091,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         key_package_event_id: None,
                         key_package_id: None,
                         key_package_created_at: None,
+                        key_package_ciphersuite: None,
                         source: FollowAvailabilitySource::Network,
                         failed: false,
                         observed_event_ids: observed_event_ids.clone(),
@@ -1065,6 +1115,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 key_package_event_id: None,
                 key_package_id: None,
                 key_package_created_at: None,
+                key_package_ciphersuite: None,
                 source: FollowAvailabilitySource::Network,
                 failed: false,
                 observed_event_ids,
@@ -1134,6 +1185,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                 created_at,
                                 freshness,
                             )
+                            && value.key_package_id.as_deref().is_none_or(|slot| {
+                                derived_barriers_allow_slot(
+                                    evidence.barriers.iter(),
+                                    slot,
+                                    value.key_package_ciphersuite,
+                                    created_at,
+                                )
+                            })
                     }),
                 FollowAvailabilityState::NotFound => {
                     let read_started_at = value.checked_at;
@@ -1192,6 +1251,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             key_package_event_id: Some(fetched.key_package_event_id),
             key_package_id: Some(fetched.key_package_id),
             key_package_created_at: Some(fetched.created_at),
+            key_package_ciphersuite: Some(metadata.ciphersuite),
             source: FollowAvailabilitySource::Network,
             failed: false,
             observed_event_ids: HashSet::new(),
@@ -1266,6 +1326,7 @@ mod tests {
             key_package_event_id: Some(event_id),
             key_package_id: Some("slot".into()),
             key_package_created_at: Some(900),
+            key_package_ciphersuite: None,
             source: FollowAvailabilitySource::Network,
             failed: false,
             observed_event_ids: HashSet::new(),
@@ -1284,6 +1345,7 @@ mod tests {
             key_package_event_id: Some(event_id.clone()),
             key_package_id: Some("slot".into()),
             key_package_created_at: Some(900),
+            key_package_ciphersuite: None,
             source: Some(1),
             evidence_revision: 0,
             current: Publication {
@@ -1333,6 +1395,7 @@ mod tests {
             key_package_event_id: Some(event_id.clone()),
             key_package_id: Some("slot".into()),
             key_package_created_at: Some(created_at as i64),
+            key_package_ciphersuite: None,
             source: Some(1),
             evidence_revision: 0,
             current: Publication {
@@ -1457,6 +1520,7 @@ mod tests {
                         key_package_event_id: None,
                         key_package_id: None,
                         key_package_created_at: None,
+                        key_package_ciphersuite: None,
                         source: FollowAvailabilitySource::Network,
                         failed: false,
                         observed_event_ids: HashSet::new(),
@@ -1633,5 +1697,193 @@ mod tests {
         }
         let follows = cache.direct_follows(&owner).unwrap();
         assert_eq!(follows.first(), Some(&account_id(101)));
+    }
+
+    #[test]
+    fn primary_deletion_barrier_invalidates_derived_secondary_availability() {
+        let primary = [0x11; 32];
+        let pq_suite: u16 = 0x0020;
+        let primary_hex = hex::encode(primary);
+        let secondary_hex = cgka_traits::derive_suite_slot_hex(&primary, pq_suite);
+        let event_id = "aa".repeat(32);
+
+        let project = |selected_created_at: i64| {
+            StoredAvailability {
+                account_id_hex: account_id(1),
+                state: Some("ready".into()),
+                checked_at: Some(1_000),
+                fresh_until: Some(2_000),
+                key_package_event_id: Some(event_id.clone()),
+                key_package_id: Some(secondary_hex.clone()),
+                key_package_created_at: Some(selected_created_at),
+                key_package_ciphersuite: Some(pq_suite),
+                source: Some(1),
+                evidence_revision: 1,
+                current: Publication {
+                    event_id: Some(event_id.clone()),
+                    key_package_id: Some(secondary_hex.clone()),
+                    created_at: Some(selected_created_at),
+                },
+                shared: None,
+                replacements: Vec::new(),
+                replacement_evicted_at: Some(950),
+                global_eviction: None,
+                shared_evidence_revision: Some(1),
+                barriers: vec![PublicKeyPackageBarrierRecord {
+                    account_id_hex: account_id(1),
+                    key_package_id: primary_hex.clone(),
+                    event_id_hex: "bb".repeat(32),
+                    deleted_event_id: None,
+                    event_created_at: 950,
+                    observed_at: 960,
+                    kind: PublicKeyPackageBarrierKind::Deletion,
+                }],
+                eviction_watermark: None,
+            }
+            .project(1_000, 0)
+            .state
+        };
+
+        assert_eq!(
+            project(950),
+            FollowAvailabilityState::Unknown,
+            "primary address-deletion barrier must invalidate derived secondary at <= barrier created_at"
+        );
+        assert_eq!(
+            project(951),
+            FollowAvailabilityState::Ready,
+            "derived secondary published strictly after primary barrier remains Ready"
+        );
+    }
+
+    #[test]
+    fn pre_v6_upgraded_availability_fails_closed_when_caches_hold_other_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("directory.sqlite3");
+        let key = SqlCipherKey::raw([0x54; 32]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let kp_created_at = now - 100;
+        let owner = account_id(1);
+        let follow = account_id(2);
+        let primary = [0x11; 32];
+        let primary_hex = hex::encode(primary);
+        let secondary_hex = cgka_traits::derive_suite_slot_hex(&primary, 0x0020);
+        let other_slot_hex = hex::encode([0x22; 32]);
+        let ev_secondary = "aa".repeat(32);
+        let ev_other = "bb".repeat(32);
+
+        let cache = DirectoryCache::open(path.clone(), &key).unwrap();
+        insert_follow(&cache, &owner, &follow, 0);
+        let other_kp_json = serde_json::to_string(&DirectoryKeyPackage {
+            key_package_id: other_slot_hex,
+            key_package_ref_hex: "ee".repeat(32),
+            key_package_event_id: ev_other,
+            key_package_hex: "00".into(),
+            created_at: kp_created_at - 50,
+            source_relays: Vec::new(),
+        })
+        .unwrap();
+        cache
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO directory_users (
+                     account_id_hex, npub, relay_lists_json, key_package_json, updated_at
+                 ) VALUES (?1, 'npub', '{}', ?2, 0)",
+                params![follow, other_kp_json],
+            )
+            .unwrap();
+        // Roll back v6, insert a pre-v6 Ready row for the secondary slot, and upgrade via reopen.
+        cache
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM app_cache_schema_migrations WHERE version = 6;
+                 ALTER TABLE follow_availability DROP COLUMN key_package_ciphersuite;",
+            )
+            .unwrap();
+        cache
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO follow_availability (
+                     follow_account_id_hex, state, checked_at, fresh_until,
+                     key_package_event_id, key_package_id, key_package_created_at,
+                     source, evidence_revision, updated_at
+                 ) VALUES (?1, 'ready', ?2, ?3, ?4, ?5, ?6, 1, 0, ?2)",
+                params![
+                    follow,
+                    now as i64,
+                    (now + 1_000) as i64,
+                    ev_secondary,
+                    secondary_hex,
+                    kp_created_at as i64,
+                ],
+            )
+            .unwrap();
+        cache.close().unwrap();
+
+        let cache = DirectoryCache::open(path, &key).unwrap();
+        let shared = SqliteSharedStorage::in_memory().unwrap();
+        shared
+            .put_public_directory_user(&storage_sqlite::PublicDirectoryUserRecord {
+                account_id_hex: follow.clone(),
+                npub: "npub".into(),
+                profile_json: None,
+                relay_lists_json: "{}".into(),
+                key_package_json: Some(other_kp_json),
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: Vec::new(),
+                follows_created_at: 0,
+            })
+            .unwrap();
+        shared
+            .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                account_id_hex: follow.clone(),
+                key_package_id: primary_hex.clone(),
+                event_id_hex: "cc".repeat(32),
+                deleted_event_id: None,
+                event_created_at: kp_created_at - 1,
+                observed_at: kp_created_at,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            })
+            .unwrap();
+
+        let before = cache
+            .follow_availability_page_with_shared(&owner, None, 100, now, 0, Some(&shared))
+            .unwrap();
+        assert_eq!(before.rows.len(), 1);
+        assert_eq!(
+            before.rows[0].state,
+            FollowAvailabilityState::Ready,
+            "primary barrier strictly older than selected publication must allow Ready"
+        );
+
+        shared
+            .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                account_id_hex: follow,
+                key_package_id: primary_hex,
+                event_id_hex: "dd".repeat(32),
+                deleted_event_id: None,
+                event_created_at: kp_created_at + 50,
+                observed_at: kp_created_at + 60,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            })
+            .unwrap();
+
+        let after = cache
+            .follow_availability_page_with_shared(&owner, None, 100, now, 0, Some(&shared))
+            .unwrap();
+        assert_eq!(after.rows.len(), 1);
+        assert_eq!(
+            after.rows[0].state,
+            FollowAvailabilityState::Unknown,
+            "upgraded Ready row must fail closed when caches hold another slot and a candidate primary barrier applies"
+        );
     }
 }

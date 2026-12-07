@@ -13,16 +13,57 @@ use cgka_traits::capabilities::{
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
 use openmls::extensions::RequiredCapabilitiesExtension;
-use openmls::prelude::{Capabilities, CredentialType, ExtensionType, ProposalType};
-use openmls_traits::types::Ciphersuite;
+use openmls::prelude::{Capabilities, CredentialType, ExtensionType, LeafNode, ProposalType};
+use openmls_traits::types::{Ciphersuite, VerifiableCiphersuite};
 
 // RFC 9420 section 7.2. These types are implicitly supported, never advertised.
 pub(crate) const DEFAULT_MLS_EXTENSION_TYPES: std::ops::RangeInclusive<u16> = 1..=5;
 pub(crate) const DEFAULT_MLS_PROPOSAL_TYPES: std::ops::RangeInclusive<u16> = 1..=7;
 
+/// Deduplicated local ciphersuite list to advertise in `LeafNode.capabilities`,
+/// preserving configured order and ensuring `active_ciphersuite` is always listed.
+pub(crate) fn effective_leaf_ciphersuites(
+    supported_ciphersuites: &[Ciphersuite],
+    active_ciphersuite: Ciphersuite,
+) -> Vec<Ciphersuite> {
+    let mut suites = Vec::with_capacity(supported_ciphersuites.len() + 1);
+    for &suite in supported_ciphersuites {
+        if !suites.contains(&suite) {
+            suites.push(suite);
+        }
+    }
+    if !suites.contains(&active_ciphersuite) {
+        suites.push(active_ciphersuite);
+    }
+    suites
+}
+
+/// Sorted, deduplicated non-GREASE ciphersuite ids listed in `caps.ciphersuites()`.
+pub(crate) fn advertised_ciphersuites_from_caps(caps: &Capabilities) -> Vec<u16> {
+    let mut suites: Vec<u16> = caps
+        .ciphersuites()
+        .iter()
+        .filter(|cs| !cs.is_grease())
+        .map(VerifiableCiphersuite::value)
+        .collect();
+    suites.sort_unstable();
+    suites.dedup();
+    suites
+}
+
+/// Whether `leaf`'s `Capabilities.ciphersuites` advertises `ciphersuite`.
+pub(crate) fn leaf_node_advertises_ciphersuite(leaf: &LeafNode, ciphersuite: Ciphersuite) -> bool {
+    let target = u16::from(ciphersuite);
+    leaf.capabilities()
+        .ciphersuites()
+        .iter()
+        .any(|cs| !cs.is_grease() && cs.value() == target)
+}
+
 /// Derive the per-leaf `Capabilities` this client advertises. Includes every
-/// non-default MLS capability in the registry regardless of requirement level;
-/// default MLS capabilities are implicitly supported and must be omitted.
+/// locally supported registered ciphersuite (`effective_leaf_ciphersuites`) and
+/// every non-default MLS capability in the registry regardless of requirement
+/// level; default MLS capabilities are implicitly supported and must be omitted.
 ///
 /// Runtime support deliberately remains broader than the profile emitted for
 /// new KeyPackages: create/invite gates require candidates to match the target
@@ -30,7 +71,8 @@ pub(crate) const DEFAULT_MLS_PROPOSAL_TYPES: std::ops::RangeInclusive<u16> = 1..
 /// existing legacy groups remain usable after the strict cutover.
 pub(crate) fn leaf_capabilities(
     registry: &FeatureRegistry,
-    ciphersuite: Ciphersuite,
+    supported_ciphersuites: &[Ciphersuite],
+    active_ciphersuite: Ciphersuite,
     protocol_profile: ProtocolProfile,
 ) -> Capabilities {
     // RFC 9420 section 7.2 forbids advertising default extension types such
@@ -57,9 +99,10 @@ pub(crate) fn leaf_capabilities(
     proposal_types.sort();
     proposal_types.dedup();
 
+    let leaf_suites = effective_leaf_ciphersuites(supported_ciphersuites, active_ciphersuite);
     Capabilities::new(
         None,
-        Some(&[ciphersuite]),
+        Some(&leaf_suites),
         Some(&ext_types),
         Some(&proposal_types),
         Some(&[CredentialType::Basic]),
@@ -214,6 +257,7 @@ pub(crate) fn self_supported_capabilities(
     // legacy groups while producing current-profile state for new groups.
     let mut out = advertised_capabilities_from_caps(&leaf_capabilities(
         registry,
+        &[ciphersuite],
         ciphersuite,
         ProtocolProfile::Legacy,
     ));

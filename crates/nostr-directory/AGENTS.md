@@ -37,14 +37,14 @@ The directory of other people's public Nostr data (step 3 of the 2026-10 archite
 | `src/store.rs` | The directory store: entry reads, the `remember_*`/`save_directory_entry*` writes across the caches and the shared tier, relay-event ingest, the freshness bound and record hydration; concurrency and callback regressions in `src/store/tests.rs`. |
 | `src/methods.rs` | Relay-list, profile, KeyPackage and follow-list fetches, refreshes, the cached identity page, synchronous user-directory search and the sync plan. |
 | `src/records.rs` | The public `UserDirectory*`/`UserProfileMetadata`/`DirectoryKeyPackage` DTOs and stateless record helpers: cached <-> shared conversion, recency selection, profile and follow-list parsing, search-match ranking, `profile_content_json`. |
-| `src/published_records.rs`, `src/ids.rs` | Stateless relay-list and KeyPackage handling for other accounts (status, tag validation, fresh-vs-cached reconciliation, per-account ranking and selection of up to 20 KeyPackages, deletion and revocation evidence), the same per-slot validation over a local account's own slots for its new-sign-in check (`AccountKeyPackageSlots`: every valid fresh slot, with no cap and no signature-key collapse, the id of every slot the read returned, and the device's own slot as relays serve it (`OwnSlotRead`), each publication with its valid current-profile KeyPackage's ref and leaf signature key, if it holds one), the record-selection primitives (`DirectoryFreshness`, `DirectorySelection`, `sort_directory_records`), and the Nostr account-id helpers. |
+| `src/published_records.rs`, `src/ids.rs` | Stateless relay-list and KeyPackage handling for other accounts (status, tag validation, fresh-vs-cached reconciliation, per-account ranking and selection of up to 20 logical devices with capability-gated `derive_suite_slot` multi-suite deduplication, and deletion/revocation evidence cascading canonical primary-slot `a`-tag deletions and address-deletion barriers to derived secondary slots), the same per-slot validation over a local account's own slots for its new-sign-in check (`AccountKeyPackageSlots`: every valid fresh slot, with no cap and no signature-key collapse, the id of every slot the read returned, and the device's own slot as relays serve it (`OwnSlotRead`), each publication with its valid current-profile KeyPackage's ref and leaf signature key, if it holds one), the record-selection primitives (`DirectoryFreshness`, `DirectorySelection`, `sort_directory_records`), and the Nostr account-id helpers. |
 | `src/member_key_packages.rs`, `src/key_package_recovery.rs` | Whole-roster KeyPackage resolution for create, invite and prewarm, and bounded discovery recovery. |
 | `src/search.rs`, `src/cached_search.rs`, `src/open_ranking.rs` | Streaming web-of-trust search, network-free cached search, and the bounded Open Ranking client. |
 | `src/previews.rs` | Verified previews of `nostr:` references, stored in the directory cache (tests in `src/previews/tests.rs`). |
 | `src/reference.rs` | The shared Nostr reference decoder (`decode_reference`, context gating, bounded errors, length budgets). |
 | `src/sync.rs` | The directory-subscription sync worker and plan. |
 | `src/availability.rs` | Direct-follow availability: the account-local projection, bounded single-flight refresh, operation-matched cancellation, and read-time fencing against the shared KeyPackage journal. |
-| `src/cache.rs`, `src/cache/` | The per-account SQLCipher cache: its numbered migration runner (`cache/migrations.rs`), frozen schemas (`cache/v1.sql` through `cache/v5.sql`), and populated/interrupted-upgrade tests (`cache/assurance_tests.rs`, fixture `cache/fixtures/pre_ledger.sql`). |
+| `src/cache.rs`, `src/cache/` | The per-account SQLCipher cache: its numbered migration runner (`cache/migrations.rs`), frozen schemas (`cache/v1.sql` through `cache/v6.sql`), and populated/interrupted-upgrade tests (`cache/assurance_tests.rs`, fixture `cache/fixtures/pre_ledger.sql`). |
 
 ## Rules
 
@@ -64,7 +64,7 @@ The directory of other people's public Nostr data (step 3 of the 2026-10 archite
   target the `Client::default()` and `ClientBuilder::default()` trait impls, so review rejects those. See
   `docs/marmot-architecture/overview/dial-safety.md`.
 - Do not change cache SQL, migration ids, file names, TTLs, timeouts or bounds as part of a move. `cache/v1.sql`
-  through `cache/v5.sql` are frozen; schema changes add a numbered migration.
+  through `cache/v6.sql` are frozen; schema changes add a numbered migration.
 - The public surface is what `src/lib.rs` re-exports, plus the `config` and `error` modules; every other module is
   private. `Directory`'s lookup, refresh, search and KeyPackage-resolution methods are the app-facing API that
   replaced `MarmotApp`'s delegates and stay `pub`. Anything else is `pub` only when another crate's production code

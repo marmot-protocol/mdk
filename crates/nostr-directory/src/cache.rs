@@ -1543,6 +1543,7 @@ mod tests {
                     (3, "0003_follow_availability".into()),
                     (4, "0004_follows_created_at".into()),
                     (5, "0005_public_event_share_reference".into()),
+                    (6, "0006_follow_availability_ciphersuite".into()),
                 ]
             );
             let count: i64 = conn.query_row(
@@ -1556,7 +1557,7 @@ mod tests {
         cache.close().unwrap();
         let key = SqlCipherKey::new("test-key").unwrap();
         let cache = DirectoryCache::open(dir.path().join("directory.sqlite3"), &key).unwrap();
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 5);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 6);
     }
 
     #[test]
@@ -1597,7 +1598,7 @@ mod tests {
             cache.search_graph_follows(&account_id(3)).unwrap(),
             Some(vec![account_id(4)])
         );
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 5);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 6);
     }
 
     #[test]
@@ -1607,7 +1608,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO app_cache_schema_migrations VALUES (6, 'private-name', 0)",
+                "INSERT INTO app_cache_schema_migrations VALUES (7, 'private-name', 0)",
                 [],
             )
             .unwrap();
@@ -1618,15 +1619,15 @@ mod tests {
             DirectoryCache::open(path.clone(), &key),
             Err(DirectoryError::Storage(
                 cgka_traits::storage::StorageError::UnsupportedSchemaVersion {
-                    found: 6,
-                    latest_supported: 5
+                    found: 7,
+                    latest_supported: 6
                 }
             ))
         ));
         let conn = Connection::open(&path).unwrap();
         open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
         conn.execute_batch(
-            "DELETE FROM app_cache_schema_migrations WHERE version = 6;
+            "DELETE FROM app_cache_schema_migrations WHERE version = 7;
             UPDATE app_cache_schema_migrations SET name = 'private-name'",
         )
         .unwrap();
@@ -1686,7 +1687,7 @@ mod tests {
         )
         .unwrap();
         migrations::run_all(&mut conn).unwrap();
-        assert_eq!(migration_rows(&conn).len(), 5);
+        assert_eq!(migration_rows(&conn).len(), 6);
         assert!(!DirectoryCache::table_exists_locked(&conn, "user_directory_records").unwrap());
     }
 
@@ -1978,7 +1979,7 @@ mod tests {
         assert_eq!(entry.follows, vec![bob]);
         assert_eq!(user_count, 1);
         assert!(!legacy_table_exists);
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 5);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 6);
     }
 
     #[test]

@@ -60,6 +60,9 @@ pub struct KeyPackageMetadata {
     pub not_before: u64,
     pub not_after: u64,
     pub ciphersuite: u16,
+    /// Sorted, deduplicated non-GREASE ciphersuite ids advertised in
+    /// `LeafNode.capabilities.ciphersuites`.
+    pub advertised_ciphersuites: Vec<u16>,
     pub mls_extensions: Vec<u16>,
     pub mls_proposals: Vec<u16>,
     pub app_components: Vec<u16>,
@@ -339,6 +342,9 @@ pub(crate) fn decoded_key_package_metadata(
         key_package.ciphersuite(),
     )?;
     ensure_key_package_profile(kp, protocol_profile)?;
+    let advertised_ciphersuites = crate::capabilities::advertised_ciphersuites_from_caps(
+        key_package.leaf_node().capabilities(),
+    );
     let capabilities =
         crate::capabilities::advertised_capabilities_of_leaf(key_package.leaf_node());
     let key_package_ref = validation_crypto::hash_ref(&key_package)?;
@@ -349,6 +355,7 @@ pub(crate) fn decoded_key_package_metadata(
         not_before: key_package.life_time().not_before(),
         not_after: key_package.life_time().not_after(),
         ciphersuite: u16::from(key_package.ciphersuite()),
+        advertised_ciphersuites,
         mls_extensions: capabilities.extensions.into_iter().collect(),
         mls_proposals: capabilities.proposals.into_iter().collect(),
         app_components: capabilities.app_components.ids.into_iter().collect(),
@@ -526,19 +533,16 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    /// Whether a leaf of this account's other device in `slot`, read by its
-    /// device tag against `roster`, in the device group `group_id`, advertises
-    /// everything `requirements` asks of a KeyPackage
-    /// ([`KeyPackageRequirements::supported_by_leaf`]). False when no such
-    /// leaf is in the current tree. A device asks that sibling for private
-    /// KeyPackages for a chat its held ones cannot serve only while this
-    /// holds (mdk#2883); it is advisory and authorizes no Add.
-    pub fn sibling_leaf_supports(
+    pub(crate) fn sibling_leaf_matches(
         &self,
         group_id: &cgka_traits::GroupId,
         roster: &cgka_traits::app_components::DeviceRosterV1,
         slot: &cgka_traits::app_components::DeviceSlotId,
-        requirements: &KeyPackageRequirements,
+        predicate: impl Fn(
+            &openmls::group::MlsGroup,
+            ProtocolProfile,
+            &openmls::prelude::LeafNode,
+        ) -> bool,
     ) -> Result<bool, EngineError> {
         self.ensure_group_live(group_id)?;
         let profile = self.live_group_record(group_id)?.protocol_profile;
@@ -553,9 +557,28 @@ impl<S: StorageProvider> Engine<S> {
                     && group.public_group().leaf(member.index).is_some_and(|leaf| {
                         crate::device_tag::device_tag_claim(leaf, roster)
                             == cgka_traits::app_components::DeviceTagClaim::Device(*slot)
-                            && requirements.supported_by_leaf(leaf, profile, group.ciphersuite())
+                            && predicate(group, profile, leaf)
                     })
             }))
+        })
+    }
+
+    /// Whether a leaf of this account's other device in `slot`, read by its
+    /// device tag against `roster`, in the device group `group_id`, advertises
+    /// everything `requirements` asks of a KeyPackage
+    /// ([`KeyPackageRequirements::supported_by_leaf`]). False when no such
+    /// leaf is in the current tree. A device asks that sibling for private
+    /// KeyPackages for a chat its held ones cannot serve only while this
+    /// holds (mdk#2883); it is advisory and authorizes no Add.
+    pub fn sibling_leaf_supports(
+        &self,
+        group_id: &cgka_traits::GroupId,
+        roster: &cgka_traits::app_components::DeviceRosterV1,
+        slot: &cgka_traits::app_components::DeviceSlotId,
+        requirements: &KeyPackageRequirements,
+    ) -> Result<bool, EngineError> {
+        self.sibling_leaf_matches(group_id, roster, slot, |group, profile, leaf| {
+            requirements.supported_by_leaf(leaf, profile, group.ciphersuite())
         })
     }
 }
@@ -720,8 +743,14 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(false);
         }
-        let caps = leaf_capabilities(&self.registry, ciphersuite, self.new_protocol_profile);
+        let caps = leaf_capabilities(
+            &self.registry,
+            &self.supported_ciphersuites,
+            ciphersuite,
+            self.new_protocol_profile,
+        );
         let advertised = crate::capabilities::advertised_capabilities_from_caps(&caps);
+        let advertised_ciphersuites = crate::capabilities::advertised_ciphersuites_from_caps(&caps);
         let own_tag = self.own_device_tag(&self.storage)?;
         if let Some(own_tag) = &own_tag
             && !own_tag.reads_as_own(decoded.leaf_node())
@@ -737,6 +766,7 @@ impl<S: StorageProvider> Engine<S> {
             )?,
         )?;
         Ok(metadata.protocol_profile == self.new_protocol_profile
+            && metadata.advertised_ciphersuites == advertised_ciphersuites
             && metadata
                 .mls_extensions
                 .iter()
@@ -784,7 +814,12 @@ impl<S: StorageProvider> Engine<S> {
         ciphersuite: openmls_traits::types::Ciphersuite,
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.ensure_ciphersuite_supported(ciphersuite)?;
-        let caps = leaf_capabilities(&self.registry, ciphersuite, self.new_protocol_profile);
+        let caps = leaf_capabilities(
+            &self.registry,
+            &self.supported_ciphersuites,
+            ciphersuite,
+            self.new_protocol_profile,
+        );
         let device_tag = self
             .own_device_tag(storage)
             .ok()
@@ -1228,8 +1263,10 @@ mod tests {
             cgka_traits::default_group_components(),
         );
 
+        let mut expected_suite_ids: Vec<u16> = suites.iter().copied().map(u16::from).collect();
+        expected_suite_ids.sort_unstable();
         for suite in suites {
-            let caps = leaf_capabilities(&registry, suite, ProtocolProfile::Current);
+            let caps = leaf_capabilities(&registry, &suites, suite, ProtocolProfile::Current);
             let leaf_extensions = identity
                 .leaf_extensions_for(suite, &components, None)
                 .unwrap();
@@ -1248,6 +1285,7 @@ mod tests {
             let wire_kp = KeyPackage::new(bytes).with_protocol_profile(ProtocolProfile::Current);
             let meta = key_package_metadata(&wire_kp).unwrap();
             assert_eq!(meta.ciphersuite, u16::from(suite));
+            assert_eq!(meta.advertised_ciphersuites, expected_suite_ids);
             assert_eq!(
                 meta.key_package_ref_hex.len(),
                 96,

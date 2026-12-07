@@ -26,7 +26,7 @@ use crate::device_tag::OwnDeviceTag;
 use crate::engine::Engine;
 use cgka_traits::app_components::{
     APP_COMPONENTS_COMPONENT_ID, AppComponentId, AppComponentSet, DEVICE_TAG_COMPONENT_ID,
-    encode_components_list,
+    DeviceRosterV1, DeviceSlotId, encode_components_list,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::storage::StorageProvider;
@@ -34,7 +34,8 @@ use cgka_traits::types::GroupId;
 use openmls::extensions::{AppDataDictionaryExtension, Extension, Extensions};
 use openmls::group::MlsGroup;
 use openmls::messages::proposals::Proposal;
-use openmls::prelude::{LeafNode, LeafNodeParameters};
+use openmls::prelude::{Capabilities, LeafNode, LeafNodeParameters};
+use openmls_traits::types::Ciphersuite;
 
 /// Replacement extensions for this device's own leaf when it advertises fewer
 /// component ids than the device supports or `device_tag` is a tag it needs,
@@ -90,6 +91,51 @@ pub(crate) fn own_leaf_refresh_extensions(
         .map_err(|error| EngineError::Backend(format!("refreshed leaf extensions: {error:?}")))
 }
 
+/// Replacement `Capabilities` for this device's own leaf when its
+/// `ciphersuites` list differs from the client's locally supported ciphersuites
+/// (plus `group_ciphersuite`), or `None` when it already matches. All other
+/// capability fields (`versions`, `extensions`, `proposals`, `credentials`) are
+/// preserved unchanged so existing group requirements stay intact.
+pub(crate) fn own_leaf_refresh_capabilities(
+    leaf: &LeafNode,
+    supported_ciphersuites: &[Ciphersuite],
+    group_ciphersuite: Ciphersuite,
+) -> Option<Capabilities> {
+    let target =
+        crate::capabilities::effective_leaf_ciphersuites(supported_ciphersuites, group_ciphersuite);
+    let mut target_ids: Vec<u16> = target.iter().copied().map(u16::from).collect();
+    target_ids.sort_unstable();
+    target_ids.dedup();
+    let caps = leaf.capabilities();
+    if crate::capabilities::advertised_ciphersuites_from_caps(caps) == target_ids {
+        return None;
+    }
+    Some(Capabilities::new(
+        Some(caps.versions()),
+        Some(&target),
+        Some(caps.extensions()),
+        Some(caps.proposals()),
+        Some(caps.credentials()),
+    ))
+}
+
+fn leaf_node_parameters_from_parts(
+    extensions: Option<Extensions<LeafNode>>,
+    capabilities: Option<Capabilities>,
+) -> LeafNodeParameters {
+    if extensions.is_none() && capabilities.is_none() {
+        return LeafNodeParameters::default();
+    }
+    let mut builder = LeafNodeParameters::builder();
+    if let Some(extensions) = extensions {
+        builder = builder.with_extensions(extensions);
+    }
+    if let Some(capabilities) = capabilities {
+        builder = builder.with_capabilities(capabilities);
+    }
+    builder.build()
+}
+
 impl<S: StorageProvider> Engine<S> {
     fn load_live_mls_group(&self, group_id: &GroupId) -> Result<MlsGroup, EngineError> {
         self.ensure_group_live(group_id)?;
@@ -139,29 +185,89 @@ impl<S: StorageProvider> Engine<S> {
         self.replace_own_leaf(mls_group, due)
     }
 
+    /// Replacement `Capabilities` for this device's own leaf in `mls_group`,
+    /// or `None` when its `ciphersuites` already match locally supported
+    /// ciphersuites.
+    fn own_leaf_refresh_capabilities_for_group(
+        &self,
+        mls_group: &MlsGroup,
+    ) -> Option<Capabilities> {
+        let leaf = mls_group.own_leaf_node()?;
+        own_leaf_refresh_capabilities(leaf, &self.supported_ciphersuites, mls_group.ciphersuite())
+    }
+
+    /// Complete `LeafNodeParameters` for an own `SelfUpdate`, combining missing
+    /// app components / device tag extensions with stale ciphersuite
+    /// capabilities when needed.
+    pub(crate) fn own_leaf_refresh_parameters(
+        &self,
+        mls_group: &MlsGroup,
+    ) -> Result<LeafNodeParameters, EngineError> {
+        let extensions = self.own_leaf_replacement(mls_group)?;
+        let capabilities = self.own_leaf_refresh_capabilities_for_group(mls_group);
+        Ok(leaf_node_parameters_from_parts(extensions, capabilities))
+    }
+
     /// The UpdatePath leaf parameters of an own Commit other than a
     /// self-update that carries `proposals`. Once this device can tag,
     /// "every LeafNode it creates for its own leaf" carries a tag
-    /// (device-tag-v1.md, "Producing tags"). The parameters stay empty, so the
-    /// UpdatePath keeps the leaf's extensions and its tag, unless the leaf
-    /// needs one. Then they replace the leaf as a self-update would, and force
-    /// an UpdatePath into a Commit that would otherwise omit it.
+    /// (device-tag-v1.md, "Producing tags"). The parameters also update
+    /// `capabilities.ciphersuites` if the local leaf is stale relative to
+    /// `self.supported_ciphersuites`. Otherwise they stay empty.
+    ///
+    /// Standalone background refresh scheduling for stale ciphersuites
+    /// ([`Self::own_leaf_ciphersuites_stale`]) belongs to higher-layer
+    /// maintenance (`mdk#3974` Phase B2), keeping
+    /// [`Self::own_leaf_missing_app_components`] scoped to app components and
+    /// device tags.
     pub(crate) fn own_commit_leaf_parameters(
         &self,
         mls_group: &MlsGroup,
         proposals: &[Proposal],
     ) -> Result<LeafNodeParameters, EngineError> {
-        let Some(due) = self.device_tag_due(mls_group, proposals) else {
-            return Ok(LeafNodeParameters::default());
+        let extensions = match self.device_tag_due(mls_group, proposals) {
+            Some(due) => self.replace_own_leaf(mls_group, Some(due))?,
+            None => None,
         };
+        let capabilities = self.own_leaf_refresh_capabilities_for_group(mls_group);
+        Ok(leaf_node_parameters_from_parts(extensions, capabilities))
+    }
+
+    /// Whether this device's own leaf in `group_id` advertises a different
+    /// set of `capabilities.ciphersuites` than the engine's configured
+    /// `supported_ciphersuites` (plus the group's ciphersuite).
+    pub fn own_leaf_ciphersuites_stale(&self, group_id: &GroupId) -> Result<bool, EngineError> {
+        let mls_group = self.load_live_mls_group(group_id)?;
         Ok(self
-            .replace_own_leaf(mls_group, Some(due))?
-            .map(|extensions| {
-                LeafNodeParameters::builder()
-                    .with_extensions(extensions)
-                    .build()
-            })
-            .unwrap_or_default())
+            .own_leaf_refresh_capabilities_for_group(&mls_group)
+            .is_some())
+    }
+
+    /// Whether this device's own leaf in `group_id` lists `ciphersuite` in
+    /// `capabilities.ciphersuites`.
+    pub fn own_leaf_advertises_ciphersuite(
+        &self,
+        group_id: &GroupId,
+        ciphersuite: Ciphersuite,
+    ) -> Result<bool, EngineError> {
+        let mls_group = self.load_live_mls_group(group_id)?;
+        Ok(mls_group.own_leaf_node().is_some_and(|leaf| {
+            crate::capabilities::leaf_node_advertises_ciphersuite(leaf, ciphersuite)
+        }))
+    }
+
+    /// Whether the live leaf belonging to `slot` in device group `group_id`
+    /// advertises `ciphersuite` in `capabilities.ciphersuites`.
+    pub fn sibling_leaf_advertises_ciphersuite(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+        ciphersuite: Ciphersuite,
+    ) -> Result<bool, EngineError> {
+        self.sibling_leaf_matches(group_id, roster, slot, |_, _, leaf| {
+            crate::capabilities::leaf_node_advertises_ciphersuite(leaf, ciphersuite)
+        })
     }
 
     fn replace_own_leaf(
@@ -295,5 +401,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        assert_eq!(
+            own_leaf_refresh_capabilities(&leaf, &[DEFAULT_CIPHERSUITE], DEFAULT_CIPHERSUITE),
+            None
+        );
+        let pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+        let expanded =
+            own_leaf_refresh_capabilities(&leaf, &[DEFAULT_CIPHERSUITE, pq], DEFAULT_CIPHERSUITE)
+                .expect("adding pq suite must refresh capabilities");
+        assert_eq!(
+            crate::capabilities::advertised_ciphersuites_from_caps(&expanded),
+            vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(pq)]
+        );
+        assert_eq!(expanded.versions(), leaf.capabilities().versions());
+        assert_eq!(expanded.extensions(), leaf.capabilities().extensions());
+        assert_eq!(expanded.proposals(), leaf.capabilities().proposals());
+        assert_eq!(expanded.credentials(), leaf.capabilities().credentials());
     }
 }

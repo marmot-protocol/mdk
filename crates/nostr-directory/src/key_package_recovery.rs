@@ -13,9 +13,10 @@ use super::Directory;
 use super::resources::DirectoryResources;
 use crate::published_records::{
     KeyPackageChecks, KeyPackageJournalFence, KeyPackageRecoveryEvidence, KeyPackageRecoveryTarget,
-    KeyPackageSelection, KeyPackageValidation, has_recovery_package, key_package_queries,
-    key_package_read_page_full, newest_publication_first, package_is_deleted,
-    recover_package_targets, select_fenced_or_reject, verified_deletions,
+    KeyPackageSelection, KeyPackageValidation, event_is_deleted_as_derived_secondary,
+    has_recovery_package, key_package_queries, key_package_read_page_full,
+    newest_publication_first, package_is_deleted, recover_package_targets,
+    select_availability_or_reject, select_fenced_or_reject, verified_deletions,
     without_revoked_slot_winners,
 };
 use crate::{DirectoryFreshness, FetchedKeyPackage};
@@ -54,6 +55,19 @@ impl RecoveredKeyPackageRecords<'_> {
             self.freshness,
             KeyPackageChecks::Final(&mut self.validation),
             fence.map(|fence| fence.over(seen)),
+        )
+        .map_err(|(error, _)| error)
+    }
+
+    pub(super) fn select_availability_raw(
+        &mut self,
+        account: &str,
+    ) -> Result<KeyPackageSelection, DirectoryError> {
+        select_availability_or_reject(
+            account,
+            &self.records,
+            self.freshness,
+            KeyPackageChecks::Final(&mut self.validation),
         )
         .map_err(|(error, _)| error)
     }
@@ -484,7 +498,11 @@ fn unserved_hint(
         let slot = hint.event.tag_value("d").unwrap_or_default();
         let (id, created_at) = (hint.event.id.as_str(), hint.event.created_at);
         if package_is_deleted(account, id, slot, created_at, &deletions)
-            || fence.is_some_and(|fence| !fence.allows(id, slot, created_at))
+            || event_is_deleted_as_derived_secondary(account, &hint.event, &deletions)
+            || fence.is_some_and(|fence| {
+                !fence.allows(id, slot, created_at)
+                    || !fence.allows_event_derived_secondary(&hint.event)
+            })
         {
             return false;
         }

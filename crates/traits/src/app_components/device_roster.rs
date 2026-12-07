@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use super::MAX_LEAVES_PER_ACCOUNT;
@@ -26,6 +27,43 @@ use super::codec::{decode_var_bytes, encode_var_bytes};
 /// A KeyPackage publication slot id. On the Nostr binding it is the 32 bytes
 /// of the KeyPackage event's `d` value.
 pub type DeviceSlotId = [u8; 32];
+
+/// ASCII domain separator for deterministic secondary suite slot derivation
+/// (`foundation/key-packages.md`, "Devices and publication slots").
+pub const SUITE_SLOT_DERIVATION_DOMAIN: &[u8] = b"marmot-kp-slot-suite";
+
+/// Derive a device's deterministic secondary KeyPackage slot id for
+/// `ciphersuite` (`cs != 0x0001`) from its canonical primary slot `primary_slot`:
+/// `SHA-256("marmot-kp-slot-suite" || d_primary || u16_be(ciphersuite))`.
+pub fn derive_suite_slot(primary_slot: &DeviceSlotId, ciphersuite: u16) -> DeviceSlotId {
+    let mut hasher = Sha256::new();
+    hasher.update(SUITE_SLOT_DERIVATION_DOMAIN);
+    hasher.update(primary_slot);
+    hasher.update(ciphersuite.to_be_bytes());
+    hasher.finalize().into()
+}
+
+/// Derive the canonical 64 lowercase hex secondary slot id string for
+/// `ciphersuite` from `primary_slot`.
+pub fn derive_suite_slot_hex(primary_slot: &DeviceSlotId, ciphersuite: u16) -> String {
+    hex::encode(derive_suite_slot(primary_slot, ciphersuite))
+}
+
+/// Parse a canonical 32-byte lowercase hexadecimal `SlotId` string.
+/// Rejects uppercase hex, wrong lengths, and non-hex characters so Nostr
+/// exact-byte `d`-tag matching never aliases case variants.
+pub fn parse_canonical_slot_id(slot_hex: &str) -> Option<DeviceSlotId> {
+    if slot_hex.len() != 64
+        || !slot_hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut slot = [0u8; 32];
+    hex::decode_to_slice(slot_hex, &mut slot).ok()?;
+    Some(slot)
+}
 
 /// User-edit provenance: 16 random bytes created with the entry and refreshed
 /// whenever its label or settings are edited, so a device can recognize its
@@ -1293,6 +1331,51 @@ mod tests {
         assert!(
             !debug.contains("171, 205, 239") && !debug.contains("abcdef12"),
             "Debug must not expose leaf_tag_key bytes: {debug}"
+        );
+    }
+
+    #[test]
+    fn derive_suite_slot_matches_normative_spec_vector() {
+        let primary: DeviceSlotId = [0x11; 32];
+        assert_eq!(
+            derive_suite_slot_hex(&primary, 0x0020),
+            "065cc2a7849248d2be4b28e06b083a9806350804eab30a9f928b463851e014a2"
+        );
+        assert_eq!(
+            derive_suite_slot(&primary, 0x0020),
+            parse_canonical_slot_id(
+                "065cc2a7849248d2be4b28e06b083a9806350804eab30a9f928b463851e014a2"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn derive_suite_slot_separates_ciphersuites_and_primary_slots() {
+        let slot_a: DeviceSlotId = [0x11; 32];
+        let slot_b: DeviceSlotId = [0x22; 32];
+        assert_ne!(
+            derive_suite_slot(&slot_a, 0x0020),
+            derive_suite_slot(&slot_a, 0x0021)
+        );
+        assert_ne!(
+            derive_suite_slot(&slot_a, 0x0020),
+            derive_suite_slot(&slot_b, 0x0020)
+        );
+        assert_ne!(derive_suite_slot(&slot_a, 0x0020), slot_a);
+    }
+
+    #[test]
+    fn parse_canonical_slot_id_enforces_exact_64_lowercase_hex() {
+        let primary: DeviceSlotId = [0xab; 32];
+        let lower = hex::encode(primary);
+        assert_eq!(parse_canonical_slot_id(&lower), Some(primary));
+        assert_eq!(parse_canonical_slot_id(&lower.to_ascii_uppercase()), None);
+        assert_eq!(parse_canonical_slot_id(&lower[..63]), None);
+        assert_eq!(parse_canonical_slot_id(&format!("{lower}00")), None);
+        assert_eq!(
+            parse_canonical_slot_id(&format!("{}zz", &lower[..62])),
+            None
         );
     }
 }

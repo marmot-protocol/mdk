@@ -460,8 +460,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     /// Resolve a roster as one deterministic set.
     ///
     /// Account aliases are canonicalized and duplicate account ids collapse to
-    /// their first input position. Each account yields every KeyPackage
-    /// [`select_key_packages_from_records`] selects, best first, from what its
+    /// their first input position. Each account yields every KeyPackage the
+    /// selection rules pick, best first, from what its
     /// relays returned. Every device is sought, not guaranteed (mdk#2628,
     /// D12): packages a read returned are selected even when the read was
     /// incomplete, so a device whose package no relay returned is left out,
