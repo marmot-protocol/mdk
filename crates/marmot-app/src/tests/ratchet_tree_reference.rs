@@ -2578,3 +2578,567 @@ mod sibling_v4 {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_budget_reserves_concurrently_and_caps_multi_locator_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let _ = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp1 = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
+    let bob_kp2 = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
+    let bob_kp3 = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
+
+    let alice_storage = app.account_storage("alice").unwrap();
+    let g1 = alice
+        .create_group("budget-1", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let g2 = alice
+        .create_group("budget-2", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let g3 = alice
+        .create_group("budget-3", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+
+    let exp = unix_now_seconds() + 86_400;
+    let art1 = commit_treeless_add(&alice_storage, &g1, &[&bob_kp1], &blossom, exp);
+    let art2 = commit_treeless_add(&alice_storage, &g2, &[&bob_kp2], &blossom, exp);
+    let art3 = commit_treeless_add(&alice_storage, &g3, &[&bob_kp3], &blossom, exp);
+    assert_eq!(art1.reference.blob_size, art2.reference.blob_size);
+    let blob_size = art1.reference.blob_size;
+
+    let ev1 = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &art1.welcome_bytes,
+        &bob_kp1,
+        &art1.reference,
+        unix_now_seconds(),
+    )
+    .await;
+    let ev2 = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &art2.welcome_bytes,
+        &bob_kp2,
+        &art2.reference,
+        unix_now_seconds() + 1,
+    )
+    .await;
+    let id1 = ev1.id.clone();
+    let id2 = ev2.id.clone();
+
+    // Part A: With capacity == 1 * blob_size and max_concurrent_fetches = 2,
+    // reserving ev1 blocks concurrent admission of ev2.
+    bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
+        max_concurrent_fetches: 2,
+        max_sender_download_bytes_window: u64::from(blob_size),
+        ..RatchetTreeFetchBudgets::default()
+    });
+    deliver_event(&mut bob, &ev1).await;
+    deliver_event(&mut bob, &ev2).await;
+
+    let fetch1 = bob
+        .prepare_ratchet_tree_fetch()
+        .unwrap()
+        .expect("ev1 fits window");
+    assert!(
+        bob.prepare_ratchet_tree_fetch().unwrap().is_none(),
+        "in-flight reservation must block ev2 concurrently"
+    );
+
+    // 404 from Blossom consumes 0 bytes, freeing the reservation on reconcile.
+    let outcome1 = fetch1.run().await;
+    assert!(!bob.finish_ratchet_tree_fetch(outcome1).await);
+    let bob_store = app.account_storage("bob").unwrap().app_storage();
+    let due_past = unix_now_seconds().saturating_sub(1);
+    bob_store
+        .record_held_ratchet_tree_attempt(&id2, 0, due_past)
+        .unwrap();
+
+    // ev2 is admitted now; serving its blob spends the full window (1 * blob_size).
+    blossom.set_bytes(&art2.blob_sha256, art2.blob.clone());
+    let fetch2 = bob
+        .prepare_ratchet_tree_fetch()
+        .unwrap()
+        .expect("freed reservation lets ev2 start");
+    let outcome2 = fetch2.run().await;
+    assert!(bob.finish_ratchet_tree_fetch(outcome2).await);
+    bob_store
+        .record_held_ratchet_tree_attempt(&id1, 0, due_past)
+        .unwrap();
+    assert!(
+        bob.prepare_ratchet_tree_fetch().unwrap().is_none(),
+        "spent window keeps ev1 deferred"
+    );
+    bob_store.delete_held_ratchet_tree_welcome(&id1).unwrap();
+
+    // Part B: 4 locators where locators 1..=3 serve corrupt blob_size bytes and
+    // locator 4 serves the valid blob. Budget == 2 * blob_size halts after 2 locators.
+    let b1 = TestBlossomServer::start();
+    let b2 = TestBlossomServer::start();
+    let b3 = TestBlossomServer::start();
+    let b4 = TestBlossomServer::start();
+    let corrupt = vec![0xAA; art3.blob.len()];
+    b1.set_bytes(&art3.blob_sha256, corrupt.clone());
+    b2.set_bytes(&art3.blob_sha256, corrupt.clone());
+    b3.set_bytes(&art3.blob_sha256, corrupt);
+    b4.set_bytes(&art3.blob_sha256, art3.blob.clone());
+    let multi_ref = RatchetTreeReference {
+        locators: vec![
+            b1.locator(&art3.blob_sha256),
+            b2.locator(&art3.blob_sha256),
+            b3.locator(&art3.blob_sha256),
+            b4.locator(&art3.blob_sha256),
+        ],
+        ..art3.reference.clone()
+    };
+    let ev3 = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &art3.welcome_bytes,
+        &bob_kp3,
+        &multi_ref,
+        unix_now_seconds() + 2,
+    )
+    .await;
+    let id3 = ev3.id.clone();
+
+    bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
+        max_sender_download_bytes_window: u64::from(art3.reference.blob_size) * 3,
+        max_download_bytes_window: u64::from(art3.reference.blob_size) * 10,
+        ..RatchetTreeFetchBudgets::default()
+    });
+    deliver_event(&mut bob, &ev3).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert_eq!(b1.total_reads(), 1);
+    assert_eq!(b2.total_reads(), 1);
+    assert_eq!(
+        b3.total_reads(),
+        0,
+        "multi-locator budget must cap locator 3"
+    );
+    assert_eq!(
+        b4.total_reads(),
+        0,
+        "multi-locator budget must cap locator 4"
+    );
+    assert!(bob.state_group_record(&g3).is_none());
+
+    // Raising budget to 7 * blob_size (4 * remaining after 3 spent) lets locator 4 succeed.
+    bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
+        max_sender_download_bytes_window: u64::from(art3.reference.blob_size) * 7,
+        max_download_bytes_window: u64::from(art3.reference.blob_size) * 10,
+        ..RatchetTreeFetchBudgets::default()
+    });
+    bob_store
+        .record_held_ratchet_tree_attempt(&id3, 0, due_past)
+        .unwrap();
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert_eq!(b3.total_reads(), 1);
+    assert_eq!(b4.total_reads(), 1);
+    assert!(bob.state_group_record(&g3).is_some());
+}
+
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejoin_retry_succeeds_without_blob_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let _alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let alice_storage = app.account_storage("alice").unwrap();
+
+    // Disable the encrypted blob cache to prove direct Rejoin tree pass-through.
+    bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
+        max_cached_blobs_bytes: 0,
+        ..RatchetTreeFetchBudgets::default()
+    });
+    let bob_kp1 = publish_kp_with_source(&mut bob, &relay).await;
+    let group_id = alice
+        .create_group("rejoin-uncached", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let nostr_group_id = hex::decode(
+        alice
+            .state_group_record(&group_id)
+            .unwrap()
+            .nostr_routing
+            .nostr_group_id_hex,
+    )
+    .unwrap();
+    let join1 = commit_treeless_add(
+        &alice_storage,
+        &group_id,
+        &[&bob_kp1],
+        &blossom,
+        unix_now_seconds() + 86_400,
+    );
+    blossom.set_bytes(&join1.blob_sha256, join1.blob.clone());
+    let ev1 = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &join1.welcome_bytes,
+        &bob_kp1,
+        &join1.reference,
+        unix_now_seconds(),
+    )
+    .await;
+    deliver_event(&mut bob, &ev1).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert!(bob.state_group_record(&group_id).is_some());
+
+    // Remove Bob from Alice's copy only (Bob still active -> incoming invite becomes rejoin offer).
+    let bob_kp2 = publish_kp_with_source(&mut bob, &relay).await;
+    let removal_event = commit_remove_member_raw(
+        &alice_storage,
+        &group_id,
+        &nostr_group_id,
+        &hex::decode(&bob_acc.account_id_hex).unwrap(),
+    );
+    let rejoin_art = commit_treeless_add(
+        &alice_storage,
+        &group_id,
+        &[&bob_kp2],
+        &blossom,
+        unix_now_seconds() + 86_400,
+    );
+    blossom.set_bytes(&rejoin_art.blob_sha256, rejoin_art.blob.clone());
+    let ev2 = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &rejoin_art.welcome_bytes,
+        &bob_kp2,
+        &rejoin_art.reference,
+        unix_now_seconds() + 1,
+    )
+    .await;
+    deliver_event(&mut bob, &ev2).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    let offer = bob
+        .group_recovery_status(&group_id)
+        .unwrap()
+        .rejoin_invitations
+        .pop()
+        .expect("rejoin offer stored");
+    let _offer_id = MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
+
+    // Deliver the removal commit so trusted removal queues the Rejoin hold.
+    deliver_event(&mut bob, &removal_event).await;
+    assert!(bob.runtime.group_record(&group_id).unwrap().removed);
+    bob.recover_superseded_invites().await.unwrap();
+    let bob_store = app.account_storage("bob").unwrap().app_storage();
+    assert!(
+        bob_store
+            .get_ratchet_tree_blob(&hex::encode(rejoin_art.blob_sha256), unix_now_seconds())
+            .unwrap()
+            .is_none(),
+        "blob cache stays empty with max_cached_blobs_bytes = 0"
+    );
+    // Drive the held Rejoin fetch; direct tree_bytes pass-through must complete the rejoin
+    // even with max_cached_blobs_bytes = 0.
+    blossom.clear_reads();
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert_eq!(blossom.total_reads(), 1);
+    assert!(
+        bob.group_recovery_status(&group_id)
+            .unwrap()
+            .rejoin_invitations
+            .is_empty()
+    );
+    assert!(
+        bob.send(&group_id, b"after-uncached-rejoin").await.is_ok(),
+        "direct tree_bytes pass-through must complete rejoin without blob cache"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_rejoin_startup_hydration_defers_and_retire_errors_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let alice_storage = app.account_storage("alice").unwrap();
+
+    bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
+        max_cached_blobs_bytes: 0,
+        ..RatchetTreeFetchBudgets::default()
+    });
+    let bob_kp1 = publish_kp_with_source(&mut bob, &relay).await;
+    let group_id = alice
+        .create_group("rejoin-hydration-cap", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let nostr_group_id = hex::decode(
+        alice
+            .state_group_record(&group_id)
+            .unwrap()
+            .nostr_routing
+            .nostr_group_id_hex,
+    )
+    .unwrap();
+    let join1 = commit_treeless_add(
+        &alice_storage,
+        &group_id,
+        &[&bob_kp1],
+        &blossom,
+        unix_now_seconds() + 86_400,
+    );
+    blossom.set_bytes(&join1.blob_sha256, join1.blob.clone());
+    let ev1 = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &join1.welcome_bytes,
+        &bob_kp1,
+        &join1.reference,
+        unix_now_seconds(),
+    )
+    .await;
+    deliver_event(&mut bob, &ev1).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert!(bob.state_group_record(&group_id).is_some());
+
+    // Advance Alice behind Bob's back so an external-tree Welcome becomes a rejoin offer.
+    let bob_kp2 = publish_kp_with_source(&mut bob, &relay).await;
+    let _ = commit_remove_member_raw(
+        &alice_storage,
+        &group_id,
+        &nostr_group_id,
+        &hex::decode(&bob_acc.account_id_hex).unwrap(),
+    );
+    let rejoin_art = commit_treeless_add(
+        &alice_storage,
+        &group_id,
+        &[&bob_kp2],
+        &blossom,
+        unix_now_seconds() + 86_400,
+    );
+    blossom.set_bytes(&rejoin_art.blob_sha256, rejoin_art.blob.clone());
+    let ev2 = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &rejoin_art.welcome_bytes,
+        &bob_kp2,
+        &rejoin_art.reference,
+        unix_now_seconds() + 1,
+    )
+    .await;
+    deliver_event(&mut bob, &ev2).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    let offer = bob
+        .group_recovery_status(&group_id)
+        .unwrap()
+        .rejoin_invitations
+        .pop()
+        .expect("rejoin offer stored");
+    let offer_id = MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
+    let token = hex::decode(&offer.local_state_token).unwrap();
+
+    // Startup hydration must defer external uncached confirm_group_rejoin without dialing HTTP.
+    blossom.clear_reads();
+    let deferred =
+        crate::runtime::account_worker::startup_hydration_confirm_rejoin_defers_for_test(
+            &mut bob, &offer_id, &token,
+        )
+        .await;
+    assert!(
+        deferred,
+        "startup hydration must defer external-tree confirm_group_rejoin instead of fetching on worker"
+    );
+    assert_eq!(blossom.total_reads(), 0);
+
+    // Local size cap refusal on prepare_confirm_group_rejoin_step returns BlobStore (not InvalidWelcome),
+    // retires the offer without recording an expired notice, and MarmotApp notice APIs work end-to-end.
+    bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
+        max_blob_size_bytes: 64,
+        ..RatchetTreeFetchBudgets::default()
+    });
+    match bob
+        .prepare_confirm_group_rejoin_step(&offer_id, &token)
+        .await
+    {
+        Ok(crate::client::ConfirmRejoinStep::Immediate(Err(AppError::BlobStore(msg)))) => {
+            assert!(msg.contains("size limit"), "{msg}");
+        }
+        other => panic!(
+            "expected Immediate(Err(BlobStore)) for oversized confirm blob, got {}",
+            match other {
+                Ok(crate::client::ConfirmRejoinStep::NeedsFetch(_)) => "NeedsFetch".to_owned(),
+                Ok(crate::client::ConfirmRejoinStep::Immediate(res)) =>
+                    format!("Immediate({res:?})"),
+                Err(e) => format!("Err({e:?})"),
+            }
+        ),
+    }
+    assert!(app.expired_ratchet_tree_invites("bob").unwrap().is_empty());
+
+    // Also verify MarmotApp pure-Rust expired notice accessors directly (outside 300s clock skew).
+    let past_exp = unix_now_seconds().saturating_sub(1_000);
+    let bob_kp3 = publish_kp_with_source(&mut bob, &relay).await;
+    let _ = commit_remove_member_raw(
+        &alice_storage,
+        &group_id,
+        &nostr_group_id,
+        &hex::decode(&bob_acc.account_id_hex).unwrap(),
+    );
+    let rejoin_art2 = commit_treeless_add(
+        &alice_storage,
+        &group_id,
+        &[&bob_kp3],
+        &blossom,
+        unix_now_seconds() + 86_400,
+    );
+    let ev_exp = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &rejoin_art2.welcome_bytes,
+        &bob_kp3,
+        &RatchetTreeReference {
+            available_until: past_exp,
+            ..rejoin_art2.reference.clone()
+        },
+        unix_now_seconds() + 3,
+    )
+    .await;
+    deliver_event(&mut bob, &ev_exp).await;
+    let notices = app.expired_ratchet_tree_invites("bob").unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].transport_sender_hex, alice_acc.account_id_hex);
+    assert!(
+        app.dismiss_expired_ratchet_tree_invite("bob", &notices[0].delivery_id_hex)
+            .unwrap()
+    );
+    assert!(app.expired_ratchet_tree_invites("bob").unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skipped_sibling_rows_do_not_starve_external_ratchet_tree_fetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    // Deliberately leave device_groups disabled so held Sibling rows are skipped.
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        RELAY,
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(relay.clone());
+    let blossom = TestBlossomServer::start();
+
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
+    let alice_storage = app.account_storage("alice").unwrap();
+    let group_id = alice
+        .create_group("no-starvation", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let art = commit_treeless_add(
+        &alice_storage,
+        &group_id,
+        &[&bob_kp],
+        &blossom,
+        unix_now_seconds() + 86_400,
+    );
+    blossom.set_bytes(&art.blob_sha256, art.blob.clone());
+
+    // Seed 36 due Sibling rows (> DUE_FETCH_SCAN_LIMIT = 32) ahead of the External Welcome.
+    let now = unix_now_seconds();
+    let bob_store = app.account_storage("bob").unwrap().app_storage();
+    for i in 0..36_u64 {
+        let id = format!("{:064x}", 1000 + i);
+        let payload = serde_json::json!({
+            "type": "sibling",
+            "message_id_hex": id,
+            "content": [4, 1, 2, 3],
+            "created_at": now,
+            "sender_slot_hex": "aa".repeat(32),
+        })
+        .to_string();
+        bob_store
+            .upsert_held_ratchet_tree_welcome(
+                &storage_sqlite::HeldRatchetTreeWelcome {
+                    delivery_id_hex: id,
+                    kind: HeldRatchetTreeWelcomeKind::Sibling,
+                    transport_sender_hex: format!("{:064x}", 1 + (i / 8)),
+                    blob_sha256_hex: "cc".repeat(32),
+                    blob_size: 128,
+                    available_until: now + 86_400,
+                    received_at: now - 100 + i,
+                    next_attempt_at: now - 100 + i,
+                    attempts: 0,
+                    payload_json: payload,
+                },
+                8,
+                64,
+            )
+            .unwrap();
+    }
+
+    let ev = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &art.welcome_bytes,
+        &bob_kp,
+        &art.reference,
+        now,
+    )
+    .await;
+    deliver_event(&mut bob, &ev).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert!(bob.state_group_record(&group_id).is_some());
+
+    // All 36 skipped Sibling rows must have been deferred beyond `now` rather than left due.
+    assert!(
+        bob_store
+            .due_held_ratchet_tree_welcomes(now, 64)
+            .unwrap()
+            .is_empty()
+    );
+}

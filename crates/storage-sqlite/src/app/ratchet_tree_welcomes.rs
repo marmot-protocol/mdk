@@ -516,30 +516,161 @@ impl SqliteAppStorage {
         Ok(deleted > 0)
     }
 
-    /// Record a Decision 7 expired-invite notice idempotently (`INSERT OR IGNORE`
-    /// so duplicate processing never resurrects a dismissed notice).
+    /// Atomically move a held sibling delivery from `held_ratchet_tree_welcomes`
+    /// into `sibling_welcomes_received` inside one SQLite transaction.
+    ///
+    /// Returns `Ok(true)` once the destination holds the sibling Welcome and the
+    /// held row is deleted; returns `Ok(false)` (leaving the held row intact) if
+    /// `sibling_welcomes_received` is full with no held rows to evict; and
+    /// propagates errors while rolling back so no pending Welcome is lost.
+    pub fn transfer_held_ratchet_tree_to_sibling_stash(
+        &self,
+        delivery_id_hex: &str,
+        welcome: &crate::app::sibling_welcomes::StashedSiblingWelcome,
+    ) -> StorageResult<bool> {
+        use crate::app::sibling_welcomes::{StashSiblingOutcome, stash_sibling_welcome_on_conn};
+        use crate::base::connection::canonical_group_id_hex_opt;
+
+        self.with_transaction(|| {
+            let conn = self.lock()?;
+            match stash_sibling_welcome_on_conn(&conn, welcome)? {
+                StashSiblingOutcome::Inserted => {}
+                StashSiblingOutcome::AlreadyPresent => {
+                    if let Some(group_hex) =
+                        canonical_group_id_hex_opt(welcome.held_group_id_hex.as_deref())
+                    {
+                        conn.execute_cached(
+                            "UPDATE sibling_welcomes_received
+                             SET held_group_id_hex = ?2
+                             WHERE message_id_hex = ?1",
+                            params![welcome.message_id_hex, group_hex.as_ref()],
+                        )
+                        .storage()?;
+                    }
+                }
+                StashSiblingOutcome::FullUnheld => return Ok(false),
+            }
+            conn.execute_cached(
+                "DELETE FROM held_ratchet_tree_welcomes WHERE delivery_id_hex = ?1",
+                params![delivery_id_hex],
+            )
+            .storage()?;
+            Ok(true)
+        })
+    }
+
+    /// Record a Decision 7 expired-invite notice idempotently while bounding
+    /// table growth by age, per sender, and per account (`dismissed` tombstones
+    /// are evicted before active notices). Duplicate inserts never resurrect a
+    /// dismissed notice.
     pub fn record_expired_ratchet_tree_invite(
         &self,
         notice: &ExpiredRatchetTreeInvite,
+        max_per_sender: usize,
+        max_per_account: usize,
+        max_age_secs: u64,
     ) -> StorageResult<bool> {
-        let inserted = self
-            .lock()?
-            .execute_cached(
-                "INSERT OR IGNORE INTO expired_ratchet_tree_invites (
-                    delivery_id_hex, kind, transport_sender_hex, available_until,
-                    expired_at, dismissed
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    notice.delivery_id_hex,
-                    notice.kind.as_str(),
-                    notice.transport_sender_hex,
-                    u64_to_i64(notice.available_until)?,
-                    u64_to_i64(notice.expired_at)?,
-                    i64::from(u8::from(notice.dismissed)),
-                ],
+        if max_per_sender == 0 || max_per_account == 0 {
+            return Ok(false);
+        }
+        let cutoff = notice.expired_at.saturating_sub(max_age_secs);
+        self.with_transaction(|| {
+            let conn = self.lock()?;
+            conn.execute_cached(
+                "DELETE FROM expired_ratchet_tree_invites WHERE expired_at < ?1",
+                params![u64_to_i64(cutoff)?],
             )
             .storage()?;
-        Ok(inserted > 0)
+
+            let exists: bool = conn
+                .query_row_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM expired_ratchet_tree_invites WHERE delivery_id_hex = ?1
+                    )",
+                    params![notice.delivery_id_hex],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if exists {
+                return Ok(false);
+            }
+
+            let sender_count = i64_to_u64(
+                conn.query_row_cached(
+                    "SELECT COUNT(*) FROM expired_ratchet_tree_invites
+                     WHERE transport_sender_hex = ?1",
+                    params![notice.transport_sender_hex],
+                    |row| row.get::<_, i64>(0),
+                )
+                .storage()?,
+            )?;
+            if sender_count >= max_per_sender as u64 {
+                let to_evict = sender_count - max_per_sender as u64 + 1;
+                conn.execute_cached(
+                    "DELETE FROM expired_ratchet_tree_invites
+                     WHERE delivery_id_hex IN (
+                         SELECT delivery_id_hex FROM expired_ratchet_tree_invites
+                         WHERE transport_sender_hex = ?1
+                         ORDER BY dismissed DESC, expired_at ASC, delivery_id_hex ASC
+                         LIMIT ?2
+                     )",
+                    params![notice.transport_sender_hex, u64_to_i64(to_evict)?],
+                )
+                .storage()?;
+            }
+
+            let account_count = i64_to_u64(
+                conn.query_row_cached(
+                    "SELECT COUNT(*) FROM expired_ratchet_tree_invites",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .storage()?,
+            )?;
+            if account_count >= max_per_account as u64 {
+                let to_evict = account_count - max_per_account as u64 + 1;
+                conn.execute_cached(
+                    "DELETE FROM expired_ratchet_tree_invites
+                     WHERE delivery_id_hex IN (
+                         SELECT delivery_id_hex FROM expired_ratchet_tree_invites
+                         ORDER BY dismissed DESC, expired_at ASC, delivery_id_hex ASC
+                         LIMIT ?1
+                     )",
+                    params![u64_to_i64(to_evict)?],
+                )
+                .storage()?;
+            }
+
+            let inserted = conn
+                .execute_cached(
+                    "INSERT INTO expired_ratchet_tree_invites (
+                        delivery_id_hex, kind, transport_sender_hex, available_until,
+                        expired_at, dismissed
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        notice.delivery_id_hex,
+                        notice.kind.as_str(),
+                        notice.transport_sender_hex,
+                        u64_to_i64(notice.available_until)?,
+                        u64_to_i64(notice.expired_at)?,
+                        i64::from(u8::from(notice.dismissed)),
+                    ],
+                )
+                .storage()?;
+            Ok(inserted > 0)
+        })
+    }
+
+    /// Prune Decision 7 expired-invite notices older than `cutoff_unix`.
+    pub fn prune_expired_ratchet_tree_invites(&self, cutoff_unix: u64) -> StorageResult<usize> {
+        let deleted = self
+            .lock()?
+            .execute_cached(
+                "DELETE FROM expired_ratchet_tree_invites WHERE expired_at < ?1",
+                params![u64_to_i64(cutoff_unix)?],
+            )
+            .storage()?;
+        Ok(deleted)
     }
 
     /// List Decision 7 expired-invite notices, oldest first.
@@ -763,8 +894,16 @@ mod tests {
             expired_at: 850,
             dismissed: false,
         };
-        assert!(store.record_expired_ratchet_tree_invite(&notice).unwrap());
-        assert!(!store.record_expired_ratchet_tree_invite(&notice).unwrap());
+        assert!(
+            store
+                .record_expired_ratchet_tree_invite(&notice, 8, 64, 30 * 86_400)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_expired_ratchet_tree_invite(&notice, 8, 64, 30 * 86_400)
+                .unwrap()
+        );
         assert_eq!(
             store.list_expired_ratchet_tree_invites(false).unwrap(),
             vec![notice.clone()]
@@ -785,12 +924,211 @@ mod tests {
             1
         );
         // Re-recording the same delivery does not resurrect a dismissed notice.
-        assert!(!store.record_expired_ratchet_tree_invite(&notice).unwrap());
+        assert!(
+            !store
+                .record_expired_ratchet_tree_invite(&notice, 8, 64, 30 * 86_400)
+                .unwrap()
+        );
         assert!(
             store
                 .list_expired_ratchet_tree_invites(false)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn atomic_transfer_preserves_held_row_on_full_stash_and_sqlite_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atomic_sibling_transfer.sqlite");
+        let key = SqlCipherKey::raw([11; 32]);
+        let store = SqliteAccountStorage::open_encrypted(&path, &key)
+            .unwrap()
+            .app_storage();
+
+        let held = held_row(
+            1,
+            &"aa".repeat(32),
+            100,
+            100,
+            HeldRatchetTreeWelcomeKind::Sibling,
+        );
+        store
+            .upsert_held_ratchet_tree_welcome(&held, 8, 64)
+            .unwrap();
+
+        let stash_entry = crate::StashedSiblingWelcome {
+            message_id_hex: held.delivery_id_hex.clone(),
+            content: vec![4, 1, 2, 3],
+            created_at: 99,
+            received_at: 100,
+            held_group_id_hex: Some("bb".repeat(16)),
+        };
+
+        // Case 1: Inject a SQLite INSERT failure via trigger and verify held row survives.
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_sibling_insert
+                 BEFORE INSERT ON sibling_welcomes_received
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected stash insert failure');
+                 END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .transfer_held_ratchet_tree_to_sibling_stash(&held.delivery_id_hex, &stash_entry)
+                .is_err()
+        );
+        assert_eq!(store.list_held_ratchet_tree_welcomes().unwrap().len(), 1);
+        assert!(store.stashed_sibling_welcomes().unwrap().is_empty());
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_sibling_insert;")
+            .unwrap();
+
+        // Case 2: Happy atomic transfer moves row cleanly.
+        assert!(
+            store
+                .transfer_held_ratchet_tree_to_sibling_stash(&held.delivery_id_hex, &stash_entry)
+                .unwrap()
+        );
+        assert!(store.list_held_ratchet_tree_welcomes().unwrap().is_empty());
+        assert_eq!(store.stashed_sibling_welcomes().unwrap(), vec![stash_entry]);
+
+        // Case 3: Full stash with only unheld rows returns Ok(false) and preserves held row.
+        for i in 10..73 {
+            assert!(
+                store
+                    .stash_sibling_welcome(&crate::StashedSiblingWelcome {
+                        message_id_hex: format!("{i:064x}"),
+                        content: vec![1, 2, 3],
+                        created_at: i as u64,
+                        received_at: i as u64,
+                        held_group_id_hex: None,
+                    })
+                    .unwrap()
+            );
+        }
+        // Ensure held row still has only unheld entries in sibling stash (clear held_group_id on row 1).
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE sibling_welcomes_received SET held_group_id_hex = NULL",
+                [],
+            )
+            .unwrap();
+        let held2 = held_row(
+            200,
+            &"aa".repeat(32),
+            200,
+            200,
+            HeldRatchetTreeWelcomeKind::Sibling,
+        );
+        store
+            .upsert_held_ratchet_tree_welcome(&held2, 8, 64)
+            .unwrap();
+        let stash2 = crate::StashedSiblingWelcome {
+            message_id_hex: held2.delivery_id_hex.clone(),
+            content: vec![4, 5, 6],
+            created_at: 200,
+            received_at: 200,
+            held_group_id_hex: Some("cc".repeat(16)),
+        };
+        assert!(
+            !store
+                .transfer_held_ratchet_tree_to_sibling_stash(&held2.delivery_id_hex, &stash2)
+                .unwrap()
+        );
+        assert_eq!(store.list_held_ratchet_tree_welcomes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn expired_ratchet_tree_invites_enforce_per_sender_account_and_age_bounds() {
+        let store = SqliteAccountStorage::in_memory_for_test()
+            .unwrap()
+            .app_storage();
+        let alice = "aa".repeat(32);
+        let bob = "bb".repeat(32);
+        let make = |id: usize, sender: &str, expired_at: u64| ExpiredRatchetTreeInvite {
+            delivery_id_hex: format!("{id:064x}"),
+            kind: HeldRatchetTreeWelcomeKind::External,
+            transport_sender_hex: sender.to_owned(),
+            available_until: expired_at,
+            expired_at,
+            dismissed: false,
+        };
+
+        // Per-sender cap = 2, per-account cap = 3, max_age = 100.
+        assert!(
+            store
+                .record_expired_ratchet_tree_invite(&make(1, &alice, 100), 2, 3, 100)
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_expired_ratchet_tree_invite(&make(2, &alice, 110), 2, 3, 100)
+                .unwrap()
+        );
+        assert!(
+            store
+                .dismiss_expired_ratchet_tree_invite(&format!("{:064x}", 2))
+                .unwrap()
+        );
+        // Adding a 3rd from alice evicts dismissed row 2 before active row 1.
+        assert!(
+            store
+                .record_expired_ratchet_tree_invite(&make(3, &alice, 120), 2, 3, 100)
+                .unwrap()
+        );
+        let all = store.list_expired_ratchet_tree_invites(true).unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|r| r.delivery_id_hex.clone())
+                .collect::<Vec<_>>(),
+            vec![format!("{:064x}", 1), format!("{:064x}", 3)]
+        );
+
+        // Two from bob hit per-account cap 3, evicting oldest alice row 1.
+        assert!(
+            store
+                .record_expired_ratchet_tree_invite(&make(4, &bob, 130), 2, 3, 100)
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_expired_ratchet_tree_invite(&make(5, &bob, 140), 2, 3, 100)
+                .unwrap()
+        );
+        let all = store.list_expired_ratchet_tree_invites(true).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all.iter()
+                .map(|r| r.delivery_id_hex.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                format!("{:064x}", 3),
+                format!("{:064x}", 4),
+                format!("{:064x}", 5),
+            ]
+        );
+
+        // Age pruning removes rows with expired_at < now - 100 when a newer notice arrives.
+        assert!(
+            store
+                .record_expired_ratchet_tree_invite(&make(6, &bob, 235), 2, 3, 100)
+                .unwrap()
+        );
+        let all = store.list_expired_ratchet_tree_invites(true).unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|r| r.delivery_id_hex.clone())
+                .collect::<Vec<_>>(),
+            vec![format!("{:064x}", 5), format!("{:064x}", 6)]
         );
     }
 
@@ -824,23 +1162,33 @@ mod tests {
                 10,
             )
             .unwrap();
-            app.record_expired_ratchet_tree_invite(&ExpiredRatchetTreeInvite {
-                delivery_id_hex: format!("{:064x}", 10),
-                kind: HeldRatchetTreeWelcomeKind::Sibling,
-                transport_sender_hex: "aa".repeat(32),
-                available_until: 1,
-                expired_at: 2,
-                dismissed: false,
-            })
+            app.record_expired_ratchet_tree_invite(
+                &ExpiredRatchetTreeInvite {
+                    delivery_id_hex: format!("{:064x}", 10),
+                    kind: HeldRatchetTreeWelcomeKind::Sibling,
+                    transport_sender_hex: "aa".repeat(32),
+                    available_until: 1,
+                    expired_at: 2,
+                    dismissed: false,
+                },
+                8,
+                64,
+                30 * 86_400,
+            )
             .unwrap();
-            app.record_expired_ratchet_tree_invite(&ExpiredRatchetTreeInvite {
-                delivery_id_hex: format!("{:064x}", 11),
-                kind: HeldRatchetTreeWelcomeKind::External,
-                transport_sender_hex: "aa".repeat(32),
-                available_until: 1,
-                expired_at: 2,
-                dismissed: false,
-            })
+            app.record_expired_ratchet_tree_invite(
+                &ExpiredRatchetTreeInvite {
+                    delivery_id_hex: format!("{:064x}", 11),
+                    kind: HeldRatchetTreeWelcomeKind::External,
+                    transport_sender_hex: "aa".repeat(32),
+                    available_until: 1,
+                    expired_at: 2,
+                    dismissed: false,
+                },
+                8,
+                64,
+                30 * 86_400,
+            )
             .unwrap();
         };
 
@@ -904,14 +1252,19 @@ mod tests {
             10,
         )
         .unwrap();
-        app.record_expired_ratchet_tree_invite(&ExpiredRatchetTreeInvite {
-            delivery_id_hex: format!("{:064x}", 22),
-            kind: HeldRatchetTreeWelcomeKind::Sibling,
-            transport_sender_hex: "bb".repeat(32),
-            available_until: 1,
-            expired_at: 2,
-            dismissed: false,
-        })
+        app.record_expired_ratchet_tree_invite(
+            &ExpiredRatchetTreeInvite {
+                delivery_id_hex: format!("{:064x}", 22),
+                kind: HeldRatchetTreeWelcomeKind::Sibling,
+                transport_sender_hex: "bb".repeat(32),
+                available_until: 1,
+                expired_at: 2,
+                dismissed: false,
+            },
+            8,
+            64,
+            30 * 86_400,
+        )
         .unwrap();
         let dg2 = GroupId::new(vec![2; 16]);
         let dg2_hex = hex::encode(dg2.as_slice());

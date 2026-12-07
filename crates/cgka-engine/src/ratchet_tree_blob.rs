@@ -156,9 +156,6 @@ pub fn decrypt_and_verify_ratchet_tree_blob(
     {
         return Err(RatchetTreeBlobError::HashOrSizeMismatch);
     }
-    if blob.len() < RATCHET_TREE_MIN_BLOB_SIZE as usize {
-        return Err(RatchetTreeBlobError::InvalidBlob("blob_too_short"));
-    }
     let (nonce, ciphertext) = blob.split_at(BLOB_NONCE_LEN);
     let cipher = ChaCha20Poly1305::new(key.as_bytes().into());
     let plain = Zeroizing::new(

@@ -2901,6 +2901,33 @@ impl MarmotApp {
         })
     }
 
+    /// Active Decision 7 expired external-ratchet-tree invite notices for
+    /// `label`, naming each delivery's authenticated transport sender, after
+    /// pruning notices past the 30-day retention window.
+    pub fn expired_ratchet_tree_invites(
+        &self,
+        label: &str,
+    ) -> Result<Vec<storage_sqlite::ExpiredRatchetTreeInvite>, AppError> {
+        let storage = self.account_storage(label)?.app_storage();
+        let cutoff = unix_now_seconds().saturating_sub(
+            client::ratchet_tree_receive::RatchetTreeFetchBudgets::default()
+                .max_hold_from_receipt_secs,
+        );
+        let _ = storage.prune_expired_ratchet_tree_invites(cutoff);
+        Ok(storage.list_expired_ratchet_tree_invites(false)?)
+    }
+
+    /// Dismiss one Decision 7 expired external-ratchet-tree invite notice for
+    /// `label`.
+    pub fn dismiss_expired_ratchet_tree_invite(
+        &self,
+        label: &str,
+        delivery_id_hex: &str,
+    ) -> Result<bool, AppError> {
+        let storage = self.account_storage(label)?.app_storage();
+        Ok(storage.dismiss_expired_ratchet_tree_invite(delivery_id_hex)?)
+    }
+
     pub async fn publish_account_relay_lists(
         &self,
         label: &str,

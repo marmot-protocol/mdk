@@ -2109,6 +2109,7 @@ pub(crate) async fn fetch_ratchet_tree_blob(
     urls: &[Url],
     expected_sha256: [u8; 32],
     expected_size: u32,
+    max_total_bytes: u64,
 ) -> RatchetTreeBlobFetchResult {
     use sha2::{Digest, Sha256};
 
@@ -2118,6 +2119,9 @@ pub(crate) async fn fetch_ratchet_tree_blob(
     let expected_size_usize = expected_size as usize;
 
     'candidates: for initial in urls {
+        if downloaded_bytes.saturating_add(expected_size_u64) > max_total_bytes {
+            break 'candidates;
+        }
         let mut current = initial.clone();
         if validate_ratchet_tree_fetch_url(&current, transport.allow_loopback_http).is_err() {
             continue;
@@ -2214,6 +2218,9 @@ pub(crate) async fn fetch_ratchet_tree_blob(
                 }
             };
             downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+            if downloaded_bytes > max_total_bytes {
+                break 'candidates;
+            }
             let Some(next_len) = buf.len().checked_add(chunk.len()) else {
                 mismatched = true;
                 break;

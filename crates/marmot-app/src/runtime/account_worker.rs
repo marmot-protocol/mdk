@@ -1082,7 +1082,6 @@ impl AccountWorkerCommand {
         match self {
             Self::UploadPreparedGroupImage { .. }
             | Self::DownloadGroupImage { .. }
-            | Self::ConfirmGroupRejoin { .. }
             | Self::UploadMedia { .. }
             | Self::DownloadMedia { .. } => true,
             #[cfg(test)]
@@ -1760,6 +1759,7 @@ async fn run_app_runtime_account_worker(
         permits: Arc::new(Semaphore::new(MEDIA_HTTP_IN_FLIGHT_LIMIT)),
         prepared_group_image_uploads,
         history_blobs: HistoryBlobFlights::default(),
+        pending_confirm_rejoins: Mutex::new(VecDeque::new()),
         backup_background_conditions: shared.backup_background_conditions.clone(),
         tasks: worker_tasks.clone(),
     };
@@ -2616,6 +2616,9 @@ async fn run_app_runtime_account_worker(
                         maintenance_due_dirty = true;
                         // Ordinary transfers return the same credits used by
                         // restore; resume only after completion released one.
+                        // Foreground external-tree rejoin confirmations take freed
+                        // media slots ahead of background work.
+                        dispatch_pending_confirm_rejoins(&media_http);
                         dispatch_backup_restore(&mut client, &media_http);
                         dispatch_backup_pass(&mut client, &media_http);
                         dispatch_ratchet_tree_fetches(&mut client, &media_http);
@@ -5726,16 +5729,59 @@ async fn handle_startup_hydration_command(
             token,
             respond,
         } => {
-            wait.take_up();
-            let result = client.confirm_group_rejoin(&welcome_id, &token).await;
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
-            let _ = reply(respond, result, client);
+            match client
+                .prepare_confirm_group_rejoin_step(&welcome_id, &token)
+                .await
+            {
+                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
+                    wait.take_up();
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    let _ = reply(respond, result, client);
+                }
+                Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
+                    // External-tree Blossom fetches must run off the worker; defer
+                    // until startup hydration finishes and steady-state `spawn_media_http`
+                    // runs with media permits.
+                    client.cancel_prepared_confirm_rejoin_fetch(fetch);
+                    deferred.push(DeferredStartupCommand::Command(Box::new(
+                        QueuedCommand::from_parts(
+                            AccountWorkerCommand::ConfirmGroupRejoin {
+                                welcome_id,
+                                token,
+                                respond,
+                            },
+                            wait,
+                        ),
+                    )));
+                }
+                Err(err) => {
+                    wait.take_up();
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    let _ = reply(respond, Err(err), client);
+                }
+            }
         }
         AccountWorkerCommand::DeclineGroupRejoin {
             welcome_id,
@@ -5957,6 +6003,34 @@ async fn handle_startup_hydration_command(
 /// background admission keeps free for foreground work.
 pub(crate) const MEDIA_HTTP_IN_FLIGHT_LIMIT: usize = super::ATTACHMENT_TRANSFER_LIMIT + 1;
 
+#[cfg(test)]
+pub(crate) async fn startup_hydration_confirm_rejoin_defers_for_test(
+    client: &mut AppClient,
+    welcome_id: &cgka_traits::MessageId,
+    token: &[u8],
+) -> bool {
+    let (events, _) = broadcast::channel(16);
+    let mut deferred = Vec::new();
+    let mut setup = None;
+    let (respond, _rx) = oneshot::channel();
+    handle_startup_hydration_command(
+        client,
+        QueuedCommand::unobserved(AccountWorkerCommand::ConfirmGroupRejoin {
+            welcome_id: welcome_id.clone(),
+            token: token.to_vec(),
+            respond,
+        }),
+        &mut deferred,
+        &events,
+        "",
+        &client.state.label.clone(),
+        &RuntimeSharedServices::default(),
+        &mut setup,
+    )
+    .await;
+    !deferred.is_empty()
+}
+
 /// Maximum host commands buffered in memory while a long unit (startup
 /// hydration, startup sync, catch-up, or `defer_commands_until`) holds the
 /// worker. Once reached, host channel admissions pause so callers experience
@@ -6008,6 +6082,11 @@ impl WorkerTaskScope {
     }
 }
 
+struct PendingConfirmRejoinTask {
+    fetch: crate::client::PreparedConfirmRejoinFetch,
+    respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+}
+
 struct MediaHttpContext {
     product: marmot_observability::ProductRecorder,
     tx: mpsc::UnboundedSender<MediaHttpDone>,
@@ -6018,6 +6097,8 @@ struct MediaHttpContext {
     prepared_group_image_uploads: Arc<Mutex<HashSet<String>>>,
     /// The history upload and fetch running, at most one of each.
     history_blobs: HistoryBlobFlights,
+    /// Foreground external-tree rejoin fetches waiting for a free media permit.
+    pending_confirm_rejoins: Mutex<VecDeque<PendingConfirmRejoinTask>>,
     /// Shared latest platform facts; the worker owns no independent copy.
     backup_background_conditions: watch::Sender<super::BackupBackgroundConditions>,
     /// Tracks every detached async/blocking task for this worker and cancels
@@ -6104,6 +6185,35 @@ fn dispatch_history_blobs(client: &mut AppClient, media_http: &MediaHttpContext)
     }
     dispatch_backup_pass(client, media_http);
     dispatch_backup_restore(client, media_http);
+}
+
+fn dispatch_pending_confirm_rejoins(media_http: &MediaHttpContext) {
+    while !media_http.permits.is_closed() && media_http.permits.available_permits() > 0 {
+        let Some(task) = media_http
+            .pending_confirm_rejoins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+        else {
+            break;
+        };
+        let Ok(permit) = media_http.permits.clone().try_acquire_owned() else {
+            media_http
+                .pending_confirm_rejoins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_front(task);
+            break;
+        };
+        let PendingConfirmRejoinTask { fetch, respond } = task;
+        spawn_media_http(media_http, permit, fetch.run(), move |(state, result)| {
+            MediaHttpCompletion::ConfirmRejoinFetch {
+                state,
+                result,
+                respond,
+            }
+        });
+    }
 }
 
 /// Start up to available background media permits of held external
@@ -8621,13 +8731,11 @@ fn account_worker_command_future<'a>(
             token,
             respond,
         } => crate::client::boxed(move || async move {
-            let permit = reserve_media_http(media_http);
             match client
                 .prepare_confirm_group_rejoin_step(&welcome_id, &token)
                 .await
             {
                 Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
-                    drop(permit);
                     publish_client_pending_projection_updates(
                         client,
                         events,
@@ -8643,16 +8751,26 @@ fn account_worker_command_future<'a>(
                     let _ = reply(respond, result, client);
                 }
                 Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
-                    spawn_media_http(media_http, permit, fetch.run(), move |(state, result)| {
-                        MediaHttpCompletion::ConfirmRejoinFetch {
-                            state,
-                            result,
-                            respond,
-                        }
-                    });
+                    if let Ok(permit) = media_http.permits.clone().try_acquire_owned() {
+                        spawn_media_http(
+                            media_http,
+                            permit,
+                            fetch.run(),
+                            move |(state, result)| MediaHttpCompletion::ConfirmRejoinFetch {
+                                state,
+                                result,
+                                respond,
+                            },
+                        );
+                    } else {
+                        media_http
+                            .pending_confirm_rejoins
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push_back(PendingConfirmRejoinTask { fetch, respond });
+                    }
                 }
                 Err(err) => {
-                    drop(permit);
                     publish_client_pending_projection_updates(
                         client,
                         events,
@@ -12730,6 +12848,67 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inline_confirm_group_rejoin_answers_even_while_media_permits_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let (events, _) = broadcast::channel(16);
+        let shared = RuntimeSharedServices::default();
+        let mut scheduled_convergence = ScheduledConvergence::new(Duration::ZERO);
+        let unit = WorkerUnitGauge::default();
+        let (commands_tx, host_rx) = WorkerCommands::host_channel(8, unit.clone());
+        let (mut inbox, _own) = WorkerInbox::new_host(host_rx);
+        let mut pending = VecDeque::new();
+        let (media_http, _media_rx) = media_http_context(MEDIA_HTTP_IN_FLIGHT_LIMIT);
+        let mut held_permits = Vec::new();
+        for _ in 0..MEDIA_HTTP_IN_FLIGHT_LIMIT {
+            held_permits.push(media_http.permits.clone().try_acquire_owned().unwrap());
+        }
+        assert_eq!(media_http.permits.available_permits(), 0);
+
+        let (respond, confirm) = oneshot::channel();
+        commands_tx
+            .try_send(AccountWorkerCommand::ConfirmGroupRejoin {
+                welcome_id: cgka_traits::MessageId::new(vec![0x76; 32]),
+                token: vec![0; 32],
+                respond,
+            })
+            .unwrap();
+        let queued = inbox.try_recv().unwrap();
+
+        handle_account_worker_command(
+            &mut client,
+            queued,
+            AccountWorkerCommandContext {
+                commands: &mut inbox,
+                pending: &mut pending,
+                app: &app,
+                events: &events,
+                account_id_hex: "",
+                account_label: "alice",
+                shared: &shared,
+                media_http: &media_http,
+                scheduled_convergence: &mut scheduled_convergence,
+                recovery_runner: None,
+                unit: &unit,
+                sign_in_held: false,
+            },
+        )
+        .await;
+
+        assert!(
+            pending.is_empty(),
+            "ConfirmGroupRejoin must not block behind held media permits"
+        );
+        assert!(confirm.await.unwrap().is_err());
+        drop(held_permits);
+    }
+
     #[test]
     fn generated_setup_priority_selects_the_exact_durable_initial_key_package() {
         for phase in [
@@ -12809,6 +12988,7 @@ mod tests {
                 permits: Arc::new(Semaphore::new(limit)),
                 prepared_group_image_uploads: Arc::new(Mutex::new(HashSet::new())),
                 history_blobs: HistoryBlobFlights::default(),
+                pending_confirm_rejoins: Mutex::new(VecDeque::new()),
                 backup_background_conditions: watch::channel(
                     crate::runtime::BackupBackgroundConditions::default(),
                 )

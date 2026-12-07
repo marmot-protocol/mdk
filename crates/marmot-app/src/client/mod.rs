@@ -105,8 +105,8 @@ mod projection;
 pub(crate) mod push;
 pub(crate) mod ratchet_tree_receive;
 pub(crate) use ratchet_tree_receive::{
-    ConfirmRejoinStep, DeferredRatchetTreeWelcomeResult, PreparedConfirmRejoinFinish,
-    RatchetTreeFetchOutcome,
+    ConfirmRejoinStep, DeferredRatchetTreeWelcomeResult, PreparedConfirmRejoinFetch,
+    PreparedConfirmRejoinFinish, RatchetTreeFetchOutcome,
 };
 pub(crate) mod read_state;
 mod receipts;

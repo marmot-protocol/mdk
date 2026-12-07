@@ -547,7 +547,7 @@ pub enum RejoinRatchetTreeResolution {
     Inline,
     Ready(Vec<u8>),
     HoldPending,
-    Expired,
+    Retire,
     RejectDeliveryOnly,
 }
 
@@ -2689,7 +2689,7 @@ impl AccountDeviceSession {
                             RejoinRatchetTreeResolution::HoldPending => {
                                 offer.keep_pending();
                             }
-                            RejoinRatchetTreeResolution::Expired => {
+                            RejoinRatchetTreeResolution::Retire => {
                                 offer.retire_expired()?;
                             }
                             RejoinRatchetTreeResolution::RejectDeliveryOnly => {

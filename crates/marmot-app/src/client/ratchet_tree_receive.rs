@@ -17,7 +17,7 @@ use cgka_traits::{
     TransportMessage, WelcomeStorage,
 };
 use marmot_session::{
-    AccountIngestEffects, RatchetTreeBlobError, RatchetTreeFetchInspection,
+    AccountIngestEffects, RatchetTreeBlobError, RatchetTreeBlobKey, RatchetTreeFetchInspection,
     RejoinRatchetTreeResolution, SiblingWelcome, decrypt_and_verify_ratchet_tree_blob,
 };
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,8 @@ pub(crate) struct RatchetTreeReceiveState {
     pub(crate) budgets: RatchetTreeFetchBudgets,
     account_downloads: VecDeque<(u64, u64)>,
     sender_downloads: HashMap<String, VecDeque<(u64, u64)>>,
+    in_flight_reservations: HashMap<String, (String, u64)>,
+    next_rejoin_reservation_id: u64,
     pub(crate) in_flight: HashSet<String>,
 }
 
@@ -105,17 +107,23 @@ impl RatchetTreeReceiveState {
         });
     }
 
-    fn can_spend_download_budget(&mut self, sender_hex: &str, blob_size: u32, now: u64) -> bool {
+    fn available_download_budget(&mut self, sender_hex: &str, now: u64) -> u64 {
         self.prune_windows(now);
-        let needed = u64::from(blob_size);
         let account_spent: u64 = self
             .account_downloads
             .iter()
             .map(|(_, bytes)| *bytes)
             .fold(0u64, u64::saturating_add);
-        if account_spent.saturating_add(needed) > self.budgets.max_download_bytes_window {
-            return false;
-        }
+        let account_reserved: u64 = self
+            .in_flight_reservations
+            .values()
+            .map(|(_, bytes)| *bytes)
+            .fold(0u64, u64::saturating_add);
+        let account_remaining = self
+            .budgets
+            .max_download_bytes_window
+            .saturating_sub(account_spent.saturating_add(account_reserved));
+
         let sender_spent: u64 = self
             .sender_downloads
             .get(sender_hex)
@@ -126,7 +134,48 @@ impl RatchetTreeReceiveState {
                     .fold(0u64, u64::saturating_add)
             })
             .unwrap_or(0);
-        sender_spent.saturating_add(needed) <= self.budgets.max_sender_download_bytes_window
+        let sender_reserved: u64 = self
+            .in_flight_reservations
+            .values()
+            .filter(|(reserved_sender, _)| reserved_sender == sender_hex)
+            .map(|(_, bytes)| *bytes)
+            .fold(0u64, u64::saturating_add);
+        let sender_remaining = self
+            .budgets
+            .max_sender_download_bytes_window
+            .saturating_sub(sender_spent.saturating_add(sender_reserved));
+
+        account_remaining.min(sender_remaining)
+    }
+
+    fn reserve_download_budget(
+        &mut self,
+        key: String,
+        sender_hex: &str,
+        blob_size: u32,
+        locator_count: usize,
+        now: u64,
+    ) -> Option<u64> {
+        let remaining = self.available_download_budget(sender_hex, now);
+        let min_needed = u64::from(blob_size);
+        if remaining < min_needed {
+            return None;
+        }
+        let multi_locator_cap = min_needed.saturating_mul(locator_count.max(1) as u64);
+        let allowance = remaining.min(multi_locator_cap);
+        self.in_flight_reservations
+            .insert(key, (sender_hex.to_owned(), allowance));
+        Some(allowance)
+    }
+
+    fn next_rejoin_reservation_key(&mut self, delivery_id_hex: &str) -> String {
+        let seq = self.next_rejoin_reservation_id;
+        self.next_rejoin_reservation_id = self.next_rejoin_reservation_id.saturating_add(1);
+        format!("rejoin:{delivery_id_hex}:{seq}")
+    }
+
+    fn release_download_reservation(&mut self, key: &str) {
+        self.in_flight_reservations.remove(key);
     }
 
     fn record_download(&mut self, sender_hex: &str, bytes: u64, now: u64) {
@@ -139,6 +188,11 @@ impl RatchetTreeReceiveState {
             .entry(sender_hex.to_owned())
             .or_default()
             .push_back((now, bytes));
+    }
+
+    fn reconcile_download(&mut self, key: &str, sender_hex: &str, bytes: u64, now: u64) {
+        self.release_download_reservation(key);
+        self.record_download(sender_hex, bytes, now);
     }
 
     fn next_retry_at(
@@ -210,6 +264,7 @@ struct RatchetTreeHttpWork {
     urls: Vec<Url>,
     blob_sha256: [u8; 32],
     blob_size: u32,
+    max_total_bytes: u64,
     transport: BlossomHttpTransport,
 }
 
@@ -226,6 +281,7 @@ impl RatchetTreeFetch {
                     &http.urls,
                     http.blob_sha256,
                     http.blob_size,
+                    http.max_total_bytes,
                 )
                 .await
             }
@@ -259,11 +315,13 @@ pub(crate) struct PreparedConfirmRejoinFetch {
     urls: Vec<Url>,
     blob_sha256: [u8; 32],
     blob_size: u32,
+    max_total_bytes: u64,
     transport: BlossomHttpTransport,
 }
 
 /// State preserved across off-worker HTTP fetch for `confirm_group_rejoin`.
 pub(crate) struct PreparedConfirmRejoinFinish {
+    reservation_key: String,
     welcome_id: MessageId,
     token: Vec<u8>,
     transport_message: TransportMessage,
@@ -281,6 +339,7 @@ impl PreparedConfirmRejoinFetch {
             &self.urls,
             self.blob_sha256,
             self.blob_size,
+            self.max_total_bytes,
         )
         .await;
         (self.finish, result)
@@ -315,6 +374,35 @@ enum CachedBlobLookup {
     MissOrCorrupt,
 }
 
+enum HeldPayloadInspection {
+    Ready {
+        reference: RatchetTreeReference,
+        tree_key: RatchetTreeBlobKey,
+    },
+    AlreadyProcessed {
+        not_addressed_to_this_device: bool,
+    },
+    SiblingHeld {
+        group_id: GroupId,
+    },
+    DeferredSibling,
+    RejectedExternal {
+        err: EngineError,
+    },
+    RejectedSibling {
+        carrier_id: MessageId,
+        err: EngineError,
+    },
+    DropHeld,
+}
+
+enum ConfirmRejoinAbandon<'a> {
+    RejectDeliveryOnly,
+    Retire {
+        expired_notice: Option<(&'a str, u64, u64)>,
+    },
+}
+
 fn lookup_cached_decrypted_tree(
     storage: &SqliteAppStorage,
     reference: &RatchetTreeReference,
@@ -341,19 +429,28 @@ impl AppClient {
         self.ratchet_tree_receive.budgets = budgets;
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
-    pub fn expired_ratchet_tree_invites(&self) -> Result<Vec<ExpiredRatchetTreeInvite>, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        Ok(storage.list_expired_ratchet_tree_invites(false)?)
+    #[cfg(test)]
+    pub(crate) fn expired_ratchet_tree_invites(
+        &self,
+    ) -> Result<Vec<ExpiredRatchetTreeInvite>, AppError> {
+        self.app.expired_ratchet_tree_invites(&self.state.label)
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
-    pub fn dismiss_expired_ratchet_tree_invite(
+    #[cfg(test)]
+    pub(crate) fn dismiss_expired_ratchet_tree_invite(
         &self,
         delivery_id_hex: &str,
     ) -> Result<bool, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        Ok(storage.dismiss_expired_ratchet_tree_invite(delivery_id_hex)?)
+        self.app
+            .dismiss_expired_ratchet_tree_invite(&self.state.label, delivery_id_hex)
+    }
+
+    pub(crate) fn cancel_prepared_confirm_rejoin_fetch(
+        &mut self,
+        fetch: PreparedConfirmRejoinFetch,
+    ) {
+        self.ratchet_tree_receive
+            .release_download_reservation(&fetch.finish.reservation_key);
     }
 
     pub(crate) fn nudge_sign_in_if_not_addressed(&self) {
@@ -375,14 +472,19 @@ impl AppClient {
         available_until: u64,
         now: u64,
     ) -> Result<(), AppError> {
-        storage.record_expired_ratchet_tree_invite(&ExpiredRatchetTreeInvite {
-            delivery_id_hex: delivery_id_hex.to_owned(),
-            kind,
-            transport_sender_hex: transport_sender_hex.to_owned(),
-            available_until,
-            expired_at: now,
-            dismissed: false,
-        })?;
+        storage.record_expired_ratchet_tree_invite(
+            &ExpiredRatchetTreeInvite {
+                delivery_id_hex: delivery_id_hex.to_owned(),
+                kind,
+                transport_sender_hex: transport_sender_hex.to_owned(),
+                available_until,
+                expired_at: now,
+                dismissed: false,
+            },
+            self.ratchet_tree_receive.budgets.max_held_per_sender,
+            self.ratchet_tree_receive.budgets.max_held_per_account,
+            self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs,
+        )?;
         tracing::info!(
             target: TRACE_TARGET,
             method = "record_expired_ratchet_tree_notice",
@@ -727,6 +829,235 @@ impl AppClient {
         Ok(SiblingV4Disposition::Held)
     }
 
+    fn transfer_held_sibling_to_stash(
+        &self,
+        storage: &SqliteAppStorage,
+        row: &HeldRatchetTreeWelcome,
+        payload: &HeldRatchetTreePayload,
+        group_id: &GroupId,
+        now: u64,
+    ) -> Result<(), AppError> {
+        let HeldRatchetTreePayload::Sibling {
+            message_id_hex,
+            content,
+            created_at,
+            ..
+        } = payload
+        else {
+            return Ok(());
+        };
+        let stashed = StashedSiblingWelcome {
+            message_id_hex: message_id_hex.clone(),
+            content: content.clone(),
+            created_at: *created_at,
+            received_at: row.received_at,
+            held_group_id_hex: Some(hex::encode(group_id.as_slice())),
+        };
+        if !storage.transfer_held_ratchet_tree_to_sibling_stash(&row.delivery_id_hex, &stashed)? {
+            storage.record_held_ratchet_tree_attempt(
+                &row.delivery_id_hex,
+                row.attempts,
+                now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn inspect_held_payload(
+        &self,
+        storage: &SqliteAppStorage,
+        row: &HeldRatchetTreeWelcome,
+        payload: &HeldRatchetTreePayload,
+        defer_sibling_when_unavailable: bool,
+    ) -> Result<HeldPayloadInspection, AppError> {
+        let account = self.app.account_storage(&self.state.label)?;
+        match payload {
+            HeldRatchetTreePayload::External {
+                transport_message,
+                peeled,
+                ..
+            } => {
+                if self.is_delivery_or_sender_blocked(
+                    storage,
+                    &row.delivery_id_hex,
+                    &row.transport_sender_hex,
+                )? {
+                    return Ok(HeldPayloadInspection::DropHeld);
+                }
+                let Ok(reference) = reference_from_peeled(peeled) else {
+                    return Ok(HeldPayloadInspection::DropHeld);
+                };
+                match self
+                    .runtime
+                    .inspect_welcome_for_ratchet_tree_fetch(transport_message, peeled)?
+                {
+                    RatchetTreeFetchInspection::Ready { tree_key, .. } => {
+                        Ok(HeldPayloadInspection::Ready {
+                            reference: reference.clone(),
+                            tree_key,
+                        })
+                    }
+                    RatchetTreeFetchInspection::AlreadyProcessed {
+                        not_addressed_to_this_device,
+                    } => Ok(HeldPayloadInspection::AlreadyProcessed {
+                        not_addressed_to_this_device,
+                    }),
+                    RatchetTreeFetchInspection::SiblingHeld { .. } => {
+                        Ok(HeldPayloadInspection::DropHeld)
+                    }
+                    RatchetTreeFetchInspection::Rejected(err) => {
+                        Ok(HeldPayloadInspection::RejectedExternal { err })
+                    }
+                }
+            }
+            HeldRatchetTreePayload::Sibling {
+                message_id_hex,
+                content,
+                created_at,
+                ..
+            } => {
+                if defer_sibling_when_unavailable && !self.app.device_groups_enabled() {
+                    return Ok(HeldPayloadInspection::DeferredSibling);
+                }
+                let (Ok(carrier_bytes), Ok(welcome)) =
+                    (hex::decode(message_id_hex), SiblingWelcome::decode(content))
+                else {
+                    return Ok(HeldPayloadInspection::DropHeld);
+                };
+                let carrier_id = MessageId::new(carrier_bytes);
+                match account.get_message(&carrier_id) {
+                    Ok(carrier) if carrier.state == MessageState::Processed => {}
+                    Ok(_) | Err(StorageError::NotFound) => {
+                        return Ok(HeldPayloadInspection::DropHeld);
+                    }
+                    Err(err) => {
+                        if defer_sibling_when_unavailable {
+                            return Ok(HeldPayloadInspection::DeferredSibling);
+                        }
+                        return Err(err.into());
+                    }
+                }
+                let Some(reference) = welcome.ratchet_tree.clone() else {
+                    return Ok(HeldPayloadInspection::DropHeld);
+                };
+                match self
+                    .runtime
+                    .inspect_sibling_welcome_for_ratchet_tree_fetch(
+                        &carrier_id,
+                        &welcome,
+                        Some(Timestamp(*created_at)),
+                    )? {
+                    RatchetTreeFetchInspection::Ready { tree_key, .. } => {
+                        Ok(HeldPayloadInspection::Ready {
+                            reference,
+                            tree_key,
+                        })
+                    }
+                    RatchetTreeFetchInspection::SiblingHeld { group_id } => {
+                        Ok(HeldPayloadInspection::SiblingHeld { group_id })
+                    }
+                    RatchetTreeFetchInspection::AlreadyProcessed { .. } => {
+                        Ok(HeldPayloadInspection::DropHeld)
+                    }
+                    RatchetTreeFetchInspection::Rejected(err) => {
+                        Ok(HeldPayloadInspection::RejectedSibling { carrier_id, err })
+                    }
+                }
+            }
+            HeldRatchetTreePayload::Rejoin {
+                welcome_id_hex,
+                transport_message,
+                peeled,
+            } => {
+                let Ok(id_bytes) = hex::decode(welcome_id_hex) else {
+                    return Ok(HeldPayloadInspection::DropHeld);
+                };
+                let welcome_id = MessageId::new(id_bytes);
+                let still_offered = account
+                    .list_welcomes()?
+                    .into_iter()
+                    .any(|offer| offer.message_id == welcome_id && offer.rejoin.is_some());
+                if !still_offered {
+                    return Ok(HeldPayloadInspection::DropHeld);
+                }
+                let Ok(reference) = reference_from_peeled(peeled) else {
+                    return Ok(HeldPayloadInspection::DropHeld);
+                };
+                match self
+                    .runtime
+                    .inspect_rejoin_welcome_for_ratchet_tree_fetch(transport_message, peeled)?
+                {
+                    RatchetTreeFetchInspection::Ready { tree_key, .. } => {
+                        Ok(HeldPayloadInspection::Ready {
+                            reference: reference.clone(),
+                            tree_key,
+                        })
+                    }
+                    _ => Ok(HeldPayloadInspection::DropHeld),
+                }
+            }
+        }
+    }
+
+    async fn settle_non_ready_held_payload(
+        &mut self,
+        storage: &SqliteAppStorage,
+        row: &HeldRatchetTreeWelcome,
+        payload: &HeldRatchetTreePayload,
+        inspection: HeldPayloadInspection,
+        now: u64,
+    ) -> Result<(), AppError> {
+        match inspection {
+            HeldPayloadInspection::Ready { .. } => {}
+            HeldPayloadInspection::AlreadyProcessed {
+                not_addressed_to_this_device,
+            } => {
+                if not_addressed_to_this_device {
+                    self.nudge_sign_in_if_not_addressed();
+                }
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            }
+            HeldPayloadInspection::SiblingHeld { group_id } => {
+                self.transfer_held_sibling_to_stash(storage, row, payload, &group_id, now)?;
+            }
+            HeldPayloadInspection::DeferredSibling => {
+                storage.record_held_ratchet_tree_attempt(
+                    &row.delivery_id_hex,
+                    row.attempts,
+                    now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
+                )?;
+            }
+            HeldPayloadInspection::RejectedExternal { err } => {
+                if matches!(err, EngineError::WelcomeNotAddressedToThisDevice) {
+                    self.nudge_sign_in_if_not_addressed();
+                }
+                if let HeldRatchetTreePayload::External {
+                    transport_message,
+                    peeled,
+                    ..
+                } = payload
+                {
+                    let _ = self
+                        .runtime
+                        .settle_rejected_welcome_delivery(transport_message, Some(peeled), err)
+                        .await?;
+                }
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            }
+            HeldPayloadInspection::RejectedSibling { carrier_id, err } => {
+                let _ = self
+                    .runtime
+                    .settle_rejected_sibling_welcome(&carrier_id, err)
+                    .await;
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            }
+            HeldPayloadInspection::DropHeld => {
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Prepare at most one due external ratchet-tree fetch without performing
     /// any network I/O on the account worker.
     pub(crate) fn prepare_ratchet_tree_fetch(
@@ -756,198 +1087,130 @@ impl AppClient {
         let max_attempts = self.ratchet_tree_receive.budgets.max_attempts_per_delivery;
         let max_blob_size = self.ratchet_tree_receive.budgets.max_blob_size_bytes;
         let allow_loopback = self.app.allow_loopback_blob_endpoints();
+        let _ = storage.prune_expired_ratchet_tree_invites(now.saturating_sub(max_hold));
 
-        let due_rows = storage.due_held_ratchet_tree_welcomes(now, DUE_FETCH_SCAN_LIMIT)?;
-        for row in due_rows {
-            if self
-                .ratchet_tree_receive
-                .in_flight
-                .contains(&row.delivery_id_hex)
-            {
-                continue;
+        const MAX_SCAN_PASSES: usize = 4;
+        for _ in 0..MAX_SCAN_PASSES {
+            let due_rows = storage.due_held_ratchet_tree_welcomes(now, DUE_FETCH_SCAN_LIMIT)?;
+            let row_count = due_rows.len();
+            if row_count == 0 {
+                return Ok(None);
             }
-            let Ok(payload) = serde_json::from_str::<HeldRatchetTreePayload>(&row.payload_json)
-            else {
-                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                continue;
-            };
+            let mut progress_made = false;
+            for row in due_rows {
+                if self
+                    .ratchet_tree_receive
+                    .in_flight
+                    .contains(&row.delivery_id_hex)
+                {
+                    continue;
+                }
+                let Ok(payload) = serde_json::from_str::<HeldRatchetTreePayload>(&row.payload_json)
+                else {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    progress_made = true;
+                    continue;
+                };
 
-            let expired = is_deadline_expired(row.available_until, now, skew);
-            let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
-            let max_attempts_exceeded = row.attempts >= max_attempts;
-            if expired || max_hold_exceeded || max_attempts_exceeded {
-                self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
-                continue;
-            }
+                let expired = is_deadline_expired(row.available_until, now, skew);
+                let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
+                let max_attempts_exceeded = row.attempts >= max_attempts;
+                if expired || max_hold_exceeded || max_attempts_exceeded {
+                    self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+                    progress_made = true;
+                    continue;
+                }
 
-            let reference = match &payload {
-                HeldRatchetTreePayload::External {
-                    transport_message,
-                    peeled,
-                    ..
-                } => {
-                    if self.is_delivery_or_sender_blocked(
-                        &storage,
+                let reference = match self.inspect_held_payload(&storage, &row, &payload, true)? {
+                    HeldPayloadInspection::Ready { reference, .. } => reference,
+                    HeldPayloadInspection::SiblingHeld { group_id } => {
+                        self.transfer_held_sibling_to_stash(
+                            &storage, &row, &payload, &group_id, now,
+                        )?;
+                        progress_made = true;
+                        continue;
+                    }
+                    HeldPayloadInspection::DeferredSibling => {
+                        storage.record_held_ratchet_tree_attempt(
+                            &row.delivery_id_hex,
+                            row.attempts,
+                            now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
+                        )?;
+                        progress_made = true;
+                        continue;
+                    }
+                    HeldPayloadInspection::AlreadyProcessed { .. }
+                    | HeldPayloadInspection::RejectedExternal { .. }
+                    | HeldPayloadInspection::RejectedSibling { .. }
+                    | HeldPayloadInspection::DropHeld => {
+                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                        progress_made = true;
+                        continue;
+                    }
+                };
+
+                if reference.validate().is_err() {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    progress_made = true;
+                    continue;
+                }
+                if let Some(cached) = storage.get_ratchet_tree_blob(&row.blob_sha256_hex, now)? {
+                    self.ratchet_tree_receive
+                        .in_flight
+                        .insert(row.delivery_id_hex.clone());
+                    return Ok(Some(RatchetTreeFetch {
+                        delivery_id_hex: row.delivery_id_hex,
+                        transport_sender_hex: row.transport_sender_hex,
+                        work: RatchetTreeFetchWork::Cached { bytes: cached },
+                    }));
+                }
+
+                if row.blob_size > max_blob_size {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    progress_made = true;
+                    continue;
+                }
+                let urls = usable_ratchet_tree_blossom_urls(&reference, allow_loopback);
+                if urls.is_empty() {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    progress_made = true;
+                    continue;
+                }
+
+                let Some(max_total_bytes) = self.ratchet_tree_receive.reserve_download_budget(
+                    row.delivery_id_hex.clone(),
+                    &row.transport_sender_hex,
+                    row.blob_size,
+                    urls.len(),
+                    now,
+                ) else {
+                    storage.record_held_ratchet_tree_attempt(
                         &row.delivery_id_hex,
-                        &row.transport_sender_hex,
-                    )? {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        continue;
-                    }
-                    let Ok(reference) = reference_from_peeled(peeled) else {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        continue;
-                    };
-                    match self
-                        .runtime
-                        .inspect_welcome_for_ratchet_tree_fetch(transport_message, peeled)?
-                    {
-                        RatchetTreeFetchInspection::Ready { .. } => reference.clone(),
-                        _ => {
-                            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                            continue;
-                        }
-                    }
-                }
-                HeldRatchetTreePayload::Sibling {
-                    message_id_hex,
-                    content,
-                    created_at,
-                    ..
-                } => {
-                    if !self.app.device_groups_enabled() {
-                        continue;
-                    }
-                    let (Ok(carrier_bytes), Ok(welcome)) =
-                        (hex::decode(message_id_hex), SiblingWelcome::decode(content))
-                    else {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        continue;
-                    };
-                    let carrier_id = MessageId::new(carrier_bytes);
-                    match account.get_message(&carrier_id) {
-                        Ok(carrier) if carrier.state == MessageState::Processed => {}
-                        Ok(_) | Err(StorageError::NotFound) => {
-                            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                            continue;
-                        }
-                        Err(_) => continue,
-                    }
-                    let Some(reference) = welcome.ratchet_tree.clone() else {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        continue;
-                    };
-                    match self
-                        .runtime
-                        .inspect_sibling_welcome_for_ratchet_tree_fetch(
-                            &carrier_id,
-                            &welcome,
-                            Some(Timestamp(*created_at)),
-                        )? {
-                        RatchetTreeFetchInspection::Ready { .. } => reference,
-                        RatchetTreeFetchInspection::SiblingHeld { group_id } => {
-                            let _ = storage.stash_sibling_welcome(&StashedSiblingWelcome {
-                                message_id_hex: message_id_hex.clone(),
-                                content: content.clone(),
-                                created_at: *created_at,
-                                received_at: row.received_at,
-                                held_group_id_hex: Some(hex::encode(group_id.as_slice())),
-                            });
-                            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                            continue;
-                        }
-                        _ => {
-                            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                            continue;
-                        }
-                    }
-                }
-                HeldRatchetTreePayload::Rejoin {
-                    welcome_id_hex,
-                    transport_message,
-                    peeled,
-                } => {
-                    let Ok(id_bytes) = hex::decode(welcome_id_hex) else {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        continue;
-                    };
-                    let welcome_id = MessageId::new(id_bytes);
-                    let still_offered = account
-                        .list_welcomes()?
-                        .into_iter()
-                        .any(|offer| offer.message_id == welcome_id && offer.rejoin.is_some());
-                    if !still_offered {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        continue;
-                    }
-                    let Ok(reference) = reference_from_peeled(peeled) else {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        continue;
-                    };
-                    match self
-                        .runtime
-                        .inspect_rejoin_welcome_for_ratchet_tree_fetch(transport_message, peeled)?
-                    {
-                        RatchetTreeFetchInspection::Ready { .. } => reference.clone(),
-                        _ => {
-                            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                            continue;
-                        }
-                    }
-                }
-            };
+                        row.attempts,
+                        now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
+                    )?;
+                    progress_made = true;
+                    continue;
+                };
 
-            if reference.validate().is_err() {
-                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                continue;
-            }
-            if let Some(cached) = storage.get_ratchet_tree_blob(&row.blob_sha256_hex, now)? {
                 self.ratchet_tree_receive
                     .in_flight
                     .insert(row.delivery_id_hex.clone());
                 return Ok(Some(RatchetTreeFetch {
                     delivery_id_hex: row.delivery_id_hex,
                     transport_sender_hex: row.transport_sender_hex,
-                    work: RatchetTreeFetchWork::Cached { bytes: cached },
+                    work: RatchetTreeFetchWork::Http(Box::new(RatchetTreeHttpWork {
+                        urls,
+                        blob_sha256: reference.blob_sha256,
+                        blob_size: reference.blob_size,
+                        max_total_bytes,
+                        transport: self.blossom_http_transport.clone(),
+                    })),
                 }));
             }
-
-            if row.blob_size > max_blob_size {
-                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                continue;
+            if row_count < DUE_FETCH_SCAN_LIMIT || !progress_made {
+                break;
             }
-            let urls = usable_ratchet_tree_blossom_urls(&reference, allow_loopback);
-            if urls.is_empty() {
-                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                continue;
-            }
-
-            if !self.ratchet_tree_receive.can_spend_download_budget(
-                &row.transport_sender_hex,
-                row.blob_size,
-                now,
-            ) {
-                storage.record_held_ratchet_tree_attempt(
-                    &row.delivery_id_hex,
-                    row.attempts,
-                    now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
-                )?;
-                continue;
-            }
-
-            self.ratchet_tree_receive
-                .in_flight
-                .insert(row.delivery_id_hex.clone());
-            return Ok(Some(RatchetTreeFetch {
-                delivery_id_hex: row.delivery_id_hex,
-                transport_sender_hex: row.transport_sender_hex,
-                work: RatchetTreeFetchWork::Http(Box::new(RatchetTreeHttpWork {
-                    urls,
-                    blob_sha256: reference.blob_sha256,
-                    blob_size: reference.blob_size,
-                    transport: self.blossom_http_transport.clone(),
-                })),
-            }));
         }
 
         Ok(None)
@@ -970,7 +1233,8 @@ impl AppClient {
             }
             | RatchetTreeBlobFetchResult::Unavailable { downloaded_bytes } => *downloaded_bytes,
         };
-        self.ratchet_tree_receive.record_download(
+        self.ratchet_tree_receive.reconcile_download(
+            &outcome.delivery_id_hex,
             &outcome.transport_sender_hex,
             downloaded_bytes,
             now,
@@ -1041,105 +1305,96 @@ impl AppClient {
             return Ok(false);
         }
 
+        let (reference, tree_key) =
+            match self.inspect_held_payload(&storage, &row, &payload, false)? {
+                HeldPayloadInspection::Ready {
+                    reference,
+                    tree_key,
+                } => (reference, tree_key),
+                non_ready => {
+                    self.settle_non_ready_held_payload(&storage, &row, &payload, non_ready, now)
+                        .await?;
+                    return Ok(false);
+                }
+            };
+
+        let tree_bytes =
+            match decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &reference, &tree_key) {
+                Ok(tree_bytes) => tree_bytes,
+                Err(RatchetTreeBlobError::HashOrSizeMismatch) => {
+                    let _ = storage.delete_ratchet_tree_blob(&row.blob_sha256_hex);
+                    return self.record_ratchet_tree_unavailable(
+                        &storage,
+                        &row,
+                        &payload,
+                        now,
+                        skew,
+                        max_attempts,
+                        max_hold,
+                    );
+                }
+                Err(RatchetTreeBlobError::InvalidBlob(_)) => {
+                    match &payload {
+                        HeldRatchetTreePayload::External {
+                            transport_message,
+                            peeled,
+                            ..
+                        } => {
+                            let _ = self
+                                .runtime
+                                .settle_rejected_welcome_delivery(
+                                    transport_message,
+                                    Some(peeled),
+                                    EngineError::InvalidWelcome,
+                                )
+                                .await?;
+                        }
+                        HeldRatchetTreePayload::Sibling { message_id_hex, .. } => {
+                            if let Ok(carrier_bytes) = hex::decode(message_id_hex) {
+                                let carrier_id = MessageId::new(carrier_bytes);
+                                let _ = self
+                                    .runtime
+                                    .settle_rejected_sibling_welcome(
+                                        &carrier_id,
+                                        EngineError::InvalidWelcome,
+                                    )
+                                    .await;
+                            }
+                        }
+                        HeldRatchetTreePayload::Rejoin { welcome_id_hex, .. } => {
+                            if let Ok(id_bytes) = hex::decode(welcome_id_hex) {
+                                let _ = self
+                                    .runtime
+                                    .reject_rejoin_offer_delivery_only(&MessageId::new(id_bytes));
+                            }
+                        }
+                    }
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    return Ok(false);
+                }
+            };
+
         match payload {
             HeldRatchetTreePayload::External {
                 transport_message,
                 peeled,
-                source_received_at,
+                ..
             } => {
-                if self.is_delivery_or_sender_blocked(
-                    &storage,
-                    &row.delivery_id_hex,
-                    &row.transport_sender_hex,
-                )? {
-                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                    return Ok(false);
-                }
-                let Ok(reference) = reference_from_peeled(&peeled).cloned() else {
-                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                    return Ok(false);
-                };
-                let tree_key = match self
+                let offers_before = self.rejoin_offer_snapshot()?;
+                let ingest = self
                     .runtime
-                    .inspect_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)?
-                {
-                    RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
-                    RatchetTreeFetchInspection::AlreadyProcessed {
-                        not_addressed_to_this_device,
-                    } => {
-                        if not_addressed_to_this_device {
-                            self.nudge_sign_in_if_not_addressed();
-                        }
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        return Ok(false);
-                    }
-                    RatchetTreeFetchInspection::SiblingHeld { .. } => {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        return Ok(false);
-                    }
-                    RatchetTreeFetchInspection::Rejected(err) => {
-                        if matches!(err, EngineError::WelcomeNotAddressedToThisDevice) {
-                            self.nudge_sign_in_if_not_addressed();
-                        }
-                        let _ = self
-                            .runtime
-                            .settle_rejected_welcome_delivery(
-                                &transport_message,
-                                Some(&peeled),
-                                err,
-                            )
-                            .await?;
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        return Ok(false);
-                    }
-                };
-                match decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &reference, &tree_key) {
-                    Ok(tree_bytes) => {
-                        let offers_before = self.rejoin_offer_snapshot()?;
-                        let ingest = self
-                            .runtime
-                            .ingest_unsealed_welcome_with_ratchet_tree(
-                                transport_message,
-                                peeled,
-                                Some(&tree_bytes),
-                            )
-                            .await?;
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        let summary = self.observe_drained_session_events(&ingest.effects).await?;
-                        self.pending_applied_sync_summary.merge(summary);
-                        self.observe_recovery_health(&ingest.effects)?;
-                        self.reconcile_rejoin_offer_changes(offers_before)?;
-                        Ok(matches!(ingest.outcome, IngestOutcome::Processed))
-                    }
-                    Err(RatchetTreeBlobError::HashOrSizeMismatch) => {
-                        let _ = storage.delete_ratchet_tree_blob(&row.blob_sha256_hex);
-                        self.record_ratchet_tree_unavailable(
-                            &storage,
-                            &row,
-                            &HeldRatchetTreePayload::External {
-                                transport_message,
-                                peeled,
-                                source_received_at,
-                            },
-                            now,
-                            skew,
-                            max_attempts,
-                            max_hold,
-                        )
-                    }
-                    Err(RatchetTreeBlobError::InvalidBlob(_)) => {
-                        let _ = self
-                            .runtime
-                            .settle_rejected_welcome_delivery(
-                                &transport_message,
-                                Some(&peeled),
-                                EngineError::InvalidWelcome,
-                            )
-                            .await?;
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        Ok(false)
-                    }
-                }
+                    .ingest_unsealed_welcome_with_ratchet_tree(
+                        transport_message,
+                        peeled,
+                        Some(&tree_bytes),
+                    )
+                    .await?;
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                let summary = self.observe_drained_session_events(&ingest.effects).await?;
+                self.pending_applied_sync_summary.merge(summary);
+                self.observe_recovery_health(&ingest.effects)?;
+                self.reconcile_rejoin_offer_changes(offers_before)?;
+                Ok(matches!(ingest.outcome, IngestOutcome::Processed))
             }
             HeldRatchetTreePayload::Sibling {
                 message_id_hex,
@@ -1147,187 +1402,72 @@ impl AppClient {
                 created_at,
                 sender_slot_hex,
             } => {
-                let account = self.app.account_storage(&self.state.label)?;
-                let (Ok(carrier_bytes), Ok(welcome)) = (
-                    hex::decode(&message_id_hex),
-                    SiblingWelcome::decode(&content),
-                ) else {
+                let Ok(carrier_bytes) = hex::decode(&message_id_hex) else {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     return Ok(false);
                 };
                 let carrier_id = MessageId::new(carrier_bytes);
-                match account.get_message(&carrier_id) {
-                    Ok(carrier) if carrier.state == MessageState::Processed => {}
-                    Ok(_) | Err(StorageError::NotFound) => {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        return Ok(false);
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-                let Some(reference) = welcome.ratchet_tree.clone() else {
+                let Ok(welcome) = SiblingWelcome::decode(&content) else {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     return Ok(false);
                 };
-                let tree_key = match self
+                let offers_before = self.rejoin_offer_snapshot()?;
+                let join = self
                     .runtime
-                    .inspect_sibling_welcome_for_ratchet_tree_fetch(
+                    .join_sibling_welcome_with_ratchet_tree(
                         &carrier_id,
                         &welcome,
                         Some(Timestamp(created_at)),
-                    )? {
-                    RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
-                    RatchetTreeFetchInspection::SiblingHeld { group_id } => {
-                        let _ = storage.stash_sibling_welcome(&StashedSiblingWelcome {
+                        Some(&tree_bytes),
+                    )
+                    .await;
+                self.reconcile_rejoin_offer_changes(offers_before)?;
+                match join {
+                    Ok(SiblingWelcomeJoin::Held { group_id }) => {
+                        let payload = HeldRatchetTreePayload::Sibling {
                             message_id_hex,
                             content,
                             created_at,
-                            received_at: row.received_at,
-                            held_group_id_hex: Some(hex::encode(group_id.as_slice())),
-                        });
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        return Ok(false);
-                    }
-                    RatchetTreeFetchInspection::AlreadyProcessed { .. } => {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        return Ok(false);
-                    }
-                    RatchetTreeFetchInspection::Rejected(err) => {
-                        let _ = self
-                            .runtime
-                            .settle_rejected_sibling_welcome(&carrier_id, err)
-                            .await;
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        return Ok(false);
-                    }
-                };
-                match decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &reference, &tree_key) {
-                    Ok(tree_bytes) => {
-                        let offers_before = self.rejoin_offer_snapshot()?;
-                        let join = self
-                            .runtime
-                            .join_sibling_welcome_with_ratchet_tree(
-                                &carrier_id,
-                                &welcome,
-                                Some(Timestamp(created_at)),
-                                Some(&tree_bytes),
-                            )
-                            .await;
-                        self.reconcile_rejoin_offer_changes(offers_before)?;
-                        match join {
-                            Ok(SiblingWelcomeJoin::Held { group_id }) => {
-                                let _ = storage.stash_sibling_welcome(&StashedSiblingWelcome {
-                                    message_id_hex,
-                                    content,
-                                    created_at,
-                                    received_at: row.received_at,
-                                    held_group_id_hex: Some(hex::encode(group_id.as_slice())),
-                                });
-                                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                                Ok(false)
-                            }
-                            Ok(SiblingWelcomeJoin::Settled(outcome)) => {
-                                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                                if matches!(outcome, IngestOutcome::Processed) {
-                                    let summary = self.drain_pending_session_events().await?;
-                                    self.pending_applied_sync_summary.merge(summary);
-                                    return Ok(true);
-                                }
-                                Ok(false)
-                            }
-                            Err(_) => Ok(false),
-                        }
-                    }
-                    Err(RatchetTreeBlobError::HashOrSizeMismatch) => {
-                        let _ = storage.delete_ratchet_tree_blob(&row.blob_sha256_hex);
-                        self.record_ratchet_tree_unavailable(
-                            &storage,
-                            &row,
-                            &HeldRatchetTreePayload::Sibling {
-                                message_id_hex,
-                                content,
-                                created_at,
-                                sender_slot_hex,
-                            },
-                            now,
-                            skew,
-                            max_attempts,
-                            max_hold,
-                        )
-                    }
-                    Err(RatchetTreeBlobError::InvalidBlob(_)) => {
-                        let _ = self
-                            .runtime
-                            .settle_rejected_sibling_welcome(
-                                &carrier_id,
-                                EngineError::InvalidWelcome,
-                            )
-                            .await;
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                            sender_slot_hex,
+                        };
+                        self.transfer_held_sibling_to_stash(
+                            &storage, &row, &payload, &group_id, now,
+                        )?;
                         Ok(false)
                     }
-                }
-            }
-            HeldRatchetTreePayload::Rejoin {
-                welcome_id_hex,
-                transport_message,
-                peeled,
-            } => {
-                let Ok(id_bytes) = hex::decode(&welcome_id_hex) else {
-                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                    return Ok(false);
-                };
-                let welcome_id = MessageId::new(id_bytes);
-                let Ok(reference) = reference_from_peeled(&peeled).cloned() else {
-                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                    return Ok(false);
-                };
-                let tree_key = match self
-                    .runtime
-                    .inspect_rejoin_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)?
-                {
-                    RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
-                    _ => {
+                    Ok(SiblingWelcomeJoin::Settled(outcome)) => {
                         storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        return Ok(false);
-                    }
-                };
-                match decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &reference, &tree_key) {
-                    Ok(_) => {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        let offers = self.rejoin_offer_snapshot()?;
-                        let joined = self
-                            .retry_rejoins_after_trusted_removal_with_ratchet_trees_locked()
-                            .await;
-                        self.reconcile_rejoin_offer_changes(offers)?;
-                        if joined? {
+                        if matches!(outcome, IngestOutcome::Processed) {
                             let summary = self.drain_pending_session_events().await?;
                             self.pending_applied_sync_summary.merge(summary);
                             return Ok(true);
                         }
                         Ok(false)
                     }
-                    Err(RatchetTreeBlobError::HashOrSizeMismatch) => {
-                        let _ = storage.delete_ratchet_tree_blob(&row.blob_sha256_hex);
-                        self.record_ratchet_tree_unavailable(
-                            &storage,
-                            &row,
-                            &HeldRatchetTreePayload::Rejoin {
-                                welcome_id_hex,
-                                transport_message,
-                                peeled,
-                            },
-                            now,
-                            skew,
-                            max_attempts,
-                            max_hold,
-                        )
-                    }
-                    Err(RatchetTreeBlobError::InvalidBlob(_)) => {
-                        let _ = self.runtime.reject_rejoin_offer_delivery_only(&welcome_id);
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        Ok(false)
-                    }
+                    Err(_) => Ok(false),
                 }
+            }
+            HeldRatchetTreePayload::Rejoin { welcome_id_hex, .. } => {
+                let Ok(id_bytes) = hex::decode(&welcome_id_hex) else {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    return Ok(false);
+                };
+                let welcome_id = MessageId::new(id_bytes);
+                let offers = self.rejoin_offer_snapshot()?;
+                let joined = self
+                    .retry_rejoins_after_trusted_removal_with_ratchet_trees_locked_with_tree(Some(
+                        (&welcome_id, tree_bytes.as_slice()),
+                    ))
+                    .await;
+                self.reconcile_rejoin_offer_changes(offers)?;
+                let joined = joined?;
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                if joined {
+                    let summary = self.drain_pending_session_events().await?;
+                    self.pending_applied_sync_summary.merge(summary);
+                    return Ok(true);
+                }
+                Ok(false)
             }
         }
     }
@@ -1338,76 +1478,10 @@ impl AppClient {
         row: &HeldRatchetTreeWelcome,
         payload: &HeldRatchetTreePayload,
     ) -> Result<bool, AppError> {
-        let account = self.app.account_storage(&self.state.label)?;
-        match payload {
-            HeldRatchetTreePayload::External {
-                transport_message,
-                peeled,
-                ..
-            } => {
-                if self.is_delivery_or_sender_blocked(
-                    storage,
-                    &row.delivery_id_hex,
-                    &row.transport_sender_hex,
-                )? {
-                    return Ok(false);
-                }
-                Ok(matches!(
-                    self.runtime
-                        .inspect_welcome_for_ratchet_tree_fetch(transport_message, peeled)?,
-                    RatchetTreeFetchInspection::Ready { .. }
-                ))
-            }
-            HeldRatchetTreePayload::Sibling {
-                message_id_hex,
-                content,
-                created_at,
-                ..
-            } => {
-                let (Ok(carrier_bytes), Ok(welcome)) =
-                    (hex::decode(message_id_hex), SiblingWelcome::decode(content))
-                else {
-                    return Ok(false);
-                };
-                let carrier_id = MessageId::new(carrier_bytes);
-                match account.get_message(&carrier_id) {
-                    Ok(carrier) if carrier.state == MessageState::Processed => {}
-                    Ok(_) | Err(StorageError::NotFound) => return Ok(false),
-                    Err(err) => return Err(err.into()),
-                }
-                Ok(matches!(
-                    self.runtime
-                        .inspect_sibling_welcome_for_ratchet_tree_fetch(
-                            &carrier_id,
-                            &welcome,
-                            Some(Timestamp(*created_at)),
-                        )?,
-                    RatchetTreeFetchInspection::Ready { .. }
-                ))
-            }
-            HeldRatchetTreePayload::Rejoin {
-                welcome_id_hex,
-                transport_message,
-                peeled,
-            } => {
-                let Ok(id_bytes) = hex::decode(welcome_id_hex) else {
-                    return Ok(false);
-                };
-                let welcome_id = MessageId::new(id_bytes);
-                let still_offered = account
-                    .list_welcomes()?
-                    .into_iter()
-                    .any(|offer| offer.message_id == welcome_id && offer.rejoin.is_some());
-                if !still_offered {
-                    return Ok(false);
-                }
-                Ok(matches!(
-                    self.runtime
-                        .inspect_rejoin_welcome_for_ratchet_tree_fetch(transport_message, peeled)?,
-                    RatchetTreeFetchInspection::Ready { .. }
-                ))
-            }
-        }
+        Ok(matches!(
+            self.inspect_held_payload(storage, row, payload, false)?,
+            HeldPayloadInspection::Ready { .. }
+        ))
     }
 
     fn retire_or_expire_held_payload(
@@ -1482,6 +1556,14 @@ impl AppClient {
     pub(crate) async fn retry_rejoins_after_trusted_removal_with_ratchet_trees_locked(
         &mut self,
     ) -> Result<bool, AppError> {
+        self.retry_rejoins_after_trusted_removal_with_ratchet_trees_locked_with_tree(None)
+            .await
+    }
+
+    async fn retry_rejoins_after_trusted_removal_with_ratchet_trees_locked_with_tree(
+        &mut self,
+        direct_tree: Option<(&MessageId, &[u8])>,
+    ) -> Result<bool, AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let now = unix_now_seconds();
         let budgets = self.ratchet_tree_receive.budgets.clone();
@@ -1520,7 +1602,13 @@ impl AppClient {
                             sender_hex,
                             reference.available_until,
                         ));
-                        return Ok(RejoinRatchetTreeResolution::Expired);
+                        return Ok(RejoinRatchetTreeResolution::Retire);
+                    }
+
+                    if let Some((direct_id, tree_bytes)) = direct_tree
+                        && direct_id == &transport_message.id
+                    {
+                        return Ok(RejoinRatchetTreeResolution::Ready(tree_bytes.to_vec()));
                     }
 
                     match lookup_cached_decrypted_tree(&storage, reference, tree_key, now)
@@ -1538,7 +1626,7 @@ impl AppClient {
                     if reference.blob_size > budgets.max_blob_size_bytes
                         || usable_ratchet_tree_blossom_urls(reference, allow_loopback).is_empty()
                     {
-                        return Ok(RejoinRatchetTreeResolution::Expired);
+                        return Ok(RejoinRatchetTreeResolution::Retire);
                     }
 
                     let payload_json = serde_json::to_string(&HeldRatchetTreePayload::Rejoin {
@@ -1594,6 +1682,39 @@ impl AppClient {
         Ok(joined)
     }
 
+    fn abandon_confirm_rejoin_offer(
+        &mut self,
+        storage: &SqliteAppStorage,
+        welcome_id: &MessageId,
+        delivery_id_hex: &str,
+        offers: InvitationRowsRejoinSnapshot,
+        action: ConfirmRejoinAbandon<'_>,
+        error: AppError,
+    ) -> Result<AppError, AppError> {
+        match action {
+            ConfirmRejoinAbandon::RejectDeliveryOnly => {
+                let _ = self.runtime.reject_rejoin_offer_delivery_only(welcome_id);
+                storage.delete_held_ratchet_tree_welcome(delivery_id_hex)?;
+            }
+            ConfirmRejoinAbandon::Retire { expired_notice } => {
+                let _ = self.runtime.retire_expired_rejoin_offer(welcome_id);
+                storage.delete_held_ratchet_tree_welcome(delivery_id_hex)?;
+                if let Some((sender_hex, available_until, now)) = expired_notice {
+                    self.record_expired_ratchet_tree_notice(
+                        storage,
+                        delivery_id_hex,
+                        HeldRatchetTreeWelcomeKind::Rejoin,
+                        sender_hex,
+                        available_until,
+                        now,
+                    )?;
+                }
+            }
+        }
+        self.reconcile_rejoin_offer_changes(offers)?;
+        Ok(error)
+    }
+
     /// Prepare recipient confirmation of a rejoin offer. Returns immediately
     /// when inline, cached, expired, or pre-fetch rejected; returns
     /// `NeedsFetch` when an external ratchet-tree blob must be downloaded off
@@ -1632,12 +1753,17 @@ impl AppClient {
         let now = unix_now_seconds();
 
         if reference.validate().is_err() {
-            let _ = self.runtime.reject_rejoin_offer_delivery_only(welcome_id);
-            storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-            self.reconcile_rejoin_offer_changes(offers)?;
-            return Ok(ConfirmRejoinStep::Immediate(Err(AppError::Session(
-                marmot_session::SessionError::Engine(EngineError::InvalidWelcome),
-            ))));
+            let err = self.abandon_confirm_rejoin_offer(
+                &storage,
+                welcome_id,
+                &delivery_id_hex,
+                offers,
+                ConfirmRejoinAbandon::RejectDeliveryOnly,
+                AppError::Session(marmot_session::SessionError::Engine(
+                    EngineError::InvalidWelcome,
+                )),
+            )?;
+            return Ok(ConfirmRejoinStep::Immediate(Err(err)));
         }
 
         let tree_key = match self
@@ -1645,22 +1771,30 @@ impl AppClient {
             .inspect_rejoin_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)?
         {
             RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
-            RatchetTreeFetchInspection::Rejected(err) => {
-                let _ = self.runtime.reject_rejoin_offer_delivery_only(welcome_id);
-                storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-                self.reconcile_rejoin_offer_changes(offers)?;
-                return Ok(ConfirmRejoinStep::Immediate(Err(AppError::Session(
-                    marmot_session::SessionError::Engine(err),
-                ))));
+            RatchetTreeFetchInspection::Rejected(engine_err) => {
+                let err = self.abandon_confirm_rejoin_offer(
+                    &storage,
+                    welcome_id,
+                    &delivery_id_hex,
+                    offers,
+                    ConfirmRejoinAbandon::RejectDeliveryOnly,
+                    AppError::Session(marmot_session::SessionError::Engine(engine_err)),
+                )?;
+                return Ok(ConfirmRejoinStep::Immediate(Err(err)));
             }
             RatchetTreeFetchInspection::AlreadyProcessed { .. }
             | RatchetTreeFetchInspection::SiblingHeld { .. } => {
-                let _ = self.runtime.reject_rejoin_offer_delivery_only(welcome_id);
-                storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-                self.reconcile_rejoin_offer_changes(offers)?;
-                return Ok(ConfirmRejoinStep::Immediate(Err(AppError::Session(
-                    marmot_session::SessionError::Engine(EngineError::WelcomeAlreadyProcessed),
-                ))));
+                let err = self.abandon_confirm_rejoin_offer(
+                    &storage,
+                    welcome_id,
+                    &delivery_id_hex,
+                    offers,
+                    ConfirmRejoinAbandon::RejectDeliveryOnly,
+                    AppError::Session(marmot_session::SessionError::Engine(
+                        EngineError::WelcomeAlreadyProcessed,
+                    )),
+                )?;
+                return Ok(ConfirmRejoinStep::Immediate(Err(err)));
             }
         };
 
@@ -1669,20 +1803,19 @@ impl AppClient {
             now,
             self.ratchet_tree_receive.budgets.clock_skew_secs,
         ) {
-            let _ = self.runtime.retire_expired_rejoin_offer(welcome_id);
-            storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-            self.record_expired_ratchet_tree_notice(
+            let err = self.abandon_confirm_rejoin_offer(
                 &storage,
+                welcome_id,
                 &delivery_id_hex,
-                HeldRatchetTreeWelcomeKind::Rejoin,
-                &sender_hex,
-                reference.available_until,
-                now,
+                offers,
+                ConfirmRejoinAbandon::Retire {
+                    expired_notice: Some((&sender_hex, reference.available_until, now)),
+                },
+                AppError::Session(marmot_session::SessionError::Engine(
+                    EngineError::InvalidWelcome,
+                )),
             )?;
-            self.reconcile_rejoin_offer_changes(offers)?;
-            return Ok(ConfirmRejoinStep::Immediate(Err(AppError::Session(
-                marmot_session::SessionError::Engine(EngineError::InvalidWelcome),
-            ))));
+            return Ok(ConfirmRejoinStep::Immediate(Err(err)));
         }
 
         match lookup_cached_decrypted_tree(&storage, &reference, &tree_key, now)? {
@@ -1704,41 +1837,73 @@ impl AppClient {
                 ));
             }
             CachedBlobLookup::InvalidBlob => {
-                let _ = self.runtime.reject_rejoin_offer_delivery_only(welcome_id);
-                storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-                self.reconcile_rejoin_offer_changes(offers)?;
-                return Ok(ConfirmRejoinStep::Immediate(Err(AppError::Session(
-                    marmot_session::SessionError::Engine(EngineError::InvalidWelcome),
-                ))));
+                let err = self.abandon_confirm_rejoin_offer(
+                    &storage,
+                    welcome_id,
+                    &delivery_id_hex,
+                    offers,
+                    ConfirmRejoinAbandon::RejectDeliveryOnly,
+                    AppError::Session(marmot_session::SessionError::Engine(
+                        EngineError::InvalidWelcome,
+                    )),
+                )?;
+                return Ok(ConfirmRejoinStep::Immediate(Err(err)));
             }
             CachedBlobLookup::MissOrCorrupt => {}
         }
 
         if reference.blob_size > self.ratchet_tree_receive.budgets.max_blob_size_bytes {
-            let _ = self.runtime.retire_expired_rejoin_offer(welcome_id);
-            storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-            self.reconcile_rejoin_offer_changes(offers)?;
-            return Ok(ConfirmRejoinStep::Immediate(Err(AppError::Session(
-                marmot_session::SessionError::Engine(EngineError::InvalidWelcome),
-            ))));
+            let err = self.abandon_confirm_rejoin_offer(
+                &storage,
+                welcome_id,
+                &delivery_id_hex,
+                offers,
+                ConfirmRejoinAbandon::Retire {
+                    expired_notice: None,
+                },
+                AppError::BlobStore("ratchet tree blob exceeds local size limit".into()),
+            )?;
+            return Ok(ConfirmRejoinStep::Immediate(Err(err)));
         }
         let urls =
             usable_ratchet_tree_blossom_urls(&reference, self.app.allow_loopback_blob_endpoints());
         if urls.is_empty() {
-            let _ = self.runtime.retire_expired_rejoin_offer(welcome_id);
-            storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-            self.reconcile_rejoin_offer_changes(offers)?;
-            return Ok(ConfirmRejoinStep::Immediate(Err(AppError::Session(
-                marmot_session::SessionError::Engine(EngineError::InvalidWelcome),
-            ))));
+            let err = self.abandon_confirm_rejoin_offer(
+                &storage,
+                welcome_id,
+                &delivery_id_hex,
+                offers,
+                ConfirmRejoinAbandon::Retire {
+                    expired_notice: None,
+                },
+                AppError::BlobStore("ratchet tree reference has no usable locator".into()),
+            )?;
+            return Ok(ConfirmRejoinStep::Immediate(Err(err)));
         }
+
+        let reservation_key = self
+            .ratchet_tree_receive
+            .next_rejoin_reservation_key(&delivery_id_hex);
+        let Some(max_total_bytes) = self.ratchet_tree_receive.reserve_download_budget(
+            reservation_key.clone(),
+            &sender_hex,
+            reference.blob_size,
+            urls.len(),
+            now,
+        ) else {
+            return Ok(ConfirmRejoinStep::Immediate(Err(AppError::BlobStore(
+                "ratchet tree download budget exceeded for rejoin confirmation".into(),
+            ))));
+        };
 
         Ok(ConfirmRejoinStep::NeedsFetch(PreparedConfirmRejoinFetch {
             blob_sha256: reference.blob_sha256,
             blob_size: reference.blob_size,
+            max_total_bytes,
             urls,
             transport: self.blossom_http_transport.clone(),
             finish: Box::new(PreparedConfirmRejoinFinish {
+                reservation_key,
                 welcome_id: welcome_id.clone(),
                 token: token.to_vec(),
                 transport_message,
@@ -1761,13 +1926,21 @@ impl AppClient {
                 bytes,
                 downloaded_bytes,
             } => {
-                self.ratchet_tree_receive
-                    .record_download(&state.sender_hex, downloaded_bytes, now);
+                self.ratchet_tree_receive.reconcile_download(
+                    &state.reservation_key,
+                    &state.sender_hex,
+                    downloaded_bytes,
+                    now,
+                );
                 (bytes, downloaded_bytes)
             }
             RatchetTreeBlobFetchResult::Unavailable { downloaded_bytes } => {
-                self.ratchet_tree_receive
-                    .record_download(&state.sender_hex, downloaded_bytes, now);
+                self.ratchet_tree_receive.reconcile_download(
+                    &state.reservation_key,
+                    &state.sender_hex,
+                    downloaded_bytes,
+                    now,
+                );
                 return Err(AppError::BlobStore(
                     "ratchet tree blob unavailable for rejoin confirmation".into(),
                 ));
@@ -1794,24 +1967,28 @@ impl AppClient {
             &state.peeled,
         )? {
             RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
-            RatchetTreeFetchInspection::Rejected(err) => {
-                let _ = self
-                    .runtime
-                    .reject_rejoin_offer_delivery_only(&state.welcome_id);
-                storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-                self.reconcile_rejoin_offer_changes(offers)?;
-                return Err(AppError::Session(marmot_session::SessionError::Engine(err)));
+            RatchetTreeFetchInspection::Rejected(engine_err) => {
+                return Err(self.abandon_confirm_rejoin_offer(
+                    &storage,
+                    &state.welcome_id,
+                    &delivery_id_hex,
+                    offers,
+                    ConfirmRejoinAbandon::RejectDeliveryOnly,
+                    AppError::Session(marmot_session::SessionError::Engine(engine_err)),
+                )?);
             }
             RatchetTreeFetchInspection::AlreadyProcessed { .. }
             | RatchetTreeFetchInspection::SiblingHeld { .. } => {
-                let _ = self
-                    .runtime
-                    .reject_rejoin_offer_delivery_only(&state.welcome_id);
-                storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-                self.reconcile_rejoin_offer_changes(offers)?;
-                return Err(AppError::Session(marmot_session::SessionError::Engine(
-                    EngineError::WelcomeAlreadyProcessed,
-                )));
+                return Err(self.abandon_confirm_rejoin_offer(
+                    &storage,
+                    &state.welcome_id,
+                    &delivery_id_hex,
+                    offers,
+                    ConfirmRejoinAbandon::RejectDeliveryOnly,
+                    AppError::Session(marmot_session::SessionError::Engine(
+                        EngineError::WelcomeAlreadyProcessed,
+                    )),
+                )?);
             }
         };
 
@@ -1820,20 +1997,18 @@ impl AppClient {
             now,
             self.ratchet_tree_receive.budgets.clock_skew_secs,
         ) {
-            let _ = self.runtime.retire_expired_rejoin_offer(&state.welcome_id);
-            storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-            self.record_expired_ratchet_tree_notice(
+            return Err(self.abandon_confirm_rejoin_offer(
                 &storage,
+                &state.welcome_id,
                 &delivery_id_hex,
-                HeldRatchetTreeWelcomeKind::Rejoin,
-                &state.sender_hex,
-                state.reference.available_until,
-                now,
-            )?;
-            self.reconcile_rejoin_offer_changes(offers)?;
-            return Err(AppError::Session(marmot_session::SessionError::Engine(
-                EngineError::InvalidWelcome,
-            )));
+                offers,
+                ConfirmRejoinAbandon::Retire {
+                    expired_notice: Some((&state.sender_hex, state.reference.available_until, now)),
+                },
+                AppError::Session(marmot_session::SessionError::Engine(
+                    EngineError::InvalidWelcome,
+                )),
+            )?);
         }
 
         let tree_bytes =
@@ -1846,14 +2021,16 @@ impl AppClient {
                     ));
                 }
                 Err(RatchetTreeBlobError::InvalidBlob(_)) => {
-                    let _ = self
-                        .runtime
-                        .reject_rejoin_offer_delivery_only(&state.welcome_id);
-                    storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
-                    self.reconcile_rejoin_offer_changes(offers)?;
-                    return Err(AppError::Session(marmot_session::SessionError::Engine(
-                        EngineError::InvalidWelcome,
-                    )));
+                    return Err(self.abandon_confirm_rejoin_offer(
+                        &storage,
+                        &state.welcome_id,
+                        &delivery_id_hex,
+                        offers,
+                        ConfirmRejoinAbandon::RejectDeliveryOnly,
+                        AppError::Session(marmot_session::SessionError::Engine(
+                            EngineError::InvalidWelcome,
+                        )),
+                    )?);
                 }
             };
 

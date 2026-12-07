@@ -1702,6 +1702,209 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
+    fn authorize_welcome_key_package_and_route(
+        storage: &S,
+        welcome_id: &MessageId,
+        welcome_ciphersuite: Ciphersuite,
+        key_package_claim: Option<&MessageId>,
+        matched_key_package_ref: Option<Vec<u8>>,
+        route: &WelcomeRoute,
+    ) -> Result<
+        (
+            Vec<u8>,
+            Option<cgka_traits::storage::IssuedPrivateKeyPackage>,
+        ),
+        EngineError,
+    > {
+        let lifecycle = match (key_package_claim, storage.maintenance_storage()) {
+            (Some(_), Some(maintenance)) => {
+                maintenance.key_package_lifecycle(u16::from(welcome_ciphersuite))?
+            }
+            _ => None,
+        };
+        let consumed_key_package_ref = match welcome_key_package_of_this_device(
+            lifecycle.as_ref(),
+            key_package_claim,
+            matched_key_package_ref.clone(),
+        ) {
+            // An offer this device already holds passed this check when
+            // it arrived, or was stored before deliveries were checked,
+            // when the MLS match alone decided.
+            Err(EngineError::WelcomeNotAddressedToThisDevice)
+                if storage
+                    .list_welcomes()?
+                    .iter()
+                    .any(|offer| &offer.message_id == welcome_id) =>
+            {
+                matched_key_package_ref.ok_or(EngineError::MissingWelcomeKeyPackage)?
+            }
+            decided => decided?,
+        };
+        let issued =
+            crate::private_key_packages::issued_record(storage, &consumed_key_package_ref)?;
+        let sibling_record = match (route, issued) {
+            (WelcomeRoute::Delivery, None) => None,
+            (
+                WelcomeRoute::Sibling {
+                    from,
+                    key_package_ref,
+                    ..
+                },
+                Some(record),
+            ) if &record.recipient_slot == from && key_package_ref == &consumed_key_package_ref => {
+                Some(record)
+            }
+            _ => return Err(EngineError::WelcomeNotAddressedToThisDevice),
+        };
+        Ok((consumed_key_package_ref, sibling_record))
+    }
+
+    fn check_pre_join_reset_and_quarantine(
+        &self,
+        storage: &S,
+        group_id: &GroupId,
+        consumed_key_package_ref: &[u8],
+        welcome_created_at: Option<Timestamp>,
+        is_sibling_route: bool,
+    ) -> Result<(Option<Timestamp>, Option<Timestamp>), EngineError> {
+        if storage.disband_tombstone(group_id)?.is_some() {
+            return Err(EngineError::InvalidWelcome);
+        }
+        let reset_cutoff = storage.group_local_reset_cutoff(group_id)?;
+        let awaited_by_a_link = storage
+            .device_group_welcome_expectation(group_id)?
+            .is_some_and(|expected| expected.key_package_ref == consumed_key_package_ref);
+        let dated_reset = reset_cutoff.filter(|_| !awaited_by_a_link);
+        if let Some(cutoff) = dated_reset
+            && welcome_created_at.is_none_or(|created_at| created_at <= cutoff)
+        {
+            return Err(if is_sibling_route {
+                EngineError::SiblingWelcomePredatesForget
+            } else {
+                EngineError::InvalidWelcome
+            });
+        }
+        if self.quarantined_reason(group_id)
+            == Some(cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed)
+        {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "RewindRestoreFailed",
+                    to: "JoinWelcome",
+                    reason: "a failed rewind restore quarantines the group until the next open",
+                },
+            ));
+        }
+        Ok((reset_cutoff, dated_reset))
+    }
+
+    fn validate_welcome_required_capabilities(
+        &self,
+        group_context_exts: &openmls::extensions::Extensions<openmls::group::GroupContext>,
+        group_info_app_data: Option<&openmls::extensions::AppDataDictionaryExtension>,
+        ciphersuite: Ciphersuite,
+        pre_join_unverified_checks: bool,
+    ) -> Result<(), EngineError> {
+        if pre_join_unverified_checks {
+            let protocol_profile =
+                crate::account_identity_proof::protocol_profile_of_group_extensions(
+                    group_context_exts,
+                )?;
+            if self.new_protocol_profile == ProtocolProfile::Current
+                && protocol_profile != ProtocolProfile::Current
+            {
+                return Err(EngineError::InvalidWelcome);
+            }
+            if protocol_profile == ProtocolProfile::Current {
+                crate::app_components::validate_current_profile_group_context(
+                    group_context_exts,
+                    "group state",
+                )
+                .map_err(|error| match error {
+                    storage_err @ EngineError::Storage(_) => storage_err,
+                    _ => EngineError::InvalidWelcome,
+                })?;
+            }
+            crate::app_components::validate_app_component_dictionary_extensions(group_context_exts)
+                .map_err(|error| match error {
+                    storage_err @ EngineError::Storage(_) => storage_err,
+                    _ => EngineError::InvalidWelcome,
+                })?;
+            match crate::app_components::lifecycle_of_group_extensions(group_context_exts) {
+                Ok(Some(GroupLifecycleV1::Disbanded)) | Err(_) => {
+                    return Err(EngineError::InvalidWelcome);
+                }
+                Ok(_) => {}
+            }
+            if crate::app_components::carries_account_devices_data(group_info_app_data)
+                && crate::app_components::group_requires_account_devices_extensions(
+                    group_context_exts,
+                )?
+            {
+                return Err(EngineError::InvalidWelcome);
+            }
+        }
+
+        let mut group_required =
+            crate::capability_manager::required_capabilities_from_extensions(group_context_exts);
+        crate::capability_manager::merge_capabilities(
+            &mut group_required,
+            &crate::capability_manager::required_role_capabilities_from_extensions(
+                group_context_exts,
+            ),
+        );
+        let had = crate::capabilities::self_supported_capabilities(
+            &self.registry,
+            ciphersuite,
+            &self.supported_app_components,
+        );
+        if !group_required.missing_from(&had).is_empty() {
+            return Err(EngineError::MissingRequiredCapabilities {
+                required: Box::new(group_required),
+                had: Box::new(had),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_welcome_device_group_expectation(
+        storage: &S,
+        group_id: &GroupId,
+        group_context_exts: &openmls::extensions::Extensions<openmls::group::GroupContext>,
+        consumed_key_package_ref: &[u8],
+        welcome_sender_key: Option<&[u8]>,
+        at: Timestamp,
+    ) -> Result<Option<cgka_traits::storage::DeviceGroupWelcomeExpectation>, EngineError> {
+        let roster_required =
+            crate::app_components::group_requires_device_roster_extensions(group_context_exts)?;
+        let accepted_device_group = match storage.device_group_welcome_expectation(group_id)? {
+            Some(expected)
+                if roster_required
+                    && welcome_sender_key
+                        .is_none_or(|sender_key| expected.sender_signature_key == sender_key)
+                    && expected.key_package_ref == consumed_key_package_ref
+                    && at.0 < expected.expires_at =>
+            {
+                Some(expected)
+            }
+            Some(_) => return Err(EngineError::UnexpectedDeviceGroupWelcome),
+            None if roster_required => return Err(EngineError::UnexpectedDeviceGroupWelcome),
+            None => None,
+        };
+        if storage
+            .device_group_welcome_expectations()?
+            .iter()
+            .any(|waiting| {
+                waiting.group_id != *group_id
+                    && waiting.key_package_ref == consumed_key_package_ref
+                    && at.0 < waiting.expires_at
+            })
+        {
+            return Err(EngineError::UnexpectedDeviceGroupWelcome);
+        }
+        Ok(accepted_device_group)
+    }
+
     fn inspect_welcome_route_for_ratchet_tree_fetch(
         &self,
         welcome_msg: &TransportMessage,
@@ -1814,58 +2017,20 @@ impl<S: StorageProvider> Engine<S> {
                     break;
                 }
             }
-            let lifecycle = match (key_package_claim, storage.maintenance_storage()) {
-                (Some(_), Some(maintenance)) => {
-                    maintenance.key_package_lifecycle(u16::from(welcome_ciphersuite))?
-                }
-                _ => None,
-            };
             let first_held = matched.as_ref().map(|(r, _)| r.as_slice().to_vec());
-            let consumed_key_package_ref = match welcome_key_package_of_this_device(
-                lifecycle.as_ref(),
-                key_package_claim,
-                first_held,
-            ) {
-                Err(EngineError::WelcomeNotAddressedToThisDevice)
-                    if storage
-                        .list_welcomes()?
-                        .iter()
-                        .any(|offer| &offer.message_id == welcome_id) =>
-                {
-                    match matched.as_ref() {
-                        Some((r, _)) => r.as_slice().to_vec(),
-                        None => {
-                            return Ok(RatchetTreeFetchInspection::Rejected(
-                                EngineError::MissingWelcomeKeyPackage,
-                            ));
-                        }
-                    }
-                }
-                Ok(reference) => reference,
-                Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
-            };
-            let issued =
-                crate::private_key_packages::issued_record(storage, &consumed_key_package_ref)?;
-            let sibling_record = match (&route, issued) {
-                (WelcomeRoute::Delivery, None) => None,
-                (
-                    WelcomeRoute::Sibling {
-                        from,
-                        key_package_ref,
-                        ..
-                    },
-                    Some(record),
-                ) if &record.recipient_slot == from
-                    && key_package_ref == &consumed_key_package_ref =>
-                {
-                    Some(record)
-                }
-                _ => {
-                    return Ok(RatchetTreeFetchInspection::Rejected(
-                        EngineError::WelcomeNotAddressedToThisDevice,
-                    ));
-                }
-            };
+            let (consumed_key_package_ref, sibling_record) =
+                match Self::authorize_welcome_key_package_and_route(
+                    storage,
+                    welcome_id,
+                    welcome_ciphersuite,
+                    key_package_claim,
+                    first_held,
+                    &route,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(storage_err @ EngineError::Storage(_)) => return Err(storage_err),
+                    Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
+                };
             let Some((matched_ref, matched_bundle)) = matched else {
                 return Ok(RatchetTreeFetchInspection::Rejected(
                     EngineError::MissingWelcomeKeyPackage,
@@ -1918,151 +2083,41 @@ impl<S: StorageProvider> Engine<S> {
                 .unverified_group_info()
                 .group_context()
                 .extensions();
-            if storage.disband_tombstone(&group_id)?.is_some() {
-                return Ok(RatchetTreeFetchInspection::Rejected(
-                    EngineError::InvalidWelcome,
-                ));
-            }
-            // Round 4 carry-over: enforce reset date check pre-fetch (while
-            // keeping reset sender binding check after signer leaf is in hand
-            // inside `do_join_welcome`).
-            let reset_cutoff = storage.group_local_reset_cutoff(&group_id)?;
-            let awaited_by_a_link = storage
-                .device_group_welcome_expectation(&group_id)?
-                .is_some_and(|expected| expected.key_package_ref == consumed_key_package_ref);
-            let dated_reset = reset_cutoff.filter(|_| !awaited_by_a_link);
-            if let Some(cutoff) = dated_reset
-                && welcome_created_at.is_none_or(|created_at| created_at <= cutoff)
-            {
-                return Ok(RatchetTreeFetchInspection::Rejected(
-                    if sibling_record.is_some() {
-                        EngineError::SiblingWelcomePredatesForget
-                    } else {
-                        EngineError::InvalidWelcome
-                    },
-                ));
-            }
-            if self.quarantined_reason(&group_id)
-                == Some(cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed)
-            {
-                return Err(EngineError::InvalidTransition(
-                    cgka_traits::engine_state::InvalidTransition {
-                        from: "RewindRestoreFailed",
-                        to: "JoinWelcome",
-                        reason: "a failed rewind restore quarantines the group until the next open",
-                    },
-                ));
-            }
-            let protocol_profile =
-                match crate::account_identity_proof::protocol_profile_of_group_extensions(
-                    group_context_exts,
-                ) {
-                    Ok(profile) => profile,
-                    Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
-                };
-            if self.new_protocol_profile == ProtocolProfile::Current
-                && protocol_profile != ProtocolProfile::Current
-            {
-                return Ok(RatchetTreeFetchInspection::Rejected(
-                    EngineError::InvalidWelcome,
-                ));
-            }
-            if protocol_profile == ProtocolProfile::Current {
-                match crate::app_components::validate_current_profile_group_context(
-                    group_context_exts,
-                    "group state",
-                ) {
-                    Ok(_) => {}
-                    Err(storage @ EngineError::Storage(_)) => return Err(storage),
-                    Err(_) => {
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::InvalidWelcome,
-                        ));
-                    }
-                }
-            }
-            match crate::app_components::validate_app_component_dictionary_extensions(
-                group_context_exts,
+            if let Err(error) = self.check_pre_join_reset_and_quarantine(
+                storage,
+                &group_id,
+                &consumed_key_package_ref,
+                welcome_created_at,
+                sibling_record.is_some(),
             ) {
-                Ok(()) => {}
-                Err(storage @ EngineError::Storage(_)) => return Err(storage),
-                Err(_) => {
-                    return Ok(RatchetTreeFetchInspection::Rejected(
-                        EngineError::InvalidWelcome,
-                    ));
-                }
+                return match error {
+                    err @ (EngineError::Storage(_) | EngineError::InvalidTransition(_)) => Err(err),
+                    other => Ok(RatchetTreeFetchInspection::Rejected(other)),
+                };
             }
-            match crate::app_components::lifecycle_of_group_extensions(group_context_exts) {
-                Ok(Some(GroupLifecycleV1::Disbanded)) | Err(_) => {
-                    return Ok(RatchetTreeFetchInspection::Rejected(
-                        EngineError::InvalidWelcome,
-                    ));
-                }
-                Ok(_) => {}
-            }
-            if crate::app_components::carries_account_devices_data(group_info_app_data)
-                && crate::app_components::group_requires_account_devices_extensions(
-                    group_context_exts,
-                )?
-            {
-                return Ok(RatchetTreeFetchInspection::Rejected(
-                    EngineError::InvalidWelcome,
-                ));
-            }
-            let mut group_required =
-                crate::capability_manager::required_capabilities_from_extensions(
-                    group_context_exts,
-                );
-            crate::capability_manager::merge_capabilities(
-                &mut group_required,
-                &crate::capability_manager::required_role_capabilities_from_extensions(
-                    group_context_exts,
-                ),
-            );
-            let had = crate::capabilities::self_supported_capabilities(
-                &self.registry,
+            if let Err(error) = self.validate_welcome_required_capabilities(
+                group_context_exts,
+                group_info_app_data,
                 welcome_ciphersuite,
-                &self.supported_app_components,
-            );
-            if !group_required.missing_from(&had).is_empty() {
-                return Ok(RatchetTreeFetchInspection::Rejected(
-                    EngineError::MissingRequiredCapabilities {
-                        required: Box::new(group_required),
-                        had: Box::new(had),
-                    },
-                ));
+                true,
+            ) {
+                return match error {
+                    storage_err @ EngineError::Storage(_) => Err(storage_err),
+                    other => Ok(RatchetTreeFetchInspection::Rejected(other)),
+                };
             }
-            let roster_required =
-                crate::app_components::group_requires_device_roster_extensions(group_context_exts)?;
-            match storage.device_group_welcome_expectation(&group_id)? {
-                Some(expected)
-                    if roster_required
-                        && expected.key_package_ref == consumed_key_package_ref
-                        && inspect_at.0 < expected.expires_at => {}
-                Some(_) => {
-                    return Ok(RatchetTreeFetchInspection::Rejected(
-                        EngineError::UnexpectedDeviceGroupWelcome,
-                    ));
-                }
-                None if roster_required => {
-                    return Ok(RatchetTreeFetchInspection::Rejected(
-                        EngineError::UnexpectedDeviceGroupWelcome,
-                    ));
-                }
-                None => {}
-            }
-            if storage
-                .device_group_welcome_expectations()?
-                .iter()
-                .any(|waiting| {
-                    waiting.group_id != group_id
-                        && waiting.key_package_ref == consumed_key_package_ref
-                        && inspect_at.0 < waiting.expires_at
-                })
-            {
-                return Ok(RatchetTreeFetchInspection::Rejected(
-                    EngineError::UnexpectedDeviceGroupWelcome,
-                ));
+            if let Err(error) = Self::validate_welcome_device_group_expectation(
+                storage,
+                &group_id,
+                group_context_exts,
+                &consumed_key_package_ref,
+                None,
+                inspect_at,
+            ) {
+                return match error {
+                    storage_err @ EngineError::Storage(_) => Err(storage_err),
+                    other => Ok(RatchetTreeFetchInspection::Rejected(other)),
+                };
             }
             if sibling_record.is_some() {
                 #[allow(clippy::disallowed_methods)]
@@ -2221,7 +2276,7 @@ impl<S: StorageProvider> Engine<S> {
             // `ProcessedWelcome::new_from_welcome` performs internally —
             // rather than enumerating, JSON-decoding, and re-hashing
             // every stored bundle on each join.
-            let mut consumed_key_package_ref = None;
+            let mut first_held = None;
             for secret in welcome.secrets() {
                 let reference = secret.new_member();
                 let bundle: Option<KeyPackageBundle> =
@@ -2229,63 +2284,19 @@ impl<S: StorageProvider> Engine<S> {
                         |error| EngineError::Backend(format!("key_package lookup: {error:?}")),
                     )?;
                 if bundle.is_some() {
-                    consumed_key_package_ref = Some(reference.as_slice().to_vec());
+                    first_held = Some(reference.as_slice().to_vec());
                     break;
                 }
             }
-            // Before anything is decrypted, so a delivery for another
-            // device consumes nothing and never reaches the rejoin offers.
-            let lifecycle = match (key_package_claim, storage.maintenance_storage()) {
-                (Some(_), Some(maintenance)) => {
-                    maintenance.key_package_lifecycle(u16::from(welcome_ciphersuite))?
-                }
-                _ => None,
-            };
-            let consumed_key_package_ref = match welcome_key_package_of_this_device(
-                lifecycle.as_ref(),
-                key_package_claim,
-                consumed_key_package_ref.clone(),
-            ) {
-                // An offer this device already holds passed this check when
-                // it arrived, or was stored before deliveries were checked,
-                // when the MLS match alone decided. Such an offer may wrap
-                // this device's own Welcome in another device's delivery,
-                // and this device's own copy has usually passed the transport
-                // cursor, so the MLS match decides it still.
-                Err(EngineError::WelcomeNotAddressedToThisDevice)
-                    if storage
-                        .list_welcomes()?
-                        .iter()
-                        .any(|offer| offer.message_id == welcome_id) =>
-                {
-                    consumed_key_package_ref.ok_or(EngineError::MissingWelcomeKeyPackage)?
-                }
-                decided => decided?,
-            };
-            // A private KeyPackage joins only through a sibling Welcome from
-            // the device group, and only the one that Welcome names, issued
-            // to the sibling that sent it; a sibling Welcome consumes nothing
-            // else (mdk#2628 3.5). Refusing one as not addressed here
-            // remembers only this wrapper, so its content stays open to the
-            // route it belongs to.
-            let issued =
-                crate::private_key_packages::issued_record(storage, &consumed_key_package_ref)?;
-            let sibling_record = match (&route, issued) {
-                (WelcomeRoute::Delivery, None) => None,
-                (
-                    WelcomeRoute::Sibling {
-                        from,
-                        key_package_ref,
-                        ..
-                    },
-                    Some(record),
-                ) if &record.recipient_slot == from
-                    && key_package_ref == &consumed_key_package_ref =>
-                {
-                    Some(record)
-                }
-                _ => return Err(EngineError::WelcomeNotAddressedToThisDevice),
-            };
+            let (consumed_key_package_ref, sibling_record) =
+                Self::authorize_welcome_key_package_and_route(
+                    storage,
+                    &welcome_id,
+                    welcome_ciphersuite,
+                    key_package_claim,
+                    first_held,
+                    &route,
+                )?;
             let processed = openmls::group::ProcessedWelcome::new_from_welcome(
                 &provider,
                 &join_config,
@@ -2318,53 +2329,13 @@ impl<S: StorageProvider> Engine<S> {
                 .extensions()
                 .app_data_dictionary()
                 .cloned();
-            // GroupInfo is still unverified here. Every tentative replacement
-            // write is rolled back unless OpenMLS and Marmot checks succeed
-            // and the local state permits this join.
-            if storage.disband_tombstone(&group_id)?.is_some() {
-                return Err(EngineError::InvalidWelcome);
-            }
-
-            // A forgotten group takes only a Welcome its author dated after
-            // the forget. A device link's Welcome is held to its link
-            // instead (5f): the existing device's leaf key and the
-            // KeyPackage the link confirmed, which is never one the device
-            // joined by, so the Welcome that installed the discarded copy
-            // stays out and the two devices' clocks never decide a link.
-            let reset_cutoff = storage.group_local_reset_cutoff(&group_id)?;
-            let awaited_by_a_link = storage
-                .device_group_welcome_expectation(&group_id)?
-                .is_some_and(|expected| expected.key_package_ref == consumed_key_package_ref);
-            let dated_reset = reset_cutoff.filter(|_| !awaited_by_a_link);
-            if let Some(cutoff) = dated_reset
-                && welcome_created_at.is_none_or(|created_at| created_at <= cutoff)
-            {
-                // A sibling Welcome's date is its carrier's, so the same
-                // Welcome in a later carrier is a fresh one.
-                return Err(if sibling_record.is_some() {
-                    EngineError::SiblingWelcomePredatesForget
-                } else {
-                    EngineError::InvalidWelcome
-                });
-            }
-
-            // A failed rewind restore left this group's stored state on a
-            // retained anchor, and the next open restores its kept live state
-            // over anything written meanwhile (mdk#3272), so unlike the other
-            // reasons this quarantine does not yield to a re-join. Refuse
-            // non-terminally, like the held publication below, so the same
-            // Welcome retries.
-            if self.quarantined_reason(&group_id)
-                == Some(cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed)
-            {
-                return Err(EngineError::InvalidTransition(
-                    cgka_traits::engine_state::InvalidTransition {
-                        from: "RewindRestoreFailed",
-                        to: "JoinWelcome",
-                        reason: "a failed rewind restore quarantines the group until the next open",
-                    },
-                ));
-            }
+            let (reset_cutoff, dated_reset) = self.check_pre_join_reset_and_quarantine(
+                storage,
+                &group_id,
+                &consumed_key_package_ref,
+                welcome_created_at,
+                sibling_record.is_some(),
+            )?;
 
             let mut superseded: Vec<(MessageId, EpochId)> = Vec::new();
             let mut confirmation_token = None;
@@ -2522,26 +2493,13 @@ impl<S: StorageProvider> Engine<S> {
                 },
             )?;
 
-            // 5c. Reject active required capabilities this client cannot
-            // apply, including required agent-stream roles.
-            let mut group_required =
-                crate::capability_manager::required_capabilities_from_group(&mls_group);
-            crate::capability_manager::merge_capabilities(
-                &mut group_required,
-                &crate::capability_manager::required_role_capabilities_from_group(&mls_group),
-            );
-            let had = crate::capabilities::self_supported_capabilities(
-                &self.registry,
+            // 5c. Reject active required capabilities this client cannot apply.
+            self.validate_welcome_required_capabilities(
+                mls_group.extensions(),
+                group_info_app_data.as_ref(),
                 mls_group.ciphersuite(),
-                &self.supported_app_components,
-            );
-            let missing = group_required.missing_from(&had);
-            if !missing.is_empty() {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(group_required),
-                    had: Box::new(had),
-                });
-            }
+                false,
+            )?;
 
             // 5d. The authenticated Welcome sender must be an admin, or a
             // device of this account in a state that requires
@@ -2564,34 +2522,16 @@ impl<S: StorageProvider> Engine<S> {
                 _ => EngineError::InvalidWelcome,
             })?;
 
-            // 5f. A Welcome into a group that requires the device roster, or
-            // into a group id a confirmed device link reserved, joins only as
-            // that link's Welcome: into a device group, from the leaf whose
-            // signature key the link named, adding this device by the
-            // KeyPackage the link confirmed, before its wait ends (mdk#2628
-            // D28, D30, D41). The group id alone is no proof: anyone holding
-            // the account key can read it and found a group under it. The
-            // join consumes the expectation in this transaction.
-            let roster_required = crate::app_components::group_requires_device_roster(&mls_group)?;
-            let accepted_device_group = match storage.device_group_welcome_expectation(&group_id)? {
-                Some(expected)
-                    if roster_required
-                        && expected.sender_signature_key == welcome_sender_key
-                        && expected.key_package_ref == consumed_key_package_ref
-                        && joined_at.0 < expected.expires_at =>
-                {
-                    Some(expected)
-                }
-                Some(_) => return Err(EngineError::UnexpectedDeviceGroupWelcome),
-                None if roster_required => return Err(EngineError::UnexpectedDeviceGroupWelcome),
-                None => None,
-            };
-            // The Add that links this device writes its entry, announcing
-            // the confirmed KeyPackage, with the signature key of the leaf it
-            // adds (marmot#521, "Joining"), at the slot this device holds. A
-            // roster that binds that entry to another key, or puts it at
-            // another slot, leaves a copy this device can never tag in, and
-            // an entry with no key can never get one ("Key binding").
+            // 5f. Enforce device-group expectations and cross-group KeyPackage reservations.
+            let accepted_device_group = Self::validate_welcome_device_group_expectation(
+                storage,
+                &group_id,
+                mls_group.extensions(),
+                &consumed_key_package_ref,
+                Some(&welcome_sender_key),
+                joined_at,
+            )?;
+
             if accepted_device_group.is_some() {
                 let own_slot = own_device_slot(storage, mls_group.ciphersuite())?;
                 let own_key = mls_group
@@ -2614,20 +2554,6 @@ impl<S: StorageProvider> Engine<S> {
                 if !bound {
                     return Err(EngineError::UnexpectedDeviceGroupWelcome);
                 }
-            }
-            // While a link waits, the KeyPackage it confirmed is reserved for
-            // it: no Welcome into another group, a chat included, consumes
-            // it (D41).
-            if storage
-                .device_group_welcome_expectations()?
-                .iter()
-                .any(|waiting| {
-                    waiting.group_id != group_id
-                        && waiting.key_package_ref == consumed_key_package_ref
-                        && joined_at.0 < waiting.expires_at
-                })
-            {
-                return Err(EngineError::UnexpectedDeviceGroupWelcome);
             }
 
             if let Some(local_state_token) = confirmation_token {
