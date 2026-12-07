@@ -220,6 +220,7 @@ impl MonotonicClock for ManualMonotonicClock {
 struct ClockedEpochSealedPeeler {
     clock: Arc<ManualMonotonicClock>,
     peel_cost_ms: Arc<AtomicU64>,
+    first_peels: Arc<Mutex<HashMap<MessageId, Duration>>>,
 }
 
 impl ClockedEpochSealedPeeler {
@@ -227,6 +228,7 @@ impl ClockedEpochSealedPeeler {
         Self {
             clock: Arc::new(ManualMonotonicClock::default()),
             peel_cost_ms: Arc::new(AtomicU64::new(0)),
+            first_peels: Arc::default(),
         }
     }
 }
@@ -237,8 +239,15 @@ impl TransportPeeler for ClockedEpochSealedPeeler {
         msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
         ctx: &GroupContextSnapshot,
     ) -> Result<PeeledMessage, PeelerError> {
-        self.clock
-            .advance_ms(self.peel_cost_ms.load(Ordering::SeqCst));
+        let cost_ms = self.peel_cost_ms.load(Ordering::SeqCst);
+        if cost_ms != 0 {
+            self.first_peels
+                .lock()
+                .unwrap()
+                .entry(msg.message.id.clone())
+                .or_insert_with(|| self.clock.elapsed());
+            self.clock.advance_ms(cost_ms);
+        }
         EpochSealedPeeler.peel_group_message(msg, ctx)
     }
 
@@ -4299,6 +4308,9 @@ fn background_advance_yields_on_elapsed_budget_without_abandoning_rows() {
     let peeler = ClockedEpochSealedPeeler::new();
     let (mut engine, storage, group_id, _peer) =
         contested_rival_app_backlog_with_peeler(64, peeler.clone(), peeler.clock.clone());
+    let backlog = storage
+        .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0))
+        .unwrap();
     // Setup peels cost nothing, so the clock still reads zero here.
     peeler.peel_cost_ms.store(40, Ordering::SeqCst);
     engine.advance_convergence(&group_id).unwrap();
@@ -4311,12 +4323,17 @@ fn background_advance_yields_on_elapsed_budget_without_abandoning_rows() {
         "elapsed budget must return with partial durable progress: {remaining}"
     );
 
-    // The slice ran until the budget was gone, and its last row is the one
-    // that was under way when it ran out: no row started after that.
+    // A row may try several contexts. Only its first peel measures when it started.
     let budget = Duration::from_millis(500);
     let spent = peeler.clock.elapsed();
-    let rows_done = u32::try_from(64 - remaining).unwrap();
-    let last_row_started = spent - spent / rows_done;
+    let last_row_started = {
+        let first_peels = peeler.first_peels.lock().unwrap();
+        backlog
+            .iter()
+            .filter_map(|row| first_peels.get(&row.id).copied())
+            .max()
+            .expect("at least one deferred row must start")
+    };
     assert!(
         spent >= budget,
         "the slice stopped {spent:?} in, before its budget ran out"
@@ -5479,8 +5496,7 @@ fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() {
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
     alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"contested-remove-bob"))
-        .unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"contested-remove-bob")).unwrap();
     join_raw(
         &mut carol,
         welcome_for(&welcomes, b"contested-remove-carol"),
@@ -5513,9 +5529,7 @@ fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() {
         matches!(remove_outcome, IngestOutcome::Buffered { .. }),
         "expected Buffered for remove_commit, got {remove_outcome:?}"
     );
-    let update_outcome = carol
-        .ingest(route(self_update_commit, &group_id))
-        .unwrap();
+    let update_outcome = carol.ingest(route(self_update_commit, &group_id)).unwrap();
     assert!(
         matches!(update_outcome, IngestOutcome::Buffered { .. }),
         "expected Buffered for self_update_commit, got {update_outcome:?}"
@@ -5561,13 +5575,12 @@ fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() {
         )),
         "expected decrypted rival-branch witness message in events, got {events:?}"
     );
-    let reply = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, "carol-still-active"),
-            expected_epoch: None,
-            only_to_members: None,
-        });
+    let reply = carol.send(SendIntent::AppMessage {
+        group_id: group_id.clone(),
+        payload: app_payload_for(&carol, "carol-still-active"),
+        expected_epoch: None,
+        only_to_members: None,
+    });
     assert!(
         reply.is_ok(),
         "carol's send gate must remain open after surviving contested pass: {reply:?}"
@@ -5614,8 +5627,7 @@ fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witnes
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
     alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"live-ingest-cutoff-bob"))
-        .unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"live-ingest-cutoff-bob")).unwrap();
     join_raw(
         &mut carol,
         welcome_for(&welcomes, b"live-ingest-cutoff-carol"),
@@ -5662,9 +5674,7 @@ fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witnes
         IngestOutcome::Buffered { .. }
     ));
     assert!(matches!(
-        carol
-            .ingest(route(bob_self_update, &group_id))
-            .unwrap(),
+        carol.ingest(route(bob_self_update, &group_id)).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert!(matches!(
@@ -5679,9 +5689,7 @@ fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witnes
     // Advance past settlement_quiescence_ms (1_000 ms) BEFORE any scheduled
     // advance runs, then ingest a third readable epoch-1 commit via live ingest.
     carol_clock.advance_ms(1_500);
-    let late_outcome = carol
-        .ingest(route(dave_self_update, &group_id))
-        .unwrap();
+    let late_outcome = carol.ingest(route(dave_self_update, &group_id)).unwrap();
     assert!(
         matches!(late_outcome, IngestOutcome::Buffered { .. }),
         "post-cutoff live ingest with unattempted contested peel must stay Buffered, got {late_outcome:?}"
@@ -5746,13 +5754,12 @@ fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witnes
         )),
         "expected decrypted rival-branch witness message in events, got {events:?}"
     );
-    let reply = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, "carol-still-active-after-late-ingest"),
-            expected_epoch: None,
-            only_to_members: None,
-        });
+    let reply = carol.send(SendIntent::AppMessage {
+        group_id: group_id.clone(),
+        payload: app_payload_for(&carol, "carol-still-active-after-late-ingest"),
+        expected_epoch: None,
+        only_to_members: None,
+    });
     assert!(
         reply.is_ok(),
         "carol's send gate must stay open after surviving contested pass: {reply:?}"
@@ -5767,8 +5774,7 @@ fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witnes
 /// the peel context INCLUDING the incoming commit so it does not freeze the
 /// removal-only pass before Bob's commit and deferred witness can compete.
 #[test]
-fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferred_witness_peels()
- {
+fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferred_witness_peels() {
     let (mut alice, _alice_storage) = build_epoch_sealed_client(b"late-rival-alice");
     let (mut bob, _bob_storage) = build_epoch_sealed_client(b"late-rival-bob");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -5800,10 +5806,8 @@ fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferre
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
     alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"late-rival-bob"))
-        .unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"late-rival-carol"))
-        .unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"late-rival-bob")).unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"late-rival-carol")).unwrap();
     carol.drain_events();
 
     let (remove_commit, remove_pending) = evolution(
@@ -5869,9 +5873,7 @@ fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferre
     // Advance past settlement_quiescence_ms (1_000 ms) BEFORE any scheduled
     // advance runs, then deliver Bob's rival SelfUpdate via live ingest.
     carol_clock.advance_ms(1_000);
-    let late_outcome = carol
-        .ingest(route(bob_self_update, &group_id))
-        .unwrap();
+    let late_outcome = carol.ingest(route(bob_self_update, &group_id)).unwrap();
     assert!(
         matches!(late_outcome, IngestOutcome::Buffered { .. }),
         "late rival commit creating contest with deferred witness must buffer cleanly, got {late_outcome:?}"
@@ -5941,13 +5943,12 @@ fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferre
         )),
         "expected decrypted rival-branch witness message in events, got {events:?}"
     );
-    let reply = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, "carol-still-active-after-late-rival-commit"),
-            expected_epoch: None,
-            only_to_members: None,
-        });
+    let reply = carol.send(SendIntent::AppMessage {
+        group_id: group_id.clone(),
+        payload: app_payload_for(&carol, "carol-still-active-after-late-rival-commit"),
+        expected_epoch: None,
+        only_to_members: None,
+    });
     assert!(
         reply.is_ok(),
         "carol's send gate must stay open after surviving contested pass: {reply:?}"
@@ -5993,10 +5994,8 @@ fn active_peel_generation_admits_recovered_input_past_cutoff_without_freezing_or
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
     alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"peel-gen-admit-bob"))
-        .unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"peel-gen-admit-carol"))
-        .unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"peel-gen-admit-bob")).unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"peel-gen-admit-carol")).unwrap();
     carol.drain_events();
 
     let (alice_commit, alice_pending) = evolution(

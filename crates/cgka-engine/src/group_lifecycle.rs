@@ -1555,7 +1555,8 @@ impl<S: StorageProvider> Engine<S> {
             return Err(EngineError::WelcomeAlreadyProcessed);
         }
 
-        let result = self.do_join_peeled_welcome(welcome_msg, peeled, content_id, route, ratchet_tree);
+        let result =
+            self.do_join_peeled_welcome(welcome_msg, peeled, content_id, route, ratchet_tree);
         if let Err(error) = &result
             && terminal_welcome_error(error)
         {

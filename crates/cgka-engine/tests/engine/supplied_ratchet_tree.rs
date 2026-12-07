@@ -636,12 +636,11 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
         bob_direct_id.clone(),
     );
     assert!(matches!(
-        bob_direct
-            .join_welcome_with_ratchet_tree(
-                direct_dup.clone(),
-                raw_unseal(&direct_dup),
-                Some(&add_direct.ratchet_tree_bytes),
-            ),
+        bob_direct.join_welcome_with_ratchet_tree(
+            direct_dup.clone(),
+            raw_unseal(&direct_dup),
+            Some(&add_direct.ratchet_tree_bytes),
+        ),
         Err(EngineError::WelcomeAlreadyProcessed)
     ));
     let direct_ingest_dup = raw_welcome_message(
@@ -998,12 +997,11 @@ fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redelivery_join
             add.welcome_bytes.clone(),
             bob_id.clone(),
         );
-        let outcome = bob
-            .join_welcome_with_ratchet_tree(
-                bad_msg.clone(),
-                raw_unseal(&bad_msg),
-                Some(bad_tree.as_slice()),
-            );
+        let outcome = bob.join_welcome_with_ratchet_tree(
+            bad_msg.clone(),
+            raw_unseal(&bad_msg),
+            Some(bad_tree.as_slice()),
+        );
         assert!(
             matches!(outcome, Err(EngineError::InvalidWelcome)),
             "bad tree {label:?} must refuse with InvalidWelcome, got {outcome:?}"

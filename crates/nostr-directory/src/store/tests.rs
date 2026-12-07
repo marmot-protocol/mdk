@@ -1991,7 +1991,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
         .build()
         .unwrap();
-        let kp = engine.fresh_key_package().await.unwrap();
+        let kp = engine.fresh_key_package().unwrap();
         let (event_id, record) =
             make_signed_kp(&keys, &author, kp, &format!("slot-{i}"), now - 100 + i);
         authors.push(author);
@@ -2191,7 +2191,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
             .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
             .build()
             .unwrap();
-    let direct_kp = direct_engine.fresh_key_package().await.unwrap();
+    let direct_kp = direct_engine.fresh_key_package().unwrap();
     let (direct_event_id, direct_record) = make_signed_kp(
         &direct_keys,
         &direct_author,
