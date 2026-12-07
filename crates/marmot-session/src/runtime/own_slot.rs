@@ -38,14 +38,14 @@
 //!   KeyPackage a day, not one per read or per restart.
 
 use cgka_traits::{
-    MessageId, Timestamp, TransportAdapter, TransportEndpoint, TransportFanoutAttemptState,
+    DEFAULT_CIPHERSUITE_ID, KeyPackageLifecycleState, MessageId, Timestamp, TransportAdapter,
+    TransportEndpoint, TransportFanoutAttemptState,
 };
 
 use super::{AccountDeviceRuntime, KEY_PACKAGE_MAX_FUTURE_SKEW_SECS, TRACE_TARGET};
 use crate::error::AccountResult;
 use crate::key_package::{KeyPackageEventDeletion, KeyPackagePublisher};
 use crate::routing::TransportRoutingPolicy;
-use cgka_traits::KeyPackageLifecycleState;
 
 /// How old this device's current publication must be before a relay that
 /// serves nothing in the slot gets a new one.
@@ -87,6 +87,18 @@ where
         &mut self,
         foreign: &[ForeignSlotPublication],
     ) -> AccountResult<ForeignSlotOutcome> {
+        self.replace_foreign_slot_publications_for(DEFAULT_CIPHERSUITE_ID, foreign)
+            .await
+    }
+
+    /// Replace `foreign` publications in this device's slot for `ciphersuite`
+    /// with a newer KeyPackage of its own, or delete publications too far
+    /// ahead to outrank.
+    pub async fn replace_foreign_slot_publications_for(
+        &mut self,
+        ciphersuite: u16,
+        foreign: &[ForeignSlotPublication],
+    ) -> AccountResult<ForeignSlotOutcome> {
         let mut outcome = ForeignSlotOutcome::default();
         if foreign.is_empty() || self.key_package_slot_withdrawn || self.maintenance_paused {
             return Ok(outcome);
@@ -107,19 +119,25 @@ where
             tracing::warn!(
                 target: TRACE_TARGET,
                 method = "replace_foreign_slot_publications",
+                ciphersuite,
                 count = outrankable.len(),
                 "this device's key package slot serves a publication it did not make; replacing it"
             );
-            outcome.replacing = self.supersede_slot_publications_through(newest)?;
+            outcome.replacing =
+                self.supersede_slot_publications_through_for(ciphersuite, newest)?;
         }
         outcome.beyond_skew = beyond.len();
         for publication in beyond {
             tracing::warn!(
                 target: TRACE_TARGET,
                 method = "replace_foreign_slot_publications",
+                ciphersuite,
                 "this device's key package slot serves a publication it did not make, dated too far ahead to replace; deleting it"
             );
-            if self.delete_slot_publication(&publication.event_id).await? {
+            if self
+                .delete_slot_publication_for(ciphersuite, &publication.event_id)
+                .await?
+            {
                 outcome.deleted += 1;
                 outcome.replacing = true;
             }
@@ -135,10 +153,23 @@ where
     /// current publication is less than a day old. Returns whether one was
     /// made due.
     pub fn refill_emptied_slot(&mut self, empty: &[TransportEndpoint]) -> AccountResult<bool> {
+        self.refill_emptied_slot_for(DEFAULT_CIPHERSUITE_ID, empty)
+    }
+
+    /// [`Self::refill_emptied_slot`] for `ciphersuite`. When the primary slot
+    /// (`0x0001`) triggers a refill after an emptying deletion, active derived
+    /// secondary slots are also marked for fresh republication with a timestamp
+    /// strictly newer than `now` (`foundation/key-packages.md`, "A publication
+    /// the device did not make").
+    pub fn refill_emptied_slot_for(
+        &mut self,
+        ciphersuite: u16,
+        empty: &[TransportEndpoint],
+    ) -> AccountResult<bool> {
         if empty.is_empty() || self.key_package_slot_withdrawn || self.maintenance_paused {
             return Ok(false);
         }
-        let Some(lifecycle) = self.session.key_package_lifecycle()? else {
+        let Some(lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? else {
             return Ok(false);
         };
         let Some(published) = lifecycle
@@ -149,7 +180,7 @@ where
             return Ok(false);
         };
         if lifecycle.pending_replacement.is_some()
-            || self.current_publication_superseded(&lifecycle)
+            || self.current_publication_superseded_for(ciphersuite, &lifecycle)
         {
             return Ok(false);
         }
@@ -170,17 +201,39 @@ where
             tracing::debug!(
                 target: TRACE_TARGET,
                 method = "refill_emptied_slot",
+                ciphersuite,
                 relay_count = emptied,
                 "relays that accepted this device's key package serve nothing in its slot; it is less than a day old, so waiting"
             );
             return Ok(false);
         }
-        if self.make_refresh_due(now)?.is_none() {
+        if self.make_refresh_due_for(ciphersuite, now)?.is_none() {
             return Ok(false);
+        }
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            for secondary_cs in self.session.secondary_ciphersuite_ids() {
+                if let Some(mut secondary) = self.session.key_package_lifecycle_for(secondary_cs)?
+                    && (secondary.authored_event_id.is_some()
+                        || secondary
+                            .pending_replacement
+                            .as_ref()
+                            .is_some_and(|pending| pending.signed_event.is_some()))
+                {
+                    secondary.slot_withdrawn_at = Some(
+                        secondary
+                            .slot_withdrawn_at
+                            .map_or(now, |previous| previous.max(now)),
+                    );
+                    secondary.refresh_at = Some(now);
+                    self.session
+                        .put_key_package_lifecycle_for(secondary_cs, &secondary)?;
+                }
+            }
         }
         tracing::warn!(
             target: TRACE_TARGET,
             method = "refill_emptied_slot",
+            ciphersuite,
             relay_count = emptied,
             "relays that accepted this device's key package serve nothing in its slot; publishing a new one"
         );
@@ -195,17 +248,30 @@ where
         &mut self,
         stale: &[TransportEndpoint],
     ) -> AccountResult<bool> {
+        self.replay_key_package_to_stale_relays_for(DEFAULT_CIPHERSUITE_ID, stale)
+    }
+
+    /// [`Self::replay_key_package_to_stale_relays`] for `ciphersuite`.
+    pub fn replay_key_package_to_stale_relays_for(
+        &mut self,
+        ciphersuite: u16,
+        stale: &[TransportEndpoint],
+    ) -> AccountResult<bool> {
         if stale.is_empty() || self.key_package_slot_withdrawn || self.maintenance_paused {
             return Ok(false);
         }
-        let Some(mut lifecycle) = self.session.key_package_lifecycle()? else {
+        let Some(mut lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? else {
             return Ok(false);
         };
         if lifecycle.pending_replacement.is_some()
             || self
-                .current_key_package_republish_fallback(&lifecycle)
+                .current_key_package_republish_fallback_for(ciphersuite, &lifecycle)
                 .is_some()
-            || self.current_key_package_replacement_due(&lifecycle, self.wall_clock.now())
+            || self.current_key_package_replacement_due_for(
+                ciphersuite,
+                &lifecycle,
+                self.wall_clock.now(),
+            )
         {
             return Ok(false);
         }
@@ -225,10 +291,12 @@ where
         }
         if replayed > 0 {
             lifecycle.phase = cgka_traits::MaintenancePhase::Fanout;
-            self.session.put_key_package_lifecycle(&lifecycle)?;
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
             tracing::info!(
                 target: TRACE_TARGET,
                 method = "replay_key_package_to_stale_relays",
+                ciphersuite,
                 relay_count = replayed,
                 "relays that accepted this device's key package serve an earlier one; replaying the current event"
             );
@@ -237,72 +305,87 @@ where
     }
 
     /// Whether this device's publication at `created_at` no longer stands in
-    /// its slot: the slot's withdrawal covers it, or a foreign publication
-    /// at least as new was found there.
-    pub(super) fn slot_publication_superseded(
+    /// `ciphersuite`'s slot: the slot's withdrawal covers it, or a foreign
+    /// publication at least as new was found there.
+    pub(super) fn slot_publication_superseded_for(
         &self,
+        ciphersuite: u16,
         lifecycle: &KeyPackageLifecycleState,
         created_at: Timestamp,
     ) -> bool {
         super::withdrawn_with_slot(lifecycle, created_at)
             || self
                 .slot_superseded_through
-                .is_some_and(|through| created_at <= through)
+                .get(&ciphersuite)
+                .is_some_and(|through| created_at <= *through)
     }
 
-    /// Whether this device's current publication no longer stands in its
-    /// slot, so it is replaced rather than sent again: the slot was
-    /// withdrawn, or [`Self::slot_publication_superseded`] covers it.
-    pub(super) fn current_publication_superseded(
+    /// Whether this device's current publication for `ciphersuite` no longer
+    /// stands in its slot, so it is replaced rather than sent again.
+    pub(super) fn current_publication_superseded_for(
         &self,
+        ciphersuite: u16,
         lifecycle: &KeyPackageLifecycleState,
     ) -> bool {
         lifecycle.slot_withdrawn_at.is_some()
             || lifecycle
                 .authored_event_created_at
-                .is_some_and(|created_at| self.slot_publication_superseded(lifecycle, created_at))
+                .is_some_and(|created_at| {
+                    self.slot_publication_superseded_for(ciphersuite, lifecycle, created_at)
+                })
     }
 
     /// The time the next publication must be later than, for the foreign
     /// publications found. One this device can no longer outrank, because
     /// its clock went back, is dropped rather than blocking every refresh.
-    pub(super) fn slot_superseded_through_signable(&mut self, now: Timestamp) -> Option<Timestamp> {
-        let through = self.slot_superseded_through?;
+    pub(super) fn slot_superseded_through_signable_for(
+        &mut self,
+        ciphersuite: u16,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let through = *self.slot_superseded_through.get(&ciphersuite)?;
         if through.0 < now.0.saturating_add(KEY_PACKAGE_MAX_FUTURE_SKEW_SECS) {
             return Some(through);
         }
         tracing::warn!(
             target: TRACE_TARGET,
             method = "slot_superseded_through_signable",
+            ciphersuite,
             "a foreign key package publication is now too far ahead to outrank; no longer replacing it"
         );
-        self.slot_superseded_through = None;
+        self.slot_superseded_through.remove(&ciphersuite);
         None
     }
 
     /// A publication of this device's own at `created_at` became current:
     /// once it is newer than every foreign one found, none needs replacing.
-    pub(super) fn note_slot_publication(&mut self, created_at: Timestamp) {
+    pub(super) fn note_slot_publication_for(&mut self, ciphersuite: u16, created_at: Timestamp) {
         if self
             .slot_superseded_through
-            .is_some_and(|through| through < created_at)
+            .get(&ciphersuite)
+            .is_some_and(|through| *through < created_at)
         {
-            self.slot_superseded_through = None;
+            self.slot_superseded_through.remove(&ciphersuite);
         }
     }
 
     /// Supersede every publication of this device's own up to `foreign`
     /// and its current one. Returns whether there was one to supersede.
-    fn supersede_slot_publications_through(&mut self, foreign: Timestamp) -> AccountResult<bool> {
+    fn supersede_slot_publications_through_for(
+        &mut self,
+        ciphersuite: u16,
+        foreign: Timestamp,
+    ) -> AccountResult<bool> {
         let current = self
             .session
-            .key_package_lifecycle()?
+            .key_package_lifecycle_for(ciphersuite)?
             .and_then(|lifecycle| lifecycle.authored_event_created_at);
         let through = current.map_or(foreign, |current| current.max(foreign));
-        self.slot_superseded_through = Some(
-            self.slot_superseded_through
-                .map_or(through, |earlier| earlier.max(through)),
-        );
+        let next = self
+            .slot_superseded_through
+            .get(&ciphersuite)
+            .map_or(through, |earlier| (*earlier).max(through));
+        self.slot_superseded_through.insert(ciphersuite, next);
         Ok(current.is_some())
     }
 
@@ -310,9 +393,13 @@ where
     /// accepted, and with it that this device's KeyPackage is to be
     /// replaced: a relay that dropped this device's publication for the
     /// deleted one serves nothing in the slot now.
-    async fn delete_slot_publication(&mut self, event_id: &MessageId) -> AccountResult<bool> {
+    async fn delete_slot_publication_for(
+        &mut self,
+        ciphersuite: u16,
+        event_id: &MessageId,
+    ) -> AccountResult<bool> {
         let mut endpoints = self.routing.key_package_endpoints().to_vec();
-        if let Some(lifecycle) = self.session.key_package_lifecycle()? {
+        if let Some(lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? {
             for target in &lifecycle.publication_targets {
                 if !endpoints.contains(&target.endpoint) {
                     endpoints.push(target.endpoint.clone());
@@ -323,7 +410,7 @@ where
             return Ok(false);
         }
         let now = self.wall_clock.now();
-        let refresh_at = self.make_refresh_due(now)?;
+        let refresh_at = self.make_refresh_due_for(ciphersuite, now)?;
         let deletion = KeyPackageEventDeletion {
             account_id: self.session.self_id().clone(),
             event_id: event_id.clone(),
@@ -337,6 +424,7 @@ where
                     tracing::warn!(
                         target: TRACE_TARGET,
                         method = "delete_slot_publication",
+                        ciphersuite,
                         error_kind = "key_package_event_deletion",
                         externally_exposed = error.externally_exposed,
                         "could not ask the relays to delete a foreign key package publication"
@@ -347,6 +435,7 @@ where
         tracing::info!(
             target: TRACE_TARGET,
             method = "delete_slot_publication",
+            ciphersuite,
             endpoint_count = deletion.endpoints.len(),
             accepted_count = accepted,
             "asked the relays to delete a foreign key package publication"
@@ -356,7 +445,7 @@ where
             && let Some(previous) = refresh_at
         {
             // Nothing was exposed to any relay: the slot holds what it held.
-            self.restore_refresh(now, previous)?;
+            self.restore_refresh_for(ciphersuite, now, previous)?;
         }
         Ok(accepted > 0)
     }
@@ -364,28 +453,35 @@ where
     /// Make this device's KeyPackage refresh due at `now`, durably, so a
     /// restart still refills the slot. Returns the refresh time it replaced,
     /// or `None` when this device has no KeyPackage lifecycle.
-    fn make_refresh_due(&mut self, now: Timestamp) -> AccountResult<Option<Option<Timestamp>>> {
-        let Some(mut lifecycle) = self.session.key_package_lifecycle()? else {
+    fn make_refresh_due_for(
+        &mut self,
+        ciphersuite: u16,
+        now: Timestamp,
+    ) -> AccountResult<Option<Option<Timestamp>>> {
+        let Some(mut lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? else {
             return Ok(None);
         };
         let replaced = lifecycle.refresh_at.replace(now);
-        self.session.put_key_package_lifecycle(&lifecycle)?;
+        self.session
+            .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         Ok(Some(replaced))
     }
 
-    /// Put back the refresh time [`Self::make_refresh_due`] replaced, unless
+    /// Put back the refresh time [`Self::make_refresh_due_for`] replaced, unless
     /// something rescheduled the refresh since.
-    fn restore_refresh(
+    fn restore_refresh_for(
         &mut self,
+        ciphersuite: u16,
         due_at: Timestamp,
         replaced: Option<Timestamp>,
     ) -> AccountResult<()> {
-        let Some(mut lifecycle) = self.session.key_package_lifecycle()? else {
+        let Some(mut lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? else {
             return Ok(());
         };
         if lifecycle.refresh_at == Some(due_at) {
             lifecycle.refresh_at = replaced;
-            self.session.put_key_package_lifecycle(&lifecycle)?;
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         }
         Ok(())
     }

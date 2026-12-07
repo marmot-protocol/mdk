@@ -1311,3 +1311,79 @@ async fn slot_withdrawal_reaches_every_usable_relay_on_its_own() {
             .all(|(_, tags)| *tags == slot_deletion_tags(&account, SLOT))
     );
 }
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_key_package_inventory_tracks_primary_and_secondary_ciphersuite_lifecycles() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    use cgka_traits::MaintenanceStorage as _;
+    use cgka_traits::app_components::{DeviceSlotId, derive_suite_slot};
+
+    const PQ_ID: u16 = 0x0020;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let account = home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        DIRECTORY,
+        MarmotAppConfig::white_noise().with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+    )
+    .with_test_relay_client(relay);
+    super::remember_test_member_inbox(&app, &account.account_id_hex, DIRECTORY);
+
+    let mut client = app.client(&account.label).await.unwrap();
+    client.run_due_maintenance().await.unwrap();
+    drop(client);
+
+    let storage = app.account_storage(&account.label).unwrap();
+    let primary_lifecycle = storage
+        .key_package_lifecycle(DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
+    let secondary_lifecycle = storage.key_package_lifecycle(PQ_ID).unwrap().unwrap();
+    let primary_slot: DeviceSlotId = hex::decode(&primary_lifecycle.stable_slot_id)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let expected_secondary_slot = hex::encode(derive_suite_slot(&primary_slot, PQ_ID));
+    assert_eq!(secondary_lifecycle.stable_slot_id, expected_secondary_slot);
+
+    let owned = app
+        .capture_durably_owned_key_packages_for_test(&account.label)
+        .unwrap();
+    assert_eq!(owned.len(), 2);
+    let records = app
+        .local_key_package_records(&account.label, owned)
+        .unwrap();
+    assert_eq!(records.len(), 2);
+
+    let snapshot = app
+        .local_account_key_package_inventory_snapshot(&account.label)
+        .unwrap();
+    assert_eq!(snapshot.len(), 2);
+    let by_slot: HashMap<String, _> = snapshot
+        .into_iter()
+        .map(|entry| (entry.record.key_package_id.clone(), entry))
+        .collect();
+
+    let primary_entry = &by_slot[&primary_lifecycle.stable_slot_id];
+    assert_eq!(
+        primary_entry.local_state,
+        AccountKeyPackageLocalState::Current
+    );
+    assert_eq!(
+        primary_entry.record.key_package_event_id,
+        hex::encode(primary_lifecycle.authored_event_id.unwrap().as_slice())
+    );
+    let secondary_entry = &by_slot[&expected_secondary_slot];
+    assert_eq!(
+        secondary_entry.local_state,
+        AccountKeyPackageLocalState::Current
+    );
+    assert_eq!(
+        secondary_entry.record.key_package_event_id,
+        hex::encode(secondary_lifecycle.authored_event_id.unwrap().as_slice())
+    );
+}

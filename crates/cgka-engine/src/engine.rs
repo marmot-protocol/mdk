@@ -617,6 +617,7 @@ pub struct EngineBuilder<S: StorageProvider> {
     peeler: Option<Box<dyn TransportPeeler>>,
     ciphersuite: Ciphersuite,
     supported_ciphersuites: Vec<Ciphersuite>,
+    supported_ciphersuite_ids: Vec<u16>,
     max_past_epochs: usize,
     wall_clock: Arc<dyn WallClock>,
     monotonic: Arc<dyn MonotonicClock>,
@@ -644,6 +645,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             peeler: None,
             ciphersuite: DEFAULT_CIPHERSUITE,
             supported_ciphersuites: Vec::new(),
+            supported_ciphersuite_ids: Vec::new(),
             max_past_epochs: crate::wire_format::DEFAULT_MAX_PAST_EPOCHS,
             wall_clock: Arc::new(SystemWallClock),
             monotonic: Arc::new(SystemMonotonicClock::default()),
@@ -734,6 +736,16 @@ impl<S: StorageProvider> EngineBuilder<S> {
         ciphersuites: impl IntoIterator<Item = Ciphersuite>,
     ) -> Self {
         self.supported_ciphersuites = ciphersuites.into_iter().collect();
+        self
+    }
+
+    /// Configure additional/full MLS ciphersuite ids (16-bit IANA values)
+    /// accepted and operated by this engine.
+    pub fn supported_ciphersuite_ids(
+        mut self,
+        ciphersuites: impl IntoIterator<Item = u16>,
+    ) -> Self {
+        self.supported_ciphersuite_ids = ciphersuites.into_iter().collect();
         self
     }
 
@@ -829,6 +841,17 @@ impl<S: StorageProvider> EngineBuilder<S> {
         }
         let mut supported_ciphersuites = Vec::new();
         for suite in self.supported_ciphersuites {
+            if !supported_ciphersuites.contains(&suite) {
+                supported_ciphersuites.push(suite);
+            }
+        }
+        for suite_id in self.supported_ciphersuite_ids {
+            let suite = Ciphersuite::try_from(suite_id).map_err(|_| {
+                EngineError::UnsupportedCiphersuite {
+                    got: suite_id,
+                    required: u16::from(DEFAULT_CIPHERSUITE),
+                }
+            })?;
             if !supported_ciphersuites.contains(&suite) {
                 supported_ciphersuites.push(suite);
             }
@@ -1066,6 +1089,42 @@ impl<S: StorageProvider> Engine<S> {
     /// order.
     pub fn supported_ciphersuites(&self) -> &[Ciphersuite] {
         &self.supported_ciphersuites
+    }
+
+    /// All MLS ciphersuite ids this engine accepts and can operate, in
+    /// configured order.
+    pub fn supported_ciphersuite_ids(&self) -> Vec<u16> {
+        self.supported_ciphersuites
+            .iter()
+            .copied()
+            .map(u16::from)
+            .collect()
+    }
+
+    /// Public MLS leaf signature keys held or remembered across all supported
+    /// ciphersuites/signature schemes (`features/device-group.md`,
+    /// "A KeyPackage the device did not make").
+    pub fn own_signature_keys(&self) -> Result<Vec<Vec<u8>>, EngineError> {
+        let mut keys = std::collections::BTreeSet::new();
+        for key in self.identity.all_signature_keys() {
+            if !key.is_empty() {
+                keys.insert(key);
+            }
+        }
+        if let Some(binding) = self
+            .storage
+            .account_device_signer(self.identity.self_id())?
+        {
+            if !binding.mls_signature_public_key.is_empty() {
+                keys.insert(binding.mls_signature_public_key);
+            }
+            for key in binding.signature_public_keys.into_values() {
+                if !key.is_empty() {
+                    keys.insert(key);
+                }
+            }
+        }
+        Ok(keys.into_iter().collect())
     }
 
     /// Live MLS ciphersuite for `group_id`.

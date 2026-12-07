@@ -86,11 +86,15 @@ use tokio_util::sync::CancellationToken;
 
 use cgka_traits::app_components::{
     DEVICE_ROSTER_COMPONENT_ID, DeviceRosterV1, DeviceSlotId, RejectedSlotReasonV1, RejectedSlotV1,
+    derive_suite_slot,
 };
 use cgka_traits::storage::MaintenanceStorage as _;
-use cgka_traits::{MessageId, Timestamp, TransportEndpoint, TransportFanoutAttemptState};
+use cgka_traits::{
+    DEFAULT_CIPHERSUITE_ID, KeyPackageLifecycleState, MessageId, Timestamp, TransportEndpoint,
+    TransportFanoutAttemptState,
+};
 use marmot_session::{ForeignSlotOutcome, ForeignSlotPublication};
-use nostr_directory::{AccountKeyPackageSlots, Directory, OwnSlotRead};
+use nostr_directory::{AccountKeyPackageSlots, Directory, OwnSlotRead, SlotKeyPackage};
 use storage_sqlite::{ObservedSignIn, SignInAnswer, SignInCheck, SignInRecord, SqliteAppStorage};
 
 use super::device_group::device_slot;
@@ -177,6 +181,8 @@ pub(crate) enum SlotOutcome {
     OwnSlotForeign,
     /// A roster device's slot.
     KnownDevice,
+    /// A derived secondary slot paired with a primary or roster/own slot.
+    PairedSecondary,
     /// A slot the roster or this device rejected.
     Rejected,
     Unrecognized,
@@ -288,7 +294,17 @@ impl SignInNudges {
     }
 }
 
-/// This device's slot, every publication it made that may still be served
+/// One own slot's durable publication state (primary or derived secondary).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnSlotState {
+    slot: String,
+    current: Option<(String, u64)>,
+    events: BTreeSet<String>,
+    targets: Vec<TransportEndpoint>,
+    accepted: Vec<TransportEndpoint>,
+}
+
+/// This device's slot(s), every publication it made that may still be served
 /// there, by event id, the relays its current one went to, and which of
 /// them accepted it. A relay that accepts it while a read is out may have
 /// answered that read before it did, so the read is not judged.
@@ -299,6 +315,7 @@ pub(crate) struct OwnKeyPackages {
     events: BTreeSet<String>,
     targets: Vec<TransportEndpoint>,
     accepted: Vec<TransportEndpoint>,
+    secondary: BTreeMap<u16, OwnSlotState>,
 }
 
 impl AppClient {
@@ -401,11 +418,17 @@ impl AppClient {
             return Ok(None);
         }
         let own = self.own_key_packages()?;
+        let own_secondary_slots = own
+            .secondary
+            .values()
+            .map(|state| state.slot.clone())
+            .collect();
         let read = SlotRead {
             directory: self.app.directory(),
             relay_plane: self.app.inner.relay_plane.clone(),
             account_id_hex: hex::encode(self.runtime.self_id().as_slice()),
             own_slot: own.slot.clone(),
+            own_secondary_slots,
             step: self.lane_step(crate::RuntimePerformanceOperation::SignInSlotRead),
         };
         Ok(Some(SlotReadStart { own, read }))
@@ -447,60 +470,304 @@ impl AppClient {
 
     /// Classify a read of every slot of the account against this device's
     /// own KeyPackages, record each unrecognized one, and act on its own
-    /// slot. See the module docs for what counts.
+    /// slot(s). See the module docs for what counts.
     async fn judge_sign_in_slot_read(
         &mut self,
         own: OwnKeyPackages,
-        read: AccountKeyPackageSlots,
+        mut read: AccountKeyPackageSlots,
     ) -> Result<SignInCheckReport, AppError> {
         let trusted = self.trusted_device_roster()?;
         if !read.reached {
             // A relay whose own read finished still shows the slot empty,
             // though no relay returned any of the account's publications.
             let roster = trusted.as_ref().map(|(_, roster)| roster);
-            self.refill_own_slot(&own, read.own_slot.as_ref(), roster)?;
+            self.refill_own_slots(&own, &read, roster)?;
             return Err(AppError::DeviceGroupRefused("key_packages_unreachable"));
         }
-        let roster = trusted.map(|(_, roster)| roster);
+        for (slot_hex, suites) in &read.observed_slot_ciphersuites {
+            self.observed_account_slot_ciphersuites
+                .entry(slot_hex.clone())
+                .or_default()
+                .extend(suites.iter().copied());
+        }
+        let (device_group_id, roster) = match trusted {
+            Some((group_id, roster)) => (Some(group_id), Some(roster)),
+            None => (None, None),
+        };
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         if let Some(roster) = roster.as_ref() {
             self.record_sign_in_removals(&storage, roster)?;
         }
-        let rejected_here = rejected_slots_here(&storage.sign_ins()?);
+        let existing_sign_ins = storage.sign_ins()?;
+        let rejected_here = rejected_slots_here(&existing_sign_ins);
+        let sign_in_removals = storage.sign_in_removals()?;
+        let own_sig_keys = self.runtime.own_signature_keys()?;
+        let own_slot_bytes = own.slot.as_deref().and_then(roster_slot);
+        let mut roster_leaf_suites: BTreeMap<DeviceSlotId, BTreeSet<u16>> = BTreeMap::new();
+        if let (Some(group_id), Some(roster)) = (device_group_id.as_ref(), roster.as_ref()) {
+            for slot in roster.devices.keys() {
+                if let Ok(suites) = self
+                    .runtime
+                    .sibling_leaf_advertised_ciphersuites(group_id, roster, slot)
+                {
+                    roster_leaf_suites.insert(*slot, suites.into_iter().collect());
+                }
+            }
+        }
 
+        let own_slot_complete = read.own_slot.as_ref().is_none_or(|own| own.complete)
+            && read.own_secondary_slots.values().all(|own| own.complete);
         let mut report = SignInCheckReport {
             slots: BTreeMap::new(),
             complete: read.complete,
-            own_slot_complete: read.own_slot.as_ref().is_none_or(|own| own.complete),
+            own_slot_complete,
             foreign: ForeignSlotOutcome::default(),
             refilling: false,
         };
+
+        let mut unrecognized_primaries: Vec<(DeviceSlotId, SlotKeyPackage)> = Vec::new();
+        let mut non_canonical_unrecognized: Vec<SlotKeyPackage> = Vec::new();
+        let mut remaining_secondaries: Vec<(DeviceSlotId, SlotKeyPackage)> = Vec::new();
+
+        for slot_kp in std::mem::take(&mut read.all_valid_key_packages) {
+            let slot_hex = slot_kp.fetched.key_package_id.as_str();
+            let event_id_hex = slot_kp.fetched.key_package_event_id.as_str();
+            if own.slot.as_deref() == Some(slot_hex) {
+                let outcome = classify(
+                    slot_hex,
+                    event_id_hex,
+                    &own,
+                    roster.as_ref(),
+                    &rejected_here,
+                );
+                report.slots.insert(slot_hex.to_owned(), outcome);
+                continue;
+            }
+            if slot_kp.ciphersuite == DEFAULT_CIPHERSUITE_ID {
+                let outcome = classify(
+                    slot_hex,
+                    event_id_hex,
+                    &own,
+                    roster.as_ref(),
+                    &rejected_here,
+                );
+                if outcome == SlotOutcome::Unrecognized {
+                    if let Some(bytes) = roster_slot(slot_hex) {
+                        unrecognized_primaries.push((bytes, slot_kp));
+                    } else {
+                        non_canonical_unrecognized.push(slot_kp);
+                    }
+                } else if slot_kp.fresh {
+                    report.slots.insert(slot_hex.to_owned(), outcome);
+                }
+                continue;
+            }
+            let cs = slot_kp.ciphersuite;
+            let Some(derived_bytes) = roster_slot(slot_hex) else {
+                let outcome = classify(
+                    slot_hex,
+                    event_id_hex,
+                    &own,
+                    roster.as_ref(),
+                    &rejected_here,
+                );
+                if outcome == SlotOutcome::Unrecognized {
+                    non_canonical_unrecognized.push(slot_kp);
+                } else if slot_kp.fresh {
+                    report.slots.insert(slot_hex.to_owned(), outcome);
+                }
+                continue;
+            };
+            // Condition 1: own derived slot when locally supported or authored by our key.
+            if let Some(own_bytes) = own_slot_bytes
+                && derive_suite_slot(&own_bytes, cs) == derived_bytes
+            {
+                let authored_by_us_sig = own_sig_keys
+                    .iter()
+                    .any(|key| key.as_slice() == slot_kp.leaf_signature_key.as_slice());
+                if own.secondary.contains_key(&cs) || authored_by_us_sig {
+                    let outcome = match own.secondary.get(&cs) {
+                        Some(state) if state.events.contains(event_id_hex) => SlotOutcome::OwnSlot,
+                        Some(_) => SlotOutcome::OwnSlotForeign,
+                        None => SlotOutcome::OwnSlot,
+                    };
+                    report.slots.insert(slot_hex.to_owned(), outcome);
+                    continue;
+                }
+            }
+            // Direct slot check against rejected slots before Condition 2/3.
+            if roster
+                .as_ref()
+                .is_some_and(|r| r.rejected_slots.contains_key(&derived_bytes))
+                || rejected_here.contains(slot_hex)
+            {
+                if slot_kp.fresh {
+                    report
+                        .slots
+                        .insert(slot_hex.to_owned(), SlotOutcome::Rejected);
+                }
+                continue;
+            }
+            // Condition 2: roster device whose current device-group leaf advertises `cs`.
+            if roster.as_ref().is_some_and(|r| {
+                r.devices.keys().any(|slot| {
+                    derive_suite_slot(slot, cs) == derived_bytes
+                        && roster_leaf_suites
+                            .get(slot)
+                            .is_some_and(|suites| suites.contains(&cs))
+                })
+            }) {
+                if slot_kp.fresh {
+                    report
+                        .slots
+                        .insert(slot_hex.to_owned(), SlotOutcome::KnownDevice);
+                }
+                continue;
+            }
+            // Condition 3: rejected slot or remembered removal up to removal timestamp.
+            let is_rejected_or_removed =
+                roster.as_ref().is_some_and(|r| {
+                    r.rejected_slots
+                        .keys()
+                        .any(|slot| derive_suite_slot(slot, cs) == derived_bytes)
+                }) || rejected_here.iter().any(|rejected_hex| {
+                    roster_slot(rejected_hex)
+                        .is_some_and(|slot| derive_suite_slot(&slot, cs) == derived_bytes)
+                }) || sign_in_removals.iter().any(|(removed_hex, removed_at)| {
+                    roster_slot(removed_hex).is_some_and(|slot| {
+                        derive_suite_slot(&slot, cs) == derived_bytes
+                            && slot_kp.fetched.created_at <= *removed_at
+                    })
+                });
+            if is_rejected_or_removed {
+                if slot_kp.fresh {
+                    report
+                        .slots
+                        .insert(slot_hex.to_owned(), SlotOutcome::Rejected);
+                }
+                continue;
+            }
+            remaining_secondaries.push((derived_bytes, slot_kp));
+        }
+
+        struct PrimaryCandidate {
+            bytes: DeviceSlotId,
+            kp: SlotKeyPackage,
+            paired_fresh: bool,
+            paired_max_created_at: u64,
+            paired_fallback_client: Option<String>,
+        }
+        let mut primaries: Vec<PrimaryCandidate> = unrecognized_primaries
+            .into_iter()
+            .map(|(bytes, kp)| PrimaryCandidate {
+                bytes,
+                kp,
+                paired_fresh: false,
+                paired_max_created_at: 0,
+                paired_fallback_client: None,
+            })
+            .collect();
+
+        let known_or_rejected = |slot_hex: &str, bytes: &DeviceSlotId| {
+            own.slot.as_deref() == Some(slot_hex)
+                || own.secondary.values().any(|state| state.slot == slot_hex)
+                || roster.as_ref().is_some_and(|r| {
+                    r.devices.contains_key(bytes) || r.rejected_slots.contains_key(bytes)
+                })
+                || rejected_here.contains(slot_hex)
+        };
+        let active_listed_primaries: Vec<(DeviceSlotId, String)> = existing_sign_ins
+            .iter()
+            .filter(|record| record.answer != SignInAnswer::Rejected)
+            .filter_map(|record| {
+                let bytes = roster_slot(&record.slot_id_hex)?;
+                (!known_or_rejected(&record.slot_id_hex, &bytes))
+                    .then(|| (bytes, record.slot_id_hex.clone()))
+            })
+            .collect();
+
+        let mut effective_present_slots = read.current_slots.clone();
+        let mut effective_returned_slots = read.returned_slots.clone();
         let mut unrecognized = Vec::new();
-        for slot_key_package in read.key_packages {
-            let fetched = slot_key_package.fetched;
-            let slot_hex = fetched.key_package_id;
-            let outcome = classify(
-                &slot_hex,
-                &fetched.key_package_event_id,
-                &own,
-                roster.as_ref(),
-                &rejected_here,
-            );
-            if outcome == SlotOutcome::Unrecognized {
+
+        for (sec_bytes, sec_kp) in remaining_secondaries {
+            let cs = sec_kp.ciphersuite;
+            let sec_slot_hex = sec_kp.fetched.key_package_id.clone();
+            if let Some(primary) = primaries.iter_mut().find(|primary| {
+                primary.bytes != sec_bytes
+                    && derive_suite_slot(&primary.bytes, cs) == sec_bytes
+                    && primary.kp.advertised_ciphersuites.contains(&cs)
+            }) {
+                report
+                    .slots
+                    .insert(sec_slot_hex, SlotOutcome::PairedSecondary);
+                primary.paired_fresh |= sec_kp.fresh;
+                primary.paired_max_created_at =
+                    primary.paired_max_created_at.max(sec_kp.fetched.created_at);
+                if primary.paired_fallback_client.is_none() {
+                    primary.paired_fallback_client = sec_kp.client;
+                }
+                continue;
+            }
+            if let Some((_, listed_primary_hex)) = active_listed_primaries
+                .iter()
+                .find(|(bytes, _)| *bytes != sec_bytes && derive_suite_slot(bytes, cs) == sec_bytes)
+            {
+                report
+                    .slots
+                    .insert(sec_slot_hex, SlotOutcome::PairedSecondary);
+                effective_present_slots.insert(listed_primary_hex.clone());
+                effective_returned_slots.insert(listed_primary_hex.clone());
+                continue;
+            }
+            if sec_kp.fresh {
+                unrecognized.push(ObservedSignIn {
+                    slot_id_hex: sec_slot_hex.clone(),
+                    client: sec_kp.client.unwrap_or_default(),
+                    published_at: sec_kp.fetched.created_at,
+                    key_package_event_id_hex: sec_kp.fetched.key_package_event_id,
+                    key_package_ref_hex: sec_kp.fetched.key_package_ref_hex,
+                });
+                report.slots.insert(sec_slot_hex, SlotOutcome::Unrecognized);
+            }
+        }
+        for primary in primaries {
+            if primary.kp.fresh || primary.paired_fresh {
+                let fetched = primary.kp.fetched;
+                let slot_hex = fetched.key_package_id;
                 unrecognized.push(ObservedSignIn {
                     slot_id_hex: slot_hex.clone(),
-                    client: slot_key_package.client.unwrap_or_default(),
+                    client: primary
+                        .kp
+                        .client
+                        .or(primary.paired_fallback_client)
+                        .unwrap_or_default(),
+                    published_at: fetched.created_at.max(primary.paired_max_created_at),
+                    key_package_event_id_hex: fetched.key_package_event_id,
+                    key_package_ref_hex: fetched.key_package_ref_hex,
+                });
+                report.slots.insert(slot_hex, SlotOutcome::Unrecognized);
+            }
+        }
+        for slot_kp in non_canonical_unrecognized {
+            if slot_kp.fresh {
+                let fetched = slot_kp.fetched;
+                let slot_hex = fetched.key_package_id;
+                unrecognized.push(ObservedSignIn {
+                    slot_id_hex: slot_hex.clone(),
+                    client: slot_kp.client.unwrap_or_default(),
                     published_at: fetched.created_at,
                     key_package_event_id_hex: fetched.key_package_event_id,
                     key_package_ref_hex: fetched.key_package_ref_hex,
                 });
+                report.slots.insert(slot_hex, SlotOutcome::Unrecognized);
             }
-            report.slots.insert(slot_hex, outcome);
         }
+
         if storage.record_sign_in_check(&SignInCheck {
             unrecognized: &unrecognized,
-            present_slots: &read.current_slots,
-            returned_slots: &read.returned_slots,
+            present_slots: &effective_present_slots,
+            returned_slots: &effective_returned_slots,
             complete: read.complete,
             now: unix_now_seconds(),
         })? {
@@ -513,62 +780,113 @@ impl AppClient {
             complete = read.complete,
             "checked the account's key packages for new sign-ins"
         );
-        let mut replaying = false;
-        if let (Some(slot_hex), Some(own_read)) = (own.slot.as_deref(), read.own_slot.as_ref()) {
-            let foreign = foreign_slot_publications(slot_hex, own_read, &own);
+
+        let now = unix_now_seconds();
+        let primary_own_slots =
+            own.slot
+                .as_deref()
+                .zip(read.own_slot.as_ref())
+                .map(|(slot, own_read)| {
+                    (
+                        DEFAULT_CIPHERSUITE_ID,
+                        slot,
+                        own.current.as_ref(),
+                        &own.events,
+                        &own.accepted,
+                        own_read,
+                    )
+                });
+        let secondary_own_slots = own.secondary.iter().filter_map(|(&cs, sec)| {
+            read.own_secondary_slots.get(&sec.slot).map(|own_read| {
+                (
+                    cs,
+                    sec.slot.as_str(),
+                    sec.current.as_ref(),
+                    &sec.events,
+                    &sec.accepted,
+                    own_read,
+                )
+            })
+        });
+        let own_slots: Vec<_> = primary_own_slots
+            .into_iter()
+            .chain(secondary_own_slots)
+            .collect();
+
+        for &(cs, slot_hex, _, events, _, own_read) in &own_slots {
+            let foreign = foreign_slot_publications_for(own_read, events);
             if !foreign.is_empty() {
                 report
                     .slots
                     .insert(slot_hex.to_owned(), SlotOutcome::OwnSlotForeign);
                 // Warn before replacing, so a failed write leaves the
                 // publication for the next check to find.
-                let not_made = key_packages_not_made_here(
-                    slot_hex,
-                    own_read,
-                    &own,
-                    &self.runtime.own_signature_key(),
-                );
+                let not_made = key_packages_not_made_here_for(own_read, events, &own_sig_keys);
                 if !not_made.is_empty()
-                    && storage.record_foreign_own_slot_key_packages(
-                        slot_hex,
-                        &not_made,
-                        unix_now_seconds(),
-                    )?
+                    && storage.record_foreign_own_slot_key_packages(slot_hex, &not_made, now)?
                 {
                     self.compromise_warning_changed = true;
                 }
-                report.foreign = self
+                let outcome = self
                     .runtime
-                    .replace_foreign_slot_publications(&foreign)
+                    .replace_foreign_slot_publications_for(cs, &foreign)
                     .await?;
+                report.foreign.replacing |= outcome.replacing;
+                report.foreign.beyond_skew += outcome.beyond_skew;
+                report.foreign.deleted += outcome.deleted;
             } else if !own_read.current.is_empty() {
                 report
                     .slots
                     .insert(slot_hex.to_owned(), SlotOutcome::OwnSlot);
             }
         }
-        report.refilling = self.refill_own_slot(&own, read.own_slot.as_ref(), roster.as_ref())?;
-        if !report.refilling
-            && let (Some(slot_hex), Some(own_read), Some((current_id, current_at))) = (
-                own.slot.as_deref(),
-                read.own_slot.as_ref(),
-                own.current.as_ref(),
-            )
-            && report.slots.get(slot_hex) == Some(&SlotOutcome::OwnSlot)
-            && self.listed_as_device(slot_hex, roster.as_ref())?
-        {
-            let stale = own_read
-                .current
+        for (derived_slot_hex, publications) in &read.observed_own_derived_slots {
+            let not_made = publications
                 .iter()
-                .filter(|publication| {
-                    own.events.contains(&publication.event_id)
-                        && (*current_at > publication.created_at
-                            || (*current_at == publication.created_at
-                                && current_id < &publication.event_id))
+                .filter_map(|publication| publication.key_package.as_ref())
+                .filter(|key_package| {
+                    !own_sig_keys
+                        .iter()
+                        .any(|key| key.as_slice() == key_package.leaf_signature_key.as_slice())
                 })
-                .flat_map(|publication| &publication.complete_endpoints);
-            let targets = matching_publication_targets(&own.accepted, stale);
-            replaying = self.runtime.replay_key_package_to_stale_relays(&targets)?;
+                .map(|key_package| key_package.key_package_ref_hex.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if !not_made.is_empty()
+                && storage.record_foreign_own_slot_key_packages(derived_slot_hex, &not_made, now)?
+            {
+                self.compromise_warning_changed = true;
+            }
+        }
+
+        let refilled_suites = self.refill_own_slots(&own, &read, roster.as_ref())?;
+        report.refilling = !refilled_suites.is_empty();
+        let mut replaying = false;
+        if let Some(primary_slot_hex) = own.slot.as_deref()
+            && self.listed_as_device(primary_slot_hex, roster.as_ref())?
+        {
+            for (cs, slot_hex, current, events, accepted, own_read) in own_slots {
+                if !refilled_suites.contains(&cs)
+                    && let Some((current_id, current_at)) = current
+                    && report.slots.get(slot_hex) == Some(&SlotOutcome::OwnSlot)
+                {
+                    let stale = own_read
+                        .current
+                        .iter()
+                        .filter(|publication| {
+                            events.contains(&publication.event_id)
+                                && (*current_at > publication.created_at
+                                    || (*current_at == publication.created_at
+                                        && current_id < &publication.event_id))
+                        })
+                        .flat_map(|publication| &publication.complete_endpoints);
+                    let targets = matching_publication_targets(accepted, stale);
+                    replaying |= self
+                        .runtime
+                        .replay_key_package_to_stale_relays_for(cs, &targets)?;
+                }
+            }
         }
         if report.foreign.replacing || report.refilling || replaying {
             self.key_package_lifecycle_changed = true;
@@ -576,24 +894,42 @@ impl AppClient {
         Ok(report)
     }
 
-    /// Publish a new KeyPackage into this device's slot when a relay that
-    /// accepted its current publication, read to its end, serves nothing
-    /// there, while its device group lists it. See the module docs.
-    fn refill_own_slot(
+    /// Publish a new KeyPackage into each active own slot (primary and
+    /// derived secondary) when a relay that accepted its current publication,
+    /// read to its end, serves nothing there, while the device group lists
+    /// this device's primary slot. See the module docs.
+    fn refill_own_slots(
         &mut self,
         own: &OwnKeyPackages,
-        own_read: Option<&OwnSlotRead>,
+        read: &AccountKeyPackageSlots,
         roster: Option<&DeviceRosterV1>,
-    ) -> Result<bool, AppError> {
-        let (Some(slot_hex), Some(own_read)) = (own.slot.as_deref(), own_read) else {
-            return Ok(false);
+    ) -> Result<BTreeSet<u16>, AppError> {
+        let Some(primary_slot_hex) = own.slot.as_deref() else {
+            return Ok(BTreeSet::new());
         };
-        if !self.listed_as_device(slot_hex, roster)? {
-            return Ok(false);
+        if !self.listed_as_device(primary_slot_hex, roster)? {
+            return Ok(BTreeSet::new());
         }
-        Ok(self
-            .runtime
-            .refill_emptied_slot(&matching_publication_targets(&own.targets, &own_read.empty))?)
+        let mut refilled = BTreeSet::new();
+        if let Some(own_read) = read.own_slot.as_ref()
+            && self.runtime.refill_emptied_slot_for(
+                DEFAULT_CIPHERSUITE_ID,
+                &matching_publication_targets(&own.targets, &own_read.empty),
+            )?
+        {
+            refilled.insert(DEFAULT_CIPHERSUITE_ID);
+        }
+        for (&cs, sec) in &own.secondary {
+            if let Some(own_read) = read.own_secondary_slots.get(&sec.slot)
+                && self.runtime.refill_emptied_slot_for(
+                    cs,
+                    &matching_publication_targets(&sec.targets, &own_read.empty),
+                )?
+            {
+                refilled.insert(cs);
+            }
+        }
+        Ok(refilled)
     }
 
     /// Whether this device's device group lets it refill its slot: always
@@ -708,12 +1044,93 @@ impl AppClient {
         if !self.app.device_groups_enabled() {
             return Ok(Vec::new());
         }
-        let own_slot = self.own_key_packages()?.slot;
+        let own = self.own_key_packages()?;
+        let own_slot = own.slot.clone();
         let trusted = self.trusted_device_roster()?;
         let roster = trusted.as_ref().map(|(_, roster)| roster);
         let exceptions = self.old_move_sibling_exceptions()?;
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let records = storage.sign_ins()?;
+        let rejected_here = rejected_slots_here(&records);
+        let supported_secondary = self.runtime.secondary_ciphersuite_ids();
+        let mut suppressed_secondary = BTreeSet::new();
+        for state in own.secondary.values() {
+            suppressed_secondary.insert(state.slot.clone());
+        }
+        let mut roster_rejected_bases = BTreeSet::new();
+        if let Some((group_id, roster)) = trusted.as_ref() {
+            for slot in roster.devices.keys() {
+                if let Ok(suites) = self
+                    .runtime
+                    .sibling_leaf_advertised_ciphersuites(group_id, roster, slot)
+                {
+                    for cs in suites {
+                        if cs != DEFAULT_CIPHERSUITE_ID {
+                            suppressed_secondary.insert(hex::encode(derive_suite_slot(slot, cs)));
+                        }
+                    }
+                }
+            }
+            roster_rejected_bases.extend(roster.rejected_slots.keys().copied());
+        }
+        let mut local_rejected_bases = BTreeSet::new();
+        for rejected_hex in &rejected_here {
+            if let Some(slot) = roster_slot(rejected_hex) {
+                local_rejected_bases.insert(slot);
+            }
+        }
+        let listed_primary_bases: Vec<(DeviceSlotId, String)> = records
+            .iter()
+            .filter(|record| {
+                record.answer != SignInAnswer::Rejected && !exceptions.contains(&record.slot_id_hex)
+            })
+            .filter_map(|record| {
+                let bytes = roster_slot(&record.slot_id_hex)?;
+                if own_slot.as_deref() == Some(record.slot_id_hex.as_str())
+                    || roster.is_some_and(|r| {
+                        r.devices.contains_key(&bytes) || r.rejected_slots.contains_key(&bytes)
+                    })
+                    || rejected_here.contains(&record.slot_id_hex)
+                {
+                    return None;
+                }
+                Some((bytes, record.slot_id_hex.clone()))
+            })
+            .collect();
+        let known_observed_suites: BTreeSet<u16> = supported_secondary
+            .iter()
+            .copied()
+            .chain(
+                self.observed_account_slot_ciphersuites
+                    .values()
+                    .flatten()
+                    .copied()
+                    .filter(|cs| *cs != DEFAULT_CIPHERSUITE_ID),
+            )
+            .collect();
+        let is_suppressed_secondary = |record: &SignInRecord| {
+            if suppressed_secondary.contains(&record.slot_id_hex) {
+                return true;
+            }
+            let Some(derived) = roster_slot(&record.slot_id_hex) else {
+                return false;
+            };
+            for &cs in &known_observed_suites {
+                if roster_rejected_bases
+                    .iter()
+                    .chain(local_rejected_bases.iter())
+                    .any(|base| derive_suite_slot(base, cs) == derived)
+                {
+                    return true;
+                }
+                if listed_primary_bases.iter().any(|(base, base_hex)| {
+                    base_hex != &record.slot_id_hex && derive_suite_slot(base, cs) == derived
+                }) {
+                    return true;
+                }
+            }
+            false
+        };
         let prior = trusted
             .as_ref()
             .map_or_else(BTreeSet::new, |(group, roster)| {
@@ -722,7 +1139,7 @@ impl AppClient {
         Ok(records
             .into_iter()
             .filter_map(|record| {
-                if exceptions.contains(&record.slot_id_hex) {
+                if exceptions.contains(&record.slot_id_hex) || is_suppressed_secondary(&record) {
                     return None;
                 }
                 let state = listed_state(&record, roster, own_slot.as_deref())?;
@@ -1080,52 +1497,87 @@ impl AppClient {
     }
 
     fn own_key_packages(&self) -> Result<OwnKeyPackages, AppError> {
-        let Some(lifecycle) = self
+        let lifecycles = self
             .app
             .account_storage(&self.state.label)?
-            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
-        else {
+            .list_key_package_lifecycles()?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let Some(primary_lifecycle) = lifecycles.get(&DEFAULT_CIPHERSUITE_ID).cloned() else {
             return Ok(OwnKeyPackages::default());
         };
-        let events = lifecycle
-            .authored_event_id
-            .iter()
-            .chain(
-                lifecycle
-                    .pending_replacement
-                    .iter()
-                    .filter_map(|pending| pending.signed_event.as_ref())
-                    .map(|artifact| &artifact.id),
-            )
-            .chain(
-                lifecycle
-                    .retained_private_material
-                    .iter()
-                    .filter_map(|material| material.authored_event_id.as_ref()),
-            )
-            .map(|event_id| hex::encode(event_id.as_slice()))
-            .collect();
+        let primary_state = own_slot_state_from_lifecycle(primary_lifecycle);
+        let primary_slot = (!primary_state.slot.is_empty()).then(|| primary_state.slot.clone());
+        let primary_slot_bytes = primary_slot.as_deref().and_then(roster_slot);
+        let mut secondary = BTreeMap::new();
+        if let Some(primary_bytes) = primary_slot_bytes {
+            for ciphersuite in self.runtime.secondary_ciphersuite_ids() {
+                let derived_hex = hex::encode(derive_suite_slot(&primary_bytes, ciphersuite));
+                let state = match lifecycles.get(&ciphersuite).cloned() {
+                    Some(mut lifecycle) => {
+                        if lifecycle.stable_slot_id.is_empty() {
+                            lifecycle.stable_slot_id = derived_hex;
+                        }
+                        own_slot_state_from_lifecycle(lifecycle)
+                    }
+                    None => OwnSlotState {
+                        slot: derived_hex,
+                        ..Default::default()
+                    },
+                };
+                secondary.insert(ciphersuite, state);
+            }
+        }
         Ok(OwnKeyPackages {
             // A Welcome join before this device's first publication records
             // its slot empty: there is no slot of its own to read yet.
-            slot: Some(lifecycle.stable_slot_id).filter(|slot| !slot.is_empty()),
-            current: lifecycle
-                .authored_event_id
-                .zip(lifecycle.authored_event_created_at)
-                .map(|(id, created_at)| (hex::encode(id.as_slice()), created_at.0)),
-            events,
-            accepted: lifecycle
-                .publication_targets
-                .iter()
-                .filter(|target| target.state == TransportFanoutAttemptState::Accepted)
-                .map(|target| target.endpoint.clone())
-                .collect(),
-            targets: lifecycle
-                .publication_targets
-                .into_iter()
-                .map(|target| target.endpoint)
-                .collect(),
+            slot: primary_slot,
+            current: primary_state.current,
+            events: primary_state.events,
+            targets: primary_state.targets,
+            accepted: primary_state.accepted,
+            secondary,
         })
+    }
+}
+
+fn own_slot_state_from_lifecycle(lifecycle: KeyPackageLifecycleState) -> OwnSlotState {
+    let events = lifecycle
+        .authored_event_id
+        .iter()
+        .chain(
+            lifecycle
+                .pending_replacement
+                .iter()
+                .filter_map(|pending| pending.signed_event.as_ref())
+                .map(|artifact| &artifact.id),
+        )
+        .chain(
+            lifecycle
+                .retained_private_material
+                .iter()
+                .filter_map(|material| material.authored_event_id.as_ref()),
+        )
+        .map(|event_id| hex::encode(event_id.as_slice()))
+        .collect();
+    OwnSlotState {
+        slot: lifecycle.stable_slot_id,
+        current: lifecycle
+            .authored_event_id
+            .zip(lifecycle.authored_event_created_at)
+            .map(|(id, created_at)| (hex::encode(id.as_slice()), created_at.0)),
+        events,
+        accepted: lifecycle
+            .publication_targets
+            .iter()
+            .filter(|target| target.state == TransportFanoutAttemptState::Accepted)
+            .map(|target| target.endpoint.clone())
+            .collect(),
+        targets: lifecycle
+            .publication_targets
+            .into_iter()
+            .map(|target| target.endpoint)
+            .collect(),
     }
 }
 
@@ -1198,20 +1650,15 @@ fn classify(
     }
 }
 
-/// The current publications in this device's slot, `slot_hex`, that
-/// [`classify`] finds foreign. One whose event id is not hex is skipped: no
-/// relay can serve it.
-fn foreign_slot_publications(
-    slot_hex: &str,
+/// The current publications in this device's slot whose event id was not
+/// authored by this device.
+fn foreign_slot_publications_for(
     read: &OwnSlotRead,
-    own: &OwnKeyPackages,
+    authored_events: &BTreeSet<String>,
 ) -> Vec<ForeignSlotPublication> {
     read.current
         .iter()
-        .filter(|publication| {
-            classify(slot_hex, &publication.event_id, own, None, &BTreeSet::new())
-                == SlotOutcome::OwnSlotForeign
-        })
+        .filter(|publication| !authored_events.contains(&publication.event_id))
         .filter_map(|publication| {
             Some(ForeignSlotPublication {
                 event_id: MessageId::new(hex::decode(&publication.event_id).ok()?),
@@ -1222,25 +1669,22 @@ fn foreign_slot_publications(
 }
 
 /// The `KeyPackageRef` of each valid KeyPackage of the account in a foreign
-/// publication in this device's slot, `slot_hex`, that this device did not
-/// make: its LeafNode's signature key is not this device's, which never
-/// changes. A copy of a KeyPackage this device made, from before a backup
-/// it was restored from or before its device group, is its own; so is an
-/// invalid publication, which holds no KeyPackage at all.
-fn key_packages_not_made_here(
-    slot_hex: &str,
+/// publication in one of this device's own slots whose LeafNode signature key
+/// is not among `own_signature_keys`.
+fn key_packages_not_made_here_for(
     read: &OwnSlotRead,
-    own: &OwnKeyPackages,
-    own_signature_key: &[u8],
+    authored_events: &BTreeSet<String>,
+    own_signature_keys: &[Vec<u8>],
 ) -> Vec<String> {
     read.current
         .iter()
-        .filter(|publication| {
-            classify(slot_hex, &publication.event_id, own, None, &BTreeSet::new())
-                == SlotOutcome::OwnSlotForeign
-        })
+        .filter(|publication| !authored_events.contains(&publication.event_id))
         .filter_map(|publication| publication.key_package.as_ref())
-        .filter(|key_package| key_package.leaf_signature_key != own_signature_key)
+        .filter(|key_package| {
+            !own_signature_keys
+                .iter()
+                .any(|key| key.as_slice() == key_package.leaf_signature_key.as_slice())
+        })
         .map(|key_package| key_package.key_package_ref_hex.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -1433,25 +1877,28 @@ struct SlotRead {
     relay_plane: MarmotRelayPlane,
     account_id_hex: String,
     own_slot: Option<String>,
+    own_secondary_slots: Vec<String>,
     step: LaneStep,
 }
 
 impl SlotRead {
     /// Read every slot. With `cancel`, the read stops between stages and
-    /// returns `None`; see [`crate::read_account_key_package_slots`].
+    /// returns `None`; see [`crate::read_account_key_package_slots_with_secondary`].
     async fn run(self, cancel: Option<CancellationToken>) -> Option<SlotReadResult> {
         let SlotRead {
             directory,
             relay_plane,
             account_id_hex,
             own_slot,
+            own_secondary_slots,
             step,
         } = self;
-        let read = crate::read_account_key_package_slots(
+        let read = crate::read_account_key_package_slots_with_secondary(
             &directory,
             &relay_plane,
             &account_id_hex,
             own_slot.as_deref(),
+            &own_secondary_slots,
             cancel.as_ref(),
         )
         .await?;

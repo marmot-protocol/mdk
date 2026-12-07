@@ -237,6 +237,10 @@ pub struct MarmotAppConfig {
     /// decision, not protocol behaviour, and it is only consulted when the
     /// searcher has no graph of their own.
     pub directory_search_fallback_seeds: Vec<String>,
+    /// MLS ciphersuite ids configured for KeyPackage publication and leaf
+    /// capability advertisement (`0x0001` primary plus any derived secondary
+    /// suites). Empty defaults the session runtime to `[0x0001]`.
+    pub supported_ciphersuites: Vec<u16>,
 }
 
 /// Compiled or app-level default collector URLs for product analytics and
@@ -287,6 +291,7 @@ impl Default for MarmotAppConfig {
             dev_fail_pending_session_event_drain: false,
             dev_fail_published_app_message_acknowledgement: false,
             directory_search_fallback_seeds: Vec::new(),
+            supported_ciphersuites: Vec::new(),
         }
     }
 }
@@ -315,6 +320,12 @@ impl MarmotAppConfig {
 
     pub fn with_key_package_client_name(mut self, name: Option<String>) -> Self {
         self.key_package_client_name = name;
+        self
+    }
+
+    /// Configure supported MLS ciphersuite ids (16-bit IANA values).
+    pub fn with_supported_ciphersuites(mut self, suites: impl IntoIterator<Item = u16>) -> Self {
+        self.supported_ciphersuites = suites.into_iter().collect();
         self
     }
 

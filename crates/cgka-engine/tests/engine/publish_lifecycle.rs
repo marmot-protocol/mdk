@@ -2379,6 +2379,10 @@ impl MaintenanceStorage for FaultStorage {
         self.inner.key_package_lifecycle(ciphersuite)
     }
 
+    fn list_key_package_lifecycles(&self) -> StorageResult<Vec<(u16, KeyPackageLifecycleState)>> {
+        self.inner.list_key_package_lifecycles()
+    }
+
     fn put_key_package_lifecycle(
         &self,
         ciphersuite: u16,

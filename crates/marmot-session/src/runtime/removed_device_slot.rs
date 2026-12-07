@@ -13,7 +13,7 @@
 //! device again and deletes the slot again. The deletion is cleanup, not
 //! revocation: a relay may keep serving the KeyPackage until it expires.
 
-use cgka_traits::app_components::{DeviceSlotId, RejectedSlotReasonV1};
+use cgka_traits::app_components::{DeviceSlotId, RejectedSlotReasonV1, derive_suite_slot};
 use cgka_traits::{EpochState, GroupId, Timestamp, TransportAdapter};
 
 use super::{AccountDeviceRuntime, KEY_PACKAGE_MAX_FUTURE_SKEW_SECS, TRACE_TARGET};
@@ -27,24 +27,30 @@ where
     R: TransportRoutingPolicy,
     K: KeyPackagePublisher,
 {
-    /// Ask the relays to stop serving the KeyPackage slot of `slot`, a
+    /// Ask the relays to stop serving the KeyPackage slots of `slot`, a
     /// device removed from `group_id`, the device group this device tags
-    /// from. The request names that slot and nothing else. It is stamped as
-    /// far ahead of now as a publisher may stamp a KeyPackage, so it covers
-    /// every publication in the slot an inviter would accept now, from a
-    /// device whose clock runs ahead included.
-    ///
-    /// The caller holds the decision that removed `slot`: this checks only
-    /// that the device group agrees. `None` sends nothing: `group_id` is not
-    /// the device group this device tags from, its merged roster cannot be
-    /// read, lists `slot` as a device or records it as `not_me`, the slot is
-    /// this device's own, or the group is not settled (not stable, or with
-    /// convergence input pending). Otherwise returns how many endpoints
-    /// accepted it; none accepting is an error, and the caller asks again.
+    /// from. Deletes `slot` (`d_primary`) and every derived secondary slot for
+    /// locally supported secondary ciphersuites; callers that also observed
+    /// additional derived slots should call
+    /// [`Self::withdraw_removed_device_slot_with_secondary_slots`].
     pub async fn withdraw_removed_device_slot(
         &mut self,
         group_id: &GroupId,
         slot: &DeviceSlotId,
+    ) -> AccountResult<Option<usize>> {
+        self.withdraw_removed_device_slot_with_secondary_slots(group_id, slot, &[])
+            .await
+    }
+
+    /// Withdraw `slot`'s primary KeyPackage slot, its derived slots for every
+    /// locally supported secondary ciphersuite, and any additional observed
+    /// `extra_secondary_slots`. Fails if any endpoint withdrawal receives zero
+    /// relay acceptances so the caller retries until every slot is withdrawn.
+    pub async fn withdraw_removed_device_slot_with_secondary_slots(
+        &mut self,
+        group_id: &GroupId,
+        slot: &DeviceSlotId,
+        extra_secondary_slots: &[String],
     ) -> AccountResult<Option<usize>> {
         if self.device_tag_group.as_ref() != Some(group_id)
             || self.own_device_slot()?.as_ref() == Some(slot)
@@ -73,46 +79,71 @@ where
             )
             .into());
         }
-        let withdrawal = KeyPackageSlotWithdrawal {
-            account_id: self.session.self_id().clone(),
-            slot_id: hex::encode(slot),
-            created_at: Timestamp(
-                self.wall_clock
-                    .now()
-                    .0
-                    .saturating_add(KEY_PACKAGE_MAX_FUTURE_SKEW_SECS),
-            ),
-            endpoints,
-        };
-        let endpoint_count = withdrawal.endpoints.len();
-        match self
-            .key_packages
-            .withdraw_key_package_slot(&withdrawal)
-            .await
-        {
-            Ok(receipt) if !receipt.accepted.is_empty() => {
-                tracing::info!(
-                    target: TRACE_TARGET,
-                    method = "withdraw_removed_device_slot",
-                    endpoint_count,
-                    accepted_count = receipt.accepted.len(),
-                    "withdrew a removed device's key package slot"
-                );
-                Ok(Some(receipt.accepted.len()))
+        let mut slot_ids = vec![hex::encode(slot)];
+        for ciphersuite in self.session.secondary_ciphersuite_ids() {
+            let derived = hex::encode(derive_suite_slot(slot, ciphersuite));
+            if !slot_ids.contains(&derived) {
+                slot_ids.push(derived);
             }
-            Ok(_) => {
-                tracing::warn!(
-                    target: TRACE_TARGET,
-                    method = "withdraw_removed_device_slot",
-                    endpoint_count,
-                    "no endpoint accepted a removed device's slot withdrawal"
-                );
-                Err(KeyPackagePublishError::unexposed(
-                    "no KeyPackage relay accepted the slot withdrawal",
-                )
-                .into())
-            }
-            Err(error) => Err(error.into()),
         }
+        for extra in extra_secondary_slots {
+            if !extra.is_empty() && !slot_ids.contains(extra) {
+                slot_ids.push(extra.clone());
+            }
+        }
+        let created_at = Timestamp(
+            self.wall_clock
+                .now()
+                .0
+                .saturating_add(KEY_PACKAGE_MAX_FUTURE_SKEW_SECS),
+        );
+        let endpoint_count = endpoints.len();
+        let mut total_accepted = 0usize;
+        let mut first_error = None;
+        for slot_id in slot_ids {
+            let withdrawal = KeyPackageSlotWithdrawal {
+                account_id: self.session.self_id().clone(),
+                slot_id,
+                created_at,
+                endpoints: endpoints.clone(),
+            };
+            match self
+                .key_packages
+                .withdraw_key_package_slot(&withdrawal)
+                .await
+            {
+                Ok(receipt) if !receipt.accepted.is_empty() => {
+                    total_accepted += receipt.accepted.len();
+                }
+                Ok(_) => {
+                    first_error.get_or_insert_with(|| {
+                        KeyPackagePublishError::unexposed(
+                            "no KeyPackage relay accepted the slot withdrawal",
+                        )
+                        .into()
+                    });
+                }
+                Err(error) => {
+                    first_error.get_or_insert_with(|| error.into());
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "withdraw_removed_device_slot",
+                endpoint_count,
+                "a removed device's slot withdrawal was not accepted by any endpoint"
+            );
+            return Err(error);
+        }
+        tracing::info!(
+            target: TRACE_TARGET,
+            method = "withdraw_removed_device_slot",
+            endpoint_count,
+            accepted_count = total_accepted,
+            "withdrew a removed device's key package slots"
+        );
+        Ok(Some(total_accepted))
     }
 }

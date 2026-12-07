@@ -62,9 +62,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, DeviceRosterOperationV1,
-    DeviceRosterV1, DeviceSlotId, RejectedSlotReasonV1, RejectedSlotV1,
+    DeviceRosterV1, DeviceSlotId, RejectedSlotReasonV1, RejectedSlotV1, derive_suite_slot,
 };
 use cgka_traits::engine::SendIntent;
 use cgka_traits::storage::{ROSTER_TAG_KEY_RETENTION_SECS, RosterTagKey, RosterTagKeyStorage as _};
@@ -297,12 +298,18 @@ impl AppClient {
         // account's device, so it is left alone.
         let record = roster.rejected_slots.get(&slot);
         let not_me = record.is_some_and(|record| record.reason == RejectedSlotReasonV1::NotMe);
+        let extra_secondary_slots =
+            self.observed_derived_secondary_slots_for(group_id, roster, &slot);
         let withdrawn = async {
             if !not_me
                 && removal.slot_withdrawn_at.is_none()
                 && self
                     .runtime
-                    .withdraw_removed_device_slot(group_id, &slot)
+                    .withdraw_removed_device_slot_with_secondary_slots(
+                        group_id,
+                        &slot,
+                        &extra_secondary_slots,
+                    )
                     .await?
                     .is_some()
             {
@@ -321,6 +328,56 @@ impl AppClient {
             Ok(())
         };
         withdrawn.and(recorded)
+    }
+
+    /// Collect any derived secondary slot ids observed or advertised for removed
+    /// `slot` (from the device-group leaf, in-memory sign-in observations, or
+    /// the persisted directory KeyPackage journal across restarts).
+    fn observed_derived_secondary_slots_for(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+    ) -> Vec<String> {
+        let mut derived_slots = BTreeSet::new();
+        if let Ok(suites) = self
+            .runtime
+            .sibling_leaf_advertised_ciphersuites(group_id, roster, slot)
+        {
+            for cs in suites {
+                if cs != DEFAULT_CIPHERSUITE_ID {
+                    derived_slots.insert(hex::encode(derive_suite_slot(slot, cs)));
+                }
+            }
+        }
+        let mut candidate_suites: BTreeSet<u16> = (0x0002_u16..=0x000B_u16)
+            .chain([0x0020_u16, 0x0021, 0x0022])
+            .chain(self.runtime.secondary_ciphersuite_ids())
+            .collect();
+        for (slot_hex, suites) in &self.observed_account_slot_ciphersuites {
+            for &cs in suites {
+                if cs != DEFAULT_CIPHERSUITE_ID {
+                    candidate_suites.insert(cs);
+                    if hex::encode(derive_suite_slot(slot, cs)) == *slot_hex {
+                        derived_slots.insert(slot_hex.clone());
+                    }
+                }
+            }
+        }
+        let account_id_hex = hex::encode(self.runtime.self_id().as_slice());
+        if let Ok(journal_slots) = self
+            .app
+            .directory()
+            .observed_account_slot_ids(&account_id_hex)
+        {
+            for cs in candidate_suites {
+                let candidate = hex::encode(derive_suite_slot(slot, cs));
+                if journal_slots.contains(&candidate) {
+                    derived_slots.insert(candidate);
+                }
+            }
+        }
+        derived_slots.into_iter().collect()
     }
 
     /// A failed link's undo can take the entry of a device the user decided

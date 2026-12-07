@@ -1551,6 +1551,13 @@ pub trait MaintenanceStorage {
         &self,
         ciphersuite: u16,
     ) -> StorageResult<Option<KeyPackageLifecycleState>>;
+    /// List every stored KeyPackage lifecycle row, keyed by ciphersuite id.
+    fn list_key_package_lifecycles(&self) -> StorageResult<Vec<(u16, KeyPackageLifecycleState)>> {
+        Ok(self
+            .key_package_lifecycle(crate::DEFAULT_CIPHERSUITE_ID)?
+            .map(|state| vec![(crate::DEFAULT_CIPHERSUITE_ID, state)])
+            .unwrap_or_default())
+    }
     fn put_key_package_lifecycle(
         &self,
         ciphersuite: u16,

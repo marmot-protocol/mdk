@@ -498,3 +498,74 @@ where
 {
     runtime.key_package_maintenance_status().unwrap()
 }
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test]
+async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondary_slot() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+
+    const PQ_ID: u16 = 0x0020;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("kp primary deletion cascades secondary").unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+    let publisher = DeletingKeyPackages::default();
+    let session = AccountDeviceSession::open(
+        mock_session_config(dir.path().join("alice.sqlite"), &key, b"alice", Arc::new(MockSealer))
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+    )
+    .unwrap();
+    let mut runtime = slot_runtime(session, publisher.clone(), &wall, 0, &[KEY_ENDPOINT]);
+
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(publisher.publications.publications().len(), 2);
+    let primary_before = runtime
+        .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
+    let secondary_before = runtime
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap();
+
+    // Advance past the 1-day refill floor; only the primary slot is observed empty.
+    wall.set(now + DAY + 10);
+    assert!(
+        runtime
+            .refill_emptied_slot_for(DEFAULT_CIPHERSUITE_ID, &[TransportEndpoint(KEY_ENDPOINT.into())])
+            .unwrap()
+    );
+    let secondary_flagged = runtime
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        secondary_flagged.slot_withdrawn_at,
+        Some(Timestamp(now + DAY + 10))
+    );
+    assert_eq!(
+        secondary_flagged.refresh_at,
+        Some(Timestamp(now + DAY + 10))
+    );
+
+    runtime.run_due_maintenance().await.unwrap();
+    let primary_after = runtime
+        .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
+    let secondary_after = runtime
+        .key_package_maintenance_status_for(PQ_ID)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        primary_after.current_key_package_ref,
+        primary_before.current_key_package_ref
+    );
+    assert_ne!(
+        secondary_after.current_key_package_ref,
+        secondary_before.current_key_package_ref
+    );
+    assert!(secondary_after.authored_event_created_at.unwrap().0 > now + DAY + 10);
+    assert_eq!(publisher.publications.publications().len(), 4);
+}

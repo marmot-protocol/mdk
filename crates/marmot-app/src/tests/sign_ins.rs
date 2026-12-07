@@ -2372,3 +2372,472 @@ async fn maintenance_wakes_the_key_package_catch_up_only_when_its_answer_changes
         "the replacement changed what the catch-up reads"
     );
 }
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+mod pq_sign_ins {
+    use super::*;
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    use cgka_traits::app_components::{DeviceSlotId, derive_suite_slot};
+    use openmls::prelude::Ciphersuite;
+
+    const DEFAULT_CIPHERSUITE: Ciphersuite =
+        Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    const PQ_ID: u16 = 0x0020;
+    const PQ_SUITE: Ciphersuite =
+        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+    fn sign_in_app_with_suites(
+        dir: &tempfile::TempDir,
+        relay: Arc<ScriptedPushRelayClient>,
+        suites: &[u16],
+    ) -> MarmotApp {
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0)
+                .with_device_groups(true)
+                .with_supported_ciphersuites(suites.iter().copied()),
+        )
+        .with_test_relay_client(relay)
+    }
+
+    fn publish_custom_key_package(
+        account: &Account,
+        suite: Ciphersuite,
+        advertised_ciphersuites: &[Ciphersuite],
+        slot_hex: &str,
+        created_at: u64,
+    ) -> String {
+        use cgka_engine::account_identity_proof::{
+            AccountIdentityProofRequest, AccountIdentityProofSigner,
+            account_identity_proof_component,
+        };
+        use cgka_traits::app_components::{
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
+            SAFE_AAD_COMPONENT_ID, default_group_components, encode_components_list,
+        };
+        use cgka_traits::group::ProtocolProfile;
+        use cgka_traits::types::MemberId;
+        use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
+        use openmls::prelude::{
+            BasicCredential, Capabilities, CredentialType, CredentialWithKey, ExtensionType,
+            Extensions, KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider as _,
+            ProposalType,
+        };
+        use openmls_basic_credential::SignatureKeyPair;
+        use openmls_rust_crypto::OpenMlsRustCrypto;
+        use tls_codec::Serialize as _;
+        use transport_nostr_adapter::NostrKeyPackagePublication;
+
+        struct AccountSigner(Keys);
+        impl AccountIdentityProofSigner for AccountSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                Ok(request
+                    .proof_event()?
+                    .finalize(&self.0)
+                    .map_err(|e| e.to_string())?
+                    .sig
+                    .to_bytes())
+            }
+        }
+
+        let account_bytes = hex::decode(&account.alice_id).unwrap();
+        let crypto = OpenMlsRustCrypto::default();
+        let kp_signer =
+            SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
+        let proof = account_identity_proof_component(
+            &account_bytes,
+            kp_signer.public(),
+            suite,
+            suite.signature_algorithm(),
+            created_at,
+            &AccountSigner(account.keys.clone()),
+        )
+        .unwrap();
+
+        let mut advertised: BTreeSet<u16> = default_group_components().into_iter().collect();
+        advertised.insert(APP_COMPONENTS_COMPONENT_ID);
+        advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        let mut dict = AppDataDictionary::new();
+        dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&advertised),
+        );
+        dict.insert(
+            SAFE_AAD_COMPONENT_ID,
+            encode_components_list(&BTreeSet::new()),
+        );
+        dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
+        let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(dict),
+        )])
+        .unwrap();
+
+        let caps = Capabilities::new(
+            None,
+            Some(advertised_ciphersuites),
+            Some(&[ExtensionType::AppDataDictionary, ExtensionType::LastResort]),
+            Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
+            Some(&[CredentialType::Basic]),
+        );
+        let bundle = MlsKeyPackage::builder()
+            .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
+            .leaf_node_capabilities(caps)
+            .leaf_node_extensions(leaf_extensions)
+            .mark_as_last_resort()
+            .build(
+                suite,
+                &crypto,
+                &kp_signer.signer(crypto.crypto()),
+                CredentialWithKey {
+                    credential: BasicCredential::new(account_bytes.clone()).into(),
+                    signature_key: kp_signer.public().into(),
+                },
+            )
+            .unwrap();
+        let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
+            .tls_serialize_detached()
+            .unwrap();
+        let kp =
+            cgka_traits::KeyPackage::new(kp_bytes).with_protocol_profile(ProtocolProfile::Current);
+        let meta = cgka_engine::key_package::key_package_metadata(&kp).unwrap();
+        let event = NostrKeyPackagePublication {
+            client_name: Some("custom-device".into()),
+            account_id: MemberId::new(account_bytes),
+            key_package: kp,
+            key_package_slot_id: slot_hex.to_owned(),
+            key_package_ref: meta.key_package_ref_hex.clone(),
+            mls_ciphersuite: format!("0x{:04x}", meta.ciphersuite),
+            mls_extensions: meta
+                .mls_extensions
+                .iter()
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            mls_proposals: meta
+                .mls_proposals
+                .iter()
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            app_components: meta
+                .app_components
+                .iter()
+                .filter(|id| {
+                    **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
+                })
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            publish_endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+        }
+        .to_event_at(created_at)
+        .unwrap();
+        account.relay.published_events.lock().unwrap().push(event);
+        meta.key_package_ref_hex
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn condition_1_own_secondary_suppressed_while_disabled_foreign_raises_both_warning_and_sign_in()
+     {
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let home = AccountHome::open(dirs[0].path());
+        let alice_id = home.create_account("alice").unwrap().account_id_hex;
+        let keys = home.load_signing_keys("alice").unwrap();
+        AccountHome::open(dirs[1].path())
+            .import_account("alice", &keys.secret_key().to_secret_hex())
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let phone_pq_app =
+            sign_in_app_with_suites(&dirs[0], relay.clone(), &[DEFAULT_CIPHERSUITE_ID, PQ_ID]);
+        remember_test_member_inbox(&phone_pq_app, &alice_id, "wss://relay.example");
+        let mut phone_pq = phone_pq_app.client("alice").await.unwrap();
+        phone_pq.run_due_maintenance().await.unwrap();
+        let phone_primary_hex = own_slot(&phone_pq);
+        let phone_primary: DeviceSlotId =
+            hex::decode(&phone_primary_hex).unwrap().try_into().unwrap();
+        let phone_pq_slot = hex::encode(derive_suite_slot(&phone_primary, PQ_ID));
+        let phone_pq_event_id = hex::encode(
+            phone_pq_app
+                .account_storage("alice")
+                .unwrap()
+                .key_package_lifecycle(PQ_ID)
+                .unwrap()
+                .unwrap()
+                .authored_event_id
+                .unwrap()
+                .as_slice(),
+        );
+
+        let report = phone_pq.check_sign_ins().await.unwrap();
+        assert_eq!(report.slots[&phone_primary_hex], SlotOutcome::OwnSlot);
+        assert_eq!(report.slots[&phone_pq_slot], SlotOutcome::OwnSlot);
+        assert!(phone_pq.unrecognized_sign_ins().unwrap().is_empty());
+        drop(phone_pq);
+
+        // Downgrade phone back to `[0x0001]` only. Condition 1 still sees our own
+        // authored `0x0020` KeyPackage (via `own_signature_keys`), so it stays `OwnSlot`
+        // without raising an unrecognized sign-in or compromise warning.
+        let phone_c_app = sign_in_app_with_suites(&dirs[0], relay.clone(), &[]);
+        let mut phone_c = phone_c_app.client("alice").await.unwrap();
+        let account = Account {
+            _dirs: dirs,
+            alice_id: alice_id.clone(),
+            keys,
+            relay: relay.clone(),
+            apps: vec![phone_pq_app, phone_c_app],
+        };
+        let report_disabled_own = phone_c.check_sign_ins().await.unwrap();
+        assert_eq!(
+            report_disabled_own.slots[&phone_pq_slot],
+            SlotOutcome::OwnSlot
+        );
+        assert!(phone_c.unrecognized_sign_ins().unwrap().is_empty());
+        assert!(phone_c.compromise_warning().unwrap().is_empty());
+
+        // Now an attacker holding the account Nostr key publishes a newer `0x0020`
+        // KeyPackage with a foreign ML-DSA-44 key into `phone_pq_slot` (`d_s` of phone)
+        // while `0x0020` is disabled locally. Condition 1 must NOT suppress it: both an
+        // unrecognized sign-in AND a `ForeignOwnSlotKeyPackage` warning must be raised.
+        let foreign_ref = publish_custom_key_package(
+            &account,
+            PQ_SUITE,
+            &[PQ_SUITE],
+            &phone_pq_slot,
+            unix_now_seconds() + 60,
+        );
+        let _ = phone_pq_event_id;
+        let report_attack = phone_c.check_sign_ins().await.unwrap();
+        assert_eq!(
+            report_attack.slots[&phone_pq_slot],
+            SlotOutcome::Unrecognized
+        );
+        assert_eq!(
+            listed(&mut phone_c),
+            [(phone_pq_slot, false, UnrecognizedSignInState::Prompt)]
+        );
+        let warnings = phone_c.compromise_warning().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0].reason,
+            CompromiseWarningReason::ForeignOwnSlotKeyPackage
+        );
+        assert_eq!(
+            warnings[0].key_package_ref_hex.as_deref(),
+            Some(foreign_ref.as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn condition_2_roster_secondary_suppressed_only_when_sibling_leaf_advertises_cs() {
+        let dir0 = tempfile::tempdir().unwrap();
+        let dir1 = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir0.path());
+        let alice_id = home.create_account("alice").unwrap().account_id_hex;
+        let keys = home.load_signing_keys("alice").unwrap();
+        AccountHome::open(dir1.path())
+            .import_account("alice", &keys.secret_key().to_secret_hex())
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+
+        let phone_app = sign_in_app_with_suites(&dir0, relay.clone(), &[]);
+        let laptop_app = sign_in_app_with_suites(&dir1, relay.clone(), &[]);
+        for app in [&phone_app, &laptop_app] {
+            remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+        }
+        let mut phone = phone_app.client("alice").await.unwrap();
+        published_key_package(&mut phone, &relay).await;
+        phone.check_sign_ins().await.unwrap();
+
+        let mut laptop = laptop_app.client("alice").await.unwrap();
+        let laptop_kp = published_key_package(&mut laptop, &relay).await;
+        let laptop_primary_hex = own_slot(&laptop);
+        let laptop_primary: DeviceSlotId = hex::decode(&laptop_primary_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let laptop_pq_slot = hex::encode(derive_suite_slot(&laptop_primary, PQ_ID));
+
+        let link = link_for(&laptop_kp, 0x5c, &phone);
+        laptop
+            .dev_record_confirmed_device_link(link.clone())
+            .unwrap();
+        let _group = phone.dev_create_device_group(link).await.unwrap();
+        let mut phone_cursor = relay.published_events.lock().unwrap().len();
+        let mut laptop_cursor = 0;
+        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
+        laptop.sync().await.unwrap();
+        // Laptop performs its classical-only post-join SelfUpdate.
+        laptop.run_due_maintenance().await.unwrap();
+        deliver_new(&mut phone, &relay, &mut phone_cursor).await;
+        phone.sync().await.unwrap();
+        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
+        laptop.sync().await.unwrap();
+
+        let account = Account {
+            _dirs: vec![dir0],
+            alice_id: alice_id.clone(),
+            keys,
+            relay: relay.clone(),
+            apps: vec![phone_app],
+        };
+        // Forge a `0x0020` KeyPackage into `derive_suite_slot(laptop_primary, 0x0020)` BEFORE
+        // laptop's device-group leaf advertises `0x0020`. Condition 2 must NOT suppress it.
+        publish_custom_key_package(
+            &account,
+            PQ_SUITE,
+            &[PQ_SUITE],
+            &laptop_pq_slot,
+            unix_now_seconds(),
+        );
+        let before = phone.check_sign_ins().await.unwrap();
+        assert_eq!(before.slots[&laptop_pq_slot], SlotOutcome::Unrecognized);
+        assert!(
+            listed(&mut phone)
+                .iter()
+                .any(|(slot, _, _)| *slot == laptop_pq_slot)
+        );
+        drop(laptop);
+
+        // Now laptop upgrades to `[0x0001, 0x0020]` and performs `SelfUpdate` in `group`.
+        let laptop_pq_app =
+            sign_in_app_with_suites(&dir1, relay.clone(), &[DEFAULT_CIPHERSUITE_ID, PQ_ID]);
+        remember_test_member_inbox(&laptop_pq_app, &alice_id, "wss://relay.example");
+        let mut laptop_pq = laptop_pq_app.client("alice").await.unwrap();
+        laptop_pq.run_due_maintenance().await.unwrap();
+        deliver_new(&mut phone, &relay, &mut phone_cursor).await;
+        phone.sync().await.unwrap();
+
+        let after = phone.check_sign_ins().await.unwrap();
+        assert_eq!(after.slots[&laptop_pq_slot], SlotOutcome::KnownDevice);
+        assert!(
+            phone.unrecognized_sign_ins().unwrap().is_empty(),
+            "once sibling's device-group leaf advertises 0x0020, Condition 2 must suppress {laptop_pq_slot}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn condition_3_and_unrecognized_logical_pairing_handle_stale_and_deleted_primary() {
+        let account = Account::new(2, true);
+        let relay = &account.relay;
+        let mut phone = account.open(0).await;
+        published_key_package(&mut phone, relay).await;
+        phone.check_sign_ins().await.unwrap();
+
+        let tablet_primary: DeviceSlotId = [0x41; 32];
+        let tablet_primary_hex = hex::encode(tablet_primary);
+        let tablet_pq_slot = hex::encode(derive_suite_slot(&tablet_primary, PQ_ID));
+        let now = unix_now_seconds();
+        let stale_at = now - 40 * 24 * 60 * 60;
+
+        // Publish STALE `0x0001` primary advertising `[0x0001, 0x0020]` plus FRESH `0x0020` derived
+        // secondary. Must raise ONE unrecognized sign-in under `tablet_primary_hex` using primary's ref.
+        let primary_ref = publish_custom_key_package(
+            &account,
+            DEFAULT_CIPHERSUITE,
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &tablet_primary_hex,
+            stale_at,
+        );
+        publish_custom_key_package(
+            &account,
+            PQ_SUITE,
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &tablet_pq_slot,
+            now,
+        );
+
+        let report_paired = phone.check_sign_ins().await.unwrap();
+        assert_eq!(
+            report_paired.slots[&tablet_primary_hex],
+            SlotOutcome::Unrecognized
+        );
+        assert_eq!(
+            report_paired.slots[&tablet_pq_slot],
+            SlotOutcome::PairedSecondary
+        );
+        let sign_ins = phone.unrecognized_sign_ins().unwrap();
+        assert_eq!(sign_ins.len(), 1);
+        assert_eq!(sign_ins[0].slot_id_hex, tablet_primary_hex);
+        assert!(sign_ins[0].signed_in);
+        let stored_row = phone
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .sign_in(&tablet_primary_hex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_row.key_package_ref_hex, primary_ref,
+            "pairing must preserve the primary 0x0001 KeyPackageRef"
+        );
+
+        // Delete the primary `0x0001` slot from the relay while the derived secondary remains
+        // valid (`A sign-in that goes away`). The listed sign-in must stay `signed_in = true`
+        // AND preserve the primary KeyPackageRef.
+        relay_empties_slot(relay, &tablet_primary_hex);
+        let report_deleted_primary = phone.check_sign_ins().await.unwrap();
+        assert_eq!(
+            report_deleted_primary.slots[&tablet_pq_slot],
+            SlotOutcome::PairedSecondary
+        );
+        let sign_ins_after = phone.unrecognized_sign_ins().unwrap();
+        assert_eq!(sign_ins_after.len(), 1);
+        assert_eq!(sign_ins_after[0].slot_id_hex, tablet_primary_hex);
+        assert!(sign_ins_after[0].signed_in);
+        assert_eq!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .sign_in(&tablet_primary_hex)
+                .unwrap()
+                .unwrap()
+                .key_package_ref_hex,
+            primary_ref
+        );
+
+        // Condition 3: rejecting `tablet_primary_hex` also classifies its derived secondary
+        // slot as `Rejected` on the next check.
+        phone
+            .answer_sign_in(&tablet_primary_hex, SignInResponse::Reject)
+            .await
+            .unwrap();
+        let report_rejected = phone.check_sign_ins().await.unwrap();
+        assert_eq!(
+            report_rejected.slots[&tablet_pq_slot],
+            SlotOutcome::Rejected
+        );
+        assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
+
+        // Condition 3 for `sign_in_removals`: record a removed primary slot whose derived `0x0020`
+        // publication is no newer than removal_at; check_sign_ins classifies it as `Rejected`.
+        let removed_primary: DeviceSlotId = [0x42; 32];
+        let removed_primary_hex = hex::encode(removed_primary);
+        let removed_pq_slot = hex::encode(derive_suite_slot(&removed_primary, PQ_ID));
+        phone
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .record_sign_in_removals(&[(removed_primary_hex, now + 50)])
+            .unwrap();
+        publish_custom_key_package(
+            &account,
+            PQ_SUITE,
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &removed_pq_slot,
+            now + 10,
+        );
+        let report_removed = phone.check_sign_ins().await.unwrap();
+        assert_eq!(
+            report_removed.slots[&removed_pq_slot],
+            SlotOutcome::Rejected
+        );
+        assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
+    }
+}

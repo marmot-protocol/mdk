@@ -46,6 +46,7 @@ pub use previews::{MAX_PUBLIC_EVENT_REFERENCES, PublicEventPreview, PublicEventP
 pub use published_records::{
     AccountKeyPackageSlots, AccountRelayListState, AccountRelayListStatus, FetchedKeyPackage,
     MissingRelayListKind, OwnSlotRead, SlotKeyPackage, SlotPublication, SlotPublicationKeyPackage,
+    account_key_package_slots_from_records_with_secondary,
     key_package_from_hex_with_optional_source, key_package_from_record, push_unique_strings,
     relay_list_state_from_event, sort_directory_records,
 };

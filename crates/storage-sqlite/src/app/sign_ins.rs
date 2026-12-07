@@ -280,6 +280,27 @@ impl SqliteAppStorage {
             .transpose()
     }
 
+    /// Every removed slot remembered for sign-in suppression alongside its
+    /// removal timestamp.
+    pub fn sign_in_removals(&self) -> StorageResult<Vec<(String, u64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT slot_id_hex, removed_at FROM account_sign_in_removals ORDER BY slot_id_hex ASC",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.into_iter()
+            .map(|(slot_id_hex, removed_at)| Ok((slot_id_hex, i64_to_u64(removed_at)?)))
+            .collect()
+    }
+
     /// Move the sign-in's answer from one of `from` to `to`. A rejection is
     /// pending in the roster. Returns whether the answer moved.
     pub fn answer_sign_in(
