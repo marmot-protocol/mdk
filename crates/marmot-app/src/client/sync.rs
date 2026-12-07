@@ -713,6 +713,19 @@ impl AppClient {
         Ok(woken_targets)
     }
 
+    /// Wake every `Disconnected` relay in this account's SDK pool out of
+    /// adaptive reconnect backoff after a host `ConnectivityRestored` edge.
+    pub(crate) async fn wake_disconnected_relays(&self) {
+        let account_id = self.adapter.account_id().clone();
+        if let Some(sdk) = self
+            .relay_plane
+            .account_history_relay_client(&account_id)
+            .await
+        {
+            sdk.wake_disconnected_relays().await;
+        }
+    }
+
     /// Clear the retry clock of every retryable target of a retained send, then
     /// schedule its group for an immediate worker pass. Attempt counts stay, so
     /// a retry that fails again resumes its backoff. Possibly-exposed targets

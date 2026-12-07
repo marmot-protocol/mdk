@@ -8158,3 +8158,191 @@ async fn repair_clears_route_pacing_and_budget_even_on_verdict_failure() {
         "repair must clear per-route pacing and budget even when exiting via RepairEnd::Failed"
     );
 }
+
+/// Regression for #4092: tail-less background routes must not enter an infinite
+/// rolling-window sweep loop when another unit enters retry/cooldown `Idle`,
+/// when an unrelated relay reconnects, or when `PriorityHints` changes for
+/// another group. Only the affected relay/route (or an explicit `bump` /
+/// `connectivity_restored` / route-scoped loss) may renew a tail-less unit's
+/// background window.
+// A paused clock (current-thread only) advances only on explicit test ticks.
+#[tokio::test(start_paused = true)]
+async fn tail_less_group_does_not_repoll_rolling_windows_across_idle_timers_unrelated_wakes_or_hints()
+ {
+    let account = account();
+    let clock = Clock::new();
+    let start = clock.now();
+    let route_a = group(1);
+    let route_b = group(2);
+    account.goal(&route_a, start - 100);
+    account.goal(&route_b, start - 100);
+
+    let relay_1 = ModelRelay::new(RELAY, caps(500, false)).build();
+    let relay_2 = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    let relay_3 = ModelRelay::new("wss://c.example", caps(500, false)).build();
+    let dead = ModelRelay::new("wss://dead.example", caps(500, false))
+        .unreachable()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            shared(
+                &route_a,
+                &[RELAY, OTHER_RELAY, "wss://c.example", "wss://dead.example"],
+            ),
+            shared(&route_b, &[RELAY]),
+        ],
+        &[&relay_1, &relay_2, &relay_3, &dead],
+    );
+    let (wake_tx, _) = tokio::sync::watch::channel(0u64);
+    let (mut runner, handle) = RecoveryRunner::waking_on(
+        host.clone(),
+        test_policy(),
+        recovery_credits::private_recovery_credit_pool_for_test(),
+        wake_tx.clone(),
+    );
+
+    // Initial drain: all 3 healthy relays of route_a + route_b prove through `start`,
+    // while `dead` fails Unreachable and schedules `next_due = start + 30`.
+    let mut initial_due = None;
+    for _ in 0..10 {
+        match runner.step().await {
+            Step::Ran(_) => clock.advance(1),
+            Step::Idle { next_due } => {
+                initial_due = next_due;
+                break;
+            }
+            Step::Raced => {}
+            Step::Stopped => panic!("runner stopped unexpectedly"),
+        }
+    }
+    let retry_at = initial_due.expect("dead relay must schedule retry next_due");
+    assert_eq!(relay_1.queries().len(), 2, "route_a and route_b on relay_1");
+    assert_eq!(relay_2.queries().len(), 1, "route_a on relay_2");
+    assert_eq!(relay_3.queries().len(), 1, "route_a on relay_3");
+
+    // 1. Advance to the dead relay's retry timer (`Idle { next_due: Some(..) }`):
+    //    ONLY `dead` may retry; the already-proved healthy tail-less relays must
+    //    not re-sweep a rolling `[start+1, now]` window.
+    clock.advance(retry_at - clock.now());
+    let mut after_timer_due = None;
+    for _ in 0..10 {
+        match runner.step().await {
+            Step::Ran(ran) => {
+                assert_eq!(
+                    ran.key.relay, "wss://dead.example",
+                    "healthy tail-less relays must not re-sweep on an Idle retry timer wake"
+                );
+                clock.advance(1);
+            }
+            Step::Idle { next_due } => {
+                after_timer_due = next_due;
+                break;
+            }
+            Step::Raced => {}
+            Step::Stopped => panic!("runner stopped unexpectedly"),
+        }
+    }
+    assert!(after_timer_due.is_some());
+    assert_eq!(relay_1.queries().len(), 2);
+    assert_eq!(relay_2.queries().len(), 1);
+    assert_eq!(relay_3.queries().len(), 1);
+
+    // 2. Routine non-window-renewing wake (as `AppTransportRouting::wake_recovery_runner`
+    //    emits on live-EOSE fence tickets or route updates), reconnect of ONLY
+    //    `wss://c.example`, and opening `route_b`'s conversation window via
+    //    `PriorityHints`: ONLY `wss://c.example` (for route_a) and `route_b`
+    //    (newly opened window on relay_1) may renew; `route_a` on `relay_1` and
+    //    `relay_2` must NOT re-sweep.
+    clock.advance(60);
+    wake_tx.send_modify(|count| *count = count.wrapping_add(1));
+    handle.relay_reconnected("wss://c.example");
+    handle.set_hints(PriorityHints {
+        held: BTreeSet::new(),
+        window: BTreeSet::from([route_b.clone()]),
+    });
+    for _ in 0..10 {
+        match runner.step().await {
+            Step::Ran(ran) => {
+                let allowed = (ran.key.route == route_b && ran.key.relay == RELAY)
+                    || ran.key.relay == "wss://c.example"
+                    || ran.key.relay == "wss://dead.example";
+                assert!(
+                    allowed,
+                    "unrelated tail-less unit must not re-sweep on routine wake, sibling relay reconnect, or other group hint"
+                );
+                clock.advance(1);
+            }
+            Step::Idle { .. } => break,
+            Step::Raced => {}
+            Step::Stopped => panic!("runner stopped unexpectedly"),
+        }
+    }
+    assert_eq!(
+        relay_2.queries().len(),
+        1,
+        "route_a on relay_2 must still have only its initial query"
+    );
+    assert_eq!(
+        relay_3.queries().len(),
+        2,
+        "reconnected wss://c.example must renew its own window"
+    );
+
+    // 3. Route-scoped loss on `route_b` renews ONLY `route_b` via
+    //    `recovery_coverage_mark` without re-sweeping `route_a`.
+    clock.advance(60);
+    let loss_floor = clock.now() - 10;
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route_b),
+            loss_floor,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    wake_tx.send_modify(|count| *count = count.wrapping_add(1));
+    let relay_1_before_loss = relay_1.queries().len();
+    for _ in 0..10 {
+        match runner.step().await {
+            Step::Ran(ran) => {
+                let allowed = ran.key.route == route_b || ran.key.relay == "wss://dead.example";
+                assert!(
+                    allowed,
+                    "route-scoped loss on route_b must not re-sweep unrelated tail-less route_a"
+                );
+                clock.advance(1);
+            }
+            Step::Idle { .. } => break,
+            Step::Raced => {}
+            Step::Stopped => panic!("runner stopped unexpectedly"),
+        }
+    }
+    assert!(
+        relay_1.queries().len() > relay_1_before_loss,
+        "route_b must recover its newly lost window"
+    );
+    assert_eq!(
+        relay_2.queries().len(),
+        1,
+        "route_a on relay_2 must remain untouched by route_b loss"
+    );
+
+    // 4. Explicit `connectivity_restored` DOES renew all tail-less windows.
+    clock.advance(60);
+    handle.connectivity_restored();
+    for _ in 0..10 {
+        match runner.step().await {
+            Step::Ran(_) => clock.advance(1),
+            Step::Idle { .. } => break,
+            Step::Raced => {}
+            Step::Stopped => panic!("runner stopped unexpectedly"),
+        }
+    }
+    assert_eq!(
+        relay_2.queries().len(),
+        2,
+        "ConnectivityRestored must renew tail-less windows"
+    );
+}

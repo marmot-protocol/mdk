@@ -463,11 +463,13 @@ pub(super) fn relay_health(
 pub(super) type BackgroundWindows = BTreeMap<Option<Vec<u8>>, BTreeMap<UnitKey, u64>>;
 
 /// Current durable visits, the first observation of each unit without a
-/// standing tail during this background drain, and unit keys currently held
-/// back by in-memory local-failure backoff.
+/// standing tail during this background drain, the last observed un-cover mark
+/// for route-scoped loss/receipt renewals, and unit keys currently held back by
+/// in-memory local-failure backoff.
 pub(super) struct BackgroundSurvey<'a> {
     pub(super) visit_ends: &'a BTreeMap<Vec<u8>, u64>,
     pub(super) windows: &'a mut BackgroundWindows,
+    pub(super) uncover_mark: &'a mut Option<RecoveryCoverageMark>,
     pub(super) local_holds: &'a BTreeSet<UnitKey>,
 }
 
@@ -538,11 +540,54 @@ pub(super) fn survey<'t>(
     };
     let mut relay_healths = BTreeMap::new();
     let fenced = admission.fenced_routes()?;
+    let released = if let Some(bg) = background.as_mut() {
+        let mark = app.recovery_coverage_mark()?;
+        let released = match *bg.uncover_mark {
+            Some(prev) if prev != mark && !bg.windows.is_empty() => {
+                match app.recovery_coverage_lost_since(prev)? {
+                    None => {
+                        bg.windows.clear();
+                        BTreeMap::new()
+                    }
+                    Some(lost_routes) => {
+                        if !lost_routes.is_empty() {
+                            let lost: BTreeSet<TransportReconciliationRoute> =
+                                lost_routes.into_iter().collect();
+                            for units in bg.windows.values_mut() {
+                                units.retain(|key, _| !lost.contains(&key.route));
+                            }
+                        }
+                        let tracked: Vec<TransportReconciliationRoute> = bg
+                            .windows
+                            .values()
+                            .flat_map(|units| units.keys().map(|key| key.route.clone()))
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        if tracked.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            app.recovery_coverage_newest_released(tracked.iter())?
+                        }
+                    }
+                }
+            }
+            _ => BTreeMap::new(),
+        };
+        *bg.uncover_mark = Some(mark);
+        released
+    } else {
+        BTreeMap::new()
+    };
     let mut current_windows = BackgroundWindows::new();
     // Every unit's window first, then one read of all their debts: a turn
     // otherwise takes the ledger once per unit.
     let mut units = Vec::new();
     for route in turn.routes {
+        let given_up = route
+            .group_id
+            .as_deref()
+            .is_some_and(|group_id| given_up_groups.contains(group_id));
         for (relay, best_effort) in route.relays() {
             let key = UnitKey {
                 route: route.route.clone(),
@@ -552,10 +597,16 @@ pub(super) fn survey<'t>(
             // Open-ended work needs a limit independent of the clock, or a
             // drain over slow relays never ends: each answer leaves the next
             // second owed on the relays already served (mdk#3538). A unit
-            // owes through where this drain first saw it; an epoch-gap visit
-            // and live capture evidence can extend that through their ends.
+            // owes through where this drain first saw it; an epoch-gap visit,
+            // live capture evidence, or a newly released receipt can extend
+            // that through its own end. Suspended and given-up routes do not
+            // pin a stale window so resuming them observes `now`.
             let fetch_until = background.as_ref().and_then(|bg| {
-                if route.goal_until.is_some() || history_end.is_some() {
+                if suspended(route)
+                    || given_up
+                    || route.goal_until.is_some()
+                    || history_end.is_some()
+                {
                     return None;
                 }
                 let group = &route.group_id;
@@ -567,7 +618,8 @@ pub(super) fn survey<'t>(
                     .copied()
                     .unwrap_or(now)
                     .max(visit.copied().unwrap_or(0))
-                    .max(fenced.get(&route.route).copied().unwrap_or(0));
+                    .max(fenced.get(&route.route).copied().unwrap_or(0))
+                    .max(released.get(&route.route).copied().unwrap_or(0));
                 current_windows
                     .entry(group.clone())
                     .or_default()
@@ -1554,6 +1606,7 @@ mod tests {
                           background: bool|
          -> (Survey, bool) {
             let mut windows = BackgroundWindows::new();
+            let mut uncover_mark = None;
             let turn = DebtTurn {
                 app: &app,
                 routes,
@@ -1581,6 +1634,7 @@ mod tests {
                 background.then_some(BackgroundSurvey {
                     visit_ends: &visits,
                     windows: &mut windows,
+                    uncover_mark: &mut uncover_mark,
                     local_holds: &empty_holds,
                 }),
             )
@@ -1813,6 +1867,7 @@ mod tests {
             };
             let mut admission = Admission::new(&turn);
             let given_up = admission.given_up_groups().unwrap();
+            let mut uncover_mark = None;
             survey(
                 &turn,
                 &policy,
@@ -1822,6 +1877,7 @@ mod tests {
                 Some(BackgroundSurvey {
                     visit_ends: &visits,
                     windows: &mut windows,
+                    uncover_mark: &mut uncover_mark,
                     local_holds: &local_holds,
                 }),
             )
@@ -1861,6 +1917,7 @@ mod tests {
             };
             let mut admission = Admission::new(&turn);
             let given_up = admission.given_up_groups().unwrap();
+            let mut uncover_mark = None;
             let surveyed = survey(
                 &turn,
                 &policy,
@@ -1870,6 +1927,7 @@ mod tests {
                 Some(BackgroundSurvey {
                     visit_ends: &visits,
                     windows: &mut windows,
+                    uncover_mark: &mut uncover_mark,
                     local_holds: &local_holds,
                 }),
             )

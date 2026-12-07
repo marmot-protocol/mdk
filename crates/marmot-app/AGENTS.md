@@ -972,10 +972,14 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   finite targets keep their normal priority and other groups continue to read their current debt.
   Every background unit without a standing tail or a retained goal end (any route, the inbox too) owes only
   through the window the drain first observed it in (`select::BackgroundWindows`, mdk#3538): its own answers
-  never extend it, so slow relays cannot keep a drain from ending. The windows clear when the runner idles, on
-  a wake or hint change, and per group (or the inbox) on newly staged history; a lost tail or relay reconnect
-  renews that unit's. Never poll a tail-less route on a timer of its own: once its window is proved, newer
-  history there waits for one of those or an explicit `sync()`. Explicit passes and repairs use no window; a
+  never extend it, so slow relays cannot keep a drain from ending. The windows persist across `Idle` (including
+  retry/cooldown/probe/recheck timer wakes) and routine `wake_recovery_runner` bumps (live EOSE fence tickets,
+  route updates, dismissals), and clear on explicit `RecoveryRunnerHandle::bump`, `ConnectivityRestored`,
+  account-wide loss, or an explicit `sync()`/`repair()`; newly prioritized `PriorityHints` routes, route-scoped
+  loss or released receipts (via `recovery_coverage_mark`), newly staged history (per group), lost tails, and
+  reconnected relays (per relay) renew only the affected units. Suspended and given-up routes do not pin a stale
+  window. Never poll a tail-less route on a timer of its own: once its window is proved, newer history there waits
+  for one of those or an explicit `sync()`. Explicit passes and repairs use no window; a
   pass still stops before a healthy tail, and a repair reads through its request time.
   A separate durable budget keyed by the missing epoch survives restart: partial sweep progress and same-epoch
   ticket revisions never reset it. Complete visits without actual epoch recovery back off using the existing
