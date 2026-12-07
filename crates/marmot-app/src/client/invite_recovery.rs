@@ -32,7 +32,7 @@ impl AppClient {
             .account_storage(&self.state.label)?
             .list_welcomes()?
             .into_iter()
-            .filter(|offer| offer.rejoin.is_some())
+            .filter(|offer| offer.rejoin.is_some() && offer.reinit_deferred.is_none())
             .map(|offer| (offer.message_id, offer.group_id))
             .collect())
     }

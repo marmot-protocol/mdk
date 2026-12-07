@@ -39,6 +39,7 @@ what lives here is in [`README.md`](README.md#what-lives-in-here).
 | `src/app_components/device_roster.rs` | `DeviceRosterV1` (`marmot.account.device-roster.v1`) state: the leaf tag key, devices with their tag signature keys, rejected slots (a removed device's keeps its key), and multi-suite slot helpers (`SUITE_SLOT_DERIVATION_DOMAIN`, `derive_suite_slot`, `derive_suite_slot_hex`, `parse_canonical_slot_id`); its diff-style `DeviceRosterUpdateV1` operations, codec and `apply`. Adopted format; every build may advertise it, and `marmot-app` lists it only when a host turns device groups on. |
 | `src/app_components/device_tag.rs` | `marmot.member.device-tag.v1` (0x800f) wire structures (`DeviceTagV1`, the sealed `DeviceTagContentV1`, the signed content) with exact decoding, and `DeviceTagClaim`. Sealing, signing and reading need the MLS crypto provider and live in `cgka_engine::device_tag`. |
 | `src/app_components/lifecycle.rs` | `GroupLifecycleV1` (`marmot.group.lifecycle.v1`) authenticated terminal lifecycle state. |
+| `src/app_components/group_reinit.rs` | `GroupReInitOriginV1`, `ReInitLeafProofV1`, and `ReInitLeafProofContentV1` (`marmot.group.reinit.v1` / `0x8010`) canonical codecs and lifetime constants. |
 | `src/app_components/tests.rs` | Byte-level component codec unit tests. |
 | `src/app_components/avatar_url.rs` | `GroupAvatarUrlV1` state, codec, wire URL validation, and contact-safety helper. |
 | `src/app_event.rs` | Typed `MarmotAppEvent` application-message event and sender-validation errors. |

@@ -9,14 +9,15 @@ use cgka_traits::app_components::{
     GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID, GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
     GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GROUP_LIFECYCLE_COMPONENT_ID,
-    GROUP_MESSAGE_RETENTION_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID, GroupLifecycleV1,
-    GroupProfileV1, MAX_LEAVES_PER_ACCOUNT, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-    PROTOCOL_OWNED_APP_COMPONENT_IDS, SAFE_AAD_COMPONENT_ID, apply_device_roster_update_v1,
-    decode_components_list, decode_device_roster_v1, decode_encrypted_media_policy_v1,
-    decode_encrypted_media_policy_v2, decode_group_avatar_url_v1, decode_group_blossom_image_v1,
-    decode_group_lifecycle_v1, decode_group_profile_v1, decode_nostr_routing_v1,
-    decode_quic_varint, encode_component_vectors, encode_components_list,
-    encode_group_lifecycle_v1, encode_group_profile_v1,
+    GROUP_MESSAGE_RETENTION_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+    GroupLifecycleV1, GroupProfileV1, GroupReInitOriginV1, MAX_LEAVES_PER_ACCOUNT,
+    NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, PROTOCOL_OWNED_APP_COMPONENT_IDS,
+    SAFE_AAD_COMPONENT_ID, apply_device_roster_update_v1, decode_components_list,
+    decode_device_roster_v1, decode_encrypted_media_policy_v1, decode_encrypted_media_policy_v2,
+    decode_group_avatar_url_v1, decode_group_blossom_image_v1, decode_group_lifecycle_v1,
+    decode_group_profile_v1, decode_group_reinit_origin_v1, decode_nostr_routing_v1,
+    decode_quic_varint, decode_reinit_leaf_proof_v1, encode_component_vectors,
+    encode_components_list, encode_group_lifecycle_v1, encode_group_profile_v1,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
@@ -72,7 +73,7 @@ const NEVER_REQUIRED_APP_COMPONENTS: [AppComponentId; 1] = [DEVICE_TAG_COMPONENT
 /// its KeyPackages and leaves. A protocol id outside this list is refused by
 /// [`validate_supported_app_components`]: advertising a component tells other
 /// clients this one enforces its rules, and a group may then require it.
-const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 14] = [
+const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 15] = [
     APP_COMPONENTS_COMPONENT_ID,
     GROUP_PROFILE_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
@@ -87,6 +88,7 @@ const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 14] = [
     GROUP_LIFECYCLE_COMPONENT_ID,
     ACCOUNT_DEVICES_COMPONENT_ID,
     DEVICE_ROSTER_COMPONENT_ID,
+    GROUP_REINIT_COMPONENT_ID,
 ];
 
 /// Refuse to advertise a protocol-owned component this engine does not
@@ -121,10 +123,25 @@ pub(crate) struct InitialComponentState {
 /// The `app_data_dictionary` of a new own LeafNode. A leaf that carries
 /// `device_tag` also advertises `0x800f` (device-tag-v1.md, "Producing
 /// tags"); the host never lists it among its supported components.
+#[cfg(test)]
 pub(crate) fn leaf_app_components_extension(
     supported: &AppComponentSet,
     account_identity_proof: Option<&[u8]>,
     device_tag: Option<Vec<u8>>,
+) -> Result<Extension, EngineError> {
+    leaf_app_components_extension_with_reinit_proof(
+        supported,
+        account_identity_proof,
+        device_tag,
+        None,
+    )
+}
+
+pub(crate) fn leaf_app_components_extension_with_reinit_proof(
+    supported: &AppComponentSet,
+    account_identity_proof: Option<&[u8]>,
+    device_tag: Option<Vec<u8>>,
+    reinit_leaf_proof: Option<Vec<u8>>,
 ) -> Result<Extension, EngineError> {
     let mut dict = AppDataDictionary::new();
     let mut advertised = supported.ids.clone();
@@ -134,6 +151,9 @@ pub(crate) fn leaf_app_components_extension(
     }
     if device_tag.is_some() {
         advertised.insert(DEVICE_TAG_COMPONENT_ID);
+    }
+    if reinit_leaf_proof.is_some() {
+        advertised.insert(GROUP_REINIT_COMPONENT_ID);
     }
     dict.insert(
         APP_COMPONENTS_COMPONENT_ID,
@@ -149,9 +169,71 @@ pub(crate) fn leaf_app_components_extension(
     if let Some(tag) = device_tag {
         dict.insert(DEVICE_TAG_COMPONENT_ID, tag);
     }
+    if let Some(reinit_proof) = reinit_leaf_proof {
+        dict.insert(GROUP_REINIT_COMPONENT_ID, reinit_proof);
+    }
     Ok(Extension::AppDataDictionary(
         AppDataDictionaryExtension::new(dict),
     ))
+}
+
+pub(crate) fn leaf_has_reinit_proof(leaf: &LeafNode) -> bool {
+    leaf.extensions()
+        .app_data_dictionary()
+        .is_some_and(|dict| dict.dictionary().contains(&GROUP_REINIT_COMPONENT_ID))
+}
+
+pub(crate) fn reinit_origin_of_extensions(
+    extensions: &Extensions<GroupContext>,
+) -> Result<Option<GroupReInitOriginV1>, EngineError> {
+    let Some(bytes) = extensions
+        .app_data_dictionary()
+        .and_then(|dict| dict.dictionary().get(&GROUP_REINIT_COMPONENT_ID))
+    else {
+        return Ok(None);
+    };
+    decode_group_reinit_origin_v1(bytes)
+        .map(Some)
+        .map_err(|e| EngineError::Serialize(format!("invalid GroupContext 0x8010 origin: {e}")))
+}
+
+pub(crate) fn validate_signature_public_key_for_ciphersuite(
+    crypto: &crate::provider::EngineCrypto,
+    ciphersuite: openmls_traits::types::Ciphersuite,
+    pk: &[u8],
+) -> Result<(), EngineError> {
+    use openmls_traits::crypto::OpenMlsCrypto as _;
+    use openmls_traits::types::{CryptoError, SignatureScheme};
+
+    if pk.is_empty() || pk.len() > cgka_traits::app_components::GROUP_REINIT_KEY_OR_SIG_MAX_LEN {
+        return Err(EngineError::Serialize(
+            "reinit primary_creator_signature_key length out of bounds".into(),
+        ));
+    }
+    let scheme = ciphersuite.signature_algorithm();
+    let probe_sig: Vec<u8> = match scheme {
+        SignatureScheme::ED25519 => vec![0u8; 64],
+        SignatureScheme::ECDSA_SECP256R1_SHA256 | SignatureScheme::ECDSA_SECP384R1_SHA384 => {
+            vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]
+        }
+        #[cfg(feature = "pq-ciphersuites-experimental")]
+        SignatureScheme::MLDSA44 => vec![0u8; 2420],
+        #[cfg(feature = "pq-ciphersuites-experimental")]
+        SignatureScheme::MLDSA65 => vec![0u8; 3309],
+        #[cfg(feature = "pq-ciphersuites-experimental")]
+        SignatureScheme::MLDSA87 => vec![0u8; 4627],
+        _ => {
+            return Err(EngineError::Serialize(
+                "reinit primary_creator_signature_key uses unsupported signature scheme".into(),
+            ));
+        }
+    };
+    match crypto.verify_signature(scheme, b"", pk, &probe_sig) {
+        Ok(()) | Err(CryptoError::InvalidSignature) => Ok(()),
+        Err(error) => Err(EngineError::Serialize(format!(
+            "reinit primary_creator_signature_key is invalid for ciphersuite: {error:?}"
+        ))),
+    }
 }
 
 pub(crate) fn app_components_of_leaf(leaf: &LeafNode) -> Result<AppComponentSet, EngineError> {
@@ -177,6 +259,11 @@ pub(crate) fn app_data_dictionary_extension_for_group(
     required: &AppComponentSet,
     initial: &InitialComponentState,
 ) -> Result<Extension, EngineError> {
+    if required.contains(GROUP_REINIT_COMPONENT_ID) {
+        return Err(EngineError::Other(
+            "group creation request cannot require 0x8010 reinit component".into(),
+        ));
+    }
     let mut dict = AppDataDictionary::new();
     dict.insert(
         APP_COMPONENTS_COMPONENT_ID,
@@ -840,6 +927,11 @@ fn authorize_proposal(
                     "app_data_update_sender_not_admin",
                 ));
             }
+            if update.component_id() == GROUP_REINIT_COMPONENT_ID {
+                return Err(StandaloneProposalRejection::authorization(
+                    "group_reinit_component_immutable",
+                ));
+            }
             if update.component_id() == GROUP_LIFECYCLE_COMPONENT_ID
                 && proposal.proposal_or_ref_type() == ProposalOrRefType::Reference
             {
@@ -866,6 +958,18 @@ fn authorize_proposal(
                     }
                     _ => None,
                 };
+                let reinit_required_before = required_app_components_of_group(mls_group)
+                    .map_err(|_| {
+                        StandaloneProposalRejection::invalid("proposal_group_state_invalid")
+                    })?
+                    .contains(GROUP_REINIT_COMPONENT_ID);
+                if proposed_required.as_ref().is_some_and(|ids| {
+                    ids.contains(GROUP_REINIT_COMPONENT_ID) != reinit_required_before
+                }) {
+                    return Err(StandaloneProposalRejection::authorization(
+                        "group_reinit_component_immutable",
+                    ));
+                }
                 // device-tag-v1.md, "Registry": no group requires a
                 // never-required LeafNode component, and neither does a
                 // proposal.
@@ -1023,6 +1127,15 @@ fn authorize_proposal(
                         "group_context_extensions_unrequire_group_lifecycle",
                     ));
                 }
+                if current_dict.and_then(|d| d.get(&GROUP_REINIT_COMPONENT_ID))
+                    != proposed_dict.and_then(|d| d.get(&GROUP_REINIT_COMPONENT_ID))
+                    || current_required.contains(GROUP_REINIT_COMPONENT_ID)
+                        != proposed_required_any.contains(GROUP_REINIT_COMPONENT_ID)
+                {
+                    return Err(StandaloneProposalRejection::authorization(
+                        "group_reinit_component_immutable",
+                    ));
+                }
             }
             if standalone
                 && profile == ProtocolProfile::Current
@@ -1048,7 +1161,26 @@ fn authorize_proposal(
                 ));
             }
         }
-        Proposal::Add(_) | Proposal::Remove(_) => {
+        Proposal::Add(add) => {
+            if add
+                .key_package()
+                .extensions()
+                .app_data_dictionary()
+                .is_some_and(|d| d.dictionary().contains(&GROUP_REINIT_COMPONENT_ID))
+                || leaf_has_reinit_proof(add.key_package().leaf_node())
+            {
+                return Err(StandaloneProposalRejection::invalid(
+                    "add_carries_reinit_component",
+                ));
+            }
+            if !sender_is_admin && commit != Some(crate::commit_class::CommitClass::SameAccount) {
+                return Err(StandaloneProposalRejection::authorization(
+                    "membership_proposal_sender_not_admin",
+                ));
+            }
+            validate_membership_proposal(mls_group, proposal)?;
+        }
+        Proposal::Remove(_) => {
             // account-devices-v1.md, "Authorization": in a same-account
             // Commit every proposal is the committer's own by-value Add or
             // Remove of its account's leaves, which needs no admin. Such
@@ -1061,6 +1193,11 @@ fn authorize_proposal(
             validate_membership_proposal(mls_group, proposal)?;
         }
         Proposal::Update(update) => {
+            if leaf_has_reinit_proof(update.leaf_node()) {
+                return Err(StandaloneProposalRejection::invalid(
+                    "update_leaf_carries_reinit_proof",
+                ));
+            }
             // The current profile's only non-admin standalone proposal is
             // SelfRemove. Deployed legacy groups retain the ordinary MLS
             // member self-update proposal flow.
@@ -1079,11 +1216,42 @@ fn authorize_proposal(
                 .map_err(|_| StandaloneProposalRejection::invalid("device_roster_key_binding"))?;
             }
         }
-        Proposal::PreSharedKey(_)
-        | Proposal::ReInit(_)
-        | Proposal::ExternalInit(_)
-        | Proposal::AppEphemeral(_)
-        | Proposal::Custom(_) => {
+        Proposal::ReInit(_) => {
+            if standalone || proposal.proposal_or_ref_type() != ProposalOrRefType::Proposal {
+                return Err(StandaloneProposalRejection::authorization(
+                    "reinit_proposal_must_be_inline_commit",
+                ));
+            }
+            if !sender_is_admin {
+                return Err(StandaloneProposalRejection::authorization(
+                    "reinit_sender_not_admin",
+                ));
+            }
+            let is_device_group = group_requires_device_roster(mls_group).map_err(|_| {
+                StandaloneProposalRejection::invalid("proposal_group_state_invalid")
+            })?;
+            if is_device_group {
+                return Err(StandaloneProposalRejection::authorization(
+                    "reinit_disallowed_on_device_group",
+                ));
+            }
+        }
+        Proposal::AppEphemeral(ephemeral) => {
+            if ephemeral.component_id() == GROUP_REINIT_COMPONENT_ID {
+                if group_requires_device_roster(mls_group).unwrap_or(false) {
+                    return Err(StandaloneProposalRejection::authorization(
+                        "reinit_disallowed_on_device_group",
+                    ));
+                }
+                return Err(StandaloneProposalRejection::invalid(
+                    "app_ephemeral_carries_reinit_component",
+                ));
+            }
+            return Err(StandaloneProposalRejection::unsupported(
+                "standalone_proposal_type_unsupported",
+            ));
+        }
+        Proposal::PreSharedKey(_) | Proposal::ExternalInit(_) | Proposal::Custom(_) => {
             return Err(StandaloneProposalRejection::unsupported(
                 "standalone_proposal_type_unsupported",
             ));
@@ -1102,8 +1270,37 @@ pub(crate) fn authorize_staged_commit_proposals(
     staged: &StagedCommit,
     class: crate::commit_class::CommitClass,
 ) -> Result<(), StandaloneProposalRejection> {
+    let mut proposal_count = 0usize;
+    let mut reinit_proposal = None;
     for proposal in staged.queued_proposals() {
+        proposal_count += 1;
         authorize_proposal(mls_group, proposal, Some(class))?;
+        if let Proposal::ReInit(reinit) = proposal.proposal() {
+            reinit_proposal = Some(reinit.as_ref());
+        }
+    }
+    if staged
+        .update_path_leaf_node()
+        .is_some_and(leaf_has_reinit_proof)
+    {
+        return Err(StandaloneProposalRejection::invalid(
+            "commit_path_carries_reinit_leaf_proof",
+        ));
+    }
+    if let Some(reinit) = reinit_proposal {
+        if proposal_count != 1 || staged.update_path_leaf_node().is_some() {
+            return Err(StandaloneProposalRejection::authorization(
+                "reinit_commit_must_be_sole_without_path",
+            ));
+        }
+        crate::reinit::validate_reinit_proposal_against_parent(mls_group, reinit).map_err(
+            |err| match err {
+                EngineError::Serialize(_) => {
+                    StandaloneProposalRejection::invalid("reinit_proposal_invalid_encoding")
+                }
+                _ => StandaloneProposalRejection::authorization("reinit_proposal_unauthorized"),
+            },
+        )?;
     }
     validate_app_data_update_batch(
         mls_group,
@@ -1115,7 +1312,12 @@ pub(crate) fn authorize_staged_commit_proposals(
             }
         }),
     )
-    .map_err(|_| StandaloneProposalRejection::invalid("app_data_update_payload_invalid"))?;
+    .map_err(|err| match err {
+        EngineError::ReInitAuthorizationFailed(reason) => {
+            StandaloneProposalRejection::authorization(reason)
+        }
+        _ => StandaloneProposalRejection::invalid("app_data_update_payload_invalid"),
+    })?;
     Ok(())
 }
 
@@ -1410,30 +1612,29 @@ pub(crate) fn validate_app_component_integrity_for_staged_commit(
 pub(crate) fn validate_current_profile_group_invariants(
     group: &MlsGroup,
 ) -> Result<(), EngineError> {
+    let leaves = || group_tree_leaves(group).map(|(_, leaf)| leaf);
+    validate_reinit_group_state(group.ciphersuite(), group.extensions(), leaves())?;
     let profile = crate::account_identity_proof::protocol_profile_of_group(group)?;
     if profile == ProtocolProfile::Legacy {
         return Ok(());
     }
     let required_components =
         validate_current_profile_group_context(group.extensions(), "group state")?;
-    let leaves = || group_tree_leaves(group).map(|(_, leaf)| leaf);
     validate_resulting_leaf_capabilities(leaves(), group.extensions(), &required_components)?;
     validate_account_devices_state(group.extensions(), &required_components, leaves())?;
     validate_device_roster_state(group.extensions(), &required_components, leaves())
 }
 
-/// Receiving-flow step 7 (`protocol-core/joining.md`) for the state a Welcome
-/// joins: [`validate_current_profile_group_invariants`], the lifecycle rule of
-/// `marmot.group.lifecycle.v1` (a `Disbanded` group is terminal and cannot be
-/// joined in either profile), and the GroupInfo rule of
-/// `marmot.group.account-devices.v1` ("Data"): when the joined state requires
-/// the component, the GroupInfo carries no entry under its id.
-/// `group_info_app_data` is the GroupInfo's `app_data_dictionary`, which the
-/// caller reads before OpenMLS stages the Welcome and drops the GroupInfo.
 pub(crate) fn validate_joined_group_invariants(
     joined: &MlsGroup,
     group_info_app_data: Option<&AppDataDictionaryExtension>,
 ) -> Result<(), EngineError> {
+    if group_info_app_data.is_some_and(|ext| ext.dictionary().contains(&GROUP_REINIT_COMPONENT_ID))
+    {
+        return Err(EngineError::Serialize(
+            "invalid reinit state: GroupInfo app_data_dictionary carries 0x8010".into(),
+        ));
+    }
     validate_current_profile_group_invariants(joined)?;
     if lifecycle_of_group(joined)? == Some(GroupLifecycleV1::Disbanded) {
         return Err(EngineError::Other(
@@ -1449,34 +1650,116 @@ pub(crate) fn validate_joined_group_invariants(
     Ok(())
 }
 
-/// Validate profile- and component-transition invariants against the complete
-/// state a staged Commit would produce, before the Commit can mutate canonical
-/// group state.
-///
-/// Legacy groups skip the Current-profile-only checks (account-devices,
-/// device-roster, required-extension set), but still enforce
-/// [`validate_group_lifecycle_transition_inner`] so lifecycle-v1 transitions and
-/// terminal disband shape apply across both profiles.
 pub(crate) fn validate_current_profile_invariants_for_staged_commit(
     group: &MlsGroup,
     staged: &StagedCommit,
     committer_index: LeafNodeIndex,
 ) -> Result<(), EngineError> {
     let profile = crate::account_identity_proof::protocol_profile_of_group(group)?;
-    if profile == ProtocolProfile::Legacy {
-        return validate_group_lifecycle_transition_inner(group, staged, committer_index, None);
+    let staged_extensions = staged.group_context().extensions();
+    if staged.reinit_proposal().is_none() {
+        let leaves = conceptual_resulting_leaves(group, staged, committer_index)?;
+        validate_reinit_group_state(group.ciphersuite(), staged_extensions, leaves.iter())?;
+        if staged_extensions
+            .app_data_dictionary()
+            .and_then(|d| d.dictionary().get(&GROUP_REINIT_COMPONENT_ID))
+            != group
+                .extensions()
+                .app_data_dictionary()
+                .and_then(|d| d.dictionary().get(&GROUP_REINIT_COMPONENT_ID))
+            || required_app_components_of_group(group)?.contains(GROUP_REINIT_COMPONENT_ID)
+                != optional_required_app_components_of_extensions(
+                    staged_extensions,
+                    "resulting group state",
+                )?
+                .contains(GROUP_REINIT_COMPONENT_ID)
+        {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "group_reinit_component_immutable",
+            ));
+        }
+        if profile == ProtocolProfile::Legacy {
+            return validate_group_lifecycle_transition_inner(group, staged, committer_index, None);
+        }
+        let required_components =
+            validate_current_profile_group_context(staged_extensions, "resulting group state")?;
+        validate_resulting_leaf_capabilities(
+            leaves.iter(),
+            staged_extensions,
+            &required_components,
+        )?;
+        validate_account_devices_transition(group, staged, &required_components)?;
+        validate_account_devices_state(staged_extensions, &required_components, &leaves)?;
+        validate_device_roster_transition(group, &required_components)?;
+        crate::roster_key_binding::validate_commit(group, staged, committer_index, &leaves)?;
+        validate_device_roster_state(staged_extensions, &required_components, &leaves)?;
+        return validate_group_lifecycle_transition_inner(
+            group,
+            staged,
+            committer_index,
+            Some(&leaves),
+        );
     }
-    let extensions = staged.group_context().extensions();
-    let required_components =
-        validate_current_profile_group_context(extensions, "resulting group state")?;
-    let leaves = conceptual_resulting_leaves(group, staged, committer_index)?;
-    validate_resulting_leaf_capabilities(leaves.iter(), extensions, &required_components)?;
-    validate_account_devices_transition(group, staged, &required_components)?;
-    validate_account_devices_state(extensions, &required_components, &leaves)?;
-    validate_device_roster_transition(group, &required_components)?;
-    crate::roster_key_binding::validate_commit(group, staged, committer_index, &leaves)?;
-    validate_device_roster_state(extensions, &required_components, &leaves)?;
-    validate_group_lifecycle_transition_inner(group, staged, committer_index, Some(&leaves))
+    if profile == ProtocolProfile::Legacy {
+        validate_group_lifecycle_transition_inner(group, staged, committer_index, None)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_reinit_group_state<'a>(
+    ciphersuite: openmls_traits::types::Ciphersuite,
+    extensions: &Extensions<GroupContext>,
+    leaves: impl IntoIterator<Item = &'a LeafNode>,
+) -> Result<(), EngineError> {
+    let required = optional_required_app_components_of_extensions(extensions, "reinit check")?;
+    let is_device_group = required.contains(DEVICE_ROSTER_COMPONENT_ID);
+    let dict = extensions.app_data_dictionary().map(|ext| ext.dictionary());
+    if is_device_group
+        && (required.contains(GROUP_REINIT_COMPONENT_ID)
+            || dict.is_some_and(|d| d.contains(&GROUP_REINIT_COMPONENT_ID)))
+    {
+        return Err(EngineError::ReInitAuthorizationFailed(
+            "reinit_component_disallowed_on_device_group",
+        ));
+    }
+    let origin_bytes = dict.and_then(|d| d.get(&GROUP_REINIT_COMPONENT_ID));
+    if required.contains(GROUP_REINIT_COMPONENT_ID) != origin_bytes.is_some() {
+        return Err(EngineError::Serialize(
+            "GroupContext 0x8010 requirement and origin data mismatch".into(),
+        ));
+    }
+    if let Some(bytes) = origin_bytes {
+        let origin = decode_group_reinit_origin_v1(bytes)
+            .map_err(|e| EngineError::Serialize(format!("invalid GroupContext 0x8010: {e}")))?;
+        validate_signature_public_key_for_ciphersuite(
+            &crate::provider::new_crypto(),
+            ciphersuite,
+            &origin.primary_creator_signature_key,
+        )?;
+    }
+    for leaf in leaves {
+        let Some(bytes) = leaf
+            .extensions()
+            .app_data_dictionary()
+            .and_then(|d| d.dictionary().get(&GROUP_REINIT_COMPONENT_ID))
+        else {
+            continue;
+        };
+        if is_device_group {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_leaf_proof_disallowed_on_device_group",
+            ));
+        }
+        if origin_bytes.is_none() {
+            return Err(EngineError::Serialize(
+                "LeafNode 0x8010 reinit proof is invalid in non-ReInit group".into(),
+            ));
+        }
+        decode_reinit_leaf_proof_v1(bytes)
+            .map_err(|e| EngineError::Serialize(format!("invalid LeafNode 0x8010 proof: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Whether `group` requires `marmot.group.account-devices.v1`. A group on
@@ -2048,7 +2331,7 @@ pub(crate) fn validate_current_profile_group_context(
     Ok(required_components)
 }
 
-fn optional_required_app_components_of_extensions(
+pub(crate) fn optional_required_app_components_of_extensions(
     extensions: &Extensions<GroupContext>,
     context: &str,
 ) -> Result<AppComponentSet, EngineError> {
@@ -2472,7 +2755,8 @@ fn validate_initial_app_component(component: &AppComponentData) -> Result<(), En
         | ACCOUNT_IDENTITY_PROOF_COMPONENT_ID
         | GROUP_PROFILE_COMPONENT_ID
         | GROUP_ADMIN_POLICY_COMPONENT_ID
-        | GROUP_LIFECYCLE_COMPONENT_ID => Err(EngineError::Other(
+        | GROUP_LIFECYCLE_COMPONENT_ID
+        | GROUP_REINIT_COMPONENT_ID => Err(EngineError::Other(
             "group creation request cannot override engine-owned app components".into(),
         )),
         NOSTR_ROUTING_COMPONENT_ID => decode_nostr_routing_v1(&component.data)
@@ -2551,6 +2835,13 @@ fn validate_app_component_bytes(
                     EngineError::Serialize(format!("invalid group lifecycle component: {error}"))
                 })
         }
+        GROUP_REINIT_COMPONENT_ID => {
+            decode_group_reinit_origin_v1(data)
+                .map(|_| ())
+                .map_err(|error| {
+                    EngineError::Serialize(format!("invalid group reinit component: {error}"))
+                })
+        }
         // Device-roster (`0x800e`) and unknown component bytes are context-dependent
         // or opaque here; `0x800e` is validated contextually in
         // `validate_device_roster_state`, `resolved_app_data_update`, and
@@ -2617,12 +2908,18 @@ fn validate_app_data_update_batch_against<'a>(
     let updates = updates.into_iter().collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
 
+    let prior_requires_reinit = resulting_required.contains(GROUP_REINIT_COMPONENT_ID);
     for update in &updates {
         if !seen.insert(update.component_id()) {
             return Err(EngineError::Other(format!(
                 "commit contains multiple AppDataUpdate operations for component {:#06x}",
                 update.component_id()
             )));
+        }
+        if update.component_id() == GROUP_REINIT_COMPONENT_ID {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "group_reinit_component_immutable",
+            ));
         }
         if update.component_id() == APP_COMPONENTS_COMPONENT_ID {
             match update.operation() {
@@ -2638,6 +2935,13 @@ fn validate_app_data_update_batch_against<'a>(
                         return Err(EngineError::Other(
                             "commit is invalid: admin-policy component cannot be un-required"
                                 .into(),
+                        ));
+                    }
+                    if resulting_required.contains(GROUP_REINIT_COMPONENT_ID)
+                        != prior_requires_reinit
+                    {
+                        return Err(EngineError::ReInitAuthorizationFailed(
+                            "group_reinit_component_immutable",
                         ));
                     }
                 }
@@ -2660,6 +2964,11 @@ fn validate_app_data_update_batch_against<'a>(
         }
     }
     for update in updates {
+        if update.component_id() == GROUP_REINIT_COMPONENT_ID {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "group_reinit_component_immutable",
+            ));
+        }
         match update.operation() {
             AppDataUpdateOperation::Update(data) => {
                 validate_app_component_update(&AppComponentData {
@@ -2697,6 +3006,11 @@ fn validate_app_component_remove_against(
     if component_id == GROUP_LIFECYCLE_COMPONENT_ID {
         return Err(EngineError::Other(
             "group lifecycle component cannot be removed".into(),
+        ));
+    }
+    if component_id == GROUP_REINIT_COMPONENT_ID {
+        return Err(EngineError::ReInitAuthorizationFailed(
+            "group_reinit_component_immutable",
         ));
     }
     if resulting_required.contains(component_id) {

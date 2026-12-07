@@ -406,6 +406,10 @@ fn insert_marmot_group_without_openmls_state(
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         })
         .expect("insert marmot group record without openmls state");
 }

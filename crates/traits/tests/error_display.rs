@@ -106,6 +106,35 @@ fn typed_inbound_rejection_display_is_fixed_and_privacy_safe() {
         TransportAdapterError::InvalidInboundSignature.to_string(),
         "invalid inbound transport signature"
     );
+    assert_eq!(
+        EngineError::ReInitPredecessorMismatch.to_string(),
+        "reinit predecessor mismatch"
+    );
+    assert_eq!(
+        EngineError::ReInitPredecessorMismatch.privacy_safe_kind(),
+        "reinit_predecessor_mismatch"
+    );
+    assert_eq!(
+        EngineError::ReInitLeafMismatch.privacy_safe_kind(),
+        "reinit_leaf_mismatch"
+    );
+    assert_eq!(
+        EngineError::ReInitDeferred.privacy_safe_kind(),
+        "reinit_deferred"
+    );
+    let cap_err = EngineError::ReInitDeferredCapacity {
+        group_id: GroupId::new(vec![0xAA; 32]),
+    };
+    assert_eq!(cap_err.privacy_safe_kind(), "reinit_deferred_capacity");
+    assert!(!cap_err.to_string().contains(&"aa".repeat(32)));
+    assert_eq!(
+        EngineError::ReInitOfferLapsed.privacy_safe_kind(),
+        "reinit_offer_lapsed"
+    );
+    assert_eq!(
+        EngineError::ReInitAuthorizationFailed("bad").privacy_safe_kind(),
+        "reinit_authorization_failed"
+    );
 }
 
 #[test]

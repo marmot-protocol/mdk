@@ -878,14 +878,16 @@ impl<S: StorageProvider> Engine<S> {
         }
         let terminal_chat = self.epoch_manager.is_unrecoverable(&record.group_id)
             || self.epoch_manager.is_disbanded(&record.group_id)
+            || self.epoch_manager.is_reinitialized(&record.group_id)
             || match self.live_group_record(&record.group_id) {
-                Ok(group) => group.disbanded.is_some(),
+                Ok(group) => group.disbanded.is_some() || group.reinitialized.is_some(),
                 Err(EngineError::Storage(StorageError::NotFound)) => true,
                 // A quarantined group's record is not live state (mdk#364,
                 // mdk#3272). The disband tombstone, written with the record's
                 // marker and outside every snapshot, answers from live state.
                 Err(EngineError::UnknownGroup(_)) => {
                     self.storage.disband_tombstone(&record.group_id)?.is_some()
+                        || self.has_reinit_tombstone(&record.group_id)?
                 }
                 Err(error) => return Err(error),
             };

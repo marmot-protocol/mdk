@@ -45,7 +45,32 @@ pub struct KeyPackageSource {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WelcomeMetadata {
     pub key_package_event_id: MessageId,
+    /// When present, the kind `444` rumor names an unpublished in-group `ReInit`
+    /// KeyPackage offer via its `i` tag (`KeyPackageRef`) rather than an `e`
+    /// tag (`key_package_event_id` is empty). Mutually exclusive with `e`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_package_ref: Option<Vec<u8>>,
     pub relays: Vec<TransportEndpoint>,
+}
+
+impl WelcomeMetadata {
+    /// Metadata for a Welcome targeting a published `kind 30443` KeyPackage (`e` tag).
+    pub fn published(key_package_event_id: MessageId, relays: Vec<TransportEndpoint>) -> Self {
+        Self {
+            key_package_event_id,
+            key_package_ref: None,
+            relays,
+        }
+    }
+
+    /// Metadata for a Welcome targeting an unpublished `kind 463` `ReInit` offer (`i` tag).
+    pub fn reinit_offer(key_package_ref: Vec<u8>, relays: Vec<TransportEndpoint>) -> Self {
+        Self {
+            key_package_event_id: MessageId::new(Vec::new()),
+            key_package_ref: Some(key_package_ref),
+            relays,
+        }
+    }
 }
 
 /// A Welcome the engine staged and the session has not sealed yet.
@@ -771,6 +796,12 @@ pub enum GroupStateChange {
     /// The selected Commit terminalized the group. The authenticated committer
     /// is carried as the surrounding event actor.
     GroupDisbanded,
+    /// The selected `ReInit` Commit transitioned `G_old` to terminal
+    /// `Reinitialized`, recording the successor group id and ciphersuite.
+    GroupReinitialized {
+        new_group_id: GroupId,
+        new_ciphersuite: u16,
+    },
 }
 
 /// Why a stored group was skipped during session-open hydration.

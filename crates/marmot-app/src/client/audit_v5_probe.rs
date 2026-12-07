@@ -386,7 +386,8 @@ impl WelcomeProbe {
                 key_package_event_ref: completion
                     .provenance
                     .as_ref()
-                    .map(|p| NostrEventRef::from_validated_event_id(&p.key_package_event_id)),
+                    .and_then(|p| p.key_package_event_id.as_ref())
+                    .map(NostrEventRef::from_validated_event_id),
                 reason: completion.reason,
                 elapsed_us: Some(completion.elapsed_us.into()),
             }),

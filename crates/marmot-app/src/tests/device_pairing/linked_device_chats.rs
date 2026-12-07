@@ -4481,6 +4481,7 @@ fn private_package_with_lifetime(
             hand_off_queued: true,
             counted: true,
             request_id: None,
+            kind: Default::default(),
         })
         .unwrap();
     package

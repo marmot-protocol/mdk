@@ -49,7 +49,8 @@ pub use app_components::{
     GROUP_ADMIN_POLICY_COMPONENT, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_BLOSSOM_IMAGE_COMPONENT,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID, GROUP_MESSAGE_RETENTION_COMPONENT,
     GROUP_MESSAGE_RETENTION_COMPONENT_ID, GROUP_PROFILE_COMPONENT, GROUP_PROFILE_COMPONENT_ID,
-    NOSTR_ROUTING_COMPONENT, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, SAFE_AAD_COMPONENT_ID,
+    GROUP_REINIT_COMPONENT, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT,
+    NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, SAFE_AAD_COMPONENT_ID,
     SUITE_SLOT_DERIVATION_DOMAIN, decode_components_list, decode_nostr_routing_v1,
     decode_quic_varint, default_group_components, derive_suite_slot, derive_suite_slot_hex,
     encode_component_vectors, encode_components_list, encode_nostr_routing_v1,
@@ -57,7 +58,8 @@ pub use app_components::{
 };
 pub use app_event::{
     AppMessageRetentionDecision, EVENT_REF_TAG, GROUP_SYSTEM_TYPE_GROUP_DISBANDED,
-    GROUP_SYSTEM_TYPE_TAG, MARMOT_APP_EVENT_KIND_AGENT_STREAM_START, MARMOT_APP_EVENT_KIND_CHAT,
+    GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED, GROUP_SYSTEM_TYPE_TAG,
+    MARMOT_APP_EVENT_KIND_AGENT_STREAM_START, MARMOT_APP_EVENT_KIND_CHAT,
     MARMOT_APP_EVENT_KIND_DELETE, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
     MARMOT_APP_EVENT_KIND_REACTION, MarmotAppEvent, MarmotAppEventError, MarmotAppEventJsonError,
     QUOTE_REF_TAG, canonical_event_id, group_system_canonical_id, group_system_event_material,
@@ -77,10 +79,11 @@ pub use engine::{
 };
 pub use engine_state::{
     Disbanded, EpochState, GroupLifecycleState, InvalidTransition, Merging, PendingPublish,
-    PendingStateRef, PendingWelcomeState, Recovering, StagedCommitHandle, WelcomeState,
+    PendingStateRef, PendingWelcomeState, Recovering, Reinitialized, StagedCommitHandle,
+    WelcomeState,
 };
 pub use error::{EngineError, PeelerError};
-pub use group::{DisbandTombstone, Group, Member};
+pub use group::{DisbandTombstone, Group, GroupReInitLineage, Member, ReInitTombstone};
 pub use group_context::{GroupContext, GroupContextSnapshot, SecretBytes};
 pub use group_recovery::{
     AuthenticatedGroupRecovery, GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage,

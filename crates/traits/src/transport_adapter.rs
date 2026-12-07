@@ -262,6 +262,7 @@ pub enum FanoutPendingKind {
     GroupEvolution,
     CreateGroup,
     Disband,
+    ReInit,
 }
 
 /// The sender's immutable local time of a carrier's first actual accepted
@@ -540,7 +541,14 @@ impl OutboundFanout {
             ));
         }
         match (pending_kind, pending_origin_message_id.as_ref()) {
-            (Some(FanoutPendingKind::GroupEvolution | FanoutPendingKind::Disband), None) => {
+            (
+                Some(
+                    FanoutPendingKind::GroupEvolution
+                    | FanoutPendingKind::Disband
+                    | FanoutPendingKind::ReInit,
+                ),
+                None,
+            ) => {
                 return Err(TransportAdapterError::Other(
                     "group evolution fanout requires its stored origin commit".into(),
                 ));

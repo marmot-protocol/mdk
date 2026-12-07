@@ -103,6 +103,7 @@ pub const GROUP_SYSTEM_TYPE_GROUP_AVATAR_CHANGED: &str = "group_avatar_changed";
 /// component changing (the app calls this the disappearing-message timer).
 pub const GROUP_SYSTEM_TYPE_DISAPPEARING_TIMER_CHANGED: &str = "disappearing_timer_changed";
 pub const GROUP_SYSTEM_TYPE_GROUP_DISBANDED: &str = "group_disbanded";
+pub const GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED: &str = "group_reinitialized";
 
 /// Human-readable fallback `text` for kind-1210 group system rows. These strings
 /// feed `content` → `id_preimage` → `canonical_event_id`, so they must stay in
@@ -116,6 +117,7 @@ pub const GROUP_SYSTEM_TEXT_GROUP_RENAMED: &str = "Group renamed";
 pub const GROUP_SYSTEM_TEXT_GROUP_AVATAR_CHANGED: &str = "Group avatar changed";
 pub const GROUP_SYSTEM_TEXT_DISAPPEARING_TIMER_CHANGED: &str = "Disappearing timer changed";
 pub const GROUP_SYSTEM_TEXT_GROUP_DISBANDED: &str = "Group disbanded";
+pub const GROUP_SYSTEM_TEXT_GROUP_REINITIALIZED: &str = "Group reinitialized";
 
 /// Keys inside the kind-1210 `data` object. `actor`/`subject` are lowercase-hex
 /// pubkeys, `name` is UTF-8, and retention values are seconds where `0` means
@@ -126,6 +128,8 @@ pub const GROUP_SYSTEM_DATA_NAME: &str = "name";
 pub const GROUP_SYSTEM_DATA_OLD_NAME: &str = "old_name";
 pub const GROUP_SYSTEM_DATA_OLD_RETENTION_SECONDS: &str = "old_retention_seconds";
 pub const GROUP_SYSTEM_DATA_NEW_RETENTION_SECONDS: &str = "new_retention_seconds";
+pub const GROUP_SYSTEM_DATA_NEW_GROUP_ID: &str = "new_group_id";
+pub const GROUP_SYSTEM_DATA_NEW_CIPHERSUITE: &str = "new_ciphersuite";
 
 /// An unsigned Nostr event carried as the plaintext of an MLS application
 /// message. Same fields as a Nostr event except `sig`.
@@ -418,6 +422,8 @@ struct GroupSystemProjectionParts<'a> {
     old_name: Option<&'a str>,
     old_retention_seconds: Option<u64>,
     new_retention_seconds: Option<u64>,
+    new_group_id: Option<&'a GroupId>,
+    new_ciphersuite: Option<u16>,
     text: &'static str,
 }
 
@@ -430,6 +436,8 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: None,
             old_retention_seconds: None,
             new_retention_seconds: None,
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_MEMBER_ADDED,
         },
         GroupStateChange::MemberRemoved { member } => GroupSystemProjectionParts {
@@ -439,6 +447,8 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: None,
             old_retention_seconds: None,
             new_retention_seconds: None,
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_MEMBER_REMOVED,
         },
         GroupStateChange::MemberLeft { member } => GroupSystemProjectionParts {
@@ -448,6 +458,8 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: None,
             old_retention_seconds: None,
             new_retention_seconds: None,
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_MEMBER_LEFT,
         },
         GroupStateChange::AdminAdded { member } => GroupSystemProjectionParts {
@@ -457,6 +469,8 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: None,
             old_retention_seconds: None,
             new_retention_seconds: None,
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_ADMIN_ADDED,
         },
         GroupStateChange::AdminRemoved { member } => GroupSystemProjectionParts {
@@ -466,6 +480,8 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: None,
             old_retention_seconds: None,
             new_retention_seconds: None,
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_ADMIN_REMOVED,
         },
         GroupStateChange::GroupRenamed {
@@ -478,6 +494,8 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: previous_name.as_deref(),
             old_retention_seconds: None,
             new_retention_seconds: None,
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_GROUP_RENAMED,
         },
         GroupStateChange::GroupAvatarChanged => GroupSystemProjectionParts {
@@ -487,6 +505,8 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: None,
             old_retention_seconds: None,
             new_retention_seconds: None,
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_GROUP_AVATAR_CHANGED,
         },
         GroupStateChange::MessageRetentionChanged {
@@ -499,6 +519,8 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: None,
             old_retention_seconds: Some(*old_seconds),
             new_retention_seconds: Some(*new_seconds),
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_DISAPPEARING_TIMER_CHANGED,
         },
         GroupStateChange::GroupDisbanded => GroupSystemProjectionParts {
@@ -508,7 +530,23 @@ fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjec
             old_name: None,
             old_retention_seconds: None,
             new_retention_seconds: None,
+            new_group_id: None,
+            new_ciphersuite: None,
             text: GROUP_SYSTEM_TEXT_GROUP_DISBANDED,
+        },
+        GroupStateChange::GroupReinitialized {
+            new_group_id,
+            new_ciphersuite,
+        } => GroupSystemProjectionParts {
+            system_type: GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED,
+            subject: None,
+            name: None,
+            old_name: None,
+            old_retention_seconds: None,
+            new_retention_seconds: None,
+            new_group_id: Some(new_group_id),
+            new_ciphersuite: Some(*new_ciphersuite),
+            text: GROUP_SYSTEM_TEXT_GROUP_REINITIALIZED,
         },
     }
 }
@@ -523,7 +561,11 @@ pub fn group_system_event_material(
     actor: Option<&MemberId>,
     change: &GroupStateChange,
 ) -> Result<GroupSystemEventMaterial, MarmotAppEventError> {
-    if matches!(change, GroupStateChange::GroupDisbanded) && actor.is_none() {
+    if matches!(
+        change,
+        GroupStateChange::GroupDisbanded | GroupStateChange::GroupReinitialized { .. }
+    ) && actor.is_none()
+    {
         return Err(MarmotAppEventError::MissingAuthenticatedActor);
     }
     let parts = group_system_projection_parts(change);
@@ -564,6 +606,18 @@ pub fn group_system_event_material(
         data.insert(
             GROUP_SYSTEM_DATA_NEW_RETENTION_SECONDS.to_owned(),
             Value::from(new_seconds),
+        );
+    }
+    if let Some(new_group_id) = parts.new_group_id {
+        data.insert(
+            GROUP_SYSTEM_DATA_NEW_GROUP_ID.to_owned(),
+            Value::String(hex::encode(new_group_id.as_slice())),
+        );
+    }
+    if let Some(new_ciphersuite) = parts.new_ciphersuite {
+        data.insert(
+            GROUP_SYSTEM_DATA_NEW_CIPHERSUITE.to_owned(),
+            Value::from(new_ciphersuite),
         );
     }
     let data = (!data.is_empty()).then_some(Value::Object(data));
@@ -951,6 +1005,48 @@ mod tests {
         assert_eq!(event.system_type, GROUP_SYSTEM_TYPE_GROUP_RENAMED);
         assert_eq!(event.data_str(GROUP_SYSTEM_DATA_NAME), Some("Team Two"));
         assert_eq!(event.data_str(GROUP_SYSTEM_DATA_OLD_NAME), Some("Team One"));
+    }
+
+    #[test]
+    fn group_system_event_material_projects_group_reinitialized() {
+        let group_id = GroupId::new(vec![0x22; 16]);
+        let new_group_id = GroupId::new(vec![0x44; 16]);
+        let actor = MemberId::new(vec![0xaa; 32]);
+        let missing_actor = group_system_event_material(
+            &group_id,
+            4,
+            None,
+            &GroupStateChange::GroupReinitialized {
+                new_group_id: new_group_id.clone(),
+                new_ciphersuite: 0x0020,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing_actor,
+            MarmotAppEventError::MissingAuthenticatedActor
+        );
+
+        let material = group_system_event_material(
+            &group_id,
+            4,
+            Some(&actor),
+            &GroupStateChange::GroupReinitialized {
+                new_group_id: new_group_id.clone(),
+                new_ciphersuite: 0x0020,
+            },
+        )
+        .unwrap();
+        let event = GroupSystemEvent::parse(&material.content).unwrap();
+        assert_eq!(event.system_type, GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED);
+        assert_eq!(
+            event.data_str(GROUP_SYSTEM_DATA_NEW_GROUP_ID),
+            Some("44".repeat(16).as_str())
+        );
+        assert_eq!(
+            event.data_u64(GROUP_SYSTEM_DATA_NEW_CIPHERSUITE),
+            Some(0x0020)
+        );
     }
 
     #[test]

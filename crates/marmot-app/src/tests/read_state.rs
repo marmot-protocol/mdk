@@ -868,6 +868,7 @@ async fn the_owned_key_package_list_is_reused_until_a_key_package_input_is_writt
             hand_off_queued: true,
             counted: true,
             request_id: None,
+            kind: Default::default(),
         })
         .unwrap();
     client.publish_read_state();
@@ -2019,6 +2020,7 @@ async fn an_offer_hidden_by_a_failed_load_is_read_again() {
                 welcomer: client.runtime.session().self_id(),
                 local_state_token: vec![],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     client.start_read_state(read_state_channel().0, UploadsInFlight::default());

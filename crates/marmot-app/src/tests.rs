@@ -141,6 +141,7 @@ async fn rejoin_eviction_invalidates_both_group_projections_without_mls_reads() 
             welcomer: client.runtime.session().self_id(),
             local_state_token: vec![],
         }),
+        reinit_deferred: None,
     };
     storage.put_welcome(&old).unwrap();
     let before = client.rejoin_offer_snapshot().unwrap();
@@ -208,6 +209,7 @@ async fn rejoin_decline_does_not_require_live_mls_state() {
                 welcomer: client.runtime.session().self_id(),
                 local_state_token: vec![],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     assert!(
@@ -27158,6 +27160,7 @@ async fn parked_unrecoverable_group_and_manual_rejoin_offer_do_not_keep_maintena
                 welcomer: cgka_traits::MemberId::new(vec![0x99; 32]),
                 local_state_token: vec![0x11; 32],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     let due_manual_offer = client.maintenance_due();

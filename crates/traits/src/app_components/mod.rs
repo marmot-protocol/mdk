@@ -27,6 +27,7 @@ mod device_roster;
 mod device_tag;
 mod encrypted_media;
 mod encrypted_media_v2;
+mod group_reinit;
 mod host_safety;
 mod lifecycle;
 mod profile;
@@ -68,6 +69,17 @@ pub use encrypted_media::{
 pub use encrypted_media_v2::{
     BlobStoreEndpointV2, EncryptedMediaPolicyV2, decode_encrypted_media_policy_v2,
     encode_encrypted_media_policy_v2, validate_and_normalize_blob_endpoint_url_v2,
+};
+pub use group_reinit::{
+    GROUP_REINIT_KEY_OR_SIG_MAX_LEN, GROUP_REINIT_OLD_GROUP_ID_MAX_LEN,
+    GROUP_REINIT_RECORD_TYPE_LEAF_PROOF, GROUP_REINIT_RECORD_TYPE_ORIGIN, GroupReInitComponentV1,
+    GroupReInitOriginV1, REINIT_LEAF_PROOF_SIGN_LABEL, REINIT_MAX_OFFER_LIFETIME_SECS,
+    REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS, ReInitLeafProofContentV1, ReInitLeafProofV1,
+    decode_group_reinit_component_v1, decode_group_reinit_origin_v1,
+    decode_reinit_leaf_proof_content_v1, decode_reinit_leaf_proof_v1,
+    encode_group_reinit_component_v1, encode_group_reinit_origin_v1,
+    encode_reinit_leaf_proof_content_v1, encode_reinit_leaf_proof_v1,
+    reinit_leaf_proof_sign_content,
 };
 pub use host_safety::{
     is_loopback_host, is_loopback_ip, is_public_ip, is_public_ipv4, is_public_ipv6,
@@ -150,9 +162,14 @@ pub const DEVICE_ROSTER_COMPONENT_ID: AppComponentId = 0x800e;
 /// LeafNode is unknown data.
 pub const DEVICE_TAG_COMPONENT_ID: AppComponentId = 0x800f;
 
+/// `marmot.group.reinit.v1`: carries predecessor group binding (`reinit_origin`)
+/// in `G_new`'s `GroupContext` and predecessor leaf continuity proofs
+/// (`leaf_proof`) in non-creator `ReInit` `KeyPackage`s and Epoch-1 leaves.
+pub const GROUP_REINIT_COMPONENT_ID: AppComponentId = 0x8010;
+
 /// First component id applications may allocate for themselves.
 ///
-/// The protocol registry allocates upward from `0x8001` and is at `0x800f`
+/// The protocol registry allocates upward from `0x8001` and is at `0x8010`
 /// today, so "any private-use id the registry has not taken yet" is not a
 /// safe rule for applications: an id chosen that way can be assigned by a
 /// later registry entry, stranding state already committed in live groups.
@@ -195,6 +212,7 @@ pub const PROTOCOL_OWNED_APP_COMPONENT_IDS: &[AppComponentId] = &[
     ACCOUNT_DEVICES_COMPONENT_ID,
     DEVICE_ROSTER_COMPONENT_ID,
     DEVICE_TAG_COMPONENT_ID,
+    GROUP_REINIT_COMPONENT_ID,
 ];
 
 /// Lookup key for the encrypted-media secret in the
@@ -220,6 +238,7 @@ pub const GROUP_ENCRYPTED_MEDIA_V2_COMPONENT: &str = "marmot.group.encrypted-med
 pub const GROUP_LIFECYCLE_COMPONENT: &str = "marmot.group.lifecycle.v1";
 pub const ACCOUNT_DEVICES_COMPONENT: &str = "marmot.group.account-devices.v1";
 pub const DEVICE_ROSTER_COMPONENT: &str = "marmot.account.device-roster.v1";
+pub const GROUP_REINIT_COMPONENT: &str = "marmot.group.reinit.v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V1: &str = "encrypted-media-v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V2: &str = "encrypted-media-v2";
 pub const BLOSSOM_LOCATOR_KIND_V1: &str = "blossom-v1";

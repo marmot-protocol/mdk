@@ -299,6 +299,7 @@ enum DirectMessageContent {
     },
     UnattributableApplication,
     InvalidApplicationPayload,
+    RejectedApplication(InputRejectionCategory),
     Proposal(Box<QueuedProposal>),
     RejectedProposal(ProposalRejectionCategory),
     ExternalJoinProposal,
@@ -592,6 +593,29 @@ impl<S: StorageProvider> Engine<S> {
                     category: InputRejectionCategory::NotAddressedToThisDevice,
                 })
             }
+            Err(EngineError::ReInitDeferred) => {
+                // Deferred without writing an ingress dedup marker so settlement or
+                // re-evaluation on the predecessor group can join cleanly.
+                let group_id = self
+                    .storage
+                    .list_welcomes()?
+                    .into_iter()
+                    .find(|w| w.message_id == msg.id)
+                    .and_then(|w| w.reinit_deferred.map(|d| d.old_group_id))
+                    .unwrap_or_else(|| GroupId::new(vec![]));
+                Ok(IngestOutcome::Buffered {
+                    group_id,
+                    epoch: EpochId(0),
+                })
+            }
+            Err(EngineError::ReInitDeferredCapacity { group_id }) => {
+                // Non-terminal capacity refusal: never write an ingress dedup marker so
+                // same-id redelivery can retry once deferred capacity frees up.
+                Ok(IngestOutcome::ResourceRefused {
+                    group_id,
+                    resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
+                })
+            }
             Err(error) if group_lifecycle::terminal_welcome_error(&error) => {
                 self.storage.put_ingress_dedup_marker(&msg.id)?;
                 let category = match error {
@@ -608,7 +632,10 @@ impl<S: StorageProvider> Engine<S> {
                         InputRejectionCategory::UnsupportedRequiredFeature
                     }
                     EngineError::NotGroupAdmin { .. }
-                    | EngineError::UnexpectedDeviceGroupWelcome => {
+                    | EngineError::UnexpectedDeviceGroupWelcome
+                    | EngineError::ReInitPredecessorMismatch
+                    | EngineError::ReInitLeafMismatch
+                    | EngineError::ReInitAuthorizationFailed(_) => {
                         InputRejectionCategory::AuthorizationFailed
                     }
                     _ => InputRejectionCategory::InvalidEncoding,
@@ -666,7 +693,9 @@ impl<S: StorageProvider> Engine<S> {
         // Authenticated terminal evidence is permanent. Drop late traffic
         // before the missing-OpenMLS fallback can retain it as retryable
         // unknown-group input.
-        if self.storage.disband_tombstone(&group_id)?.is_some() {
+        if self.storage.disband_tombstone(&group_id)?.is_some()
+            || self.has_reinit_tombstone(&group_id)?
+        {
             self.storage.put_ingress_dedup_marker(&msg.id)?;
             return reported(IngestOutcome::Ignored {
                 category: InputRejectionCategory::UnknownGroup,
@@ -813,7 +842,7 @@ impl<S: StorageProvider> Engine<S> {
         // store the transport message for deterministic replay once the
         // group returns to Stable.
         let current_epoch = EpochId(mls_group.epoch().as_u64());
-        if !mls_group.is_active() {
+        if !mls_group.is_active() && !self.reinit_candidate_pending(&group_id)? {
             // The persisted OpenMLS group state is `Inactive`: retained
             // canonical state records our own removal. This is
             // authenticated evidence (a merged commit removed our leaf),
@@ -888,15 +917,22 @@ impl<S: StorageProvider> Engine<S> {
 
         // Peel only after the group and its ingest gate have been checked.
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let ctx = group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
         let raw_msg_id = msg.id.clone();
         let msg_id_hex = hex::encode(raw_msg_id.as_slice());
-        let (prepared, peel_result) = match self.peeler.prepare_group_message(msg) {
-            Ok(prepared) => {
-                let result = self.peeler.peel_group_message(&prepared, &ctx);
-                (Some(prepared), result)
+        let (prepared, peel_result) = if !mls_group.is_active() {
+            match self.peeler.prepare_group_message(msg) {
+                Ok(prepared) => (Some(prepared), Err(PeelerError::DecryptFailed)),
+                Err(error) => (None, Err(error)),
             }
-            Err(error) => (None, Err(error)),
+        } else {
+            let ctx = group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
+            match self.peeler.prepare_group_message(msg) {
+                Ok(prepared) => {
+                    let result = self.peeler.peel_group_message(&prepared, &ctx);
+                    (Some(prepared), result)
+                }
+                Err(error) => (None, Err(error)),
+            }
         };
         // Plain decrypt misses are expected for future epochs, pre-join
         // messages, and retained-snapshot fallback. The terminal state
@@ -1543,7 +1579,7 @@ impl<S: StorageProvider> Engine<S> {
         // writes leave the ratchet and wrapper retryable (mdk#2872). Processing
         // rejections leave the closure as values so the error branches below
         // still transition their retained input.
-        let processed = match self.storage.with_transaction(|_storage| {
+        let processed = match self.storage.with_transaction(|storage| {
             // A commit row's epoch is the epoch it forks from, and the
             // `commit_should_enter_convergence` decision above left only
             // past-epoch commits on this path. See the commit-row rule in
@@ -1567,6 +1603,7 @@ impl<S: StorageProvider> Engine<S> {
                 Err(error) => return Ok(Err(error)),
             };
             self.prepare_direct_message_content(
+                storage,
                 &mls_group,
                 processed,
                 DirectApplicationContext {
@@ -1653,6 +1690,19 @@ impl<S: StorageProvider> Engine<S> {
                 });
             }
             Err(ProcessMessageError::GroupStateError(MlsGroupStateError::UseAfterEviction)) => {
+                if self.reinit_candidate_pending(&group_id)? {
+                    self.update_stored_message_state_reported_at(
+                        &msg.id,
+                        MessageState::Retryable,
+                        current_epoch,
+                    )?;
+                    self.schedule_pending_convergence_group(&group_id);
+                    self.return_unmodified_mls_group(&group_id, mls_group);
+                    return reported(IngestOutcome::Buffered {
+                        group_id,
+                        epoch: msg_epoch,
+                    });
+                }
                 // OpenMLS states authoritatively that our own leaf was
                 // removed (the group state records eviction). Surface the
                 // removal instead of silently dropping the message: this
@@ -1800,6 +1850,14 @@ impl<S: StorageProvider> Engine<S> {
                     category: InputRejectionCategory::InvalidEncoding,
                 })
             }
+            DirectMessageContent::RejectedApplication(category) => {
+                self.update_stored_message_state(&msg.id, MessageState::Failed)?;
+                self.mark_raw_transport_message_failed_if_awaiting_retry(
+                    &raw_msg_id,
+                    crate::audit_helpers::input_rejection_category_tag(category),
+                )?;
+                reported(IngestOutcome::Ignored { category })
+            }
             DirectMessageContent::Proposal(queued) => {
                 if let Err(rejection) =
                     crate::app_components::authorize_standalone_proposal(&mls_group, &queued)
@@ -1913,18 +1971,34 @@ impl<S: StorageProvider> Engine<S> {
     /// errors roll back receive progress and drop the taken group.
     fn prepare_direct_message_content(
         &self,
+        storage: &S,
         mls_group: &MlsGroup,
         processed: ProcessedMessage,
         context: DirectApplicationContext<'_>,
     ) -> Result<DirectMessageContent, EngineError> {
+        let carries_reinit_safe_aad = processed
+            .safe_aad_item(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID)
+            .is_some();
         let sender_id = member_id_of_processed_message(&processed, mls_group);
         let sender_leaf_index = match processed.sender() {
             Sender::Member(leaf) => Some(leaf.u32()),
             _ => None,
         };
         let bytes = match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(bytes) => bytes,
+            ProcessedMessageContent::ApplicationMessage(bytes) => {
+                if carries_reinit_safe_aad {
+                    return Ok(DirectMessageContent::RejectedApplication(
+                        InputRejectionCategory::InvalidEncoding,
+                    ));
+                }
+                bytes
+            }
             ProcessedMessageContent::ProposalMessage(queued) => {
+                if carries_reinit_safe_aad {
+                    return Ok(DirectMessageContent::RejectedProposal(
+                        ProposalRejectionCategory::InvalidEncoding,
+                    ));
+                }
                 // This required profile read belongs to the receive transaction:
                 // a storage failure must leave the ratchet and wrapper retryable.
                 // Policy rejection stays a value for ordinary terminalization.
@@ -1971,6 +2045,52 @@ impl<S: StorageProvider> Engine<S> {
             current_epoch,
             recovered_source_retention,
         } = context;
+        if app_event.kind == crate::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST {
+            let Some(leaf_index) = sender_leaf_index else {
+                return Ok(DirectMessageContent::UnattributableApplication);
+            };
+            if let Err(err) = crate::reinit::validate_inbound_reinit_request_event(
+                mls_group, leaf_index, &sender, &app_event,
+            ) {
+                return Ok(DirectMessageContent::RejectedApplication(match err {
+                    EngineError::ReInitAuthorizationFailed(_) => {
+                        InputRejectionCategory::AuthorizationFailed
+                    }
+                    _ => InputRejectionCategory::InvalidEncoding,
+                }));
+            }
+        } else if app_event.kind == crate::reinit::KIND_REINIT_KEY_PACKAGE_OFFER {
+            let Some(leaf_index) = sender_leaf_index else {
+                return Ok(DirectMessageContent::UnattributableApplication);
+            };
+            let mut group = self.live_group_record_in(storage, group_id)?;
+            match crate::reinit::record_valid_reinit_offer_in_group(
+                &self.crypto,
+                mls_group,
+                &mut group,
+                leaf_index,
+                &sender,
+                &app_event,
+                self.wall_clock.now().0,
+            ) {
+                Ok(()) => {
+                    storage.put_group_keeping_roster(&group)?;
+                }
+                Err(EngineError::Storage(err)) => return Err(EngineError::Storage(err)),
+                Err(
+                    EngineError::ReInitAuthorizationFailed(_) | EngineError::ReInitLeafMismatch,
+                ) => {
+                    return Ok(DirectMessageContent::RejectedApplication(
+                        InputRejectionCategory::AuthorizationFailed,
+                    ));
+                }
+                Err(_) => {
+                    return Ok(DirectMessageContent::RejectedApplication(
+                        InputRejectionCategory::InvalidEncoding,
+                    ));
+                }
+            }
+        }
         let needs_authority = cgka_traits::reporting::requires_source_authority(app_event.kind);
         let historical_source = if needs_authority && msg_epoch != current_epoch {
             if let Some(snapshot) = crate::app_payload::retained_source_snapshot(
@@ -2538,6 +2658,7 @@ impl<S: StorageProvider> Engine<S> {
                     &cgka_traits::storage::CommittedMembers::of_members(&group.members),
                 )?;
             }
+            crate::reinit::delete_local_reinit_offers_for_group(storage, group_id)?;
             super::prepare_local_group_termination(storage, group_id)
         })?;
         if account_departed {
@@ -2700,7 +2821,9 @@ impl<S: StorageProvider> Engine<S> {
         let direct = GroupId::new(transport_group_id.to_vec());
         match self.storage.get_group(&direct) {
             Ok(group) => {
-                if self.storage.disband_tombstone(&group.id)?.is_none() {
+                if self.storage.disband_tombstone(&group.id)?.is_none()
+                    && group.reinitialized.is_none()
+                {
                     return Ok(group.id);
                 }
             }
@@ -3612,6 +3735,7 @@ mod tests {
                     bytes: b"welcome-bytes".to_vec(),
                     key_package_event_id: None,
                     ratchet_tree_reference: None,
+                    key_package_ref: None,
                 },
                 origin: TransportMessage {
                     id: delivery_id.clone(),

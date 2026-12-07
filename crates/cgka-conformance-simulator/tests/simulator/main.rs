@@ -19,6 +19,7 @@ mod offline_catchup_regression;
 mod openmls_replay_probe;
 mod policy_case_tamarin_drift;
 mod process_campaign_runner;
+mod reinit;
 mod report_runner;
 mod scenario_ir;
 mod sqlite_storage_modes;

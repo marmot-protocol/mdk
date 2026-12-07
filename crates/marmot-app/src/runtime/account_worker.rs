@@ -5561,6 +5561,29 @@ async fn run_startup_hydration_pipeline(
     lifecycle: &RuntimeLifecycle,
 ) -> StartupHydrationOutcome {
     if app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if client.runtime.has_pending_deferred_reinit_welcomes() {
+            match client.runtime.reevaluate_pending_reinit_welcomes() {
+                Ok(_) => {
+                    if let Ok(summary) = client.drain_hydrated_session_events().await {
+                        publish_app_runtime_summary_with_v5(
+                            client,
+                            events,
+                            account_id_hex,
+                            account_label,
+                            &summary,
+                        );
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        target: "marmot_app::runtime",
+                        method = "run_startup_hydration_pipeline",
+                        error_kind = "reevaluate_pending_reinit_welcomes_failed",
+                        "deferred ReInit Welcome retry on frozen open failed cleanly; retained for retry"
+                    );
+                }
+            }
+        }
         // Wake-collection runtimes (iOS NSE, notification actions) stay lazily
         // hydrated: 0 chat groups hydrate at open (the single hidden device
         // group was already prepared during open), and each user chat promotes
@@ -5568,7 +5591,9 @@ async fn run_startup_hydration_pipeline(
         client.publish_read_state();
         return StartupHydrationOutcome::Completed;
     }
-    if client.runtime.unhydrated_group_ids().is_empty() {
+    if client.runtime.unhydrated_group_ids().is_empty()
+        && !client.runtime.has_pending_deferred_reinit_welcomes()
+    {
         finish_deferred_hydration_reconciliation(client);
         return StartupHydrationOutcome::Completed;
     }

@@ -1065,6 +1065,10 @@ fn snapshot_group_and_member() {
                     cause: cgka_traits::group::DeviceRosterDepartureCause::Ordinary,
                 },
             ],
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         }
     );
 }
@@ -1151,4 +1155,74 @@ fn disband_tombstone_announced_defaults_false_for_old_records() {
     }))
     .unwrap();
     assert!(!legacy.announced);
+}
+
+#[test]
+fn pre_reinit_json_records_deserialize_with_defaults() {
+    let legacy_group: Group = serde_json::from_value(serde_json::json!({
+        "id": [1, 2, 3, 4],
+        "name": "ops",
+        "description": "",
+        "epoch": 3,
+        "members": [],
+        "required_capabilities": {
+            "proposals": [],
+            "extensions": [],
+            "app_components": { "ids": [] }
+        }
+    }))
+    .unwrap();
+    assert!(legacy_group.leaf_incarnations.is_empty());
+    assert!(legacy_group.reinit_offers.is_empty());
+    assert!(legacy_group.reinitialized.is_none());
+    assert!(legacy_group.reinit_origin.is_none());
+
+    let legacy_maintenance: cgka_traits::maintenance::GroupMaintenanceState =
+        serde_json::from_value(serde_json::json!({
+            "group_id": [1, 2, 3, 4],
+            "enrolled_at": 10,
+            "periodic_enrolled": true,
+            "last_own_leaf_rotation_at": null,
+            "next_periodic_rotation_at": null,
+            "leaf_refresh_due_at": null,
+            "post_join_history": null
+        }))
+        .unwrap();
+    assert!(legacy_maintenance.reinit_request.is_none());
+    assert!(legacy_maintenance.reinit_candidates.is_empty());
+
+    let legacy_private_kp: cgka_traits::storage::IssuedPrivateKeyPackage =
+        serde_json::from_value(serde_json::json!({
+            "key_package_ref": vec![1u8; 32],
+            "recipient_slot": vec![2u8; 32],
+            "not_before": 10,
+            "not_after": 20,
+            "key_package": [3, 4, 5],
+            "issued_at": 15,
+            "hand_off_queued": false,
+            "counted": true
+        }))
+        .unwrap();
+    assert_eq!(
+        legacy_private_kp.kind,
+        cgka_traits::storage::PrivateKeyPackageKind::Sibling
+    );
+
+    let legacy_welcome: cgka_traits::welcome::PendingWelcome =
+        serde_json::from_value(serde_json::json!({
+            "message_id": vec![0x11u8; 32],
+            "group_id": vec![0x22u8; 16],
+            "welcome_bytes": [1, 2, 3],
+            "rejoin": null
+        }))
+        .unwrap();
+    assert!(legacy_welcome.reinit_deferred.is_none());
+
+    let legacy_meta: cgka_traits::engine::WelcomeMetadata =
+        serde_json::from_value(serde_json::json!({
+            "key_package_event_id": vec![0x55u8; 32],
+            "relays": ["wss://relay.example"]
+        }))
+        .unwrap();
+    assert!(legacy_meta.key_package_ref.is_none());
 }

@@ -1381,15 +1381,34 @@ pub trait KeyPackageBundleStorage {
 
 // ── PrivateKeyPackageStorage ───────────────────────────────────────────────
 
+/// Differentiates unpublished single-use KeyPackages retained locally across
+/// `cgka_private_key_packages`: device-group sibling KeyPackages (`kind 460`) vs
+/// in-group `ReInit` KeyPackage offers (`kind 463`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateKeyPackageKind {
+    #[default]
+    Sibling,
+    ReInitOffer {
+        old_group_id: GroupId,
+        old_leaf_index: u32,
+        old_leaf_signature_key: Vec<u8>,
+        target_ciphersuite: u16,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answered_request_ids: Vec<String>,
+    },
+}
+
 /// A single-use KeyPackage this device issued to one sibling in its device
-/// group, handed over inside the device group and never published (mdk#2628
-/// item 3.4b). Its private bundle sits in OpenMLS storage under
-/// `key_package_ref`; the engine writes and deletes the two together.
+/// group (`Sibling`) or as an unpublished in-group `ReInit` offer
+/// (`ReInitOffer`), never published to public relays. Its private bundle sits
+/// in OpenMLS storage under `key_package_ref`; the engine writes and deletes
+/// the two together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuedPrivateKeyPackage {
     pub key_package_ref: Vec<u8>,
     /// The sibling's KeyPackage slot, the Nostr `d` its roster entry is keyed
-    /// by.
+    /// by (`[0; 32]` for `ReInitOffer`).
     pub recipient_slot: [u8; 32],
     pub not_before: u64,
     pub not_after: u64,
@@ -1406,6 +1425,9 @@ pub struct IssuedPrivateKeyPackage {
     /// The request this record answers, so a request is answered once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<MessageId>,
+    /// Differentiates `Sibling` private KeyPackages from `ReInitOffer` ones.
+    #[serde(default)]
+    pub kind: PrivateKeyPackageKind,
 }
 
 /// When a private KeyPackage stops counting as usable stock: halfway through
@@ -1576,6 +1598,26 @@ pub trait MaintenanceStorage {
     -> StorageResult<Option<GroupMaintenanceState>>;
     fn put_group_maintenance(&self, state: &GroupMaintenanceState) -> StorageResult<()>;
     fn delete_group_maintenance(&self, group_id: &GroupId) -> StorageResult<()>;
+
+    /// Group ids whose maintenance record holds an unsettled `ReInit` request or candidate.
+    ///
+    /// Implementations may return a superset of matching group IDs (for example,
+    /// returning every maintenance row carrying an unsettled `ReInit` request or
+    /// candidate without filtering by `group_ids`); callers that require exact
+    /// membership filter the returned IDs against their candidate set. Backends
+    /// should override this with a single bulk query so session-open seeding
+    /// avoids per-group maintenance reads.
+    fn list_reinit_guard_group_ids(&self, group_ids: &[GroupId]) -> StorageResult<Vec<GroupId>> {
+        let mut out = Vec::new();
+        for group_id in group_ids {
+            if let Some(state) = self.group_maintenance(group_id)?
+                && (state.reinit_request.is_some() || !state.reinit_candidates.is_empty())
+            {
+                out.push(group_id.clone());
+            }
+        }
+        Ok(out)
+    }
 
     fn put_maintenance_obligation(&self, record: &MaintenanceObligation) -> StorageResult<()>;
     fn maintenance_obligation(

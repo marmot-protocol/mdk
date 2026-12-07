@@ -267,7 +267,12 @@ async fn rumor(welcome: &TransportMessage, account: &[u8]) -> (MessageId, Vec<u8
     };
     let provenance = provenance.expect("Welcome has authenticated provenance");
     (
-        MessageId::new(provenance.key_package_event_id.to_vec()),
+        MessageId::new(
+            provenance
+                .key_package_event_id
+                .expect("Welcome provenance carries KeyPackage event id")
+                .to_vec(),
+        ),
         bytes,
     )
 }
@@ -288,10 +293,10 @@ async fn rewrapped(
                 ciphertext: welcome_bytes,
                 aad: Vec::new(),
             },
-            metadata: Some(cgka_traits::engine::WelcomeMetadata {
+            metadata: Some(cgka_traits::engine::WelcomeMetadata::published(
                 key_package_event_id,
-                relays: vec![TransportEndpoint("wss://group.example".into())],
-            }),
+                vec![TransportEndpoint("wss://group.example".into())],
+            )),
         })
         .await
         .unwrap()
@@ -1671,10 +1676,10 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
                     ciphertext: combined_mls.unwrap(),
                     aad: Vec::new(),
                 },
-                metadata: Some(cgka_traits::engine::WelcomeMetadata {
-                    key_package_event_id: publication_id(sample_kp),
-                    relays: vec![group_relay.clone()],
-                }),
+                metadata: Some(cgka_traits::engine::WelcomeMetadata::published(
+                    publication_id(sample_kp),
+                    vec![group_relay.clone()],
+                )),
             });
             assert!(
                 combined > max_single + 500,

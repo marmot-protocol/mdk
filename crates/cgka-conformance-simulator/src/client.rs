@@ -20,8 +20,9 @@ use cgka_engine::engine_metrics::{EngineMetricsSnapshot, HistogramSnapshot};
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{ConvergenceClock, Engine, EngineBuilder};
 use cgka_traits::app_components::{
-    ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, GROUP_ADMIN_POLICY_COMPONENT_ID,
-    NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components, encode_nostr_routing_v1,
+    ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, DEVICE_ROSTER_COMPONENT_ID,
+    GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
+    NostrRoutingV1, default_group_components, encode_nostr_routing_v1,
 };
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{
@@ -80,6 +81,12 @@ pub struct HarnessClient {
     deferred_peel_limits_override: Option<(usize, usize, usize)>,
     /// Whether this client's build advertises `marmot.group.account-devices.v1`.
     account_devices_supported: bool,
+    /// Whether this client's build advertises `marmot.account.device-roster.v1`.
+    device_roster_supported: bool,
+    /// Whether this client's build advertises `marmot.group.reinit.v1`.
+    reinit_supported: bool,
+    /// Optional explicit ciphersuite list configured on the wrapped engine.
+    supported_ciphersuites: Option<Vec<openmls_traits::types::Ciphersuite>>,
     completed_replay_probe_count: u64,
     completed_engine_metrics: EngineMetricsSnapshot,
     virtual_time_tick_enabled: bool,
@@ -808,7 +815,7 @@ mod tests {
                     keys: client.signer.clone(),
                 }))
                 .protocol_profile(ProtocolProfile::Current)
-                .supported_app_components(harness_supported_app_components(false))
+                .supported_app_components(harness_supported_app_components(false, false, false))
                 .peeler(Box::new(OpaquePeeler(NostrMlsPeeler::default())))
                 .build()
                 .unwrap(),
@@ -1354,6 +1361,9 @@ pub struct ClientBuilder {
     replay_probe_budget_override: Option<u64>,
     deferred_peel_limits_override: Option<(usize, usize, usize)>,
     account_devices_supported: bool,
+    device_roster_supported: bool,
+    reinit_supported: bool,
+    supported_ciphersuites: Option<Vec<openmls_traits::types::Ciphersuite>>,
     #[cfg(test)]
     welcome_wrap_refusal: Option<Arc<AtomicBool>>,
 }
@@ -1504,6 +1514,9 @@ impl ClientBuilder {
             replay_probe_budget_override: None,
             deferred_peel_limits_override: None,
             account_devices_supported: false,
+            device_roster_supported: false,
+            reinit_supported: false,
+            supported_ciphersuites: None,
             #[cfg(test)]
             welcome_wrap_refusal: None,
         }
@@ -1555,6 +1568,27 @@ impl ClientBuilder {
     /// upgrade.
     pub fn account_devices_supported(mut self, supported: bool) -> Self {
         self.account_devices_supported = supported;
+        self
+    }
+
+    /// Advertise `marmot.account.device-roster.v1` (`0x800e`).
+    pub fn device_roster_supported(mut self, supported: bool) -> Self {
+        self.device_roster_supported = supported;
+        self
+    }
+
+    /// Advertise `marmot.group.reinit.v1` (`0x8010`).
+    pub fn reinit_supported(mut self, supported: bool) -> Self {
+        self.reinit_supported = supported;
+        self
+    }
+
+    /// Override the supported MLS ciphersuite list passed to `EngineBuilder`.
+    pub fn supported_ciphersuites(
+        mut self,
+        suites: Vec<openmls_traits::types::Ciphersuite>,
+    ) -> Self {
+        self.supported_ciphersuites = Some(suites);
         self
     }
 
@@ -1611,6 +1645,9 @@ impl ClientBuilder {
                 replay_probe_budget_override: self.replay_probe_budget_override,
                 deferred_peel_limits_override: self.deferred_peel_limits_override,
                 account_devices_supported: self.account_devices_supported,
+                device_roster_supported: self.device_roster_supported,
+                reinit_supported: self.reinit_supported,
+                supported_ciphersuites: self.supported_ciphersuites.as_deref(),
             },
         );
         let bus_id = bus.attach(MemberId::new(self.identity.clone()));
@@ -1630,6 +1667,9 @@ impl ClientBuilder {
             replay_probe_budget_override: self.replay_probe_budget_override,
             deferred_peel_limits_override: self.deferred_peel_limits_override,
             account_devices_supported: self.account_devices_supported,
+            device_roster_supported: self.device_roster_supported,
+            reinit_supported: self.reinit_supported,
+            supported_ciphersuites: self.supported_ciphersuites,
             completed_replay_probe_count: 0,
             completed_engine_metrics: EngineMetricsSnapshot::default(),
             virtual_time_tick_enabled: false,
@@ -1663,6 +1703,9 @@ struct HarnessEngineOptions<'a> {
     replay_probe_budget_override: Option<u64>,
     deferred_peel_limits_override: Option<(usize, usize, usize)>,
     account_devices_supported: bool,
+    device_roster_supported: bool,
+    reinit_supported: bool,
+    supported_ciphersuites: Option<&'a [openmls_traits::types::Ciphersuite]>,
 }
 
 fn build_harness_engine(
@@ -1696,10 +1739,15 @@ fn build_harness_engine(
         .feature_registry(registry.clone())
         .supported_app_components(harness_supported_app_components(
             options.account_devices_supported,
+            options.device_roster_supported,
+            options.reinit_supported,
         ))
         .peeler(peeler)
         .maintenance_sources(clock, entropy)
         .recorder(Box::new(CapturingRecorder::new(audit_capture.clone())));
+    if let Some(suites) = options.supported_ciphersuites {
+        builder = builder.supported_ciphersuites(suites.iter().copied());
+    }
     #[cfg(debug_assertions)]
     if protocol_profile == ProtocolProfile::Legacy {
         builder = builder.legacy_compatibility_profile();
@@ -1751,11 +1799,21 @@ fn deterministic_nostr_keys(seed: &[u8]) -> nostr::prelude::Keys {
     }
 }
 
-fn harness_supported_app_components(account_devices_supported: bool) -> Vec<u16> {
+fn harness_supported_app_components(
+    account_devices_supported: bool,
+    device_roster_supported: bool,
+    reinit_supported: bool,
+) -> Vec<u16> {
     let mut components = default_group_components();
     components.insert(NOSTR_ROUTING_COMPONENT_ID);
     if account_devices_supported {
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+    }
+    if device_roster_supported {
+        components.insert(DEVICE_ROSTER_COMPONENT_ID);
+    }
+    if reinit_supported {
+        components.insert(GROUP_REINIT_COMPONENT_ID);
     }
     components.into_iter().collect()
 }
@@ -1866,7 +1924,7 @@ fn logical_label_from_seed(seed: &[u8]) -> Option<String> {
 }
 
 impl HarnessClient {
-    pub(crate) fn select_default_group(&mut self, group_id: GroupId) {
+    pub fn select_default_group(&mut self, group_id: GroupId) {
         self.default_group = Some(group_id);
     }
     pub fn engine(&self) -> &Engine<SqliteAccountStorage> {
@@ -2023,6 +2081,9 @@ impl HarnessClient {
                 replay_probe_budget_override: self.replay_probe_budget_override,
                 deferred_peel_limits_override: self.deferred_peel_limits_override,
                 account_devices_supported: self.account_devices_supported,
+                device_roster_supported: self.device_roster_supported,
+                reinit_supported: self.reinit_supported,
+                supported_ciphersuites: self.supported_ciphersuites.as_deref(),
             },
         );
         engine
@@ -3122,11 +3183,37 @@ impl HarnessClient {
         outcomes
     }
 
+    /// Broadcast an engine-produced [`TransportMessage`] over the attached bus.
+    pub fn broadcast_transport(&self, msg: TransportMessage) {
+        self.bus.send(self.bus_id, msg);
+    }
+
+    /// Seal and bind `ReInit` Phase-2 `OutboundWelcome` bundles and broadcast them on the bus.
+    pub async fn publish_reinit_welcomes(
+        &mut self,
+        welcomes: &[OutboundWelcome],
+    ) -> Result<Vec<TransportMessage>, EngineError> {
+        let messages = self.seal_and_bind(welcomes, None).await?;
+        for msg in &messages {
+            self.bus.send(self.bus_id, msg.clone());
+        }
+        Ok(messages)
+    }
+
     /// Ingest every message in the mailbox without running convergence.
     ///
     /// Production clients defer commit application to a scheduled convergence
     /// pass; this helper models that ingest-only boundary.
     pub async fn tick_ingest_only(&mut self) -> Vec<Result<IngestOutcome, EngineError>> {
+        self.tick_ingest_only_with_ratchet_tree(None).await
+    }
+
+    /// Ingest every message in the mailbox without running convergence, attaching
+    /// an optional out-of-band ratchet tree to sealed Welcome deliveries.
+    pub async fn tick_ingest_only_with_ratchet_tree(
+        &mut self,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Vec<Result<IngestOutcome, EngineError>> {
         let inbound = self.bus.mailbox(self.bus_id);
         let mut outcomes = Vec::with_capacity(inbound.len());
         for msg in inbound {
@@ -3134,7 +3221,8 @@ impl HarnessClient {
             let result = match self.engine_mut().ingest(msg.clone()) {
                 Ok(IngestOutcome::InboxSealed) => {
                     let unsealed = self.sealer().unseal(&msg).await;
-                    self.engine_mut().ingest_unsealed(msg, unsealed)
+                    self.engine_mut()
+                        .ingest_unsealed_with_ratchet_tree(msg, unsealed, ratchet_tree)
                 }
                 result => result,
             };

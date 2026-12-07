@@ -602,6 +602,19 @@ pub struct Engine<S: StorageProvider> {
     /// production contract.
     pub(crate) foreground_deferred_peel_budget_ms: u64,
     pub(crate) foreground_deferred_peel_rows: usize,
+    /// In-memory O(1) index of stored `PendingWelcome` ids that carry
+    /// `reinit_deferred: Some(...)`, avoiding a `list_welcomes()` table scan on
+    /// every ingested message's dedup check.
+    pub(crate) deferred_reinit_welcome_ids: HashSet<MessageId>,
+    /// Predecessor/candidate group ids that currently hold live un-erased `ReInit`
+    /// guard state (`Group::reinitialized` with `!resumption_psk_erased` or
+    /// `GroupMaintenanceState::reinit_candidates`). `None` before hydration in
+    /// raw unit-test fixtures; `Some(set)` after `hydrate_stable_groups_from_storage`.
+    pub(crate) reinit_guard_groups: Option<HashSet<GroupId>>,
+    /// Group ids settled into `Reinitialized`, avoiding a full `Group` JSON read
+    /// on every ingest/send check. `None` before hydration in raw unit-test
+    /// fixtures; `Some(set)` after `hydrate_stable_groups_from_storage`.
+    pub(crate) reinitialized_group_ids: Option<HashSet<GroupId>>,
 }
 
 // ── Builder ─────────────────────────────────────────────────────────────────
@@ -954,6 +967,10 @@ impl<S: StorageProvider> EngineBuilder<S> {
             crate::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_ACCOUNT,
         );
 
+        // Populated during `hydrate_stable_groups_from_storage` to keep open-time
+        // builder construction free of extra `list_welcomes()` scans.
+        let deferred_reinit_welcome_ids = HashSet::new();
+
         let convergence_clock_instance_id = self.entropy.next_u64();
         Ok(Engine {
             storage: Arc::new(self.storage),
@@ -1032,6 +1049,9 @@ impl<S: StorageProvider> EngineBuilder<S> {
             foreground_deferred_peel_budget_ms:
                 crate::message_processor::FOREGROUND_DEFERRED_PEEL_BUDGET_MS,
             foreground_deferred_peel_rows: crate::message_processor::MAX_FOREGROUND_DEFERRED_ROWS,
+            deferred_reinit_welcome_ids,
+            reinit_guard_groups: None,
+            reinitialized_group_ids: None,
         })
     }
 }
@@ -1289,14 +1309,16 @@ impl<S: StorageProvider> Engine<S> {
             clippy::disallowed_methods,
             reason = "the oracle reads the stored state it checks"
         )]
-        match self.storage.get_group(group_id) {
-            Ok(_) => {}
+        let group_record = match self.storage.get_group(group_id) {
+            Ok(group) => group,
             Err(cgka_traits::storage::StorageError::NotFound) => {
                 return Ok(roster.map(|_| "a group with no record holds a committed roster".into()));
             }
             Err(error) => return Err(error.into()),
-        }
+        };
         let expected = if let Some(tombstone) = self.storage.disband_tombstone(group_id)? {
+            cgka_traits::storage::CommittedMembers::of_members(&tombstone.former_members)
+        } else if let Some(tombstone) = group_record.reinitialized.as_ref() {
             cgka_traits::storage::CommittedMembers::of_members(&tombstone.former_members)
         } else {
             let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -1312,16 +1334,30 @@ impl<S: StorageProvider> Engine<S> {
             match crate::group_lifecycle::committed_membership(&mls_group) {
                 Some(expected) => expected,
                 None => {
-                    // Disbanded, not settled: the roster is the members the
-                    // disband ended, which its candidates for this epoch hold.
-                    // Rival disbands of one epoch each count as evidence.
+                    // Disbanded or Reinitialized, not settled yet: the roster
+                    // is the members ended/captured by the terminal candidate
+                    // at this epoch.
+                    let candidate_epoch = EpochId(mls_group.epoch().as_u64());
                     let mut evidence = crate::disband::unsettled_disband_evidence(
                         self.storage.as_ref(),
                         group_id,
-                        EpochId(mls_group.epoch().as_u64()),
+                        candidate_epoch,
                     )?;
+                    if let Some(maintenance) = self.storage.maintenance_storage()
+                        && let Some(state) = maintenance.group_maintenance(group_id)?
+                    {
+                        for candidate in state.reinit_candidates {
+                            if candidate.source_epoch.0.saturating_add(1) == candidate_epoch.0 {
+                                evidence.push(cgka_traits::storage::CommittedMembers::of_members(
+                                    &candidate.former_members,
+                                ));
+                            }
+                        }
+                    }
                     if evidence.is_empty() {
-                        return Ok(Some("a Disbanded group holds no disband evidence".into()));
+                        return Ok(Some(
+                            "an inactive terminal group holds no disband or reinit evidence".into(),
+                        ));
                     }
                     let held = roster.as_ref().map(|roster| &roster.members);
                     let index = evidence
@@ -1774,6 +1810,9 @@ impl<S: StorageProvider> Engine<S> {
             }
             Some(crate::epoch_manager::PendingKind::Disband) => {
                 Ok(cgka_traits::FanoutPendingKind::Disband)
+            }
+            Some(crate::epoch_manager::PendingKind::ReInit) => {
+                Ok(cgka_traits::FanoutPendingKind::ReInit)
             }
             None => Err(EngineError::UnknownPending),
         }
@@ -2797,10 +2836,13 @@ impl<S: StorageProvider> Engine<S> {
             .list_disband_tombstones()?
             .into_iter()
             .collect();
+        let now_secs = self.wall_clock.now().0;
         let mut stored_group_ids = HashSet::with_capacity(records.len());
         let mut seeded_group_epochs: HashMap<GroupId, EpochId> = HashMap::new();
+        let mut reinit_guards: HashSet<GroupId> = HashSet::new();
+        let mut reinitialized_groups: HashSet<GroupId> = HashSet::new();
         for record in records {
-            let group = match record {
+            let mut group = match record {
                 Ok(group) => group,
                 Err(group_id) => {
                     stored_group_ids.insert(group_id.clone());
@@ -2815,6 +2857,62 @@ impl<S: StorageProvider> Engine<S> {
                     continue;
                 }
             };
+            if group.disbanded.is_none()
+                && !tombstones.contains_key(&group.id)
+                && let Some(reinit_tombstone) = group.reinitialized.clone()
+            {
+                stored_group_ids.insert(group.id.clone());
+                if !reinit_tombstone.resumption_psk_erased
+                    && now_secs >= reinit_tombstone.abandonment_deadline
+                {
+                    let mut erased_group = group.clone();
+                    if let Some(tomb) = erased_group.reinitialized.as_mut() {
+                        tomb.openmls_reinit_info = None;
+                        tomb.resumption_psk_erased = true;
+                        tomb.staged_creator_offers = None;
+                    }
+                    let erase_res =
+                        self.storage
+                            .with_transaction(|storage| -> Result<(), EngineError> {
+                                storage.put_group_keeping_roster(&erased_group)?;
+                                crate::reinit::delete_local_reinit_offers_for_group(
+                                    storage,
+                                    &erased_group.id,
+                                )?;
+                                Ok(())
+                            });
+                    if erase_res.is_ok() {
+                        group = erased_group;
+                    } else {
+                        tracing::debug!(
+                            target: "cgka_engine::hydrate",
+                            method = "hydrate_stable_groups_from_storage",
+                            error_kind = "sweep_expired_reinit_predecessors_failed",
+                            "open-time ReInit abandonment sweep failed cleanly; retained for retry"
+                        );
+                    }
+                }
+                let guard_erased = group
+                    .reinitialized
+                    .as_ref()
+                    .is_none_or(|t| t.resumption_psk_erased);
+                if !guard_erased {
+                    reinit_guards.insert(group.id.clone());
+                }
+                if let Err(reason) = self.backfill_committed_roster(
+                    &group.id,
+                    &cgka_traits::storage::CommittedMembers::of_members(
+                        &reinit_tombstone.former_members,
+                    ),
+                ) {
+                    self.quarantine_stored_group_on_hydrate(&group.id, reason);
+                    continue;
+                }
+                let reinit_gid = group.id.clone();
+                self.restore_reinit_tombstone(group)?;
+                reinitialized_groups.insert(reinit_gid);
+                continue;
+            }
             stored_group_ids.insert(group.id.clone());
             if self.epoch_manager.state(&group.id).is_some()
                 || self.quarantined_groups.contains_key(&group.id)
@@ -2951,6 +3049,24 @@ impl<S: StorageProvider> Engine<S> {
                 self.restore_disband_tombstone(group_id, tombstone)?;
             }
         }
+        if let Some(maintenance) = self.storage.maintenance_storage() {
+            let stored_ids: Vec<GroupId> = stored_group_ids.iter().cloned().collect();
+            for gid in maintenance.list_reinit_guard_group_ids(&stored_ids)? {
+                if stored_group_ids.contains(&gid) {
+                    reinit_guards.insert(gid);
+                }
+            }
+        }
+        self.deferred_reinit_welcome_ids = self
+            .storage
+            .list_welcomes()?
+            .into_iter()
+            .filter(|w| w.reinit_deferred.is_some())
+            .map(|w| w.message_id)
+            .collect();
+        self.reinit_guard_groups = Some(reinit_guards);
+        self.reinitialized_group_ids = Some(reinitialized_groups);
+
         let stored_group_count = stored_group_ids.len();
         tracing::debug!(
             target: "cgka_engine::hydrate",
@@ -2975,6 +3091,16 @@ impl<S: StorageProvider> Engine<S> {
             // `ensure_hydrated`; the rest of the account still opens.
             let _ = self.ensure_hydrated(&group_id);
         }
+        if !self.deferred_reinit_welcome_ids.is_empty()
+            && self.reevaluate_pending_reinit_welcomes().is_err()
+        {
+            tracing::debug!(
+                target: "cgka_engine::hydrate",
+                method = "hydrate_all_stored_groups",
+                error_kind = "reevaluate_pending_reinit_welcomes_failed",
+                "eager open deferred ReInit Welcome retry failed cleanly; retained for retry"
+            );
+        }
         Ok(())
     }
 
@@ -2994,6 +3120,31 @@ impl<S: StorageProvider> Engine<S> {
     /// Quarantined groups are also omitted: they use the separate recovery
     /// surface and must not be projected as healthy.
     pub fn live_group_ids(&self) -> Result<Vec<GroupId>, EngineError> {
+        let records = self.non_quarantined_group_records()?;
+        Ok(records
+            .into_iter()
+            .filter(|group| {
+                !group.removed
+                    && self.epoch_manager.state(&group.id).is_some_and(|state| {
+                        !matches!(
+                            state,
+                            cgka_traits::engine_state::EpochState::Disbanded(_)
+                                | cgka_traits::engine_state::EpochState::Reinitialized(_)
+                        )
+                    })
+            })
+            .map(|group| group.id)
+            .collect())
+    }
+
+    pub(crate) fn non_quarantined_group_records(&self) -> Result<Vec<Group>, EngineError> {
+        self.non_quarantined_group_records_in(&self.storage)
+    }
+
+    pub(crate) fn non_quarantined_group_records_in(
+        &self,
+        storage: &S,
+    ) -> Result<Vec<Group>, EngineError> {
         // One listing, not `list_groups` plus a per-group record read: the
         // backend answers id order and terminal marker in a single query. Raw,
         // because the filter below drops quarantined groups itself.
@@ -3001,17 +3152,10 @@ impl<S: StorageProvider> Engine<S> {
             clippy::disallowed_methods,
             reason = "one raw listing; the filter below drops quarantined groups itself"
         )]
-        let records = self.storage.list_group_records()?;
+        let records = storage.list_group_records()?;
         Ok(records
             .into_iter()
-            .filter(|group| {
-                !group.removed
-                    && self.quarantined_reason(&group.id).is_none()
-                    && self.epoch_manager.state(&group.id).is_some_and(|state| {
-                        !matches!(state, cgka_traits::engine_state::EpochState::Disbanded(_))
-                    })
-            })
-            .map(|group| group.id)
+            .filter(|group| self.quarantined_reason(&group.id).is_none())
             .collect())
     }
 
@@ -3108,6 +3252,40 @@ impl<S: StorageProvider> Engine<S> {
                 method = "restore_disband_tombstone",
                 error_kind = "mark_disband_tombstone_announced_failed",
                 "terminal guard replayed but not marked announced; the next open replays it again"
+            );
+        }
+        Ok(())
+    }
+
+    fn restore_reinit_tombstone(&mut self, mut group: Group) -> Result<(), EngineError> {
+        let Some(tomb) = group.reinitialized.as_mut() else {
+            return Ok(());
+        };
+        self.epoch_manager
+            .restore_reinitialized(group.id.clone(), tomb.old_group_epoch)?;
+        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+            reinitialized.insert(group.id.clone());
+        }
+        if tomb.announced {
+            return Ok(());
+        }
+        self.events_buf.push_back(GroupEvent::GroupStateChanged {
+            group_id: group.id.clone(),
+            epoch: tomb.old_group_epoch,
+            actor: Some(tomb.primary_creator.clone()),
+            change: GroupStateChange::GroupReinitialized {
+                new_group_id: tomb.new_group_id.clone(),
+                new_ciphersuite: tomb.new_ciphersuite,
+            },
+            origin_commit_id: tomb.origin_commit_id.clone(),
+        });
+        tomb.announced = true;
+        if self.storage.put_group_keeping_roster(&group).is_err() {
+            tracing::debug!(
+                target: "cgka_engine::hydrate",
+                method = "restore_reinit_tombstone",
+                error_kind = "mark_reinit_tombstone_announced_failed",
+                "terminal reinit guard replayed but not marked announced; the next open replays it again"
             );
         }
         Ok(())
@@ -3212,6 +3390,22 @@ impl<S: StorageProvider> Engine<S> {
             )?;
             self.restore_disband_tombstone(group_id.clone(), tombstone)
                 .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+            return Ok(epoch);
+        }
+        if let Some(reinit_tombstone) = group.reinitialized.as_ref() {
+            let epoch = reinit_tombstone.old_group_epoch;
+            let keep_guard = !reinit_tombstone.resumption_psk_erased;
+            self.backfill_committed_roster(
+                group_id,
+                &cgka_traits::storage::CommittedMembers::of_members(
+                    &reinit_tombstone.former_members,
+                ),
+            )?;
+            self.restore_reinit_tombstone(group)
+                .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+            if keep_guard && let Some(guards) = self.reinit_guard_groups.as_mut() {
+                guards.insert(group_id.clone());
+            }
             return Ok(epoch);
         }
 
@@ -3704,6 +3898,7 @@ impl<S: StorageProvider> Engine<S> {
                 cgka_traits::FanoutPendingKind::Disband => {
                     crate::epoch_manager::PendingKind::Disband
                 }
+                cgka_traits::FanoutPendingKind::ReInit => crate::epoch_manager::PendingKind::ReInit,
             };
             self.epoch_manager
                 .restore_pending(
@@ -3782,6 +3977,11 @@ impl<S: StorageProvider> Engine<S> {
             && self
                 .disband_request_pending(group_id)
                 .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+        let has_pending_reinit = !group.is_terminal()
+            && !group.unrecoverable
+            && self
+                .reinitializing_in_progress(group_id)
+                .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
         // A leave request may owe a step-down or SelfRemove that nothing else
         // records; the scheduler reads `leave_redrive_owed` to decide.
         let has_leave_request = self.leave_requests.contains_key(group_id);
@@ -3791,6 +3991,7 @@ impl<S: StorageProvider> Engine<S> {
             || has_deferred_peels
             || restored_self_remove_work
             || has_pending_disband
+            || has_pending_reinit
             || has_leave_request
         {
             self.schedule_pending_convergence_group(group_id);
@@ -4444,6 +4645,9 @@ impl<S: StorageProvider> Engine<S> {
         reason: GroupHydrationQuarantineReason,
     ) {
         self.invalidate_deferred_peel_candidate_cache(group_id);
+        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+            reinitialized.remove(group_id);
+        }
         let reason_tag = hydration_quarantine_reason_tag(reason);
         let group_digest = hydration_quarantine_group_digest(group_id);
         tracing::warn!(
@@ -4638,6 +4842,17 @@ impl<S: StorageProvider> Engine<S> {
         // after a panic unwound past the call that would have (mdk#3272).
         self.quarantine_failed_rewinds();
         if !self.unhydrated_groups.contains(group_id) {
+            if !self.deferred_reinit_welcome_ids.is_empty()
+                && self.has_reinit_tombstone(group_id).unwrap_or(false)
+                && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
+            {
+                tracing::debug!(
+                    target: "cgka_engine::hydrate",
+                    method = "ensure_hydrated",
+                    error_kind = "reevaluate_deferred_reinit_welcomes_failed",
+                    "reinitialized predecessor deferred ReInit Welcome retry failed cleanly; retained for retry"
+                );
+            }
             return Ok(());
         }
         self.unhydrated_groups.remove(group_id);
@@ -4650,6 +4865,16 @@ impl<S: StorageProvider> Engine<S> {
         match self.hydrate_one_stored_group(group_id) {
             Ok(_epoch) => {
                 self.route_backfill_pending.remove(group_id);
+                if !self.deferred_reinit_welcome_ids.is_empty()
+                    && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
+                {
+                    tracing::debug!(
+                        target: "cgka_engine::hydrate",
+                        method = "ensure_hydrated",
+                        error_kind = "reevaluate_deferred_reinit_welcomes_failed",
+                        "per-group deferred ReInit Welcome retry failed cleanly; retained for retry"
+                    );
+                }
                 Ok(())
             }
             Err(reason) => {
@@ -4677,6 +4902,11 @@ impl<S: StorageProvider> Engine<S> {
                 .cloned(),
         );
         ids
+    }
+
+    /// Whether any durable deferred `ReInit` Welcome awaits re-evaluation.
+    pub fn has_pending_deferred_reinit_welcomes(&self) -> bool {
+        !self.deferred_reinit_welcome_ids.is_empty()
     }
 
     /// Re-attempt hydration of a single quarantined group.
@@ -4754,6 +4984,16 @@ impl<S: StorageProvider> Engine<S> {
                 // group so the application's convergence drain replays them
                 // now that the group is live again.
                 self.schedule_pending_convergence_group(group_id);
+                if !self.deferred_reinit_welcome_ids.is_empty()
+                    && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
+                {
+                    tracing::debug!(
+                        target: "cgka_engine::hydrate",
+                        method = "retry_hydrate_quarantined_group",
+                        error_kind = "reevaluate_deferred_reinit_welcomes_failed",
+                        "per-group deferred ReInit Welcome retry failed cleanly; retained for retry"
+                    );
+                }
                 Ok(true)
             }
             Err(reason) => {
@@ -5057,6 +5297,12 @@ impl<S: StorageProvider> Engine<S> {
         self.epoch_manager.forget_group(group_id);
         self.unhydrated_groups.remove(group_id);
         self.quarantined_groups.remove(group_id);
+        if let Some(guards) = self.reinit_guard_groups.as_mut() {
+            guards.remove(group_id);
+        }
+        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+            reinitialized.remove(group_id);
+        }
         self.rewinds.forget(group_id);
         // Recompute the account byte budget lazily from the remaining durable rows.
         self.deferred_peel_account = Default::default();
@@ -5132,7 +5378,11 @@ impl<S: StorageProvider> Engine<S> {
     /// without reaching into OpenMLS internals.
     pub fn group_record(&self, group_id: &GroupId) -> Result<Group, EngineError> {
         self.ensure_group_live(group_id)?;
-        self.live_group_record(group_id)
+        let mut group = self.live_group_record(group_id)?;
+        if let Some(tomb) = group.reinitialized.take() {
+            group.reinitialized = Some(tomb.without_secrets());
+        }
+        Ok(group)
     }
 
     /// The undecryptable transport objects this device retained for a group

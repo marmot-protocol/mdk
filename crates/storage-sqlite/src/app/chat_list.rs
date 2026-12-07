@@ -208,7 +208,11 @@ pub fn select_reusable_direct_conversation(
 fn direct_row_is_reusable(row: &ChatListRow) -> bool {
     row.conversation_kind == ChatConversationKind::Direct
         && row.self_membership == SelfMembership::Member
-        && row.lifecycle_state != cgka_traits::GroupLifecycleState::Disbanded
+        && !matches!(
+            row.lifecycle_state,
+            cgka_traits::GroupLifecycleState::Disbanded
+                | cgka_traits::GroupLifecycleState::Reinitialized
+        )
         && !row.disbanding
         && row.leave_requested_at_ms.is_none()
 }

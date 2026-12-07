@@ -1602,6 +1602,10 @@ async fn chat_list_draft_acceptance_rollback_and_lag_use_authoritative_store() {
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         })
         .unwrap();
     let intent = QueuedOutboundIntent {

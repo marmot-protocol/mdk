@@ -1772,6 +1772,14 @@ where
         self.session.unhydrated_group_ids()
     }
 
+    pub fn has_pending_deferred_reinit_welcomes(&self) -> bool {
+        self.session.has_pending_deferred_reinit_welcomes()
+    }
+
+    pub fn reevaluate_pending_reinit_welcomes(&mut self) -> SessionResult<usize> {
+        self.session.reevaluate_pending_reinit_welcomes()
+    }
+
     pub fn ensure_group_hydrated(&mut self, group_id: &GroupId) -> SessionResult<bool> {
         self.session.ensure_group_hydrated(group_id)
     }
@@ -11827,6 +11835,7 @@ mod tests {
                     bytes: msg.payload.clone(),
                     key_package_event_id: None,
                     ratchet_tree_reference: None,
+                    key_package_ref: None,
                 },
                 origin: msg.clone(),
             })
