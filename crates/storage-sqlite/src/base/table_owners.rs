@@ -26,8 +26,8 @@ pub(crate) enum TableClass {
     /// What arrived and what is still owed. A drop loses history, evidence or
     /// queued work; some rows can be fetched again.
     Ledger,
-    /// Rows a function rebuilds in full. A drop loses nothing, except a gap
-    /// the table's entry names.
+    /// Rows its cache in `app::caches` rebuilds in full. A drop loses nothing,
+    /// except a gap the table's entry names.
     Cache,
 }
 
@@ -45,10 +45,12 @@ pub(crate) enum TableClass {
 ///
 /// A table derived from other tables is not `Cache` until a function rebuilds
 /// it. Until then it keeps the class its content gives it, and a comment names
-/// its source. `message_timeline` is `Cache` with one gap, named at its entry.
+/// its source. `message_timeline` is `Cache` with gaps its cache names.
 #[rustfmt::skip]
 pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
-    // The migration ledger, and whether the database was created empty.
+    // The migration ledger, whether the database was created empty, and the
+    // version each cache was built at.
+    ("cache_schema_versions", Side::Base, TableClass::Truth),
     ("cgka_database_origin", Side::Base, TableClass::Truth),
     ("cgka_schema_migrations", Side::Base, TableClass::Truth),
     // The engine: `cgka_*`, OpenMLS values, the engine-to-app outbox and local forgets.
@@ -258,14 +260,11 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("message_draft_revisions", Side::App, TableClass::LocalState),
     ("message_draft_submissions", Side::App, TableClass::LocalState),
     ("message_drafts", Side::App, TableClass::LocalState),
-    // Derived from the `e` tags of `app_events`, one event at a time. It holds
-    // the only copy of tags that no longer decode (#3505).
+    // Derived from the `e` tags of `app_events`, one event at a time; no rebuild
+    // derives it yet. It holds the only copy of tags that no longer decode.
     ("message_modifier_edges", Side::App, TableClass::Ledger),
-    // `rebuild_message_timeline_for_group_tx` rebuilds a group's rows from
-    // `app_events`. One gap until #3505: it reads an event's tags as empty once
-    // they no longer decode, losing the media only this table holds and the
-    // targets (deletes, edits, reactions) only `message_modifier_edges` holds.
-    // Nothing may drop this table until then.
+    // The `timeline` cache in `app::caches` rebuilds it from `app_events`. That
+    // cache's doc names the gaps to settle before its first version bump.
     ("message_timeline", Side::App, TableClass::Cache),
     ("moderation_report_outbox", Side::App, TableClass::Ledger),
     ("notification_settings", Side::App, TableClass::LocalState),

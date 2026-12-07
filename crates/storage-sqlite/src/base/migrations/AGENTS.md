@@ -11,6 +11,8 @@ Shared-store migrations are separate (`../../shared/migrations.rs`).
   registry entry) in strict version order.
 - Prefer Rust migrations when data needs transformation; SQL-only DDL can still live inside `execute_batch`.
 - Keep migrations idempotent where SQLite supports it, but rely on `cgka_schema_migrations` for once-only execution.
+- Never change a `Cache` table (`../table_owners.rs`) here: its shape, indexes, triggers and rows change by a version
+  bump in `../../app/caches.rs`.
 - An empty database starts from `baseline.sql` (migrations through `BASELINE_VERSION` in `baseline.rs`) and replays
   only later migrations, so a new migration needs no baseline change. A value a fresh database draws for itself
   (random or clock) needs a `RENEWED_PER_DATABASE` entry and draws it in its own body; `baseline.sql` emits that

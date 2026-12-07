@@ -471,6 +471,8 @@ mod migration_0239_multi_suite_lifecycle_and_history_keys;
 mod migration_0240_durable_invite_plans;
 #[path = "migrations/0241_drop_legacy_attachment_partials.rs"]
 mod migration_0241_drop_legacy_attachment_partials;
+#[path = "migrations/0242_cache_schema_versions.rs"]
+mod migration_0242_cache_schema_versions;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1771,6 +1773,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0241_drop_legacy_attachment_partials",
         suspend_foreign_keys: &[],
         apply: migration_0241_drop_legacy_attachment_partials::apply,
+    },
+    Migration {
+        version: 242,
+        name: "0242_cache_schema_versions",
+        suspend_foreign_keys: &[],
+        apply: migration_0242_cache_schema_versions::apply,
     },
 ];
 
