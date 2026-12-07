@@ -654,6 +654,93 @@ impl AccountReplayCoverage {
         replayed
     }
 
+    /// Before retiring subscription `id`, turn any buffered history copy that
+    /// only `id`'s unfinished streams claim into a `replayed` obligation when
+    /// another active stream on the same `(group_id, route, relay)` is still
+    /// waiting for stored history from no later than the copy. Calling this
+    /// before `abandon_stream` lets an in-place repack owe the copy to its
+    /// replacement REQ instead of charging account-wide loss, matching fresh
+    /// activation replacement ([`Self::take_replayed_history`]).
+    pub(super) fn owe_retired_subscription_history(&mut self, id: &str) {
+        let mut owed = HashMap::<[u8; 32], ReplayedCopy>::new();
+        let native_ids = &self.native_ids;
+        let stored = &self.stored;
+        for (group_id, group) in &mut self.groups {
+            let copies = group
+                .events
+                .iter()
+                .filter(|(event_id, event)| {
+                    !event.retained
+                        && !native_ids.contains_key(*event_id)
+                        && !group.live.contains(*event_id)
+                })
+                .filter_map(|(event_id, event)| {
+                    let mut retiring_claims = 0usize;
+                    let mut floor = None::<u64>;
+                    let mut sources = Vec::new();
+                    let created_at = event.delivery.message.timestamp.0;
+                    for (owner, stream) in &group.streams {
+                        if owner.request.as_ref() != id
+                            || stream.phase == ReplayAdmission::Complete
+                            || !stream.claims.contains(event_id)
+                        {
+                            continue;
+                        }
+                        retiring_claims += 1;
+                        floor = Some(floor.map_or(stream.since, |f| f.min(stream.since)));
+                        let replacement_waiting =
+                            group.streams.iter().any(|(other_owner, other_stream)| {
+                                other_owner.request.as_ref() != id
+                                    && other_owner.route == owner.route
+                                    && other_owner.relay == owner.relay
+                                    && other_stream.phase == ReplayAdmission::Waiting
+                                    && other_stream.since <= created_at
+                                    && !stored
+                                        .get(other_owner.request.as_ref())
+                                        .and_then(|relays| relays.get(&other_owner.relay))
+                                        .is_some_and(|stored| stored.ended)
+                            });
+                        if replacement_waiting {
+                            sources.push((group_id.clone(), owner.route, owner.relay));
+                        }
+                    }
+                    (retiring_claims == event.owners && !sources.is_empty()).then_some((
+                        *event_id,
+                        sources,
+                        created_at,
+                        floor.unwrap_or(0),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            for (event_id, sources, created_at, floor) in copies {
+                let event = group
+                    .events
+                    .remove(&event_id)
+                    .expect("retired replayed copy is buffered");
+                for (owner, stream) in &mut group.streams {
+                    if owner.request.as_ref() == id {
+                        stream.claims.remove(&event_id);
+                    }
+                }
+                self.buffered_items -= 1;
+                self.buffered_bytes -= event.delivery.message.payload.len();
+                owed.entry(event_id)
+                    .and_modify(|copy| {
+                        copy.sources.extend(sources.iter().cloned());
+                        copy.floor = copy.floor.min(floor);
+                    })
+                    .or_insert(ReplayedCopy {
+                        sources,
+                        created_at,
+                        floor,
+                    });
+            }
+        }
+        if !owed.is_empty() {
+            self.owe_replayed_history(owed);
+        }
+    }
+
     /// Owe the history copies a replaced coverage dropped because the REQs
     /// this one tracks ask for them again ([`Self::take_replayed_history`]).
     /// A copy that comes again into this coverage is no longer owed
@@ -1953,6 +2040,107 @@ mod tests {
             held_routes(&coverage),
             vec![[0u8; 32], [1u8; 32]],
             "group 1 joins held_frame_routes only after a live frame is held for it"
+        );
+    }
+
+    /// Retiring an unfinished repacked batch while its committed replacement
+    /// batch is already waiting on the same route and relay from no later a
+    /// floor owes its buffered history copies instead of charging account-wide
+    /// loss. If the replacement delivers the copy, no loss is charged; if the
+    /// replacement ends without it, the retired stream's floor is charged.
+    #[tokio::test]
+    async fn retiring_unfinished_repacked_batch_owes_history_to_replacement_instead_of_losing_it() {
+        let (mut coverage, old_id, losses) = fenced_coverage(true);
+        let (tx, _rx) = mpsc::channel(8);
+
+        // Old batch receives a stored history copy on relay 1 before EOSE.
+        coverage.record_stored_event(&old_id, RelayIndex(1), 150);
+        coverage
+            .stage_delivery(
+                delivery(0, 150, 7, &old_id, 1),
+                Some(RelayIndex(1)),
+                ReplayInput::History,
+                &tx,
+            )
+            .unwrap();
+
+        // A committed repack installs a new batch (batch 1) covering the same
+        // group 0 on relay 1 from the same floor (`SINCE`), before retiring
+        // `old_id`.
+        let new_batch = pack_group_batches(
+            &account(),
+            &[route(0), route(1), route(2)],
+            SubscriptionAttempt::INITIAL,
+            1,
+        )
+        .remove(0);
+        let new_id = new_batch.subscription_id();
+        coverage.add_subscription(
+            new_id.clone(),
+            &new_batch,
+            HashMap::from([
+                (RelayIndex(1), RelayReplay::Awaiting),
+                (RelayIndex(2), RelayReplay::Awaiting),
+            ]),
+            &HashMap::new(),
+        );
+        coverage.remove_subscription(&old_id);
+
+        assert!(
+            losses.pending.lock().unwrap().remove(&account()).is_none(),
+            "retiring an unfinished batch whose replacement asks for the same copy must not charge immediate loss"
+        );
+        assert!(
+            coverage.admission_pending(),
+            "the owed copy must keep admission pending until the replacement brings it"
+        );
+
+        // Replacement delivers the copy and finishes EOSE: zero loss.
+        coverage.record_stored_event(&new_id, RelayIndex(1), 150);
+        coverage
+            .stage_delivery(
+                delivery(0, 150, 7, &new_id, 1),
+                Some(RelayIndex(1)),
+                ReplayInput::History,
+                &tx,
+            )
+            .unwrap();
+        coverage.record_eose(&new_id, RelayIndex(1));
+        coverage.record_eose(&new_id, RelayIndex(2));
+        assert!(
+            losses.pending.lock().unwrap().remove(&account()).is_none(),
+            "discharging the owed copy on the replacement batch must record zero loss"
+        );
+
+        // Second case: when a replacement reaches EOSE without bringing the
+        // owed copy, the retired stream's floor is charged as loss.
+        let (mut coverage2, old_id2, losses2) = fenced_coverage(true);
+        let (tx2, _rx2) = mpsc::channel(8);
+        coverage2.record_stored_event(&old_id2, RelayIndex(1), 150);
+        coverage2
+            .stage_delivery(
+                delivery(0, 150, 8, &old_id2, 1),
+                Some(RelayIndex(1)),
+                ReplayInput::History,
+                &tx2,
+            )
+            .unwrap();
+        coverage2.add_subscription(
+            new_id.clone(),
+            &new_batch,
+            HashMap::from([
+                (RelayIndex(1), RelayReplay::Awaiting),
+                (RelayIndex(2), RelayReplay::Awaiting),
+            ]),
+            &HashMap::new(),
+        );
+        coverage2.remove_subscription(&old_id2);
+        assert!(losses2.pending.lock().unwrap().remove(&account()).is_none());
+        coverage2.record_eose(&new_id, RelayIndex(1));
+        assert_eq!(
+            losses2.pending.lock().unwrap().remove(&account()),
+            Some(NostrNotificationLossFloor::from_since(Some(SINCE))),
+            "replacement EOSE without the owed copy must charge the retired stream's floor"
         );
     }
 }
