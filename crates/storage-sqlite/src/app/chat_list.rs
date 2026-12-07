@@ -1174,8 +1174,8 @@ pub(crate) fn rebuild_all_chat_list_rows_tx(
     for group in groups {
         rebuild_chat_list_row_for_group_tx(tx, local_account_id_hex, group, mention_classifier)?;
     }
-    // Upsert in place so durable activity anchors survive a projection rebuild
-    // after their preview rows have been securely pruned. Remove only true
+    // Upsert in place so the presentation columns, which the runtime fills
+    // from outside this database, survive a rebuild. Remove only true
     // orphans; normal account-group deletion already cascades this table.
     tx.execute_cached(
         "DELETE FROM chat_list_rows
@@ -1186,9 +1186,6 @@ pub(crate) fn rebuild_all_chat_list_rows_tx(
         [],
     )
     .storage()?;
-    // A full rebuild reconciles every derived field covered by the current
-    // projection contract, including mentions and kind-1210 activity.
-    set_chat_list_projection_version_tx(tx, CHAT_LIST_PROJECTION_VERSION)?;
     Ok(())
 }
 
@@ -1287,16 +1284,6 @@ fn dirty_unread_messages_are_covered_tx(
     Ok(true)
 }
 
-/// Current chat-list projection reconciliation version.
-///
-/// Version 1 covered unread-mention counts (#750). Version 2 additionally
-/// projects kind-1210 group-system rows into preview, activity, and unread state
-/// (#822). Version 3 materializes per-message unread membership so incremental
-/// refreshes do not rescan the unread window. Version 5 counts NIP-22 thread
-/// messages as chat activity. The persisted column keeps its legacy `mention_counts_version` name
-/// for schema compatibility, but now gates the complete derived-row contract.
-const CHAT_LIST_PROJECTION_VERSION: i64 = 5;
-
 const CHAT_LIST_GROUP_ACTIVITY_TYPES: [&str; 5] = [
     GROUP_SYSTEM_TYPE_MEMBER_ADDED,
     GROUP_SYSTEM_TYPE_MEMBER_REMOVED,
@@ -1365,9 +1352,9 @@ fn accepted_activity_insert_order_high_water_sql(group_id_expression: &str) -> S
     format!(
         "MAX(
             COALESCE((
-                SELECT boundary.accepted_activity_insert_order
-                FROM chat_list_rows AS boundary
-                WHERE boundary.group_id_hex = {group_id_expression}
+                SELECT anchor.accepted_activity_insert_order
+                FROM chat_activity_anchors AS anchor
+                WHERE anchor.group_id_hex = {group_id_expression}
             ), 0),
             COALESCE(({latest}), 0)
          )"
@@ -1503,35 +1490,11 @@ struct LatestChatListMessage {
     canonical_order_prefix: (u8, u64, u8, u64),
 }
 
-fn chat_list_projection_version_tx(tx: &Connection) -> StorageResult<i64> {
-    Ok(tx
-        .query_row_cached(
-            "SELECT mention_counts_version FROM chat_list_projection_meta WHERE id = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .storage()?
-        .unwrap_or(0))
-}
-
-fn set_chat_list_projection_version_tx(tx: &Connection, version: i64) -> StorageResult<()> {
-    tx.execute_cached(
-        "UPDATE chat_list_projection_meta SET mention_counts_version = ?1 WHERE id = 1",
-        params![version],
-    )
-    .storage()?;
-    Ok(())
-}
-
 /// Deliberately does not consider pending-leave state.
 /// `ChatListRow::leave_requested_at_ms` is derived at read time rather than
 /// materialized, so there is no stored value that can drift out of date — and
 /// comparing a read-time-only field here would mark every row stale forever.
 fn chat_list_projection_complete_tx(tx: &Connection) -> StorageResult<bool> {
-    if chat_list_projection_version_tx(tx)? < CHAT_LIST_PROJECTION_VERSION {
-        return Ok(false);
-    }
     let activity_filter = chat_list_activity_filter_sql("mt.");
     let preview_order = chat_list_preview_order_desc("mt.");
     let preview_eligibility = chat_list_preview_eligibility_sql("mt.", "ag.group_id_hex");
@@ -1661,6 +1624,8 @@ fn chat_list_projection_complete_tx(tx: &Connection) -> StorageResult<bool> {
                 FROM account_groups AS ag
                 JOIN chat_list_rows AS row
                     ON row.group_id_hex = ag.group_id_hex
+                LEFT JOIN chat_activity_anchors AS anchor
+                    ON anchor.group_id_hex = ag.group_id_hex
                 WHERE row.updated_at < COALESCE((
                         SELECT MAX(mt.received_at)
                         FROM message_timeline AS mt
@@ -1716,7 +1681,7 @@ fn chat_list_projection_complete_tx(tx: &Connection) -> StorageResult<bool> {
                           AND mt.message_id_hex = row.last_message_id_hex
                      ), 'not_applicable')
                    OR row.activity_sort_at IS NOT COALESCE(NULLIF(MAX(
-                        row.retained_activity_sort_at,
+                        COALESCE(anchor.retained_activity_sort_at, 0),
                         COALESCE(row.last_message_timeline_at, 0),
                         COALESCE((
                             SELECT read_state.last_read_timeline_at
@@ -1724,7 +1689,7 @@ fn chat_list_projection_complete_tx(tx: &Connection) -> StorageResult<bool> {
                             WHERE read_state.group_id_hex = ag.group_id_hex
                         ), 0)
                      ), 0), ag.conversation_created_at)
-                   OR row.accepted_activity_insert_order < {accepted_high_water}
+                   OR COALESCE(anchor.accepted_activity_insert_order, 0) < {accepted_high_water}
              )"
         ),
         [],
@@ -1827,13 +1792,19 @@ fn write_chat_list_row_for_group_tx(
             unread_count, manually_marked_unread, unread_mention_count,
             first_unread_message_id_hex,
             last_read_message_id_hex, last_read_timeline_at,
-            conversation_created_at, activity_sort_at, retained_activity_sort_at,
-            accepted_activity_insert_order, updated_at, self_membership, last_message_deletion_source
+            conversation_created_at, activity_sort_at,
+            updated_at, self_membership, last_message_deletion_source
          )
          VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-            ?21, ?22, ?23, ?24, ?25, ?26, ?27, COALESCE(NULLIF(?28, 0), ?27), 0, ?29, ?30, ?31, ?32
+            ?21, ?22, ?23, ?24, ?25, ?26, ?27,
+            -- A pruned chat keeps the place of the activity it lost.
+            COALESCE(NULLIF(MAX(?28, COALESCE((
+                SELECT retained_activity_sort_at FROM chat_activity_anchors
+                WHERE group_id_hex = ?1
+            ), 0)), 0), ?27),
+            ?29, ?30, ?31
          )
          ON CONFLICT(group_id_hex) DO UPDATE SET
             archived = excluded.archived,
@@ -1862,15 +1833,7 @@ fn write_chat_list_row_for_group_tx(
             last_read_message_id_hex = excluded.last_read_message_id_hex,
             last_read_timeline_at = excluded.last_read_timeline_at,
             conversation_created_at = excluded.conversation_created_at,
-            activity_sort_at = COALESCE(
-                NULLIF(MAX(?28, chat_list_rows.retained_activity_sort_at), 0),
-                excluded.conversation_created_at
-            ),
-            retained_activity_sort_at = chat_list_rows.retained_activity_sort_at,
-            accepted_activity_insert_order = MAX(
-                chat_list_rows.accepted_activity_insert_order,
-                excluded.accepted_activity_insert_order
-            ),
+            activity_sort_at = excluded.activity_sort_at,
             updated_at = excluded.updated_at,
             self_membership = excluded.self_membership,
             last_message_deletion_source = excluded.last_message_deletion_source",
@@ -1936,13 +1899,30 @@ fn write_chat_list_row_for_group_tx(
             )?,
             u64_to_i64(group.conversation_created_at)?,
             u64_to_i64(activity)?,
-            accepted_activity_insert_order,
             u64_to_i64(now)?,
             group.self_membership.as_str(),
-            latest_message.map(|m| m.deletion_source).unwrap_or_default().as_str(),
+            latest_message
+                .map(|m| m.deletion_source)
+                .unwrap_or_default()
+                .as_str(),
         ],
     )
     .storage()?;
+    // The accepted-activity high water only grows: an accepted row that is
+    // later invalidated or pruned still keeps older pending sends out of the
+    // preview.
+    if accepted_activity_insert_order > 0 {
+        tx.execute_cached(
+            "INSERT INTO chat_activity_anchors (group_id_hex, accepted_activity_insert_order)
+             VALUES (?1, ?2)
+             ON CONFLICT(group_id_hex) DO UPDATE SET
+                accepted_activity_insert_order = excluded.accepted_activity_insert_order
+             WHERE excluded.accepted_activity_insert_order
+                > chat_activity_anchors.accepted_activity_insert_order",
+            params![&group.group_id_hex, accepted_activity_insert_order],
+        )
+        .storage()?;
+    }
     Ok(())
 }
 

@@ -8012,7 +8012,13 @@ impl MarmotApp {
         let storage = opened?;
         // Still under the database guard and before publication, so no reader
         // sees a cache whose version changed.
-        storage.app_storage().install_caches()?;
+        let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
+        storage
+            .app_storage()
+            .install_caches(&storage_sqlite::CacheRebuildContext {
+                local_account_id_hex: &account.account_id_hex,
+                mention_classifier: &classifier,
+            })?;
         // Registering under `lifecycle` is what keeps this connection
         // reachable by a later `close_storage`; see `begin_storage_open`.
         self.inner

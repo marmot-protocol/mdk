@@ -36,7 +36,8 @@ pub(crate) enum TableClass {
 ///
 /// 1. Is its side `Base` or `Protocol`? `Truth`, whatever its name or content.
 /// 2. Does a function in this crate rebuild every stored column of every row,
-///    reading only tables that are not `Cache`? `Cache`.
+///    reading only tables that are not `Cache` or that a cache installed
+///    before it holds? `Cache`.
 /// 3. Does it hold something the user settled on this device (a setting, a
 ///    decision, a draft or a trust grant), or only bookkeeping for such a
 ///    table? `LocalState`.
@@ -192,20 +193,18 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     // Derived from `account_groups` and `user_blocks` by five triggers.
     ("blocked_pending_invites", Side::App, TableClass::Ledger),
     ("blocked_welcome_dismissals", Side::App, TableClass::LocalState),
-    ("chat_list_navigation_meta", Side::App, TableClass::Ledger),
-    ("chat_list_projection_meta", Side::App, TableClass::Ledger),
+    // The latest pruned activity and the accepted-activity high water of each
+    // chat: what the chat list's order keeps after its history is gone.
+    ("chat_activity_anchors", Side::App, TableClass::Ledger),
+    ("chat_list_navigation_meta", Side::App, TableClass::Cache),
     // Derived from `account_groups`, `message_timeline`,
-    // `conversation_read_state` and the peer profile names its presentation
-    // reads, except the activity anchors kept after pruning (#3506).
+    // `conversation_read_state`, `chat_activity_anchors` and `chat_pin_positions`,
+    // except its presentation columns (`presentation_json`, its revisions and
+    // epoch, `search_text`): the runtime fills those from the shared directory.
     ("chat_list_rows", Side::App, TableClass::Ledger),
-    // Derived from `message_timeline` by three triggers.
-    ("chat_list_unread_dirty_messages", Side::App, TableClass::Ledger),
-    // Derived from `message_timeline` and `conversation_read_state` by
-    // `rebuild_unread_membership_tx`.
-    ("chat_list_unread_messages", Side::App, TableClass::Ledger),
-    // Derived with `chat_list_unread_messages`: the groups whose unread set
-    // is built.
-    ("chat_list_unread_ready_groups", Side::App, TableClass::Ledger),
+    ("chat_list_unread_dirty_messages", Side::App, TableClass::Cache),
+    ("chat_list_unread_messages", Side::App, TableClass::Cache),
+    ("chat_list_unread_ready_groups", Side::App, TableClass::Cache),
     ("chat_notification_settings", Side::App, TableClass::LocalState),
     ("chat_pin_positions", Side::App, TableClass::LocalState),
     ("chat_presentation_checkpoint", Side::App, TableClass::Ledger),

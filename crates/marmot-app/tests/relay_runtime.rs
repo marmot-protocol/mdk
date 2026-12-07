@@ -15049,10 +15049,10 @@ async fn create_group_detailed_returns_durable_emitted_chat_list_row() {
     // timestamps in `chat_list_projection_complete_tx`, so every rebuild
     // re-stamps it to wall-clock now even when the row is otherwise
     // identical. This is the account's first chat-list query, so
-    // `ensure_chat_list_projection` rebuilds the whole projection (a fresh
-    // database starts at projection version 0, and an earlier account-state
-    // save may already have marked it stale) instead of serving the row the
-    // create tail wrote. When a wall-clock second boundary falls between that
+    // `ensure_chat_list_projection` may rebuild the whole projection (it is
+    // not warm yet, and an earlier account-state save may already have
+    // marked it stale) instead of serving the row the create tail wrote.
+    // When a wall-clock second boundary falls between that
     // write and this query, the stamp moves forward by one. The durable-row
     // contract is every other field; the stamp may only advance.
     assert!(

@@ -2340,20 +2340,31 @@ fn retain_pruned_chat_activity_tx(
         }
     }
     if latest_pruned_activity.is_some() || accepted_activity_insert_order.is_some() {
+        let retained = latest_pruned_activity.unwrap_or(0);
+        let accepted = accepted_activity_insert_order.unwrap_or(0);
         tx.execute_cached(
-            "UPDATE chat_list_rows
-             SET retained_activity_sort_at = MAX(retained_activity_sort_at, ?2),
-                 activity_sort_at = MAX(activity_sort_at, ?2),
+            "INSERT INTO chat_activity_anchors (
+                 group_id_hex, retained_activity_sort_at, accepted_activity_insert_order
+             )
+             SELECT ?1, ?2, ?3 WHERE EXISTS (
+                 SELECT 1 FROM account_groups WHERE group_id_hex = ?1
+             )
+             ON CONFLICT(group_id_hex) DO UPDATE SET
+                 retained_activity_sort_at = MAX(
+                     chat_activity_anchors.retained_activity_sort_at,
+                     excluded.retained_activity_sort_at
+                 ),
                  accepted_activity_insert_order = MAX(
-                     accepted_activity_insert_order,
-                     ?3
-                 )
+                     chat_activity_anchors.accepted_activity_insert_order,
+                     excluded.accepted_activity_insert_order
+                 )",
+            params![group_id_hex, retained, accepted],
+        )
+        .storage()?;
+        tx.execute_cached(
+            "UPDATE chat_list_rows SET activity_sort_at = MAX(activity_sort_at, ?2)
              WHERE group_id_hex = ?1",
-            params![
-                group_id_hex,
-                latest_pruned_activity.unwrap_or(0),
-                accepted_activity_insert_order.unwrap_or(0)
-            ],
+            params![group_id_hex, retained],
         )
         .storage()?;
     }
@@ -2429,7 +2440,11 @@ fn refresh_chat_list_last_message_after_secure_prune_tx(
                  last_message_media_json = ?8,
                  last_message_delivery_state = ?9,
                  activity_sort_at = COALESCE(NULLIF(MAX(
-                     retained_activity_sort_at,
+                     COALESCE((
+                         SELECT retained_activity_sort_at
+                         FROM chat_activity_anchors
+                         WHERE group_id_hex = ?11
+                     ), 0),
                      ?6,
                      COALESCE((
                          SELECT last_read_timeline_at
@@ -2471,7 +2486,11 @@ fn refresh_chat_list_last_message_after_secure_prune_tx(
                  last_message_media_json = NULL,
                  last_message_delivery_state = 'not_applicable',
                  activity_sort_at = COALESCE(NULLIF(MAX(
-                     retained_activity_sort_at,
+                     COALESCE((
+                         SELECT retained_activity_sort_at
+                         FROM chat_activity_anchors
+                         WHERE group_id_hex = ?2
+                     ), 0),
                      COALESCE((
                          SELECT last_read_timeline_at
                          FROM conversation_read_state

@@ -1,5 +1,6 @@
 //! Caches: the `TableClass::Cache` tables of `base::table_owners`, each
-//! rebuilt in full by a function from tables that are not caches.
+//! rebuilt in full by a function from tables that are not caches, or from
+//! caches earlier in [`CACHES`], which install first.
 //!
 //! A cache changes shape by a version bump in [`CACHES`], never by a numbered
 //! migration. At account open, [`SqliteAppStorage::install_caches`] compares
@@ -14,6 +15,7 @@
 //! the drop and read the recreated table.
 
 use crate::SqliteResultExt;
+use crate::app::chat_list::{MentionClassifier, rebuild_all_chat_list_rows_tx};
 use crate::app::handle::SqliteAppStorage;
 use crate::app::timeline::rebuild_message_timeline_for_group_tx;
 use cgka_traits::storage::StorageResult;
@@ -26,7 +28,14 @@ pub(crate) struct CacheSchema {
     pub(crate) version: i64,
     pub(crate) tables: &'static [&'static str],
     pub(crate) ddl: &'static str,
-    pub(crate) rebuild: fn(&Connection) -> StorageResult<()>,
+    pub(crate) rebuild: fn(&Connection, &CacheRebuildContext<'_>) -> StorageResult<()>,
+}
+
+/// What a rebuild needs besides the database: the account whose mentions the
+/// chat list counts.
+pub struct CacheRebuildContext<'a> {
+    pub local_account_id_hex: &'a str,
+    pub mention_classifier: &'a MentionClassifier<'a>,
 }
 
 /// The chat timeline, rebuilt from `app_events` one group at a time.
@@ -51,17 +60,47 @@ pub(crate) const TIMELINE: CacheSchema = CacheSchema {
     rebuild: rebuild_timeline,
 };
 
-pub(crate) const CACHES: &[CacheSchema] = &[TIMELINE];
+/// The chat list's unread state, rebuilt with every chat-list row from the
+/// timeline, the read state and the account's groups.
+///
+/// `chat_list_rows` is not part of it: its presentation columns come from the
+/// runtime and the shared directory, which no rebuild here reads. A full
+/// rebuild still rewrites every other column of it.
+///
+/// Version 5 continues the counter `chat_list_projection_meta` held: version
+/// 1 counted unread mentions (#750), 2 projected kind-1210 membership rows
+/// (#822), 3 stored per-message unread membership, 5 counted NIP-22 thread
+/// messages as activity. Migration 0243 recorded each database's stored
+/// number, so one built at 5 adopts its tables without a rebuild.
+pub(crate) const CHAT_LIST: CacheSchema = CacheSchema {
+    name: "chat_list",
+    version: 5,
+    tables: &[
+        "chat_list_navigation_meta",
+        "chat_list_unread_dirty_messages",
+        "chat_list_unread_messages",
+        "chat_list_unread_ready_groups",
+    ],
+    ddl: include_str!("caches/chat_list_v5.sql"),
+    rebuild: rebuild_chat_list,
+};
+
+/// In install order: the chat list reads the timeline.
+pub(crate) const CACHES: &[CacheSchema] = &[TIMELINE, CHAT_LIST];
 
 impl SqliteAppStorage {
     /// Bring every cache to its registered version. Call once per account
     /// open, before any reader holds the storage.
-    pub fn install_caches(&self) -> StorageResult<()> {
-        install(self, CACHES)
+    pub fn install_caches(&self, context: &CacheRebuildContext<'_>) -> StorageResult<()> {
+        install(self, CACHES, context)
     }
 }
 
-pub(crate) fn install(storage: &SqliteAppStorage, caches: &[CacheSchema]) -> StorageResult<()> {
+pub(crate) fn install(
+    storage: &SqliteAppStorage,
+    caches: &[CacheSchema],
+    context: &CacheRebuildContext<'_>,
+) -> StorageResult<()> {
     for cache in caches {
         storage.with_transaction(|| {
             let conn = storage.lock()?;
@@ -83,7 +122,7 @@ pub(crate) fn install(storage: &SqliteAppStorage, caches: &[CacheSchema]) -> Sto
                     .storage()?;
             }
             conn.execute_batch(cache.ddl).storage()?;
-            (cache.rebuild)(&conn)?;
+            (cache.rebuild)(&conn, context)?;
             conn.execute(
                 "INSERT INTO cache_schema_versions (cache, version) VALUES (?1, ?2)
                  ON CONFLICT(cache) DO UPDATE SET version = excluded.version",
@@ -96,7 +135,7 @@ pub(crate) fn install(storage: &SqliteAppStorage, caches: &[CacheSchema]) -> Sto
     Ok(())
 }
 
-fn rebuild_timeline(conn: &Connection) -> StorageResult<()> {
+fn rebuild_timeline(conn: &Connection, _: &CacheRebuildContext<'_>) -> StorageResult<()> {
     let groups = conn
         .prepare("SELECT DISTINCT group_id_hex FROM app_events")
         .storage()?
@@ -108,6 +147,14 @@ fn rebuild_timeline(conn: &Connection) -> StorageResult<()> {
         rebuild_message_timeline_for_group_tx(conn, &group_id_hex)?;
     }
     Ok(())
+}
+
+fn rebuild_chat_list(conn: &Connection, context: &CacheRebuildContext<'_>) -> StorageResult<()> {
+    rebuild_all_chat_list_rows_tx(
+        conn,
+        context.local_account_id_hex,
+        context.mention_classifier,
+    )
 }
 
 #[cfg(test)]

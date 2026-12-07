@@ -1,0 +1,3 @@
+### Breaking changes
+
+- Added account-database schema migration `0243_chat_activity_anchors`. It moves the `retained_activity_sort_at` and `accepted_activity_insert_order` columns of `chat_list_rows` into the new `chat_activity_anchors` table, and drops them. It also replaces `chat_list_projection_meta` with the `chat_list` row of `cache_schema_versions`. A chat list already built at the current projection version keeps every chat's place without a rebuild; an older one is rebuilt by `install_caches` at the first open instead of at the first chat-list read. Older binaries refuse schema version 243; schema downgrade is not supported (#3506).
