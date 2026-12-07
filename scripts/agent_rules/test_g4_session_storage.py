@@ -95,8 +95,11 @@ class TestFeatures(G4Case):
             '[package]\nname = "storage-sqlite"\n[features]\ndefault = ["test-support", "replay"]\n'
             'replay = ["test-conformance-replay"]\ntest-support = []\ntest-conformance-replay = []\n',
         )
-        [violation] = g4.check_test_features(self.tree.root)
-        self.assertIn("test-conformance-replay, test-support", violation)
+        violations = g4.check_test_features(self.tree.root)
+        self.assertEqual(len(violations), 2, violations)
+        self.assertTrue(any("feature `replay` reaches" in v for v in violations))
+        self.assertTrue(any("default features reach test-only test-conformance-replay, test-support" in v
+                            for v in violations))
         self.write(
             "crates/storage-sqlite/Cargo.toml",
             '[package]\nname = "storage-sqlite"\n[features]\ndefault = ["replay"]\nreplay = []\ntest-support = []\n',

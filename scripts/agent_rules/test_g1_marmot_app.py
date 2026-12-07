@@ -109,7 +109,7 @@ class TestFeatures(TreeTest):
         found = rules.check_test_features(self.root)
         self.assertEqual(len(found), 3, found)
         self.assertTrue(all("[marmot-app-test-features]" in f for f in found))
-        self.assertTrue(any("feature `fast` forwards" in f for f in found))
+        self.assertTrue(any("feature `fast` reaches" in f for f in found))
 
     def test_marmot_app_defaults_reaching_its_own_test_features_are_flagged(self):
         write(self.root, "crates/marmot-app/Cargo.toml", """
@@ -121,6 +121,27 @@ class TestFeatures(TreeTest):
         """)
         [found] = rules.check_test_features(self.root)
         self.assertIn("default features reach test-only test-support", found)
+
+    def test_renamed_dependency_and_own_non_test_forwarder_are_flagged(self):
+        write(self.root, "crates/host/Cargo.toml", """
+            [package]
+            name = "host"
+            [features]
+            default = ["app/test-policy-overrides"]
+            [dependencies]
+            app = { package = "marmot-app", workspace = true }
+        """)
+        write(self.root, "crates/marmot-app/Cargo.toml", """
+            [package]
+            name = "marmot-app"
+            [features]
+            fast = ["test-policy-overrides"]
+            test-policy-overrides = []
+        """)
+        found = rules.check_test_features(self.root)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(any("host/Cargo.toml" in f and "app/test-policy-overrides" in f for f in found))
+        self.assertTrue(any("marmot-app/Cargo.toml" in f and "feature `fast` reaches" in f for f in found))
 
 
 class CursorSeal(TreeTest):

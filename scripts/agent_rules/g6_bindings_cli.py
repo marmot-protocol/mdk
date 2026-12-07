@@ -381,7 +381,8 @@ ODIN_BANS = {
     "core:math/rand": "the context random generator",
     "random_generator": "the context random generator",
 }
-UNSAFE_ESCAPE = re.compile(r"\b(?:allow|expect)\(\s*unsafe_code\b")
+# `unsafe_code` anywhere in an allow/expect lint list; a reason string may hold parentheses.
+UNSAFE_ESCAPE = re.compile(r"""\b(?:allow|expect)\s*\((?:[^"()]|"[^"]*")*?\bunsafe_code\b""")
 
 
 def check_markdown(root: Path) -> list[str]:
@@ -400,7 +401,8 @@ def check_markdown(root: Path) -> list[str]:
                 continue
             ahead = skip_attributes(texts, end + 1)
             following = texts[ahead].strip() if ahead < len(texts) else ""
-            if following != "mod native;":
+            # An inner `#![...]` escapes the enclosing module, whatever item follows it.
+            if line.lstrip().startswith("#![") or following != "mod native;":
                 problems.append(f"{path}:{index + 1}: only `mod native;` may escape unsafe_code [markdown-unsafe-scope]")
     for path in tracked_files(root, "crates/marmot-markdown/odin/*.odin"):
         if path.name.endswith("_test.odin"):

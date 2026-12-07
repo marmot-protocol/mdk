@@ -135,8 +135,9 @@ class G3TransportTest(unittest.TestCase):
             '[features]\ndefault = ["extras"]\nextras = ["test-support"]\ntest-support = []\n'
         )
         found = self.run_rule({"crates/transport-nostr/Cargo.toml": manifest}, "g3-test-support-dev-only")
-        self.assertEqual(len(found), 1)
-        self.assertIn("default features reach test-only test-support", found[0])
+        self.assertEqual(len(found), 2)
+        self.assertTrue(any("feature `extras` reaches" in f for f in found))
+        self.assertTrue(any("default features reach test-only test-support" in f for f in found))
 
     def test_test_hook_gated(self):
         gated = {

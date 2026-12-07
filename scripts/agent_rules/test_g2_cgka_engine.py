@@ -111,6 +111,11 @@ class G2CgkaEngineTest(unittest.TestCase):
         [violation] = g2_cgka_engine.check(self.tree({"crates/cgka-engine/src/send.rs": source}))
         self.assertIn("crates/cgka-engine/src/send.rs:3:", violation)
 
+    def test_a_module_behind_a_hyphenated_feature_name_stays_production(self):
+        source = '#[cfg(all(feature = "foo-test", unix))]\nmod helpers {\n    use nostr::Keys;\n}\n'
+        [violation] = g2_cgka_engine.check(self.tree({"crates/cgka-engine/src/send.rs": source}))
+        self.assertIn("crates/cgka-engine/src/send.rs:3:", violation)
+
     def test_production_dependency_enabling_a_test_feature_is_flagged(self):
         manifest = SESSION_MANIFEST.replace(
             "cgka-engine.workspace = true", 'cgka-engine = { workspace = true, features = ["test-crash-hooks"] }'
@@ -132,7 +137,7 @@ class G2CgkaEngineTest(unittest.TestCase):
             "[features]", '[features]\ndefault = ["normal"]\nnormal = ["test-policy-overrides"]'
         )
         root = self.tree({"crates/cgka-engine/Cargo.toml": manifest})
-        self.assertEqual(self.rule_ids(root), ["cgka-engine-test-features"])
+        self.assertEqual(self.rule_ids(root), ["cgka-engine-test-features"] * 2)
 
     def test_openmls_crates_on_different_revisions_are_flagged(self):
         manifest = ROOT_MANIFEST.replace('openmls_traits = { git = "https://example.invalid/openmls", rev = "aaa" }',

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from check_test_timing_ratchet import cfg_requires_test  # noqa: E402
+from check_test_timing_ratchet import cfg_requires_test, strip_comments_and_strings  # noqa: E402
 
 
 def tracked_files(root: Path, *pathspecs: str) -> list[Path]:
@@ -85,7 +85,7 @@ def production_lines(path: Path) -> list[tuple[int, str]]:
     while index < len(lines):
         number, line = lines[index]
         cfg = CFG.match(line)
-        if cfg and cfg_requires_test(cfg["predicate"]):
+        if cfg and cfg_requires_test(strip_comments_and_strings(cfg["predicate"])):
             ahead = skip_attributes(texts, index + 1)
             opened = MOD_OPEN.match(texts[ahead]) if ahead < len(texts) else None
             if opened:
@@ -100,9 +100,10 @@ def production_lines(path: Path) -> list[tuple[int, str]]:
     return kept
 
 
-def default_features(features: dict[str, list[str]]) -> set[str]:
+def reach(features: dict[str, list[str]], items) -> set[str]:
+    """Every feature item `items` enables, following local features."""
     reached: set[str] = set()
-    pending = list(features.get("default", ()))
+    pending = list(items)
     while pending:
         feature = pending.pop()
         if feature in reached:
@@ -110,6 +111,10 @@ def default_features(features: dict[str, list[str]]) -> set[str]:
         reached.add(feature)
         pending.extend(features.get(feature, ()))
     return reached
+
+
+def default_features(features: dict[str, list[str]]) -> set[str]:
+    return reach(features, features.get("default", ()))
 
 
 def manifest_line(path: Path, pattern: str) -> int:
@@ -133,8 +138,9 @@ def leaked_test_features(root: Path, guarded: dict[str, Callable[[str], bool]], 
     A manifest fails when a non-dev dependency entry (target and
     `[workspace.dependencies]` tables included) enables one, unless the
     manifest is a test harness in `harness_dirs`; when a feature not named
-    `test-*` forwards one (`crate/feature` or `crate?/feature`); and when its
-    `default` features reach one, its own included.
+    `test-*` reaches one, directly (`crate/feature`, `crate?/feature`, a
+    dependency renamed with `package =`) or through other features, its own
+    test features included; and when its `default` features reach one.
     """
     violations = []
     for rel in tracked_files(root, "Cargo.toml", "**/Cargo.toml"):
@@ -143,11 +149,16 @@ def leaked_test_features(root: Path, guarded: dict[str, Callable[[str], bool]], 
             continue
         manifest = tomllib.loads(path.read_text(encoding="utf-8"))
         own = guarded.get(manifest.get("package", {}).get("name"))
+        packages = {key: spec.get("package", key) if isinstance(spec, dict) else key
+                    for table in _normal_dependency_tables(manifest)[:-1] for key, spec in table.items()}
 
-        def forwards(item: str) -> bool:
+        def test_only(item: str) -> bool:
             crate, _, feature = item.partition("/")
-            test = guarded.get(crate.removeprefix("dep:").rstrip("?"))
-            return bool(feature) and test is not None and test(feature)
+            if not feature:
+                return own is not None and own(item)
+            crate = crate.removeprefix("dep:").rstrip("?")
+            test = guarded.get(packages.get(crate, crate))
+            return test is not None and test(feature)
 
         if rel.parent.as_posix() not in harness_dirs:
             for table in _normal_dependency_tables(manifest):
@@ -163,12 +174,11 @@ def leaked_test_features(root: Path, guarded: dict[str, Callable[[str], bool]], 
                                           f"{', '.join(enabled)}; enable it only from [dev-dependencies] [{rule}]")
         features = manifest.get("features", {})
         for name, items in sorted(features.items()):
-            if name != "default" and not name.startswith("test-") and any(forwards(item) for item in items):
+            if name != "default" and not name.startswith("test-") and any(map(test_only, reach(features, items))):
                 line = manifest_line(path, rf"^\s*{re.escape(name)}\s*=")
-                violations.append(f"{rel.as_posix()}:{line}: feature `{name}` forwards a test-only feature; name it "
+                violations.append(f"{rel.as_posix()}:{line}: feature `{name}` reaches a test-only feature; name it "
                                   f"`test-*` so production builds never select it [{rule}]")
-        leaked = sorted(item for item in default_features(features)
-                        if forwards(item) or (own is not None and own(item)))
+        leaked = sorted(filter(test_only, reach(features, features.get("default", ()))))
         if leaked:
             line = manifest_line(path, r"^\s*default\s*=")
             violations.append(f"{rel.as_posix()}:{line}: default features reach test-only {', '.join(leaked)} [{rule}]")
