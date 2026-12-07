@@ -85,6 +85,7 @@ pub use app::avatar_cache::{
 };
 pub use app::backup_ledger::{BackupRun, BackupRunHead, BackupSchedule, CondemnedBackupBlob};
 pub use app::backup_restore::BackupRestoreArchive;
+pub use app::caches::CacheRebuildContext;
 pub use app::chat_list::{
     AccountAttentionTotal, AccountUnreadTotal, ChatConversationKind, ChatListAttachmentKind,
     ChatListAvatar, ChatListCondition, ChatListFilter, ChatListFilterNode,

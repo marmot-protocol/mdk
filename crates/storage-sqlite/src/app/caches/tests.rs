@@ -1,4 +1,4 @@
-use super::{CACHES, CacheSchema, TIMELINE, install};
+use super::{CACHES, CHAT_LIST, CacheRebuildContext, CacheSchema, TIMELINE, install};
 use crate::app::timeline::StoredAppEvent;
 use crate::base::connection::strict_storage_test_enabled;
 use crate::base::table_owners::{TABLE_OWNERS, TableClass};
@@ -31,8 +31,27 @@ const FIXTURES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The rows a timeline rebuild writes, and the tables it must leave equal.
-const REBUILT_TABLES: &[&str] = &["message_timeline", "attachment_history"];
+/// The rows the caches' rebuilds write, which a forced rebuild must leave
+/// equal. `chat_list_rows` leaves out `updated_at`, the time of the write.
+const REBUILT_ROWS: &[&str] = &[
+    "SELECT * FROM message_timeline",
+    "SELECT * FROM attachment_history",
+    "SELECT * FROM chat_list_navigation_meta",
+    "SELECT * FROM chat_list_unread_dirty_messages",
+    "SELECT * FROM chat_list_unread_messages",
+    "SELECT * FROM chat_list_unread_ready_groups",
+];
+
+fn no_mentions(_: &str, _: &[Vec<String>]) -> bool {
+    false
+}
+
+fn context() -> CacheRebuildContext<'static> {
+    CacheRebuildContext {
+        local_account_id_hex: "aa",
+        mention_classifier: &no_mentions,
+    }
+}
 
 fn migrate(conn: Connection) -> SqliteAccountStorage {
     let options = SqliteStorageOptions {
@@ -45,13 +64,13 @@ fn migrate(conn: Connection) -> SqliteAccountStorage {
 /// Migrate and install the caches, as an account open does.
 fn open(conn: Connection) -> SqliteAccountStorage {
     let store = migrate(conn);
-    store.app_storage().install_caches().unwrap();
+    store.app_storage().install_caches(&context()).unwrap();
     store
 }
 
 fn fresh() -> SqliteAccountStorage {
     let store = SqliteAccountStorage::in_memory().unwrap();
-    store.app_storage().install_caches().unwrap();
+    store.app_storage().install_caches(&context()).unwrap();
     store
 }
 
@@ -80,37 +99,48 @@ fn rows(store: &SqliteAccountStorage, sql: &str) -> Vec<Vec<Value>> {
 }
 
 fn table_rows(store: &SqliteAccountStorage) -> Vec<Vec<Vec<Value>>> {
-    REBUILT_TABLES
+    let chat_list_columns = rows(
+        store,
+        "SELECT name FROM pragma_table_info('chat_list_rows') WHERE name != 'updated_at'",
+    )
+    .into_iter()
+    .map(|row| match &row[0] {
+        Value::Text(name) => name.clone(),
+        other => panic!("unexpected column {other:?}"),
+    })
+    .collect::<Vec<_>>()
+    .join(", ");
+    REBUILT_ROWS
         .iter()
-        .map(|table| rows(store, &format!("SELECT * FROM {table}")))
+        .map(|sql| rows(store, sql))
+        .chain([rows(
+            store,
+            &format!("SELECT {chat_list_columns} FROM chat_list_rows"),
+        )])
         .collect()
 }
 
-fn installed_version(store: &SqliteAccountStorage) -> Option<i64> {
-    rows(
-        store,
-        "SELECT version FROM cache_schema_versions WHERE cache = 'timeline'",
-    )
-    .into_iter()
-    .next()
-    .map(|row| match &row[0] {
-        Value::Integer(version) => *version,
-        other => panic!("unexpected version {other:?}"),
-    })
+fn installed_version(store: &SqliteAccountStorage, cache: &str) -> Option<i64> {
+    let conn = store.lock().unwrap();
+    rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT version FROM cache_schema_versions WHERE cache = ?1",
+        [cache],
+        |row| row.get(0),
+    ))
+    .unwrap()
 }
 
-/// Forget the timeline's installed version, so the next install rebuilds it.
+/// Forget every cache's installed version, so the next install rebuilds them.
 fn force_rebuild(store: &SqliteAccountStorage) {
     store
         .lock()
         .unwrap()
-        .execute(
-            "DELETE FROM cache_schema_versions WHERE cache = 'timeline'",
-            [],
-        )
+        .execute("DELETE FROM cache_schema_versions", [])
         .unwrap();
-    store.app_storage().install_caches().unwrap();
-    assert_eq!(installed_version(store), Some(TIMELINE.version));
+    store.app_storage().install_caches(&context()).unwrap();
+    for cache in CACHES {
+        assert_eq!(installed_version(store, cache.name), Some(cache.version));
+    }
 }
 
 /// A timeline row with no event behind it: a rebuild deletes it.
@@ -173,8 +203,9 @@ fn every_cache_table_is_in_exactly_one_cache() {
     );
 }
 
-/// While the timeline is at version 1, installing changes nothing, so this
-/// also holds the DDL to the shape the migrations leave.
+/// While no cache has changed version since its tables were adopted,
+/// installing changes nothing, so this also holds each DDL to the shape the
+/// migrations leave.
 #[test]
 fn a_forced_cache_rebuild_recreates_the_installed_schema() {
     let store = fresh();
@@ -191,6 +222,12 @@ fn a_forced_cache_rebuild_keeps_every_fixture_row() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(fixture).unwrap();
         let store = open(conn);
+        // Settle the dirty unread marks the fixture left, which a rebuild
+        // clears.
+        store
+            .app_storage()
+            .ensure_chat_list_rows("aa", &no_mentions)
+            .unwrap();
         let before = table_rows(&store);
         assert!(!before[0].is_empty(), "{release} has no timeline rows");
         force_rebuild(&store);
@@ -257,18 +294,21 @@ fn an_existing_database_adopts_its_timeline_without_a_rebuild() {
     crate::base::migrations::run_through(&mut conn, 241).unwrap();
     insert_unsourced_row(&conn);
     let store = migrate(conn);
-    assert_eq!(installed_version(&store), Some(1));
+    assert_eq!(installed_version(&store, "timeline"), Some(1));
     let version_one = CacheSchema {
         version: 1,
         ..TIMELINE
     };
-    install(&store.app_storage(), &[version_one]).unwrap();
+    install(&store.app_storage(), &[version_one], &context()).unwrap();
     assert!(has_unsourced_row(&store));
 }
 
 #[test]
 fn a_failed_cache_rebuild_keeps_the_old_tables_and_version() {
-    fn fail(_: &Connection) -> cgka_traits::storage::StorageResult<()> {
+    fn fail(
+        _: &Connection,
+        _: &CacheRebuildContext<'_>,
+    ) -> cgka_traits::storage::StorageResult<()> {
         Err(StorageError::Backend("rebuild failed".to_owned()))
     }
     let store = fresh();
@@ -279,9 +319,61 @@ fn a_failed_cache_rebuild_keeps_the_old_tables_and_version() {
         rebuild: fail,
         ..TIMELINE
     };
-    let err = install(&store.app_storage(), &[bumped]).unwrap_err();
+    let err = install(&store.app_storage(), &[bumped], &context()).unwrap_err();
     assert!(matches!(&err, StorageError::Backend(reason) if reason == "rebuild failed"));
     assert!(has_unsourced_row(&store));
-    assert_eq!(installed_version(&store), Some(TIMELINE.version));
+    assert_eq!(
+        installed_version(&store, "timeline"),
+        Some(TIMELINE.version)
+    );
     assert_eq!(schema(&store), schema_before);
+}
+
+/// The chat list's order, as its pages read it, and when each row was last
+/// written, which a rebuild moves to now.
+fn chat_order(conn: &Connection) -> Vec<(String, i64, i64)> {
+    conn.prepare(
+        "SELECT group_id_hex, activity_sort_at, updated_at FROM chat_list_rows
+         ORDER BY list_scope, list_pin_section, list_pin_order, list_activity_order, group_id_hex",
+    )
+    .unwrap()
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+/// A database whose chat list is at the current version keeps every chat's
+/// place: the upgrade moves the anchors and adopts the tables. One built at an
+/// older version is rebuilt at its first open, as its first chat-list read
+/// rebuilt it before (v0.17.0's thread reply then counts as activity), and
+/// ends at the current version.
+#[test]
+fn an_existing_database_keeps_its_chat_order_through_the_upgrade() {
+    let mut adopted = 0;
+    for (release, fixture) in FIXTURES {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(fixture).unwrap();
+        crate::base::migrations::run_through(&mut conn, 242).unwrap();
+        let before = chat_order(&conn);
+        assert!(!before.is_empty(), "{release} has no chats");
+        let built_at: i64 = conn
+            .query_row(
+                "SELECT mention_counts_version FROM chat_list_projection_meta",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let store = open(conn);
+        if built_at == CHAT_LIST.version {
+            assert_eq!(chat_order(&store.lock().unwrap()), before, "{release}");
+            adopted += 1;
+        }
+        assert_eq!(
+            installed_version(&store, CHAT_LIST.name),
+            Some(CHAT_LIST.version),
+            "{release}"
+        );
+    }
+    assert!(adopted > 0, "no fixture holds a current chat list");
 }

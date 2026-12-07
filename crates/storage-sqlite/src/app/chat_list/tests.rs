@@ -1593,9 +1593,14 @@ fn retained_pruned_anchor_survives_a_real_rebuild_cycle() {
         .unwrap();
         conn.execute(
             "INSERT INTO chat_list_rows (
-                group_id_hex, conversation_created_at, activity_sort_at,
-                retained_activity_sort_at, updated_at
-             ) VALUES (?1, 5, 350, 350, 500)",
+                group_id_hex, conversation_created_at, activity_sort_at, updated_at
+             ) VALUES (?1, 5, 350, 500)",
+            params![GROUP],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_activity_anchors (group_id_hex, retained_activity_sort_at)
+             VALUES (?1, 350)",
             params![GROUP],
         )
         .unwrap();
@@ -2411,7 +2416,7 @@ fn secure_prune_does_not_resurrect_a_pending_preview_displaced_by_accepted_activ
         .unwrap()
         .query_row(
             "SELECT accepted_activity_insert_order
-             FROM chat_list_rows
+             FROM chat_activity_anchors
              WHERE group_id_hex = ?1",
             params![GROUP],
             |row| row.get::<_, i64>(0),
@@ -2789,7 +2794,7 @@ fn secure_prune_retains_pruned_group_system_activity_as_the_sort_anchor() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT retained_activity_sort_at FROM chat_list_rows WHERE group_id_hex = ?1",
+            "SELECT retained_activity_sort_at FROM chat_activity_anchors WHERE group_id_hex = ?1",
             params![GROUP],
             |row| row.get::<_, i64>(0),
         )
@@ -2801,6 +2806,22 @@ fn secure_prune_retains_pruned_group_system_activity_as_the_sort_anchor() {
         app.chat_list_row(GROUP)
             .unwrap()
             .expect("rebuilt chat row")
+            .activity_sort_at,
+        200
+    );
+
+    // The anchor lives outside the chat list, so a row rebuilt from nothing
+    // with the chat-list cache still takes the pruned chat's place.
+    store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM chat_list_rows", [])
+        .unwrap();
+    install_after_a_chat_list_version_change(&store, &no_mentions);
+    assert_eq!(
+        app.chat_list_row(GROUP)
+            .unwrap()
+            .expect("chat row rebuilt from nothing")
             .activity_sort_at,
         200
     );
@@ -3695,11 +3716,6 @@ fn targeted_refresh_requires_per_group_membership_readiness_after_upgrade() {
             .unwrap();
         conn.execute("DELETE FROM chat_list_unread_ready_groups", [])
             .unwrap();
-        conn.execute(
-            "UPDATE chat_list_projection_meta SET mention_counts_version = 0 WHERE id = 1",
-            [],
-        )
-        .unwrap();
     }
 
     app.record_app_event(&chat("g-new", REMOTE, 20, "new in first group"))
@@ -3756,11 +3772,33 @@ fn already_read_mention_does_not_count_as_unread_mention() {
     assert!(!row.has_unread_mention);
 }
 
+/// What an earlier chat-list version left in the database is rebuilt at the
+/// next install. Stands in for any contract change, such as migration 0018,
+/// which left `unread_mention_count` at 0 on an otherwise complete projection.
+fn install_after_a_chat_list_version_change(
+    store: &SqliteAccountStorage,
+    classifier: &MentionClassifier<'_>,
+) {
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO cache_schema_versions (cache, version) VALUES ('chat_list', 1)
+             ON CONFLICT(cache) DO UPDATE SET version = 1",
+            [],
+        )
+        .unwrap();
+    store
+        .app_storage()
+        .install_caches(&crate::app::caches::CacheRebuildContext {
+            local_account_id_hex: LOCAL,
+            mention_classifier: classifier,
+        })
+        .unwrap();
+}
+
 #[test]
-fn ensure_chat_list_rows_corrects_stale_unread_mention_count() {
-    // Mirrors a migration-0018 upgrade: the projection exists and is otherwise
-    // complete, but `unread_mention_count` defaults to 0. `ensure_chat_list_rows`
-    // must recompute the mention count per group and rebuild rows that are wrong.
+fn a_chat_list_version_change_corrects_stale_unread_mention_count() {
     let store = setup_store();
     let app = store.app_storage();
     app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
@@ -3784,11 +3822,6 @@ fn ensure_chat_list_rows_corrects_stale_unread_mention_count() {
             params![GROUP],
         )
         .unwrap();
-        conn.execute(
-            "UPDATE chat_list_projection_meta SET mention_counts_version = 0 WHERE id = 1",
-            [],
-        )
-        .unwrap();
         let ready_groups: i64 = conn
             .query_row(
                 "SELECT count(*) FROM chat_list_unread_ready_groups",
@@ -3807,7 +3840,7 @@ fn ensure_chat_list_rows_corrects_stale_unread_mention_count() {
         assert_eq!(dirty_messages, 0);
     }
 
-    app.ensure_chat_list_rows(LOCAL, &mentions_local).unwrap();
+    install_after_a_chat_list_version_change(&store, &mentions_local);
     let row = app
         .chat_list_rows(crate::ChatListQuery::default())
         .unwrap()
@@ -3819,7 +3852,7 @@ fn ensure_chat_list_rows_corrects_stale_unread_mention_count() {
 }
 
 #[test]
-fn ensure_chat_list_rows_reconciles_pre_group_system_projection() {
+fn a_chat_list_version_change_reconciles_pre_group_system_projection() {
     let store = setup_store();
     let app = store.app_storage();
     app.record_app_event(&chat("old", REMOTE, 10, "before first open"))
@@ -3857,33 +3890,28 @@ fn ensure_chat_list_rows_reconciles_pre_group_system_projection() {
     // Simulate a version-1 row: its latest preview is structurally correct,
     // but it counted only the kind-9 message and silently omitted the older
     // kind-1210 role event.
-    {
-        let conn = store.lock().unwrap();
-        conn.execute(
+    store
+        .lock()
+        .unwrap()
+        .execute(
             "UPDATE chat_list_rows SET unread_count = 1 WHERE group_id_hex = ?1",
             params![GROUP],
         )
         .unwrap();
-        conn.execute(
-            "UPDATE chat_list_projection_meta SET mention_counts_version = 1 WHERE id = 1",
-            [],
-        )
-        .unwrap();
-    }
 
-    app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
+    install_after_a_chat_list_version_change(&store, &no_mentions);
     let reconciled = app.chat_list_row(GROUP).unwrap().expect("chat row");
     assert_eq!(reconciled.unread_count, 2);
-    let projection_version: i64 = store
+    let installed: i64 = store
         .lock()
         .unwrap()
         .query_row(
-            "SELECT mention_counts_version FROM chat_list_projection_meta WHERE id = 1",
+            "SELECT version FROM cache_schema_versions WHERE cache = 'chat_list'",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(projection_version, CHAT_LIST_PROJECTION_VERSION);
+    assert_eq!(installed, crate::app::caches::CHAT_LIST.version);
 }
 
 #[test]

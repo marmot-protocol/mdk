@@ -473,6 +473,8 @@ mod migration_0240_durable_invite_plans;
 mod migration_0241_drop_legacy_attachment_partials;
 #[path = "migrations/0242_cache_schema_versions.rs"]
 mod migration_0242_cache_schema_versions;
+#[path = "migrations/0243_chat_activity_anchors.rs"]
+mod migration_0243_chat_activity_anchors;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1779,6 +1781,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0242_cache_schema_versions",
         suspend_foreign_keys: &[],
         apply: migration_0242_cache_schema_versions::apply,
+    },
+    Migration {
+        version: 243,
+        name: "0243_chat_activity_anchors",
+        suspend_foreign_keys: &[],
+        apply: migration_0243_chat_activity_anchors::apply,
     },
 ];
 
@@ -4236,9 +4244,10 @@ mod tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
+        // Migration 0243 moved the high water to `chat_activity_anchors`.
         let high_water: i64 = conn
             .query_row(
-                "SELECT accepted_activity_insert_order FROM chat_list_rows
+                "SELECT accepted_activity_insert_order FROM chat_activity_anchors
                  WHERE group_id_hex = 'active'",
                 [],
                 |row| row.get(0),

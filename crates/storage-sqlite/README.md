@@ -142,12 +142,20 @@ preconditions: this read is not an atomic authorization for a later write.
 
 ## Caches
 
-A cache is a set of tables that one function rebuilds in full from tables that are not caches. `message_timeline` is
-the only one so far, rebuilt from `app_events` as cache `timeline`. Call `SqliteAppStorage::install_caches` once per
-account open, before anything reads the storage; `marmot-app` does. When a cache's registered version differs from the
-one `cache_schema_versions` holds, it drops, recreates and rebuilds the cache in one transaction. A failed rebuild
-rolls back and returns its error, and the old tables stay. Migration 0242 records version 1 for the tables a database
-already has, so upgrading rebuilds nothing. Older binaries refuse schema 242; downgrade is unsupported.
+A cache is a set of tables that one function rebuilds in full from tables that are not caches, or from caches installed
+before it. There are two: `timeline` (`message_timeline`, rebuilt from `app_events`) and `chat_list` (the chat list's
+unread tables and navigation flag, rebuilt with every chat-list row). Call `SqliteAppStorage::install_caches` once per
+account open with the account's `CacheRebuildContext`, before anything reads the storage; `marmot-app` does. When a
+cache's registered version differs from the one `cache_schema_versions` holds, it drops, recreates and rebuilds the
+cache in one transaction. A failed rebuild rolls back and returns its error, and the old tables stay. Migration 0242
+records version 1 for the tables a database already has, so upgrading rebuilds nothing. Older binaries refuse schema
+242; downgrade is unsupported.
+
+`chat_list_rows` is not a cache: its presentation columns come from the runtime and the shared directory. Every other
+column is recomputed by a chat-list rebuild. Migration 0243 moved the activity anchors that outlive secure pruning into
+`chat_activity_anchors`, and moved the chat-list projection version into `cache_schema_versions`. A database whose chat
+list was built at the current version adopts it; an older one is rebuilt at its first open. Older binaries refuse
+schema 243; downgrade is unsupported.
 
 ## Migrations
 

@@ -4,4 +4,4 @@
 
 ### Added
 
-- Added `SqliteAppStorage::install_caches`. It drops, recreates and rebuilds, in one transaction, each cache whose registered version differs from the version in `cache_schema_versions`, and returns the rebuild's error with the old tables kept. `marmot-app` calls it on every account open; a host that opens account storage without `marmot-app` must call it once per open, before any read (#3505).
+- Added `SqliteAppStorage::install_caches(&CacheRebuildContext)`. It drops, recreates and rebuilds, in one transaction, each cache whose registered version differs from the version in `cache_schema_versions`, and returns the rebuild's error with the old tables kept. `CacheRebuildContext` names the local account and its mention classifier, which the chat-list cache counts unread mentions with. `marmot-app` calls it on every account open; a host that opens account storage without `marmot-app` must call it once per open, before any read (#3505, #3506).
