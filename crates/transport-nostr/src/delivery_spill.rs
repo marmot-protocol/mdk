@@ -48,9 +48,9 @@ pub enum DeliverySpillDisposition {
 /// Bytes and deliveries the router may hand off before the writer catches
 /// up. Each delivery is charged its payload plus a fixed allowance for the ID,
 /// route and source metadata it retains, so empty payloads are still bounded.
-const SPILL_HANDOFF_MAX_BYTES: usize = 4 * 1024 * 1024;
-const SPILL_HANDOFF_MAX_DELIVERIES: usize = 4_096;
-const SPILL_DELIVERY_OVERHEAD_BYTES: usize = 512;
+pub(super) const SPILL_HANDOFF_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const SPILL_HANDOFF_MAX_DELIVERIES: usize = 4_096;
+pub(super) const SPILL_DELIVERY_OVERHEAD_BYTES: usize = 512;
 const SPILL_WRITE_BATCH: usize = 128;
 /// Retryable store failures are retried for about two seconds before the
 /// batch falls back to loss; the cursor stays fenced meanwhile.
