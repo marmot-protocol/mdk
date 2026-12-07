@@ -235,6 +235,252 @@ fn builder_deduplicates_supported_ciphersuites_preserving_order() {
     ));
 }
 
+#[test]
+fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphersuites() {
+    use cgka_engine::device_tag::{DeviceTagClaim, device_tag_claim};
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    use cgka_traits::app_components::{
+        ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1,
+        DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId,
+        default_group_components, encode_device_roster_update_v1, encode_device_roster_v1,
+    };
+    use cgka_traits::engine::{
+        CgkaEngine as _, CreateGroupRequest, KeyPackage, SendIntent, SendResult,
+    };
+    use cgka_traits::ingest::IngestOutcome;
+    use cgka_traits::maintenance::{
+        KeyPackageLifecycleState, MaintenancePhase, SystemWallClock, WallClock as _,
+    };
+    use cgka_traits::storage::{
+        DeviceGroupWelcomeExpectation, MaintenanceStorage as _, StorageProvider as _,
+    };
+
+    use crate::support::raw_inbox::{join_raw, seal_and_bind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_key = storage_sqlite::SqlCipherKey::raw([0x4d; 32]);
+    let supported_app_components: Vec<u16> = default_group_components()
+        .into_iter()
+        .chain([ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID])
+        .collect();
+    let open_engine = |name: &str| {
+        let storage = SqliteAccountStorage::open_encrypted(
+            dir.path().join(format!("{name}.sqlite")),
+            &db_key,
+        )
+        .unwrap();
+        let engine = EngineBuilder::new(storage.clone())
+            .identity(valid_identity(b"shared-default-hooks"))
+            .account_identity_proof_signer(support::proof_signer(b"shared-default-hooks"))
+            .supported_app_components(supported_app_components.clone())
+            .peeler(Box::new(MockPeeler))
+            .build()
+            .unwrap();
+        (engine, storage)
+    };
+
+    let (mut primary, primary_storage) = open_engine("primary");
+    assert_eq!(
+        primary.supported_ciphersuite_ids(),
+        vec![DEFAULT_CIPHERSUITE_ID]
+    );
+    assert_eq!(
+        primary.own_signature_keys().unwrap(),
+        vec![primary.own_signature_key()]
+    );
+    assert!(
+        primary_storage
+            .list_key_package_lifecycles()
+            .unwrap()
+            .is_empty()
+    );
+
+    let primary_slot: DeviceSlotId = [0x11; 32];
+    let mut primary_lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(primary_slot));
+    let _ = primary
+        .stage_key_package_replacement_for_ciphersuite_id(
+            &mut primary_lifecycle,
+            SystemWallClock.now(),
+            3600,
+            Vec::new(),
+            DEFAULT_CIPHERSUITE_ID,
+        )
+        .unwrap();
+    primary_lifecycle.phase = MaintenancePhase::Complete;
+    primary
+        .promote_key_package_lifecycle_for_ciphersuite_id(
+            &[],
+            &primary_lifecycle,
+            DEFAULT_CIPHERSUITE_ID,
+        )
+        .unwrap();
+
+    // A persisted disabled PQ lifecycle (`0x0020`) stays inspectable and its
+    // known-ref material can be retired even when 0x0020 is not enabled.
+    let mut disabled_pq = KeyPackageLifecycleState::slot_only("aa".repeat(32));
+    disabled_pq.slot_withdrawn_at = Some(Timestamp(1234));
+    let dummy_pq = KeyPackage::new(b"opaque-disabled-pq-bytes".to_vec());
+    primary
+        .retire_key_package_lifecycle_material(
+            &[(Some(vec![0x48; 48]), dummy_pq)],
+            &disabled_pq,
+            u16::from(PQ_SUITE),
+        )
+        .unwrap();
+    let listed = primary_storage.list_key_package_lifecycles().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].0, DEFAULT_CIPHERSUITE_ID);
+    assert_eq!(listed[1].0, u16::from(PQ_SUITE));
+    assert_eq!(listed[1].1.slot_withdrawn_at, Some(Timestamp(1234)));
+
+    // Verify `sibling_leaf_advertised_ciphersuites` for both an unclaimed leaf
+    // carrying `tag_signature_key` and after the sibling's tagged SelfUpdate.
+    let (mut sibling, sibling_storage) = open_engine("sibling");
+    let sibling_slot: DeviceSlotId = [0x22; 32];
+    let mut sibling_lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(sibling_slot));
+    let _ = sibling
+        .stage_key_package_replacement_for_ciphersuite_id(
+            &mut sibling_lifecycle,
+            SystemWallClock.now(),
+            3600,
+            Vec::new(),
+            DEFAULT_CIPHERSUITE_ID,
+        )
+        .unwrap();
+    sibling_lifecycle.phase = MaintenancePhase::Complete;
+    sibling
+        .promote_key_package_lifecycle_for_ciphersuite_id(
+            &[],
+            &sibling_lifecycle,
+            DEFAULT_CIPHERSUITE_ID,
+        )
+        .unwrap();
+    let mut devices = std::collections::BTreeMap::new();
+    devices.insert(
+        primary_slot,
+        DeviceEntryV1 {
+            label: "Primary".into(),
+            tag_signature_key: Some(primary.own_signature_key()),
+            ..DeviceEntryV1::default()
+        },
+    );
+    let mut roster = DeviceRosterV1 {
+        leaf_tag_key: [0x51; 32].into(),
+        devices,
+        ..DeviceRosterV1::default()
+    };
+    let (gid, _) = primary
+        .create_group_with_ciphersuite(
+            CreateGroupRequest {
+                name: "Device Group".into(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![AppComponentData {
+                    component_id: DEVICE_ROSTER_COMPONENT_ID,
+                    data: encode_device_roster_v1(&roster).unwrap(),
+                }],
+                initial_admins: vec![],
+            },
+            DEFAULT_CIPHERSUITE,
+        )
+        .unwrap();
+    primary.set_device_tag_group(Some(gid.clone())).unwrap();
+
+    let sibling_kp = sibling.fresh_key_package().unwrap();
+    let sibling_kp_ref = hex::decode(
+        cgka_engine::key_package_metadata(&sibling_kp)
+            .unwrap()
+            .key_package_ref_hex,
+    )
+    .unwrap();
+    sibling
+        .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
+            group_id: gid.clone(),
+            sender_signature_key: primary.own_signature_key(),
+            key_package_ref: sibling_kp_ref.clone(),
+            expires_at: u64::MAX,
+        })
+        .unwrap();
+    let sibling_entry = DeviceEntryV1 {
+        label: "Sibling".into(),
+        announced_key_package: Some(sibling_kp_ref),
+        tag_signature_key: Some(sibling.own_signature_key()),
+        ..DeviceEntryV1::default()
+    };
+    roster.devices.insert(sibling_slot, sibling_entry.clone());
+    let update = encode_device_roster_update_v1(
+        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+            sibling_slot,
+            sibling_entry,
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+    let SendResult::GroupEvolution {
+        welcomes, pending, ..
+    } = primary
+        .send(SendIntent::LinkDevice {
+            group_id: gid.clone(),
+            key_package: sibling_kp,
+            roster_update: update,
+            deliver_until: Timestamp(u64::MAX),
+        })
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution");
+    };
+    primary.confirm_published(pending).unwrap();
+    let welcomes = seal_and_bind(&mut primary, &welcomes);
+    join_raw(&mut sibling, welcomes[0].clone()).unwrap();
+    sibling.set_device_tag_group(Some(gid.clone())).unwrap();
+
+    assert_eq!(
+        primary
+            .sibling_leaf_advertised_ciphersuites(&gid, &roster, &sibling_slot)
+            .unwrap(),
+        vec![DEFAULT_CIPHERSUITE_ID],
+        "unclaimed leaf matching tag_signature_key must still report advertised ciphersuites"
+    );
+
+    let SendResult::GroupEvolution { msg, pending, .. } = sibling
+        .send(SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected SelfUpdate");
+    };
+    sibling.confirm_published(pending).unwrap();
+    assert_eq!(
+        device_tag_claim(
+            openmls::group::MlsGroup::load(
+                sibling_storage.mls_storage(),
+                &openmls::group::GroupId::from_slice(gid.as_slice()),
+            )
+            .unwrap()
+            .unwrap()
+            .own_leaf_node()
+            .unwrap(),
+            &roster,
+        ),
+        DeviceTagClaim::Device(sibling_slot)
+    );
+    assert!(matches!(
+        primary.ingest(msg).unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+    primary
+        .converge_stored_openmls_messages_at(&gid, u64::MAX)
+        .unwrap();
+    assert_eq!(
+        primary
+            .sibling_leaf_advertised_ciphersuites(&gid, &roster, &sibling_slot)
+            .unwrap(),
+        vec![DEFAULT_CIPHERSUITE_ID]
+    );
+}
+
 #[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq {
     use super::*;
@@ -2277,6 +2523,173 @@ mod pq {
                     DEFAULT_CIPHERSUITE
                 )
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn pq_multi_suite_engine_hooks_track_independent_lifecycles_signature_keys_and_leaf_staleness()
+    {
+        use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        use cgka_traits::storage::MaintenanceStorage as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("alice.sqlite");
+
+        // Start classical-only (`0x0001`), found a group, then reopen with `[0x0001, 0x0020]`.
+        let (mut alice, _, _) = open_multi_suite_on_path_with_components(
+            &db,
+            b"alice-hooks",
+            &[DEFAULT_CIPHERSUITE],
+            &[],
+        );
+        let (gid, _) = alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "Own Leaf Stale".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                DEFAULT_CIPHERSUITE,
+            )
+            .unwrap();
+        assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        drop(alice);
+
+        let (mut alice, alice_storage, _) = open_multi_suite_on_path_with_components(
+            &db,
+            b"alice-hooks",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+        );
+        let pq_id = u16::from(PQ_SUITE);
+        assert_eq!(
+            alice.supported_ciphersuite_ids(),
+            vec![DEFAULT_CIPHERSUITE_ID, pq_id]
+        );
+        let ed_key = alice
+            .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let pq_key = alice.own_signature_key_for_ciphersuite(PQ_SUITE).unwrap();
+        assert_ne!(ed_key, pq_key);
+        let all_keys = alice.own_signature_keys().unwrap();
+        assert!(all_keys.contains(&ed_key));
+        assert!(all_keys.contains(&pq_key));
+
+        // Leaf is stale until `SelfUpdate` advertises `0x0020`.
+        assert!(alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            !alice
+                .own_leaf_advertises_ciphersuite_id(&gid, pq_id)
+                .unwrap()
+        );
+        let SendResult::GroupEvolution { pending, .. } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected SelfUpdate");
+        };
+        alice.confirm_published(pending).unwrap();
+        assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
+        assert!(
+            alice
+                .own_leaf_advertises_ciphersuite_id(&gid, pq_id)
+                .unwrap()
+        );
+
+        // Stage & promote independent lifecycles for `0x0001` and `0x0020`.
+        let mut primary = KeyPackageLifecycleState::slot_only("11".repeat(32));
+        let kp_primary = alice
+            .stage_key_package_replacement_for_ciphersuite_id(
+                &mut primary,
+                SystemWallClock.now(),
+                3600,
+                Vec::new(),
+                DEFAULT_CIPHERSUITE_ID,
+            )
+            .unwrap();
+        let pending_primary = primary.pending_replacement.take().unwrap();
+        primary.current_key_package = Some(pending_primary.key_package);
+        primary.current_key_package_ref = Some(pending_primary.key_package_ref);
+        primary.phase = MaintenancePhase::Complete;
+        alice
+            .promote_key_package_lifecycle_for_ciphersuite_id(&[], &primary, DEFAULT_CIPHERSUITE_ID)
+            .unwrap();
+
+        let mut secondary = KeyPackageLifecycleState::slot_only("22".repeat(32));
+        let kp_pq = alice
+            .stage_key_package_replacement_for_ciphersuite_id(
+                &mut secondary,
+                SystemWallClock.now(),
+                3600,
+                Vec::new(),
+                pq_id,
+            )
+            .unwrap();
+        let pending_pq = secondary.pending_replacement.take().unwrap();
+        secondary.current_key_package = Some(pending_pq.key_package);
+        secondary.current_key_package_ref = Some(pending_pq.key_package_ref);
+        secondary.phase = MaintenancePhase::Complete;
+        alice
+            .promote_key_package_lifecycle_for_ciphersuite_id(&[], &secondary, pq_id)
+            .unwrap();
+
+        assert!(
+            alice
+                .key_package_advertises_current_capabilities_for_ciphersuite_id(
+                    &kp_primary,
+                    DEFAULT_CIPHERSUITE_ID
+                )
+                .unwrap()
+        );
+        assert!(
+            alice
+                .key_package_advertises_current_capabilities_for_ciphersuite_id(&kp_pq, pq_id)
+                .unwrap()
+        );
+        assert!(
+            !alice
+                .key_package_advertises_current_capabilities_for_ciphersuite_id(&kp_pq, 0x0021)
+                .unwrap()
+        );
+        assert_eq!(
+            alice_storage.list_key_package_lifecycles().unwrap().len(),
+            2
+        );
+        let pq_ref = secondary.current_key_package_ref.clone().unwrap();
+        let pq_kp_ref = key_package_ref_of(&kp_pq);
+        drop(alice);
+
+        // Reopen classical-only and retire the expired `0x0020` KeyPackage material.
+        let (mut classical_only, storage_after, _) = open_multi_suite_on_path_with_components(
+            &db,
+            b"alice-hooks",
+            &[DEFAULT_CIPHERSUITE],
+            &[],
+        );
+        // Persisted PQ signature key remains known across downgrade via `account_device_signer`.
+        let remembered_keys = classical_only.own_signature_keys().unwrap();
+        assert!(remembered_keys.contains(&ed_key));
+        assert!(remembered_keys.contains(&pq_key));
+        let mut cleared_secondary = secondary.clone();
+        cleared_secondary.current_key_package = None;
+        cleared_secondary.current_key_package_ref = None;
+        classical_only
+            .retire_key_package_lifecycle_material(
+                &[(Some(pq_ref), kp_pq)],
+                &cleared_secondary,
+                pq_id,
+            )
+            .unwrap();
+        let remaining_bundle: Option<KeyPackageBundle> =
+            OpenMlsStorageProvider::key_package(storage_after.mls_storage(), &pq_kp_ref).unwrap();
+        assert!(
+            remaining_bundle.is_none(),
+            "expired disabled 0x0020 bundle must be deleted"
         );
     }
 }

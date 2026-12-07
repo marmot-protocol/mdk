@@ -2644,6 +2644,7 @@ impl MarmotApp {
             key_package_refresh_overdue_changed: true,
             sign_in_schedule: Default::default(),
             unrecognized_sign_ins_changed: true,
+            observed_account_slot_ciphersuites: Default::default(),
             compromise_warning_changed: true,
             compromise_warning_gather_due: true,
             device_link_changed: true,
@@ -5802,6 +5803,10 @@ impl MarmotApp {
         .maintenance_sources(clock, entropy)
         .feature_registry(app_feature_registry())
         .supported_app_components(self.supported_app_component_ids());
+        if !self.inner.config.supported_ciphersuites.is_empty() {
+            session_config = session_config
+                .supported_ciphersuites(self.inner.config.supported_ciphersuites.clone());
+        }
         if defer_group_hydration {
             session_config = session_config.defer_group_hydration();
         }
@@ -6265,11 +6270,13 @@ impl MarmotApp {
         label: &str,
         owned_key_packages: Vec<KeyPackage>,
     ) -> Result<Vec<AccountKeyPackageRecord>, AppError> {
-        let lifecycle = self
+        let lifecycles = self
             .account_storage(label)?
-            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
+            .list_key_package_lifecycles()?
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
         Ok(self
-            .project_local_account_key_package_inventory(label, owned_key_packages, lifecycle)?
+            .project_local_account_key_package_inventory(label, owned_key_packages, &lifecycles)?
             .into_iter()
             .map(|entry| entry.record)
             .collect())
@@ -6283,9 +6290,9 @@ impl MarmotApp {
         &self,
         label: &str,
     ) -> Result<Vec<AccountKeyPackageInventoryEntry>, AppError> {
-        let (owned_key_packages, lifecycle) =
+        let (owned_key_packages, lifecycles) =
             self.capture_local_key_package_ownership_and_lifecycle(label)?;
-        self.project_local_account_key_package_inventory(label, owned_key_packages, lifecycle)
+        self.project_local_account_key_package_inventory(label, owned_key_packages, &lifecycles)
     }
 
     fn capture_local_key_package_ownership_and_lifecycle(
@@ -6294,7 +6301,7 @@ impl MarmotApp {
     ) -> Result<
         (
             Vec<KeyPackage>,
-            Option<cgka_traits::KeyPackageLifecycleState>,
+            std::collections::BTreeMap<u16, cgka_traits::KeyPackageLifecycleState>,
         ),
         AppError,
     > {
@@ -6307,8 +6314,8 @@ impl MarmotApp {
             .map_err(marmot_session::SessionError::from)?;
             #[cfg(test)]
             self.run_inventory_snapshot_between_reads_for_test();
-            let lifecycle = storage.key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
-            Ok((owned, lifecycle))
+            let lifecycles = storage.list_key_package_lifecycles()?.into_iter().collect();
+            Ok((owned, lifecycles))
         })
     }
 
@@ -6316,7 +6323,7 @@ impl MarmotApp {
         &self,
         label: &str,
         owned_key_packages: Vec<KeyPackage>,
-        lifecycle: Option<cgka_traits::KeyPackageLifecycleState>,
+        lifecycles: &std::collections::BTreeMap<u16, cgka_traits::KeyPackageLifecycleState>,
     ) -> Result<Vec<AccountKeyPackageInventoryEntry>, AppError> {
         let account = self.account_home().account(label)?;
         let legacy_record = read_json::<KeyPackageRecord>(self.key_package_record_path(label)).ok();
@@ -6327,15 +6334,16 @@ impl MarmotApp {
             let metadata = key_package_metadata(&key_package)
                 .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?;
             let key_package_ref = hex::decode(&metadata.key_package_ref_hex)?;
+            let lifecycle = lifecycles.get(&metadata.ciphersuite);
             let local_state = crate::key_package_records::owned_key_package_local_state(
                 &key_package_ref,
-                lifecycle.as_ref(),
+                lifecycle,
             );
             let mut key_package_id = metadata.key_package_ref_hex.clone();
             let mut key_package_event_id = String::new();
             let mut published_at = 0;
 
-            if let Some(lifecycle) = lifecycle.as_ref() {
+            if let Some(lifecycle) = lifecycle {
                 if lifecycle.current_key_package_ref.as_deref() == Some(&key_package_ref) {
                     key_package_id = lifecycle.stable_slot_id.clone();
                     key_package_event_id = lifecycle
@@ -8617,7 +8625,11 @@ impl MarmotApp {
         owned_key_packages: Vec<KeyPackage>,
         lifecycle: Option<cgka_traits::KeyPackageLifecycleState>,
     ) -> Result<Vec<AccountKeyPackageInventoryEntry>, AppError> {
-        self.project_local_account_key_package_inventory(label, owned_key_packages, lifecycle)
+        let lifecycles = lifecycle
+            .into_iter()
+            .map(|state| (cgka_traits::DEFAULT_CIPHERSUITE_ID, state))
+            .collect();
+        self.project_local_account_key_package_inventory(label, owned_key_packages, &lifecycles)
     }
 
     fn legacy_account_projection(
@@ -10314,11 +10326,33 @@ pub use runtime::{
 /// and returns `None`: before each stage starts, and during the slot fetch,
 /// which writes nothing. A relay-list discovery fetch, which writes the
 /// directory's store, runs to its end once it has started (mdk#3466).
+#[cfg(all(test, feature = "test-policy-overrides"))]
 pub(crate) async fn read_account_key_package_slots(
     directory: &nostr_directory::Directory<MarmotApp>,
     relay_plane: &MarmotRelayPlane,
     account_id_hex: &str,
     own_slot: Option<&str>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Option<Result<nostr_directory::AccountKeyPackageSlots, AppError>> {
+    read_account_key_package_slots_with_secondary(
+        directory,
+        relay_plane,
+        account_id_hex,
+        own_slot,
+        &[],
+        cancel,
+    )
+    .await
+}
+
+/// [`read_account_key_package_slots`] also querying every derived secondary
+/// slot in `own_secondary_slots` individually.
+pub(crate) async fn read_account_key_package_slots_with_secondary(
+    directory: &nostr_directory::Directory<MarmotApp>,
+    relay_plane: &MarmotRelayPlane,
+    account_id_hex: &str,
+    own_slot: Option<&str>,
+    own_secondary_slots: &[String],
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Option<Result<nostr_directory::AccountKeyPackageSlots, AppError>> {
     async {
@@ -10328,8 +10362,12 @@ pub(crate) async fn read_account_key_package_slots(
         else {
             return Ok(None);
         };
-        let fetch =
-            directory.read_account_key_package_slots(account_id_hex, &source_relays, own_slot);
+        let fetch = directory.read_account_key_package_slots_with_secondary(
+            account_id_hex,
+            &source_relays,
+            own_slot,
+            own_secondary_slots,
+        );
         let mut slots = match cancel {
             Some(cancel) => tokio::select! {
                 biased;
@@ -10343,6 +10381,9 @@ pub(crate) async fn read_account_key_package_slots(
         // the relays it found empty stand.
         if let Some(own_slot) = slots.own_slot.as_mut() {
             own_slot.complete &= listed;
+        }
+        for own_secondary in slots.own_secondary_slots.values_mut() {
+            own_secondary.complete &= listed;
         }
         Ok(Some(slots))
     }

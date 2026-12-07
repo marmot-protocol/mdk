@@ -1767,6 +1767,7 @@ async fn account_records_report_a_closed_store_as_the_engine_storage_failure() {
         pending_replacement: None,
         unusable_artifact_replaced_by: None,
         slot_withdrawn_at: None,
+        slot_withdrawal_pending_at: None,
     };
     let fanout_id = record_id("fanout", &group_id);
     let fanout = DurableTransportFanout {

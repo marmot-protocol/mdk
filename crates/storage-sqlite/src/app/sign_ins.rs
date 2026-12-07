@@ -65,6 +65,8 @@ pub struct SignInRecord {
     pub answered_at: Option<u64>,
     /// A rejection the device group's roster does not record yet.
     pub roster_pending: bool,
+    /// Decoded MLS ciphersuite id carried by the latest observed KeyPackage.
+    pub ciphersuite: u16,
 }
 
 /// One unrecognized slot's newest fresh, valid publication, as a check found
@@ -76,6 +78,8 @@ pub struct ObservedSignIn {
     pub published_at: u64,
     pub key_package_event_id_hex: String,
     pub key_package_ref_hex: String,
+    /// Decoded MLS ciphersuite id carried by this KeyPackage.
+    pub ciphersuite: u16,
 }
 
 /// What one check of the account's KeyPackages found.
@@ -96,7 +100,7 @@ pub struct SignInCheck<'a> {
 
 const COLUMNS: &str = "slot_id_hex, before_this_device, client, appeared_at, last_published_at,
      key_package_event_id_hex, key_package_ref_hex, signed_in, answer, answered_at,
-     roster_pending";
+     roster_pending, ciphersuite";
 
 impl SqliteAppStorage {
     /// When this device's first check took the baseline, if one has.
@@ -170,6 +174,7 @@ impl SqliteAppStorage {
                         now,
                         observed.key_package_event_id_hex,
                         observed.key_package_ref_hex,
+                        i64::from(observed.ciphersuite),
                     ],
                 )
                 .storage()?
@@ -206,6 +211,44 @@ impl SqliteAppStorage {
                 .storage()?;
                 changed = true;
             }
+        }
+        tx.commit().storage()?;
+        Ok(changed)
+    }
+
+    /// Remove previously-unpaired secondary sign-in rows once a check pairs them
+    /// with a primary device (`PairedSecondary`). Matches both the slot id and
+    /// the paired non-default ciphersuite so a stored decoded `0x0001` sign-in
+    /// row in that slot is never deleted. Returns whether any row went.
+    pub fn dismiss_paired_secondary_sign_ins(
+        &self,
+        slots: &[(String, u16)],
+    ) -> StorageResult<bool> {
+        if slots.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().storage()?;
+        let mut changed = false;
+        for (slot_id_hex, ciphersuite) in slots {
+            if *ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+                continue;
+            }
+            changed |= tx
+                .execute_cached(
+                    "DELETE FROM account_sign_ins
+                     WHERE slot_id_hex = ?1
+                       AND ciphersuite = ?2
+                       AND ciphersuite != ?3
+                       AND answer != 'rejected'",
+                    params![
+                        slot_id_hex,
+                        i64::from(*ciphersuite),
+                        i64::from(cgka_traits::DEFAULT_CIPHERSUITE_ID),
+                    ],
+                )
+                .storage()?
+                != 0;
         }
         tx.commit().storage()?;
         Ok(changed)
@@ -278,6 +321,27 @@ impl SqliteAppStorage {
             .storage()?
             .map(sign_in_record)
             .transpose()
+    }
+
+    /// Every removed slot remembered for sign-in suppression alongside its
+    /// removal timestamp.
+    pub fn sign_in_removals(&self) -> StorageResult<Vec<(String, u64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT slot_id_hex, removed_at FROM account_sign_in_removals ORDER BY slot_id_hex ASC",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.into_iter()
+            .map(|(slot_id_hex, removed_at)| Ok((slot_id_hex, i64_to_u64(removed_at)?)))
+            .collect()
     }
 
     /// Move the sign-in's answer from one of `from` to `to`. A rejection is
@@ -400,7 +464,7 @@ impl SqliteAppStorage {
 const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
          slot_id_hex, before_this_device, client, appeared_at, last_published_at,
          key_package_event_id_hex, key_package_ref_hex, signed_in, answer, answered_at,
-         roster_pending)
+         roster_pending, ciphersuite)
      VALUES (
          ?1,
          ?2 OR EXISTS(SELECT 1 FROM account_sign_in_baseline_slots WHERE slot_id_hex = ?1),
@@ -413,7 +477,7 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
                  AND EXISTS(SELECT 1 FROM account_sign_in_baseline
                             WHERE started_fresh_at IS NOT NULL))
              THEN ?5 ELSE NULL END,
-         0)
+         0, ?8)
      ON CONFLICT(slot_id_hex) DO UPDATE SET
          appeared_at = MIN(appeared_at, excluded.appeared_at),
          client = CASE WHEN (excluded.last_published_at > last_published_at
@@ -428,11 +492,18 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
                  OR (excluded.last_published_at = last_published_at
                      AND excluded.key_package_event_id_hex < key_package_event_id_hex))
              THEN excluded.key_package_ref_hex ELSE key_package_ref_hex END,
+         ciphersuite = CASE WHEN (excluded.last_published_at > last_published_at
+                 OR (excluded.last_published_at = last_published_at
+                     AND excluded.key_package_event_id_hex <= key_package_event_id_hex))
+             THEN excluded.ciphersuite ELSE ciphersuite END,
          last_published_at = MAX(last_published_at, excluded.last_published_at)
      WHERE excluded.appeared_at < appeared_at
          OR excluded.last_published_at > last_published_at
          OR (excluded.last_published_at = last_published_at
-             AND excluded.key_package_event_id_hex < key_package_event_id_hex)";
+             AND excluded.key_package_event_id_hex < key_package_event_id_hex)
+         OR (excluded.last_published_at = last_published_at
+             AND excluded.key_package_event_id_hex = key_package_event_id_hex
+             AND ciphersuite != excluded.ciphersuite)";
 
 type SignInRow = (
     String,
@@ -446,6 +517,7 @@ type SignInRow = (
     String,
     Option<i64>,
     bool,
+    i64,
 );
 
 fn sign_in_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SignInRow> {
@@ -461,6 +533,7 @@ fn sign_in_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SignInRow> {
         row.get(8)?,
         row.get(9)?,
         row.get(10)?,
+        row.get(11)?,
     ))
 }
 
@@ -477,6 +550,7 @@ fn sign_in_record(
         answer,
         answered_at,
         roster_pending,
+        ciphersuite,
     ): SignInRow,
 ) -> StorageResult<SignInRecord> {
     Ok(SignInRecord {
@@ -491,6 +565,8 @@ fn sign_in_record(
         answer: SignInAnswer::parse(&answer)?,
         answered_at: answered_at.map(i64_to_u64).transpose()?,
         roster_pending,
+        ciphersuite: u16::try_from(ciphersuite)
+            .map_err(|_| StorageError::Backend("invalid sign-in ciphersuite id".into()))?,
     })
 }
 
@@ -507,6 +583,7 @@ mod tests {
             published_at,
             key_package_event_id_hex: event.into(),
             key_package_ref_hex: format!("ref {event}"),
+            ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
         }
     }
 
@@ -824,9 +901,71 @@ mod tests {
             published_at: 100,
             key_package_event_id_hex: "11".repeat(32),
             key_package_ref_hex: sha384_ref_hex.clone(),
+            ciphersuite: 0x0020,
         };
         assert!(check(&store, &[item], true, 100));
         let stored = store.sign_in("aa").unwrap().unwrap();
         assert_eq!(stored.key_package_ref_hex, sha384_ref_hex);
+        assert_eq!(stored.ciphersuite, 0x0020);
+    }
+
+    #[test]
+    fn dismiss_paired_secondary_sign_ins_matches_secondary_ciphersuite_only() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let mut primary = observed("aa", 10, "e1");
+        primary.ciphersuite = cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        let mut sec_unanswered = observed("bb", 10, "e2");
+        sec_unanswered.ciphersuite = 0x0020;
+        let mut sec_not_now = observed("cc", 10, "e3");
+        sec_not_now.ciphersuite = 0x0020;
+        let mut sec_rejected = observed("dd", 10, "e4");
+        sec_rejected.ciphersuite = 0x0020;
+        assert!(check(
+            &store,
+            &[primary, sec_unanswered, sec_not_now, sec_rejected],
+            true,
+            100,
+        ));
+        assert!(
+            store
+                .answer_sign_in("cc", &[Unanswered], NotNow, 110)
+                .unwrap()
+        );
+        assert!(
+            store
+                .answer_sign_in("dd", &[Unanswered], Rejected, 110)
+                .unwrap()
+        );
+
+        assert!(!store.dismiss_paired_secondary_sign_ins(&[]).unwrap());
+        // Decoded `0x0001` rows never dismiss, even if paired under `0x0020` or `0x0001`.
+        assert!(
+            !store
+                .dismiss_paired_secondary_sign_ins(&[
+                    ("aa".into(), cgka_traits::DEFAULT_CIPHERSUITE_ID),
+                    ("aa".into(), 0x0020),
+                ])
+                .unwrap()
+        );
+        // Mismatched secondary ciphersuite or rejected rows stay intact.
+        assert!(
+            !store
+                .dismiss_paired_secondary_sign_ins(&[("bb".into(), 0x0021), ("dd".into(), 0x0020)])
+                .unwrap()
+        );
+        assert!(store.sign_in("aa").unwrap().is_some());
+        assert!(store.sign_in("bb").unwrap().is_some());
+        assert!(store.sign_in("dd").unwrap().is_some());
+
+        // Matching `(slot, secondary_ciphersuite)` dismisses unanswered and not-now rows only.
+        assert!(
+            store
+                .dismiss_paired_secondary_sign_ins(&[("bb".into(), 0x0020), ("cc".into(), 0x0020)])
+                .unwrap()
+        );
+        assert_eq!(store.sign_in("bb").unwrap(), None);
+        assert_eq!(store.sign_in("cc").unwrap(), None);
+        assert!(store.sign_in("aa").unwrap().is_some());
+        assert!(store.sign_in("dd").unwrap().is_some());
     }
 }

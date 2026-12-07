@@ -11,14 +11,15 @@ pub enum AccountIngestPhase {
     EffectPublication,
 }
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cgka_engine::RollbackPass;
-use cgka_traits::AppComponentId;
-use cgka_traits::app_components::{DeviceRosterV1, DeviceTagClaim};
+use cgka_traits::app_components::{
+    DeviceRosterV1, DeviceSlotId, DeviceTagClaim, derive_suite_slot,
+};
 use cgka_traits::engine::{
     CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason, KeyPackage, OutboundWelcome,
     SealedWelcome, SendIntent, SupersededIntentReport,
@@ -38,6 +39,7 @@ use cgka_traits::maintenance::{
 use cgka_traits::peeler::InboxSealer;
 use cgka_traits::storage::{DeviceGroupWelcomeExpectation, RosterTagKey};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
+use cgka_traits::{AppComponentId, DEFAULT_CIPHERSUITE_ID};
 use cgka_traits::{
     EngineError, EpochId, FanoutAcknowledgement, FanoutMlsState, FanoutPendingKind, GroupId,
     MemberId, MessageState, OutboundApplicationMessage, OutboundFanout, OutboundFanoutOutcome,
@@ -829,9 +831,12 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// a device with no device group does.
     key_package_announcement_group: Option<GroupId>,
     /// Every publication of this device's own at or before this time is to
-    /// be replaced: the slot served a newer one it did not make (mdk#2628
-    /// 3.4). See `runtime/own_slot.rs`.
-    slot_superseded_through: Option<Timestamp>,
+    /// be replaced, per ciphersuite: the slot served a newer one it did not
+    /// make (mdk#2628 3.4). See `runtime/own_slot.rs`.
+    slot_superseded_through: BTreeMap<u16, Timestamp>,
+    /// In-memory retry backoff `(attempt_count, next_retry_at)` for disabled
+    /// secondary KeyPackage slot withdrawals that no endpoint accepted yet.
+    disabled_secondary_withdrawal_retry: BTreeMap<u16, (u32, Timestamp)>,
     /// What this device says about itself in its roster entry there (mdk#2628
     /// 3.6); every announcement writes it too.
     device_self_report: DeviceSelfReport,
@@ -969,7 +974,8 @@ where
             prepared_welcome_seals: HashMap::new(),
             key_package_slot_withdrawn: false,
             key_package_announcement_group: None,
-            slot_superseded_through: None,
+            slot_superseded_through: BTreeMap::new(),
+            disabled_secondary_withdrawal_retry: BTreeMap::new(),
             device_self_report: DeviceSelfReport::default(),
             device_tag_group: None,
             maintenance_activity: std::sync::Mutex::new(MaintenanceActivity::default()),
@@ -1540,6 +1546,63 @@ where
         self.session.own_signature_key()
     }
 
+    /// Configured ciphersuite ids for this device, starting with primary (`0x0001`).
+    pub fn supported_ciphersuite_ids(&self) -> Vec<u16> {
+        self.session.supported_ciphersuite_ids()
+    }
+
+    /// Configured non-primary ciphersuite ids (`cs != 0x0001`).
+    pub fn secondary_ciphersuite_ids(&self) -> Vec<u16> {
+        self.session.secondary_ciphersuite_ids()
+    }
+
+    /// Every MLS signature public key this device holds or has held across any
+    /// signature scheme.
+    pub fn own_signature_keys(&self) -> AccountResult<Vec<Vec<u8>>> {
+        Ok(self.session.own_signature_keys()?)
+    }
+
+    /// Whether this device's own leaf in `group_id` advertises `ciphersuite`.
+    pub fn own_leaf_advertises_ciphersuite_id(
+        &self,
+        group_id: &GroupId,
+        ciphersuite: u16,
+    ) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .own_leaf_advertises_ciphersuite_id(group_id, ciphersuite)?)
+    }
+
+    /// Whether the live leaf belonging to `slot` in device group `group_id`
+    /// advertises `ciphersuite` in `capabilities.ciphersuites`.
+    pub fn sibling_leaf_advertises_ciphersuite_id(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+        ciphersuite: u16,
+    ) -> AccountResult<bool> {
+        Ok(self.session.sibling_leaf_advertises_ciphersuite_id(
+            group_id,
+            roster,
+            slot,
+            ciphersuite,
+        )?)
+    }
+
+    /// Ciphersuite ids advertised by the live leaf belonging to `slot` in
+    /// device group `group_id`.
+    pub fn sibling_leaf_advertised_ciphersuites(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+    ) -> AccountResult<Vec<u16>> {
+        Ok(self
+            .session
+            .sibling_leaf_advertised_ciphersuites(group_id, roster, slot)?)
+    }
+
     /// Pin original trust and destination expectation before a move Confirm.
     pub fn prepare_device_group_move(
         &mut self,
@@ -1847,11 +1910,90 @@ where
         Ok(())
     }
 
+    fn derive_suite_slot_hex(primary_slot_hex: &str, ciphersuite: u16) -> AccountResult<String> {
+        let bytes = hex::decode(primary_slot_hex)
+            .ok()
+            .filter(|bytes| bytes.len() == 32 && primary_slot_hex == hex::encode(bytes.as_slice()));
+        let Some(slot_id) = bytes.and_then(|bytes| DeviceSlotId::try_from(bytes).ok()) else {
+            return Err(crate::key_package::KeyPackagePublishError::unexposed(
+                "primary key package slot is unavailable or not canonical hex",
+            )
+            .into());
+        };
+        Ok(hex::encode(derive_suite_slot(&slot_id, ciphersuite)))
+    }
+
+    pub(super) fn primary_lifecycle_advertises_ciphersuite(
+        &self,
+        primary: Option<&KeyPackageLifecycleState>,
+        ciphersuite: u16,
+    ) -> bool {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            return true;
+        }
+        let Some(primary) = primary else {
+            return false;
+        };
+        !primary.stable_slot_id.is_empty()
+            && primary.authored_event_id.is_some()
+            && !self.current_publication_superseded_for(DEFAULT_CIPHERSUITE_ID, primary)
+            && primary.current_key_package.as_ref().is_some_and(|kp| {
+                self.session
+                    .key_package_metadata(kp)
+                    .is_ok_and(|meta| meta.advertised_ciphersuites.contains(&ciphersuite))
+            })
+    }
+
+    pub(super) fn primary_advertises_ciphersuite(&self, ciphersuite: u16) -> AccountResult<bool> {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            return Ok(true);
+        }
+        let primary = self
+            .session
+            .key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID)?;
+        Ok(self.primary_lifecycle_advertises_ciphersuite(primary.as_ref(), ciphersuite))
+    }
+
+    fn secondary_publish_permitted(&mut self, ciphersuite: u16) -> AccountResult<bool> {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            return Ok(true);
+        }
+        Ok(self.primary_advertises_ciphersuite(ciphersuite)?
+            && self.secondary_ciphersuite_advertised_in_device_group(ciphersuite)?)
+    }
+
+    fn ensure_key_package_slot_ready_for_publish(
+        &mut self,
+        ciphersuite: u16,
+        key_package_ref: &[u8],
+    ) -> AccountResult<()> {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            self.ensure_key_package_announced(key_package_ref)
+        } else if self.secondary_publish_permitted(ciphersuite)? {
+            Ok(())
+        } else {
+            Err(AccountError::KeyPackageAnnouncementPending)
+        }
+    }
+
+    fn key_package_slot_ready_for_fanout(
+        &mut self,
+        ciphersuite: u16,
+        key_package_ref: &[u8],
+    ) -> AccountResult<bool> {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            self.key_package_announced(key_package_ref)
+        } else {
+            self.secondary_publish_permitted(ciphersuite)
+        }
+    }
+
     /// Why [`Self::republish_key_package`] publishes a fresh KeyPackage
     /// instead of the current one, if it does for a reason the current
     /// lifecycle shows.
-    fn current_key_package_republish_fallback(
+    pub(super) fn current_key_package_republish_fallback_for(
         &self,
+        ciphersuite: u16,
         lifecycle: &KeyPackageLifecycleState,
     ) -> Option<&'static str> {
         current_key_package_republish_blocker(lifecycle, self.wall_clock.now())
@@ -1859,13 +2001,22 @@ where
                 lifecycle
                     .current_key_package
                     .as_ref()
-                    .is_some_and(|current| !self.advertises_current_capabilities(current))
+                    .is_some_and(|current| {
+                        !self.advertises_current_capabilities_for(ciphersuite, current)
+                    })
                     .then_some("advertised_capabilities_changed")
             })
             .or_else(|| {
-                self.current_publication_superseded(lifecycle)
+                self.current_publication_superseded_for(ciphersuite, lifecycle)
                     .then_some("slot_publication_superseded")
             })
+    }
+
+    fn current_key_package_republish_fallback(
+        &self,
+        lifecycle: &KeyPackageLifecycleState,
+    ) -> Option<&'static str> {
+        self.current_key_package_republish_fallback_for(DEFAULT_CIPHERSUITE_ID, lifecycle)
     }
 
     /// Re-send the exact current durable authored KeyPackage event to the
@@ -1874,15 +2025,25 @@ where
     /// When no usable current package or signed artifact exists, this falls back to
     /// [`Self::publish_fresh_key_package`].
     pub async fn republish_key_package(&mut self) -> AccountResult<KeyPackage> {
+        self.republish_key_package_for(DEFAULT_CIPHERSUITE_ID).await
+    }
+
+    /// Re-send the exact current durable authored KeyPackage event for
+    /// `ciphersuite`, falling back to [`Self::publish_fresh_key_package_for`].
+    pub async fn republish_key_package_for(
+        &mut self,
+        ciphersuite: u16,
+    ) -> AccountResult<KeyPackage> {
         self.ensure_key_package_slot_not_withdrawn()?;
-        let Some(mut lifecycle) = self.session.key_package_lifecycle()? else {
+        let Some(mut lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? else {
             tracing::debug!(
                 target: TRACE_TARGET,
                 method = "republish_key_package",
+                ciphersuite,
                 fallback_reason = "no_lifecycle_state",
                 "no republishable current key package artifact; falling back to fresh publication"
             );
-            return self.publish_fresh_key_package().await;
+            return self.publish_fresh_key_package_for(ciphersuite).await;
         };
         if lifecycle.pending_replacement.is_some() {
             return Err(AccountError::KeyPackageRotationInProgress);
@@ -1893,19 +2054,23 @@ where
             )
             .into());
         }
-        if let Some(fallback_reason) = self.current_key_package_republish_fallback(&lifecycle) {
+        if let Some(fallback_reason) =
+            self.current_key_package_republish_fallback_for(ciphersuite, &lifecycle)
+        {
             tracing::debug!(
                 target: TRACE_TARGET,
                 method = "republish_key_package",
+                ciphersuite,
                 fallback_reason,
                 "no republishable current key package artifact; falling back to fresh publication"
             );
-            return self.publish_fresh_key_package().await;
+            return self.publish_fresh_key_package_for(ciphersuite).await;
         }
 
         tracing::debug!(
             target: TRACE_TARGET,
             method = "republish_key_package",
+            ciphersuite,
             endpoint_count = self.routing.key_package_endpoints().len(),
             "republishing current key package"
         );
@@ -1914,7 +2079,8 @@ where
         merge_republish_publication_targets(&mut lifecycle.publication_targets, &current_endpoints);
         let endpoints = current_endpoints.to_vec();
         if endpoints.is_empty() {
-            self.session.put_key_package_lifecycle(&lifecycle)?;
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
             return Err(crate::key_package::KeyPackagePublishError::unexposed(
                 "no KeyPackage publication endpoints are configured",
             )
@@ -1925,21 +2091,24 @@ where
             tracing::debug!(
                 target: TRACE_TARGET,
                 method = "republish_key_package",
+                ciphersuite,
                 fallback_reason = "missing_authored_signed_event",
                 "no republishable current key package artifact; falling back to fresh publication"
             );
-            return self.publish_fresh_key_package().await;
+            return self.publish_fresh_key_package_for(ciphersuite).await;
         };
         let Some(key_package) = lifecycle.current_key_package.clone() else {
             tracing::debug!(
                 target: TRACE_TARGET,
                 method = "republish_key_package",
+                ciphersuite,
                 fallback_reason = "missing_current_key_package",
                 "no republishable current key package artifact; falling back to fresh publication"
             );
-            return self.publish_fresh_key_package().await;
+            return self.publish_fresh_key_package_for(ciphersuite).await;
         };
-        self.ensure_key_package_announced(
+        self.ensure_key_package_slot_ready_for_publish(
+            ciphersuite,
             lifecycle
                 .current_key_package_ref
                 .as_deref()
@@ -1947,7 +2116,8 @@ where
         )?;
 
         lifecycle.phase = cgka_traits::MaintenancePhase::Fanout;
-        self.session.put_key_package_lifecycle(&lifecycle)?;
+        self.session
+            .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         let publication = KeyPackagePublication {
             account_id: self.session.self_id().clone(),
             key_package: key_package.clone(),
@@ -1970,7 +2140,8 @@ where
                 );
                 if receipt.accepted.is_empty() {
                     lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
-                    self.session.put_key_package_lifecycle(&lifecycle)?;
+                    self.session
+                        .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
                     return Err(crate::key_package::KeyPackagePublishError::exposed(
                         "no KeyPackage relay acknowledged the republication",
                     )
@@ -1987,12 +2158,13 @@ where
                 } else {
                     cgka_traits::MaintenancePhase::Fanout
                 };
-                self.session.put_key_package_lifecycle(&lifecycle)?;
+                self.session
+                    .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
                 Ok(key_package)
             }
             Err(error) if error.artifact_unusable && may_replace_unusable_artifact(&lifecycle) => {
-                self.replace_unusable_current_artifact(&mut lifecycle)?;
-                self.publish_fresh_key_package().await
+                self.replace_unusable_current_artifact_for(ciphersuite, &mut lifecycle)?;
+                self.publish_fresh_key_package_for(ciphersuite).await
             }
             Err(error) => {
                 note_key_package_attempt(
@@ -2007,7 +2179,8 @@ where
                 } else {
                     cgka_traits::MaintenancePhase::Retry
                 };
-                self.session.put_key_package_lifecycle(&lifecycle)?;
+                self.session
+                    .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
                 Err(error.into())
             }
         }
@@ -2016,19 +2189,22 @@ where
     /// The publisher refused the current signed event as unusable, so it is
     /// never resent. Make the current KeyPackage due for replacement now; the
     /// replacement is a freshly signed event in the same slot (D8).
-    fn replace_unusable_current_artifact(
+    fn replace_unusable_current_artifact_for(
         &mut self,
+        ciphersuite: u16,
         lifecycle: &mut KeyPackageLifecycleState,
     ) -> AccountResult<()> {
         tracing::info!(
             target: TRACE_TARGET,
             method = "replace_unusable_current_artifact",
+            ciphersuite,
             "replacing a current key package the publisher can no longer send"
         );
         lifecycle.unusable_artifact_replaced_by = Some(KEY_PACKAGE_SIGNING_BUILD.into());
         lifecycle.refresh_at = Some(self.wall_clock.now());
         lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
-        self.session.put_key_package_lifecycle(lifecycle)?;
+        self.session
+            .put_key_package_lifecycle_for(ciphersuite, lifecycle)?;
         Ok(())
     }
 
@@ -2043,21 +2219,48 @@ where
         &mut self,
         endpoints: Vec<TransportEndpoint>,
     ) -> AccountResult<KeyPackage> {
-        self.prepare_key_package_replacement(endpoints, false).await
+        self.prepare_fresh_key_package_for(DEFAULT_CIPHERSUITE_ID, endpoints)
+            .await
+    }
+
+    /// Stage the exact next KeyPackage and authored publication bytes for
+    /// `ciphersuite` without performing any network I/O.
+    pub async fn prepare_fresh_key_package_for(
+        &mut self,
+        ciphersuite: u16,
+        endpoints: Vec<TransportEndpoint>,
+    ) -> AccountResult<KeyPackage> {
+        self.prepare_key_package_replacement_for(ciphersuite, endpoints, false)
+            .await
     }
 
     /// [`Self::prepare_fresh_key_package`]. With `supersede_pending`, a
     /// pending replacement the publisher refused as unusable is superseded by
     /// a newly generated one even when its generator revision is current, and
     /// this build's one such replacement is spent.
-    async fn prepare_key_package_replacement(
+    pub(super) async fn prepare_key_package_replacement(
         &mut self,
+        endpoints: Vec<TransportEndpoint>,
+        supersede_pending: bool,
+    ) -> AccountResult<KeyPackage> {
+        self.prepare_key_package_replacement_for(
+            DEFAULT_CIPHERSUITE_ID,
+            endpoints,
+            supersede_pending,
+        )
+        .await
+    }
+
+    async fn prepare_key_package_replacement_for(
+        &mut self,
+        ciphersuite: u16,
         endpoints: Vec<TransportEndpoint>,
         supersede_pending: bool,
     ) -> AccountResult<KeyPackage> {
         tracing::debug!(
             target: TRACE_TARGET,
             method = "prepare_fresh_key_package",
+            ciphersuite,
             endpoint_count = endpoints.len(),
             "preparing fresh key package for later publication"
         );
@@ -2069,39 +2272,46 @@ where
             return Err(AccountError::KeyPackageAnnouncementPending);
         }
         let now = self.wall_clock.now();
-        let mut lifecycle = match self.session.key_package_lifecycle()? {
-            Some(state) => state,
-            None => {
-                let stable_slot_id = self
-                    .key_packages
-                    .legacy_slot_id(&self.session.self_id())?
-                    .ok_or_else(|| {
-                        crate::key_package::KeyPackagePublishError::unexposed(
-                            "key package slot is uninitialized; provision a durable slot before publication",
-                        )
-                    })?;
-                KeyPackageLifecycleState {
-                    stable_slot_id,
-                    phase: cgka_traits::MaintenancePhase::Complete,
-                    current_key_package: None,
-                    current_key_package_ref: None,
-                    current_not_before: None,
-                    current_not_after: None,
-                    authored_event_id: None,
-                    authored_event_created_at: None,
-                    authored_signed_event: None,
-                    publication_targets: Vec::new(),
-                    refresh_at: None,
-                    upgrade_rotation_recorded: false,
-                    generation_revision: 0,
-                    last_consumed_key_package_ref: None,
-                    last_consumed_at: None,
-                    retained_private_material: Vec::new(),
-                    pending_replacement: None,
-                    unusable_artifact_replaced_by: None,
-                    slot_withdrawn_at: None,
+        let (mut lifecycle, primary_slot_withdrawn_at) = if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            let lifecycle = match self.session.key_package_lifecycle_for(ciphersuite)? {
+                Some(state) => state,
+                None => {
+                    let stable_slot_id = self
+                        .key_packages
+                        .legacy_slot_id(&self.session.self_id())?
+                        .ok_or_else(|| {
+                            crate::key_package::KeyPackagePublishError::unexposed(
+                                "key package slot is uninitialized; provision a durable slot before publication",
+                            )
+                        })?;
+                    KeyPackageLifecycleState::slot_only(stable_slot_id)
                 }
+            };
+            (lifecycle, None)
+        } else {
+            if !self.secondary_publish_permitted(ciphersuite)? {
+                return Err(AccountError::KeyPackageAnnouncementPending);
             }
+            let primary = self
+                .session
+                .key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID)?
+                .ok_or(AccountError::KeyPackageAnnouncementPending)?;
+            let expected_slot = Self::derive_suite_slot_hex(&primary.stable_slot_id, ciphersuite)?;
+            let lifecycle = match self.session.key_package_lifecycle_for(ciphersuite)? {
+                Some(mut state) => {
+                    if state.stable_slot_id.is_empty() {
+                        state.stable_slot_id = expected_slot;
+                    } else if state.stable_slot_id != expected_slot {
+                        return Err(crate::key_package::KeyPackagePublishError::unexposed(
+                            "secondary key package lifecycle slot does not match derived slot",
+                        )
+                        .into());
+                    }
+                    state
+                }
+                None => KeyPackageLifecycleState::slot_only(expected_slot),
+            };
+            (lifecycle, effective_slot_withdrawn_at(&primary))
         };
         if lifecycle.stable_slot_id.is_empty() {
             return Err(crate::key_package::KeyPackagePublishError::unexposed(
@@ -2114,7 +2324,9 @@ where
             || lifecycle
                 .pending_replacement
                 .as_ref()
-                .is_none_or(|pending| self.pending_replacement_obsolete(&lifecycle, pending, now))
+                .is_none_or(|pending| {
+                    self.pending_replacement_obsolete_for(ciphersuite, &lifecycle, pending, now)
+                })
         {
             if endpoints.is_empty() {
                 return Err(crate::key_package::KeyPackagePublishError::unexposed(
@@ -2125,7 +2337,7 @@ where
             // Newer than every publication in the slot, a foreign one
             // included, and than its withdrawal: relays drop anything up to
             // that.
-            let superseded_through = self.slot_superseded_through_signable(now);
+            let superseded_through = self.slot_superseded_through_signable_for(ciphersuite, now);
             let created_at = Timestamp(
                 lifecycle
                     .authored_event_created_at
@@ -2136,7 +2348,8 @@ where
                             .as_ref()
                             .map(|pending| pending.authored_created_at),
                     )
-                    .chain(lifecycle.slot_withdrawn_at)
+                    .chain(effective_slot_withdrawn_at(&lifecycle))
+                    .chain(primary_slot_withdrawn_at)
                     .chain(superseded_through)
                     .max()
                     .map(|previous| previous.0.saturating_add(1))
@@ -2145,7 +2358,8 @@ where
             );
             if created_at.0 > now.0.saturating_add(KEY_PACKAGE_MAX_FUTURE_SKEW_SECS) {
                 lifecycle.phase = cgka_traits::MaintenancePhase::ClockSkewBlocked;
-                self.session.put_key_package_lifecycle(&lifecycle)?;
+                self.session
+                    .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
                 return Err(AccountError::ClockSkewBlocked);
             }
             let refresh_after = self
@@ -2156,7 +2370,8 @@ where
                 // between the two can neither repeat nor lose it.
                 lifecycle.unusable_artifact_replaced_by = Some(KEY_PACKAGE_SIGNING_BUILD.into());
             }
-            self.session.stage_key_package_replacement(
+            self.session.stage_key_package_replacement_for(
+                ciphersuite,
                 &mut lifecycle,
                 created_at,
                 refresh_after,
@@ -2176,7 +2391,8 @@ where
         {
             // Keep the exact durable signed KeyPackage and private material
             // when the account's write relays change before promotion (mdk#3747).
-            self.session.put_key_package_lifecycle(&lifecycle)?;
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         }
 
         if lifecycle
@@ -2203,7 +2419,8 @@ where
                 .expect("unsigned pending replacement exists")
                 .signed_event = Some(artifact);
             // Exact signed bytes are durable before the first network call.
-            self.session.put_key_package_lifecycle(&lifecycle)?;
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         }
 
         Ok(lifecycle
@@ -2215,20 +2432,34 @@ where
     }
 
     pub async fn publish_fresh_key_package(&mut self) -> AccountResult<KeyPackage> {
+        self.publish_fresh_key_package_for(DEFAULT_CIPHERSUITE_ID)
+            .await
+    }
+
+    /// Stage and publish a fresh KeyPackage for `ciphersuite` into its slot.
+    pub async fn publish_fresh_key_package_for(
+        &mut self,
+        ciphersuite: u16,
+    ) -> AccountResult<KeyPackage> {
         tracing::debug!(
             target: TRACE_TARGET,
             method = "publish_fresh_key_package",
+            ciphersuite,
             endpoint_count = self.routing.key_package_endpoints().len(),
             "publishing fresh key package"
         );
         let endpoints = self.routing.key_package_endpoints().to_vec();
         let mut supersede_pending = false;
         let (mut lifecycle, artifact, publication, receipt) = loop {
-            self.prepare_key_package_replacement(endpoints.clone(), supersede_pending)
-                .await?;
+            self.prepare_key_package_replacement_for(
+                ciphersuite,
+                endpoints.clone(),
+                supersede_pending,
+            )
+            .await?;
             let mut lifecycle = self
                 .session
-                .key_package_lifecycle()?
+                .key_package_lifecycle_for(ciphersuite)?
                 .expect("prepared lifecycle is durable");
             // Promotion clears the marker, so move an old record's marker first.
             lifecycle.migrate_legacy_consumption_marker();
@@ -2245,9 +2476,9 @@ where
                 )
                 .into());
             }
-            // A device group's roster names it before it reaches the slot;
-            // maintenance announces it.
-            self.ensure_key_package_announced(&pending.key_package_ref)?;
+            // Primary waits for its roster announcement; secondary waits for
+            // primary advertisement and device-group leaf capability advertisement.
+            self.ensure_key_package_slot_ready_for_publish(ciphersuite, &pending.key_package_ref)?;
             let artifact = pending
                 .signed_event
                 .as_ref()
@@ -2284,6 +2515,7 @@ where
                 tracing::info!(
                     target: TRACE_TARGET,
                     method = "publish_fresh_key_package",
+                    ciphersuite,
                     "superseding a key package replacement the publisher can no longer send"
                 );
                 supersede_pending = true;
@@ -2310,7 +2542,8 @@ where
                 );
             }
             lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
-            self.session.put_key_package_lifecycle(&lifecycle)?;
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
             return Err(error.into());
         };
         if receipt.accepted.is_empty() {
@@ -2326,7 +2559,8 @@ where
                 );
             }
             lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
-            self.session.put_key_package_lifecycle(&lifecycle)?;
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
             return Err(crate::key_package::KeyPackagePublishError::exposed(
                 "no KeyPackage relay acknowledged the replacement",
             )
@@ -2397,8 +2631,9 @@ where
         lifecycle.authored_event_created_at = Some(artifact.created_at);
         if !withdrawn_with_slot(&lifecycle, artifact.created_at) {
             lifecycle.slot_withdrawn_at = None;
+            lifecycle.slot_withdrawal_pending_at = None;
         }
-        self.note_slot_publication(artifact.created_at);
+        self.note_slot_publication_for(ciphersuite, artifact.created_at);
         lifecycle.authored_signed_event = Some(artifact);
         lifecycle.publication_targets = replacement.targets;
         lifecycle.refresh_at = Some(replacement.refresh_at);
@@ -2423,14 +2658,21 @@ where
             .filter(|_| replacement.consumed_at.is_some());
         lifecycle.last_consumed_at = replacement.consumed_at;
         self.session
-            .promote_key_package_lifecycle(&retired, &lifecycle)?;
+            .promote_key_package_lifecycle_for(ciphersuite, &retired, &lifecycle)?;
         Ok(replacement.key_package)
     }
 
     pub fn key_package_maintenance_status(
         &self,
     ) -> AccountResult<Option<KeyPackageLifecycleState>> {
-        Ok(self.session.key_package_lifecycle()?)
+        self.key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
+    }
+
+    pub fn key_package_maintenance_status_for(
+        &self,
+        ciphersuite: u16,
+    ) -> AccountResult<Option<KeyPackageLifecycleState>> {
+        Ok(self.session.key_package_lifecycle_for(ciphersuite)?)
     }
 
     pub fn durably_owned_key_packages(&self) -> AccountResult<Vec<KeyPackage>> {
@@ -2449,22 +2691,27 @@ where
     /// replacement owns the work until ACK; its revision prevents regenerating
     /// on every retry while the acknowledged current revision is still old.
     pub fn key_package_generation_upgrade_due(&self) -> AccountResult<bool> {
-        Ok(self
-            .session
-            .key_package_lifecycle()?
-            .is_some_and(|lifecycle| {
-                lifecycle.pending_replacement.as_ref().map_or_else(
+        let lifecycles = self.session.key_package_lifecycles()?;
+        for ciphersuite in self.session.supported_ciphersuite_ids() {
+            if let Some(lifecycle) = lifecycles.get(&ciphersuite) {
+                let due = lifecycle.pending_replacement.as_ref().map_or_else(
                     || {
                         lifecycle.current_key_package.is_some()
                             && lifecycle.generation_revision < KEY_PACKAGE_GENERATION_REVISION
                     },
                     |pending| pending.generation_revision < KEY_PACKAGE_GENERATION_REVISION,
-                )
-            }))
+                );
+                if due {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
-    fn lifecycle_needs_key_package_preparation(
+    fn lifecycle_needs_key_package_preparation_for(
         &self,
+        ciphersuite: u16,
         lifecycle: Option<&KeyPackageLifecycleState>,
         now: Timestamp,
     ) -> bool {
@@ -2472,29 +2719,48 @@ where
             None => true,
             Some(lifecycle) => match lifecycle.pending_replacement.as_ref() {
                 Some(pending) => {
-                    self.pending_replacement_obsolete(lifecycle, pending, now)
+                    self.pending_replacement_obsolete_for(ciphersuite, lifecycle, pending, now)
                         || pending.signed_event.is_none()
                 }
                 None => {
                     lifecycle.last_consumed_key_package_ref == lifecycle.current_key_package_ref
-                        || self.current_key_package_replacement_due(lifecycle, now)
+                        || self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now)
                 }
             },
         }
     }
 
-    /// Whether the KeyPackage slot needs a fresh replacement staged or an
-    /// unsigned pending replacement signed before it can be announced or
-    /// published, regardless of whether writable routes are currently
-    /// configured.
-    pub(super) fn key_package_preparation_due(&self) -> AccountResult<bool> {
+    /// Whether the KeyPackage slot for `ciphersuite` needs a fresh replacement
+    /// staged or an unsigned pending replacement signed before it can be
+    /// announced or published, regardless of whether writable routes are
+    /// currently configured.
+    pub(super) fn key_package_preparation_due_for(&self, ciphersuite: u16) -> AccountResult<bool> {
+        if ciphersuite != DEFAULT_CIPHERSUITE_ID
+            && !self.primary_advertises_ciphersuite(ciphersuite)?
+        {
+            return Ok(false);
+        }
         let now = self.wall_clock.now();
-        let lifecycle = self.session.key_package_lifecycle()?;
-        Ok(self.lifecycle_needs_key_package_preparation(lifecycle.as_ref(), now))
+        let lifecycle = self.session.key_package_lifecycle_for(ciphersuite)?;
+        Ok(self.lifecycle_needs_key_package_preparation_for(ciphersuite, lifecycle.as_ref(), now))
     }
 
     pub fn key_package_network_maintenance_due(&self) -> AccountResult<bool> {
+        for ciphersuite in self.session.supported_ciphersuite_ids() {
+            if self.key_package_network_maintenance_due_for(ciphersuite)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn key_package_network_maintenance_due_for(&self, ciphersuite: u16) -> AccountResult<bool> {
         if self.key_package_slot_withdrawn {
+            return Ok(false);
+        }
+        if ciphersuite != DEFAULT_CIPHERSUITE_ID
+            && !self.primary_advertises_ciphersuite(ciphersuite)?
+        {
             return Ok(false);
         }
         let current_endpoints = self.routing.key_package_endpoints();
@@ -2502,9 +2768,9 @@ where
             return Ok(false);
         }
         let now = self.wall_clock.now();
-        let lifecycle = self.session.key_package_lifecycle()?;
+        let lifecycle = self.session.key_package_lifecycle_for(ciphersuite)?;
         Ok(
-            self.lifecycle_needs_key_package_preparation(lifecycle.as_ref(), now)
+            self.lifecycle_needs_key_package_preparation_for(ciphersuite, lifecycle.as_ref(), now)
                 || lifecycle
                     .and_then(|lifecycle| lifecycle.pending_replacement)
                     .is_some_and(|pending| {
@@ -2519,8 +2785,9 @@ where
     /// this client supports changed (`foundation/key-packages.md`, "Refreshing
     /// a slot"), or the slot was withdrawn at sign-out or served a foreign
     /// publication at least as new.
-    fn current_key_package_replacement_due(
+    pub(super) fn current_key_package_replacement_due_for(
         &self,
+        ciphersuite: u16,
         lifecycle: &KeyPackageLifecycleState,
         now: Timestamp,
     ) -> bool {
@@ -2531,10 +2798,10 @@ where
             .current_not_after
             .is_some_and(|deadline| deadline <= now)
             || key_package_refresh_due(lifecycle, now)
-            || self.current_publication_superseded(lifecycle)
+            || self.current_publication_superseded_for(ciphersuite, lifecycle)
             || !lifecycle.upgrade_rotation_recorded
             || lifecycle.generation_revision < KEY_PACKAGE_GENERATION_REVISION
-            || !self.advertises_current_capabilities(current)
+            || !self.advertises_current_capabilities_for(ciphersuite, current)
     }
 
     /// Whether `pending` must be replaced before it is published: expired,
@@ -2542,29 +2809,90 @@ where
     /// before its withdrawal, or no newer than a foreign publication found
     /// there), or built without the capabilities this device now advertises,
     /// such as a device tag once this device tags (mdk#2628 3.1d).
-    fn pending_replacement_obsolete(
+    pub(super) fn pending_replacement_obsolete_for(
         &self,
+        ciphersuite: u16,
         lifecycle: &KeyPackageLifecycleState,
         pending: &PendingKeyPackageReplacement,
         now: Timestamp,
     ) -> bool {
         pending.not_after <= now
             || pending.generation_revision < KEY_PACKAGE_GENERATION_REVISION
-            || self.slot_publication_superseded(lifecycle, pending.authored_created_at)
-            || !self.advertises_current_capabilities(&pending.key_package)
+            || self.slot_publication_superseded_for(
+                ciphersuite,
+                lifecycle,
+                pending.authored_created_at,
+            )
+            || !self.advertises_current_capabilities_for(ciphersuite, &pending.key_package)
     }
 
-    /// Whether `key_package` advertises what one built now would. A package
-    /// this device cannot read is left to the other replacement triggers, so
-    /// it cannot cause a replacement on every maintenance tick.
-    fn advertises_current_capabilities(&self, key_package: &KeyPackage) -> bool {
+    pub(super) fn pending_replacement_obsolete(
+        &self,
+        lifecycle: &KeyPackageLifecycleState,
+        pending: &PendingKeyPackageReplacement,
+        now: Timestamp,
+    ) -> bool {
+        self.pending_replacement_obsolete_for(DEFAULT_CIPHERSUITE_ID, lifecycle, pending, now)
+    }
+
+    /// Whether `key_package` advertises what one built now for `ciphersuite`
+    /// would. A package this device cannot read is left to the other
+    /// replacement triggers, so it cannot cause a replacement on every
+    /// maintenance tick.
+    fn advertises_current_capabilities_for(
+        &self,
+        ciphersuite: u16,
+        key_package: &KeyPackage,
+    ) -> bool {
         self.session
-            .key_package_advertises_current_capabilities(key_package)
+            .key_package_advertises_current_capabilities_for(ciphersuite, key_package)
             .unwrap_or(true)
     }
 
     pub fn key_package_has_pending_fanout(&self) -> AccountResult<bool> {
+        for ciphersuite in self.session.supported_ciphersuite_ids() {
+            if self.key_package_has_pending_fanout_for(ciphersuite)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn lifecycle_has_pending_fanout_for(
+        &self,
+        ciphersuite: u16,
+        lifecycle: &KeyPackageLifecycleState,
+        now: Timestamp,
+        current_endpoints: &[TransportEndpoint],
+    ) -> bool {
+        let replacement_due =
+            self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now);
+        !self.current_publication_superseded_for(ciphersuite, lifecycle)
+            && !lifecycle
+                .current_not_after
+                .is_some_and(|deadline| deadline <= now)
+            && !lifecycle
+                .last_consumed_key_package_ref
+                .as_ref()
+                .is_some_and(|consumed| {
+                    lifecycle.current_key_package_ref.as_ref() == Some(consumed)
+                })
+            && lifecycle.generation_revision >= KEY_PACKAGE_GENERATION_REVISION
+            && lifecycle.authored_signed_event.is_some()
+            && lifecycle.publication_targets.iter().any(|target| {
+                current_endpoints.contains(&target.endpoint)
+                    && target.state != TransportFanoutAttemptState::Accepted
+                    && !(replacement_due && is_stale_key_package_replay(target))
+            })
+    }
+
+    pub fn key_package_has_pending_fanout_for(&self, ciphersuite: u16) -> AccountResult<bool> {
         if self.key_package_slot_withdrawn {
+            return Ok(false);
+        }
+        if ciphersuite != DEFAULT_CIPHERSUITE_ID
+            && !self.primary_advertises_ciphersuite(ciphersuite)?
+        {
             return Ok(false);
         }
         let now = self.wall_clock.now();
@@ -2572,114 +2900,281 @@ where
         // Withdrawal, supersession, expiry and consumption all require replacement.
         Ok(self
             .session
-            .key_package_lifecycle()?
+            .key_package_lifecycle_for(ciphersuite)?
             .is_some_and(|lifecycle| {
-                let replacement_due = self.current_key_package_replacement_due(&lifecycle, now);
-                !self.current_publication_superseded(&lifecycle)
-                    && !lifecycle
-                        .current_not_after
-                        .is_some_and(|deadline| deadline <= now)
-                    && !lifecycle
-                        .last_consumed_key_package_ref
-                        .as_ref()
-                        .is_some_and(|consumed| {
-                            lifecycle.current_key_package_ref.as_ref() == Some(consumed)
-                        })
-                    && lifecycle.generation_revision >= KEY_PACKAGE_GENERATION_REVISION
-                    && lifecycle.authored_signed_event.is_some()
-                    && lifecycle.publication_targets.iter().any(|target| {
-                        current_endpoints.contains(&target.endpoint)
-                            && target.state != TransportFanoutAttemptState::Accepted
-                            && !(replacement_due && is_stale_key_package_replay(target))
-                    })
+                self.lifecycle_has_pending_fanout_for(
+                    ciphersuite,
+                    &lifecycle,
+                    now,
+                    &current_endpoints,
+                )
             }))
     }
 
-    /// Ask the relays to stop serving this device's slot before it signs out
-    /// (`foundation/key-packages.md`, "Stopping publication"). The request
-    /// names this device's slot and nothing else. The withdrawal is recorded
-    /// before the request goes out, so the next runtime for the account
-    /// republishes, and is undone when no endpoint accepts the request.
-    ///
-    /// Returns how many endpoints accepted it, or 0 when this device never
-    /// published into the slot. Whatever the outcome, this runtime publishes
-    /// no KeyPackage afterwards: the device is signing out.
-    pub async fn withdraw_key_package_slot(&mut self) -> AccountResult<usize> {
-        self.key_package_slot_withdrawn = true;
-        let Some(previous) = self.session.key_package_lifecycle()? else {
-            return Ok(0);
-        };
-        let pending = previous.pending_replacement.as_ref();
-        let published = previous.authored_event_id.is_some()
-            || pending.is_some_and(|pending| pending.signed_event.is_some());
-        if !published || previous.stable_slot_id.is_empty() {
-            return Ok(0);
-        }
-        // The deletion covers every publication in the slot up to its time,
-        // and never moves an earlier withdrawal's time back.
-        let created_at = previous
+    fn slot_has_published_or_signed_pending(state: &KeyPackageLifecycleState) -> bool {
+        state.authored_event_id.is_some()
+            || state
+                .pending_replacement
+                .as_ref()
+                .is_some_and(|pending| pending.signed_event.is_some())
+    }
+
+    fn slot_withdrawal_already_covers_latest(state: &KeyPackageLifecycleState) -> bool {
+        let latest = state
             .authored_event_created_at
             .into_iter()
-            .chain(pending.map(|pending| pending.authored_created_at))
-            .chain(previous.slot_withdrawn_at)
-            .fold(self.wall_clock.now(), Timestamp::max);
+            .chain(
+                state
+                    .pending_replacement
+                    .as_ref()
+                    .filter(|pending| pending.signed_event.is_some())
+                    .map(|pending| pending.authored_created_at),
+            )
+            .max();
+        state
+            .slot_withdrawn_at
+            .is_some_and(|withdrawn| latest.is_none_or(|published| withdrawn >= published))
+    }
+
+    pub(super) fn collect_slot_withdrawal_endpoints(
+        &self,
+        state: &KeyPackageLifecycleState,
+    ) -> Vec<TransportEndpoint> {
         let mut endpoints = self.routing.key_package_endpoints().to_vec();
-        for target in previous
-            .publication_targets
-            .iter()
-            .chain(pending.into_iter().flat_map(|pending| &pending.targets))
-        {
+        for target in state.publication_targets.iter().chain(
+            state
+                .pending_replacement
+                .iter()
+                .flat_map(|pending| &pending.targets),
+        ) {
             if !endpoints.contains(&target.endpoint) {
                 endpoints.push(target.endpoint.clone());
             }
         }
-        if endpoints.is_empty() {
-            return Err(crate::key_package::KeyPackagePublishError::unexposed(
-                "no KeyPackage publication endpoints are configured",
-            )
-            .into());
+        endpoints
+    }
+
+    pub(super) fn disabled_secondary_slot_needs_withdrawal(
+        active: &[u16],
+        cs: u16,
+        state: &KeyPackageLifecycleState,
+    ) -> bool {
+        cs != DEFAULT_CIPHERSUITE_ID
+            && !active.contains(&cs)
+            && !state.stable_slot_id.is_empty()
+            && Self::slot_has_published_or_signed_pending(state)
+            && !Self::slot_withdrawal_already_covers_latest(state)
+    }
+
+    pub(super) fn disabled_secondary_slots_needing_withdrawal(
+        &self,
+    ) -> AccountResult<Vec<(u16, KeyPackageLifecycleState)>> {
+        let active = self.session.supported_ciphersuite_ids();
+        Ok(self
+            .session
+            .key_package_lifecycles()?
+            .into_iter()
+            .filter(|(cs, state)| {
+                Self::disabled_secondary_slot_needs_withdrawal(&active, *cs, state)
+            })
+            .collect())
+    }
+
+    /// Ask relays to stop serving any derived secondary slot whose ciphersuite
+    /// is no longer locally configured (`foundation/key-packages.md`, "Stopping
+    /// publication"). Best-effort per slot: `slot_withdrawal_pending_at` is
+    /// persisted before awaiting relays and retained across ambiguous failures
+    /// so re-enabling the suite always publishes strictly newer than any
+    /// deletion a relay may have applied, while confirmed `slot_withdrawn_at`
+    /// stays unset until at least one relay accepts so disabled retries
+    /// continue with backoff.
+    async fn withdraw_disabled_secondary_slots(&mut self) -> AccountResult<()> {
+        if self.maintenance_paused || self.key_package_slot_withdrawn {
+            return Ok(());
+        }
+        let entries = self.disabled_secondary_slots_needing_withdrawal()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = self.wall_clock.now();
+        for (ciphersuite, previous) in entries {
+            if self
+                .disabled_secondary_withdrawal_retry
+                .get(&ciphersuite)
+                .is_some_and(|(_, retry_at)| *retry_at > now)
+            {
+                continue;
+            }
+            let endpoints = self.collect_slot_withdrawal_endpoints(&previous);
+            if endpoints.is_empty() {
+                continue;
+            }
+            let created_at = previous
+                .authored_event_created_at
+                .into_iter()
+                .chain(
+                    previous
+                        .pending_replacement
+                        .as_ref()
+                        .map(|pending| pending.authored_created_at),
+                )
+                .chain(effective_slot_withdrawn_at(&previous))
+                .fold(now, Timestamp::max);
+            let mut pending = previous.clone();
+            pending.slot_withdrawal_pending_at = Some(created_at);
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &pending)?;
+            let withdrawal = KeyPackageSlotWithdrawal {
+                account_id: self.session.self_id().clone(),
+                slot_id: previous.stable_slot_id.clone(),
+                created_at,
+                endpoints,
+            };
+            let endpoint_count = withdrawal.endpoints.len();
+            match self
+                .key_packages
+                .withdraw_key_package_slot(&withdrawal)
+                .await
+            {
+                Ok(receipt) if !receipt.accepted.is_empty() => {
+                    let mut confirmed = pending;
+                    confirmed.slot_withdrawn_at = Some(created_at);
+                    confirmed.slot_withdrawal_pending_at = None;
+                    self.session
+                        .put_key_package_lifecycle_for(ciphersuite, &confirmed)?;
+                    self.disabled_secondary_withdrawal_retry
+                        .remove(&ciphersuite);
+                    tracing::info!(
+                        target: TRACE_TARGET,
+                        method = "withdraw_disabled_secondary_slots",
+                        ciphersuite,
+                        endpoint_count,
+                        accepted_count = receipt.accepted.len(),
+                        "withdrew a disabled secondary ciphersuite's key package slot"
+                    );
+                }
+                Ok(_) | Err(_) => {
+                    let attempts = self
+                        .disabled_secondary_withdrawal_retry
+                        .get(&ciphersuite)
+                        .map_or(1, |(prev, _)| prev.saturating_add(1));
+                    let delay_secs =
+                        exponential_retry_delay_ms(30_000, 3_600_000, attempts).div_ceil(1_000);
+                    self.disabled_secondary_withdrawal_retry.insert(
+                        ciphersuite,
+                        (attempts, Timestamp(now.0.saturating_add(delay_secs))),
+                    );
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "withdraw_disabled_secondary_slots",
+                        ciphersuite,
+                        endpoint_count,
+                        "no endpoint accepted a disabled secondary key package slot withdrawal; retrying"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the relays to stop serving all of this device's active slots before
+    /// it signs out (`foundation/key-packages.md`, "Stopping publication"). Each
+    /// withdrawal is recorded before its request goes out, so the next runtime
+    /// for the account republishes, and is rolled back if no endpoint accepts it.
+    ///
+    /// Returns how many endpoints accepted withdrawals across slots, or 0 when
+    /// this device never published into any slot. Whatever the outcome, this
+    /// runtime publishes no KeyPackage afterwards: the device is signing out.
+    pub async fn withdraw_key_package_slot(&mut self) -> AccountResult<usize> {
+        self.key_package_slot_withdrawn = true;
+        let active = self.session.supported_ciphersuite_ids();
+        let now = self.wall_clock.now();
+        let mut work = Vec::new();
+        for (ciphersuite, previous) in self.session.key_package_lifecycles()? {
+            if previous.stable_slot_id.is_empty()
+                || !Self::slot_has_published_or_signed_pending(&previous)
+            {
+                continue;
+            }
+            if !active.contains(&ciphersuite)
+                && Self::slot_withdrawal_already_covers_latest(&previous)
+            {
+                continue;
+            }
+            let pending = previous.pending_replacement.as_ref();
+            let created_at = previous
+                .authored_event_created_at
+                .into_iter()
+                .chain(pending.map(|pending| pending.authored_created_at))
+                .chain(effective_slot_withdrawn_at(&previous))
+                .fold(now, Timestamp::max);
+            let endpoints = self.collect_slot_withdrawal_endpoints(&previous);
+            if endpoints.is_empty() {
+                return Err(crate::key_package::KeyPackagePublishError::unexposed(
+                    "no KeyPackage publication endpoints are configured",
+                )
+                .into());
+            }
+            work.push((ciphersuite, previous, created_at, endpoints));
+        }
+        if work.is_empty() {
+            return Ok(0);
         }
 
-        let mut withdrawn = previous.clone();
-        withdrawn.slot_withdrawn_at = Some(created_at);
-        self.session.put_key_package_lifecycle(&withdrawn)?;
-        let withdrawal = KeyPackageSlotWithdrawal {
-            account_id: self.session.self_id().clone(),
-            slot_id: previous.stable_slot_id.clone(),
-            created_at,
-            endpoints,
-        };
-        let endpoint_count = withdrawal.endpoints.len();
-        let error = match self
-            .key_packages
-            .withdraw_key_package_slot(&withdrawal)
-            .await
-        {
-            Ok(receipt) if !receipt.accepted.is_empty() => {
-                tracing::info!(
-                    target: TRACE_TARGET,
-                    method = "withdraw_key_package_slot",
-                    endpoint_count,
-                    accepted_count = receipt.accepted.len(),
-                    "withdrew this device's key package slot"
-                );
-                return Ok(receipt.accepted.len());
-            }
-            Ok(_) => crate::key_package::KeyPackagePublishError::unexposed(
-                "no KeyPackage relay accepted the slot withdrawal",
-            ),
-            Err(error) => error,
-        };
-        // Nothing confirms this withdrawal, so the slot stays as it was, and
-        // the account's next runtime keeps it fresh.
-        self.session.put_key_package_lifecycle(&previous)?;
-        tracing::warn!(
-            target: TRACE_TARGET,
-            method = "withdraw_key_package_slot",
-            endpoint_count,
-            "no endpoint accepted the key package slot withdrawal"
-        );
-        Err(error.into())
+        let mut total_accepted = 0usize;
+        let mut first_error = None;
+        for (ciphersuite, previous, created_at, endpoints) in work {
+            let mut withdrawn = previous.clone();
+            withdrawn.slot_withdrawn_at = Some(created_at);
+            withdrawn.slot_withdrawal_pending_at = None;
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &withdrawn)?;
+            let withdrawal = KeyPackageSlotWithdrawal {
+                account_id: self.session.self_id().clone(),
+                slot_id: previous.stable_slot_id.clone(),
+                created_at,
+                endpoints,
+            };
+            let endpoint_count = withdrawal.endpoints.len();
+            let error = match self
+                .key_packages
+                .withdraw_key_package_slot(&withdrawal)
+                .await
+            {
+                Ok(receipt) if !receipt.accepted.is_empty() => {
+                    tracing::info!(
+                        target: TRACE_TARGET,
+                        method = "withdraw_key_package_slot",
+                        ciphersuite,
+                        endpoint_count,
+                        accepted_count = receipt.accepted.len(),
+                        "withdrew this device's key package slot"
+                    );
+                    total_accepted += receipt.accepted.len();
+                    continue;
+                }
+                Ok(_) => crate::key_package::KeyPackagePublishError::unexposed(
+                    "no KeyPackage relay accepted the slot withdrawal",
+                ),
+                Err(error) => error,
+            };
+            // Nothing confirms this withdrawal, so that slot stays as it was,
+            // and the account's next runtime keeps it fresh.
+            self.session
+                .put_key_package_lifecycle_for(ciphersuite, &previous)?;
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "withdraw_key_package_slot",
+                ciphersuite,
+                endpoint_count,
+                "no endpoint accepted the key package slot withdrawal"
+            );
+            first_error.get_or_insert(error);
+        }
+        if let Some(error) = first_error {
+            return Err(error.into());
+        }
+        Ok(total_accepted)
     }
 
     fn ensure_key_package_slot_not_withdrawn(&self) -> AccountResult<()> {
@@ -2692,12 +3187,12 @@ where
         Ok(())
     }
 
-    async fn retry_key_package_fanout(&mut self) -> AccountResult<()> {
-        let Some(mut lifecycle) = self.session.key_package_lifecycle()? else {
+    async fn retry_key_package_fanout_for(&mut self, ciphersuite: u16) -> AccountResult<()> {
+        let Some(mut lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? else {
             return Ok(());
         };
         if lifecycle.pending_replacement.is_some()
-            || self.current_publication_superseded(&lifecycle)
+            || self.current_publication_superseded_for(ciphersuite, &lifecycle)
             || self.key_package_slot_withdrawn
         {
             return Ok(());
@@ -2718,7 +3213,8 @@ where
                 reauthorize_fanout_target(target);
             }
         }
-        let replacement_due = self.current_key_package_replacement_due(&lifecycle, now);
+        let replacement_due =
+            self.current_key_package_replacement_due_for(ciphersuite, &lifecycle, now);
         let endpoints = lifecycle
             .publication_targets
             .iter()
@@ -2735,8 +3231,8 @@ where
         let Some(key_package) = lifecycle.current_key_package.clone() else {
             return Ok(());
         };
-        // An unannounced event waits for maintenance to announce it.
-        if !self.key_package_announced(
+        if !self.key_package_slot_ready_for_fanout(
+            ciphersuite,
             lifecycle
                 .current_key_package_ref
                 .as_deref()
@@ -2745,7 +3241,8 @@ where
             return Ok(());
         }
         lifecycle.phase = cgka_traits::MaintenancePhase::Fanout;
-        self.session.put_key_package_lifecycle(&lifecycle)?;
+        self.session
+            .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         let publication = KeyPackagePublication {
             account_id: self.session.self_id().clone(),
             key_package,
@@ -2774,7 +3271,8 @@ where
                 } else {
                     cgka_traits::MaintenancePhase::Fanout
                 };
-                self.session.put_key_package_lifecycle(&lifecycle)?;
+                self.session
+                    .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
                 Ok(())
             }
             // Paused maintenance only finishes prepared work, so it leaves the
@@ -2793,7 +3291,7 @@ where
                     &[],
                     self.wall_clock.now(),
                 );
-                self.replace_unusable_current_artifact(&mut lifecycle)?;
+                self.replace_unusable_current_artifact_for(ciphersuite, &mut lifecycle)?;
                 Err(error.into())
             }
             Err(error) => {
@@ -2805,89 +3303,144 @@ where
                     self.wall_clock.now(),
                 );
                 lifecycle.phase = cgka_traits::MaintenancePhase::Fanout;
-                self.session.put_key_package_lifecycle(&lifecycle)?;
+                self.session
+                    .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
                 Err(error.into())
             }
         }
     }
 
+    pub(super) fn ciphersuite_ready_for_lifecycle_schedule(
+        &self,
+        primary: Option<&KeyPackageLifecycleState>,
+        ciphersuite: u16,
+    ) -> bool {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            return true;
+        }
+        if !self.primary_lifecycle_advertises_ciphersuite(primary, ciphersuite) {
+            return false;
+        }
+        !self
+            .key_package_announcement_group
+            .as_ref()
+            .is_some_and(|group| {
+                !self
+                    .session
+                    .own_leaf_advertises_ciphersuite_id(group, ciphersuite)
+                    .unwrap_or(false)
+            })
+    }
+
     pub fn key_package_maintenance_requires_catch_up(&self) -> AccountResult<bool> {
         let now = self.wall_clock.now();
-        Ok(match self.session.key_package_lifecycle()? {
-            None => true,
-            Some(lifecycle) => {
-                lifecycle.pending_replacement.is_none()
-                    && lifecycle.last_consumed_key_package_ref != lifecycle.current_key_package_ref
-                    && self.current_key_package_replacement_due(&lifecycle, now)
+        let lifecycles = self.session.key_package_lifecycles()?;
+        let primary = lifecycles.get(&DEFAULT_CIPHERSUITE_ID);
+        for ciphersuite in self.session.supported_ciphersuite_ids() {
+            if !self.ciphersuite_ready_for_lifecycle_schedule(primary, ciphersuite) {
+                continue;
             }
-        })
+            let due = match lifecycles.get(&ciphersuite) {
+                None => true,
+                Some(lifecycle) => {
+                    lifecycle.pending_replacement.is_none()
+                        && lifecycle.last_consumed_key_package_ref
+                            != lifecycle.current_key_package_ref
+                        && self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now)
+                }
+            };
+            if due {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// When the current KeyPackage's refresh next comes due by time alone:
     /// its `refresh_at`, or a week after its publication, whichever is
-    /// first. `None` with no lifecycle or no timed refresh. The other reasons
-    /// for a catch-up (supersession, a generator or capability change, no
-    /// KeyPackage) are not timed; the caller is woken for those (mdk#2923).
+    /// first, earliest across active suites. `None` with no lifecycle or no
+    /// timed refresh. The other reasons for a catch-up (supersession, a
+    /// generator or capability change, no KeyPackage) are not timed; the caller
+    /// is woken for those (mdk#2923).
     pub fn key_package_maintenance_next_due(&self) -> AccountResult<Option<Timestamp>> {
-        Ok(self
-            .session
-            .key_package_lifecycle()?
-            .and_then(|lifecycle| key_package_refresh_next_due(&lifecycle)))
-    }
-
-    /// Delete expired private init-key material even when network maintenance
-    /// is paused or transport cursor persistence is frozen.
-    pub fn sweep_expired_key_package_private_material(&mut self) -> AccountResult<usize> {
-        let now = self.wall_clock.now();
-        let Some(mut lifecycle) = self.session.key_package_lifecycle()? else {
-            return Ok(0);
-        };
-        let mut retired = Vec::new();
-        if lifecycle
-            .current_not_after
-            .is_some_and(|deadline| deadline <= now)
-            && let Some(expired) = lifecycle.current_key_package.take()
-        {
-            lifecycle.current_key_package_ref = None;
-            lifecycle.current_not_before = None;
-            lifecycle.current_not_after = None;
-            lifecycle.authored_signed_event = None;
-            lifecycle.publication_targets.clear();
-            lifecycle.refresh_at = None;
-            lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
-            retired.push(expired);
-        }
-        if lifecycle
-            .pending_replacement
-            .as_ref()
-            .is_some_and(|pending| pending.not_after <= now)
-            && let Some(expired) = lifecycle.pending_replacement.take()
-        {
-            lifecycle.phase = cgka_traits::MaintenancePhase::Failed;
-            retired.push(expired.key_package);
-        }
-        let marker_migrated = lifecycle.migrate_legacy_consumption_marker();
-        let mut retained = Vec::with_capacity(lifecycle.retained_private_material.len());
-        for material in lifecycle.retained_private_material.drain(..) {
-            if material.delete_at() <= now {
-                retired.push(material.key_package);
-            } else {
-                retained.push(material);
+        let lifecycles = self.session.key_package_lifecycles()?;
+        let primary = lifecycles.get(&DEFAULT_CIPHERSUITE_ID);
+        let mut earliest = None::<Timestamp>;
+        for ciphersuite in self.session.supported_ciphersuite_ids() {
+            if !self.ciphersuite_ready_for_lifecycle_schedule(primary, ciphersuite) {
+                continue;
+            }
+            if let Some(at) = lifecycles
+                .get(&ciphersuite)
+                .and_then(key_package_refresh_next_due)
+            {
+                earliest = Some(earliest.map_or(at, |prev| prev.min(at)));
             }
         }
-        lifecycle.retained_private_material = retained;
-        let deleted = retired.len();
-        if deleted > 0 || marker_migrated {
-            self.session
-                .promote_key_package_lifecycle(&retired, &lifecycle)?;
+        Ok(earliest)
+    }
+
+    /// Delete expired private init-key material across all persisted suites
+    /// (active and disabled) even when network maintenance is paused or
+    /// transport cursor persistence is frozen.
+    pub fn sweep_expired_key_package_private_material(&mut self) -> AccountResult<usize> {
+        let now = self.wall_clock.now();
+        let mut total_deleted = 0usize;
+        for (ciphersuite, mut lifecycle) in self.session.key_package_lifecycles()? {
+            let mut retired: Vec<(Option<Vec<u8>>, KeyPackage)> = Vec::new();
+            if lifecycle
+                .current_not_after
+                .is_some_and(|deadline| deadline <= now)
+                && let Some(expired) = lifecycle.current_key_package.take()
+            {
+                let expired_ref = lifecycle.current_key_package_ref.take();
+                lifecycle.current_not_before = None;
+                lifecycle.current_not_after = None;
+                lifecycle.authored_signed_event = None;
+                lifecycle.publication_targets.clear();
+                lifecycle.refresh_at = None;
+                lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
+                retired.push((expired_ref, expired));
+            }
+            if lifecycle
+                .pending_replacement
+                .as_ref()
+                .is_some_and(|pending| pending.not_after <= now)
+                && let Some(expired) = lifecycle.pending_replacement.take()
+            {
+                lifecycle.phase = cgka_traits::MaintenancePhase::Failed;
+                retired.push((Some(expired.key_package_ref), expired.key_package));
+            }
+            let marker_migrated = lifecycle.migrate_legacy_consumption_marker();
+            let mut retained = Vec::with_capacity(lifecycle.retained_private_material.len());
+            for material in lifecycle.retained_private_material.drain(..) {
+                if material.delete_at() <= now {
+                    retired.push((Some(material.key_package_ref), material.key_package));
+                } else {
+                    retained.push(material);
+                }
+            }
+            lifecycle.retained_private_material = retained;
+            let deleted = retired.len();
+            if deleted > 0 || marker_migrated {
+                self.session.retire_key_package_lifecycle_material(
+                    ciphersuite,
+                    &retired,
+                    &lifecycle,
+                )?;
+                total_deleted += deleted;
+            }
+        }
+        if total_deleted > 0 {
             let mut activity = self
                 .maintenance_activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            activity.retired_key_packages =
-                activity.retired_key_packages.saturating_add(deleted as u64);
+            activity.retired_key_packages = activity
+                .retired_key_packages
+                .saturating_add(total_deleted as u64);
         }
-        Ok(deleted)
+        Ok(total_deleted)
     }
 
     pub fn maintenance_status(&self, group_id: &GroupId) -> AccountResult<GroupMaintenanceStatus> {
@@ -3290,68 +3843,86 @@ where
         let tag_key = boxed(|| self.set_device_tag_key_for_maintenance(held)).await;
         output.absorb_account_effects(tag_key);
         let tag_key_settled = self.device_tag_key_settled()?;
-        // While a device group is set, its roster names a KeyPackage before
-        // it reaches the slot (mdk#2628 3.4), so announce first.
+        // While a device group is set, its roster names a primary KeyPackage
+        // before it reaches the slot (mdk#2628 3.4), and its own leaf
+        // advertises any newly configured secondary ciphersuites before a
+        // secondary slot publishes.
         if tag_key_settled {
             let announced = boxed(|| self.announce_key_package_for_maintenance(held)).await?;
             output.absorb_account_effects(announced);
+            let advertised = boxed(|| self.advertise_ciphersuites_for_maintenance(held)).await?;
+            output.absorb_account_effects(advertised);
         }
-        // Fanout of an already-acknowledged exact event is publication
-        // recovery, not a new preparation, so it continues while paused.
-        if self.key_package_has_pending_fanout()? {
-            let started = self.monotonic_clock.elapsed();
-            let result = self.retry_key_package_fanout().await;
-            self.note_key_package_maintenance_attempt(result.is_err());
-            self.note_maintenance_duration(started, true, result.is_err());
-            if let Err(error) = &result {
-                tracing::warn!(
-                    target: TRACE_TARGET,
-                    method = "run_due_maintenance",
-                    error_kind = error.key_package_failure_kind("key_package_fanout_retry"),
-                    "key package exact-event fanout remains retryable"
-                );
+        if !self.maintenance_paused && !self.key_package_slot_withdrawn {
+            self.withdraw_disabled_secondary_slots().await?;
+        }
+        for ciphersuite in self.session.supported_ciphersuite_ids() {
+            // Fanout of an already-acknowledged exact event is publication
+            // recovery, not a new preparation, so it continues while paused.
+            if self.key_package_has_pending_fanout_for(ciphersuite)? {
+                let started = self.monotonic_clock.elapsed();
+                let result = self.retry_key_package_fanout_for(ciphersuite).await;
+                self.note_key_package_maintenance_attempt(result.is_err());
+                self.note_maintenance_duration(started, true, result.is_err());
+                if let Err(error) = &result {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "run_due_maintenance",
+                        ciphersuite,
+                        error_kind = error.key_package_failure_kind("key_package_fanout_retry"),
+                        "key package exact-event fanout remains retryable"
+                    );
+                }
             }
-        }
-        let key_package_due = tag_key_settled && self.key_package_network_maintenance_due()?;
-        // Paused maintenance may finish existing publication intent, but an
-        // obsolete pending replacement requires fresh private material and
-        // therefore waits for resume like every other new preparation.
-        let key_package_now = self.wall_clock.now();
-        let key_package_prepared = self
-            .session
-            .key_package_lifecycle()?
-            .is_some_and(|lifecycle| {
-                lifecycle
-                    .pending_replacement
-                    .as_ref()
-                    .is_some_and(|pending| {
-                        !self.pending_replacement_obsolete(&lifecycle, pending, key_package_now)
-                    })
-            });
-        if key_package_due && (!self.maintenance_paused || key_package_prepared) {
-            let started = self.monotonic_clock.elapsed();
-            match self.publish_fresh_key_package().await {
-                // Nothing went out: the announcement above is not confirmed
-                // yet, and a later pass publishes.
-                Err(AccountError::KeyPackageAnnouncementPending) => tracing::debug!(
-                    target: TRACE_TARGET,
-                    method = "run_due_maintenance",
-                    "key package publication waits for its announcement"
-                ),
-                result => {
-                    self.note_key_package_maintenance_attempt(result.is_err());
-                    self.note_maintenance_duration(started, true, result.is_err());
-                    if let Err(error) = result {
-                        tracing::warn!(
-                            target: TRACE_TARGET,
-                            method = "run_due_maintenance",
-                            error_kind = if matches!(error, AccountError::ClockSkewBlocked) {
-                                "clock_skew_blocked"
-                            } else {
-                                error.key_package_failure_kind("key_package_retry")
-                            },
-                            "key package maintenance remains retryable"
-                        );
+            let key_package_due =
+                tag_key_settled && self.key_package_network_maintenance_due_for(ciphersuite)?;
+            // Paused maintenance may finish existing publication intent, but an
+            // obsolete pending replacement requires fresh private material and
+            // therefore waits for resume like every other new preparation.
+            let key_package_now = self.wall_clock.now();
+            let key_package_prepared = self
+                .session
+                .key_package_lifecycle_for(ciphersuite)?
+                .is_some_and(|lifecycle| {
+                    lifecycle
+                        .pending_replacement
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            !self.pending_replacement_obsolete_for(
+                                ciphersuite,
+                                &lifecycle,
+                                pending,
+                                key_package_now,
+                            )
+                        })
+                });
+            if key_package_due && (!self.maintenance_paused || key_package_prepared) {
+                let started = self.monotonic_clock.elapsed();
+                match self.publish_fresh_key_package_for(ciphersuite).await {
+                    // Nothing went out: the announcement/capability update
+                    // above is not confirmed yet, and a later pass publishes.
+                    Err(AccountError::KeyPackageAnnouncementPending) => tracing::debug!(
+                        target: TRACE_TARGET,
+                        method = "run_due_maintenance",
+                        ciphersuite,
+                        "key package publication waits for its announcement"
+                    ),
+                    result => {
+                        self.note_key_package_maintenance_attempt(result.is_err());
+                        self.note_maintenance_duration(started, true, result.is_err());
+                        if let Err(error) = result {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "run_due_maintenance",
+                                ciphersuite,
+                                error_kind = if matches!(error, AccountError::ClockSkewBlocked) {
+                                    "clock_skew_blocked"
+                                } else {
+                                    error.key_package_failure_kind("key_package_retry")
+                                },
+                                "key package maintenance remains retryable"
+                            );
+                        }
                     }
                 }
             }
@@ -3974,6 +4545,11 @@ where
         else {
             return Ok(());
         };
+        let Some(ciphersuites_stale) =
+            skips_group_this_tick(self.session.own_leaf_ciphersuites_stale(group_id))?
+        else {
+            return Ok(());
+        };
         // Any self-update already in flight refreshes the leaf too.
         let has_active = active_obligations.iter().any(|obligation| {
             obligation.group_id == *group_id
@@ -3982,7 +4558,7 @@ where
                     MaintenancePhase::Complete | MaintenancePhase::Failed
                 )
         });
-        if !missing.is_empty() && !has_active {
+        if (!missing.is_empty() || ciphersuites_stale) && !has_active {
             let mut hasher = Sha256::new();
             hasher.update(b"marmot-leaf-refresh-self-update-v1");
             hasher.update((group_id.as_slice().len() as u64).to_be_bytes());
@@ -4105,8 +4681,12 @@ where
         effects: &AccountDeviceEffects,
     ) -> AccountResult<cgka_traits::MaintenanceRunSummary> {
         let obligations = self.session.maintenance_obligations()?;
-        let lifecycle = self.session.key_package_lifecycle()?;
+        let lifecycles = self.session.key_package_lifecycles()?;
         let fanouts = self.session.transport_fanouts()?;
+        let pending_replacements = lifecycles
+            .values()
+            .filter(|state| state.pending_replacement.is_some())
+            .count();
         let deferred = obligations
             .iter()
             .filter(|obligation| {
@@ -4116,11 +4696,7 @@ where
                 )
             })
             .count()
-            + usize::from(
-                lifecycle
-                    .as_ref()
-                    .is_some_and(|state| state.pending_replacement.is_some()),
-            );
+            + pending_replacements;
         // Self-update commits publish through frozen fanouts (mdk#2255);
         // legacy records only finish rotations staged before that change.
         let evolution_commits = self
@@ -4137,16 +4713,20 @@ where
                 evolution_commits.contains(fanout.message_id()) && fanout.possible_exposure()
             })
             .count();
+        let ambiguous_key_package_replacements = lifecycles
+            .values()
+            .filter(|state| {
+                state.pending_replacement.as_ref().is_some_and(|pending| {
+                    pending.last_failure_code.as_deref() == Some("ambiguous_exposure")
+                })
+            })
+            .count();
         let ambiguous_exposure = fanouts
             .iter()
             .filter(|fanout| fanout.possible_exposure)
             .count()
             + frozen_ambiguous
-            + usize::from(lifecycle.as_ref().is_some_and(|state| {
-                state.pending_replacement.as_ref().is_some_and(|pending| {
-                    pending.last_failure_code.as_deref() == Some("ambiguous_exposure")
-                })
-            }));
+            + ambiguous_key_package_replacements;
         let failures = effects.failures.len()
             + obligations
                 .iter()
@@ -9521,12 +10101,21 @@ fn may_replace_unusable_artifact(lifecycle: &KeyPackageLifecycleState) -> bool {
 /// [`KEY_PACKAGE_REFRESH_MAX_SECS`] after publication. The second bound also
 /// covers a record whose `refresh_at` was scheduled under the earlier 84-day
 /// lifetime.
-/// Whether a publication authored at `created_at` went with the slot's
-/// withdrawal: relays drop every publication in the slot up to that time.
-fn withdrawn_with_slot(lifecycle: &KeyPackageLifecycleState, created_at: Timestamp) -> bool {
+pub(super) fn effective_slot_withdrawn_at(
+    lifecycle: &KeyPackageLifecycleState,
+) -> Option<Timestamp> {
     lifecycle
         .slot_withdrawn_at
-        .is_some_and(|withdrawn_at| created_at <= withdrawn_at)
+        .into_iter()
+        .chain(lifecycle.slot_withdrawal_pending_at)
+        .max()
+}
+
+/// Whether a publication authored at `created_at` went with the slot's
+/// withdrawal (either confirmed or pending intent): relays or newer replacements
+/// must clear that floor.
+fn withdrawn_with_slot(lifecycle: &KeyPackageLifecycleState, created_at: Timestamp) -> bool {
+    effective_slot_withdrawn_at(lifecycle).is_some_and(|withdrawn_at| created_at <= withdrawn_at)
 }
 
 /// When the current KeyPackage's refresh comes due by time alone: its
@@ -9550,7 +10139,7 @@ fn current_key_package_republish_blocker(
     lifecycle: &KeyPackageLifecycleState,
     now: Timestamp,
 ) -> Option<&'static str> {
-    if lifecycle.slot_withdrawn_at.is_some() {
+    if effective_slot_withdrawn_at(lifecycle).is_some() {
         Some("slot_withdrawn")
     } else if lifecycle.current_key_package.is_none() {
         Some("missing_current_key_package")

@@ -2426,3 +2426,73 @@ async fn a_removed_devices_leftover_leaf_is_still_read_past_30_days() {
     assert_eq!(chat_claims(&phone, &leftover, &group).len(), 1);
     assert_eq!(phone.removed_device_leftover_chats().unwrap(), 1);
 }
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_pq_sibling_withdraws_its_derived_secondary_slot_even_after_restart() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    use cgka_traits::app_components::derive_suite_slot;
+
+    const PQ_ID: u16 = 0x0020;
+
+    let (devices, group) = tagging_devices().await;
+    let Devices {
+        _dirs,
+        relay,
+        phone_app,
+        mut phone,
+        laptop,
+        ..
+    } = devices;
+    let laptop_primary_hex = own_slot(&laptop);
+    let laptop_slot = slot_of(&laptop);
+    let derived_pq_slot = hex::encode(derive_suite_slot(&laptop_slot, PQ_ID));
+    let account_id_hex = phone_app
+        .account_home()
+        .account("alice")
+        .unwrap()
+        .account_id_hex;
+    drop(laptop);
+
+    // Reopen laptop with `[0x0001, 0x0020]` so it advertises `0x0020` and publishes
+    // its derived secondary slot; phone journals that slot on a sign-in read.
+    let laptop_pq_app = MarmotApp::with_relay_and_config(
+        _dirs[1].path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+    )
+    .with_test_relay_client(relay.clone());
+    let mut cursor = published_count(&relay);
+    let mut laptop_pq = laptop_pq_app.client("alice").await.unwrap();
+    laptop_pq.run_due_maintenance().await.unwrap();
+    deliver_new(&mut phone, &relay, &mut cursor).await;
+    phone.sync().await.unwrap();
+    phone.check_sign_ins().await.unwrap();
+    drop(laptop_pq);
+
+    // Reopen phone as default `[0x0001]`-only so in-memory `observed_account_slot_ciphersuites`
+    // is empty; removal must still discover `derived_pq_slot` from the persisted journal
+    // (`observed_account_slot_ids`) and withdraw both primary and derived secondary slots.
+    drop(phone);
+    let mut phone_reopened = phone_app.client("alice").await.unwrap();
+    phone_reopened
+        .remove_linked_device(&laptop_primary_hex)
+        .await
+        .unwrap();
+    let _ = group;
+    phone_reopened.run_due_maintenance().await.unwrap();
+
+    assert!(
+        slot_deletions(&relay, &account_id_hex, &laptop_primary_hex) > 0,
+        "primary slot must be withdrawn"
+    );
+    assert!(
+        slot_deletions(&relay, &account_id_hex, &derived_pq_slot) > 0,
+        "derived secondary slot must be withdrawn even after restart on [0x0001]-only device"
+    );
+}

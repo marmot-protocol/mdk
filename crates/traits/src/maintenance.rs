@@ -697,6 +697,14 @@ pub struct KeyPackageLifecycleState {
     /// publication of that newer one clears it.
     #[serde(default)]
     pub slot_withdrawn_at: Option<Timestamp>,
+    /// Durable intent recorded before sending a disabled secondary slot
+    /// withdrawal to relays, cleared once a relay confirms withdrawal (which sets
+    /// `slot_withdrawn_at`) or once a newer publication is promoted. Unlike
+    /// `slot_withdrawn_at`, an unconfirmed pending intent still retries
+    /// withdrawal on restart if the suite remains disabled, while forcing a
+    /// fresh replacement if the suite is re-enabled.
+    #[serde(default)]
+    pub slot_withdrawal_pending_at: Option<Timestamp>,
 }
 
 impl KeyPackageLifecycleState {
@@ -724,6 +732,7 @@ impl KeyPackageLifecycleState {
             pending_replacement: None,
             unusable_artifact_replaced_by: None,
             slot_withdrawn_at: None,
+            slot_withdrawal_pending_at: None,
         }
     }
 

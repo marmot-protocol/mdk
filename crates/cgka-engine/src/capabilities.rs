@@ -51,13 +51,12 @@ pub(crate) fn advertised_ciphersuites_from_caps(caps: &Capabilities) -> Vec<u16>
     suites
 }
 
-/// Whether `leaf`'s `Capabilities.ciphersuites` advertises `ciphersuite`.
-pub(crate) fn leaf_node_advertises_ciphersuite(leaf: &LeafNode, ciphersuite: Ciphersuite) -> bool {
-    let target = u16::from(ciphersuite);
+/// Whether `leaf`'s `Capabilities.ciphersuites` advertises `ciphersuite_id`.
+pub(crate) fn leaf_node_advertises_ciphersuite_id(leaf: &LeafNode, ciphersuite_id: u16) -> bool {
     leaf.capabilities()
         .ciphersuites()
         .iter()
-        .any(|cs| !cs.is_grease() && cs.value() == target)
+        .any(|cs| !cs.is_grease() && cs.value() == ciphersuite_id)
 }
 
 /// Derive the per-leaf `Capabilities` this client advertises. Includes every

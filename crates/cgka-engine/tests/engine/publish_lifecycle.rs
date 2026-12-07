@@ -2379,6 +2379,10 @@ impl MaintenanceStorage for FaultStorage {
         self.inner.key_package_lifecycle(ciphersuite)
     }
 
+    fn list_key_package_lifecycles(&self) -> StorageResult<Vec<(u16, KeyPackageLifecycleState)>> {
+        self.inner.list_key_package_lifecycles()
+    }
+
     fn put_key_package_lifecycle(
         &self,
         ciphersuite: u16,
@@ -2818,6 +2822,7 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
         pending_replacement: None,
         unusable_artifact_replaced_by: None,
         slot_withdrawn_at: None,
+        slot_withdrawal_pending_at: None,
     };
 
     lifecycle_fault.arm(1);

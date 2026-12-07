@@ -26,6 +26,31 @@ impl MaintenanceStorage for SqliteAccountStorage {
             .transpose()
     }
 
+    fn list_key_package_lifecycles(&self) -> StorageResult<Vec<(u16, KeyPackageLifecycleState)>> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT ciphersuite, record FROM cgka_key_package_lifecycle ORDER BY ciphersuite",
+            )
+            .storage()?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .storage()?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw_suite, bytes) = row.storage()?;
+            let suite = u16::try_from(raw_suite).map_err(|_| {
+                StorageError::Serialization(format!(
+                    "invalid ciphersuite id {raw_suite} in cgka_key_package_lifecycle"
+                ))
+            })?;
+            out.push((suite, deserialize(&bytes)?));
+        }
+        Ok(out)
+    }
+
     fn put_key_package_lifecycle(
         &self,
         ciphersuite: u16,

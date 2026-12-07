@@ -250,9 +250,19 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         ciphersuite: Ciphersuite,
     ) -> Result<bool, EngineError> {
+        self.own_leaf_advertises_ciphersuite_id(group_id, u16::from(ciphersuite))
+    }
+
+    /// Whether this device's own leaf in `group_id` lists `ciphersuite_id` in
+    /// `capabilities.ciphersuites`.
+    pub fn own_leaf_advertises_ciphersuite_id(
+        &self,
+        group_id: &GroupId,
+        ciphersuite_id: u16,
+    ) -> Result<bool, EngineError> {
         let mls_group = self.load_live_mls_group(group_id)?;
         Ok(mls_group.own_leaf_node().is_some_and(|leaf| {
-            crate::capabilities::leaf_node_advertises_ciphersuite(leaf, ciphersuite)
+            crate::capabilities::leaf_node_advertises_ciphersuite_id(leaf, ciphersuite_id)
         }))
     }
 
@@ -265,8 +275,68 @@ impl<S: StorageProvider> Engine<S> {
         slot: &DeviceSlotId,
         ciphersuite: Ciphersuite,
     ) -> Result<bool, EngineError> {
-        self.sibling_leaf_matches(group_id, roster, slot, |_, _, leaf| {
-            crate::capabilities::leaf_node_advertises_ciphersuite(leaf, ciphersuite)
+        self.sibling_leaf_advertises_ciphersuite_id(group_id, roster, slot, u16::from(ciphersuite))
+    }
+
+    /// Whether the live leaf belonging to `slot` in device group `group_id`
+    /// advertises `ciphersuite_id` in `capabilities.ciphersuites`.
+    pub fn sibling_leaf_advertises_ciphersuite_id(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+        ciphersuite_id: u16,
+    ) -> Result<bool, EngineError> {
+        Ok(self
+            .sibling_leaf_advertised_ciphersuites(group_id, roster, slot)?
+            .contains(&ciphersuite_id))
+    }
+
+    /// Sorted deduplicated non-GREASE ciphersuite ids advertised by the live
+    /// leaf belonging to `slot` in device group `group_id`.
+    ///
+    /// Matches leaves carrying a verified device tag for `slot`, as well as an
+    /// unclaimed leaf carrying `roster.devices[slot].tag_signature_key` (for
+    /// a newly linked device whose first Commit has not yet added its device
+    /// tag). Empty when `slot` has no matching leaf in `group_id`.
+    pub fn sibling_leaf_advertised_ciphersuites(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+    ) -> Result<Vec<u16>, EngineError> {
+        self.ensure_group_live(group_id)?;
+        let expected_sig_key = roster
+            .devices
+            .get(slot)
+            .and_then(|entry| entry.tag_signature_key.as_deref());
+        self.with_mls_group(group_id, |group| {
+            let own_leaf = group.own_leaf_index();
+            let mut suites = BTreeSet::new();
+            for member in group.members() {
+                if member.index == own_leaf
+                    || !openmls::prelude::BasicCredential::try_from(member.credential.clone())
+                        .is_ok_and(|credential| {
+                            credential.identity() == self.identity.self_id().as_slice()
+                        })
+                {
+                    continue;
+                }
+                let Some(leaf) = group.public_group().leaf(member.index) else {
+                    continue;
+                };
+                let claim = crate::device_tag::device_tag_claim(leaf, roster);
+                let matches_slot = claim
+                    == cgka_traits::app_components::DeviceTagClaim::Device(*slot)
+                    || (claim == cgka_traits::app_components::DeviceTagClaim::Unclaimed
+                        && expected_sig_key == Some(leaf.signature_key().as_slice()));
+                if matches_slot {
+                    suites.extend(crate::capabilities::advertised_ciphersuites_from_caps(
+                        leaf.capabilities(),
+                    ));
+                }
+            }
+            Ok(suites.into_iter().collect())
         })
     }
 

@@ -732,6 +732,23 @@ impl<S: StorageProvider> Engine<S> {
         self.decoded_key_package_advertises_current_capabilities(&decoded, &metadata, ciphersuite)
     }
 
+    /// Whether `key_package` advertises what a KeyPackage built now under
+    /// `ciphersuite_id` would. Returns `Ok(false)` when `ciphersuite_id` is not
+    /// supported by this engine.
+    pub fn key_package_advertises_current_capabilities_for_ciphersuite_id(
+        &self,
+        key_package: &KeyPackage,
+        ciphersuite_id: u16,
+    ) -> Result<bool, EngineError> {
+        let Ok(ciphersuite) = openmls_traits::types::Ciphersuite::try_from(ciphersuite_id) else {
+            return Ok(false);
+        };
+        if !self.is_ciphersuite_supported(ciphersuite) {
+            return Ok(false);
+        }
+        self.key_package_advertises_current_capabilities_for_ciphersuite(key_package, ciphersuite)
+    }
+
     pub(crate) fn decoded_key_package_advertises_current_capabilities(
         &self,
         decoded: &MlsKeyPackage,

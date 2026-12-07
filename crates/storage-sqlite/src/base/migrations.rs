@@ -475,6 +475,8 @@ mod migration_0241_drop_legacy_attachment_partials;
 mod migration_0242_cache_schema_versions;
 #[path = "migrations/0243_chat_activity_anchors.rs"]
 mod migration_0243_chat_activity_anchors;
+#[path = "migrations/0244_sign_in_ciphersuite.rs"]
+mod migration_0244_sign_in_ciphersuite;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1787,6 +1789,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0243_chat_activity_anchors",
         suspend_foreign_keys: &[],
         apply: migration_0243_chat_activity_anchors::apply,
+    },
+    Migration {
+        version: 244,
+        name: "0244_sign_in_ciphersuite",
+        suspend_foreign_keys: &[],
+        apply: migration_0244_sign_in_ciphersuite::apply,
     },
 ];
 

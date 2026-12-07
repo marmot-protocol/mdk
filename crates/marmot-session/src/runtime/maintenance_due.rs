@@ -285,77 +285,112 @@ where
 
     fn key_package_due(&self, now: Timestamp, due: &mut MaintenanceDue) -> AccountResult<()> {
         let current_endpoints = self.routing.key_package_endpoints();
-        let Some(lifecycle) = self.session.key_package_lifecycle()? else {
-            // Paused maintenance prepares no new KeyPackage, and no KeyPackage
-            // can be staged or published while zero publication endpoints are configured.
-            if !self.key_package_slot_withdrawn
-                && !self.maintenance_paused
-                && !current_endpoints.is_empty()
-            {
-                due.owed();
+        let lifecycles = self.session.key_package_lifecycles()?;
+        // Private material expires across every persisted suite whether or not
+        // maintenance is paused, withdrawn, or currently configured for it.
+        for lifecycle in lifecycles.values() {
+            due.at_opt(lifecycle.current_not_after);
+            due.at_opt(
+                lifecycle
+                    .pending_replacement
+                    .as_ref()
+                    .map(|pending| pending.not_after),
+            );
+            for material in &lifecycle.retained_private_material {
+                due.at(material.delete_at());
             }
-            return Ok(());
-        };
-        // Private material expires whether or not maintenance is paused or routes exist.
-        due.at_opt(lifecycle.current_not_after);
-        due.at_opt(
-            lifecycle
-                .pending_replacement
-                .as_ref()
-                .map(|pending| pending.not_after),
-        );
-        for material in &lifecycle.retained_private_material {
-            due.at(material.delete_at());
         }
-        if self.key_package_slot_withdrawn || current_endpoints.is_empty() {
+        if self.key_package_slot_withdrawn {
             return Ok(());
         }
-        // The current publication's unacknowledged relays, at their backoff.
-        if self.key_package_has_pending_fanout()? {
-            let replacement_due = self.current_key_package_replacement_due(&lifecycle, now);
-            for target in &lifecycle.publication_targets {
-                if !current_endpoints.contains(&target.endpoint)
-                    || (replacement_due && super::is_stale_key_package_replay(target))
+        let active_suites = self.session.supported_ciphersuite_ids();
+        if !self.maintenance_paused {
+            for (cs, state) in &lifecycles {
+                if Self::disabled_secondary_slot_needs_withdrawal(&active_suites, *cs, state)
+                    && !self.collect_slot_withdrawal_endpoints(state).is_empty()
                 {
-                    continue;
-                }
-                if target.state == TransportFanoutAttemptState::PolicyProhibited {
-                    due.owed();
-                } else {
-                    due.at_opt(target_retry_at(target));
-                }
-            }
-        }
-        // Paused maintenance finishes publishing what is prepared and
-        // prepares nothing new, as the run does.
-        match lifecycle.pending_replacement.as_ref() {
-            Some(pending)
-                if self.pending_replacement_obsolete(&lifecycle, pending, now)
-                    || pending.signed_event.is_none() =>
-            {
-                if !self.maintenance_paused {
-                    due.owed();
-                }
-            }
-            Some(pending) => {
-                if has_newly_authorized_pending_target(&pending.targets, &current_endpoints) {
-                    due.owed();
-                } else {
-                    for target in &pending.targets {
-                        if current_endpoints.contains(&target.endpoint) {
-                            due.at_opt(target_retry_at(target));
-                        }
+                    match self.disabled_secondary_withdrawal_retry.get(cs) {
+                        Some((_, retry_at)) => due.at(*retry_at),
+                        None => due.owed(),
                     }
                 }
             }
-            None if self.maintenance_paused => {}
-            None if lifecycle.last_consumed_key_package_ref
-                == lifecycle.current_key_package_ref
-                || self.current_key_package_replacement_due(&lifecycle, now) =>
-            {
-                due.owed();
+        }
+        if current_endpoints.is_empty() {
+            return Ok(());
+        }
+        let primary = lifecycles.get(&cgka_traits::DEFAULT_CIPHERSUITE_ID);
+        for ciphersuite in active_suites {
+            if !self.ciphersuite_ready_for_lifecycle_schedule(primary, ciphersuite) {
+                continue;
             }
-            None => due.at_opt(self.key_package_maintenance_next_due()?),
+            let Some(lifecycle) = lifecycles.get(&ciphersuite) else {
+                if !self.maintenance_paused {
+                    due.owed();
+                }
+                continue;
+            };
+            // The current publication's unacknowledged relays, at their backoff.
+            if self.lifecycle_has_pending_fanout_for(
+                ciphersuite,
+                lifecycle,
+                now,
+                &current_endpoints,
+            ) {
+                let replacement_due =
+                    self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now);
+                for target in &lifecycle.publication_targets {
+                    if !current_endpoints.contains(&target.endpoint)
+                        || (replacement_due && super::is_stale_key_package_replay(target))
+                    {
+                        continue;
+                    }
+                    if target.state == TransportFanoutAttemptState::PolicyProhibited {
+                        due.owed();
+                    } else {
+                        due.at_opt(target_retry_at(target));
+                    }
+                }
+            }
+            // Paused maintenance finishes publishing what is prepared and
+            // prepares nothing new, as the run does.
+            match lifecycle.pending_replacement.as_ref() {
+                Some(pending)
+                    if self.pending_replacement_obsolete_for(
+                        ciphersuite,
+                        lifecycle,
+                        pending,
+                        now,
+                    ) || pending.signed_event.is_none() =>
+                {
+                    if !self.maintenance_paused {
+                        due.owed();
+                    }
+                }
+                Some(pending) => {
+                    if has_newly_authorized_pending_target(&pending.targets, &current_endpoints) {
+                        due.owed();
+                    } else {
+                        for target in &pending.targets {
+                            if current_endpoints.contains(&target.endpoint) {
+                                due.at_opt(target_retry_at(target));
+                            }
+                        }
+                    }
+                }
+                None if self.maintenance_paused => {}
+                None if lifecycle.last_consumed_key_package_ref
+                    == lifecycle.current_key_package_ref
+                    || self.current_key_package_replacement_due_for(
+                        ciphersuite,
+                        lifecycle,
+                        now,
+                    ) =>
+                {
+                    due.owed();
+                }
+                None => due.at_opt(super::key_package_refresh_next_due(lifecycle)),
+            }
         }
         Ok(())
     }

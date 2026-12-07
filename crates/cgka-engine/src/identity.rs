@@ -315,6 +315,14 @@ impl Identity {
         self.signer_for_scheme(ciphersuite.signature_algorithm())
     }
 
+    /// Public MLS leaf signature keys held across all loaded signature schemes.
+    pub fn all_signature_keys(&self) -> Vec<Vec<u8>> {
+        self.signers
+            .values()
+            .map(SignatureKeyPair::to_public_vec)
+            .collect()
+    }
+
     pub fn credential_with_key_for_scheme(
         &self,
         scheme: SignatureScheme,

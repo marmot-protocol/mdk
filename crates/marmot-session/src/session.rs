@@ -7,7 +7,7 @@
 //! above this module.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
 };
@@ -41,7 +41,8 @@ pub use cgka_engine::private_key_packages::{
 pub use cgka_engine::recovery_key::RECOVERY_ENTROPY_LEN;
 use cgka_engine::{Engine, EngineBuilder, RollbackPass};
 use cgka_traits::app_components::{
-    AppComponentId, AppComponentSet, DeviceRosterV1, DeviceTagClaim, default_group_components,
+    AppComponentId, AppComponentSet, DeviceRosterV1, DeviceSlotId, DeviceTagClaim,
+    default_group_components,
 };
 use cgka_traits::engine::{
     CgkaEngine, CreateGroupRequest, EpochPin, GroupEvent, GroupHydrationQuarantineReason,
@@ -147,6 +148,7 @@ pub struct SessionConfig {
     account_identity_proof_signer: Option<Arc<dyn AccountIdentityProofSigner>>,
     feature_registry: FeatureRegistry,
     supported_app_components: AppComponentSet,
+    supported_ciphersuites: Vec<u16>,
     protocol_profile: ProtocolProfile,
     allow_legacy_compatibility_profile: bool,
     storage_options: SqliteStorageOptions,
@@ -227,6 +229,7 @@ impl SessionConfig {
             account_identity_proof_signer: None,
             feature_registry: FeatureRegistry::new(),
             supported_app_components: AppComponentSet::new(default_group_components()),
+            supported_ciphersuites: Vec::new(),
             protocol_profile: ProtocolProfile::Current,
             allow_legacy_compatibility_profile: false,
             storage_options: SqliteStorageOptions::default(),
@@ -277,6 +280,14 @@ impl SessionConfig {
         components: impl IntoIterator<Item = AppComponentId>,
     ) -> Self {
         self.supported_app_components = AppComponentSet::new(components);
+        self
+    }
+
+    /// Configure the MLS ciphersuite ids advertised and published by this session.
+    ///
+    /// Empty (the default) uses the baseline primary ciphersuite (`0x0001`).
+    pub fn supported_ciphersuites(mut self, suites: impl IntoIterator<Item = u16>) -> Self {
+        self.supported_ciphersuites = suites.into_iter().collect();
         self
     }
 
@@ -359,7 +370,7 @@ pub struct AccountDeviceSession {
 
 #[derive(Default)]
 struct KeyPackagePassRead {
-    lifecycle: Option<(u64, Option<KeyPackageLifecycleState>)>,
+    lifecycles: Option<(u64, BTreeMap<u16, KeyPackageLifecycleState>)>,
 }
 
 /// The pass owns its cache, so errors and cancellation cannot lend a stale
@@ -563,7 +574,7 @@ impl AccountDeviceSession {
         let maintenance_storage = storage.clone();
         let storage_open = opened_at.elapsed() + host_storage_open;
         let build_started = std::time::Instant::now();
-        let builder = EngineBuilder::new(storage)
+        let mut builder = EngineBuilder::new(storage)
             .identity(config.identity)
             .account_identity_proof_signer(config.account_identity_proof_signer.ok_or_else(
                 || EngineError::Other("account identity proof signer is required".into()),
@@ -571,6 +582,9 @@ impl AccountDeviceSession {
             .feature_registry(config.feature_registry)
             .supported_app_components(config.supported_app_components.ids)
             .protocol_profile(config.protocol_profile);
+        if !config.supported_ciphersuites.is_empty() {
+            builder = builder.supported_ciphersuite_ids(config.supported_ciphersuites);
+        }
         #[cfg(debug_assertions)]
         let builder = if config.allow_legacy_compatibility_profile {
             builder.legacy_compatibility_profile()
@@ -732,7 +746,19 @@ impl AccountDeviceSession {
         MaintenanceReadScope(self.maintenance_key_package_read.clone())
     }
 
-    pub fn key_package_lifecycle(&self) -> SessionResult<Option<KeyPackageLifecycleState>> {
+    pub fn supported_ciphersuite_ids(&self) -> Vec<u16> {
+        self.engine.supported_ciphersuite_ids()
+    }
+
+    pub fn secondary_ciphersuite_ids(&self) -> Vec<u16> {
+        self.engine
+            .supported_ciphersuite_ids()
+            .into_iter()
+            .filter(|cs| *cs != cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .collect()
+    }
+
+    pub fn key_package_lifecycles(&self) -> SessionResult<BTreeMap<u16, KeyPackageLifecycleState>> {
         let mut pass = self
             .maintenance_key_package_read
             .lock()
@@ -741,27 +767,77 @@ impl AccountDeviceSession {
             drop(pass);
             return Ok(self
                 .storage
-                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?);
+                .list_key_package_lifecycles()?
+                .into_iter()
+                .collect());
         };
         let generation = self.storage.write_count();
-        if let Some((loaded_at, lifecycle)) = &pass.lifecycle
+        if let Some((loaded_at, lifecycles)) = &pass.lifecycles
             && *loaded_at == generation
         {
-            return Ok(lifecycle.clone());
+            return Ok(lifecycles.clone());
         }
-        let lifecycle = self
+        let lifecycles: BTreeMap<u16, KeyPackageLifecycleState> = self
             .storage
-            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
-        pass.lifecycle = Some((generation, lifecycle.clone()));
-        Ok(lifecycle)
+            .list_key_package_lifecycles()?
+            .into_iter()
+            .collect();
+        pass.lifecycles = Some((generation, lifecycles.clone()));
+        Ok(lifecycles)
     }
 
+    pub fn key_package_lifecycle_for(
+        &self,
+        ciphersuite: u16,
+    ) -> SessionResult<Option<KeyPackageLifecycleState>> {
+        let in_pass = self
+            .maintenance_key_package_read
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some();
+        if in_pass {
+            return Ok(self.key_package_lifecycles()?.remove(&ciphersuite));
+        }
+        Ok(self.storage.key_package_lifecycle(ciphersuite)?)
+    }
+
+    pub fn key_package_lifecycle(&self) -> SessionResult<Option<KeyPackageLifecycleState>> {
+        self.key_package_lifecycle_for(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+    }
+
+    pub fn put_key_package_lifecycle_for(
+        &self,
+        ciphersuite: u16,
+        state: &KeyPackageLifecycleState,
+    ) -> SessionResult<()> {
+        Ok(self.storage.put_key_package_lifecycle(ciphersuite, state)?)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn put_key_package_lifecycle(&self, state: &KeyPackageLifecycleState) -> SessionResult<()> {
-        Ok(self
-            .storage
-            .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, state)?)
+        self.put_key_package_lifecycle_for(cgka_traits::DEFAULT_CIPHERSUITE_ID, state)
     }
 
+    pub fn stage_key_package_replacement_for(
+        &mut self,
+        ciphersuite: u16,
+        state: &mut KeyPackageLifecycleState,
+        authored_created_at: cgka_traits::Timestamp,
+        refresh_after_secs: u64,
+        targets: Vec<TransportFanoutTarget>,
+    ) -> SessionResult<KeyPackage> {
+        Ok(self
+            .engine
+            .stage_key_package_replacement_for_ciphersuite_id(
+                state,
+                authored_created_at,
+                refresh_after_secs,
+                targets,
+                ciphersuite,
+            )?)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn stage_key_package_replacement(
         &mut self,
         state: &mut KeyPackageLifecycleState,
@@ -769,29 +845,68 @@ impl AccountDeviceSession {
         refresh_after_secs: u64,
         targets: Vec<TransportFanoutTarget>,
     ) -> SessionResult<KeyPackage> {
-        Ok(self.engine.stage_key_package_replacement(
+        self.stage_key_package_replacement_for(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
             state,
             authored_created_at,
             refresh_after_secs,
             targets,
-        )?)
+        )
     }
 
-    pub fn key_package_advertises_current_capabilities(
+    pub fn key_package_advertises_current_capabilities_for(
         &self,
+        ciphersuite: u16,
         key_package: &KeyPackage,
     ) -> SessionResult<bool> {
         Ok(self
             .engine
-            .key_package_advertises_current_capabilities(key_package)?)
+            .key_package_advertises_current_capabilities_for_ciphersuite_id(
+                key_package,
+                ciphersuite,
+            )?)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn key_package_advertises_current_capabilities(
+        &self,
+        key_package: &KeyPackage,
+    ) -> SessionResult<bool> {
+        self.key_package_advertises_current_capabilities_for(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            key_package,
+        )
+    }
+
+    pub fn promote_key_package_lifecycle_for(
+        &mut self,
+        ciphersuite: u16,
+        retired: &[KeyPackage],
+        state: &KeyPackageLifecycleState,
+    ) -> SessionResult<()> {
+        Ok(self
+            .engine
+            .promote_key_package_lifecycle_for_ciphersuite_id(retired, state, ciphersuite)?)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn promote_key_package_lifecycle(
         &mut self,
         retired: &[KeyPackage],
         state: &KeyPackageLifecycleState,
     ) -> SessionResult<()> {
-        Ok(self.engine.promote_key_package_lifecycle(retired, state)?)
+        self.promote_key_package_lifecycle_for(cgka_traits::DEFAULT_CIPHERSUITE_ID, retired, state)
+    }
+
+    pub fn retire_key_package_lifecycle_material(
+        &mut self,
+        ciphersuite: u16,
+        retired: &[(Option<Vec<u8>>, KeyPackage)],
+        state: &KeyPackageLifecycleState,
+    ) -> SessionResult<()> {
+        Ok(self
+            .engine
+            .retire_key_package_lifecycle_material(retired, state, ciphersuite)?)
     }
 
     pub fn group_maintenance(
@@ -938,6 +1053,54 @@ impl AccountDeviceSession {
         group_id: &GroupId,
     ) -> SessionResult<AppComponentSet> {
         Ok(self.engine.own_leaf_missing_app_components(group_id)?)
+    }
+
+    /// Whether this device's own leaf in `group_id` advertises a stale
+    /// `capabilities.ciphersuites` list relative to `supported_ciphersuites`.
+    pub fn own_leaf_ciphersuites_stale(&self, group_id: &GroupId) -> SessionResult<bool> {
+        Ok(self.engine.own_leaf_ciphersuites_stale(group_id)?)
+    }
+
+    /// Whether this device's own leaf in `group_id` lists `ciphersuite` in
+    /// `capabilities.ciphersuites`.
+    pub fn own_leaf_advertises_ciphersuite_id(
+        &self,
+        group_id: &GroupId,
+        ciphersuite: u16,
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .own_leaf_advertises_ciphersuite_id(group_id, ciphersuite)?)
+    }
+
+    /// Whether the live leaf belonging to `slot` in device group `group_id`
+    /// advertises `ciphersuite` in `capabilities.ciphersuites`.
+    pub fn sibling_leaf_advertises_ciphersuite_id(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+        ciphersuite: u16,
+    ) -> SessionResult<bool> {
+        Ok(self.engine.sibling_leaf_advertises_ciphersuite_id(
+            group_id,
+            roster,
+            slot,
+            ciphersuite,
+        )?)
+    }
+
+    /// Ciphersuite ids advertised by the live leaf belonging to `slot` in
+    /// device group `group_id`.
+    pub fn sibling_leaf_advertised_ciphersuites(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+    ) -> SessionResult<Vec<u16>> {
+        Ok(self
+            .engine
+            .sibling_leaf_advertised_ciphersuites(group_id, roster, slot)?)
     }
 
     /// Accounts with a leaf in `group_id` that does not advertise
@@ -2911,6 +3074,12 @@ impl AccountDeviceSession {
     /// This device's MLS signature key (`CgkaEngine::own_signature_key`).
     pub fn own_signature_key(&self) -> Vec<u8> {
         self.engine.own_signature_key()
+    }
+
+    /// Every MLS signature public key this device holds or has held across any
+    /// signature scheme.
+    pub fn own_signature_keys(&self) -> SessionResult<Vec<Vec<u8>>> {
+        Ok(self.engine.own_signature_keys()?)
     }
 
     /// See `CgkaEngine::expect_device_group_welcome`.

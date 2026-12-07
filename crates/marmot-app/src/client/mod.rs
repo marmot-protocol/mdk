@@ -1340,6 +1340,10 @@ pub struct AppClient {
     /// by value in deep async call chains, whose debug-build frames copy it,
     /// and linking is rarely in progress.
     pub(crate) device_pairing: Box<device_pairing::DevicePairing>,
+    /// Observed non-primary ciphersuites per KeyPackage slot id hex from relay
+    /// sign-in reads, for derived secondary-slot withdrawal across removal.
+    pub(crate) observed_account_slot_ciphersuites:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<u16>>,
 }
 
 /// Whether the Welcomes a create or invite stashed reached the relays. One

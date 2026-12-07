@@ -19,6 +19,7 @@ product-analytics-export = ["marmot-observability/product-analytics-export"]
 # Test-only convergence timing/rewind overrides. Never enable in app artifacts.
 # marmot-session forwards this to cgka-engine, which is a dev-dependency here.
 test-policy-overrides = ["marmot-session/test-policy-overrides"]
+pq-ciphersuites-experimental = ["marmot-session/pq-ciphersuites-experimental"]
 # Opt-in relay-telemetry OTLP exporter wire encoding and HTTP push. The
 # privacy-critical mapping and opt-in gate stay in the default build; this
 # feature only adds the OTLP protobuf dependencies and the push transport.

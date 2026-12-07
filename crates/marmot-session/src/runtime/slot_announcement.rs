@@ -11,7 +11,8 @@
 //! an announcement that convergence dropped holds publication back until it
 //! is made again. With no device group, publication runs as before.
 
-use cgka_traits::{GroupId, TransportAdapter};
+use cgka_traits::engine::SendIntent;
+use cgka_traits::{DEFAULT_CIPHERSUITE_ID, GroupId, TransportAdapter};
 
 use super::device_roster::{DeviceRosterEdit, DeviceRosterEditBlocked};
 use super::{AccountDeviceEffects, AccountDeviceRuntime, TRACE_TARGET};
@@ -66,6 +67,72 @@ where
         }
     }
 
+    /// Whether this device's own LeafNode in its device group advertises
+    /// `ciphersuite` in `capabilities.ciphersuites`. With no device group set,
+    /// no advertisement is needed.
+    pub(super) fn secondary_ciphersuite_advertised_in_device_group(
+        &mut self,
+        ciphersuite: u16,
+    ) -> AccountResult<bool> {
+        let Some(group_id) = self.key_package_announcement_group.clone() else {
+            return Ok(true);
+        };
+        if self.session.ensure_group_hydrated(&group_id).is_err() {
+            return Ok(false);
+        }
+        Ok(self
+            .session
+            .own_leaf_advertises_ciphersuite_id(&group_id, ciphersuite)
+            .unwrap_or(false))
+    }
+
+    /// Maintenance's second KeyPackage step while a device group is set: ensure
+    /// this device's own LeafNode in the device group advertises every locally
+    /// supported ciphersuite before secondary KeyPackage publication runs
+    /// (`features/device-group.md`, "Slot announcements").
+    pub(super) async fn advertise_ciphersuites_for_maintenance(
+        &mut self,
+        held: &[GroupId],
+    ) -> AccountResult<AccountDeviceEffects> {
+        let Some(group_id) = self.key_package_announcement_group.clone() else {
+            return Ok(AccountDeviceEffects::default());
+        };
+        if self.key_package_slot_withdrawn || self.maintenance_paused {
+            return Ok(AccountDeviceEffects::default());
+        }
+        if self.session.ensure_group_hydrated(&group_id).is_err() {
+            return Ok(AccountDeviceEffects::default());
+        }
+        if !matches!(
+            self.session.own_leaf_ciphersuites_stale(&group_id),
+            Ok(true)
+        ) {
+            return Ok(AccountDeviceEffects::default());
+        }
+        if !self.device_group_takes_commit(&group_id, held)? {
+            return Ok(AccountDeviceEffects::default());
+        }
+        match self.send(SendIntent::SelfUpdate { group_id }).await {
+            Ok(effects) => {
+                tracing::debug!(
+                    target: TRACE_TARGET,
+                    method = "advertise_ciphersuites",
+                    "updated own leaf capabilities in device group"
+                );
+                Ok(effects)
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "advertise_ciphersuites",
+                    error_kind = "leaf_update",
+                    "could not advertise supported ciphersuites in device group; maintenance retries"
+                );
+                Ok(AccountDeviceEffects::default())
+            }
+        }
+    }
+
     /// Maintenance's first KeyPackage step while a device group is set: stage
     /// a due replacement, so there is a reference to announce, then announce
     /// it. The publication steps after this one find it announced once the
@@ -81,7 +148,7 @@ where
         {
             return Ok(AccountDeviceEffects::default());
         }
-        if self.key_package_network_maintenance_due()? {
+        if self.key_package_network_maintenance_due_for(DEFAULT_CIPHERSUITE_ID)? {
             let endpoints = self.routing.key_package_endpoints().to_vec();
             if let Err(error) = self.prepare_key_package_replacement(endpoints, false).await {
                 tracing::warn!(
@@ -96,7 +163,7 @@ where
                 );
                 return Ok(AccountDeviceEffects::default());
             }
-        } else if self.key_package_preparation_due()? {
+        } else if self.key_package_preparation_due_for(DEFAULT_CIPHERSUITE_ID)? {
             // Preparation is owed (for example an unsigned or obsolete pending
             // replacement, or a current KeyPackage due for replacement) but no
             // writable KeyPackage route is configured to prepare it yet. Do not
@@ -244,29 +311,49 @@ where
         if self.key_package_announcement_group.is_none() || self.key_package_slot_withdrawn {
             return Ok(false);
         }
-        let Some(lifecycle) = self.session.key_package_lifecycle()? else {
-            return Ok(!self.device_tag_key_settled()?);
+        let now = self.wall_clock.now();
+        let refresh_aged = |published: Option<cgka_traits::Timestamp>| {
+            published.is_none_or(|published| {
+                published
+                    .0
+                    .saturating_add(super::KEY_PACKAGE_REFRESH_MAX_SECS)
+                    <= now.0
+            })
         };
         let tag_key_settled = self.device_tag_key_settled()?;
-        let announced = match lifecycle
-            .pending_replacement
-            .as_ref()
-            .map(|pending| pending.key_package_ref.clone())
-            .or_else(|| lifecycle.current_key_package_ref.clone())
-        {
-            Some(key_package_ref) => self.key_package_announced(&key_package_ref)?,
-            None => true,
+        let primary_overdue = match self.session.key_package_lifecycle()? {
+            None => !tag_key_settled,
+            Some(lifecycle) => {
+                let announced = match lifecycle
+                    .pending_replacement
+                    .as_ref()
+                    .map(|pending| pending.key_package_ref.clone())
+                    .or_else(|| lifecycle.current_key_package_ref.clone())
+                {
+                    Some(key_package_ref) => self.key_package_announced(&key_package_ref)?,
+                    None => true,
+                };
+                (!announced || !tag_key_settled)
+                    && refresh_aged(lifecycle.authored_event_created_at)
+            }
         };
-        if announced && tag_key_settled {
-            return Ok(false);
+        if primary_overdue {
+            return Ok(true);
         }
-        let now = self.wall_clock.now();
-        Ok(lifecycle.authored_event_created_at.is_none_or(|published| {
-            published
-                .0
-                .saturating_add(super::KEY_PACKAGE_REFRESH_MAX_SECS)
-                <= now.0
-        }))
+        for ciphersuite in self.session.secondary_ciphersuite_ids() {
+            if !self.secondary_ciphersuite_advertised_in_device_group(ciphersuite)?
+                || !tag_key_settled
+            {
+                let published = self
+                    .session
+                    .key_package_lifecycle_for(ciphersuite)?
+                    .and_then(|lifecycle| lifecycle.authored_event_created_at);
+                if refresh_aged(published) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Read-only equivalent of [`Self::announce_key_package_holding`] over
@@ -276,7 +363,16 @@ where
         group_id: &GroupId,
         now: cgka_traits::Timestamp,
     ) -> AccountResult<bool> {
-        if self.routing.key_package_endpoints().is_empty() && self.key_package_preparation_due()? {
+        if self
+            .session
+            .own_leaf_ciphersuites_stale(group_id)
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+        if self.routing.key_package_endpoints().is_empty()
+            && self.key_package_preparation_due_for(DEFAULT_CIPHERSUITE_ID)?
+        {
             return Ok(false);
         }
         let Some(lifecycle) = self.session.key_package_lifecycle()? else {

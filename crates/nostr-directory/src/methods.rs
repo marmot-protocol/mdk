@@ -22,9 +22,10 @@ use super::observer::{DirectoryObservation, DirectoryObserver, ObservedFamily, O
 use super::resources::DirectoryResources;
 use crate::ids::parse_account_id_hex;
 use crate::published_records::{
-    AccountKeyPackageSlots, KEY_PACKAGE_READ_PAGE, account_key_package_slots_from_records,
-    fresh_or_cached_key_package, fresh_relay_list_status_from_records, key_package_queries,
-    merge_relay_list_status, relay_list_queries,
+    AccountKeyPackageSlots, KEY_PACKAGE_READ_PAGE,
+    account_key_package_slots_from_records_with_secondary, fresh_or_cached_key_package,
+    fresh_relay_list_status_from_records, key_package_queries, merge_relay_list_status,
+    relay_list_queries,
 };
 use crate::records::{
     CachedIdentityProjection, CurrentFollowList, FetchedFollowList, MAX_CACHED_IDENTITY_PAGE_SIZE,
@@ -878,18 +879,43 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         source_relays: &[TransportEndpoint],
         own_slot: Option<&str>,
     ) -> Result<AccountKeyPackageSlots, DirectoryError> {
+        self.read_account_key_package_slots_with_secondary(
+            account_id_hex,
+            source_relays,
+            own_slot,
+            &[],
+        )
+        .await
+    }
+
+    /// [`Self::read_account_key_package_slots`] also querying each slot in
+    /// `own_secondary_slots` individually so other account slots cannot page
+    /// them out.
+    pub async fn read_account_key_package_slots_with_secondary(
+        &self,
+        account_id_hex: &str,
+        source_relays: &[TransportEndpoint],
+        own_slot: Option<&str>,
+        own_secondary_slots: &[String],
+    ) -> Result<AccountKeyPackageSlots, DirectoryError> {
         let account = PublicKey::parse(account_id_hex)
             .map_err(|_| DirectoryError::InvalidPublicKey)?
             .to_hex();
         let mut queries = key_package_queries(vec![account.clone()]);
-        if let Some(slot) = own_slot {
-            // A page as large as the account's, so the slot's own page
-            // never cuts the account's read short sooner.
-            queries.push(DirectoryEventQuery::key_package_slot(
-                &account,
-                slot.to_owned(),
-                KEY_PACKAGE_READ_PAGE,
-            ));
+        let mut asked = std::collections::BTreeSet::new();
+        for slot in own_slot
+            .into_iter()
+            .chain(own_secondary_slots.iter().map(String::as_str))
+        {
+            if !slot.is_empty() && asked.insert(slot.to_owned()) {
+                // A page as large as the account's, so the slot's own page
+                // never cuts the account's read short sooner.
+                queries.push(DirectoryEventQuery::key_package_slot(
+                    &account,
+                    slot.to_owned(),
+                    KEY_PACKAGE_READ_PAGE,
+                ));
+            }
         }
         let outcome = self
             .relay_plane
@@ -901,14 +927,34 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .map_err(|e| DirectoryError::RelayDirectory(format!("fetch key packages: {e}")))?;
         self.journal_key_package_records(&account, &outcome.records)
             .await?;
-        Ok(account_key_package_slots_from_records(
+        Ok(account_key_package_slots_from_records_with_secondary(
             &account,
             &outcome.records,
             outcome.complete,
             &outcome.complete_endpoints,
             self.directory_freshness(),
             own_slot,
+            own_secondary_slots,
         ))
+    }
+
+    /// KeyPackage slot ids persisted for `account_id_hex` in the shared
+    /// directory journal, for derived secondary-slot discovery across restarts.
+    pub fn observed_account_slot_ids(
+        &self,
+        account_id_hex: &str,
+    ) -> Result<std::collections::BTreeSet<String>, DirectoryError> {
+        let Ok(account) = PublicKey::parse(account_id_hex).map(|pk| pk.to_hex()) else {
+            return Ok(std::collections::BTreeSet::new());
+        };
+        let shared = self.resources.shared_storage()?;
+        let snapshot = shared.key_package_evidence_snapshot(&account)?;
+        Ok(snapshot
+            .replacements
+            .into_iter()
+            .map(|record| record.key_package_id)
+            .filter(|slot| !slot.is_empty())
+            .collect())
     }
 
     pub(crate) async fn fetch_follow_list_for_account_id(

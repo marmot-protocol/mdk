@@ -25,7 +25,7 @@ use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use openmls::prelude::{MlsGroup, MlsMessageBodyIn, MlsMessageIn};
 use openmls_traits::OpenMlsProvider as _;
 use sha2::{Digest, Sha256};
-use tls_codec::{Deserialize as _, Serialize as _};
+use tls_codec::{Deserialize as _, Serialize as _, VLBytes};
 
 const REPLAY_ROTATION_PREFIX: &[u8] = b"marmot-replay-rotation-v1/";
 
@@ -339,6 +339,30 @@ impl<S: StorageProvider> Engine<S> {
     /// The replacement is due for its own refresh `refresh_after_secs` after
     /// `authored_created_at`, its publication time, or at its `not_after` if
     /// that is earlier.
+    pub fn stage_key_package_replacement_for_ciphersuite_id(
+        &mut self,
+        state: &mut KeyPackageLifecycleState,
+        authored_created_at: Timestamp,
+        refresh_after_secs: u64,
+        targets: Vec<TransportFanoutTarget>,
+        ciphersuite_id: u16,
+    ) -> Result<KeyPackage, EngineError> {
+        let ciphersuite =
+            openmls_traits::types::Ciphersuite::try_from(ciphersuite_id).map_err(|_| {
+                EngineError::UnsupportedCiphersuite {
+                    got: ciphersuite_id,
+                    required: u16::from(self.ciphersuite),
+                }
+            })?;
+        self.stage_key_package_replacement_for_ciphersuite(
+            state,
+            authored_created_at,
+            refresh_after_secs,
+            targets,
+            ciphersuite,
+        )
+    }
+
     pub fn stage_key_package_replacement_for_ciphersuite(
         &mut self,
         state: &mut KeyPackageLifecycleState,
@@ -414,6 +438,25 @@ impl<S: StorageProvider> Engine<S> {
     /// Atomically update lifecycle authority under `ciphersuite` and retire a
     /// prior private init key. The network acknowledgement must happen before
     /// callers invoke this method.
+    pub fn promote_key_package_lifecycle_for_ciphersuite_id(
+        &mut self,
+        retired: &[KeyPackage],
+        state: &KeyPackageLifecycleState,
+        ciphersuite_id: u16,
+    ) -> Result<(), EngineError> {
+        let ciphersuite =
+            openmls_traits::types::Ciphersuite::try_from(ciphersuite_id).map_err(|_| {
+                EngineError::UnsupportedCiphersuite {
+                    got: ciphersuite_id,
+                    required: u16::from(self.ciphersuite),
+                }
+            })?;
+        self.promote_key_package_lifecycle_for_ciphersuite(retired, state, ciphersuite)
+    }
+
+    /// Atomically update lifecycle authority under `ciphersuite` and retire a
+    /// prior private init key. The network acknowledgement must happen before
+    /// callers invoke this method.
     pub fn promote_key_package_lifecycle_for_ciphersuite(
         &mut self,
         retired: &[KeyPackage],
@@ -421,28 +464,74 @@ impl<S: StorageProvider> Engine<S> {
         ciphersuite: openmls_traits::types::Ciphersuite,
     ) -> Result<(), EngineError> {
         self.ensure_ciphersuite_supported(ciphersuite)?;
+        self.retire_key_package_entries(
+            retired.iter().map(|previous| (None, previous)),
+            state,
+            u16::from(ciphersuite),
+        )
+    }
+
+    /// Atomically delete expired private KeyPackage bundles and persist `state`
+    /// for `ciphersuite_id`, without requiring `ciphersuite_id` to be currently
+    /// enabled in [`Self::supported_ciphersuites`] (for cleanup of disabled
+    /// secondary suites).
+    pub fn retire_key_package_lifecycle_material(
+        &mut self,
+        retired: &[(Option<Vec<u8>>, KeyPackage)],
+        state: &KeyPackageLifecycleState,
+        ciphersuite_id: u16,
+    ) -> Result<(), EngineError> {
+        self.retire_key_package_entries(
+            retired
+                .iter()
+                .map(|(known_ref, previous)| (known_ref.as_deref(), previous)),
+            state,
+            ciphersuite_id,
+        )
+    }
+
+    fn retire_key_package_entries<'a>(
+        &mut self,
+        retired: impl IntoIterator<Item = (Option<&'a [u8]>, &'a KeyPackage)>,
+        state: &KeyPackageLifecycleState,
+        ciphersuite_id: u16,
+    ) -> Result<(), EngineError> {
+        let entries: Vec<_> = retired.into_iter().collect();
         self.storage.with_transaction(|storage| {
-            for previous in retired {
-                let msg =
-                    MlsMessageIn::tls_deserialize_exact(previous.bytes()).map_err(|error| {
-                        EngineError::Serialize(format!("key_package deserialize: {error:?}"))
-                    })?;
-                let key_package = match msg.extract() {
-                    MlsMessageBodyIn::KeyPackage(key_package) => key_package,
-                    _ => {
-                        return Err(EngineError::Serialize(
-                            "MLS message did not carry a KeyPackage".into(),
-                        ));
-                    }
+            let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+            for (known_ref, previous) in &entries {
+                let reference = if let Some(ref_bytes) = known_ref.filter(|b| !b.is_empty()) {
+                    openmls::prelude::KeyPackageRef::tls_deserialize_exact(
+                        VLBytes::new(ref_bytes.to_vec())
+                            .tls_serialize_detached()
+                            .map_err(|error| {
+                                EngineError::Serialize(format!("key_package ref: {error:?}"))
+                            })?,
+                    )
+                    .map_err(|error| {
+                        EngineError::Serialize(format!("key_package ref: {error:?}"))
+                    })?
+                } else {
+                    let msg =
+                        MlsMessageIn::tls_deserialize_exact(previous.bytes()).map_err(|error| {
+                            EngineError::Serialize(format!("key_package deserialize: {error:?}"))
+                        })?;
+                    let key_package = match msg.extract() {
+                        MlsMessageBodyIn::KeyPackage(key_package) => key_package,
+                        _ => {
+                            return Err(EngineError::Serialize(
+                                "MLS message did not carry a KeyPackage".into(),
+                            ));
+                        }
+                    };
+                    let key_package = crate::key_package::validate_key_package_for_retirement(
+                        key_package,
+                        provider.crypto(),
+                    )?;
+                    key_package.hash_ref(provider.crypto()).map_err(|error| {
+                        EngineError::Backend(format!("key_package ref: {error:?}"))
+                    })?
                 };
-                let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-                let key_package = crate::key_package::validate_key_package_for_retirement(
-                    key_package,
-                    provider.crypto(),
-                )?;
-                let reference = key_package
-                    .hash_ref(provider.crypto())
-                    .map_err(|error| EngineError::Backend(format!("key_package ref: {error:?}")))?;
                 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
                 OpenMlsStorageProvider::delete_key_package(provider.storage(), &reference)
                     .map_err(|error| {
@@ -452,7 +541,7 @@ impl<S: StorageProvider> Engine<S> {
             storage
                 .maintenance_storage()
                 .ok_or_else(|| EngineError::Backend("maintenance storage is unavailable".into()))?
-                .put_key_package_lifecycle(u16::from(ciphersuite), state)?;
+                .put_key_package_lifecycle(ciphersuite_id, state)?;
             Ok::<_, EngineError>(())
         })
     }

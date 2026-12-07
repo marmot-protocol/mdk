@@ -1428,6 +1428,11 @@ pub struct AccountKeyPackageSlots {
     /// slot is here: none is capped, or dropped for sharing a signature key
     /// with another.
     pub key_packages: Vec<SlotKeyPackage>,
+    /// All valid, non-deleted current-profile slot winners (fresh and stale)
+    /// so `sign_ins` can suppress known secondary slots and group logical
+    /// devices before evaluating freshness (`features/device-group.md`,
+    /// "Evidence").
+    pub all_valid_key_packages: Vec<SlotKeyPackage>,
     /// Every slot whose newest publication is a valid KeyPackage by the
     /// inviter's rules, fresh or not: the slots still signed in. Freshness
     /// is a publication time, so it never signs a slot out.
@@ -1445,6 +1450,16 @@ pub struct AccountKeyPackageSlots {
     /// The reading device's own slot, read on its own (mdk#2628 item 3.4),
     /// when the read was asked for it.
     pub own_slot: Option<OwnSlotRead>,
+    /// Each active derived secondary slot of the reading device that was
+    /// asked for its own read (`features/device-group.md`, "Slot announcements").
+    pub own_secondary_slots: BTreeMap<String, OwnSlotRead>,
+    /// Derived secondary slots of this device's primary slot observed among the
+    /// account read's publications that are not among `own_secondary_slots`
+    /// (`features/device-group.md`, "A KeyPackage the device did not make").
+    pub observed_own_derived_slots: BTreeMap<String, Vec<SlotPublication>>,
+    /// Ciphersuites observed per returned `d` slot from decoded, validated
+    /// KeyPackages.
+    pub observed_slot_ciphersuites: BTreeMap<String, BTreeSet<u16>>,
 }
 
 /// One device's own KeyPackage slot, read by its `d` alone so that the
@@ -1485,6 +1500,8 @@ pub struct SlotPublicationKeyPackage {
     pub key_package_ref_hex: String,
     /// Its LeafNode's signature key.
     pub leaf_signature_key: Vec<u8>,
+    /// MLS ciphersuite id carried by the decoded KeyPackage.
+    pub ciphersuite: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -1492,14 +1509,25 @@ pub struct SlotKeyPackage {
     pub fetched: FetchedKeyPackage,
     /// The `client` tag, read as every MDK reader reads it.
     pub client: Option<String>,
+    /// MLS ciphersuite id carried by the decoded KeyPackage.
+    pub ciphersuite: u16,
+    /// Ciphersuites advertised by `LeafNode.capabilities.ciphersuites`.
+    pub advertised_ciphersuites: Vec<u16>,
+    /// Its LeafNode's signature key.
+    pub leaf_signature_key: Vec<u8>,
+    /// Whether `fetched.created_at` passes the inviter freshness window.
+    pub fresh: bool,
 }
 
 /// [`AccountKeyPackageSlots`] from one read of `account`'s KeyPackages and
 /// deletion requests, and of `own_slot` when given. `complete_relays` are
 /// the relays whose own read finished. It drops whatever an inviter would: a
 /// deleted, invalid, legacy or future-dated publication, and every slot whose
-/// newest publication is one of those. Only fresh KeyPackages count. The own
-/// slot is read as relays serve it, none dropped.
+/// newest publication is one of those. Only fresh KeyPackages count in
+/// `key_packages`; `all_valid_key_packages` preserves valid stale ones as well
+/// for pre-freshness secondary-slot classification. The own slot(s) are read
+/// as relays serve them, none dropped.
+#[cfg(any(test, feature = "test-support"))]
 pub fn account_key_package_slots_from_records(
     account: &str,
     records: &[RelayEventRecord],
@@ -1508,11 +1536,48 @@ pub fn account_key_package_slots_from_records(
     freshness: DirectoryFreshness,
     own_slot: Option<&str>,
 ) -> AccountKeyPackageSlots {
-    let own_slot = own_slot.map(|slot| OwnSlotRead {
+    account_key_package_slots_from_records_with_secondary(
+        account,
+        records,
+        complete,
+        complete_relays,
+        freshness,
+        own_slot,
+        &[],
+    )
+}
+
+/// [`AccountKeyPackageSlots`] from one read of `account`'s KeyPackages and
+/// deletion requests, `own_slot`, and `own_secondary_slots` when given.
+/// `complete_relays` are the relays whose own read finished. It drops whatever
+/// an inviter would: a deleted, invalid, legacy or future-dated publication,
+/// and every slot whose newest publication is one of those. Only fresh
+/// KeyPackages count in `key_packages`; `all_valid_key_packages` preserves valid
+/// stale ones as well for pre-freshness secondary-slot classification. The own
+/// slot(s) are read as relays serve them, none dropped.
+pub fn account_key_package_slots_from_records_with_secondary(
+    account: &str,
+    records: &[RelayEventRecord],
+    complete: bool,
+    complete_relays: &[TransportEndpoint],
+    freshness: DirectoryFreshness,
+    own_slot: Option<&str>,
+    own_secondary_slots: &[String],
+) -> AccountKeyPackageSlots {
+    let build_own_read = |slot: &str| OwnSlotRead {
         current: current_slot_publications(account, slot, records, complete_relays),
         complete,
         empty: relays_serving_nothing(account, slot, records, complete_relays),
-    });
+    };
+    let own_slot_read = own_slot.map(build_own_read);
+    let mut own_secondary_reads = BTreeMap::new();
+    for slot in own_secondary_slots {
+        if Some(slot.as_str()) != own_slot && !slot.is_empty() {
+            own_secondary_reads
+                .entry(slot.clone())
+                .or_insert_with(|| build_own_read(slot));
+        }
+    }
     let complete = complete && !key_package_read_page_full(account, records);
     let reached = complete || records.iter().any(|record| record.event.pubkey == account);
     let mut checks = KeyPackageChecks::Direct(None);
@@ -1522,35 +1587,104 @@ pub fn account_key_package_slots_from_records(
         .map(|candidate| checks.get(candidate).fetched.key_package_id.clone())
         .filter(|slot| !slot.is_empty())
         .collect();
-    let key_packages = candidates
-        .into_iter()
-        .map(|candidate| checks.fetch(candidate))
-        .filter(|fetched| freshness.is_fresh_key_package(fetched.created_at))
-        .map(|fetched| {
-            let client = records
-                .iter()
-                .find(|record| record.event.id == fetched.key_package_event_id)
-                .and_then(|record| transport_nostr_adapter::key_package_client_name(&record.event))
-                .map(str::to_owned);
-            SlotKeyPackage { fetched, client }
-        })
-        .collect();
-    let returned_slots = records
+    let mut observed_slot_ciphersuites: BTreeMap<String, BTreeSet<u16>> = BTreeMap::new();
+    let mut all_valid_key_packages = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let (ciphersuite, advertised_ciphersuites, leaf_signature_key) = {
+            let checked = checks.get(&candidate);
+            (
+                checked.ciphersuite,
+                checked.advertised_ciphersuites.clone(),
+                checked.signature_key.clone(),
+            )
+        };
+        let fetched = checks.fetch(candidate);
+        let fresh = freshness.is_fresh_key_package(fetched.created_at);
+        let client = records
+            .iter()
+            .find(|record| record.event.id == fetched.key_package_event_id)
+            .and_then(|record| transport_nostr_adapter::key_package_client_name(&record.event))
+            .map(str::to_owned);
+        if !fetched.key_package_id.is_empty() {
+            observed_slot_ciphersuites
+                .entry(fetched.key_package_id.clone())
+                .or_default()
+                .insert(ciphersuite);
+        }
+        all_valid_key_packages.push(SlotKeyPackage {
+            fetched,
+            client,
+            ciphersuite,
+            advertised_ciphersuites,
+            leaf_signature_key,
+            fresh,
+        });
+    }
+    let key_packages = all_valid_key_packages
         .iter()
-        .filter(|record| {
-            record.event.kind == KIND_MARMOT_KEY_PACKAGE && record.event.pubkey == account
-        })
-        .filter_map(|record| record.event.tag_value("d"))
-        .filter(|slot| !slot.is_empty())
-        .map(str::to_owned)
+        .filter(|slot_kp| slot_kp.fresh)
+        .cloned()
         .collect();
+
+    let mut returned_slots = BTreeSet::new();
+    for record in records.iter().filter(|record| {
+        record.event.kind == KIND_MARMOT_KEY_PACKAGE && record.event.pubkey == account
+    }) {
+        if let Some(slot) = record.event.tag_value("d").filter(|slot| !slot.is_empty()) {
+            returned_slots.insert(slot.to_owned());
+        }
+    }
+
+    let mut observed_own_derived_slots = BTreeMap::new();
+    if let Some(primary_slot_hex) = own_slot
+        && let Some(primary_slot_bytes) = parse_canonical_slot_id(primary_slot_hex)
+    {
+        let mut candidate_derived = BTreeSet::new();
+        for record in records.iter().filter(|record| {
+            record.event.kind == KIND_MARMOT_KEY_PACKAGE && record.event.pubkey == account
+        }) {
+            let Some(slot_hex) = record.event.tag_value("d").filter(|slot| !slot.is_empty()) else {
+                continue;
+            };
+            if slot_hex == primary_slot_hex || own_secondary_reads.contains_key(slot_hex) {
+                continue;
+            }
+            if parse_canonical_slot_id(slot_hex).is_none() {
+                continue;
+            }
+            candidate_derived.insert(slot_hex.to_owned());
+        }
+        for slot_hex in candidate_derived {
+            let Some(derived_bytes) = parse_canonical_slot_id(&slot_hex) else {
+                continue;
+            };
+            let matched = current_slot_publications(account, &slot_hex, records, complete_relays)
+                .into_iter()
+                .filter(|publication| {
+                    publication.key_package.as_ref().is_some_and(|kp| {
+                        kp.ciphersuite != DEFAULT_CIPHERSUITE_ID
+                            && derive_suite_slot(&primary_slot_bytes, kp.ciphersuite)
+                                == derived_bytes
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !matched.is_empty() {
+                observed_own_derived_slots.insert(slot_hex, matched);
+            }
+        }
+    }
+
     AccountKeyPackageSlots {
         key_packages,
+        all_valid_key_packages,
         current_slots,
         returned_slots,
         complete,
         reached,
-        own_slot,
+        own_slot: own_slot_read,
+        own_secondary_slots: own_secondary_reads,
+        observed_own_derived_slots,
+        observed_slot_ciphersuites,
     }
 }
 
@@ -1592,6 +1726,7 @@ fn current_slot_publications(
                 .map(|(_, metadata)| SlotPublicationKeyPackage {
                     key_package_ref_hex: metadata.key_package_ref_hex,
                     leaf_signature_key: metadata.leaf_signature_key,
+                    ciphersuite: metadata.ciphersuite,
                 });
             current.push(SlotPublication {
                 event_id: record.event.id.clone(),
