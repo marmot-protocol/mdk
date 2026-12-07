@@ -40,7 +40,15 @@ fn removes_global_keys_and_keeps_everything_else_byte_for_byte() {
     );
     assert_eq!(
         url("https://example.com/?utm_source=x&").as_deref(),
-        Some("https://example.com/")
+        Some("https://example.com/?")
+    );
+    assert_eq!(
+        url("https://example.com/?&utm_source=x").as_deref(),
+        Some("https://example.com/?")
+    );
+    assert_eq!(
+        url("https://example.com/?utm_source=x&&").as_deref(),
+        Some("https://example.com/?&")
     );
     assert_eq!(
         url("HTTPS://Example.COM/P?UTM_Source=a&utm%5Fmedium=b&FBCLID=c&q=1").as_deref(),
@@ -403,6 +411,22 @@ fn keeps_links_whose_label_shows_the_tracking() {
     assert_eq!(
         cleaned("[see https://youtu.be/v?si=1 now](https://youtu.be/v?si=1)"),
         "[see https://youtu.be/v now](https://youtu.be/v)"
+    );
+}
+
+#[test]
+fn bare_links_ending_in_an_empty_query_component_stay_as_typed() {
+    // The parser drops a trailing `?` from a bare link, so the cleaned URL
+    // would no longer be the link and the edit is refused.
+    for input in [
+        "https://example.com/?utm_source=x&",
+        "https://example.com/?&utm_source=x",
+    ] {
+        assert_eq!(cleaned(input), input, "{input:?}");
+    }
+    assert_eq!(
+        cleaned("<https://example.com/?utm_source=x&>"),
+        "<https://example.com/?>"
     );
 }
 

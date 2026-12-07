@@ -531,26 +531,46 @@ fn continues_label_key(suffix: &str) -> bool {
 
 /// Percent-decode every valid escape in `text` (invalid ones stay as
 /// written) and ASCII-lowercase the result, so `?SI=1` and `?%73i=1` in a
-/// label both read as `?si=1`.
+/// label both read as `?si=1`. An escape stays encoded when decoding it would
+/// produce whitespace (`%20`, `%0B`, `%C2%A0`, `%E3%80%80`), a control byte or
+/// `&`: those are query content, not a visible boundary (`?q=red%20shoes&si`).
 fn folded(text: &str) -> String {
     let bytes = text.as_bytes();
+    let escape_at = |i: usize| -> Option<u8> {
+        if bytes.get(i) != Some(&b'%') {
+            return None;
+        }
+        let hex = bytes.get(i + 1..i + 3)?;
+        let hi = (hex[0] as char).to_digit(16)?;
+        let lo = (hex[1] as char).to_digit(16)?;
+        Some((hi * 16 + lo) as u8)
+    };
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let escape = (bytes[i] == b'%')
-            .then(|| bytes.get(i + 1..i + 3))
-            .flatten()
-            .and_then(|hex| {
-                let hi = (hex[0] as char).to_digit(16)?;
-                let lo = (hex[1] as char).to_digit(16)?;
-                Some((hi * 16 + lo) as u8)
-            });
-        match escape {
-            // Whitespace and `&` stay encoded: they are query content, not
-            // a visible boundary (`?q=red%20shoes&si`).
-            Some(byte) if !byte.is_ascii_whitespace() && byte != b'&' => {
+        match escape_at(i) {
+            Some(byte) if byte.is_ascii_graphic() && byte != b'&' => {
                 out.push(byte);
                 i += 3;
+            }
+            Some(byte) if byte >= 0x80 => {
+                // A run of escaped non-ASCII bytes decodes only as valid
+                // UTF-8 free of whitespace and control characters.
+                let mut run = vec![byte];
+                let mut end = i + 3;
+                while let Some(next) = escape_at(end).filter(|b| *b >= 0x80) {
+                    run.push(next);
+                    end += 3;
+                }
+                match std::str::from_utf8(&run) {
+                    Ok(decoded)
+                        if !decoded.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+                    {
+                        out.extend_from_slice(&run);
+                    }
+                    _ => out.extend_from_slice(&bytes[i..end]),
+                }
+                i = end;
             }
             Some(_) => {
                 out.extend_from_slice(&bytes[i..i + 3]);

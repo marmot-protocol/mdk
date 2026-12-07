@@ -219,10 +219,11 @@ pub(super) fn clean_url(url: &str, form: UrlForm) -> Option<CleanedUrl> {
 
     let mut cleaned = String::with_capacity(url.len());
     cleaned.push_str(&url[..query_mark]);
-    let query = kept.join("&");
-    if !query.is_empty() {
+    // Drop the `?` only when no component survives. A single surviving empty
+    // component (`?utm_source=x&`) keeps it, as `?&&utm_source=x` keeps `?&`.
+    if !kept.is_empty() {
         cleaned.push('?');
-        cleaned.push_str(&query);
+        cleaned.push_str(&kept.join("&"));
     }
     cleaned.push_str(&url[fragment_start..]);
     Some(CleanedUrl {
