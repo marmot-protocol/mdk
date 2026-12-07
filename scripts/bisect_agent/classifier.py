@@ -848,10 +848,11 @@ def classify_failure(
                     ),
                     matched_issue=matched_issue,
                 )
+            target = f"{signal.failed_job} ({signal.failed_test})" if signal.failed_test else signal.failed_job
             return ClassificationResult(
                 bucket=Bucket.INFRA_ERROR,
                 reason=(
-                    f"baseline break: {signal.failed_job} fails on both tip "
+                    f"baseline break: {target} fails on both tip "
                     f"{signal.tip_sha[:9]} and baseline {signal.baseline_sha[:9]} "
                     "(likely advisory/toolchain/environment change)"
                 ),
