@@ -5237,3 +5237,179 @@ async fn availability_primary_deletion_invalidates_derived_secondary_across_stal
 
     app.close_storage().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn availability_falls_back_to_same_device_sibling_when_newer_slot_is_journal_fenced() {
+    use openmls::prelude::Ciphersuite;
+
+    let (_dir, app, _, fetcher) = member_resolution_fixture(0, false).await;
+    let owner = app
+        .account_home()
+        .create_account("availability-sibling-fallback-owner")
+        .unwrap();
+    let bob = app
+        .account_home()
+        .create_account("availability-sibling-fallback-bob")
+        .unwrap();
+    let carol = app
+        .account_home()
+        .create_account("availability-sibling-fallback-carol")
+        .unwrap();
+    let now = unix_now_seconds();
+    let t_old = now - 30;
+    let t_new = now - 10;
+    let t_del = now - 5;
+    let suite_c = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+    // Follow 1 (bob): older primary `d_p`, newer derived secondary `d_s`, live kind-5 `a`-tag deletion on `d_s`.
+    let d_p_bob: cgka_traits::app_components::DeviceSlotId = [0x71; 32];
+    let d_p_bob_hex = hex::encode(d_p_bob);
+    let d_s_bob_hex = cgka_traits::derive_suite_slot_hex(&d_p_bob, u16::from(suite_pq));
+    let kp_p_bob = suite_key_package_event(
+        &app,
+        &bob,
+        suite_c,
+        &[suite_c, suite_pq],
+        &d_p_bob_hex,
+        t_old,
+        true,
+    );
+    let kp_s_bob = suite_key_package_event(
+        &app,
+        &bob,
+        suite_pq,
+        &[suite_c, suite_pq],
+        &d_s_bob_hex,
+        t_new,
+        true,
+    );
+
+    // Follow 2 (carol): older derived secondary `d_s2`, newer primary `d_p2`, live kind-5 `e`-tag deletion on `kp_p_carol`.
+    let d_p_carol: cgka_traits::app_components::DeviceSlotId = [0x72; 32];
+    let d_p_carol_hex = hex::encode(d_p_carol);
+    let d_s_carol_hex = cgka_traits::derive_suite_slot_hex(&d_p_carol, u16::from(suite_pq));
+    let kp_s_carol = suite_key_package_event(
+        &app,
+        &carol,
+        suite_pq,
+        &[suite_c, suite_pq],
+        &d_s_carol_hex,
+        t_old,
+        true,
+    );
+    let kp_p_carol = suite_key_package_event(
+        &app,
+        &carol,
+        suite_c,
+        &[suite_c, suite_pq],
+        &d_p_carol_hex,
+        t_new,
+        true,
+    );
+
+    let relay_tag = vec![vec!["r".into(), "wss://shared.example".into()]];
+    let inbox_tag = vec![vec!["relay".into(), "wss://shared.example".into()]];
+    *fetcher.events.lock().unwrap() = vec![
+        NostrTransportEvent::new_unsigned_at(
+            bob.account_id_hex.clone(),
+            KIND_NIP65_RELAY_LIST,
+            relay_tag.clone(),
+            String::new(),
+            t_old,
+        ),
+        NostrTransportEvent::new_unsigned_at(
+            bob.account_id_hex.clone(),
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            inbox_tag.clone(),
+            String::new(),
+            t_old,
+        ),
+        NostrTransportEvent::new_unsigned_at(
+            carol.account_id_hex.clone(),
+            KIND_NIP65_RELAY_LIST,
+            relay_tag,
+            String::new(),
+            t_old,
+        ),
+        NostrTransportEvent::new_unsigned_at(
+            carol.account_id_hex.clone(),
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            inbox_tag,
+            String::new(),
+            t_old,
+        ),
+        kp_p_bob.clone(),
+        kp_s_bob,
+        kp_s_carol.clone(),
+        kp_p_carol.clone(),
+    ];
+
+    // Live journal deletions unseen by the stale mock relay.
+    let del_bob_s = signed_deletion(&app, &bob, vec![slot_address(&bob, &d_s_bob_hex)], t_del);
+    let del_carol_p = signed_deletion(
+        &app,
+        &carol,
+        vec![
+            vec!["e".into(), kp_p_carol.id.clone()],
+            vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
+        ],
+        t_del,
+    );
+    for event in [del_bob_s, del_carol_p] {
+        app.directory()
+            .ingest_directory_relay_event(transport_nostr::DirectoryRelayEventRecord {
+                endpoints: Vec::new(),
+                event,
+            })
+            .unwrap();
+    }
+
+    app.directory()
+        .remember_directory_follow_list_for_test(
+            &owner.account_id_hex,
+            &nostr_directory::FetchedFollowList {
+                follows: vec![bob.account_id_hex.clone(), carol.account_id_hex.clone()],
+                source_relays: Vec::new(),
+                created_at: 0,
+            },
+        )
+        .unwrap();
+    app.directory()
+        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
+        .await
+        .unwrap();
+
+    let rows: BTreeMap<_, _> = app
+        .directory()
+        .follow_availability_page(
+            &crate::directory_resources::directory_account(&owner),
+            None,
+            100,
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| (row.account_id_hex.clone(), row))
+        .collect();
+    assert_eq!(
+        rows[&bob.account_id_hex].state,
+        FollowAvailabilityState::Ready
+    );
+    assert_eq!(
+        rows[&bob.account_id_hex].key_package_event_id.as_deref(),
+        Some(kp_p_bob.id.as_str()),
+        "bob must fall back to surviving primary sibling when newer secondary slot is journal-fenced"
+    );
+    assert_eq!(
+        rows[&carol.account_id_hex].state,
+        FollowAvailabilityState::Ready
+    );
+    assert_eq!(
+        rows[&carol.account_id_hex].key_package_event_id.as_deref(),
+        Some(kp_s_carol.id.as_str()),
+        "carol must fall back to surviving derived secondary sibling when newer primary event is journal-fenced"
+    );
+
+    app.close_storage().unwrap();
+}

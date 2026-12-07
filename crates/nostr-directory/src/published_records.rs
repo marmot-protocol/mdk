@@ -1021,6 +1021,7 @@ impl FencedLookup<'_> {
 ///   highest-ranked one.
 ///
 /// With no candidate left, the newest rejection is the error.
+#[cfg(any(test, feature = "test-support"))]
 pub fn select_key_packages_from_records(
     account_id_hex: &str,
     records: &[RelayEventRecord],
@@ -1030,7 +1031,7 @@ pub fn select_key_packages_from_records(
     select_fenced_key_packages(account_id_hex, records, freshness, requirements, None)
 }
 
-/// [`select_key_packages_from_records`], skipping every publication the
+/// Selects KeyPackages from records, skipping every publication the
 /// journal knows was replaced or deleted. When that leaves no candidate and
 /// the journal keeps a publication the lookup did not account for, the lookup
 /// is incomplete.
@@ -1051,16 +1052,81 @@ pub(crate) fn select_fenced_key_packages(
     .map_err(|(error, _)| error)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogicalDeviceDeduplication {
+    OnePerDevice,
+    KeepDeviceSiblings,
+}
+
 /// [`select_fenced_key_packages`]. An error that is the newest rejection
 /// comes with the publication rejected.
 pub(crate) fn select_fenced_or_reject(
     account_id_hex: &str,
     records: &[RelayEventRecord],
     freshness: DirectoryFreshness,
-    mut checks: KeyPackageChecks<'_, '_>,
+    checks: KeyPackageChecks<'_, '_>,
     fence: Option<FencedLookup<'_>>,
 ) -> Result<KeyPackageSelection, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
-    let ranked = rank_key_packages(account_id_hex, records, freshness, &mut checks, fence)?;
+    select_ranked_or_reject(
+        account_id_hex,
+        records,
+        freshness,
+        checks,
+        fence,
+        LogicalDeviceDeduplication::OnePerDevice,
+    )
+}
+
+/// Like [`select_fenced_key_packages`] with `requirements = None` and no
+/// journal fence, retaining distinct-slot siblings of a logical device so
+/// post-ranking journal admission in follow-availability lookup can fall back
+/// when the newest slot is deleted.
+pub(crate) fn select_availability_key_packages_from_records(
+    account_id_hex: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+) -> Result<KeyPackageSelection, DirectoryError> {
+    select_availability_or_reject(
+        account_id_hex,
+        records,
+        freshness,
+        KeyPackageChecks::Direct(None),
+    )
+    .map_err(|(error, _)| error)
+}
+
+pub(crate) fn select_availability_or_reject(
+    account_id_hex: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+    checks: KeyPackageChecks<'_, '_>,
+) -> Result<KeyPackageSelection, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
+    select_ranked_or_reject(
+        account_id_hex,
+        records,
+        freshness,
+        checks,
+        None,
+        LogicalDeviceDeduplication::KeepDeviceSiblings,
+    )
+}
+
+fn select_ranked_or_reject(
+    account_id_hex: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+    mut checks: KeyPackageChecks<'_, '_>,
+    fence: Option<FencedLookup<'_>>,
+    dedup: LogicalDeviceDeduplication,
+) -> Result<KeyPackageSelection, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
+    let ranked = rank_key_packages(
+        account_id_hex,
+        records,
+        freshness,
+        &mut checks,
+        fence,
+        dedup,
+    )?;
     Ok(KeyPackageSelection {
         value: ranked
             .candidates
@@ -1087,6 +1153,7 @@ pub(crate) fn recover_package_targets(
         freshness,
         &mut KeyPackageChecks::Recovery(memo),
         fence,
+        LogicalDeviceDeduplication::OnePerDevice,
     )?;
     let targets = ranked
         .candidates
@@ -1110,6 +1177,7 @@ pub(crate) fn has_recovery_package(
         freshness,
         &mut KeyPackageChecks::Recovery(memo),
         fence,
+        LogicalDeviceDeduplication::OnePerDevice,
     )
     .is_ok_and(|ranked| !ranked.candidates.is_empty())
 }
@@ -1176,6 +1244,7 @@ fn rank_key_packages<'a>(
     freshness: DirectoryFreshness,
     checks: &mut KeyPackageChecks<'_, '_>,
     fence: Option<FencedLookup<'_>>,
+    dedup: LogicalDeviceDeduplication,
 ) -> Result<RankedSelection<'a>, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
     let SlotCandidates {
         mut candidates,
@@ -1212,26 +1281,29 @@ fn rank_key_packages<'a>(
         .any(|candidate| freshness.is_fresh_key_package(candidate.record.event.created_at));
     let mut logical_devices = BTreeSet::new();
     let mut signature_keys = BTreeSet::new();
-    let mut remaining = if has_fresh {
+    let device_cap = if has_fresh {
         MAX_KEY_PACKAGES_PER_ACCOUNT
     } else {
         1
     };
     candidates.retain(|candidate| {
-        if remaining == 0
-            || (has_fresh && !freshness.is_fresh_key_package(candidate.record.event.created_at))
-        {
+        if has_fresh && !freshness.is_fresh_key_package(candidate.record.event.created_at) {
             return false;
         }
         let checked = checks.get(candidate);
+        if signature_keys.contains(&checked.signature_key) {
+            return false;
+        }
         let device_key = logical_device_key(candidate, checked, &derived_to_primary);
-        if logical_devices.contains(&device_key) || signature_keys.contains(&checked.signature_key)
-        {
+        let seen_device = logical_devices.contains(&device_key);
+        if seen_device && dedup == LogicalDeviceDeduplication::OnePerDevice {
+            return false;
+        }
+        if !seen_device && logical_devices.len() >= device_cap {
             return false;
         }
         logical_devices.insert(device_key);
         signature_keys.insert(checked.signature_key.clone());
-        remaining -= 1;
         true
     });
     Ok(RankedSelection {
@@ -1351,7 +1423,7 @@ fn slot_candidates<'a>(
 #[derive(Clone, Debug)]
 pub struct AccountKeyPackageSlots {
     /// Each slot's newest publication that is fresh and valid by the
-    /// inviter's rules ([`select_key_packages_from_records`]), with its
+    /// inviter's rules, with its
     /// self-reported client name. Unlike an inviter's selection, every such
     /// slot is here: none is capped, or dropped for sharing a signature key
     /// with another.

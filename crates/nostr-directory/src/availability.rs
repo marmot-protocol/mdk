@@ -25,7 +25,7 @@ use super::observer::DirectoryObserver;
 use super::published_records::{
     KEY_PACKAGE_FRESHNESS, barrier_allows, cached_key_package_ciphersuite,
     derived_barriers_allow_slot, has_candidate_primary_barrier, key_package_queries,
-    key_package_read_page_full, replacement_allows, select_key_packages_from_records,
+    key_package_read_page_full, replacement_allows, select_availability_key_packages_from_records,
     watermark_allows,
 };
 use super::resources::{DirectoryAccount, DirectoryResources};
@@ -1028,25 +1028,16 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             return Ok(AvailabilityWrite::unknown(self.directory_freshness().now));
         }
 
-        let direct_selection = select_key_packages_from_records(
+        let direct_selection = select_availability_key_packages_from_records(
             account_id_hex,
             &outcome.records,
             self.directory_freshness(),
-            None,
         );
         let (selection, complete_negative) = if direct_selection
             .as_ref()
             .is_ok_and(|selection| !selection.value.is_empty())
         {
-            (
-                select_key_packages_from_records(
-                    account_id_hex,
-                    &outcome.records,
-                    self.directory_freshness(),
-                    None,
-                ),
-                false,
-            )
+            (direct_selection, false)
         } else {
             let mut recovered = self
                 .recover_key_package_records(KeyPackageRecoveryRequest {
@@ -1073,7 +1064,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.journal_key_package_records(account_id_hex, &recovered.records)
                 .await?;
             (
-                recovered.select_raw(account_id_hex, None),
+                recovered.select_availability_raw(account_id_hex),
                 used_safe_nip65 && !coverage_truncated && recovered.cache_evidence.is_some(),
             )
         };
