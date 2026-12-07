@@ -21,7 +21,7 @@ Unreleased entries wait as fragment files in `changelog.d/` until a release fold
 
 ### Security
 
-- Bumped bundled `sqlcipher-src` to `420.0.0` (SQLCipher `4.20.0` on SQLite `3.54.1`), resolving `RUSTSEC-2026-0502` (SQLite CVE-2026-119375) and retiring the earlier `libsqlite3-sys` `0.38.1` git patch.
+- Bumped bundled `sqlcipher-src` to `420.0.0` (SQLCipher `4.20.0` on SQLite `3.54.1`) in this workspace and its published release artifacts via the root `[patch.crates-io]` `libsqlite3-sys` `0.39.1` git patch (retiring the earlier `0.38.1` patch), resolving `RUSTSEC-2026-0502` (SQLite CVE-2026-119375) for workspace builds; downstream Rust Git-dependency consumers must mirror that patch in their root `Cargo.toml` (see `docs/integration/0.22.0.md`).
 
 ## 0.21.0 - 2026-12-04
 
