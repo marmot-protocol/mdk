@@ -1,498 +1,498 @@
 {
-  "base_version": "0.22.0",
-  "baseline_sha": "abf100f10bcea1a1766210cfd85b2af559478682",
-  "baseline_tag": "v0.21.0",
+  "base_version": "0.23.0",
+  "baseline_sha": "6ef5a3480b93e1f7ba7ab2f12b997b6ce535b91b",
+  "baseline_tag": "v0.22.0",
   "channel": "rc",
-  "date": "2026-12-06",
+  "date": "2026-12-07",
   "impact": "minor",
   "impact_report_path": "rc/impact_report.json",
   "impact_triggers": [
-    "UniFFI breaking ABI changes (1): changed UniFFI type `PublicEventPreviewFfi`",
-    "C ABI breaking changes (1): changed C type `MarmotPublicEventPreview`",
-    "SQLite storage migrations (7): migrations.rs, migrations.rs, 0115_recovery_replay_admission.rs, 0238_local_submission_media_receipt.rs, 0239_multi_suite_lifecycle_and_history_keys.rs",
+    "UniFFI breaking ABI changes (1): changed UniFFI type `AppGroupHydrationQuarantineReasonFfi`",
+    "C ABI breaking changes (1): changed C type `MarmotAppGroupHydrationQuarantineReason`",
+    "SQLite storage migrations (1): 0239_multi_suite_lifecycle_and_history_keys.rs",
     "Pending changelog.d fragment contains `### Breaking changes`",
-    "Commit trailer `Release-Impact: minor` (7): 6ce147325 (Isolate OpenMLS crypto provider boundary and add PQ KATs (#4027)), 6b33643be (cgka-engine: support joins from supplied ratchet trees (#4051)), 012d1020e (feat(identity,storage): per-scheme Identity, migration 0239, and 48B KeyPackageRef audit (#4059))"
+    "Commit trailer `Release-Impact: minor` (2): c72c0737b (fix(cgka-engine,marmot-app): wave 2 follow-ups cleanup (#4065, #4068) (#4074)), 364116819 (deps(cgka-engine): bump OpenMLS to d8f4c85cd4 (draft-08 PQ codepoints) (#4073))"
   ],
   "integration_notes_path": "rc/integration-notes.md",
   "schema": 2,
   "signature_delta_path": "rc/signature_delta.json",
-  "source_sha": "7feb6f697d18a75f5326026958ccba310ebb2f8d",
+  "source_sha": "fa4920b2e62d11bc9a0f214602d224510b6d8dd3",
   "tracks": {
     "marmotc": {
       "assets": [
         {
-          "name": "marmot-c-linux-x86_64-0.22.0-rc.1.zip",
-          "sha256": "ac41fa425f872dd909d3291f6e6922cbce013a3d49703ee78b9a61c61e3dada0",
-          "size": 236899960,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotc-v0.22.0-rc.1/marmot-c-linux-x86_64-0.22.0-rc.1.zip"
+          "name": "marmot-c-linux-x86_64-0.23.0-rc.1.zip",
+          "sha256": "0fa115aee7a472a950caeca3c01d13ce3a310196a291197f5c4039393b9cc73c",
+          "size": 236958897,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotc-v0.23.0-rc.1/marmot-c-linux-x86_64-0.23.0-rc.1.zip"
         },
         {
-          "name": "marmot-c-linux-x86_64-0.22.0-rc.1.zip.sha256",
-          "sha256": "ac84a7cdd106bb48e6b4562e0f5792ab67270d89af7066d8c01e5491da6f3e60",
+          "name": "marmot-c-linux-x86_64-0.23.0-rc.1.zip.sha256",
+          "sha256": "e85f71d8f02810538378e56b67ebfe69b4e2cedfebfbe952da36052ba971a101",
           "size": 104,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotc-v0.22.0-rc.1/marmot-c-linux-x86_64-0.22.0-rc.1.zip.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotc-v0.23.0-rc.1/marmot-c-linux-x86_64-0.23.0-rc.1.zip.sha256"
         }
       ],
-      "release_url": "https://github.com/marmot-protocol/mdk/releases/tag/marmotc-v0.22.0-rc.1",
-      "tag": "marmotc-v0.22.0-rc.1"
+      "release_url": "https://github.com/marmot-protocol/mdk/releases/tag/marmotc-v0.23.0-rc.1",
+      "tag": "marmotc-v0.23.0-rc.1"
     },
     "marmotkit": {
       "assets": [
         {
           "name": "API-REFERENCE.md",
-          "sha256": "596abc0e0299874f70b4f46ed4527f897dd7aff578305ee6c535afe84f8a7490",
+          "sha256": "9b48c255d0a73c453924793f03aa1a7e85d3930165b23c7fbc8faa3e8c77507b",
           "size": 359565,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/API-REFERENCE.md"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/API-REFERENCE.md"
         },
         {
-          "name": "MarmotKit-0.22.0-rc.1.swift",
-          "sha256": "19d1cb3f1792971c11e8fff61c1f492bce72f9e8d88996c70dc243789530e37b",
-          "size": 2672350,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/MarmotKit-0.22.0-rc.1.swift"
+          "name": "MarmotKit-0.23.0-rc.1.swift",
+          "sha256": "c1d8a0f356b54d7866f8db320ec915011f4edcf99beeadb815efc3ba55499495",
+          "size": 2672733,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/MarmotKit-0.23.0-rc.1.swift"
         },
         {
-          "name": "MarmotKitFFI-0.22.0-rc.1.xcframework.zip",
-          "sha256": "72e72e92dae39d1fdfd16b21b107d20f0eb5f1af8bbc1302a49dfeb84b839c19",
-          "size": 82094000,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/MarmotKitFFI-0.22.0-rc.1.xcframework.zip"
+          "name": "MarmotKitFFI-0.23.0-rc.1.xcframework.zip",
+          "sha256": "b5d5bbbf5ee1f47426f1a1cce38351fa6e18f454f091969b331be26b7d4e906f",
+          "size": 82088196,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/MarmotKitFFI-0.23.0-rc.1.xcframework.zip"
         },
         {
-          "name": "MarmotKitFFI-0.22.0-rc.1.xcframework.zip.sha256",
-          "sha256": "b614ea035d592c129d9d410ff913b2f7d4aa0a90eb3f5eea8cdd6e828d7a95ae",
+          "name": "MarmotKitFFI-0.23.0-rc.1.xcframework.zip.sha256",
+          "sha256": "e6b952bcf13c4f979603efe3cb110774e8d07e8140fea454b1644b1e3a5465c2",
           "size": 107,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/MarmotKitFFI-0.22.0-rc.1.xcframework.zip.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/MarmotKitFFI-0.23.0-rc.1.xcframework.zip.sha256"
         },
         {
-          "name": "MarmotKitFFI-0.22.0-rc.1.xcframework.zip.swiftpm-checksum",
-          "sha256": "1235237b5d57f3788f7c54b27b188050ad09b009db62888340f4489b2efb67e2",
+          "name": "MarmotKitFFI-0.23.0-rc.1.xcframework.zip.swiftpm-checksum",
+          "sha256": "ec78437002037dbbf8ade16fc5e71912000604a98270f652f78b31aa184dcd92",
           "size": 65,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/MarmotKitFFI-0.22.0-rc.1.xcframework.zip.swiftpm-checksum"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/MarmotKitFFI-0.23.0-rc.1.xcframework.zip.swiftpm-checksum"
         },
         {
-          "name": "MarmotKitFFI-macos-0.22.0-rc.1.xcframework.zip",
-          "sha256": "10b762e70df2693582140019cd188b06ba6ac1e153c6fb27e7d4aa0d8bc4622d",
-          "size": 41395883,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/MarmotKitFFI-macos-0.22.0-rc.1.xcframework.zip"
+          "name": "MarmotKitFFI-macos-0.23.0-rc.1.xcframework.zip",
+          "sha256": "d8cabfee1038c301cb154e4024f09de6e060617356d71f3e0e2bcbf3840b531c",
+          "size": 41394340,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/MarmotKitFFI-macos-0.23.0-rc.1.xcframework.zip"
         },
         {
-          "name": "MarmotKitFFI-macos-0.22.0-rc.1.xcframework.zip.sha256",
-          "sha256": "8f3ac205763160aeabae7ab913016b2888199a65887c542d6b29dc96ca06f93e",
+          "name": "MarmotKitFFI-macos-0.23.0-rc.1.xcframework.zip.sha256",
+          "sha256": "3376e940e2fa19e7ed3085f1d9e0da29f97455c1a872aa54149a8d706dcd992e",
           "size": 113,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/MarmotKitFFI-macos-0.22.0-rc.1.xcframework.zip.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/MarmotKitFFI-macos-0.23.0-rc.1.xcframework.zip.sha256"
         },
         {
-          "name": "MarmotKitFFI-macos-0.22.0-rc.1.xcframework.zip.swiftpm-checksum",
-          "sha256": "e42e95d779b2ea9782d0401036cc0e4be7d20abc3fe1be8816638b2f0c157a93",
+          "name": "MarmotKitFFI-macos-0.23.0-rc.1.xcframework.zip.swiftpm-checksum",
+          "sha256": "8d4e6bf133768922de7120c0e6b75d654a04a74d11a8e1c85d3791273b38bb11",
           "size": 65,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/MarmotKitFFI-macos-0.22.0-rc.1.xcframework.zip.swiftpm-checksum"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/MarmotKitFFI-macos-0.23.0-rc.1.xcframework.zip.swiftpm-checksum"
         },
         {
-          "name": "PrivacyInfo-ios-0.22.0-rc.1.xcprivacy",
+          "name": "PrivacyInfo-ios-0.23.0-rc.1.xcprivacy",
           "sha256": "3759ff2493741386342599b39673989a461f491ad1fb207a7133a2b0035140f7",
           "size": 5447,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/PrivacyInfo-ios-0.22.0-rc.1.xcprivacy"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/PrivacyInfo-ios-0.23.0-rc.1.xcprivacy"
         },
         {
-          "name": "PrivacyInfo-ios-0.22.0-rc.1.xcprivacy.sha256",
-          "sha256": "fd882aa608766f286d5d65ee131c08328f59deaffe01ecf4b9b1120c8f4d7b9c",
+          "name": "PrivacyInfo-ios-0.23.0-rc.1.xcprivacy.sha256",
+          "sha256": "2409f62f0035b274cfffa9bfe23bbdea0f792bafd1ae195662a828f5cf81048a",
           "size": 104,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/PrivacyInfo-ios-0.22.0-rc.1.xcprivacy.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/PrivacyInfo-ios-0.23.0-rc.1.xcprivacy.sha256"
         },
         {
-          "name": "PrivacyInfo-macos-0.22.0-rc.1.xcprivacy",
+          "name": "PrivacyInfo-macos-0.23.0-rc.1.xcprivacy",
           "sha256": "3759ff2493741386342599b39673989a461f491ad1fb207a7133a2b0035140f7",
           "size": 5447,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/PrivacyInfo-macos-0.22.0-rc.1.xcprivacy"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/PrivacyInfo-macos-0.23.0-rc.1.xcprivacy"
         },
         {
-          "name": "PrivacyInfo-macos-0.22.0-rc.1.xcprivacy.sha256",
-          "sha256": "9d9761528b099251e60c7768c576aacc79043d3f2a58d9fcffb4fefabbd5ebdf",
+          "name": "PrivacyInfo-macos-0.23.0-rc.1.xcprivacy.sha256",
+          "sha256": "7eeda8eb33cc0ea5e75703b97c43ae205cf8f3980969e9e1ce81c201aed3d3f6",
           "size": 106,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/PrivacyInfo-macos-0.22.0-rc.1.xcprivacy.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/PrivacyInfo-macos-0.23.0-rc.1.xcprivacy.sha256"
         },
         {
-          "name": "marmotkit-android-0.22.0-rc.1.zip",
-          "sha256": "2c5c7f44b37fc5f8d398bec6f7ca4074b5e73220e539f6d8d1170ae3a71a0e55",
-          "size": 115102106,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-android-0.22.0-rc.1.zip"
+          "name": "marmotkit-android-0.23.0-rc.1.zip",
+          "sha256": "0806a815a2dc54dede0caf72863909689b3be3c187d6b3c3547ca1a327ad7af0",
+          "size": 115108628,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-android-0.23.0-rc.1.zip"
         },
         {
-          "name": "marmotkit-android-0.22.0-rc.1.zip.sha256",
-          "sha256": "4e366586d0419af079cc04832220106d24a42a2e6178f016135043d69cc18775",
+          "name": "marmotkit-android-0.23.0-rc.1.zip.sha256",
+          "sha256": "f253f038992f1ae78d2541e7d1a5ac8d42162931ec7c8be3af0a1859ee93239c",
           "size": 100,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-android-0.22.0-rc.1.zip.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-android-0.23.0-rc.1.zip.sha256"
         },
         {
-          "name": "marmotkit-ios-0.22.0-rc.1.checksums.txt",
-          "sha256": "e9cddf64ba90ec41ada873a5b5503e617fc4f9c8ca3081d112d47b432abf68ae",
+          "name": "marmotkit-ios-0.23.0-rc.1.checksums.txt",
+          "sha256": "11e3760233c8a8b706d81fd5017763a9a20e130e355ba77faac9dfc2417fc990",
           "size": 662,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-ios-0.22.0-rc.1.checksums.txt"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-ios-0.23.0-rc.1.checksums.txt"
         },
         {
-          "name": "marmotkit-ios-0.22.0-rc.1.manifest.json",
-          "sha256": "1105c7960a13a8dfc35a8483c3b228d71d4eed5c3dfabe31e448b1975e993791",
+          "name": "marmotkit-ios-0.23.0-rc.1.manifest.json",
+          "sha256": "3d27957ce2f12259579b1d3849f553d34749c8bb41f2a1903f9f34df5ac4f116",
           "size": 1885,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-ios-0.22.0-rc.1.manifest.json"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-ios-0.23.0-rc.1.manifest.json"
         },
         {
-          "name": "marmotkit-ios-0.22.0-rc.1.zip",
-          "sha256": "f5bba6dc62e717784e1b03e747a21ac6a706cc32e6f0254f5cbbde02664d85e2",
-          "size": 82422534,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-ios-0.22.0-rc.1.zip"
+          "name": "marmotkit-ios-0.23.0-rc.1.zip",
+          "sha256": "8f04faf60ba8b1b44899e8ec6f634f0f1871366599f61184b9e3d6ee5939b5d2",
+          "size": 82416862,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-ios-0.23.0-rc.1.zip"
         },
         {
-          "name": "marmotkit-ios-0.22.0-rc.1.zip.sha256",
-          "sha256": "6e0ef4f553b0ec88823322e5984adf70b27001df15ae44227d248c1213433143",
+          "name": "marmotkit-ios-0.23.0-rc.1.zip.sha256",
+          "sha256": "bcb1d3c5b2cec61c6b29aba111245bf6e2edf70069bcfba4848cb55411db0e0a",
           "size": 96,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-ios-0.22.0-rc.1.zip.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-ios-0.23.0-rc.1.zip.sha256"
         },
         {
-          "name": "marmotkit-macos-0.22.0-rc.1.checksums.txt",
-          "sha256": "93a99e2b27769a3e2b131f9ab2395d2596779f3aeacd741f1165066ad13c8c66",
+          "name": "marmotkit-macos-0.23.0-rc.1.checksums.txt",
+          "sha256": "82d9b634a573692aaf1c99ed809f2e8626fba42dacac4d64c7d603738b262470",
           "size": 680,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-macos-0.22.0-rc.1.checksums.txt"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-macos-0.23.0-rc.1.checksums.txt"
         },
         {
-          "name": "marmotkit-macos-0.22.0-rc.1.manifest.json",
-          "sha256": "f79486f9fec3096df7bc68395749379fa902536ee7034d697d228c9e2ea12014",
+          "name": "marmotkit-macos-0.23.0-rc.1.manifest.json",
+          "sha256": "b6061d6081b9edcc9b96cd9f9542affa16063c8af39a773006c0a2f1cc02686c",
           "size": 1688,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-macos-0.22.0-rc.1.manifest.json"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-macos-0.23.0-rc.1.manifest.json"
         },
         {
-          "name": "marmotkit-macos-0.22.0-rc.1.zip",
-          "sha256": "2aca693a7199a2b57b8e081a5d9e016547cbf46fb749fd060d5f5e019372b869",
-          "size": 41724143,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-macos-0.22.0-rc.1.zip"
+          "name": "marmotkit-macos-0.23.0-rc.1.zip",
+          "sha256": "83078d170bd1fa42afc98f95868e94598af207fd453442049dfbc4486eede06c",
+          "size": 41722732,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-macos-0.23.0-rc.1.zip"
         },
         {
-          "name": "marmotkit-macos-0.22.0-rc.1.zip.sha256",
-          "sha256": "ea56bf13cf454969e8f050d1b11381ef6d4a40cd2bbbd40650863433bb7d7700",
+          "name": "marmotkit-macos-0.23.0-rc.1.zip.sha256",
+          "sha256": "371b3b243e77b06ad98ae4427ae6baefcf06994dccfe9206e728f754cc7e2b41",
           "size": 98,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.22.0-rc.1/marmotkit-macos-0.22.0-rc.1.zip.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.23.0-rc.1/marmotkit-macos-0.23.0-rc.1.zip.sha256"
         }
       ],
-      "release_url": "https://github.com/marmot-protocol/mdk/releases/tag/marmotkit-v0.22.0-rc.1",
-      "tag": "marmotkit-v0.22.0-rc.1"
+      "release_url": "https://github.com/marmot-protocol/mdk/releases/tag/marmotkit-v0.23.0-rc.1",
+      "tag": "marmotkit-v0.23.0-rc.1"
     },
     "wn-agent": {
       "assets": [
         {
-          "name": "hermes-marmot-plugin-0.22.0-rc.1.tar.gz",
-          "sha256": "e76206c2a494df9aa494135c0ddaf951499a10d23996222a62efcf728211c3fd",
-          "size": 109859,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/hermes-marmot-plugin-0.22.0-rc.1.tar.gz"
+          "name": "hermes-marmot-plugin-0.23.0-rc.1.tar.gz",
+          "sha256": "11a629444d9f018ca395507e55b134e916b0155343358f98b0dcf2b5cf0e5dae",
+          "size": 109860,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/hermes-marmot-plugin-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "hermes-marmot-plugin-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "b13e632839127fc7c61b70f0b3857217a4056072c2f7f6ccf8c7fb2564cc09b4",
+          "name": "hermes-marmot-plugin-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "4f11d2e1e6adf1a6bb49a7713e4002e1e8f682a5cd292e7fa22fd0f45b1728e5",
           "size": 106,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/hermes-marmot-plugin-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/hermes-marmot-plugin-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "openclaw-marmot-plugin-0.22.0-rc.1.tgz",
-          "sha256": "32e98802697a4e74a0c025fff899d464efc294d08ba466445c62bf1ecd9bb9c6",
-          "size": 163407,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/openclaw-marmot-plugin-0.22.0-rc.1.tgz"
+          "name": "openclaw-marmot-plugin-0.23.0-rc.1.tgz",
+          "sha256": "99d332b1158afd4d645bc3da22f1afa0f3097471bdd3d1de71d7aafcb91c2da9",
+          "size": 163404,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/openclaw-marmot-plugin-0.23.0-rc.1.tgz"
         },
         {
-          "name": "openclaw-marmot-plugin-0.22.0-rc.1.tgz.sha256",
-          "sha256": "b3593f08ffb94e708045887a23352f16162ebc00d26bb4fd1e455a7ba784b1bf",
+          "name": "openclaw-marmot-plugin-0.23.0-rc.1.tgz.sha256",
+          "sha256": "4e8688e85927837f0517a3a7d19b7d9ac88c02efb6949f361be3f391fadfa936",
           "size": 105,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/openclaw-marmot-plugin-0.22.0-rc.1.tgz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/openclaw-marmot-plugin-0.23.0-rc.1.tgz.sha256"
         },
         {
-          "name": "wn-agent-darwin-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "4a17f72baa43f2bc23811ed7d03e0bbb86a21a9f45eb1960106d085300111e77",
-          "size": 25184873,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-agent-darwin-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-agent-darwin-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "cf8b7ceca76311fc3b724e4b4401c091b7c35cc023efecfaf7a6052f47225d6c",
+          "size": 25191675,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-agent-darwin-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-agent-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "9f9e63808e392de1eb40fa92802375b06dad85073cd089be3e99ae30689d3300",
+          "name": "wn-agent-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "8eb3cf0fd29b313efd0ec387be4cbcab13d32bacd09b0f21fcff8a23273ca72f",
           "size": 109,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-agent-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-agent-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-agent-darwin-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "85035c49ffa173d728681807103bdaa925844d1442b43acf8d924410e3e995d7",
-          "size": 26793880,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-agent-darwin-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-agent-darwin-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "89e8fa255c6479fd212748c514853011072594898c2d8e44f8364b24391b5914",
+          "size": 26807184,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-agent-darwin-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-agent-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "dddefdef73197522b0af53a59c982f33955bebc21e7680c0bba42829c020675d",
+          "name": "wn-agent-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "e789f86d1858e6c6057c310a9485caefe0481f43d2559a61037d43bb71903a57",
           "size": 108,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-agent-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-agent-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-agent-linux-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "f37f0066f8fa807862fc6ebe012ac368c16af9052dce6d903bfd4cb5728c4535",
-          "size": 27606189,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-agent-linux-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-agent-linux-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "3956be2690e65139bf71dded51dd41ab315e5a65740d24a93cdbbfc80e4c161d",
+          "size": 27618473,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-agent-linux-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-agent-linux-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "525f8683a4da9ccc3aecfb59ef1caf705f75319b52523e5a91bf8debcb5246a5",
+          "name": "wn-agent-linux-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "393c89113cba37e44f09e94bb428d96f9e8e0c06d1ce5987a4b35c2d0e1293cd",
           "size": 108,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-agent-linux-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-agent-linux-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-agent-linux-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "eaa69e46f7cf752a10987338bd209e153bb6f1fef61eee346421d7513aa16c03",
-          "size": 28975636,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-agent-linux-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-agent-linux-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "43df1d559cceb02c5254cb48690097a530c4714cbcc26645d1e5b332ae6016cb",
+          "size": 28971213,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-agent-linux-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-agent-linux-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "9679c5ea758a360f58ff8f039aaea7da649c5ea69dc71431f1ab4b52dbad4136",
+          "name": "wn-agent-linux-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "ab07e0df8dd91e2f3a85709e72ff82a0877d9f5dd56c914318c7bffb4439b772",
           "size": 107,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-agent-linux-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-agent-linux-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-claude-darwin-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "ac9d3ca2a0851dcc0f4b9748a8cba4df7f86ee7a86e8e3cf1ddd65b1934bc5df",
-          "size": 1467990,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-claude-darwin-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-claude-darwin-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "2633f0ec8b0cd17559f19a8dc7f1b143816b851673fc0ded477a1316aea42941",
+          "size": 1467911,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-claude-darwin-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-claude-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "39061eae00e674fa27a182a95f157ce597d1234c9e565eff4618341d4ed89107",
+          "name": "wn-claude-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "668208ebddbcf54d50ee6520d2abf9c18640e938b7ba8e0be50ab03d1f42d953",
           "size": 110,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-claude-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-claude-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-claude-darwin-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "81daafe914f13cf724ac2f22aac8cf887c2bb5738fc9b58339d8140a40bbd554",
-          "size": 1562947,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-claude-darwin-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-claude-darwin-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "aed776fb0fe56639ec1d66ad6e91f0bb9da378d9d43661923afffecf04a62658",
+          "size": 1562866,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-claude-darwin-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-claude-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "f62a5f889860a6f87907ecd7763f94de17dc277192af9f6f395e0a86d06dade0",
+          "name": "wn-claude-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "f6f662c941d9df3a0644c61dbaa035208d7ac4578b58b309189c487dd53344df",
           "size": 109,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-claude-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-claude-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-claude-linux-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "67bbf4d0b37b502e52bed1388080c3bafb843fe7269f45041d8a567026052d4a",
-          "size": 2122535,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-claude-linux-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-claude-linux-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "405a82d1ef4e2a84afa66c09fd3af25565281122cdbf53892ed1416a822ce845",
+          "size": 2122470,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-claude-linux-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-claude-linux-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "d9b647701bee1403499659b76daca2ec8c010c8e5288de005defd50883a14e00",
+          "name": "wn-claude-linux-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "449a7ad29086e375be134c2c8309b8ed004cdeb914183a575d5ad0bc502ac019",
           "size": 109,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-claude-linux-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-claude-linux-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-claude-linux-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "2ef817183c30e4c525e84f61c199893f46306bdc4a8118291b5b978f23892758",
-          "size": 2299721,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-claude-linux-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-claude-linux-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "5331a7d7245fa0a2834cf1332d33d1c1d9ae15e2a6f7cf7a911f5558bda96fe4",
+          "size": 2299804,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-claude-linux-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-claude-linux-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "20578042609c79210b2725e42561ff4caaa280c54f83242858b31703fc16ec84",
+          "name": "wn-claude-linux-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "19b39de2d7bfb7f4818b0dc04c068f9c7cf173be4d896144e1f7202aecea6b9c",
           "size": 108,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-claude-linux-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-claude-linux-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-codex-darwin-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "df76567dd74c4a79a4b7bbc5c39bbd0df681212787580bb63a80ae27ab3cc2dc",
-          "size": 1488383,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-codex-darwin-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-codex-darwin-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "9d2c5299633e6aad8440aa3a77e6069dbcfa02448521163b4e2c0a478de4c8ca",
+          "size": 1488569,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-codex-darwin-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-codex-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "f6cb169ca5b22e5fc99e72b2ad72fb7275e2c0c27af73f4d8eee77668671873c",
+          "name": "wn-codex-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "b46b452471088976ce9b8c5ce9d7b0035639b48a05492a97657d7d540d22bf82",
           "size": 109,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-codex-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-codex-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-codex-darwin-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "fb38ad919328ba31f84a350f5ce0f52d9fa19c0351df4da3a820cdbd5a871737",
-          "size": 1582207,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-codex-darwin-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-codex-darwin-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "444c56a627f4deb278af1e1f4bc953d4e99dfb48fe743511850dd057cfcad05d",
+          "size": 1583369,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-codex-darwin-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-codex-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "3a69899bc6283d461ca8689d7c2fe08738930af333921fa7639e360ec6125d2c",
+          "name": "wn-codex-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "5a036d2fc0c3b55cc79433be12c3727e6869bc588d4bf37d22a93a726bf08aad",
           "size": 108,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-codex-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-codex-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-codex-linux-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "4f1540b99dbcfaf7caaba31b1c00d75c51796f0fff2bc54660cdd98ba29e5f21",
-          "size": 2140699,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-codex-linux-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-codex-linux-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "77ab5ed661c7cee7f46c2082bd9229ba465a29c81fb711765ea27f340ab5210f",
+          "size": 2142085,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-codex-linux-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-codex-linux-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "758b367dae3a854a758bd1afd279b691300fba52ba701db873d531e367dfee17",
+          "name": "wn-codex-linux-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "8e18c485dfb808958fb83183d4c38f4ffc09e080d0a1350bda913f7d365c03d2",
           "size": 108,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-codex-linux-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-codex-linux-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-codex-linux-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "0846a2426bee3e397acccccbcb44892218076cd5de6e7bc20f318be3e9aca50f",
-          "size": 2321767,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-codex-linux-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-codex-linux-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "b0387ee998a4f330bf7255906d81fca24f6a80601c187e22c3bb37c749d78838",
+          "size": 2320016,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-codex-linux-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-codex-linux-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "38c58e196fac23ee22b94727dcd6bc2ec952be9b60ff1acf80a143beedec462f",
+          "name": "wn-codex-linux-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "e407c5ad6dc79aebc245f24adf0fe5685c904274ba82a218fce8aa9ce2f592de",
           "size": 107,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-codex-linux-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-codex-linux-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-goose-darwin-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "83ca242c59417666d0c751c7c50bf544c0468bc23da018b0cb0c9540a31c98cc",
-          "size": 1469000,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-goose-darwin-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-goose-darwin-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "2f523801839158e8329c840d66d4eaa680ddc1a01de38b09f527be177dbb72d9",
+          "size": 1469149,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-goose-darwin-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-goose-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "0a27ebba7fa30d36057af97383506eddfb5755ef201d2bc2a308cc6acdf47412",
+          "name": "wn-goose-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "ce6118009ae8fffe19ded904790a0b49d7d75b84b29a2eb4920e829277e91801",
           "size": 109,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-goose-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-goose-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-goose-darwin-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "4304eb1fea0902c0fbf5e563d1b4af304a7a16bcdd2177ecd7b48305706cd456",
-          "size": 1563933,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-goose-darwin-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-goose-darwin-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "1b3895ccbb1ef7f1dea7c8438770dde4d720ab75784db6e69cba4b4a699e85c2",
+          "size": 1564016,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-goose-darwin-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-goose-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "6cdc2ec795231091b55c12521ac24db80db6b3a42a08ddc405bcf3906c0c77c5",
+          "name": "wn-goose-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "f5d9dc767ed1b55cb37833cc818f8084c13683fa1183c31274d7e7b12e3c5023",
           "size": 108,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-goose-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-goose-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-goose-linux-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "df51b736a78241c097066452a73493e58dfe2c018af6c54bb562e9ebbd4dab2b",
-          "size": 2124436,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-goose-linux-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-goose-linux-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "599ee5a9cb5b9f263fc7ccdf760e5434dff2699e90d6c7055965ab8b0115c520",
+          "size": 2124660,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-goose-linux-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-goose-linux-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "2523a1c531c65cc6a09f85175dcf307cd834332887183c70e59af7bf08d4e89a",
+          "name": "wn-goose-linux-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "2acb7ea5c41b76ad1f9fee58ba44e9780fd79197acc46a657a7358f86e04a0f9",
           "size": 108,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-goose-linux-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-goose-linux-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-goose-linux-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "54710b8abb9ff1936e0777f11596ddaa05464d902a986b05d64eeaa6c4dd1ff9",
-          "size": 2300367,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-goose-linux-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-goose-linux-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "2a1780244f48d0959319ab36abf3f5d1de1818b50f1b48a1d6a38ae6fe7aa74d",
+          "size": 2300322,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-goose-linux-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-goose-linux-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "c8029f92f5184c6d4c64f961c704332663ef95a3812c07acdb2a132c1f034d2d",
+          "name": "wn-goose-linux-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "eca21566ac4376ffe2607611f6200fb77f84a2f396c987c541296091f24f478a",
           "size": 107,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-goose-linux-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-goose-linux-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-opencode-darwin-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "e53cad93bd2f6e6dac052a6255e42d3f704e3bcccdf80f186760b51961fe4de3",
-          "size": 1477279,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-opencode-darwin-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-opencode-darwin-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "862b93b0c72f8a020ed0ab759cda72344a418e76746573bec40369ebb6ce2b3a",
+          "size": 1478402,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-opencode-darwin-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-opencode-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "dcaa3a601abc2a4eb58d8c140838de3c96d5a2b147ea56f635f3393fb50a71be",
+          "name": "wn-opencode-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "ea083b210456d5593c1f2a8540158326e485367835dbfa56164cc3c13aa4533b",
           "size": 112,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-opencode-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-opencode-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-opencode-darwin-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "a8d6309c9a6f0a23ff639036ff0a5129994817bb9b09248232f826d8e05e1137",
-          "size": 1570857,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-opencode-darwin-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-opencode-darwin-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "3027690a226fe0087415e1774587ed4b82302513c8f1325d754f2bc17f56d3e7",
+          "size": 1570826,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-opencode-darwin-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-opencode-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "d226d6d569cd81c564956db5589901d9c00edb938381ea5684f2c153f2d56528",
+          "name": "wn-opencode-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "0081f622a171bf45dc404f5801d6413a08defcce45448d129cc71c466523d4fc",
           "size": 111,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-opencode-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-opencode-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-opencode-linux-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "ff022d2c12a7b3576bc71f28d404ab7636bb8b4c008d2937e3a179466617ed82",
-          "size": 2131628,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-opencode-linux-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-opencode-linux-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "83a6bffc22ca2f29ae0597cb65791e99eed0a56a6977ca9ea5a23a7af49b3649",
+          "size": 2131841,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-opencode-linux-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-opencode-linux-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "c0fbc230081682d17d25f24ba9438f063a771efcbc4b4e9bd1fa7ceb93768e4f",
+          "name": "wn-opencode-linux-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "19238bb213c7d546d1c5763270dab5d3cf2873424d9e81cf686628f8e1ba1e82",
           "size": 111,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-opencode-linux-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-opencode-linux-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-opencode-linux-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "e5f8995b63c5278de671c2fd21def09b63cebcec37c3f224fdadac7d15b1ee72",
-          "size": 2308168,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-opencode-linux-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-opencode-linux-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "a89c8222c80328b7622fb01b2eccada0e43a3dfcd6179db0c6135778274dc5f9",
+          "size": 2305935,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-opencode-linux-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-opencode-linux-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "16188996f5f8b0f96fefa582d0157953d090334f109d5da12dda9be8ac8c30c2",
+          "name": "wn-opencode-linux-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "b3eed3c4c712822bbaccb0b08895357ee52985e886224b68d8d5e17704796221",
           "size": 110,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-opencode-linux-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-opencode-linux-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-pi-darwin-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "fc0af69938009b42b5ea93b7e22826bdd64f9d35e16b42465518d089a2d446ce",
-          "size": 1465303,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-pi-darwin-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-pi-darwin-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "2a35849ce402a604e46168d2f9cf2216464155401aad88fe16c3a67e0f7be644",
+          "size": 1465458,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-pi-darwin-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-pi-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "13f0b5119cc8b8c0afd0847e97179d5fb30d3d55925ad39898cb2904f8133d8b",
+          "name": "wn-pi-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "7e5875610bafdb6ee91d002996cea3777c8cbc341b52c719db28ef5d70c87b0d",
           "size": 106,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-pi-darwin-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-pi-darwin-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-pi-darwin-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "b386d40dbca34ce40fb7a0bb2293d4c7bba17ee829bf955ccf986d629c29ac76",
-          "size": 1557910,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-pi-darwin-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-pi-darwin-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "65545a9dfec89879878984256201da3bf03df22eb7bdc66304158c0843c30ae4",
+          "size": 1557865,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-pi-darwin-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-pi-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "0756ea6bd12726c5d14b4e1af24ff1e067b3d976ee2fed8c4b957957774cc428",
+          "name": "wn-pi-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "6d4273e8bda318a029e973b04c815f65bbbec588cb1c0a617f4e44987a6b9af0",
           "size": 105,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-pi-darwin-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-pi-darwin-x86_64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-pi-linux-aarch64-0.22.0-rc.1.tar.gz",
-          "sha256": "612a5e8c16c4f264c7a7917c8055721aaf62d142c7e4a537626a65da5cfcd3b0",
-          "size": 2118058,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-pi-linux-aarch64-0.22.0-rc.1.tar.gz"
+          "name": "wn-pi-linux-aarch64-0.23.0-rc.1.tar.gz",
+          "sha256": "78232bd2d9767f0f4f5b6540afa7ac8cf5c6363eecb5e9f130639d41c96ae283",
+          "size": 2118444,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-pi-linux-aarch64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-pi-linux-aarch64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "4b71296d111a860ef0d19582b0628c6581b52a38195adbec8ee219e09ae155b4",
+          "name": "wn-pi-linux-aarch64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "ba72548f7a91a0624ccec91e164fce1657704da94b109d50e373ac3916263659",
           "size": 105,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-pi-linux-aarch64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-pi-linux-aarch64-0.23.0-rc.1.tar.gz.sha256"
         },
         {
-          "name": "wn-pi-linux-x86_64-0.22.0-rc.1.tar.gz",
-          "sha256": "e26b08cbe9503f00b6cc14abd9d96053b44101399451aacc1b9b9ddb0310263e",
-          "size": 2296072,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-pi-linux-x86_64-0.22.0-rc.1.tar.gz"
+          "name": "wn-pi-linux-x86_64-0.23.0-rc.1.tar.gz",
+          "sha256": "17ef6729d4af05ebc9e30dede503ee16456c3cc583a85bca88b1171e685863e0",
+          "size": 2294230,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-pi-linux-x86_64-0.23.0-rc.1.tar.gz"
         },
         {
-          "name": "wn-pi-linux-x86_64-0.22.0-rc.1.tar.gz.sha256",
-          "sha256": "f1ac4548a049b0a39434d475ae5709dbf359c211103ac9fe66f6c36c42890b65",
+          "name": "wn-pi-linux-x86_64-0.23.0-rc.1.tar.gz.sha256",
+          "sha256": "51225593b2fbd59e40487fe6ba35b75e67812756a645b9839c10eb3bf7940dc0",
           "size": 104,
-          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.22.0-rc.1/wn-pi-linux-x86_64-0.22.0-rc.1.tar.gz.sha256"
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0-rc.1/wn-pi-linux-x86_64-0.23.0-rc.1.tar.gz.sha256"
         }
       ],
-      "release_url": "https://github.com/marmot-protocol/mdk/releases/tag/wn-agent-v0.22.0-rc.1",
-      "tag": "wn-agent-v0.22.0-rc.1"
+      "release_url": "https://github.com/marmot-protocol/mdk/releases/tag/wn-agent-v0.23.0-rc.1",
+      "tag": "wn-agent-v0.23.0-rc.1"
     }
   },
-  "version": "0.22.0-rc.1",
-  "workflow_run": "https://github.com/marmot-protocol/mdk/actions/runs/47658143872"
+  "version": "0.23.0-rc.1",
+  "workflow_run": "https://github.com/marmot-protocol/mdk/actions/runs/47776694485"
 }
