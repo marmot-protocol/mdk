@@ -3552,29 +3552,45 @@ async fn pending_spill_wakeup_wins_over_a_ready_live_queue() {
     ));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spill_hand_off_bounds_deliveries_with_empty_payloads() {
-    let release = Arc::new(AtomicBool::new(false));
-    let gate = release.clone();
+async fn fill_blocked_spill_handoff(payload_len: usize) -> usize {
+    struct ReleaseGate(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+
+    let relay = Arc::new(RecordingRelayClient::default());
+    let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_store = entered.clone();
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let _release_on_drop = ReleaseGate(gate.clone());
+    let gate_store = gate.clone();
     let store: AccountDeliverySpillStore = Arc::new(move |deliveries| {
-        while !gate.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
+        entered_store.notify_one();
+        let (lock, cvar) = &*gate_store;
+        let mut open = lock.lock().unwrap();
+        while !*open {
+            open = cvar.wait(open).unwrap();
         }
         Ok(vec![DeliverySpillDisposition::Stored; deliveries.len()])
     });
     let spill = delivery_spill::AccountDeliverySpill::new(
         store,
         MemberId::new(vec![0xA1; 32]),
-        std::sync::Weak::new(),
+        Arc::downgrade(&relay_plane.inner.transport),
         Arc::new(AccountDeliveryOverflowState::default()),
         None,
     );
-    let empty = |index: u32| TransportDelivery {
+    let make_delivery = |index: u32| TransportDelivery {
         account_id: MemberId::new(vec![0xA1; 32]),
         group_id_hint: None,
         message: TransportMessage {
             id: MessageId::new(index.to_be_bytes().to_vec()),
-            payload: Vec::new(),
+            payload: vec![0xAB; payload_len],
             timestamp: Timestamp(1),
             causal_deps: Vec::new(),
             source: TransportSource(NOSTR_SOURCE.to_owned()),
@@ -3591,20 +3607,53 @@ async fn spill_hand_off_bounds_deliveries_with_empty_payloads() {
             wire: None,
         },
     };
-    // The writer takes its first batch and blocks; the hand-off then fills.
-    let mut accepted = 0_u32;
-    while spill.offer(empty(accepted)) {
-        accepted += 1;
+    // Offer one delivery and wait until the writer pulls it into the blocked
+    // store call, leaving the handoff queue empty with `writing == true`.
+    let notified = entered.notified();
+    assert!(
+        spill.offer(make_delivery(0)),
+        "first offer must start the spill writer"
+    );
+    notified.await;
+
+    let mut queued = 0_usize;
+    while spill.offer(make_delivery(u32::try_from(queued + 1).unwrap())) {
+        queued += 1;
         assert!(
-            accepted < 10_000,
-            "the hand-off must refuse at a finite count"
+            queued <= delivery_spill::SPILL_HANDOFF_MAX_DELIVERIES + 1,
+            "the hand-off must refuse at a finite bound"
         );
     }
-    assert!(
-        accepted <= 4_096 + 128,
-        "accepted {accepted} empty deliveries"
+
+    drop(_release_on_drop);
+    relay_plane.shutdown().await;
+    queued
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spill_hand_off_bounds_deliveries_with_empty_payloads() {
+    let queued = fill_blocked_spill_handoff(0).await;
+    assert_eq!(
+        queued,
+        delivery_spill::SPILL_HANDOFF_MAX_DELIVERIES,
+        "empty payloads must fill to the exact delivery count cap"
     );
-    release.store(true, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spill_hand_off_bounds_deliveries_by_byte_cap_including_overhead() {
+    // 1 KiB payload + 512 B per-delivery overhead = 1,536 B each, so the 4 MiB
+    // byte cap binds at 2,730 deliveries (below the 4,096 count cap). Dropping
+    // the overhead would instead allow 4,096 deliveries.
+    let payload_len = 1_024;
+    let per_delivery = payload_len + delivery_spill::SPILL_DELIVERY_OVERHEAD_BYTES;
+    let expected = delivery_spill::SPILL_HANDOFF_MAX_BYTES / per_delivery;
+    assert!(expected < delivery_spill::SPILL_HANDOFF_MAX_DELIVERIES);
+    let queued = fill_blocked_spill_handoff(payload_len).await;
+    assert_eq!(
+        queued, expected,
+        "byte cap must account for payload plus per-delivery overhead"
+    );
 }
 
 /// The cursor the account opened with, and the plane's rebuild lookback, in

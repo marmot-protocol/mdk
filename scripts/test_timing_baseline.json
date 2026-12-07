@@ -477,7 +477,7 @@
       "sleep": 1
     },
     "crates/transport-nostr/src/tests.rs": {
-      "sleep": 24,
+      "sleep": 23,
       "short_timeout": 32
     },
     "experiments/relay-backend-probe/src/acquisition.rs": {
