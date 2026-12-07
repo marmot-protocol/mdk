@@ -460,6 +460,55 @@ pub(crate) enum ConvergenceScheduleState {
     PendingOutbound { retry_after_ms: Option<u64> },
 }
 
+/// Result of one scheduled convergence pass for the account worker.
+#[derive(Default)]
+pub(crate) struct ScheduledConvergencePassOutcome {
+    pub(crate) summary: SyncSummary,
+    /// Whether the pass produced any MLS, transport, or lifecycle effects
+    /// beyond continuation re-scheduling (`pending_convergence`).
+    pub(crate) had_observable_effects: bool,
+    /// Whether the pass either produced observable effects or explicitly
+    /// requested a continuation slice via `pending_convergence`.
+    pub(crate) made_progress: bool,
+}
+
+/// Whether `effects` carries any observable state, transport, or lifecycle
+/// activity beyond timing metrics and continuation re-scheduling
+/// (`pending_convergence`).
+pub(crate) fn effects_have_observable_work(effects: &marmot_session::AccountDeviceEffects) -> bool {
+    let marmot_session::AccountDeviceEffects {
+        local_accept_duration: _,
+        publish_duration: _,
+        events,
+        queued,
+        pending_convergence: _,
+        reports,
+        fanout,
+        failures,
+        unresolved_publishes,
+        unresolved_app_messages,
+        failed_app_messages,
+        published_app_messages,
+        welcome_failures,
+        superseded_intents,
+        pending,
+        maintenance_disposition,
+    } = effects;
+    !events.is_empty()
+        || !queued.is_empty()
+        || !reports.is_empty()
+        || !fanout.is_empty()
+        || !failures.is_empty()
+        || !unresolved_publishes.is_empty()
+        || !unresolved_app_messages.is_empty()
+        || !failed_app_messages.is_empty()
+        || !published_app_messages.is_empty()
+        || !welcome_failures.is_empty()
+        || !superseded_intents.is_empty()
+        || !pending.is_empty()
+        || *maintenance_disposition != cgka_traits::SendMaintenanceDisposition::Ready
+}
+
 pub(super) enum SyncCheckpointError {
     BeforePersistence(AppError),
     AfterPersistence(AppError),
@@ -4650,14 +4699,34 @@ impl AppClient {
 
     /// Preserve publication finalization while allowing the owner to interrupt
     /// already-confirmed secondary retry waits for durable foreground work.
+    #[cfg(test)]
     pub(crate) async fn advance_convergence_with_projection_progress_and_yield(
         &mut self,
         group_id: &cgka_traits::GroupId,
         on_update: Option<std::sync::Arc<dyn Fn(crate::AppProjectionUpdate) + Send + Sync>>,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<SyncSummary, AppError> {
+        self.advance_convergence_pass_with_projection_progress_and_yield(
+            group_id,
+            on_update,
+            yield_requested,
+        )
+        .await
+        .map(|outcome| outcome.summary)
+    }
+
+    /// Same as [`Self::advance_convergence_with_projection_progress_and_yield`],
+    /// also reporting whether the convergence pass produced observable effects
+    /// or continuation progress so the account worker can skip no-op post-tick
+    /// scans and back off repeated zero-progress `Ready` wakes (mdk#4079).
+    pub(crate) async fn advance_convergence_pass_with_projection_progress_and_yield(
+        &mut self,
+        group_id: &cgka_traits::GroupId,
+        on_update: Option<std::sync::Arc<dyn Fn(crate::AppProjectionUpdate) + Send + Sync>>,
+        yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<ScheduledConvergencePassOutcome, AppError> {
         if self.is_group_forgotten(group_id)? {
-            return Ok(SyncSummary::default());
+            return Ok(ScheduledConvergencePassOutcome::default());
         }
         self.conversation_captures
             .retain(|capture| capture.strong_count() > 0);
@@ -4744,11 +4813,17 @@ impl AppClient {
             .await;
         drop(retain_progress);
         let effects = effects?;
+        let had_observable_effects = effects_have_observable_work(&effects);
+        let made_progress = had_observable_effects || !effects.pending_convergence.is_empty();
         let mut summary = self
             .finish_scheduled_convergence_effects(group_id, &effects)
             .await?;
         self.drain_epoch_stall_escalations(&mut summary);
-        Ok(summary)
+        Ok(ScheduledConvergencePassOutcome {
+            summary,
+            had_observable_effects,
+            made_progress,
+        })
     }
 
     /// Preserve committed convergence effects before best-effort invite recovery.
@@ -4760,7 +4835,9 @@ impl AppClient {
         let result = self
             .observe_scheduled_convergence_effects(group_id, effects)
             .await;
-        self.recover_superseded_invites_best_effort().await;
+        if effects_have_observable_work(effects) {
+            self.recover_superseded_invites_best_effort().await;
+        }
         result?;
         let mut summary = self.take_pending_applied_sync_summary();
         self.drain_epoch_stall_escalations(&mut summary);
@@ -10252,6 +10329,107 @@ mod stale_projection_tests {
         assert_eq!(
             client.state.groups.get(&group).unwrap().profile.name,
             "current"
+        );
+    }
+
+    /// Regression test for mdk#4079: scheduled convergence ticks with no
+    /// observable effects (including yielded continuation slices) must skip
+    /// best-effort invite recovery scans, while effectful passes still run them.
+    #[tokio::test]
+    async fn noop_scheduled_convergence_skips_invite_recovery_scan() {
+        use cgka_traits::OutboundIntentStorage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = marmot_account::AccountHome::open(dir.path());
+        home.create_account("alice").unwrap();
+        home.create_account("bob").unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://noop-convergence.example");
+        let mut bob = app.client("bob").await.unwrap();
+        let key_package = bob.runtime.prepare_fresh_key_package(vec![]).await.unwrap();
+        drop(bob);
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group("noop-skip-invite-recovery", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("group created");
+
+        let commit_id = cgka_traits::MessageId::new(vec![0xd4; 32]);
+        app.account_storage("alice")
+            .unwrap()
+            .put_own_commit_intent(&cgka_traits::storage::OwnCommitIntent {
+                commit_id: commit_id.clone(),
+                group_id: group.clone(),
+                source_epoch: cgka_traits::EpochId(0),
+                intent: cgka_traits::engine::SendIntent::Invite {
+                    group_id: group.clone(),
+                    key_packages: vec![key_package],
+                    initial_admins: vec![],
+                },
+                baseline: cgka_traits::storage::OwnCommitBaseline::None,
+                reinvite: Some(cgka_traits::storage::ReinviteRetry::default()),
+                reissue_attempts: 0,
+                created_at_ms: 0,
+            })
+            .unwrap();
+
+        let lookup_attempts = || {
+            app.account_storage("alice")
+                .unwrap()
+                .list_own_commit_intents(Some(&group))
+                .unwrap()
+                .into_iter()
+                .find(|record| record.commit_id == commit_id)
+                .and_then(|record| record.reinvite)
+                .map(|retry| retry.lookup_attempts)
+                .unwrap()
+        };
+
+        let empty = marmot_session::AccountDeviceEffects::default();
+        assert!(!super::effects_have_observable_work(&empty));
+        client
+            .finish_scheduled_convergence_effects(&group, &empty)
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup_attempts(),
+            0,
+            "empty convergence tick must skip invite recovery scan"
+        );
+
+        let yielded_only = marmot_session::AccountDeviceEffects {
+            pending_convergence: vec![group.clone()],
+            ..Default::default()
+        };
+        assert!(!super::effects_have_observable_work(&yielded_only));
+        client
+            .finish_scheduled_convergence_effects(&group, &yielded_only)
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup_attempts(),
+            0,
+            "continuation-only convergence slice must skip invite recovery scan"
+        );
+
+        let effectful = marmot_session::AccountDeviceEffects {
+            events: vec![GroupEvent::EpochChanged {
+                group_id: group.clone(),
+                from: cgka_traits::EpochId(0),
+                to: cgka_traits::EpochId(1),
+            }],
+            ..Default::default()
+        };
+        assert!(super::effects_have_observable_work(&effectful));
+        client
+            .finish_scheduled_convergence_effects(&group, &effectful)
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup_attempts(),
+            1,
+            "effectful convergence pass must still run invite recovery"
         );
     }
 }

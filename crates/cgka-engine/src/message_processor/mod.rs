@@ -2815,7 +2815,6 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             None
         };
-        let current_epoch = self.epoch_manager.epoch(group_id).unwrap_or_default();
         let due = if let Some(context) = cached_context.as_ref() {
             deferred
                 .iter()
@@ -2824,11 +2823,9 @@ impl<S: StorageProvider> Engine<S> {
                         let expired = lifecycle.clock_instance_id
                             == self.convergence_clock_instance_id
                             && now.monotonic_ms >= lifecycle.residence_deadline_monotonic_ms;
-                        let context_changed = record.epoch != current_epoch
-                            || lifecycle
-                                .last_context_fingerprint
-                                .is_some_and(|fp| fp != context.full);
-                        expired && !context_changed
+                        let already_tried_current_context =
+                            lifecycle.last_context_fingerprint == Some(context.full);
+                        expired && already_tried_current_context
                     })
                 })
                 .take(row_limit)

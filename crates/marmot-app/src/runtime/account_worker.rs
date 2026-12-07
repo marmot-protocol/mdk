@@ -2950,7 +2950,7 @@ async fn run_app_runtime_account_worker(
                                 let on_publication = Arc::new(move |update| {
                                     progress_sink.publish(update);
                                 });
-                                let result = client.advance_convergence_with_projection_progress_and_yield(
+                                let result = client.advance_convergence_pass_with_projection_progress_and_yield(
                                     &group_id, Some(on_publication), secondary_retry_yield,
                                 ).await;
                                 record_runtime_publication(
@@ -2960,7 +2960,17 @@ async fn run_app_runtime_account_worker(
                                     progress.take_publication(),
                                 );
                                 match result {
-                                    Ok(summary) => {
+                                    Ok(outcome) => {
+                                        let summary = outcome.summary;
+                                        let summary_has_activity =
+                                            sync_summary_has_activity(&summary);
+                                        let pass_progress = if outcome.made_progress
+                                            || summary_has_activity
+                                        {
+                                            ConvergencePassProgress::Progressed
+                                        } else {
+                                            ConvergencePassProgress::NoOp
+                                        };
                                         publish_app_runtime_summary_with_v5(&mut client, &events, &account_id_hex, &account_label, &summary);
                                         // A pass that superseded one of this
                                         // device's own commits reports it
@@ -2977,7 +2987,11 @@ async fn run_app_runtime_account_worker(
                                         );
                                         match client.convergence_schedule_state(&group_id) {
                                             Ok(state) => scheduled_convergence
-                                                .schedule_after_pass(&group_id, state),
+                                                .schedule_after_pass_outcome(
+                                                    &group_id,
+                                                    state,
+                                                    pass_progress,
+                                                ),
                                             Err(err) => {
                                                 scheduled_convergence
                                                     .schedule_retry_groups([group_id.clone()]);
@@ -2998,15 +3012,20 @@ async fn run_app_runtime_account_worker(
                                             &mut client,
                                         );
                                         let audit_tracker_update = sync_summary_triggers_audit_tracker_update(&summary);
-                                        let _ = refresh_recovery_at_seam(
-                                            &mut client,
-                                            EpochBackfillReportContext {
-                                                events: &events,
-                                                account_id_hex: &account_id_hex,
-                                                account_label: &account_label,
-                                                shared: &shared,
-                                            },
-                                        ).await;
+                                        if outcome.had_observable_effects
+                                            || summary_has_activity
+                                            || client.history_recovery.has_buffered_epoch_gap_arms()
+                                        {
+                                            let _ = refresh_recovery_at_seam(
+                                                &mut client,
+                                                EpochBackfillReportContext {
+                                                    events: &events,
+                                                    account_id_hex: &account_id_hex,
+                                                    account_label: &account_label,
+                                                    shared: &shared,
+                                                },
+                                            ).await;
+                                        }
                                         if audit_tracker_update {
                                             shared.schedule_audit_log_tracker_update("scheduled_convergence");
                                         }
@@ -9854,6 +9873,16 @@ const CONVERGENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 /// After this many unsettled re-arms, fall back to error-style backoff so a
 /// never-settling input cannot keep the worker waking every ~1.1s indefinitely.
 const CONVERGENCE_UNSETTLED_MAX_REARMS: u32 = 10;
+/// After this many consecutive zero-progress `Ready` passes, fall back to
+/// error-style backoff so a scheduling/engine predicate mismatch cannot spin
+/// the worker every 10ms indefinitely (mdk#4079).
+const CONVERGENCE_READY_NOOP_MAX_REARMS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConvergencePassProgress {
+    Progressed,
+    NoOp,
+}
 
 /// Why each housekeeping run started, per account, for the idle test's
 /// failure message: the trigger, and the held and real times since the
@@ -9896,6 +9925,7 @@ struct ScheduledConvergence {
     deadlines: HashMap<GroupId, TokioInstant>,
     retry_attempts: HashMap<GroupId, u32>,
     unsettled_rearm_attempts: HashMap<GroupId, u32>,
+    ready_noop_attempts: HashMap<GroupId, u32>,
     timer: Pin<Box<Sleep>>,
 }
 
@@ -9912,6 +9942,7 @@ impl ScheduledConvergence {
             deadlines: HashMap::new(),
             retry_attempts: HashMap::new(),
             unsettled_rearm_attempts: HashMap::new(),
+            ready_noop_attempts: HashMap::new(),
             timer: Box::pin(sleep(IDLE_CONVERGENCE_TIMER_DELAY)),
         }
     }
@@ -9923,11 +9954,21 @@ impl ScheduledConvergence {
     /// with no pass able to open — counts toward the re-arm cap and its
     /// eventual error-style backoff.
     fn schedule_after_pass(&mut self, group_id: &GroupId, state: ConvergenceScheduleState) {
+        self.schedule_after_pass_outcome(group_id, state, ConvergencePassProgress::Progressed);
+    }
+
+    fn schedule_after_pass_outcome(
+        &mut self,
+        group_id: &GroupId,
+        state: ConvergenceScheduleState,
+        progress: ConvergencePassProgress,
+    ) {
         match state {
             ConvergenceScheduleState::Idle => self.note_success(group_id),
             ConvergenceScheduleState::Collecting { remaining_ms } => {
                 self.retry_attempts.remove(group_id);
                 self.unsettled_rearm_attempts.remove(group_id);
+                self.ready_noop_attempts.remove(group_id);
                 let delay = Duration::from_millis(
                     remaining_ms.saturating_add(CONVERGENCE_SETTLEMENT_SCHEDULE_MARGIN_MS),
                 )
@@ -9936,16 +9977,52 @@ impl ScheduledConvergence {
                 self.reset_timer_to_earliest();
             }
             ConvergenceScheduleState::Ready => {
-                self.retry_attempts.remove(group_id);
                 self.unsettled_rearm_attempts.remove(group_id);
-                self.arm_no_later(
-                    group_id.clone(),
-                    TokioInstant::now()
-                        + MIN_CONVERGENCE_SETTLEMENT_DELAY.saturating_add(self.test_delay),
-                );
+                match progress {
+                    ConvergencePassProgress::Progressed => {
+                        self.retry_attempts.remove(group_id);
+                        self.ready_noop_attempts.remove(group_id);
+                        self.arm_no_later(
+                            group_id.clone(),
+                            TokioInstant::now()
+                                + MIN_CONVERGENCE_SETTLEMENT_DELAY.saturating_add(self.test_delay),
+                        );
+                    }
+                    ConvergencePassProgress::NoOp => {
+                        let attempts = self
+                            .ready_noop_attempts
+                            .entry(group_id.clone())
+                            .or_insert(0);
+                        *attempts = attempts.saturating_add(1);
+                        if *attempts > CONVERGENCE_READY_NOOP_MAX_REARMS {
+                            let retry_attempts =
+                                self.retry_attempts.entry(group_id.clone()).or_insert(0);
+                            *retry_attempts = retry_attempts.saturating_add(1);
+                            let group_delay = retry_delay_for_attempt(*retry_attempts);
+                            tracing::warn!(
+                                target: "marmot_app::runtime::account_worker",
+                                method = "schedule_after_pass_outcome",
+                                noop_attempts = *attempts,
+                                retry_attempts = *retry_attempts,
+                                backoff_ms = group_delay.as_millis() as u64,
+                                "scheduled convergence remained Ready after consecutive no-op passes; backing off"
+                            );
+                            self.arm_no_later(group_id.clone(), TokioInstant::now() + group_delay);
+                        } else {
+                            self.retry_attempts.remove(group_id);
+                            self.arm_no_later(
+                                group_id.clone(),
+                                TokioInstant::now()
+                                    + MIN_CONVERGENCE_SETTLEMENT_DELAY
+                                        .saturating_add(self.test_delay),
+                            );
+                        }
+                    }
+                }
                 self.reset_timer_to_earliest();
             }
             ConvergenceScheduleState::PendingUnopenable => {
+                self.ready_noop_attempts.remove(group_id);
                 self.schedule_unsettled_groups([group_id.clone()]);
             }
             ConvergenceScheduleState::PendingOutbound { retry_after_ms } => {
@@ -9957,6 +10034,7 @@ impl ScheduledConvergence {
                 // unopenable streak genuinely ended.
                 self.retry_attempts.remove(group_id);
                 self.unsettled_rearm_attempts.remove(group_id);
+                self.ready_noop_attempts.remove(group_id);
                 let delay = retry_after_ms.map_or_else(
                     || self.normal_delay(),
                     |remaining_ms| {
@@ -9986,6 +10064,7 @@ impl ScheduledConvergence {
         for (group_id, delay) in groups {
             self.retry_attempts.remove(&group_id);
             self.unsettled_rearm_attempts.remove(&group_id);
+            self.ready_noop_attempts.remove(&group_id);
             self.arm_no_later(group_id, now + delay.max(MIN_CONVERGENCE_SETTLEMENT_DELAY));
         }
         self.reset_timer_to_earliest();
@@ -10017,6 +10096,7 @@ impl ScheduledConvergence {
             .values_mut()
             .for_each(|deadline| *deadline = now);
         self.retry_attempts.clear();
+        self.ready_noop_attempts.clear();
         self.reset_timer_to_earliest();
     }
 
@@ -10077,6 +10157,7 @@ impl ScheduledConvergence {
     fn note_success(&mut self, group_id: &GroupId) {
         self.retry_attempts.remove(group_id);
         self.unsettled_rearm_attempts.remove(group_id);
+        self.ready_noop_attempts.remove(group_id);
         self.deadlines.remove(group_id);
         self.reset_timer_to_earliest();
     }
@@ -10454,6 +10535,10 @@ fn sync_summary_triggers_audit_tracker_update(summary: &SyncSummary) -> bool {
         // pass often ingests only undecryptable traffic), so it must trip the
         // gate on its own.
         || !summary.epoch_stall_escalations.is_empty()
+}
+
+fn sync_summary_has_activity(summary: &SyncSummary) -> bool {
+    sync_summary_triggers_audit_tracker_update(summary) || !summary.projection_updates.is_empty()
 }
 
 /// Start the temporary post-join history subscription only after the caller has
@@ -14111,5 +14196,89 @@ mod tests {
             Some(&(CONVERGENCE_UNSETTLED_MAX_REARMS + 1))
         );
         assert_eq!(scheduled.retry_attempts.get(&group_id), Some(&1));
+    }
+
+    /// Regression test for mdk#4079: repeated zero-progress `Ready` outcomes
+    /// must back off instead of hot-looping every 10ms, while real progress or
+    /// connectivity restoration resets the guard back to immediate scheduling.
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_noop_ready_passes_back_off_instead_of_spinning() {
+        let group_id = test_group_id(45);
+        let mut scheduled = ScheduledConvergence::new(Duration::from_millis(1_100));
+
+        for attempt in 1..=CONVERGENCE_READY_NOOP_MAX_REARMS {
+            let now = TokioInstant::now();
+            scheduled.schedule_after_pass_outcome(
+                &group_id,
+                ConvergenceScheduleState::Ready,
+                ConvergencePassProgress::NoOp,
+            );
+            assert_eq!(
+                scheduled.deadlines[&group_id],
+                now + MIN_CONVERGENCE_SETTLEMENT_DELAY,
+                "attempt {attempt} within cap keeps short Ready delay"
+            );
+            assert_eq!(scheduled.ready_noop_attempts.get(&group_id), Some(&attempt));
+            assert!(!scheduled.retry_attempts.contains_key(&group_id));
+            tokio::time::advance(MIN_CONVERGENCE_SETTLEMENT_DELAY).await;
+            assert_eq!(scheduled.take_ready(), Some(group_id.clone()));
+        }
+
+        for expected_retry in 1..=2 {
+            let now = TokioInstant::now();
+            scheduled.schedule_after_pass_outcome(
+                &group_id,
+                ConvergenceScheduleState::Ready,
+                ConvergencePassProgress::NoOp,
+            );
+            let expected_delay = retry_delay_for_attempt(expected_retry);
+            assert_eq!(
+                scheduled.deadlines[&group_id],
+                now + expected_delay,
+                "consecutive no-op Ready past cap must escalate to exponential backoff"
+            );
+            assert_eq!(
+                scheduled.retry_attempts.get(&group_id),
+                Some(&expected_retry)
+            );
+            tokio::time::advance(expected_delay).await;
+            assert_eq!(scheduled.take_ready(), Some(group_id.clone()));
+        }
+
+        // Real progress resets both counters and restores immediate Ready scheduling.
+        let now = TokioInstant::now();
+        scheduled.schedule_after_pass_outcome(
+            &group_id,
+            ConvergenceScheduleState::Ready,
+            ConvergencePassProgress::Progressed,
+        );
+        assert_eq!(
+            scheduled.deadlines[&group_id],
+            now + MIN_CONVERGENCE_SETTLEMENT_DELAY
+        );
+        assert!(!scheduled.ready_noop_attempts.contains_key(&group_id));
+        assert!(!scheduled.retry_attempts.contains_key(&group_id));
+
+        // Connectivity restoration also clears the no-op spin guard and wakes the group.
+        scheduled.take_ready();
+        for _ in 0..=CONVERGENCE_READY_NOOP_MAX_REARMS {
+            scheduled.schedule_after_pass_outcome(
+                &group_id,
+                ConvergenceScheduleState::Ready,
+                ConvergencePassProgress::NoOp,
+            );
+            scheduled.take_ready();
+        }
+        scheduled.schedule_after_pass_outcome(
+            &group_id,
+            ConvergenceScheduleState::Ready,
+            ConvergencePassProgress::NoOp,
+        );
+        assert!(scheduled.ready_noop_attempts.contains_key(&group_id));
+        assert!(scheduled.retry_attempts.contains_key(&group_id));
+        scheduled.wake_after_connectivity_restored();
+        assert!(!scheduled.ready_noop_attempts.contains_key(&group_id));
+        assert!(!scheduled.retry_attempts.contains_key(&group_id));
+        assert_eq!(scheduled.deadlines[&group_id], TokioInstant::now());
     }
 }

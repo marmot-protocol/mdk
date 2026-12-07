@@ -6067,3 +6067,147 @@ fn active_peel_generation_admits_recovered_input_past_cutoff_without_freezing_or
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 }
+
+/// Regression test for mdk#4079: an expired `PeelDeferred` row stored at an
+/// earlier epoch that already failed peeling in the current epoch must be
+/// evicted by `advance_convergence` instead of leaving `deferred_peel_cutoff_delay_ms`
+/// permanently at `Some(0)`.
+#[test]
+fn deferred_peel_expired_after_epoch_advance_evicts_and_clears_readiness() {
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_client =
+        build_counting_client_with_storage_and_clock(b"carol", storage.clone(), clock.clone());
+    let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, _commit3) =
+        carol_behind_two_epochs_with(carol_client);
+
+    // Advance Alice to epoch 4 so `stuck_app` stays unreadable at epochs 1 and 2.
+    let (mut frank, _frank_storage) = build_client(b"frank-expired-later-epoch");
+    let frank_kp = frank.fresh_key_package().unwrap();
+    let (_withheld, pending) = evolution(
+        alice
+            .send(SendIntent::Invite {
+                group_id: group_id.clone(),
+                key_packages: vec![frank_kp],
+                initial_admins: vec![],
+            })
+            .unwrap(),
+    );
+    alice.confirm_published(pending).unwrap();
+    let stuck_app = send_app(&mut alice, &group_id, "stuck-across-epoch-advance");
+
+    carol.set_deferred_peel_residence_ms(1_000);
+    assert!(matches!(
+        carol.ingest(stuck_app.clone()).unwrap(),
+        IngestOutcome::TransportDeferred { .. }
+    ));
+
+    // Advance Carol from epoch 1 to epoch 2; the sweep records
+    // `last_context_fingerprint = Some(context_e2.full)` while `record.epoch` stays 1.
+    carol.ingest(commit2).unwrap();
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_005)
+        .unwrap();
+    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+
+    let retained = carol_storage.get_message(&stuck_app.id).unwrap();
+    assert_eq!(retained.state, MessageState::PeelDeferred);
+    assert_eq!(retained.epoch, EpochId(1));
+    assert!(
+        retained
+            .deferred_peel
+            .as_ref()
+            .and_then(|lifecycle| lifecycle.last_context_fingerprint)
+            .is_some(),
+        "sweep at epoch 2 must record last_context_fingerprint"
+    );
+
+    // Advance past the residence deadline in epoch 2.
+    clock.advance_ms(1_500);
+    assert_eq!(
+        carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        Some(0),
+        "expired row must report immediate readiness"
+    );
+
+    carol.drain_events();
+    carol.advance_convergence(&group_id).unwrap();
+
+    assert!(
+        matches!(
+            carol_storage.get_message(&stuck_app.id),
+            Err(StorageError::NotFound)
+        ),
+        "expired row already tried in current epoch must be evicted"
+    );
+    assert_eq!(
+        carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        None,
+        "readiness must clear after evicting the only expired deferred row"
+    );
+    let events = carol.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            GroupEvent::TransportObjectResourceRefused {
+                message_id,
+                resource: InboundResourceLimit::TransportDeferredResidenceBudget,
+                ..
+            } if *message_id == stuck_app.id
+        )),
+        "eviction must emit TransportDeferredResidenceBudget refusal"
+    );
+}
+
+/// Regression test for mdk#4079: an expired `PeelDeferred` row that has never
+/// been swept (`last_context_fingerprint == None`) at its original ingest epoch
+/// must still get one bounded peel attempt before residence eviction.
+#[test]
+fn deferred_peel_unattempted_row_at_same_epoch_tries_peel_before_residence_eviction() {
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_client =
+        build_counting_client_with_storage_and_clock(b"carol", storage.clone(), clock.clone());
+    let (mut alice, mut carol, carol_storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(carol_client);
+
+    let stuck_app = send_app(&mut alice, &group_id, "never-swept-before-expiry");
+    carol.set_deferred_peel_residence_ms(1_000);
+    assert!(matches!(
+        carol.ingest(stuck_app.clone()).unwrap(),
+        IngestOutcome::TransportDeferred { .. }
+    ));
+
+    let retained = carol_storage.get_message(&stuck_app.id).unwrap();
+    assert_eq!(retained.epoch, carol.epoch(&group_id).unwrap());
+    assert_eq!(
+        retained
+            .deferred_peel
+            .as_ref()
+            .and_then(|lifecycle| lifecycle.last_context_fingerprint),
+        None,
+        "freshly retained row has not yet been swept"
+    );
+
+    // Expire the row without running an earlier sweep.
+    clock.advance_ms(1_500);
+    let peels_before = peeler.attempts_for(&stuck_app.id);
+    carol.drain_events();
+    carol.retry_deferred_peels(&group_id).unwrap();
+
+    assert!(
+        peeler.attempts_for(&stuck_app.id) > peels_before,
+        "an unattempted expired row must receive one peel attempt before eviction"
+    );
+    assert!(
+        matches!(
+            carol_storage.get_message(&stuck_app.id),
+            Err(StorageError::NotFound)
+        ),
+        "still-unreadable expired row must be evicted after its peel attempt"
+    );
+    assert_eq!(
+        carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        None
+    );
+}
