@@ -23,6 +23,11 @@
 //! diff, commit if intentional. Re-run without the env var to confirm the
 //! goldens lock in.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "MARMOT_MD_UPDATE_GOLDEN=1 rewrites the checked-in fixtures under tests/golden"
+)]
+
 use std::fs;
 use std::path::PathBuf;
 

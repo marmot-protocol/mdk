@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -2181,9 +2186,9 @@ fn onboarding_latest_evidence_and_recovery_journal_are_private() {
             .unwrap(),
         b"tombstone"
     );
-    let directory = home.account_dir(&account.label);
     #[cfg(unix)]
     {
+        let directory = home.account_dir(&account.label);
         assert_eq!(
             std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
             0o700
@@ -2464,6 +2469,7 @@ fn remove_account_resolves_shared_credential_lookup_before_tombstone_commit() {
 
 #[test]
 fn remove_account_post_commit_secret_removal_failure_still_scrubs_and_deletes_tombstone() {
+    #[cfg(unix)]
     use std::io::Read;
 
     let dir = tempfile::tempdir().unwrap();

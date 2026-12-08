@@ -6,7 +6,6 @@
 //! cache import, the future-dated cleanup, and the label-based wrappers that
 //! resolve an account before calling the directory.
 
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -515,7 +514,7 @@ impl MarmotApp {
                 .store(true, Ordering::Release);
             return Ok(());
         }
-        fs::create_dir_all(&self.inner.root)?;
+        fs_private::create_missing_dirs_private(&self.inner.root)?;
         remove_sqlite_file_set(&self.legacy_directory_cache_path())?;
         for account in accounts {
             remove_sqlite_file_set(&self.directory_cache_path(&account.label))?;

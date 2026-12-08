@@ -13,7 +13,7 @@ from check_lint_escapes import main
 
 WORKSPACE = """\
 [workspace]
-members = ["crates/app", "crates/app/tests", "crates/engine"]
+members = ["crates/app", "crates/app/ffi", "crates/engine", "crates/fs-private"]
 
 [workspace.lints.clippy]
 allow_attributes = "warn"
@@ -28,7 +28,7 @@ class LintEscapes(unittest.TestCase):
         self.root = Path(scratch)
         subprocess.run(["git", "init", "-q", scratch], check=True)
         self.write("Cargo.toml", WORKSPACE)
-        for member in ("crates/app", "crates/app/tests", "crates/engine"):
+        for member in ("crates/app", "crates/app/ffi", "crates/engine", "crates/fs-private"):
             self.write(f"{member}/Cargo.toml", INHERIT)
         self.baseline = self.root / "baseline.json"
         self.set_baseline({"crates/engine": 2})
@@ -66,11 +66,66 @@ const DOC: &str = "#[allow(clippy::disallowed_methods)]";
         self.assertIn("crates/engine: 2 -> 3", output)
 
     def test_attributes_escapes_to_the_innermost_member(self):
-        self.write("crates/app/tests/src/lib.rs", "#[expect(clippy::disallowed_methods, reason = \"r\")]\nfn f() {}\n")
+        self.write("crates/app/ffi/src/lib.rs", "#[expect(clippy::disallowed_methods, reason = \"r\")]\nfn f() {}\n")
         code, output = self.run_gate()
         self.assertEqual(code, 1)
-        self.assertIn("crates/app/tests: 0 -> 1", output)
+        self.assertIn("crates/app/ffi: 0 -> 1", output)
         self.assertNotIn("crates/app:", output)
+
+    def test_escapes_in_test_code_are_not_counted(self):
+        escape = '#[expect(clippy::disallowed_methods, reason = "fixture")]\n'
+        self.write("crates/app/src/lib.rs", f"""\
+{escape}
+#[cfg(test)]
+mod tests {{
+    {escape}    fn fixture() {{}}
+}}
+#[cfg(test)]
+{escape}
+mod out_of_line;
+#[cfg(any(test, feature = "test-support"))]
+{escape}fn support() {{}}
+#[cfg(test)]
+#[path = "bin/tool.rs"]
+mod tool_bin;
+""")
+        self.write("crates/app/src/out_of_line.rs", f"#!{escape[1:]}\nfn helper() {{}}\n")
+        self.write("crates/app/tests/integration.rs", f"#!{escape[1:]}\n")
+        self.write("crates/app/src/tests.rs", f"#!{escape[1:]}\n")
+        self.write("crates/app/src/bin/tool.rs", f"{escape}fn main() {{}}\n")
+        code, output = self.run_gate()
+        self.assertEqual(code, 1)
+        self.assertIn("crates/app: 0 -> 2", output)
+
+    def test_a_module_production_also_declares_is_counted(self):
+        escape = '#![expect(clippy::disallowed_methods, reason = "r")]\n'
+        self.write("crates/app/src/lib.rs", "mod shared;\n")
+        self.write("crates/app/src/shared.rs", f"{escape}mod nested;\n")
+        self.write("crates/app/src/shared/nested.rs", escape)
+        self.write("crates/app/tests/integration.rs", '#[path = "../src/shared.rs"]\nmod shared;\n')
+        code, output = self.run_gate()
+        self.assertEqual(code, 1)
+        self.assertIn("crates/app: 0 -> 2", output)
+
+    def test_a_shadowing_clippy_toml_repeats_the_root_bans(self):
+        self.write("clippy.toml", 'disallowed-methods = [\n    { path = "std::fs::write", reason = "r" },\n'
+                                  '    "std::fs::create_dir",\n]\n')
+        self.write("crates/engine/clippy.toml", 'disallowed-methods = [{ path = "std::fs::write" }]\n')
+        self.write("crates/fs-private/clippy.toml", "")
+        code, output = self.run_gate()
+        self.assertEqual(code, 1)
+        self.assertIn("crates/engine/clippy.toml: repeat the root clippy.toml bans it shadows: std::fs::create_dir",
+                      output)
+        self.assertNotIn("fs-private", output)
+
+        self.write("crates/engine/clippy.toml",
+                   'disallowed-methods = ["std::fs::create_dir", { path = "std::fs::write", reason = "own" }]\n')
+        self.write("crates/app/clippy.toml", 'disallowed-methods = ["std::fs::write"]\n')
+        code, output = self.run_gate()
+        self.assertEqual(code, 1)
+        self.assertIn("crates/app/clippy.toml: repeat", output)
+        self.assertNotIn("crates/app/ffi", output)
+        self.assertNotIn("crates/engine", output)
 
     def test_decrease_passes_and_update_locks_it_in(self):
         self.write("crates/engine/src/lib.rs", "#[expect(clippy::disallowed_methods, reason = \"r\")]\nfn f() {}\n")

@@ -154,6 +154,10 @@ fn new_identity_buffer() -> Zeroizing<Vec<u8>> {
 }
 
 #[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 

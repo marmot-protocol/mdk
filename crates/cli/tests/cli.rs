@@ -1,4 +1,8 @@
 #![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+#![expect(
     deprecated,
     reason = "reads stored relay events with nostr-sdk's deprecated `fetch_events`"
 )]

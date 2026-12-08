@@ -2230,6 +2230,10 @@ impl Drop for MigrationForeignKeys<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 fn migration_crash_pause(version: i64) {
     let expected = version.to_string();
     if std::env::var("MDK_STORAGE_TEST_MIGRATION_CRASH_VERSION").as_deref() != Ok(expected.as_str())
@@ -2249,6 +2253,10 @@ fn migration_crash_pause(version: i64) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::base::test_support::{gid, mid, sample_group, sample_message};

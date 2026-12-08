@@ -672,8 +672,8 @@ pub fn wire_checkpoints_live_exactly_as_long_as_their_rows<H: Harness>(harness: 
     let (id, _) = checkpoint_wire(&harness, 0).unwrap();
     let stray = FileId([0x7a; 16]);
     let stray_path = store.wire_path(&stray);
-    std::fs::create_dir_all(stray_path.parent().unwrap()).unwrap();
-    std::fs::write(&stray_path, b"stray").unwrap();
+    fs_private::create_dir_all_private(stray_path.parent().unwrap()).unwrap();
+    fs_private::write_private(&stray_path, b"stray").unwrap();
 
     assert_eq!(sweep_all(&store), (0, 1, 0));
     assert!(!stray_path.exists());

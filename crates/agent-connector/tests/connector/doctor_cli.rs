@@ -1,6 +1,11 @@
 //! Exercise `wn-agent doctor` as an operator runs it.
 
-#[cfg(unix)]
+#![cfg(unix)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 fn doctor(home: &std::path::Path, extra: &[&str]) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_wn-agent"));
     command.arg("doctor").arg("--home").arg(home).args(extra);
@@ -17,7 +22,6 @@ fn doctor(home: &std::path::Path, extra: &[&str]) -> std::process::Output {
     command.output().unwrap()
 }
 
-#[cfg(unix)]
 #[test]
 fn doctor_cli_fails_an_empty_home_without_naming_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -57,7 +61,6 @@ fn doctor_cli_fails_an_empty_home_without_naming_it() {
     assert!(!text.contains(root.path().to_str().unwrap()));
 }
 
-#[cfg(unix)]
 #[test]
 fn doctor_cli_invalid_socket_dir_mode_does_not_echo_input() {
     let root = tempfile::tempdir().unwrap();

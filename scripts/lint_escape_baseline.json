@@ -2,13 +2,17 @@
   "version": 1,
   "comment": "Escapes from clippy.toml bans (clippy::disallowed_methods/types), per workspace member. Only decreases are expected; see scripts/check_lint_escapes.py.",
   "crates": {
-    "crates/cgka-engine": 77,
-    "crates/marmot-app": 13,
-    "crates/marmot-app/tests": 5,
+    "crates/agent-connector": 2,
+    "crates/cgka-engine": 43,
+    "crates/cli": 3,
+    "crates/marmot-app": 5,
     "crates/marmot-c": 1,
+    "crates/marmot-markdown": 1,
     "crates/marmot-observability": 1,
+    "crates/marmot-uniffi": 1,
+    "crates/media-store": 1,
     "crates/nostr-directory": 1,
-    "crates/transport-nostr": 1,
-    "crates/transport-nostr-adapter": 4
+    "crates/transport-nostr-adapter": 1,
+    "fuzz": 3
   }
 }

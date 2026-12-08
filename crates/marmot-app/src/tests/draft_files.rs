@@ -2,6 +2,12 @@
 //! (mdk#3431): staged once from a host file, kept by id through text saves
 //! and a restart, read back in chunks or a handoff, uploaded from MDK's own
 //! copy and sent with the draft.
+
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use sha2::{Digest, Sha256};
 

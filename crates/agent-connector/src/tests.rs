@@ -1,5 +1,10 @@
 //! White-box tests for the connector exercising private/`pub(crate)` internals across modules.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 mod media_replies;
 
 use agent_control::{

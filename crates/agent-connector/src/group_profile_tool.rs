@@ -104,6 +104,10 @@ fn unknown_outcome() -> Value {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use agent_control::{AgentControlEnvelope, read_envelope, write_frame};

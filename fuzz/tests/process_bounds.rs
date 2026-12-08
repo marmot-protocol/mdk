@@ -1,6 +1,11 @@
 //! Subprocess resource-bound, killable timeout, and CLI contract tests for
 //! `marmot-fuzz`.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};

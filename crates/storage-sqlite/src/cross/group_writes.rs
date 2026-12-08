@@ -554,7 +554,7 @@ impl GroupWriteCounter {
         lock(&self.file)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn shares_counts_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.file, &other.file)
     }
@@ -1323,6 +1323,10 @@ mod tests {
     /// count, or a write through one would leave the other's answers cached.
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a directory under a temporary directory"
+    )]
     fn every_path_to_a_database_file_shares_one_count() {
         let directory = tempfile::tempdir().unwrap();
         let real = directory.path().join("real");

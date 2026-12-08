@@ -296,6 +296,10 @@ pub unsafe extern "C" fn marmot_chat_list_window_subscription_return_to_top(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use marmot_uniffi::{Marmot, MarmotKitError, SecretStore};

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 #[cfg(feature = "test-policy-overrides")]
 mod account_devices_advertising;
 mod announce_after_save;

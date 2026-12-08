@@ -1,0 +1,3 @@
+# This crate implements the restrictive-by-construction file, directory and
+# socket operations the root clippy.toml bans everywhere else, so it shadows
+# that file with no bans of its own.

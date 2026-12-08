@@ -1168,6 +1168,10 @@ fn copy_exact_with_digest(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

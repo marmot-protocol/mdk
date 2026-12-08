@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use agent_control::{AgentControlAttachmentState, AgentControlResponse};
 use sha2::{Digest, Sha256};

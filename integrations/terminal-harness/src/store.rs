@@ -636,6 +636,10 @@ fn write_snapshot(path: &Path, snapshot: &HashMap<String, SessionRecord>) -> Res
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
 

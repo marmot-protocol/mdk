@@ -1,11 +1,11 @@
 //! Per-account welcomer allowlist store with atomic, permission-hardened persistence.
 
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 
 use agent_control::AgentControlInvitePolicy;
 use serde::{Deserialize, Serialize};
@@ -141,22 +141,11 @@ impl AllowlistStore {
     }
 
     pub(crate) fn write_record(&self, record: &AllowlistRecord) -> Result<(), ConnectorError> {
-        std::fs::create_dir_all(&self.dir)?;
-        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+        fs_private::create_dir_all_private(&self.dir)?;
         let path = self.record_path(&record.account_id_hex);
         let temp_path = self.temp_record_path(&record.account_id_hex);
         let bytes = serde_json::to_vec_pretty(record)?;
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp_path)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
+        fs_private::write_private(&temp_path, &bytes)?;
         if let Err(err) = std::fs::rename(&temp_path, &path) {
             let _ = std::fs::remove_file(&temp_path);
             return Err(err.into());

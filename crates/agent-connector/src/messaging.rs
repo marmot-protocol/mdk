@@ -709,6 +709,10 @@ impl AgentConnector {
         let path = dir.join(safe_media_filename(&result.file_name));
         // Create with 0600 atomically so the plaintext is never world-readable,
         // even momentarily (no post-write chmod TOCTOU window).
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "async write of a whole download; OpenOptionsExt::mode creates it 0600"
+        )]
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)

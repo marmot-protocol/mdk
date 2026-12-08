@@ -1,6 +1,11 @@
 //! Exercise the released CLI's privacy-safe startup diagnostic.
 
-#[cfg(unix)]
+#![cfg(unix)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 #[test]
 fn socket_path_too_long_cli_reports_actionable_error_without_private_path() {
     use std::os::unix::ffi::OsStrExt;
@@ -42,7 +47,6 @@ fn socket_path_too_long_cli_reports_actionable_error_without_private_path() {
     assert!(!socket.parent().unwrap().exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn world_accessible_socket_directory_cli_names_the_fix_without_the_path() {
     use std::os::unix::fs::PermissionsExt;
@@ -74,7 +78,6 @@ fn world_accessible_socket_directory_cli_names_the_fix_without_the_path() {
     assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o755);
 }
 
-#[cfg(unix)]
 #[test]
 fn serve_reads_marmot_relays_and_prefers_the_relay_flag() {
     use std::os::unix::fs::PermissionsExt;
@@ -117,7 +120,6 @@ fn serve_reads_marmot_relays_and_prefers_the_relay_flag() {
     assert!(stderr.contains("is not a Unix socket"), "{stderr}");
 }
 
-#[cfg(unix)]
 #[test]
 fn auth_token_file_failures_keep_the_path_off_the_startup_line() {
     use std::os::unix::fs::PermissionsExt;
@@ -152,7 +154,6 @@ fn auth_token_file_failures_keep_the_path_off_the_startup_line() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn bootstrap_splits_comma_separated_relays_like_serve() {
     let root = tempfile::tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
