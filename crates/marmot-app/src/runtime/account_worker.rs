@@ -3226,13 +3226,6 @@ async fn run_app_runtime_account_worker(
                 }
             }
             received = client.receive_next_delivery(), if !client.has_pending_effect_projections() && active_catch_up.is_none() => {
-                // A delivery marks what it writes (mdk#3805): application
-                // messages for mirrored groups their groups, any other batch
-                // every answer (`note_effects_for_read_state`), and its
-                // seams below their own. The rest is what a recheck covers.
-                client.mark_read_state_recheck();
-                // An inbound commit or Welcome can open or settle an obligation.
-                maintenance_due_dirty = true;
                 #[cfg(test)]
                 if let Ok(transport_nostr::AccountDeliveryReceive::Delivery(delivery)) = &received
                     && let (Ok(event_id), Some(subscription_id)) = (
@@ -3255,10 +3248,44 @@ async fn run_app_runtime_account_worker(
                         continue 'worker;
                     }
                 }
+                #[cfg(test)]
+                if let Ok(transport_nostr::AccountDeliveryReceive::Delivery(delivery)) = &received {
+                    let fail_receipt_check = shared
+                        .fail_live_receipt_check_once
+                        .lock()
+                        .unwrap()
+                        .take_if(|target| {
+                            if target.account_label != account_label {
+                                return false;
+                            }
+                            match (&target.transport_group_id, &delivery.message.envelope) {
+                                (
+                                    Some(expected_route),
+                                    cgka_traits::transport::TransportEnvelope::GroupMessage {
+                                        transport_group_id,
+                                    },
+                                ) => expected_route == transport_group_id,
+                                (
+                                    None,
+                                    cgka_traits::transport::TransportEnvelope::Welcome { .. },
+                                ) => true,
+                                _ => false,
+                            }
+                        })
+                        .is_some();
+                    if fail_receipt_check {
+                        client
+                            .history_recovery
+                            .test_state()
+                            .released_backfill_reload_pending = true;
+                        client.fail_next_released_backfill_reload = true;
+                    }
+                }
                 // Only the transport wait participates in `select!`. Once a
-                // delivery has been claimed, finish ingest + incidental
-                // publish + projection as one uncancelled worker operation;
-                // commands remain queued until that durable sequence lands.
+                // delivery has been claimed, finish receipt checks, ingest,
+                // incidental publish, and projection as one uncancelled worker
+                // operation; commands remain queued until that durable sequence
+                // lands or isolates a transient failure into durable spill.
                 #[cfg(any(test, feature = "app-performance-telemetry"))]
                 let delivery_started = matches!(&received, Ok(transport_nostr::AccountDeliveryReceive::Delivery(_)))
                     .then(PerformanceTimer::start);
@@ -3273,14 +3300,16 @@ async fn run_app_runtime_account_worker(
                 let result = match received {
                     Ok(transport_nostr::AccountDeliveryReceive::Delivery(delivery)) => {
                         let ingested =
-                            crate::client::boxed(|| client.ingest_received_delivery(*delivery))
+                            crate::client::boxed(|| client.ingest_live_received_delivery(*delivery))
                                 .await;
-                        // Pairing messages arrive among the account's gift
-                        // wraps; answer them while the other device waits.
-                        if client.device_pairing_owed() {
-                            client.open_read_state_unit();
+                        if matches!(ingested, Ok(crate::client::LiveDeliveryOutcome::Ingested(_))) {
+                            // Pairing messages arrive among the account's gift
+                            // wraps; answer them while the other device waits.
+                            if client.device_pairing_owed() {
+                                client.open_read_state_unit();
+                            }
+                            crate::client::boxed(|| client.drive_device_pairing()).await;
                         }
-                        crate::client::boxed(|| client.drive_device_pairing()).await;
                         ingested
                     }
                     // receive_next_delivery persisted the loss. The owned
@@ -3288,24 +3317,73 @@ async fn run_app_runtime_account_worker(
                     // worker, never by replaying live subscriptions.
                     Ok(transport_nostr::AccountDeliveryReceive::Overflow(_)) => {
                         client.open_read_state_unit();
-                        Ok(SyncSummary::default())
+                        Ok(crate::client::LiveDeliveryOutcome::Ingested(
+                            SyncSummary::default(),
+                        ))
                     }
                     Err(err) => {
                         client.open_read_state_unit();
                         Err(err)
                     }
                 };
-                #[cfg(any(test, feature = "app-performance-telemetry"))]
-                if result.is_err() && let Some(started) = delivery_started {
-                    shared.observer.performance().record(
-                        AppPerformanceOperation::InboundDeliveryProjection,
-                        started.elapsed(),
-                        false,
-                    );
-                }
-                receive_observation.finish_app(&result);
                 match result {
-                    Ok(summary) => {
+                    Ok(crate::client::LiveDeliveryOutcome::Skipped) => {
+                        receive_observation.finish(marmot_observability::Outcome::Success);
+                        #[cfg(any(test, feature = "app-performance-telemetry"))]
+                        drop(delivery_unit);
+                        continue 'worker;
+                    }
+                    Ok(crate::client::LiveDeliveryOutcome::DeferredToSpill(err)) => {
+                        client.mark_read_state_recheck();
+                        maintenance_due_dirty = true;
+                        #[cfg(any(test, feature = "app-performance-telemetry"))]
+                        if let Some(started) = delivery_started {
+                            shared.observer.performance().record(
+                                AppPerformanceOperation::InboundDeliveryProjection,
+                                started.elapsed(),
+                                false,
+                            );
+                        }
+                        receive_observation.finish(marmot_observability::Outcome::from(&err));
+                        #[cfg(any(test, feature = "app-performance-telemetry"))]
+                        drop(delivery_unit);
+                        if client.arm_failed_receive_projection_retry() {
+                            scheduled_runtime_group_subscription_refresh.observe_pending(
+                                true,
+                                &command_tx,
+                            );
+                        }
+                        continue 'worker;
+                    }
+                    Ok(crate::client::LiveDeliveryOutcome::DeferredProjectionRetry(err)) => {
+                        client.mark_read_state_recheck();
+                        maintenance_due_dirty = true;
+                        #[cfg(any(test, feature = "app-performance-telemetry"))]
+                        if let Some(started) = delivery_started {
+                            shared.observer.performance().record(
+                                AppPerformanceOperation::InboundDeliveryProjection,
+                                started.elapsed(),
+                                false,
+                            );
+                        }
+                        receive_observation.finish(marmot_observability::Outcome::from(&err));
+                        #[cfg(any(test, feature = "app-performance-telemetry"))]
+                        drop(delivery_unit);
+                        scheduled_runtime_group_subscription_refresh.observe_pending(
+                            true,
+                            &command_tx,
+                        );
+                        continue 'worker;
+                    }
+                    Ok(crate::client::LiveDeliveryOutcome::Ingested(summary)) => {
+                        // A delivery marks what it writes (mdk#3805): application
+                        // messages for mirrored groups their groups, any other batch
+                        // every answer (`note_effects_for_read_state`), and its
+                        // seams below their own. The rest is what a recheck covers.
+                        client.mark_read_state_recheck();
+                        // An inbound commit or Welcome can open or settle an obligation.
+                        maintenance_due_dirty = true;
+                        receive_observation.finish(marmot_observability::Outcome::Success);
                         reconnect_backoff.reset();
                         let announces = summary != SyncSummary::default();
                         #[cfg(test)]
@@ -3397,6 +3475,17 @@ async fn run_app_runtime_account_worker(
                         .await;
                     }
                     Err(err) => {
+                        client.mark_read_state_recheck();
+                        maintenance_due_dirty = true;
+                        #[cfg(any(test, feature = "app-performance-telemetry"))]
+                        if let Some(started) = delivery_started {
+                            shared.observer.performance().record(
+                                AppPerformanceOperation::InboundDeliveryProjection,
+                                started.elapsed(),
+                                false,
+                            );
+                        }
+                        receive_observation.finish(marmot_observability::Outcome::from(&err));
                         #[cfg(any(test, feature = "app-performance-telemetry"))]
                         drop(delivery_unit);
                         publish_app_runtime_account_error(

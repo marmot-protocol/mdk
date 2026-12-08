@@ -471,6 +471,15 @@ impl BackupBackgroundConditions {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveReceiptFaultTarget {
+    pub(crate) account_label: String,
+    /// `Some(route)` matches a group delivery for that 32-byte transport route;
+    /// `None` matches an account-inbox (`Welcome`) delivery.
+    pub(crate) transport_group_id: Option<Vec<u8>>,
+}
+
 #[derive(Clone)]
 pub struct RuntimeSharedServices {
     /// Every production runtime points at the same process capacity. The
@@ -479,6 +488,10 @@ pub struct RuntimeSharedServices {
     /// One exact ordinary SDK delivery may be omitted before worker ingest.
     #[cfg(test)]
     pub(crate) ordinary_drop_once: Arc<StdMutex<Option<OrdinaryDeliveryDropTarget>>>,
+    /// One exact live group delivery may hit a transient `StorageError::Busy`
+    /// during receipt synchronization at the ingest boundary (mdk#4018).
+    #[cfg(test)]
+    pub(crate) fail_live_receipt_check_once: Arc<StdMutex<Option<LiveReceiptFaultTarget>>>,
     #[cfg(test)]
     pub(crate) ordinary_drop_witness: Arc<StdMutex<Option<String>>>,
     #[cfg(test)]
@@ -601,6 +614,8 @@ impl Default for RuntimeSharedServices {
             #[cfg(test)]
             ordinary_drop_once: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            fail_live_receipt_check_once: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             ordinary_drop_witness: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             ordinary_delivery_dropped: Arc::new(Notify::new()),
@@ -707,6 +722,8 @@ impl RuntimeSharedServices {
             )),
             #[cfg(test)]
             ordinary_drop_once: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            fail_live_receipt_check_once: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             ordinary_drop_witness: Arc::new(StdMutex::new(None)),
             #[cfg(test)]

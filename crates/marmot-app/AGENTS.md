@@ -1282,10 +1282,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   remains separate from the owner's limited native admission; a silent peer alone must not prevent a seal once
   available replay is placed and the matching native goal is completed or explicitly retired.
 - Every path that takes a delivery from the account queue calls `release_account_delivery` once its ingest returns
-  `Ok`, or when it skips the delivery as already held, and before the save that follows. Never release on an ingest
-  error: the key must keep capping the checkpoint that failure runs, because newest-first replay has usually remembered
-  a newer cursor. A new consumer of the queue that forgets to release holds the cursor back until the queue generation
-  ends; one that releases early lets a failed ingest's checkpoint pass the delivery.
+  `Ok`, when it skips the delivery as already held, or after a transient live-receive failure durably persists the
+  delivery into `account_delivery_spill` (replacing the queue pin with a durable spill row, mdk#4018), and before the
+  save that follows. Never release on an unspilled ingest error: the key must keep capping the checkpoint that failure
+  runs, because newest-first replay has usually remembered a newer cursor. A new consumer of the queue that forgets to
+  release holds the cursor back until the queue generation ends; one that releases early lets a failed ingest's
+  checkpoint pass the delivery.
 - Keep Nostr group routing sourced from `marmot.transport.nostr.routing.v1` component bytes; relay filtering may affect
   connections, but must not rewrite signed routing state. Relay endpoints pass through the `RelaySafetyPolicy`
   host-safety chokepoint (`transport-nostr`'s `src/safety.rs`) before any connect, following the one dial discipline in

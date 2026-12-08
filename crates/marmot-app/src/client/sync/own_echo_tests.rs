@@ -225,22 +225,34 @@ async fn the_live_receive_passes_an_own_echo_of_a_commit_left_pending_by_a_resta
             .route_account_delivery_for_test(delivery);
     }
 
-    let transport_nostr::AccountDeliveryReceive::Delivery(delivery) = tokio::time::timeout(
+    // `receive_next_delivery` hands over raw transport deliveries without
+    // running fallible receipt checks (mdk#4018); the ingest boundary skips the
+    // earlier own message without hydrating the group, then accepts the pending
+    // commit's own echo.
+    let transport_nostr::AccountDeliveryReceive::Delivery(earlier) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         fixture.client.receive_next_delivery(),
     )
     .await
-    .expect("a copy is queued")
+    .expect("the earlier own message is queued")
     .unwrap() else {
         panic!("no delivery was lost");
     };
     assert_eq!(
-        hex::encode(delivery.message.id.as_slice()),
-        fixture.commit.id,
-        "the earlier own message is skipped, and the commit's copy is not"
+        hex::encode(earlier.message.id.as_slice()),
+        fixture.earlier.id,
+        "receive_next_delivery returns the earlier own message to the ingest boundary"
     );
-    // Neither copy hydrated the group: what hydration announces reaches the
-    // host only through the ingest that follows.
+    assert!(matches!(
+        fixture
+            .client
+            .ingest_live_received_delivery(*earlier)
+            .await
+            .unwrap(),
+        LiveDeliveryOutcome::Skipped
+    ));
+    // Skipping the earlier copy did not hydrate the group: what hydration
+    // announces reaches the host only through the commit's ingest that follows.
     assert!(
         fixture
             .client
@@ -248,11 +260,36 @@ async fn the_live_receive_passes_an_own_echo_of_a_commit_left_pending_by_a_resta
             .unhydrated_group_ids()
             .contains(&fixture.group)
     );
-    fixture
-        .client
-        .ingest_received_delivery(*delivery)
-        .await
-        .unwrap();
+
+    let transport_nostr::AccountDeliveryReceive::Delivery(delivery) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.client.receive_next_delivery(),
+    )
+    .await
+    .expect("the commit copy is queued")
+    .unwrap() else {
+        panic!("no delivery was lost");
+    };
+    assert_eq!(
+        hex::encode(delivery.message.id.as_slice()),
+        fixture.commit.id,
+        "the commit's copy follows the skipped own message, ahead of the barrier"
+    );
+    assert!(
+        fixture
+            .client
+            .runtime
+            .unhydrated_group_ids()
+            .contains(&fixture.group)
+    );
+    assert!(matches!(
+        fixture
+            .client
+            .ingest_live_received_delivery(*delivery)
+            .await
+            .unwrap(),
+        LiveDeliveryOutcome::Ingested(_)
+    ));
     fixture.assert_confirmed_by_echo();
 }
 
@@ -347,4 +384,80 @@ async fn the_worker_passes_an_own_echo_of_a_commit_left_pending_by_a_restart() {
     .expect("the worker confirms the commit by its echo");
     assert_confirmed_by_echo(&confirmed, &commit);
     runtime.shutdown().await;
+}
+
+/// mdk#4018: A pending own-echo that is already in `seen_events` and hits a
+/// transient receipt-check `StorageError::Busy` on live receive must be durably
+/// spilled (never discarded as `AlreadySeen`) and confirm its commit on retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_busy_on_pending_own_echo_spills_and_confirms_on_retry() {
+    let mut fixture = pending_commit().await.reopened().await;
+    let delivery = fixture.delivery(ECHO_A, &fixture.commit).await;
+    fixture
+        .app
+        .inner
+        .relay_plane
+        .route_account_delivery_for_test(delivery);
+
+    let transport_nostr::AccountDeliveryReceive::Delivery(popped) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.client.receive_next_delivery(),
+    )
+    .await
+    .expect("commit echo arrives")
+    .unwrap() else {
+        panic!("no delivery was lost");
+    };
+    fixture
+        .client
+        .history_recovery
+        .test_state()
+        .released_backfill_reload_pending = true;
+    fixture.client.fail_next_released_backfill_reload = true;
+
+    let deferred = fixture
+        .client
+        .ingest_live_received_delivery(*popped)
+        .await
+        .expect("transient receipt-check Busy must spill own-echo");
+    assert!(matches!(deferred, LiveDeliveryOutcome::DeferredToSpill(_)));
+
+    let storage = fixture.app.account_storage("alice").unwrap().app_storage();
+    let spilled = storage
+        .spilled_account_deliveries(10, u64::MAX >> 2)
+        .unwrap()
+        .deliveries;
+    assert_eq!(
+        spilled.len(),
+        1,
+        "pending own-echo must be stored in spill even though its event id is already in seen_events"
+    );
+
+    // Once the deferred retry becomes due, receiving and ingesting confirms the
+    // commit and removes the spill row.
+    let retry_delivery = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.client.receive_next_delivery(),
+    )
+    .await
+    .expect("deferred own-echo wakes for retry")
+    .unwrap();
+    let transport_nostr::AccountDeliveryReceive::Delivery(retry_delivery) = retry_delivery else {
+        panic!("expected spilled own-echo delivery");
+    };
+    let outcome = fixture
+        .client
+        .ingest_live_received_delivery(*retry_delivery)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, LiveDeliveryOutcome::Ingested(_)));
+    fixture.assert_confirmed_by_echo();
+    assert!(
+        storage
+            .spilled_account_deliveries(10, u64::MAX >> 2)
+            .unwrap()
+            .deliveries
+            .is_empty(),
+        "confirmed own-echo spill row must be removed after settlement"
+    );
 }

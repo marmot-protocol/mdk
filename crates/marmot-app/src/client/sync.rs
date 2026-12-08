@@ -405,6 +405,25 @@ pub(crate) enum DeliveryFlush {
     Deferred,
 }
 
+/// Outcome of handling one live-received delivery at the ingest boundary
+/// (mdk#4018).
+pub(crate) enum LiveDeliveryOutcome {
+    /// Durably ingested (or processed/refused/ignored by the engine) and
+    /// checkpointed.
+    Ingested(SyncSummary),
+    /// Already held in the seen index and not needed as a pending own-echo;
+    /// transport reconciliation was recorded and its adapter pin released.
+    Skipped,
+    /// Pre-ingest receipt check or engine ingest hit a transient local storage
+    /// or I/O error; the delivery is durably held in `account_delivery_spill`
+    /// for paced retry without tearing down `AppClient`.
+    DeferredToSpill(AppError),
+    /// Post-ingest projection/state checkpoint hit a transient local storage or
+    /// I/O error after durable engine ingest; retry is armed on the live client
+    /// without tearing down `AppClient`.
+    DeferredProjectionRetry(AppError),
+}
+
 /// What one drain loop saw on the wire.
 ///
 /// `deliveries` counts receives the drain ingested; `skipped` counts those it
@@ -2932,7 +2951,13 @@ impl AppClient {
             };
             let summary = match received {
                 transport_nostr::AccountDeliveryReceive::Delivery(delivery) => {
-                    self.ingest_received_delivery(*delivery).await?
+                    match self.ingest_live_received_delivery(*delivery).await? {
+                        LiveDeliveryOutcome::Ingested(summary) => summary,
+                        LiveDeliveryOutcome::Skipped | LiveDeliveryOutcome::DeferredToSpill(_) => {
+                            continue;
+                        }
+                        LiveDeliveryOutcome::DeferredProjectionRetry(_) => SyncSummary::default(),
+                    }
                 }
                 // The loss is durable and fences the cursor. A directly owned
                 // client has no worker, so its recovery job runs here.
@@ -2970,13 +2995,15 @@ impl AppClient {
         }
     }
 
-    /// Wait only for the next non-echo, non-duplicate transport delivery.
+    /// Wait for the next transport delivery or overflow record without running
+    /// fallible receipt checks (mdk#4018).
     ///
     /// The account worker selects this transport-only receive phase against
     /// commands. Once a delivery is returned, it calls
-    /// [`Self::ingest_received_delivery`] outside the `select!`, so durable
-    /// engine ingest, incidental publish, and app projection cannot be dropped
-    /// halfway through when a command arrives.
+    /// [`Self::ingest_live_received_delivery`] outside the `select!`, so
+    /// receipt checks, durable engine ingest, incidental publish, and app
+    /// projection own the popped delivery and can durably spill it on transient
+    /// storage errors instead of dropping it or tearing down `AppClient`.
     pub(crate) async fn receive_next_delivery(
         &mut self,
     ) -> Result<transport_nostr::AccountDeliveryReceive, AppError> {
@@ -3055,16 +3082,101 @@ impl AppClient {
                     return Ok(transport_nostr::AccountDeliveryReceive::Overflow(overflow));
                 }
             };
-            if self.transport_receipts()?.skips(&delivery)? {
-                self.record_durable_transport_reconciliation_delivery(&delivery);
-                self.adapter.release_account_delivery(&delivery.message.id);
-                self.settle_spilled_delivery();
-                continue;
-            }
             return Ok(transport_nostr::AccountDeliveryReceive::Delivery(delivery));
         }
     }
 
+    /// Outcome of ingesting one live-received delivery on the worker or
+    /// `next_event` loop (mdk#4018).
+    pub(crate) async fn ingest_live_received_delivery(
+        &mut self,
+        delivery: cgka_traits::TransportDelivery,
+    ) -> Result<LiveDeliveryOutcome, AppError> {
+        let was_spilled = self.delivery_spill.has_in_flight();
+        let result = self
+            .ingest_received_delivery_once(
+                &delivery,
+                true,
+                true,
+                InventoryWrite::Immediate,
+                DeliveryFlush::Immediate,
+            )
+            .await;
+        self.settle_spilled_delivery_with(Some(&delivery));
+        match result {
+            Ok((_, RecoveredDelivery::AlreadyHeld, _, _)) => Ok(LiveDeliveryOutcome::Skipped),
+            Ok((summary, _, _, _)) => Ok(LiveDeliveryOutcome::Ingested(summary)),
+            Err((summary, ingested, routes_dirty, error, _stage)) => {
+                self.pending_applied_sync_summary.merge(summary);
+                self.pending_runtime_group_subscription_refresh |= routes_dirty;
+                if !ingested && error.is_transient_live_receive_error() {
+                    if was_spilled {
+                        tracing::warn!(
+                            target: "marmot_app::client::sync",
+                            method = "ingest_live_received_delivery",
+                            error_kind = error.privacy_safe_kind(),
+                            error_class = error.sync_error_class().as_str(),
+                            was_spilled = true,
+                            "isolated transient live-receive failure on spilled delivery; row kept for paced retry",
+                        );
+                        return Ok(LiveDeliveryOutcome::DeferredToSpill(error));
+                    }
+                    match self.spill_failed_live_delivery(&delivery) {
+                        Ok(Some(retry_delay_secs)) => {
+                            tracing::warn!(
+                                target: "marmot_app::client::sync",
+                                method = "ingest_live_received_delivery",
+                                error_kind = error.privacy_safe_kind(),
+                                error_class = error.sync_error_class().as_str(),
+                                was_spilled = false,
+                                retry_delay_secs,
+                                "isolated transient live-receive failure into durable delivery spill",
+                            );
+                            return Ok(LiveDeliveryOutcome::DeferredToSpill(error));
+                        }
+                        Ok(None) => {
+                            tracing::warn!(
+                                target: "marmot_app::client::sync",
+                                method = "ingest_live_received_delivery",
+                                error_kind = error.privacy_safe_kind(),
+                                error_class = error.sync_error_class().as_str(),
+                                spill_fallback = "full",
+                                "delivery spill full during transient live-receive failure; falling back to reconnect recovery",
+                            );
+                            return Err(error);
+                        }
+                        Err(spill_error) => {
+                            tracing::warn!(
+                                target: "marmot_app::client::sync",
+                                method = "ingest_live_received_delivery",
+                                error_kind = error.privacy_safe_kind(),
+                                error_class = error.sync_error_class().as_str(),
+                                spill_error_kind = spill_error.privacy_safe_kind(),
+                                spill_fallback = "write_failed",
+                                "durable delivery spill failed during transient live-receive failure; falling back to reconnect recovery",
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+                if ingested && error.is_transient_live_receive_error() {
+                    self.pending_runtime_group_subscription_refresh = true;
+                    self.pending_failed_receive_projection = true;
+                    tracing::warn!(
+                        target: "marmot_app::client::sync",
+                        method = "ingest_live_received_delivery",
+                        error_kind = error.privacy_safe_kind(),
+                        error_class = error.sync_error_class().as_str(),
+                        "isolated transient post-ingest save/route failure into deferred projection retry",
+                    );
+                    return Ok(LiveDeliveryOutcome::DeferredProjectionRetry(error));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn ingest_received_delivery(
         &mut self,
         delivery: cgka_traits::TransportDelivery,
@@ -3077,6 +3189,7 @@ impl AppClient {
             })
     }
 
+    #[cfg(test)]
     async fn ingest_received_delivery_inner(
         &mut self,
         delivery: cgka_traits::TransportDelivery,
@@ -3086,11 +3199,12 @@ impl AppClient {
             .ingest_received_delivery_once(
                 &delivery,
                 true,
+                false,
                 InventoryWrite::Immediate,
                 DeliveryFlush::Immediate,
             )
             .await;
-        self.settle_spilled_delivery();
+        self.settle_spilled_delivery_with(Some(&delivery));
         result.map(|(summary, _, _, _)| summary)
     }
 
@@ -3155,7 +3269,7 @@ impl AppClient {
                 flushed,
             ));
         }
-        self.ingest_received_delivery_once(delivery, false, inventory_write, flush)
+        self.ingest_received_delivery_once(delivery, false, false, inventory_write, flush)
             .await
             .map_err(|(summary, _, routes_dirty, error, stage)| {
                 self.pending_applied_sync_summary.merge(summary);
@@ -3198,6 +3312,7 @@ impl AppClient {
         &mut self,
         delivery: &cgka_traits::TransportDelivery,
         live_cursor: bool,
+        skip_already_held: bool,
         inventory_write: InventoryWrite,
         flush: DeliveryFlush,
     ) -> Result<
@@ -3213,7 +3328,7 @@ impl AppClient {
         let mut summary = SyncSummary::default();
         let message_id = delivery.message.id.clone();
         let event_id = hex::encode(message_id.as_slice());
-        let receipts = self.transport_receipts().map_err(|error| {
+        let mut receipts = self.transport_receipts().map_err(|error| {
             (
                 SyncSummary::default(),
                 false,
@@ -3222,6 +3337,27 @@ impl AppClient {
                 SyncFailureStage::StatePersist,
             )
         })?;
+        if skip_already_held {
+            let skipped = receipts.skips(delivery).map_err(|error| {
+                (
+                    SyncSummary::default(),
+                    false,
+                    false,
+                    error,
+                    SyncFailureStage::StatePersist,
+                )
+            })?;
+            if skipped {
+                self.record_durable_transport_reconciliation_delivery(delivery);
+                self.adapter.release_account_delivery(&message_id);
+                return Ok((
+                    SyncSummary::default(),
+                    RecoveredDelivery::AlreadyHeld,
+                    None,
+                    false,
+                ));
+            }
+        }
         let ingested = Self::ingest_delivery(receipts, delivery, &mut summary, inventory_write)
             .await
             .map_err(|error| {
