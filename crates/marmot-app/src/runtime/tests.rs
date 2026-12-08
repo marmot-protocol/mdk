@@ -6551,13 +6551,10 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let app =
         MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    crate::worker_fences::worker_startup_finished(&runtime, "alice")
-        .await
-        .unwrap();
 
-    // Stage and mark a prepared initial group image uploaded.
+    // Stage and mark a prepared initial group image uploaded before starting
+    // the worker, so no background scoped publish can race the direct storage
+    // update against the read-state oracle (#4118).
     let mut png = Vec::new();
     image::ImageEncoder::write_image(
         image::codecs::png::PngEncoder::new(&mut png),
@@ -6567,17 +6564,23 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
         image::ExtendedColorType::Rgba8,
     )
     .unwrap();
-    let staged = runtime
-        .stage_prepared_group_image("alice", png, "image/png".into())
+    let staged = {
+        let client = app.client("alice").await.unwrap();
+        client
+            .stage_prepared_initial_group_image(&png, "image/png")
+            .unwrap()
+    };
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .mark_prepared_group_image_upload_uploaded(&staged.upload_id, crate::unix_now_seconds())
+        .unwrap();
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
         .await
         .unwrap();
-    {
-        let storage = app.account_storage("alice").unwrap();
-        storage
-            .app_storage()
-            .mark_prepared_group_image_upload_uploaded(&staged.upload_id, crate::unix_now_seconds())
-            .unwrap();
-    }
 
     let telemetry = runtime.shared_services().observer.performance().clone();
     let before = telemetry

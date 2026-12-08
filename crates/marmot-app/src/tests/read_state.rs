@@ -679,15 +679,18 @@ async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
         .unwrap();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    crate::worker_fences::worker_startup_finished(&runtime, "alice")
-        .await
-        .unwrap();
-    let stage = || runtime.stage_prepared_group_image("alice", one_pixel_png(), "image/png".into());
-    let healthy = stage().await.unwrap();
-    let broken = stage().await.unwrap();
-    // Each corruption, then a publish after it.
+    let (healthy, broken) = {
+        let client = app.client("alice").await.unwrap();
+        let healthy = client
+            .stage_prepared_initial_group_image(&one_pixel_png(), "image/png")
+            .unwrap();
+        let broken = client
+            .stage_prepared_initial_group_image(&one_pixel_png(), "image/png")
+            .unwrap();
+        (healthy, broken)
+    };
+    // Mutate the store only while no worker is live, so a background scoped
+    // publish cannot observe the raw test write before a full publish (#4118).
     let corrupt = |set: &str| {
         app.account_storage("alice")
             .unwrap()
@@ -697,11 +700,19 @@ async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
                 broken.upload_id
             ))
             .unwrap();
-        crate::worker_fences::worker_round_trip(&runtime, "alice")
     };
-    let telemetry = runtime.shared_services().app_performance_telemetry();
-    let queued = || {
-        telemetry
+    let start_runtime = || async {
+        let runtime = crate::MarmotAppRuntime::new(app.clone());
+        runtime.reconcile_accounts().await.unwrap();
+        crate::worker_fences::worker_startup_finished(&runtime, "alice")
+            .await
+            .unwrap();
+        runtime
+    };
+    let queued = |runtime: &crate::MarmotAppRuntime| {
+        runtime
+            .shared_services()
+            .app_performance_telemetry()
             .snapshot()
             .runtime_operations
             .into_iter()
@@ -709,10 +720,10 @@ async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
             .unwrap()
             .started
     };
-    let status = |upload_id: &str| runtime.prepared_group_image_status("alice", upload_id.into());
 
-    corrupt("component_data = 'x'").await.unwrap();
-    let before = queued();
+    corrupt("component_data = 'x'");
+    let runtime = start_runtime().await;
+    let before = queued(&runtime);
     let mut listed: Vec<_> = runtime
         .prepared_group_images("alice")
         .await
@@ -727,30 +738,60 @@ async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
     ];
     expected.sort_by(|ours, theirs| ours.0.cmp(&theirs.0));
     assert_eq!(listed, expected, "the list does not decode the component");
-    assert_eq!(status(&healthy.upload_id).await.unwrap().state, Staged);
     assert_eq!(
-        queued(),
+        runtime
+            .prepared_group_image_status("alice", healthy.upload_id.clone())
+            .await
+            .unwrap()
+            .state,
+        Staged
+    );
+    assert_eq!(
+        queued(&runtime),
         before,
         "the list and a readable record answer from A"
     );
     assert!(matches!(
-        status(&broken.upload_id).await,
+        runtime
+            .prepared_group_image_status("alice", broken.upload_id.clone())
+            .await,
         Err(AppError::Storage(cgka_traits::StorageError::Backend(message)))
             if message.contains("component_data")
     ));
-    assert_eq!(queued(), before + 1, "an unreadable record asks the worker");
+    assert_eq!(
+        queued(&runtime),
+        before + 1,
+        "an unreadable record asks the worker"
+    );
+    runtime.shutdown().await;
 
-    corrupt("recorded_at = -1").await.unwrap();
-    let before = queued();
+    corrupt("recorded_at = -1");
+    let runtime = start_runtime().await;
+    let before = queued(&runtime);
     assert!(matches!(
         runtime.prepared_group_images("alice").await,
         Err(AppError::Storage(cgka_traits::StorageError::Serialization(
             _
         )))
     ));
-    assert_eq!(queued(), before, "the list's failure answers from A");
-    assert_eq!(status(&healthy.upload_id).await.unwrap().state, Staged);
-    assert_eq!(queued(), before + 1, "the status read asks the worker");
+    assert_eq!(
+        queued(&runtime),
+        before,
+        "the list's failure answers from A"
+    );
+    assert_eq!(
+        runtime
+            .prepared_group_image_status("alice", healthy.upload_id.clone())
+            .await
+            .unwrap()
+            .state,
+        Staged
+    );
+    assert_eq!(
+        queued(&runtime),
+        before + 1,
+        "the status read asks the worker"
+    );
     runtime.shutdown_and_close().await.unwrap();
 }
 
