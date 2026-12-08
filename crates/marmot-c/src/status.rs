@@ -254,6 +254,15 @@ pub enum MarmotStatus {
     /// endpoints failed before publishing, and an inline Welcome did not fit
     /// relay limits. Nothing was sent or claimed; retry once endpoints recover.
     RatchetTreeBlobUploadFailed = 136,
+    /// The input is not a parseable NIP-49 `ncryptsec` backup. Retrying the
+    /// same input cannot succeed.
+    InvalidEncryptedSecret = 137,
+    /// The passphrase did not decrypt the NIP-49 backup. A wrong passphrase and
+    /// a tampered ciphertext are indistinguishable.
+    WrongPassphrase = 138,
+    /// The backup asks for a scrypt cost above the supported ceiling; it was
+    /// refused before any key derivation. Detail carries only the cost byte.
+    UnsupportedEncryptionCost = 139,
 }
 
 thread_local! {
@@ -346,6 +355,9 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::KeystoreUnavailable { .. } => MarmotStatus::KeystoreUnavailable,
         MarmotKitError::EmptyPassphrase => MarmotStatus::EmptyPassphrase,
         MarmotKitError::EncryptionFailed { .. } => MarmotStatus::EncryptionFailed,
+        MarmotKitError::InvalidEncryptedSecret => MarmotStatus::InvalidEncryptedSecret,
+        MarmotKitError::WrongPassphrase => MarmotStatus::WrongPassphrase,
+        MarmotKitError::UnsupportedEncryptionCost { .. } => MarmotStatus::UnsupportedEncryptionCost,
         MarmotKitError::Io { .. } => MarmotStatus::Io,
         MarmotKitError::InvalidSticker { .. } => MarmotStatus::InvalidSticker,
         MarmotKitError::StickerNotFound => MarmotStatus::StickerNotFound,

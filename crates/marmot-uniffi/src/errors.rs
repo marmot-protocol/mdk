@@ -446,6 +446,16 @@ pub enum MarmotKitError {
     /// library/error classification text, never passphrase or key material.
     #[error("encrypted secret-key export failed: {details}")]
     EncryptionFailed { details: String },
+    // Plain comment (see `EmojiSetChanged`): not a parseable NIP-49
+    // `ncryptsec`. Never carries the input or key material.
+    #[error("invalid encrypted secret key")]
+    InvalidEncryptedSecret,
+    // Wrong passphrase and tampered ciphertext are indistinguishable.
+    #[error("wrong passphrase")]
+    WrongPassphrase,
+    // scrypt cost above the runtime's memory budget; refused before deriving.
+    #[error("unsupported encryption cost: {log_n}")]
+    UnsupportedEncryptionCost { log_n: u8 },
     /// A filesystem IO error while reading the key, appending the reveal audit
     /// entry, or persisting the NIP-49 key-security byte. Typed variant (#543)
     /// so a key-backup surface can distinguish disk failures from arbitrary
@@ -701,6 +711,13 @@ impl From<&AppError> for MarmotKitError {
                 details: err.to_string(),
             },
             AppError::AccountHome(AccountHomeError::EmptyPassphrase) => Self::EmptyPassphrase,
+            AppError::AccountHome(AccountHomeError::InvalidEncryptedSecret) => {
+                Self::InvalidEncryptedSecret
+            }
+            AppError::AccountHome(AccountHomeError::WrongPassphrase) => Self::WrongPassphrase,
+            AppError::AccountHome(AccountHomeError::UnsupportedEncryptionCost(log_n)) => {
+                Self::UnsupportedEncryptionCost { log_n: *log_n }
+            }
             AppError::AccountHome(AccountHomeError::EncryptedSecretExport(details)) => {
                 Self::EncryptionFailed {
                     details: details.clone(),
@@ -1054,6 +1071,23 @@ mod tests {
     use cgka_traits::storage::StorageError;
     use marmot_account::AccountHomeError;
     use marmot_app::{AccountError, AppError};
+
+    #[test]
+    fn encrypted_secret_import_errors_stay_typed() {
+        let convert = |error| MarmotKitError::from(AppError::AccountHome(error));
+        assert!(matches!(
+            convert(AccountHomeError::InvalidEncryptedSecret),
+            MarmotKitError::InvalidEncryptedSecret
+        ));
+        assert!(matches!(
+            convert(AccountHomeError::WrongPassphrase),
+            MarmotKitError::WrongPassphrase
+        ));
+        assert!(matches!(
+            convert(AccountHomeError::UnsupportedEncryptionCost(21)),
+            MarmotKitError::UnsupportedEncryptionCost { log_n: 21 }
+        ));
+    }
 
     #[test]
     fn incompatible_recipient_key_package_stays_typed() {

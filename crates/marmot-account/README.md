@@ -1,7 +1,7 @@
 # marmot-account
 
 Account identity, files and secrets for Marmot: the local account home, account records, signing-key storage and
-NIP-49 export. The account-device runtime that drives a session over a transport lives in
+NIP-49 export/import. The account-device runtime that drives a session over a transport lives in
 [`marmot-session`](../marmot-session/). `marmot-app`, the bindings, the CLI and the agent connector use this crate for
 account identity.
 
@@ -19,7 +19,8 @@ account identity.
   The protocol and permission approval live in
   `marmot-app`; see [external signer accounts](../../docs/external-signer-accounts.md#nip-46-sessions).
 - Journals account setup and onboarding so an interrupted setup can resume or be cancelled cleanly.
-- Exports a signing key as a NIP-49 `ncryptsec` backup.
+- Exports a signing key as a NIP-49 `ncryptsec` backup, and imports one plus its passphrase as an account
+  (a backup that advertises weak handling keeps that key-security byte).
 
 ## Account home
 

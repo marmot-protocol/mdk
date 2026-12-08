@@ -21,6 +21,7 @@ use crate::types::MarmotNativeStartupSnapshot;
 use crate::types::avatar::{MarmotAvatarAssetList, MarmotAvatarBytesList};
 use crate::types::presentation::{MarmotPresentedChatListSnapshot, MarmotPresentedChatRow};
 use std::ffi::c_char;
+use zeroize::Zeroizing;
 
 use marmot_uniffi::MarmotKitError;
 
@@ -1392,6 +1393,11 @@ c_cmd! {
     /// Sign in and finish a setup that was interrupted partway. Free with
     /// `marmot_account_summary_free`.
     async fn marmot_login_recovering_incomplete_setup(nsec: str, default_relays/default_relays_len: str_arr, bootstrap_relays/bootstrap_relays_len: str_arr, acknowledge_possible_key_package_orphan: flag, inbox_relays/inbox_relays_len: str_arr) -> rec(MarmotAccountSummary) = login_recovering_incomplete_setup;
+
+    /// The same recovery, for an identity supplied as a NIP-49 `ncryptsec`
+    /// backup plus passphrase. A weak backup leaves key security 0x00. Free
+    /// with `marmot_account_summary_free`.
+    async fn marmot_login_recovering_incomplete_setup_encrypted(ncryptsec: str, passphrase: str, default_relays/default_relays_len: str_arr, bootstrap_relays/bootstrap_relays_len: str_arr, acknowledge_possible_key_package_orphan: flag, inbox_relays/inbox_relays_len: str_arr) -> rec(MarmotAccountSummary) = login_recovering_incomplete_setup_encrypted;
 
     /// Fetch a profile image by URL, refusing anything over `max_bytes`.
     /// Free the buffer with `marmot_bytes_free`.
@@ -3868,6 +3874,101 @@ pub unsafe extern "C" fn marmot_begin_onboarding(
         marmot_begin_onboarding_with_options(
             client,
             nsec,
+            default_relays,
+            default_relays_len,
+            discovery_relays,
+            discovery_relays_len,
+            inbox_relays,
+            inbox_relays_len,
+            0,
+            out,
+        )
+    }
+}
+/// Import an identity from a NIP-49 `ncryptsec` backup and persist its
+/// onboarding gate without publishing, configured by bitmask `flags` (the same
+/// bits as `marmot_begin_onboarding_with_options`). Unknown flag bits return
+/// `MARMOT_STATUS_INVALID_ARGUMENT`. Free the returned snapshot with
+/// `marmot_onboarding_snapshot_free`.
+///
+/// # Safety
+/// The client must be live, input pointers valid and borrowed, and out writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_begin_encrypted_onboarding_with_options(
+    client: *const MarmotClient,
+    ncryptsec: *const c_char,
+    passphrase: *const c_char,
+    default_relays: *const *const c_char,
+    default_relays_len: usize,
+    discovery_relays: *const *const c_char,
+    discovery_relays_len: usize,
+    inbox_relays: *const *const c_char,
+    inbox_relays_len: usize,
+    flags: u32,
+    out: *mut *mut MarmotOnboardingSnapshot,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        const ALLOWED_FLAGS: u32 = MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST
+            | MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND;
+        if flags & !ALLOWED_FLAGS != 0 {
+            crate::status::set_last_error("unknown onboarding option flags");
+            return MarmotStatus::InvalidArgument;
+        }
+        let client = try_arg!(unsafe { client_ref(client) });
+        // Zeroized as soon as they are read: an early return below must not
+        // leave the backup or its passphrase on the stack unscrubbed.
+        let ncryptsec = Zeroizing::new(try_arg!(unsafe { required_str(ncryptsec) }));
+        let passphrase = Zeroizing::new(try_arg!(unsafe { required_str(passphrase) }));
+        let default_relays = try_arg!(unsafe { str_array(default_relays, default_relays_len) });
+        let discovery_relays =
+            try_arg!(unsafe { str_array(discovery_relays, discovery_relays_len) });
+        let inbox_relays = try_arg!(unsafe { str_array(inbox_relays, inbox_relays_len) });
+        let options = marmot_uniffi::OnboardingOptionsFfi {
+            default_relays,
+            discovery_relays,
+            inbox_relays,
+            create_missing_inbox_list: flags & MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST != 0,
+            pass_device_notice_when_none_found: flags
+                & MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND
+                != 0,
+        };
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.begin_encrypted_onboarding(
+                    ncryptsec.to_string(),
+                    passphrase.to_string(),
+                    options,
+                )),
+                out,
+            )
+        }
+    })
+}
+/// Import an identity from a NIP-49 `ncryptsec` backup and persist its
+/// onboarding gate without publishing (`flags = 0`). Free the returned snapshot
+/// with `marmot_onboarding_snapshot_free`.
+///
+/// # Safety
+/// The client must be live, input pointers valid and borrowed, and out writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_begin_encrypted_onboarding(
+    client: *const MarmotClient,
+    ncryptsec: *const c_char,
+    passphrase: *const c_char,
+    default_relays: *const *const c_char,
+    default_relays_len: usize,
+    discovery_relays: *const *const c_char,
+    discovery_relays_len: usize,
+    inbox_relays: *const *const c_char,
+    inbox_relays_len: usize,
+    out: *mut *mut MarmotOnboardingSnapshot,
+) -> MarmotStatus {
+    unsafe {
+        marmot_begin_encrypted_onboarding_with_options(
+            client,
+            ncryptsec,
+            passphrase,
             default_relays,
             default_relays_len,
             discovery_relays,

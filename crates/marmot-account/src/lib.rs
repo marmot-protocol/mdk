@@ -1,7 +1,7 @@
 //! Account identity, files and secrets for Marmot.
 //!
 //! This crate is intentionally small. It owns the local account home: account
-//! records, setup journals, signing-key storage and NIP-49 export. The
+//! records, setup journals, signing-key storage and NIP-49 export/import. The
 //! account-device runtime that drives a session over a transport lives in
 //! `marmot-session`.
 
@@ -15,7 +15,7 @@ mod secret_store;
 pub use error::{AccountHomeError, AccountHomeResult};
 pub use home::{
     AccountHome, AccountSetupKind, AccountSetupPhase, AccountSetupState, AccountSummary,
-    EXTERNAL_SQLCIPHER_SECRET_FILE, ExternalSecretMode, Nip46Removal, Nip46SessionRecord,
-    Nip46SessionWrite, NostrAccountImport, PendingCredentialCleanupReport,
+    DecryptedNcryptsec, EXTERNAL_SQLCIPHER_SECRET_FILE, ExternalSecretMode, Nip46Removal,
+    Nip46SessionRecord, Nip46SessionWrite, NostrAccountImport, PendingCredentialCleanupReport,
 };
 pub use secret_store::{AccountSecretStore, KeychainSecretStore, LocalFileSecretStore};

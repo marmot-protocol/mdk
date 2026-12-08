@@ -123,6 +123,23 @@ impl Marmot {
             .await?
             .into())
     }
+    pub async fn begin_encrypted_onboarding(
+        &self,
+        ncryptsec: String,
+        passphrase: String,
+        options: OnboardingOptionsFfi,
+    ) -> Result<OnboardingSnapshotFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .account_setup()
+            .begin_encrypted_onboarding(
+                Zeroizing::new(ncryptsec),
+                Zeroizing::new(passphrase),
+                options.into(),
+            )
+            .await?
+            .into())
+    }
     pub async fn begin_external_signer_onboarding(
         &self,
         public_key: String,

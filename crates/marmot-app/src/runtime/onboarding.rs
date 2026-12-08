@@ -2,6 +2,7 @@
 //! A repair is a separate proposal and revision-checked approval; its signed
 //! bytes are checkpointed before they can reach a relay.
 use super::*;
+use marmot_account::DecryptedNcryptsec;
 use nostr::prelude::{EventBuilder, FinalizeUnsignedEvent, Kind, PublicKey, Tag, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1351,6 +1352,62 @@ fn onboarding_error() -> AppError {
     AppError::OnboardingActionUnavailable
 }
 
+/// One NIP-49 decryption at a time: each holds roughly 256 MiB for about a
+/// second, and a cancelled caller must not free that memory early.
+static BACKUP_DECRYPT_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Decrypt a NIP-49 `ncryptsec1...` backup on a blocking thread.
+pub async fn decrypt_account_backup(
+    ncryptsec: Zeroizing<String>,
+    passphrase: Zeroizing<String>,
+) -> Result<DecryptedNcryptsec, AppError> {
+    // The permit moves into the blocking task, so dropping a cancelled caller's
+    // future does not release it while scrypt is still deriving.
+    let permit = BACKUP_DECRYPT_PERMIT
+        .acquire()
+        .await
+        .map_err(|_| AppError::BlockingTask("backup decrypt lock closed".into()))?;
+    super::blocking_app_task(move || {
+        let _permit = permit;
+        Ok(AccountHome::decrypt_ncryptsec(&ncryptsec, &passphrase)?)
+    })
+    .await
+}
+
+/// The private key an interactive onboarding attempt brings: either the nsec
+/// the host already had, or a decrypted NIP-49 backup.
+enum OnboardingIdentity {
+    Nsec(Zeroizing<String>),
+    Backup(DecryptedNcryptsec),
+}
+
+impl OnboardingIdentity {
+    fn account_id(&self) -> Result<String, AppError> {
+        match self {
+            Self::Nsec(nsec) => Ok(AccountHome::account_id_for_secret(nsec)?),
+            Self::Backup(backup) => Ok(backup.account_id_hex()),
+        }
+    }
+
+    fn import_for_onboarding(&self, home: &AccountHome) -> Result<NostrAccountImport, AppError> {
+        match self {
+            Self::Nsec(nsec) => Ok(home.import_nostr_account_for_onboarding(nsec)?),
+            Self::Backup(backup) => Ok(home.import_decrypted_account_for_onboarding(backup)?),
+        }
+    }
+
+    fn import_idempotent(
+        &self,
+        home: &AccountHome,
+        label: &str,
+    ) -> Result<AccountSummary, AppError> {
+        match self {
+            Self::Nsec(nsec) => Ok(home.import_account_idempotent(label, nsec)?),
+            Self::Backup(backup) => Ok(home.import_decrypted_account_idempotent(label, backup)?),
+        }
+    }
+}
+
 fn migrate_onboarding_checkpoint(checkpoint: &mut OnboardingCheckpoint) {
     // Upgrade the pre-notice checkpoint without activating an unfinished
     // account. Completed accounts are not retroactively gated; a new sign-in
@@ -2245,31 +2302,49 @@ impl AccountSetup<'_> {
         nsec: Zeroizing<String>,
         options: OnboardingOptions,
     ) -> Result<OnboardingSnapshot, AppError> {
+        self.begin_onboarding_with(OnboardingIdentity::Nsec(nsec), options)
+            .await
+    }
+    /// Sign in with a NIP-49 `ncryptsec` plus passphrase instead of an nsec.
+    ///
+    /// scrypt runs on a blocking thread: at the supported cost it needs about
+    /// 256 MiB and a second, which must never occupy an async executor thread.
+    pub async fn begin_encrypted_onboarding(
+        &self,
+        ncryptsec: Zeroizing<String>,
+        passphrase: Zeroizing<String>,
+        options: OnboardingOptions,
+    ) -> Result<OnboardingSnapshot, AppError> {
+        let backup = decrypt_account_backup(ncryptsec, passphrase).await?;
+        self.begin_onboarding_with(OnboardingIdentity::Backup(backup), options)
+            .await
+    }
+    async fn begin_onboarding_with(
+        &self,
+        identity: OnboardingIdentity,
+        options: OnboardingOptions,
+    ) -> Result<OnboardingSnapshot, AppError> {
         self.shared().lifecycle().ensure_running()?;
         self.validate_onboarding_options(&options)?;
-        let id = AccountHome::account_id_for_secret(&nsec)?;
+        let id = identity.account_id()?;
         let transaction = self.app().onboarding_transaction(&id);
         let _transaction = transaction.lock().await;
         let _workers = self.manager.lock_worker_transaction().await;
-        let snapshot = match self.app().account_home().account(&id) {
+        let home = self.app().account_home();
+        let snapshot = match home.account(&id) {
             Ok(account) if account.local_signing => {
                 refuse_unlinked(&account)?;
                 // Reset a completed checkpoint before import clears signed_out.
                 // A crash between the two writes must leave the account gated.
                 let snapshot = self.initialize_onboarding(&account, options)?;
-                self.app()
-                    .account_home()
-                    .import_account_idempotent(&account.label, &nsec)?;
+                // The import records a weak backup's 0x00 byte itself, before
+                // it reactivates the account; marking only ever lowers it.
+                identity.import_idempotent(&home, &account.label)?;
                 snapshot
             }
             Ok(_) => return Err(onboarding_error()),
             Err(AccountHomeError::UnknownAccount(_)) => {
-                let account = self
-                    .app()
-                    .account_home()
-                    .import_nostr_account_for_onboarding(&nsec)?
-                    .account()
-                    .clone();
+                let account = identity.import_for_onboarding(&home)?.account().clone();
                 self.initialize_onboarding(&account, options)?
             }
             Err(error) => return Err(error.into()),

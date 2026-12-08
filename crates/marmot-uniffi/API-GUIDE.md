@@ -155,6 +155,12 @@ Remove only the legacy ambiguous partial-account shape so a subsequent `login` w
 
 Consent-gated one-call recovery for installations stranded before MDK had durable account-setup journals. This validates the same nsec, removes only the recognized ambiguous partial shape, preserves an existing account-id Keychain credential, and immediately retries login. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
 
+### `Marmot::login_recovering_incomplete_setup_encrypted`
+
+**Current.**
+
+`login_recovering_incomplete_setup` for an identity supplied as a NIP-49 `ncryptsec` backup plus `passphrase`: same consent gate, same partial-shape removal, same immediate retry. Decryption runs off the async executor, a weak backup leaves the recovered account at key security 0x00, and a failure to record that mark fails the call. `inbox_relays` (default empty) declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
+
 ### `Marmot::login_external_signer`
 
 **Compatibility.** Prefer begin_external_signer_onboarding for an interactive imported-account workflow. **C:** not exposed; external-signer callback vtable is not implemented.
@@ -1962,6 +1968,12 @@ Record Continue anyway for the displayed notice, then resume setup.
 **Current.**
 
 Persist the identity and return before any network preflight or publication.
+
+### `Marmot::begin_encrypted_onboarding`
+
+**Current.**
+
+Persist the identity behind a NIP-49 `ncryptsec` backup plus `passphrase` and return before any network preflight or publication, exactly like `begin_onboarding`. Decryption runs off the async executor; a backup that advertises weak (0x00) key handling imports with that key security byte preserved, and a backup never raises an existing byte. `WrongPassphrase` means the passphrase did not decrypt the backup (a tampered ciphertext is indistinguishable), `InvalidEncryptedSecret` means the input is not a parseable `ncryptsec`, and `UnsupportedEncryptionCost { log_n }` refuses a scrypt cost above the supported ceiling before deriving anything.
 
 ### `Marmot::begin_external_signer_onboarding`
 

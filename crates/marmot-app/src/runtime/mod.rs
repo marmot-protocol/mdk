@@ -17,7 +17,7 @@ use cgka_traits::{GroupId, MemberId, SecretBytes, TransportAdapterError, Transpo
 use futures::stream::{FuturesUnordered, StreamExt};
 use marmot_account::{
     AccountHome, AccountHomeError, AccountSetupKind, AccountSetupPhase, AccountSummary,
-    Nip46Removal, NostrAccountImport,
+    DecryptedNcryptsec, Nip46Removal, NostrAccountImport,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
@@ -7111,6 +7111,44 @@ impl MarmotAppRuntime {
         self.accounts.create_or_import_account(request).await
     }
 
+    /// Recovery for an identity supplied as a NIP-49 `ncryptsec` backup.
+    ///
+    /// Decryption runs off the async executor. The decrypted backup is carried
+    /// down to the setup import, which records a weak (0x00) backup's key
+    /// security atomically with the account; nothing is marked before the
+    /// pre-recovery directory reset, which would delete the mark.
+    pub async fn recover_incomplete_account_setup_encrypted(
+        &self,
+        ncryptsec: Zeroizing<String>,
+        passphrase: Zeroizing<String>,
+        request: AccountSetupRequest,
+        acknowledge_possible_key_package_orphan: bool,
+    ) -> Result<AccountSetupResult, AppError> {
+        let backup = onboarding::decrypt_account_backup(ncryptsec, passphrase).await?;
+        let nsec = backup.secret_nsec();
+        // A setup that already ran the reset — a retry after its KeyPackage
+        // publish failed, say — reports RetryRequired. That is the resume path,
+        // exactly as `login` with an nsec treats it, so keep going. Every other
+        // failure still stops here, and the reset's consent check runs first.
+        match self
+            .accounts
+            .reset_incomplete_account_setup(&nsec, acknowledge_possible_key_package_orphan)
+            .await
+        {
+            Ok(()) | Err(AppError::AccountSetupRetryRequired) => {}
+            Err(error) => return Err(error),
+        }
+        let request = AccountSetupRequest {
+            // The legacy partial-shape check and the reset still read an nsec;
+            // only the import is replaced by the decrypted backup.
+            import_nsec: Some(nsec),
+            ..request
+        };
+        self.accounts
+            .create_or_import_account_as(request, GeneratedIdentity::ResumeOrCreate, Some(&backup))
+            .await
+    }
+
     /// Wait until in-flight create/invite Welcome fanout has finished on every
     /// managed worker, while the relay plane is still live.
     pub async fn drain_in_flight_work(&self) -> Result<(), AppError> {
@@ -9189,7 +9227,7 @@ impl AccountManager {
         &self,
         request: AccountSetupRequest,
     ) -> Result<AccountSetupResult, AppError> {
-        self.create_or_import_account_as(request, GeneratedIdentity::ResumeOrCreate)
+        self.create_or_import_account_as(request, GeneratedIdentity::ResumeOrCreate, None)
             .await
     }
 
@@ -9202,7 +9240,7 @@ impl AccountManager {
         account_id_hex: &'a str,
         request: AccountSetupRequest,
     ) -> impl Future<Output = Result<AccountSetupResult, AppError>> + Send + 'a {
-        self.create_or_import_account_as(request, GeneratedIdentity::Continue(account_id_hex))
+        self.create_or_import_account_as(request, GeneratedIdentity::Continue(account_id_hex), None)
     }
 
     /// `account_id_hex` while its generated setup is still pending and may
@@ -9230,10 +9268,14 @@ impl AccountManager {
             .map(|_| account))
     }
 
+    /// `backup` is the decrypted NIP-49 secret behind `request.import_nsec`, when
+    /// the host signed in with one: it replaces the import call so a weak
+    /// backup's 0x00 key security is recorded atomically with the account.
     async fn create_or_import_account_as(
         &self,
         request: AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
+        backup: Option<&DecryptedNcryptsec>,
     ) -> Result<AccountSetupResult, AppError> {
         let observed = self.shared.observer.product().observed(
             crate::ProductFamily::Account,
@@ -9280,11 +9322,24 @@ impl AccountManager {
                         Err(error) => return Err(error.into()),
                     }
                     match self.signed_out_account_for_identity(identity)? {
-                        Some(account) => (account, None),
-                        None => self.create_nostr_account_from_setup(&request, generated)?,
+                        Some(account) => {
+                            // Reactivation imports nothing, so a weak backup's
+                            // 0x00 must be lowered here; the account is durable.
+                            if let Some(backup) = backup
+                                && backup.key_handled_insecurely()
+                            {
+                                self.app
+                                    .account_home()
+                                    .mark_key_handled_insecurely(&account.label)?;
+                            }
+                            (account, None)
+                        }
+                        None => self.create_nostr_account_from_setup_with_backup(
+                            &request, generated, backup,
+                        )?,
                     }
                 } else {
-                    self.create_nostr_account_from_setup(&request, generated)?
+                    self.create_nostr_account_from_setup_with_backup(&request, generated, backup)?
                 };
                 let reactivating_existing = account.signed_out;
                 let recent_relay_lists =
@@ -10420,7 +10475,16 @@ impl AccountManager {
         request: &AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
     ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
-        let result = self.create_nostr_account_from_setup_inner(request, generated);
+        self.create_nostr_account_from_setup_with_backup(request, generated, None)
+    }
+
+    fn create_nostr_account_from_setup_with_backup(
+        &self,
+        request: &AccountSetupRequest,
+        generated: GeneratedIdentity<'_>,
+        backup: Option<&DecryptedNcryptsec>,
+    ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
+        let result = self.create_nostr_account_from_setup_inner(request, generated, backup);
         self.app.inner.presentation_signals.catalog_changed();
         result
     }
@@ -10429,8 +10493,15 @@ impl AccountManager {
         &self,
         request: &AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
+        backup: Option<&DecryptedNcryptsec>,
     ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
         let account_home = self.app.account_home();
+        if let Some(backup) = backup {
+            // One atomic import records a weak backup's 0x00 key security before
+            // the account record becomes visible.
+            let imported = account_home.import_decrypted_ncryptsec_idempotent(backup)?;
+            return Ok((imported.account().clone(), Some(imported)));
+        }
         if let Some(nsec) = request.import_nsec.as_deref() {
             let imported = account_home.import_nostr_account_idempotent(nsec)?;
             return Ok((imported.account().clone(), Some(imported)));

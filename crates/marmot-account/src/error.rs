@@ -20,6 +20,12 @@ pub enum AccountHomeError {
     AccountUnlinked(String),
     #[error("invalid nsec or secret key")]
     InvalidSecretKey,
+    #[error("invalid encrypted secret key")]
+    InvalidEncryptedSecret,
+    #[error("wrong passphrase")]
+    WrongPassphrase,
+    #[error("unsupported encryption cost: {0}")]
+    UnsupportedEncryptionCost(u8),
     #[error("invalid Nostr public key")]
     InvalidPublicKey,
     #[error("invalid account label: {0}")]
