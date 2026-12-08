@@ -16058,6 +16058,82 @@ fn delete_reactions_intent_builds_one_kind_five_with_all_e_tags() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readding_reaction_within_same_second_mints_distinct_id_and_stays_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://reaction-readd.example")
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("reaction readd", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("solo group");
+    let group_hex = hex::encode(group.as_slice());
+    let target = client
+        .send(&group, b"target")
+        .await
+        .unwrap()
+        .message_ids
+        .remove(0);
+
+    let first_id = client
+        .react_to_message(&group, &target, "👍")
+        .await
+        .unwrap()
+        .message_ids
+        .remove(0);
+    let mut seen_ids = std::collections::HashSet::from([first_id]);
+    // Unreact and re-add three times back-to-back so consecutive toggles share
+    // the same wall-clock second and must each mint a fresh reaction id.
+    for _ in 0..3 {
+        client
+            .send_app_event(
+                &group,
+                AppMessageIntent::Unreact {
+                    target_message_id: target.clone(),
+                    emoji: Some("👍".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        let after_remove = app
+            .timeline_message("alice", &group_hex, &target)
+            .unwrap()
+            .unwrap();
+        assert!(after_remove.reactions.user_reactions.is_empty());
+
+        let readded_id = client
+            .react_to_message(&group, &target, "👍")
+            .await
+            .unwrap()
+            .message_ids
+            .remove(0);
+        assert!(
+            seen_ids.insert(readded_id.clone()),
+            "re-added reaction must not collide with a retracted reaction id"
+        );
+        let after_readd = app
+            .timeline_message("alice", &group_hex, &target)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_readd.reactions.user_reactions.len(), 1);
+        assert_eq!(
+            after_readd.reactions.user_reactions[0].sender,
+            alice.account_id_hex
+        );
+        assert_eq!(after_readd.reactions.user_reactions[0].emoji, "👍");
+        assert_eq!(
+            after_readd.reactions.user_reactions[0].reaction_message_id_hex,
+            readded_id
+        );
+    }
+}
+
 #[test]
 fn reply_intent_builds_kind_nine_with_e_and_q_tags() {
     let event = build(AppMessageIntent::Reply {
