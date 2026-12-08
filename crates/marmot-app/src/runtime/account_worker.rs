@@ -1968,7 +1968,6 @@ async fn run_app_runtime_account_worker(
         .subscribe_account_work(&account_label);
     let mut presentation_due = true;
     let mut avatar_due = true;
-    let mut attachment_due = true;
     let mut attachment_admission = attachments::Admission::with_tasks(worker_tasks);
     // Recovery and post-join work run on their own wakes and deadlines;
     // the tick only checks that none was missed (mdk#2923 step B).
@@ -2674,7 +2673,7 @@ async fn run_app_runtime_account_worker(
                             &command_tx,
                         );
                         avatar_due = true;
-                        attachment_due = true;
+                        schedule.wake(schedule::Job::AttachmentPass);
                         if settled.ratchet_tree_joined {
                             schedule.wake(schedule::Job::PostJoin);
                             schedule.wake(schedule::Job::Recovery);
@@ -3903,10 +3902,18 @@ async fn run_app_runtime_account_worker(
                 }
             }
             result = presentation_wakeups.changed() => {
-                if result.is_ok() { presentation_due = true; avatar_due = true; attachment_due = true; }
+                if result.is_ok() {
+                    presentation_due = true;
+                    avatar_due = true;
+                    schedule.wake(schedule::Job::AttachmentPass);
+                }
             }
             result = account_wakeups.changed() => {
-                if result.is_ok() { presentation_due = true; avatar_due = true; attachment_due = true; }
+                if result.is_ok() {
+                    presentation_due = true;
+                    avatar_due = true;
+                    schedule.wake(schedule::Job::AttachmentPass);
+                }
             }
             _ = tokio::task::yield_now(), if presentation_due => {
                 client.open_read_state_unit();
@@ -3932,38 +3939,8 @@ async fn run_app_runtime_account_worker(
                 }
             }
             more = attachment_admission.ready(), if attachment_admission.is_waiting() => {
-                attachment_due |= more;
-            }
-            _ = tokio::task::yield_now(), if attachment_due => {
-                client.open_read_state_unit();
-                if lifecycle.is_stopping() { continue 'worker; }
-                let step = shared.observer.performance().observe(RuntimeOp::WorkerAttachmentPass);
-                let attachment = attachments::schedule(&client, &shared, &media_http, &mut attachment_admission);
-                step.finish_app(&attachment);
-                let failed = attachment.is_err();
-                attachment_due = match attachment {
-                    Ok(more) => more,
-                    Err(_) => {
-                        tracing::warn!(target: "marmot_app::runtime", method = "attachment_acquisition",
-                            "attachment maintenance failed; retrying on next wakeup or in 15 s");
-                        false
-                    }
-                };
-                // A pass may have deleted media rows, which frees pages.
-                schedule.wake(schedule::Job::Housekeeping);
-                if !attachment_due {
-                    let (next, wall) = attachments::next_pass_at(&client, &attachment_admission);
-                    schedule.arm_timed(
-                        schedule::Job::AttachmentPass,
-                        Some(if failed {
-                            next.min(TokioInstant::now() + schedule::RETRY_WHILE_OWED)
-                        } else {
-                            next
-                        }),
-                        wall,
-                        crate::unix_now_seconds(),
-                        TokioInstant::now(),
-                    );
+                if more {
+                    schedule.wake(schedule::Job::AttachmentPass);
                 }
             }
             // Native input still being admitted takes its next turn as soon as
@@ -3995,7 +3972,6 @@ async fn run_app_runtime_account_worker(
                 // pending was missed. Count it; it runs on the next turn.
                 let owed_jobs = {
                     let flags = WatchdogFlags {
-                        attachment_due,
                         avatar_due,
                         presentation_due,
                         local_submission_due,
@@ -4040,7 +4016,6 @@ async fn run_app_runtime_account_worker(
                             job = job.as_str(), "scheduled job had work with no wake pending");
                     }
                     match job {
-                        schedule::Job::AttachmentPass => attachment_due = true,
                         schedule::Job::AvatarPass => avatar_due = true,
                         schedule::Job::PresentationPass => presentation_due = true,
                         schedule::Job::LocalSubmission => local_submission_due = true,
@@ -4049,11 +4024,8 @@ async fn run_app_runtime_account_worker(
                 }
                 phase.finish(TelemetryOutcome::Success);
             }
-            // Last: the runner's lanes send turns back to back for as long as
-            // a sweep lasts, and ahead of the arms above they kept durable
-            // sends and attachment passes waiting for the whole sweep
-            // (mdk#4091). The loop's top serves one per pass while other work
-            // is ready; an idle worker waits for the next one here.
+            // Idle wake only. The loop top already serves one queued recovery
+            // turn before polling for sends and scheduled work.
             turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
                 #[cfg(any(test, feature = "app-performance-telemetry"))]
                 let _turn_unit = unit.time(UnitKind::RunnerTurn);
@@ -4086,6 +4058,35 @@ async fn run_app_runtime_account_worker(
                 account_label: &account_label,
                 shared: &shared,
             };
+            if schedule.due(schedule::Job::AttachmentPass, now, now_wall) {
+                let job = schedule::Job::AttachmentPass;
+                let step = shared
+                    .observer
+                    .performance()
+                    .observe(RuntimeOp::WorkerAttachmentPass);
+                let result =
+                    attachments::schedule(&client, &shared, &media_http, &mut attachment_admission);
+                step.finish_app(&result);
+                if matches!(result, Ok(true)) {
+                    schedule.wake(job);
+                } else {
+                    let (mut next, wall) =
+                        attachments::next_pass_at(&client, &attachment_admission);
+                    if result.is_err() {
+                        tracing::warn!(target: "marmot_app::runtime", method = "attachment_acquisition",
+                            "attachment maintenance failed; retrying on next wakeup or in 15 s");
+                        next = next.min(TokioInstant::now() + schedule::RETRY_WHILE_OWED);
+                    }
+                    schedule.arm_timed(
+                        job,
+                        Some(next),
+                        wall,
+                        crate::unix_now_seconds(),
+                        TokioInstant::now(),
+                    );
+                }
+                schedule.wake(schedule::Job::Housekeeping);
+            }
             if schedule.due(schedule::Job::Recovery, now, now_wall) {
                 // Recovery applies inbound state, which can change what
                 // session maintenance owes (mdk#3265).
@@ -4104,7 +4105,6 @@ async fn run_app_runtime_account_worker(
             // A pass's deadline sets it due; the pass arms its next one
             // when it runs.
             for (job, due) in [
-                (schedule::Job::AttachmentPass, &mut attachment_due),
                 (schedule::Job::AvatarPass, &mut avatar_due),
                 (schedule::Job::PresentationPass, &mut presentation_due),
                 (schedule::Job::LocalSubmission, &mut local_submission_due),
@@ -4597,7 +4597,6 @@ async fn run_key_package_catch_up(
 /// the worker keeps for its passes and local submissions, legacy
 /// promotion's state, and the attachment admission.
 struct WatchdogFlags<'a> {
-    attachment_due: bool,
     avatar_due: bool,
     presentation_due: bool,
     local_submission_due: bool,
@@ -4613,9 +4612,7 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
     match job {
         schedule::Job::Recovery => client.recovery_owed(),
         schedule::Job::PostJoin => client.post_join_owed(),
-        schedule::Job::AttachmentPass => {
-            !flags.attachment_due && attachments::pass_owed_now(client, flags.admission)
-        }
+        schedule::Job::AttachmentPass => attachments::pass_owed_now(client, flags.admission),
         schedule::Job::AvatarPass => !flags.avatar_due && avatar_pass_owed_now(client),
         schedule::Job::PresentationPass => {
             !flags.presentation_due && presentation_pass_owed_now(client)
@@ -14384,7 +14381,6 @@ mod tests {
             .expect("no members to resolve");
         let admission = attachments::Admission::default();
         let flags = WatchdogFlags {
-            attachment_due: false,
             avatar_due: false,
             presentation_due: false,
             local_submission_due: false,

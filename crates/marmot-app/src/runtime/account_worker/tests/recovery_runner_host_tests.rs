@@ -1098,10 +1098,12 @@ async fn a_rejoin_the_survey_does_not_show_is_still_announced() {
     worker.runtime.shutdown_and_close().await.unwrap();
 }
 
+mod attachment;
+
 /// Counts the bounded history requests (sweeps) a relay answers; it holds
 /// none, so the runner's relay lanes return as fast as the relay replies.
-#[derive(Clone, Debug, Default)]
-struct CountedSweeps(Arc<AtomicUsize>);
+#[derive(Clone, Debug)]
+struct CountedSweeps(tokio::sync::watch::Sender<usize>);
 
 impl QueryPolicy for CountedSweeps {
     fn admit_query<'a>(
@@ -1109,27 +1111,28 @@ impl QueryPolicy for CountedSweeps {
         query: &'a RelayFilter,
         _addr: &'a std::net::SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
-        if query.until.is_some() && query.ids.is_none() {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        if query.until.is_some()
+            && query.ids.is_none()
+            && query
+                .generic_tags
+                .contains_key(&SingleLetterTag::from_char('h').unwrap())
+        {
+            self.0.send_modify(|count| *count += 1);
         }
         Box::pin(async { PolicyResult::Accept })
     }
 }
 
-/// A durable send in a healthy group completes while the runner sweeps the
-/// owed history of many other groups across its concurrent relay lanes. The
-/// lanes' worker turns arrive back to back for as long as that debt lasts;
-/// the worker took them ahead of the send, which then waited for the whole
-/// sweep to finish (mdk#4091).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_durable_send_completes_while_the_runner_sweeps_many_groups() {
+async fn sends_and_downloads_complete_during_recovery() {
     const OWING_GROUPS: usize = 64;
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let sweeps = CountedSweeps::default();
+    let (observed, mut sweeps) = tokio::sync::watch::channel(0);
     let mut relays = Vec::new();
     let mut urls = Vec::new();
     for _ in 0..3 {
-        let relay = LocalRelay::new(RelayBuilder::default().query_policy(sweeps.clone()));
+        let relay =
+            LocalRelay::new(RelayBuilder::default().query_policy(CountedSweeps(observed.clone())));
         relay.run().await.unwrap();
         urls.push(relay.url().await.to_string());
         relays.push(relay);
@@ -1139,8 +1142,11 @@ async fn a_durable_send_completes_while_the_runner_sweeps_many_groups() {
         .create_account("alice")
         .unwrap()
         .label;
-    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
-    let app = MarmotApp::with_relay_and_config(dir.path(), urls[0].clone(), config.clone());
+    let config = crate::MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged);
+    let app = MarmotApp::with_relay_and_config(dir.path(), urls[0].clone(), config);
     let mut client = app.client(&label).await.unwrap();
     let mut create = async |name: String, relay: &String| {
         let group = client
@@ -1167,7 +1173,7 @@ async fn a_durable_send_completes_while_the_runner_sweeps_many_groups() {
         (group, route)
     };
     let (healthy, _) = create("healthy".into(), &urls[0]).await;
-    let mut owing = Vec::new();
+    let mut owing = Vec::with_capacity(OWING_GROUPS);
     for index in 0..OWING_GROUPS {
         let relay = &urls[index % urls.len()];
         owing.push((
@@ -1175,6 +1181,7 @@ async fn a_durable_send_completes_while_the_runner_sweeps_many_groups() {
             relay.clone(),
         ));
     }
+    let attachment = attachment::prepare(&client, &healthy).await;
     drop(client);
 
     // Each owing route misses its own hour of history, one at a time back
@@ -1212,43 +1219,49 @@ async fn a_durable_send_completes_while_the_runner_sweeps_many_groups() {
         .shared_services()
         .use_private_recovery_credit_pool_for_test();
     runtime.reconcile_accounts().await.unwrap();
-    timeout(SETTLE, async {
-        while sweeps.0.load(Ordering::SeqCst) < 3 {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the runner starts sweeping the owing groups");
-
-    let started = Instant::now();
-    runtime
-        .submit_text(
-            &label,
-            &healthy,
-            "while recovery sweeps".into(),
-            "storm".into(),
-        )
+    timeout(SETTLE, sweeps.wait_for(|count| *count >= 3))
         .await
+        .expect("group sweeps started after reopening the account")
         .unwrap();
-    timeout(Duration::from_secs(5), async {
-        while !matches!(
-            runtime
+
+    let send = timeout(Duration::from_secs(5), async {
+        let accepted = runtime
+            .submit_text(
+                &label,
+                &healthy,
+                "while recovery sweeps".into(),
+                "storm".into(),
+            )
+            .await
+            .unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            if let Some(crate::LocalSendStatus::Completed(summary)) = runtime
                 .local_send_status(&label, &healthy, "storm")
-                .unwrap(),
-            Some(crate::LocalSendStatus::Completed(_))
-        ) {
-            sleep(Duration::from_millis(10)).await;
+                .unwrap()
+            {
+                assert_eq!(
+                    summary.accept_disposition,
+                    cgka_traits::SendAcceptDisposition::Published
+                );
+                assert_eq!(summary.message_ids, [accepted.message_id_hex]);
+                break;
+            }
+            tick.tick().await;
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("the send waited {:?} behind the sweep", started.elapsed()));
-    let swept = sweeps.0.load(Ordering::SeqCst);
-    timeout(SETTLE, async {
-        while sweeps.0.load(Ordering::SeqCst) == swept {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the runner was still sweeping when the send completed");
+    .await;
+    let download = timeout(
+        Duration::from_secs(5),
+        attachment.download(&runtime, &label, &healthy),
+    )
+    .await;
+    sweeps.borrow_and_update();
+    let next_sweep = timeout(SETTLE, sweeps.changed()).await;
     runtime.shutdown_and_close().await.unwrap();
+    send.expect("healthy-group send stalled during recovery");
+    download.expect("explicit download stalled during recovery");
+    next_sweep
+        .expect("group sweeps continued after foreground work")
+        .unwrap();
 }

@@ -28,6 +28,7 @@ mod recovery_scorecard;
 mod app_generated_variance;
 mod app_runtime_adapter;
 mod app_runtime_interaction_journeys;
+mod large_account_send;
 mod public_app_families;
 
 #[derive(Clone, Copy, Debug)]

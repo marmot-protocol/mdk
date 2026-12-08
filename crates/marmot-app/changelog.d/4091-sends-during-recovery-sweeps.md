@@ -1,3 +1,3 @@
 ### Fixed
 
-- Messages and attachment transfers no longer wait for a background history recovery to finish. On accounts with many groups, recovery could keep the account worker busy for minutes after startup or a reconnect, and every queued send on the account waited until it ended. The worker now serves sends and attachment passes ahead of recovery and still gives recovery a turn on every pass (#4091).
+- Background history recovery could delay sends and attachment downloads in unrelated chats on the same account. The worker now services pending sends and downloads while recovery continues (#4091).
