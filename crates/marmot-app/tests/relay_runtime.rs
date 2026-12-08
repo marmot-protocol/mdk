@@ -14800,6 +14800,16 @@ async fn direct_reuse_preserves_roles() {
             )
         })
         .await;
+        // Publish Bob's replacement KeyPackage before the next invite so
+        // Alice's lookup does not race with the shared directory journal fence
+        // and report Bob `Incomplete` (mdk#3951).
+        runtime.run_due_maintenance(bob_id).await.unwrap();
+        let replaced = runtime
+            .key_package_maintenance_status(bob_id)
+            .await
+            .unwrap()
+            .expect("Bob has a KeyPackage lifecycle");
+        assert!(replaced.pending_replacement.is_none());
         group_ids.push(group_id);
     }
     let expected =

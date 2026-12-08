@@ -953,6 +953,16 @@ async fn a_burst_of_quiet_joins_costs_recovery_linear_in_the_joins() {
         })
         .await
         .expect("the joiner joins");
+        // Publish the joiner's replacement KeyPackage before the next invite
+        // so the creator's lookup does not race with the shared directory
+        // journal fence and report the joiner `Incomplete` (mdk#3951).
+        runtime.run_due_maintenance(&joiner.label).await.unwrap();
+        let replaced = runtime
+            .key_package_maintenance_status(&joiner.label)
+            .await
+            .unwrap()
+            .expect("joiner has a KeyPackage lifecycle");
+        assert!(replaced.pending_replacement.is_none());
         let joined = crate::unix_now_seconds();
         while crate::unix_now_seconds() <= joined + 1 {
             sleep(Duration::from_millis(20)).await;
