@@ -71,6 +71,7 @@ async fn seal_native_welcomes(welcomes: &[OutboundWelcome]) -> Vec<cgka_traits::
     for welcome in welcomes {
         sealed.push(cgka_traits::SealedWelcome {
             local_id: welcome.local_id.clone(),
+            rewrap_material: None,
             message: MockSealer.seal_welcome(welcome).await.unwrap(),
         });
     }

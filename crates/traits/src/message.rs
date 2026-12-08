@@ -204,6 +204,11 @@ pub enum StoredMessagePayload {
         expiry: Option<WelcomeExpiry>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ratchet_tree_blob_sha256: Option<[u8; 32]>,
+        /// Opaque transport re-wrap material (for Nostr, the signed kind-13
+        /// seal) so reactive NIP-13 PoW retries survive restarts and large
+        /// invite batches without invoking the account signer again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewrap_material: Option<Vec<u8>>,
     },
     StagedInviteWelcome {
         message: TransportMessage,
@@ -214,6 +219,8 @@ pub enum StoredMessagePayload {
         deliver_until: Option<Timestamp>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_package_event_id: Option<MessageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewrap_material: Option<Vec<u8>>,
     },
     OpenMlsWire(TransportMessage),
     SignedOpenMlsWire {
@@ -278,6 +285,7 @@ impl StoredMessagePayload {
             key_package_event_id: None,
             expiry: None,
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         }
     }
 
@@ -293,6 +301,7 @@ impl StoredMessagePayload {
             key_package_ref,
             deliver_until,
             key_package_event_id: None,
+            rewrap_material: None,
         }
     }
 
@@ -336,6 +345,21 @@ impl StoredMessagePayload {
         } = &mut self
         {
             *ratchet_tree_blob_sha256 = blob_sha256;
+        }
+        self
+    }
+
+    /// Attach or clear opaque transport re-wrap material on an `OutboundWelcome`
+    /// or `StagedInviteWelcome`.
+    pub fn with_rewrap_material(mut self, material: Option<Vec<u8>>) -> Self {
+        if let Self::OutboundWelcome {
+            rewrap_material, ..
+        }
+        | Self::StagedInviteWelcome {
+            rewrap_material, ..
+        } = &mut self
+        {
+            *rewrap_material = material;
         }
         self
     }
@@ -598,6 +622,25 @@ impl StoredMessagePayload {
         }
     }
 
+    /// Opaque transport re-wrap material stored alongside a sealed Welcome, if any.
+    pub fn welcome_rewrap_material(&self) -> Option<&[u8]> {
+        match self {
+            Self::OutboundWelcome {
+                rewrap_material, ..
+            }
+            | Self::StagedInviteWelcome {
+                rewrap_material, ..
+            } => rewrap_material.as_deref(),
+            Self::RawTransport(_)
+            | Self::OpenMlsWire(_)
+            | Self::SignedOpenMlsWire { .. }
+            | Self::OwnCommitWire { .. }
+            | Self::StagedSiblingWelcome { .. }
+            | Self::OutboundSiblingWelcome { .. }
+            | Self::UnsealedWelcome { .. } => None,
+        }
+    }
+
     pub fn as_openmls_wire(&self) -> Option<&TransportMessage> {
         match self {
             Self::RawTransport(_)
@@ -716,6 +759,71 @@ fn encode_stored_message_payload_v2(
             out.push(0);
             encode_transport_message(message, &mut out)?;
         }
+        // An OutboundWelcome carrying PoW re-wrap material takes variant 21 so
+        // every optional field and rewrap_material survive round-trip without
+        // altering variants 0..=20 bytes.
+        StoredMessagePayload::OutboundWelcome {
+            message,
+            origin_commit_id,
+            key_package_ref,
+            deliver_until,
+            key_package_event_id,
+            expiry,
+            ratchet_tree_blob_sha256,
+            rewrap_material: Some(rewrap_material),
+        } => {
+            out.push(21);
+            encode_transport_message(message, &mut out)?;
+            encode_option(origin_commit_id.as_ref(), &mut out, |value, out| {
+                encode_var_bytes(value.as_slice(), out, "Welcome origin commit id")
+            })?;
+            encode_option(key_package_ref.as_ref(), &mut out, |value, out| {
+                encode_var_bytes(value, out, "Welcome KeyPackageRef")
+            })?;
+            encode_option(deliver_until.as_ref(), &mut out, |value, out| {
+                out.extend_from_slice(&value.0.to_be_bytes());
+                Ok(())
+            })?;
+            encode_option(key_package_event_id.as_ref(), &mut out, |value, out| {
+                encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
+            })?;
+            encode_option(expiry.as_ref(), &mut out, |value, out| {
+                out.push(welcome_expiry_byte(*value));
+                Ok(())
+            })?;
+            encode_option(ratchet_tree_blob_sha256.as_ref(), &mut out, |value, out| {
+                out.extend_from_slice(value);
+                Ok(())
+            })?;
+            encode_var_bytes(rewrap_material, &mut out, "Welcome rewrap material")?;
+        }
+        StoredMessagePayload::StagedInviteWelcome {
+            message,
+            origin_commit_id,
+            key_package_ref,
+            deliver_until,
+            key_package_event_id,
+            rewrap_material: Some(rewrap_material),
+        } => {
+            out.push(22);
+            encode_transport_message(message, &mut out)?;
+            encode_var_bytes(
+                origin_commit_id.as_slice(),
+                &mut out,
+                "staged Welcome origin commit id",
+            )?;
+            encode_option(key_package_ref.as_ref(), &mut out, |value, out| {
+                encode_var_bytes(value, out, "Welcome KeyPackageRef")
+            })?;
+            encode_option(deliver_until.as_ref(), &mut out, |value, out| {
+                out.extend_from_slice(&value.0.to_be_bytes());
+                Ok(())
+            })?;
+            encode_option(key_package_event_id.as_ref(), &mut out, |value, out| {
+                encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
+            })?;
+            encode_var_bytes(rewrap_material, &mut out, "staged Welcome rewrap material")?;
+        }
         // An external-reference OutboundWelcome takes variant 19 so every optional
         // field and its blob SHA-256 survive round-trip without altering 0..=18 bytes.
         StoredMessagePayload::OutboundWelcome {
@@ -726,6 +834,7 @@ fn encode_stored_message_payload_v2(
             key_package_event_id,
             expiry,
             ratchet_tree_blob_sha256: Some(blob_sha256),
+            rewrap_material: None,
         } => {
             out.push(19);
             encode_transport_message(message, &mut out)?;
@@ -759,6 +868,7 @@ fn encode_stored_message_payload_v2(
             key_package_event_id,
             expiry: Some(expiry),
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         } => {
             out.push(16);
             encode_transport_message(message, &mut out)?;
@@ -784,6 +894,7 @@ fn encode_stored_message_payload_v2(
             key_package_event_id: Some(key_package_event_id),
             expiry: None,
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         } => {
             out.push(14);
             encode_transport_message(message, &mut out)?;
@@ -803,6 +914,7 @@ fn encode_stored_message_payload_v2(
             key_package_ref,
             deliver_until,
             key_package_event_id: Some(key_package_event_id),
+            rewrap_material: None,
         } => {
             out.push(15);
             encode_transport_message(message, &mut out)?;
@@ -829,6 +941,7 @@ fn encode_stored_message_payload_v2(
             key_package_event_id: None,
             expiry: None,
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         } => {
             if let Some(origin) = origin_commit_id {
                 out.push(13);
@@ -857,6 +970,7 @@ fn encode_stored_message_payload_v2(
             key_package_ref,
             deliver_until,
             key_package_event_id: None,
+            rewrap_material: None,
         } => {
             out.push(match (key_package_ref, deliver_until) {
                 (_, Some(_)) => 9,
@@ -1067,6 +1181,7 @@ fn decode_stored_message_payload_v2(
             key_package_event_id: None,
             expiry: None,
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         },
         2 => StoredMessagePayload::OpenMlsWire(decoder.transport_message()?),
         3 => StoredMessagePayload::SignedOpenMlsWire {
@@ -1087,6 +1202,7 @@ fn decode_stored_message_payload_v2(
             key_package_ref: None,
             deliver_until: None,
             key_package_event_id: None,
+            rewrap_material: None,
         },
         6 => StoredMessagePayload::OutboundWelcome {
             message: decoder.transport_message()?,
@@ -1096,6 +1212,7 @@ fn decode_stored_message_payload_v2(
             key_package_event_id: None,
             expiry: None,
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         },
         7 => StoredMessagePayload::StagedInviteWelcome {
             message: decoder.transport_message()?,
@@ -1103,6 +1220,7 @@ fn decode_stored_message_payload_v2(
             key_package_ref: Some(decoder.var_bytes("Welcome KeyPackageRef")?),
             deliver_until: None,
             key_package_event_id: None,
+            rewrap_material: None,
         },
         8 => StoredMessagePayload::OutboundWelcome {
             message: decoder.transport_message()?,
@@ -1113,6 +1231,7 @@ fn decode_stored_message_payload_v2(
             key_package_event_id: None,
             expiry: None,
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         },
         9 => StoredMessagePayload::StagedInviteWelcome {
             message: decoder.transport_message()?,
@@ -1121,6 +1240,7 @@ fn decode_stored_message_payload_v2(
                 .option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?,
             deliver_until: Some(Timestamp(decoder.u64("Welcome delivery deadline")?)),
             key_package_event_id: None,
+            rewrap_material: None,
         },
         10 => StoredMessagePayload::StagedSiblingWelcome {
             welcome: decoder.var_bytes("sibling Welcome")?,
@@ -1160,6 +1280,7 @@ fn decode_stored_message_payload_v2(
             key_package_event_id: None,
             expiry: None,
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         },
         14 => StoredMessagePayload::OutboundWelcome {
             message: decoder.transport_message()?,
@@ -1177,6 +1298,7 @@ fn decode_stored_message_payload_v2(
             )),
             expiry: None,
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         },
         15 => StoredMessagePayload::StagedInviteWelcome {
             message: decoder.transport_message()?,
@@ -1188,6 +1310,7 @@ fn decode_stored_message_payload_v2(
             key_package_event_id: Some(MessageId::new(
                 decoder.var_bytes("Welcome KeyPackage event id")?,
             )),
+            rewrap_material: None,
         },
         16 => StoredMessagePayload::OutboundWelcome {
             message: decoder.transport_message()?,
@@ -1207,6 +1330,7 @@ fn decode_stored_message_payload_v2(
             })?,
             expiry: Some(decoder.welcome_expiry()?),
             ratchet_tree_blob_sha256: None,
+            rewrap_material: None,
         },
         17 => decoder.unsealed_welcome(false)?,
         18 => decoder.unsealed_welcome(true)?,
@@ -1228,6 +1352,7 @@ fn decode_stored_message_payload_v2(
             })?,
             expiry: decoder.option(|decoder| decoder.welcome_expiry())?,
             ratchet_tree_blob_sha256: Some(decoder.fixed_32("ratchet_tree blob sha256")?),
+            rewrap_material: None,
         },
         20 => {
             let welcome = decoder.outbound_welcome_with_ref()?;
@@ -1272,6 +1397,41 @@ fn decode_stored_message_payload_v2(
                 ratchet_tree_pending,
             }
         }
+        21 => StoredMessagePayload::OutboundWelcome {
+            message: decoder.transport_message()?,
+            origin_commit_id: decoder.option(|decoder| {
+                Ok(MessageId::new(
+                    decoder.var_bytes("Welcome origin commit id")?,
+                ))
+            })?,
+            key_package_ref: decoder
+                .option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?,
+            deliver_until: decoder
+                .option(|decoder| Ok(Timestamp(decoder.u64("Welcome delivery deadline")?)))?,
+            key_package_event_id: decoder.option(|decoder| {
+                Ok(MessageId::new(
+                    decoder.var_bytes("Welcome KeyPackage event id")?,
+                ))
+            })?,
+            expiry: decoder.option(|decoder| decoder.welcome_expiry())?,
+            ratchet_tree_blob_sha256: decoder
+                .option(|decoder| decoder.fixed_32("ratchet_tree blob sha256"))?,
+            rewrap_material: Some(decoder.var_bytes("Welcome rewrap material")?),
+        },
+        22 => StoredMessagePayload::StagedInviteWelcome {
+            message: decoder.transport_message()?,
+            origin_commit_id: MessageId::new(decoder.var_bytes("staged Welcome origin commit id")?),
+            key_package_ref: decoder
+                .option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?,
+            deliver_until: decoder
+                .option(|decoder| Ok(Timestamp(decoder.u64("Welcome delivery deadline")?)))?,
+            key_package_event_id: decoder.option(|decoder| {
+                Ok(MessageId::new(
+                    decoder.var_bytes("Welcome KeyPackage event id")?,
+                ))
+            })?,
+            rewrap_material: Some(decoder.var_bytes("staged Welcome rewrap material")?),
+        },
         variant => {
             return Err(invalid(format!(
                 "unknown stored-message payload variant {variant}"
@@ -2615,5 +2775,65 @@ mod stored_payload_codec_tests {
         let mut noncanonical = value.encode().unwrap();
         noncanonical.splice(8..9, [0x40, 0x01]);
         assert!(StoredMessagePayload::decode(&noncanonical).is_err());
+    }
+
+    #[test]
+    fn v2_welcome_rewrap_material_round_trips_and_none_keeps_prior_encoding() {
+        let welcome = TransportMessage {
+            id: MessageId::new([0x41; 32]),
+            payload: b"gift-wrap-json".to_vec(),
+            timestamp: Timestamp(1_700_000_000),
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".into()),
+            envelope: TransportEnvelope::Welcome {
+                recipient: MemberId::new([0x42; 32]),
+            },
+        };
+        let outbound_without = StoredMessagePayload::outbound_welcome(
+            welcome.clone(),
+            Some(MessageId::new([0x43; 32])),
+            Some(vec![0x44; 32]),
+            Some(Timestamp(1_700_000_999)),
+        )
+        .with_key_package_event_id(Some(MessageId::new([0x45; 32])))
+        .with_ratchet_tree_blob_sha256(Some([0x46; 32]));
+        let outbound_with = outbound_without
+            .clone()
+            .with_rewrap_material(Some(b"signed-kind-13-seal".to_vec()));
+        let encoded_with = outbound_with.encode().unwrap();
+        assert_eq!(encoded_with[7], 21);
+        let decoded_with = StoredMessagePayload::decode(&encoded_with).unwrap();
+        assert_eq!(decoded_with, outbound_with);
+        assert_eq!(
+            decoded_with.welcome_rewrap_material(),
+            Some(b"signed-kind-13-seal".as_slice())
+        );
+        assert_eq!(
+            decoded_with.with_rewrap_material(None).encode().unwrap(),
+            outbound_without.encode().unwrap()
+        );
+
+        let staged_without = StoredMessagePayload::staged_invite_welcome(
+            welcome,
+            MessageId::new([0x47; 32]),
+            Some(vec![0x48; 32]),
+            Some(Timestamp(1_700_001_000)),
+        )
+        .with_key_package_event_id(Some(MessageId::new([0x49; 32])));
+        let staged_with = staged_without
+            .clone()
+            .with_rewrap_material(Some(b"staged-kind-13-seal".to_vec()));
+        let encoded_staged = staged_with.encode().unwrap();
+        assert_eq!(encoded_staged[7], 22);
+        let decoded_staged = StoredMessagePayload::decode(&encoded_staged).unwrap();
+        assert_eq!(decoded_staged, staged_with);
+        assert_eq!(
+            decoded_staged.welcome_rewrap_material(),
+            Some(b"staged-kind-13-seal".as_slice())
+        );
+        assert_eq!(
+            decoded_staged.with_rewrap_material(None).encode().unwrap(),
+            staged_without.encode().unwrap()
+        );
     }
 }

@@ -1698,6 +1698,7 @@ fn current_group_rejects_colliding_founding_welcome_delivery_ids_atomically() {
             message.id = colliding_id.clone();
             SealedWelcome {
                 local_id: welcome.local_id.clone(),
+                rewrap_material: None,
                 message,
             }
         })

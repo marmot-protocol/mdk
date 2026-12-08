@@ -54,6 +54,7 @@ impl From<OversizedEvent> for InviteRefusal {
 /// neither row.
 pub(super) struct V5WelcomePass {
     welcome_id: cgka_traits::MessageId,
+    source: cgka_traits::transport::TransportSource,
     group_ref: audit_v5::GroupRef,
     started: audit_v5::WelcomePublishStarted,
     recorded: bool,
@@ -614,26 +615,36 @@ where
 
     /// The v5 rows of one publish pass over `endpoints` of the Welcome
     /// `facts` describe, ready for [`V5WelcomePass::start`].
+    ///
+    /// `published_message` is the exact wire event being published in this
+    /// pass (which may be a mined PoW re-wrap from `fanout.pow_message` rather
+    /// than the canonical Welcome): `op_id` stays keyed by the canonical
+    /// Welcome id while `outer_event_ref` records the actual outer event id
+    /// sent on the wire so sender and recipient audit records join.
     pub(super) fn v5_welcome_pass(
         &self,
         facts: Option<cgka_engine::engine::OutboundWelcomeAuditFacts>,
+        published_message: &TransportMessage,
         endpoints: &[TransportEndpoint],
         required_acks: usize,
         accepted_before: usize,
         route_source: audit_v5::RouteSource,
     ) -> Option<V5WelcomePass> {
         let v5 = self.v5_welcome_of(facts?)?;
+        let outer_event_ref =
+            v5_outbound_welcome_ref(&published_message.id, &published_message.source)?;
         let (targets, target_count, targets_complete) = v5_pass_targets(endpoints)?;
         let required_acks = u32::try_from(required_acks).ok()?;
         let accepted_before_count = u32::try_from(accepted_before).ok()?;
         Some(V5WelcomePass {
             welcome_id: v5.facts.id.clone(),
+            source: published_message.source.clone(),
             group_ref: v5.group_ref,
             started: audit_v5::WelcomePublishStarted {
                 op_id: v5.op_id,
                 // Replaced by a fresh id when the pass starts.
                 attempt_id: "00".repeat(16).try_into().ok()?,
-                outer_event_ref: v5.outer,
+                outer_event_ref,
                 recipient_ref: v5.recipient_ref,
                 route_source,
                 targets,
@@ -652,6 +663,16 @@ where
     /// endpoint results are incomplete, and is `None` when the pass's
     /// bookkeeping could not be saved; retention is the Welcome's delivery
     /// status as the pass left it.
+    ///
+    /// When `pow_wraps` recorded reactive PoW retries for `owned_endpoints`,
+    /// the pass's own finished row truthfully reports Attempt 1's outcome for
+    /// its outer event id, and each reactive PoW retry is recorded as its own
+    /// `(WelcomePublishStarted, WelcomePublishFinished)` pair with the mined
+    /// outer event id under the same canonical `op_id`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "v5 publish-finished recording needs the pass, observed report, endpoints, stored total, policy, PoW retry cache, and pass-owned endpoints"
+    )]
     pub(super) fn record_v5_welcome_publish_finished(
         &self,
         pass: &Option<V5WelcomePass>,
@@ -659,6 +680,8 @@ where
         attempted: &[TransportEndpoint],
         accepted_total: Option<usize>,
         required_acks: usize,
+        pow_wraps: Option<&welcome_pow::PowWrapCache>,
+        owned_endpoints: &[TransportEndpoint],
     ) {
         let Some(pass) = pass.as_ref().filter(|pass| pass.recorded) else {
             return;
@@ -680,6 +703,8 @@ where
             accepted_total,
             required_acks,
             status,
+            pow_wraps,
+            owned_endpoints,
         );
     }
 }
@@ -714,6 +739,7 @@ impl V5WelcomePass {
         let (targets, target_count, targets_complete) = v5_pass_targets(endpoints)?;
         Some(Self {
             welcome_id: self.welcome_id.clone(),
+            source: self.source.clone(),
             group_ref: self.group_ref.clone(),
             started: audit_v5::WelcomePublishStarted {
                 route_source: audit_v5::RouteSource::RetainedTarget,
@@ -737,6 +763,8 @@ impl V5WelcomePass {
         result: &Result<TransportPublishReport, TransportAdapterError>,
         attempted: &[TransportEndpoint],
         required_acks: usize,
+        pow_wraps: Option<&welcome_pow::PowWrapCache>,
+        owned_endpoints: &[TransportEndpoint],
     ) {
         let endpoint_report;
         let report = match result {
@@ -752,12 +780,145 @@ impl V5WelcomePass {
             }
             Err(_) => None,
         };
-        self.record_finished(audit, report, attempted, None, required_acks, None);
+        self.record_finished(
+            audit,
+            report,
+            attempted,
+            None,
+            required_acks,
+            None,
+            pow_wraps,
+            owned_endpoints,
+        );
     }
 
     /// The finished row; `status` is the Welcome's delivery status after
     /// the pass, read only when `accepted_total` was stored.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "v5 publish-finished recording needs the recorder, report, endpoints, stored total, policy, status, PoW retry cache, and pass-owned endpoints"
+    )]
     fn record_finished(
+        &self,
+        audit: &SharedRecorder,
+        report: Option<&TransportPublishReport>,
+        attempted: &[TransportEndpoint],
+        accepted_total: Option<usize>,
+        required_acks: usize,
+        mut status: Option<OutboundWelcomeStatus>,
+        pow_wraps: Option<&welcome_pow::PowWrapCache>,
+        owned_endpoints: &[TransportEndpoint],
+    ) {
+        if !self.recorded {
+            return;
+        }
+        let delta = pow_wraps
+            .map(|cache| cache.take_audit_delta_for(owned_endpoints))
+            .unwrap_or_default();
+        if delta.is_empty() {
+            self.emit_finished_row(
+                audit,
+                report,
+                attempted,
+                accepted_total,
+                required_acks,
+                status,
+            );
+            return;
+        }
+
+        // Reconstruct Attempt 1's truthful outcome for its outer event id by
+        // restoring each retried endpoint's initial `pow:` failure instead of
+        // falsely crediting Attempt 1's outer event id with the retry's ack.
+        let attempt1_report = match report {
+            Some(merged) => {
+                let mut initial = merged.clone();
+                initial
+                    .accepted
+                    .retain(|receipt| !delta.initial_failures.contains_key(&receipt.endpoint));
+                initial
+                    .failed
+                    .retain(|failure| !delta.initial_failures.contains_key(&failure.endpoint));
+                initial
+                    .failed
+                    .extend(delta.initial_failures.values().cloned());
+                initial
+            }
+            None => TransportPublishReport {
+                message_id: self.welcome_id.clone(),
+                accepted: Vec::new(),
+                failed: delta.initial_failures.values().cloned().collect(),
+                required_acks,
+            },
+        };
+        let mut running_accepted = self.started.accepted_before_count as usize;
+        let attempt1_acks = attempt1_report.accepted.len();
+        running_accepted = running_accepted.saturating_add(attempt1_acks);
+        let attempt1_total =
+            accepted_total.map(|final_total| running_accepted.min(final_total).max(attempt1_acks));
+        self.emit_finished_row(
+            audit,
+            Some(&attempt1_report),
+            attempted,
+            attempt1_total,
+            required_acks,
+            None,
+        );
+
+        let retry_count = delta.retry_attempts.len();
+        for (idx, retry) in delta.retry_attempts.iter().enumerate() {
+            let Some(retry_outer) = v5_outbound_welcome_ref(&retry.published_id, &self.source)
+            else {
+                continue;
+            };
+            let Some((targets, target_count, targets_complete)) = v5_pass_targets(&retry.endpoints)
+            else {
+                continue;
+            };
+            let Ok(accepted_before_count) = u32::try_from(running_accepted) else {
+                continue;
+            };
+            let mut retry_pass = Self {
+                welcome_id: self.welcome_id.clone(),
+                source: self.source.clone(),
+                group_ref: self.group_ref.clone(),
+                started: audit_v5::WelcomePublishStarted {
+                    outer_event_ref: retry_outer,
+                    targets,
+                    target_count: Some(target_count),
+                    targets_complete,
+                    accepted_before_count,
+                    ..self.started.clone()
+                },
+                recorded: false,
+            };
+            retry_pass.start(audit);
+            let retry_acks = retry
+                .report
+                .as_ref()
+                .map_or(0, |retry_report| retry_report.accepted.len());
+            running_accepted = running_accepted.saturating_add(retry_acks);
+            let is_last = idx + 1 == retry_count;
+            let retry_total = accepted_total.map(|final_total| {
+                if is_last {
+                    final_total.max(retry_acks)
+                } else {
+                    running_accepted.min(final_total).max(retry_acks)
+                }
+            });
+            let retry_status = if is_last { status.take() } else { None };
+            retry_pass.emit_finished_row(
+                audit,
+                retry.report.as_ref(),
+                &retry.endpoints,
+                retry_total,
+                required_acks,
+                retry_status,
+            );
+        }
+    }
+
+    fn emit_finished_row(
         &self,
         audit: &SharedRecorder,
         report: Option<&TransportPublishReport>,

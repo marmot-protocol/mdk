@@ -109,6 +109,7 @@ async fn assert_restart_schedule(required_acks: usize, replay: InboundReplay) {
             TransportEndpointFailure {
                 pre_send: false,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: secondary,
                 reason: "acknowledgement unknown".into(),
                 kind: TransportEndpointFailureKind::PossiblyExposed,

@@ -229,6 +229,9 @@ pub(super) struct RemainingPass {
     /// Whether an error of the first pass may have reached a relay.
     first_exposure: bool,
     v5_welcome: Option<V5WelcomePass>,
+    /// Shared per-Welcome PoW wrap cache so late reactive PoW retries persist
+    /// their mined wrap and emit truthful v5 outer_event_ref audit rows.
+    pow_wraps: Arc<welcome_pow::PowWrapCache>,
     /// The Welcome's acknowledgement policy.
     required_acks: usize,
     answers: Vec<RelayAnswer>,
@@ -304,6 +307,7 @@ impl<'a> RemainingWelcomeSends<'a> {
                 first_report: joined_report(&attempt.message_id, attempt.required_acks, answers),
                 first_exposure,
                 v5_welcome,
+                pow_wraps: Arc::clone(&attempt.pow_wraps),
                 required_acks: attempt.required_acks,
                 answers: Vec::new(),
             },
@@ -418,6 +422,8 @@ impl RemainingPass {
                 &Ok(self.report()),
                 &self.endpoints,
                 self.required_acks,
+                Some(&self.pow_wraps),
+                &self.endpoints,
             );
         }
     }
@@ -459,9 +465,12 @@ where
                 &pass.endpoints,
                 None,
                 pass.required_acks,
+                Some(&pass.pow_wraps),
+                &pass.endpoints,
             );
             return read.map(|_| met).map_err(Into::into);
         };
+        persist_higher_pow_wrap(&mut fanout, &pass.pow_wraps, self.session.sealer.as_ref());
         for (asked, result) in &pass.answers {
             if let Err(error) = result
                 && !publish_error_reached_no_relay(error, asked)
@@ -548,6 +557,8 @@ where
                 report: Some(&whole_attempt),
                 counts_attempt: first_pass_unsaved,
             },
+            Some(&pass.pow_wraps),
+            &pass.endpoints,
         )?;
         self.settle_met_welcome(&fanout.exact_message, accepted_total, fanout.required_acks);
         self.record_v5_welcome_publish_finished(
@@ -556,6 +567,8 @@ where
             &pass.endpoints,
             Some(accepted_total),
             fanout.required_acks,
+            Some(&pass.pow_wraps),
+            &pass.endpoints,
         );
         Ok(PublishStatus {
             possible_ambiguous_exposure: fanout.possible_exposure,

@@ -285,6 +285,7 @@ pub fn lower_stack_rows() -> Vec<ErrorKindRow> {
                 kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
                 rejection_category: Some(cgka_traits::TransportEndpointRejectionCategory::TooLarge),
                 size_class: Some(crate::EventSizeClass::Under64Kib),
+                required_pow_difficulty: None,
             }],
         );
         failure.event_size_class = Some(crate::EventSizeClass::Under64Kib);

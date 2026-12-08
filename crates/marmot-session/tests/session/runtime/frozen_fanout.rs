@@ -720,7 +720,7 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
                     reason: "relay rejected the event".into(),
                     kind,
                     rejection_category: Some(category),
-                },
+                required_pow_difficulty: None },
             )
             .unwrap();
         assert!(fanout.outcome().fanout_complete);
@@ -987,6 +987,7 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
             TransportEndpointFailure {
                 pre_send: false,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: endpoint.clone(),
                 reason: "acknowledgement unknown".into(),
                 kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -1173,6 +1174,7 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
             TransportEndpointFailure {
                 pre_send: false,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: secondary.clone(),
                 reason: "acknowledgement unknown".into(),
                 kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -1199,6 +1201,7 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: secondary.clone(),
                     reason: "second required acknowledgement unknown".into(),
                     kind: TransportEndpointFailureKind::PossiblyExposed,

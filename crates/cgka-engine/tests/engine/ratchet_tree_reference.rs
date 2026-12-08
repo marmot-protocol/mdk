@@ -1955,6 +1955,7 @@ fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1()
     let reference = uploaded_blob.to_reference(available_until).unwrap();
     let sealed_carol = cgka_traits::engine::SealedWelcome {
         local_id: carol_unsealed.local_id.clone(),
+        rewrap_material: None,
         message: raw_welcome_message(
             sha256_id(b"carol-sealed-ext"),
             carol_unsealed.payload.ciphertext.clone(),
@@ -2280,6 +2281,7 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
         }
         sealed.push(cgka_traits::engine::SealedWelcome {
             local_id: w.local_id.clone(),
+            rewrap_material: None,
             message: raw_welcome_message(tid, w.payload.ciphertext.clone(), w.recipient.clone()),
         });
     }
@@ -2517,6 +2519,7 @@ fn bind_sealed_welcomes_rejects_external_row_without_blob_release() {
     let w = &welcomes[0];
     let fake_sealed = cgka_traits::engine::SealedWelcome {
         local_id: w.local_id.clone(),
+        rewrap_material: None,
         message: raw_welcome_message(
             sha256_id(w.local_id.as_slice()),
             w.payload.ciphertext.clone(),
@@ -2759,6 +2762,7 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
     let reference = uploaded_blob.to_reference(available_until).unwrap();
     let sealed_carol = cgka_traits::engine::SealedWelcome {
         local_id: carol_unsealed.local_id.clone(),
+        rewrap_material: None,
         message: raw_welcome_message(
             sha256_id(b"carol-ext-no-pending-prop"),
             carol_unsealed.payload.ciphertext.clone(),

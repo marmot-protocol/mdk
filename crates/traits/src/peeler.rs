@@ -170,6 +170,57 @@ pub trait InboxSealer: Send + Sync {
         welcome: &OutboundWelcome,
     ) -> Result<TransportMessage, PeelerError>;
 
+    /// Seal `welcome` with at least `pow_difficulty` leading zero bits on its
+    /// outer transport event (e.g. NIP-13 on a NIP-59 gift wrap). A difficulty
+    /// of `0` matches [`Self::seal_welcome`]. Transports without outer PoW
+    /// ignore the hint and delegate to [`Self::seal_welcome`].
+    async fn seal_welcome_with_pow(
+        &self,
+        welcome: &OutboundWelcome,
+        pow_difficulty: u8,
+    ) -> Result<TransportMessage, PeelerError> {
+        let _ = pow_difficulty;
+        self.seal_welcome(welcome).await
+    }
+
+    /// Seal `welcome` with `pow_difficulty` and also return opaque re-wrap
+    /// material (for Nostr, the signed kind-13 seal) that callers persist
+    /// alongside the owed Welcome so [`Self::rewrap_welcome_with_pow`] can
+    /// escalate PoW later — including after a restart or large invite batch —
+    /// without calling the account signer again.
+    async fn seal_welcome_for_pow(
+        &self,
+        welcome: &OutboundWelcome,
+        pow_difficulty: u8,
+    ) -> Result<(TransportMessage, Option<Vec<u8>>), PeelerError> {
+        Ok((
+            self.seal_welcome_with_pow(welcome, pow_difficulty).await?,
+            None,
+        ))
+    }
+
+    /// Re-wrap an already-sealed Welcome `message` with at least
+    /// `pow_difficulty` leading zero bits on a fresh outer transport wrapper,
+    /// using persisted `rewrap_material` from [`Self::seal_welcome_for_pow`]
+    /// without invoking the account signer again. Returns `Ok(None)` when no
+    /// re-wrap material is available or the transport does not support outer
+    /// PoW re-wrapping.
+    async fn rewrap_welcome_with_pow(
+        &self,
+        _message: &TransportMessage,
+        _rewrap_material: Option<&[u8]>,
+        _pow_difficulty: u8,
+    ) -> Result<Option<TransportMessage>, PeelerError> {
+        Ok(None)
+    }
+
+    /// Effective proof-of-work difficulty already carried by `message`'s outer
+    /// transport event (for example the minimum of the NIP-13 committed target
+    /// and actual leading zero bits). Defaults to `0`.
+    fn message_pow_difficulty(&self, _message: &TransportMessage) -> u8 {
+        0
+    }
+
     /// Seal recovery control to one account's ordinary inbox, independently
     /// of group exporter keys. Callers persist these exact bytes for retry.
     async fn seal_group_recovery(
@@ -180,4 +231,11 @@ pub trait InboxSealer: Send + Sync {
 
     /// Exact byte length of the event `seal_welcome` would produce.
     fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize;
+
+    /// Conservative upper-bound byte length of the event
+    /// [`Self::seal_welcome_with_pow`] would produce for `pow_difficulty`.
+    /// Matches [`Self::sealed_welcome_len`] when `pow_difficulty == 0`.
+    fn sealed_welcome_len_with_pow(&self, welcome: &OutboundWelcome, _pow_difficulty: u8) -> usize {
+        self.sealed_welcome_len(welcome)
+    }
 }

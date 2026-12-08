@@ -298,6 +298,24 @@ impl InboxSealer for NostrInboxSealer {
         &self,
         welcome: &OutboundWelcome,
     ) -> Result<TransportMessage, PeelerError> {
+        self.seal_welcome_with_pow(welcome, 0).await
+    }
+
+    async fn seal_welcome_with_pow(
+        &self,
+        welcome: &OutboundWelcome,
+        pow_difficulty: u8,
+    ) -> Result<TransportMessage, PeelerError> {
+        self.seal_welcome_for_pow(welcome, pow_difficulty)
+            .await
+            .map(|(message, _)| message)
+    }
+
+    async fn seal_welcome_for_pow(
+        &self,
+        welcome: &OutboundWelcome,
+        pow_difficulty: u8,
+    ) -> Result<(TransportMessage, Option<Vec<u8>>), PeelerError> {
         let Some(metadata) = &welcome.metadata else {
             return Err(PeelerError::MissingContext {
                 label: "welcome_metadata".into(),
@@ -325,10 +343,46 @@ impl InboxSealer for NostrInboxSealer {
         let relay_strs: Vec<&str> = metadata.relays.iter().map(|relay| relay.as_str()).collect();
         validate_welcome_relays(&relay_strs).map_err(PeelerError::WrapFailed)?;
         let rumor = welcome_rumor(payload, metadata, self.clock.now().0, sender_pubkey)?;
-        let gift_wrap =
-            crate::gift_wrap_rumor(self.signer.clone(), recipient_pubkey, rumor).await?;
+        let (gift_wrap, seal) = crate::nip59::gift_wrap_rumor_with_seal(
+            self.signer.clone(),
+            recipient_pubkey,
+            rumor,
+            pow_difficulty,
+        )
+        .await?;
         let event = NostrTransportEvent::from_nostr_event(&gift_wrap).map_err(to_peeler_error)?;
-        event.to_transport_message().map_err(to_peeler_error)
+        let message = event.to_transport_message().map_err(to_peeler_error)?;
+        Ok((message, Some(seal.as_json().into_bytes())))
+    }
+
+    async fn rewrap_welcome_with_pow(
+        &self,
+        message: &TransportMessage,
+        rewrap_material: Option<&[u8]>,
+        pow_difficulty: u8,
+    ) -> Result<Option<TransportMessage>, PeelerError> {
+        let Some(material) = rewrap_material else {
+            return Ok(None);
+        };
+        let TransportEnvelope::Welcome { recipient } = &message.envelope else {
+            return Err(PeelerError::Malformed(
+                "welcome rewrap received non-welcome envelope".into(),
+            ));
+        };
+        let recipient_pubkey = recipient_pubkey(recipient)?;
+        let seal = Event::from_json(material)
+            .map_err(|e| PeelerError::WrapFailed(format!("NIP-59 stored seal decode: {e}")))?;
+        let gift_wrap =
+            crate::nip59::wrap_seal_with_pow(seal, recipient_pubkey, pow_difficulty).await?;
+        let event = NostrTransportEvent::from_nostr_event(&gift_wrap).map_err(to_peeler_error)?;
+        let rewrapped = event.to_transport_message().map_err(to_peeler_error)?;
+        Ok(Some(rewrapped))
+    }
+
+    fn message_pow_difficulty(&self, message: &TransportMessage) -> u8 {
+        NostrTransportEvent::from_transport_message(message)
+            .map(|event| crate::nip59::nip13_difficulty(&event))
+            .unwrap_or(0)
     }
 
     async fn seal_group_recovery(
@@ -361,6 +415,15 @@ impl InboxSealer for NostrInboxSealer {
 
     fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize {
         sealed_welcome_event_len(welcome)
+    }
+
+    fn sealed_welcome_len_with_pow(&self, welcome: &OutboundWelcome, pow_difficulty: u8) -> usize {
+        let base = sealed_welcome_event_len(welcome);
+        if base == 0 {
+            0
+        } else {
+            base.saturating_add(crate::nip59::pow_nonce_tag_max_overhead(pow_difficulty))
+        }
     }
 }
 
@@ -1735,5 +1798,205 @@ mod tests {
             .await
             .expect_err("invalid ratchet_tree reference must not seal");
         assert!(matches!(err, PeelerError::WrapFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn welcome_seal_and_rewrap_with_pow_unseal_without_extra_signer_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingSigner {
+            inner: Keys,
+            sign_calls: Arc<AtomicUsize>,
+            encrypt_calls: Arc<AtomicUsize>,
+        }
+
+        impl MarmotNostrSigner for CountingSigner {
+            fn get_public_key(
+                &self,
+            ) -> crate::SignerFuture<'_, Result<PublicKey, crate::MarmotSignerError>> {
+                Box::pin(async move { Ok(self.inner.public_key()) })
+            }
+
+            fn sign_event(
+                &self,
+                unsigned: UnsignedEvent,
+            ) -> crate::SignerFuture<'_, Result<Event, crate::MarmotSignerError>> {
+                self.sign_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    use nostr::prelude::FinalizeEvent;
+                    unsigned
+                        .finalize(&self.inner)
+                        .map_err(|e| crate::MarmotSignerError::new(e.to_string()))
+                })
+            }
+
+            fn nip04_encrypt<'a>(
+                &'a self,
+                _public_key: &'a PublicKey,
+                _content: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async move { Err(crate::MarmotSignerError::new("unused")) })
+            }
+
+            fn nip04_decrypt<'a>(
+                &'a self,
+                _public_key: &'a PublicKey,
+                _payload: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async move { Err(crate::MarmotSignerError::new("unused")) })
+            }
+
+            fn nip44_encrypt<'a>(
+                &'a self,
+                recipient: &'a PublicKey,
+                plaintext: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                self.encrypt_calls.fetch_add(1, Ordering::SeqCst);
+                let plaintext = plaintext.to_owned();
+                Box::pin(async move {
+                    nostr::nips::nip44::encrypt(
+                        self.inner.secret_key(),
+                        recipient,
+                        plaintext,
+                        nostr::nips::nip44::Version::default(),
+                    )
+                    .map_err(|e| crate::MarmotSignerError::new(e.to_string()))
+                })
+            }
+
+            fn nip44_decrypt<'a>(
+                &'a self,
+                sender: &'a PublicKey,
+                ciphertext: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                let ciphertext = ciphertext.to_owned();
+                Box::pin(async move {
+                    nostr::nips::nip44::decrypt(self.inner.secret_key(), sender, ciphertext)
+                        .map_err(|e| crate::MarmotSignerError::new(e.to_string()))
+                })
+            }
+        }
+
+        let sender = Keys::generate();
+        let recipient = Keys::generate();
+        let recipient_member = MemberId::new(recipient.public_key().to_bytes().to_vec());
+        let sign_calls = Arc::new(AtomicUsize::new(0));
+        let encrypt_calls = Arc::new(AtomicUsize::new(0));
+        let sender_sealer = NostrInboxSealer::new(
+            Arc::new(CountingSigner {
+                inner: sender.clone(),
+                sign_calls: Arc::clone(&sign_calls),
+                encrypt_calls: Arc::clone(&encrypt_calls),
+            }),
+            Arc::new(FixedClock(Timestamp(1_700_000_000))),
+        );
+        let receiver_sealer = sealer(&recipient);
+        let welcome = outbound(
+            &recipient_member,
+            b"mls pow welcome payload".to_vec(),
+            WelcomeMetadata {
+                key_package_event_id: MessageId::new(vec![0xAB; 32]),
+                key_package_ref: None,
+                relays: vec![TransportEndpoint("wss://group-a.example".into())],
+                ratchet_tree_reference: None,
+            },
+        );
+
+        // 1. Direct seal with NIP-13 PoW meets target difficulty, stays within
+        //    the PoW-aware preflight upper bound, and unseals cleanly.
+        let direct = sender_sealer
+            .seal_welcome_with_pow(&welcome, 10)
+            .await
+            .expect("seal with PoW 10");
+        assert!(sender_sealer.message_pow_difficulty(&direct) >= 10);
+        assert!(
+            direct.payload.len() <= sender_sealer.sealed_welcome_len_with_pow(&welcome, 10),
+            "sealed_welcome_len_with_pow must bound actual mined kind-1059 JSON length"
+        );
+        assert_eq!(
+            sender_sealer.sealed_welcome_len_with_pow(&welcome, 0),
+            sender_sealer.sealed_welcome_len(&welcome)
+        );
+        let direct_dto = NostrTransportEvent::from_transport_message(&direct).unwrap();
+        assert!(
+            direct_dto
+                .tags
+                .iter()
+                .any(|tag| tag.first().map(String::as_str) == Some("nonce")
+                    && tag.get(2).map(String::as_str) == Some("10"))
+        );
+        let peeled_direct = receiver_sealer.unseal(&direct).await.unwrap();
+        assert!(matches!(
+            peeled_direct.content,
+            PeeledContent::Welcome { ref bytes, .. } if bytes == b"mls pow welcome payload"
+        ));
+
+        // 2. Seal at PoW 0 with persisted re-wrap material, then re-wrap at PoW 12
+        //    on a brand-new sealer instance (simulating restart) with 0 extra signer calls.
+        let (base, rewrap_material) = sender_sealer
+            .seal_welcome_for_pow(&welcome, 0)
+            .await
+            .unwrap();
+        let rewrap_material = rewrap_material.expect("Nostr sealer returns rewrap material");
+        assert_eq!(sender_sealer.message_pow_difficulty(&base), 0);
+        let signs_before_rewrap = sign_calls.load(Ordering::SeqCst);
+        let encrypts_before_rewrap = encrypt_calls.load(Ordering::SeqCst);
+
+        let restarted_sealer = NostrInboxSealer::new(
+            Arc::new(CountingSigner {
+                inner: sender.clone(),
+                sign_calls: Arc::clone(&sign_calls),
+                encrypt_calls: Arc::clone(&encrypt_calls),
+            }),
+            Arc::new(FixedClock(Timestamp(1_700_000_000))),
+        );
+        let rewrapped = restarted_sealer
+            .rewrap_welcome_with_pow(&base, Some(&rewrap_material), 12)
+            .await
+            .expect("rewrap succeeds")
+            .expect("rewrap material produces a fresh gift wrap");
+        assert_ne!(rewrapped.id, base.id);
+        assert!(restarted_sealer.message_pow_difficulty(&rewrapped) >= 12);
+        assert_eq!(
+            sign_calls.load(Ordering::SeqCst),
+            signs_before_rewrap,
+            "rewrap must not call account signer"
+        );
+        assert_eq!(
+            encrypt_calls.load(Ordering::SeqCst),
+            encrypts_before_rewrap,
+            "rewrap must not re-encrypt seal with account signer"
+        );
+        let peeled_rewrapped = receiver_sealer.unseal(&rewrapped).await.unwrap();
+        assert!(matches!(
+            peeled_rewrapped.content,
+            PeeledContent::Welcome { ref bytes, .. } if bytes == b"mls pow welcome payload"
+        ));
+        assert_eq!(
+            restarted_sealer
+                .rewrap_welcome_with_pow(&base, None, 12)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 3. Difficulty above the safety cap fails closed.
+        assert!(matches!(
+            sender_sealer
+                .seal_welcome_with_pow(&welcome, crate::MAX_GIFT_WRAP_POW_DIFFICULTY + 1)
+                .await,
+            Err(PeelerError::WrapFailed(_))
+        ));
+        assert!(matches!(
+            restarted_sealer
+                .rewrap_welcome_with_pow(
+                    &base,
+                    Some(&rewrap_material),
+                    crate::MAX_GIFT_WRAP_POW_DIFFICULTY + 1
+                )
+                .await,
+            Err(PeelerError::WrapFailed(_))
+        ));
     }
 }

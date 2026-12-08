@@ -7225,6 +7225,7 @@ fn an_answered_anonymous_attempt_keeps_a_retry_connect_failure_exposed() {
     let failure = |category, pre_send| TransportEndpointFailure {
         pre_send,
         size_class: None,
+        required_pow_difficulty: None,
         endpoint: TransportEndpoint("wss://relay.example".into()),
         reason: "test failure".into(),
         kind: RetryableUnavailable,
@@ -8102,6 +8103,7 @@ impl NostrRelayClient for SizeRefusingClient {
                 size_class: Some(cgka_traits::EventSizeClass::of_bytes(event_json_bytes(
                     event,
                 ))),
+                required_pow_difficulty: None,
             })
             .collect::<Vec<_>>();
         let accepted = accepting
@@ -8226,6 +8228,7 @@ fn unreachable_relay(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
         kind: TransportEndpointFailureKind::RetryableUnavailable,
         rejection_category: None,
         size_class: None,
+        required_pow_difficulty: None,
         pre_send: true,
     }
 }

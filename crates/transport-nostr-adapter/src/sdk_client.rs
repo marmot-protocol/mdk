@@ -1682,6 +1682,7 @@ fn publish_connect_failure(
     TransportEndpointFailure {
         pre_send: true,
         size_class: None,
+        required_pow_difficulty: None,
         endpoint,
         reason: if timed_out {
             "connect relay timed out"
@@ -3303,6 +3304,7 @@ impl NostrSdkRelayClient {
         let local_failure = |reason: &str| TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: transport_endpoint.clone(),
             reason: reason.to_owned(),
             kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -3397,6 +3399,7 @@ impl NostrSdkRelayClient {
         let mut last_failure = TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: transport_endpoint.clone(),
             reason: "send event failed".to_owned(),
             kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -4027,6 +4030,7 @@ impl NostrSdkRelayClient {
                     return Err(TransportEndpointFailure {
                         pre_send: true,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint: transport_endpoint,
                         reason: "configure publish relay failed".to_owned(),
                         kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -4047,6 +4051,7 @@ impl NostrSdkRelayClient {
             Err(_) => Err(TransportEndpointFailure {
                 pre_send: true,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: transport_endpoint,
                 reason: "add publish relay failed".to_owned(),
                 kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -4637,6 +4642,7 @@ impl NostrRelayClient for NostrSdkRelayClient {
         let unreachable = || TransportEndpointFailure {
             pre_send: true,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: endpoint.clone(),
             reason: "connect relay failed".to_owned(),
             kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -4994,6 +5000,7 @@ fn append_missing_publish_failures(
         failed.push(TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: endpoint.clone(),
             reason: "publish acknowledgement unknown".into(),
             kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -5290,6 +5297,58 @@ pub fn sdk_subscription_refusal(reason: &str, authenticator: Option<bool>) -> Su
     }
 }
 
+/// Extract the required NIP-13 proof-of-work difficulty from a relay's
+/// `pow:` NIP-20 refusal message when stated unambiguously. Returns `None`
+/// when the relay omits a difficulty number or the number is ambiguous, so
+/// callers fall back to a bounded difficulty ladder.
+fn parse_pow_required_difficulty(relay_message: &str) -> Option<u8> {
+    let body = relay_message
+        .split_once(':')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or("");
+    if body.is_empty() {
+        return None;
+    }
+    let lower = body.to_ascii_lowercase();
+    for marker in [
+        "less than",
+        "at least",
+        "below",
+        "minimum",
+        "min ",
+        "needs",
+        "need",
+        "requires",
+        "require",
+        "expected",
+        "want",
+        "<",
+    ] {
+        if let Some((_, after)) = lower.split_once(marker)
+            && let Some(value) = difficulty_numbers(after).next()
+        {
+            return Some(value);
+        }
+    }
+    for marker in ["required", "needed"] {
+        if let Some((before, _)) = lower.split_once(marker)
+            && let Some(value) = difficulty_numbers(before).last()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn difficulty_numbers(text: &str) -> impl Iterator<Item = u8> + '_ {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|token| {
+            let value = token.parse::<u16>().ok()?;
+            (1..=256).contains(&value).then_some(value.min(255) as u8)
+        })
+}
+
 fn relay_rejection_endpoint_failure(
     endpoint: TransportEndpoint,
     relay_message: &str,
@@ -5331,9 +5390,15 @@ fn relay_rejection_endpoint_failure(
         } else {
             format!("relay rejected event ({})", category.as_str())
         };
+        let required_pow_difficulty = if category == TransportEndpointRejectionCategory::Pow {
+            parse_pow_required_difficulty(relay_message)
+        } else {
+            None
+        };
         return TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty,
             endpoint,
             reason,
             kind,
@@ -5349,6 +5414,7 @@ fn relay_rejection_endpoint_failure(
     TransportEndpointFailure {
         pre_send: false,
         size_class: None,
+        required_pow_difficulty: None,
         endpoint,
         reason: "publish acknowledgement unknown".to_owned(),
         kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -9871,6 +9937,7 @@ mod tests {
             kind: TransportEndpointFailureKind::TerminalRejected,
             rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
             size_class: Some(EventSizeClass::Under64Kib),
+            required_pow_difficulty: None,
         };
         let classify = |accepted, failed, timed_out| {
             let error = NostrSdkRelayClient::finish_publish_outcome(
@@ -9942,6 +10009,7 @@ mod tests {
         let failed = vec![TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: TransportEndpoint("wss://bad.example".into()),
             reason: "relay rejected event (auth-required)".to_owned(),
             kind: TransportEndpointFailureKind::TerminalRejected,
@@ -10008,6 +10076,7 @@ mod tests {
             vec![TransportEndpointFailure {
                 pre_send: false,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: endpoint.clone(),
                 reason: "connect relay failed".to_owned(),
                 kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -11526,6 +11595,36 @@ mod tests {
             cache.upgrade().is_none(),
             "the sleeping timer must not own the SDK client"
         );
+    }
+
+    #[test]
+    fn parse_pow_required_difficulty_handles_common_relay_formats() {
+        for (message, expected) in [
+            ("pow: difficulty 0 is less than 16", Some(16)),
+            ("pow: difficulty 12 is less than 20", Some(20)),
+            ("pow: difficulty 0 < 18", Some(18)),
+            ("pow: minimum difficulty is 16", Some(16)),
+            ("pow: min 20 bits", Some(20)),
+            ("pow: at least 16 bits required", Some(16)),
+            ("pow: difficulty 16 required", Some(16)),
+            ("pow: 20 bits needed", Some(20)),
+            ("pow: difficulty 8 insufficient", None),
+            ("pow: difficulty 30", None),
+            ("pow: insufficient proof of work", None),
+            ("pow: difficulty 0", None),
+            ("pow: ", None),
+        ] {
+            let failure = relay_rejection_endpoint_failure(
+                TransportEndpoint("wss://relay.example".into()),
+                message,
+            );
+            assert_eq!(
+                failure.rejection_category,
+                Some(TransportEndpointRejectionCategory::Pow),
+                "{message}"
+            );
+            assert_eq!(failure.required_pow_difficulty, expected, "{message}");
+        }
     }
 
     #[tokio::test]

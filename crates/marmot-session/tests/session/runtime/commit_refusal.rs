@@ -26,6 +26,7 @@ fn relay_answer(
         kind,
         rejection_category: category,
         size_class: None,
+        required_pow_difficulty: None,
         pre_send: false,
     }
 }

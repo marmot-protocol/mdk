@@ -142,6 +142,7 @@ impl NostrRelayClient for FakeRelayClient {
                 .map(|endpoint| TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint,
                     reason: "not accepted by in-memory relay".into(),
                     kind: TransportEndpointFailureKind::TerminalRejected,

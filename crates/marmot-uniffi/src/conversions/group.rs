@@ -146,6 +146,10 @@ pub enum InviteDeliveryProblemFfi {
     /// lookup of their inbox relay list failed (no relay answered in full or
     /// in time). MDK looks it up again at its next retry.
     InboxLookupFailed,
+    /// Every relay tried refused the Welcome because it did not meet the
+    /// relay's NIP-13 proof-of-work requirement (even after MDK's bounded PoW
+    /// retry).
+    ProofOfWorkRequired,
 }
 
 /// Why an invite is no longer owed.
@@ -224,6 +228,7 @@ impl From<marmot_app::WelcomeDeliveryProblem> for InviteDeliveryProblemFfi {
             Problem::TooLarge => Self::TooLarge,
             Problem::KeyPackageRetired => Self::KeyPackageRetired,
             Problem::InboxLookupFailed => Self::InboxLookupFailed,
+            Problem::ProofOfWorkRequired => Self::ProofOfWorkRequired,
         }
     }
 }

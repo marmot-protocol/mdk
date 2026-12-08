@@ -1320,6 +1320,7 @@ async fn a_clock_moved_back_rebuilds_the_time_dependent_entry() {
                     transport_group_id: vec![0x42; 32],
                 },
             },
+            pow_message: None,
             target: cgka_traits::TransportPublishTarget::Group {
                 group_id: group.clone(),
                 transport_group_id: vec![0x42; 32],

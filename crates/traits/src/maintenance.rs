@@ -363,6 +363,12 @@ pub struct DurableTransportFanout {
     pub group_id: Option<GroupId>,
     pub evolution_id: Option<MessageId>,
     pub exact_message: TransportMessage,
+    /// Higher-PoW outer wrapper mined during a reactive Welcome retry. When
+    /// present, later retry passes publish these bytes instead of re-sending
+    /// `exact_message` or re-mining, while keeping `id` keyed to the canonical
+    /// Welcome id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow_message: Option<TransportMessage>,
     pub target: TransportPublishTarget,
     pub targets: Vec<TransportFanoutTarget>,
     pub required_acks: usize,
@@ -491,6 +497,9 @@ pub enum WelcomeDeliveryProblem {
     InboxLookupFailed,
     /// Every relay that answered refused it.
     RefusedByRelays,
+    /// Every relay that answered refused it because the Welcome did not meet
+    /// its proof-of-work requirement.
+    ProofOfWorkRequired,
     /// No relay tried acknowledged it: unreachable, timed out or no answer.
     RelaysUnreachable,
     /// Some relays refused it and the others could not be reached.

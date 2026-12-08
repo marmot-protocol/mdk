@@ -375,6 +375,7 @@ fn a_full_cache_drops_the_idle_entry_due_soonest() {
                 document: Some(Nip11Document {
                     caps: RelayCaps::default(),
                     max_message_length: None,
+                    min_pow_difficulty: None,
                 }),
                 fresh_until: now + Duration::from_secs(fresh_for),
             }))),
@@ -662,4 +663,47 @@ async fn loopback_only_policy_refuses_public_nip11_without_dns() {
         Some(131_072)
     );
     assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip11_min_pow_difficulty_is_cached_and_learned_pow_takes_maximum() {
+    let server = DocumentServer::start(Reply::Document {
+        status: 200,
+        body: r#"{"supported_nips":[11,13],"limitation":{"min_pow_difficulty":16,"max_message_length":524288}}"#
+            .to_owned(),
+    })
+    .await;
+    let relay = server.relay("/");
+    let cache = cache_with(no_dns());
+    let policy = transport_nostr::RelaySafetyPolicy::with_allow_loopback(true);
+
+    // Before fetching NIP-11, cached PoW is unknown.
+    assert_eq!(
+        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
+        None
+    );
+
+    // Warming via max_message_length populates min_pow_difficulty from the same document.
+    assert_eq!(
+        cache.max_message_length_with_policy(&relay, &policy).await,
+        Some(524_288)
+    );
+    assert_eq!(
+        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
+        Some(16)
+    );
+
+    // Learning a higher difficulty from a wire `pow:` refusal raises the cached requirement.
+    cache.note_min_pow_difficulty_with_policy(&relay, &policy, 20);
+    assert_eq!(
+        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
+        Some(20)
+    );
+
+    // Learning a lower difficulty does not downgrade a higher fresh requirement.
+    cache.note_min_pow_difficulty_with_policy(&relay, &policy, 12);
+    assert_eq!(
+        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
+        Some(20)
+    );
 }

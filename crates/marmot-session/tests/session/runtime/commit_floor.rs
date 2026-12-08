@@ -467,6 +467,7 @@ async fn a_relay_that_answered_rate_limited_keeps_the_commit_pending() {
         kind,
         rejection_category: Some(category),
         size_class: None,
+        required_pow_difficulty: None,
         pre_send: false,
     };
     let adapter = RecordingAdapter::default();
@@ -524,6 +525,7 @@ async fn a_held_relay_keeps_the_exposure_it_had() {
         kind: TransportEndpointFailureKind::RetryableUnavailable,
         rejection_category: None,
         size_class: None,
+        required_pow_difficulty: None,
         pre_send: true,
     };
     let adapter = RecordingAdapter::default();
@@ -536,6 +538,7 @@ async fn a_held_relay_keeps_the_exposure_it_had() {
                 kind: TransportEndpointFailureKind::PossiblyExposed,
                 rejection_category: None,
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: false,
             },
             hold(&exposed),
@@ -601,6 +604,7 @@ async fn a_relay_answer_stored_before_the_upgrade_keeps_the_commit_pending() {
                 kind,
                 rejection_category: category,
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send,
             }
         };

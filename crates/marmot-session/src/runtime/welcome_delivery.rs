@@ -145,6 +145,7 @@ where
             message_ids,
             run: WelcomeTaskRun::Wave {
                 adapter,
+                sealer: Arc::clone(&self.session.sealer),
                 wall_clock: self.wall_clock.clone(),
                 prepared,
                 holds: self.session.detached_welcome_holds.clone(),
@@ -236,10 +237,20 @@ where
             return Ok(());
         }
         let adapter = &self.adapter;
+        let sealer = self.session.sealer.as_ref();
+        let wall_clock = self.wall_clock.as_ref();
         let (completed, remaining) = prepared
             .publish(
-                &|request| adapter.publish(request),
-                self.wall_clock.as_ref(),
+                &|request, pow_args| {
+                    async move {
+                        welcome_pow::publish_welcome_with_pow_retry(
+                            adapter, sealer, wall_clock, &pow_args, request,
+                        )
+                        .await
+                    }
+                    .boxed()
+                },
+                wall_clock,
                 None,
                 None,
             )
@@ -903,7 +914,14 @@ where
     /// publishes them. One that fails to seal stays owed for the next pass
     /// and holds back none of the others.
     pub(super) async fn seal_owed_welcomes(&mut self) -> AccountResult<bool> {
-        let messages = self.session.seal_owed_founding_welcomes().await?;
+        let adapter = &self.adapter;
+        let routing = &self.routing;
+        let messages = self
+            .session
+            .seal_owed_founding_welcomes(|recipient| {
+                welcome_pow::target_welcome_pow_difficulty(adapter, routing, recipient)
+            })
+            .await?;
         self.note_retained_welcomes(messages.iter(), None);
         Ok(!messages.is_empty())
     }

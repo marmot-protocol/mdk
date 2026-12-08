@@ -773,6 +773,7 @@ mod tests {
                     source: TransportSource("nostr".into()),
                     envelope,
                 },
+                pow_message: None,
                 target: publish_target,
                 targets: vec![target(TransportFanoutAttemptState::Unattempted, 0)],
                 required_acks: 1,

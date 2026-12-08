@@ -874,6 +874,7 @@ impl TransportAdapter for RecordingAdapter {
                             // failure: nothing was sent.
                             pre_send: kind == TransportEndpointFailureKind::RetryableUnavailable,
                             size_class: None,
+                            required_pow_difficulty: None,
                             reason: reasons
                                 .iter()
                                 .find(|(reasoned, _)| reasoned == &endpoint)
@@ -937,6 +938,7 @@ impl TransportAdapter for RecordingAdapter {
                     .map(|endpoint| TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint,
                         reason: "injected explicit relay rejection".into(),
                         kind: TransportEndpointFailureKind::TerminalRejected,
@@ -5110,6 +5112,7 @@ async fn legacy_self_update_fanout_retries_after_lost_confirmation_marker() {
             group_id: Some(group_id.clone()),
             evolution_id: Some(evolution.id.clone()),
             exact_message: commit.clone(),
+            pow_message: None,
             target: TransportPublishTarget::Group {
                 group_id: group_id.clone(),
                 transport_group_id: group_id.as_slice().to_vec(),
@@ -5259,6 +5262,7 @@ async fn legacy_self_update_stays_pending_when_a_retry_reaches_no_relay() {
             group_id: Some(group_id.clone()),
             evolution_id: Some(evolution.id.clone()),
             exact_message: commit.clone(),
+            pow_message: None,
             target: TransportPublishTarget::Group {
                 group_id: group_id.clone(),
                 transport_group_id: group_id.as_slice().to_vec(),

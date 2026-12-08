@@ -719,6 +719,7 @@ fn a_welcome_is_found_by_its_key_package_ref() {
             .bind_sealed_welcomes(
                 &[SealedWelcome {
                     local_id: welcomes[0].local_id.clone(),
+                    rewrap_material: None,
                     message,
                 }],
                 None,

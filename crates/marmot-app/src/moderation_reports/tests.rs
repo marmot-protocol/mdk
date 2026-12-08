@@ -69,6 +69,7 @@ fn failures(
         .map(|endpoint| TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: endpoint.clone(),
             reason: "scripted".into(),
             kind,

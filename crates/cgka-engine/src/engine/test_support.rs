@@ -101,6 +101,7 @@ pub(crate) fn seal_and_bind(
         .iter()
         .map(|welcome| SealedWelcome {
             local_id: welcome.local_id.clone(),
+            rewrap_material: None,
             message: TransportMessage {
                 id: MessageId::new(
                     Sha256::new()
