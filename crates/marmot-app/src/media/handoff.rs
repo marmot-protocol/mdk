@@ -490,7 +490,7 @@ fn write_copy(
     reason = "one level, symlink-checked after creation; DirBuilderExt::mode creates it 0700"
 )]
 fn create_private_dir_level(path: &Path, existing: bool) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = &mut std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

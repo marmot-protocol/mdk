@@ -30,9 +30,9 @@ disallowed-methods = [
     { path = "tokio::fs::write", reason = "marmot-app creates files through fs-private" },
     # Workspace-wide fs-private bans (see the root clippy.toml).
     { path = "std::fs::DirBuilder::create", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
-    { path = "std::os::unix::net::UnixListener::bind", reason = "bind sockets through fs_private::bind_unix_listener_private" },
+    { path = "std::os::unix::net::UnixListener::bind", reason = "bind sockets through fs_private::bind_unix_listener_private", allow-invalid = true },
     { path = "tokio::fs::DirBuilder::create", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
-    { path = "tokio::net::UnixListener::bind", reason = "bind sockets through fs_private::bind_unix_listener_private" },
+    { path = "tokio::net::UnixListener::bind", reason = "bind sockets through fs_private::bind_unix_listener_private", allow-invalid = true },
     { path = "std::fs::OpenOptions::create", reason = "create files through fs-private (0600 at creation)" },
     { path = "std::fs::OpenOptions::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
     { path = "tokio::fs::OpenOptions::create", reason = "create files through fs-private (0600 at creation)" },

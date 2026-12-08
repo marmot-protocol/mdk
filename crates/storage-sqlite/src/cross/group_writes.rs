@@ -554,7 +554,7 @@ impl GroupWriteCounter {
         lock(&self.file)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn shares_counts_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.file, &other.file)
     }
