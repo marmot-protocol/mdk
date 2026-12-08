@@ -180,6 +180,12 @@ pub(crate) fn required_capabilities_extension_for_features(
         }
         caps.insert(req.requires);
     }
+    if caps.contains(&cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY) {
+        return Err(EngineError::Other(
+            "marmot.feature.ratchet_tree_reference.v1 (0xf2e1) is per-leaf only and cannot enter RequiredCapabilities"
+                .into(),
+        ));
+    }
     Ok((caps.clone(), extension_from_group_capabilities(&caps)))
 }
 

@@ -1359,6 +1359,45 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
         "0xf2e1 must never enter RequiredCapabilities"
     );
 
+    // Even with `required_features: vec![]`, registering 0xf2e1 as RequirementLevel::Required
+    // must be rejected so registry-level entries cannot smuggle 0xf2e1 into RequiredCapabilities.
+    let mut required_reg = cgka_engine::FeatureRegistry::new();
+    required_reg.register(
+        RATCHET_TREE_REFERENCE_FEATURE,
+        CapabilityRequirement {
+            requires: RATCHET_TREE_REFERENCE_CAPABILITY,
+            level: RequirementLevel::Required,
+            description: "external ratchet tree reference (forbidden required)",
+        },
+    );
+    let required_alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut required_alice = EngineBuilder::new(required_alice_storage)
+        .identity(pad32(b"0xf2e1-req-alice"))
+        .account_identity_proof_signer(support::proof_signer(b"0xf2e1-req-alice"))
+        .protocol_profile(ProtocolProfile::Current)
+        .feature_registry(required_reg)
+        .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
+    let bob_kp_req = build_client(b"0xf2e1-req-bob")
+        .0
+        .fresh_key_package()
+        .unwrap();
+    assert!(
+        required_alice
+            .create_group(CreateGroupRequest {
+                name: "forbid-registry-req".into(),
+                description: String::new(),
+                members: vec![bob_kp_req],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .is_err(),
+        "0xf2e1 registered as Required must never enter RequiredCapabilities"
+    );
+
     let (gid, _) = alice
         .create_group(CreateGroupRequest {
             name: "upgrade-check".into(),

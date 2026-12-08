@@ -12851,12 +12851,92 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inline_confirm_group_rejoin_answers_even_while_media_permits_are_held() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
+        let home = AccountHome::open(dir.path());
+        let _alice_acc = home.create_account("alice").unwrap();
+        let bob_acc = home.create_account("bob").unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
+            .with_test_relay_client(relay.clone());
+        crate::tests::remember_test_member_inbox(
+            &app,
+            &bob_acc.account_id_hex,
+            "wss://relay.example",
+        );
+
+        let mut alice = app.client("alice").await.unwrap();
+        let mut bob = app.client("bob").await.unwrap();
+        bob.publish_key_package().await.unwrap();
+        let group_id = alice
+            .create_group("inline-rejoin-permits", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+
+        async fn deliver_pending_welcomes(
+            bob_client: &mut AppClient,
+            relay: &ScriptedPushRelayClient,
+            from_idx: usize,
+        ) {
+            let events = relay.published_events.lock().unwrap()[from_idx..].to_vec();
+            for ev in events {
+                if ev.kind == 1059 {
+                    bob_client
+                        .ingest_received_delivery(cgka_traits::TransportDelivery {
+                            account_id: bob_client.runtime.self_id().clone(),
+                            group_id_hint: None,
+                            message: ev.to_transport_message().unwrap(),
+                            received_at: cgka_traits::transport::Timestamp(
+                                crate::unix_now_seconds(),
+                            ),
+                            source: cgka_traits::TransportDeliverySource {
+                                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+                                endpoint: None,
+                                subscription_id: None,
+                                wire: None,
+                            },
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        let c1 = relay.published_events.lock().unwrap().len();
+        alice
+            .invite_members(&group_id, &[bob_acc.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("alice invites bob");
+        deliver_pending_welcomes(&mut bob, &relay, c1).await;
+        assert!(bob.state_group_record(&group_id).is_some());
+
+        // Remove Bob behind his back (never deliver the removal commit) and re-invite inline.
+        alice
+            .remove_members(&group_id, &[bob_acc.account_id_hex.as_str()])
+            .await
+            .unwrap();
+        bob.publish_key_package().await.unwrap();
+        let c2 = relay.published_events.lock().unwrap().len();
+        alice
+            .invite_members(&group_id, &[bob_acc.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("alice re-invites bob inline");
+        deliver_pending_welcomes(&mut bob, &relay, c2).await;
+
+        let offer = bob
+            .group_recovery_status(&group_id)
+            .unwrap()
+            .rejoin_invitations
+            .pop()
+            .expect("inline rejoin offer stored");
+        let welcome_id = cgka_traits::MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
+        let token = hex::decode(&offer.local_state_token).unwrap();
+
         let (events, _) = broadcast::channel(16);
         let shared = RuntimeSharedServices::default();
         let mut scheduled_convergence = ScheduledConvergence::new(Duration::ZERO);
@@ -12874,23 +12954,23 @@ mod tests {
         let (respond, confirm) = oneshot::channel();
         commands_tx
             .try_send(AccountWorkerCommand::ConfirmGroupRejoin {
-                welcome_id: cgka_traits::MessageId::new(vec![0x76; 32]),
-                token: vec![0; 32],
+                welcome_id,
+                token,
                 respond,
             })
             .unwrap();
         let queued = inbox.try_recv().unwrap();
 
         handle_account_worker_command(
-            &mut client,
+            &mut bob,
             queued,
             AccountWorkerCommandContext {
                 commands: &mut inbox,
                 pending: &mut pending,
                 app: &app,
                 events: &events,
-                account_id_hex: "",
-                account_label: "alice",
+                account_id_hex: &bob_acc.account_id_hex,
+                account_label: "bob",
                 shared: &shared,
                 media_http: &media_http,
                 scheduled_convergence: &mut scheduled_convergence,
@@ -12905,7 +12985,20 @@ mod tests {
             pending.is_empty(),
             "ConfirmGroupRejoin must not block behind held media permits"
         );
-        assert!(confirm.await.unwrap().is_err());
+        assert!(
+            media_http
+                .pending_confirm_rejoins
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "inline rejoin confirmation must complete immediately without queueing for a media permit"
+        );
+        let status = confirm
+            .await
+            .unwrap()
+            .expect("real inline rejoin offer must confirm while all media permits are held");
+        assert!(status.rejoin_invitations.is_empty());
+        assert!(bob.send(&group_id, b"after-inline-rejoin").await.is_ok());
         drop(held_permits);
     }
 

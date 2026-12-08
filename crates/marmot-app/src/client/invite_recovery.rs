@@ -184,13 +184,14 @@ impl AppClient {
         Ok((status, inputs))
     }
 
-    /// Confirm a pending group rejoin offer synchronously inside tests.
-    /// Production runtime callers split this via
-    /// [`Self::prepare_confirm_group_rejoin_step`] + `spawn_media_http` +
-    /// [`Self::finish_confirm_group_rejoin_step`] so any external
-    /// ratchet-tree Blossom fetch runs off-worker under a media permit.
-    #[cfg(test)]
-    pub(crate) async fn confirm_group_rejoin(
+    /// Confirm a pending group rejoin offer synchronously for direct
+    /// `AppClient` callers (`test-support` / tests). Production account-runtime
+    /// workers call [`Self::prepare_confirm_group_rejoin_step`] +
+    /// `spawn_media_http` + [`Self::finish_confirm_group_rejoin_step`] instead
+    /// so any external ratchet-tree Blossom fetch runs off-worker under a
+    /// media permit.
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    pub async fn confirm_group_rejoin(
         &mut self,
         welcome_id: &cgka_traits::MessageId,
         token: &[u8],

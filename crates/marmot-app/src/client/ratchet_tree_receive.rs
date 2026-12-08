@@ -258,6 +258,7 @@ pub(crate) struct RatchetTreeFetch {
 enum RatchetTreeFetchWork {
     Cached { bytes: Vec<u8> },
     Http(Box<RatchetTreeHttpWork>),
+    SettleNonReady,
 }
 
 struct RatchetTreeHttpWork {
@@ -271,11 +272,13 @@ struct RatchetTreeHttpWork {
 impl RatchetTreeFetch {
     pub(crate) async fn run(self) -> RatchetTreeFetchOutcome {
         let fetched = match self.work {
-            RatchetTreeFetchWork::Cached { bytes } => RatchetTreeBlobFetchResult::Fetched {
-                bytes,
-                downloaded_bytes: 0,
-            },
-            RatchetTreeFetchWork::Http(http) => {
+            RatchetTreeFetchWork::Cached { bytes } => {
+                RatchetTreeFetchResult::Blob(RatchetTreeBlobFetchResult::Fetched {
+                    bytes,
+                    downloaded_bytes: 0,
+                })
+            }
+            RatchetTreeFetchWork::Http(http) => RatchetTreeFetchResult::Blob(
                 fetch_ratchet_tree_blob(
                     &http.transport,
                     &http.urls,
@@ -283,8 +286,9 @@ impl RatchetTreeFetch {
                     http.blob_size,
                     http.max_total_bytes,
                 )
-                .await
-            }
+                .await,
+            ),
+            RatchetTreeFetchWork::SettleNonReady => RatchetTreeFetchResult::SettleNonReady,
         };
         RatchetTreeFetchOutcome {
             delivery_id_hex: self.delivery_id_hex,
@@ -294,11 +298,17 @@ impl RatchetTreeFetch {
     }
 }
 
+/// Result produced by executing one prepared [`RatchetTreeFetch`].
+enum RatchetTreeFetchResult {
+    Blob(RatchetTreeBlobFetchResult),
+    SettleNonReady,
+}
+
 /// Completed off-worker fetch returned to `AppClient` for verification and join.
 pub(crate) struct RatchetTreeFetchOutcome {
     delivery_id_hex: String,
     transport_sender_hex: String,
-    fetched: RatchetTreeBlobFetchResult,
+    fetched: RatchetTreeFetchResult,
 }
 
 /// Step returned when preparing `confirm_group_rejoin` without blocking the
@@ -621,6 +631,11 @@ impl AppClient {
             CachedBlobLookup::MissOrCorrupt => {}
         }
 
+        // Oversize blobs and unsupported locator schemes reflect local receiver
+        // policy, not invalid Welcome envelopes or content (Rules R4/R10), so
+        // they are deliberately discarded without recording delivery or content
+        // invalidity markers; a later retry under updated limits or locator
+        // support can still ingest redeliveries.
         if reference.blob_size > self.ratchet_tree_receive.budgets.max_blob_size_bytes {
             tracing::debug!(
                 target: TRACE_TARGET,
@@ -1141,8 +1156,17 @@ impl AppClient {
                     }
                     HeldPayloadInspection::AlreadyProcessed { .. }
                     | HeldPayloadInspection::RejectedExternal { .. }
-                    | HeldPayloadInspection::RejectedSibling { .. }
-                    | HeldPayloadInspection::DropHeld => {
+                    | HeldPayloadInspection::RejectedSibling { .. } => {
+                        self.ratchet_tree_receive
+                            .in_flight
+                            .insert(row.delivery_id_hex.clone());
+                        return Ok(Some(RatchetTreeFetch {
+                            delivery_id_hex: row.delivery_id_hex,
+                            transport_sender_hex: row.transport_sender_hex,
+                            work: RatchetTreeFetchWork::SettleNonReady,
+                        }));
+                    }
+                    HeldPayloadInspection::DropHeld => {
                         storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                         progress_made = true;
                         continue;
@@ -1228,10 +1252,13 @@ impl AppClient {
             .remove(&outcome.delivery_id_hex);
         let now = unix_now_seconds();
         let downloaded_bytes = match &outcome.fetched {
-            RatchetTreeBlobFetchResult::Fetched {
-                downloaded_bytes, ..
-            }
-            | RatchetTreeBlobFetchResult::Unavailable { downloaded_bytes } => *downloaded_bytes,
+            RatchetTreeFetchResult::Blob(
+                RatchetTreeBlobFetchResult::Fetched {
+                    downloaded_bytes, ..
+                }
+                | RatchetTreeBlobFetchResult::Unavailable { downloaded_bytes },
+            ) => *downloaded_bytes,
+            RatchetTreeFetchResult::SettleNonReady => 0,
         };
         self.ratchet_tree_receive.reconcile_download(
             &outcome.delivery_id_hex,
@@ -1270,7 +1297,7 @@ impl AppClient {
         let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
 
         let blob_bytes = match outcome.fetched {
-            RatchetTreeBlobFetchResult::Unavailable { .. } => {
+            RatchetTreeFetchResult::Blob(RatchetTreeBlobFetchResult::Unavailable { .. }) => {
                 return self.record_ratchet_tree_unavailable(
                     &storage,
                     &row,
@@ -1281,10 +1308,10 @@ impl AppClient {
                     max_hold,
                 );
             }
-            RatchetTreeBlobFetchResult::Fetched {
+            RatchetTreeFetchResult::Blob(RatchetTreeBlobFetchResult::Fetched {
                 bytes,
                 downloaded_bytes,
-            } => {
+            }) => {
                 if downloaded_bytes > 0 {
                     let _ = storage.put_ratchet_tree_blob(
                         &row.blob_sha256_hex,
@@ -1293,8 +1320,9 @@ impl AppClient {
                         self.ratchet_tree_receive.budgets.max_cached_blobs_bytes,
                     );
                 }
-                bytes
+                Some(bytes)
             }
+            RatchetTreeFetchResult::SettleNonReady => None,
         };
 
         let policy_lock = self.app.block_update_lock(&self.state.label).await;
@@ -1317,6 +1345,10 @@ impl AppClient {
                     return Ok(false);
                 }
             };
+
+        let Some(blob_bytes) = blob_bytes else {
+            return Ok(false);
+        };
 
         let tree_bytes =
             match decrypt_and_verify_ratchet_tree_blob(&blob_bytes, &reference, &tree_key) {
@@ -1852,6 +1884,11 @@ impl AppClient {
             CachedBlobLookup::MissOrCorrupt => {}
         }
 
+        // Oversize blobs and unsupported locator schemes reflect local receiver
+        // policy, not invalid Welcome envelopes or content (Rules R4/R10), so
+        // they are deliberately discarded without recording delivery or content
+        // invalidity markers; a later retry under updated limits or locator
+        // support can still ingest redeliveries.
         if reference.blob_size > self.ratchet_tree_receive.budgets.max_blob_size_bytes {
             let err = self.abandon_confirm_rejoin_offer(
                 &storage,

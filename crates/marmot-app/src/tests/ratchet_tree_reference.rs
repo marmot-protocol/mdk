@@ -3142,3 +3142,141 @@ async fn skipped_sibling_rows_do_not_starve_external_ratchet_tree_fetches() {
             .is_empty()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_welcome_rejected_before_fetch_settles_wrapper_without_dialing() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
+    let alice_storage = app.account_storage("alice").unwrap();
+
+    // Group 1 holds an external-tree Welcome addressed to Bob's one-time `bob_kp`.
+    let g1 = alice
+        .create_group("held-pre-reject-ext", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let art_ext = commit_treeless_add(
+        &alice_storage,
+        &g1,
+        &[&bob_kp],
+        &blossom,
+        unix_now_seconds() + 86_400,
+    );
+    let ev_ext = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &art_ext.welcome_bytes,
+        &bob_kp,
+        &art_ext.reference,
+        unix_now_seconds(),
+    )
+    .await;
+    deliver_event(&mut bob, &ev_ext).await;
+    let bob_store = app.account_storage("bob").unwrap().app_storage();
+    assert_eq!(
+        bob_store.list_held_ratchet_tree_welcomes().unwrap().len(),
+        1
+    );
+
+    // Before fetching from Blossom, consume `bob_kp` via an inline Welcome for Group 2.
+    let g2 = alice
+        .create_group("consume-bob-kp-inline", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let crypto = new_crypto();
+    let alice_provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
+    let mut mls_g2 = MlsGroup::load(
+        alice_provider.storage(),
+        &openmls::group::GroupId::from_slice(g2.as_slice()),
+    )
+    .unwrap()
+    .unwrap();
+    let own_sig_key = mls_g2
+        .own_leaf_node()
+        .unwrap()
+        .signature_key()
+        .as_slice()
+        .to_vec();
+    let signer = SignatureKeyPair::read(
+        alice_storage.mls_storage(),
+        &own_sig_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .unwrap();
+    let MlsMessageBodyIn::KeyPackage(kp_in) = MlsMessageIn::tls_deserialize_exact(bob_kp.bytes())
+        .unwrap()
+        .extract()
+    else {
+        panic!("expected KeyPackage");
+    };
+    let kp_validated = kp_in
+        .validate(alice_provider.crypto(), ProtocolVersion::Mls10)
+        .unwrap();
+    let staged_inline = mls_g2
+        .commit_builder()
+        .propose_adds([kp_validated])
+        .force_self_update(true)
+        .load_psks(alice_provider.storage())
+        .unwrap()
+        .use_ratchet_tree_extension(true)
+        .build(
+            alice_provider.crypto(),
+            &signer.signer(alice_provider.crypto()),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&alice_provider)
+        .unwrap();
+    let inline_welcome_bytes = staged_inline
+        .to_welcome_msg()
+        .unwrap()
+        .tls_serialize_detached()
+        .unwrap();
+    mls_g2.merge_pending_commit(&alice_provider).unwrap();
+    let inline_sealed = seal_welcome_event_with_tags(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &inline_welcome_bytes,
+        &bob_kp,
+        Vec::new(),
+        unix_now_seconds(),
+    )
+    .await;
+    deliver_event(&mut bob, &inline_sealed).await;
+    assert!(bob.state_group_record(&g2).is_some());
+    assert!(!has_live_key_package(&app, "bob", &bob_kp));
+
+    // Driving held fetches settles `ev_ext`'s delivery wrapper through `settle_non_ready_held_payload`
+    // without dialing Blossom (0 HTTP reads) and removes the held row.
+    blossom.clear_reads();
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert_eq!(blossom.total_reads(), 0);
+    assert!(
+        bob_store
+            .list_held_ratchet_tree_welcomes()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app.account_storage("bob")
+            .unwrap()
+            .has_ingress_dedup_marker(&MessageId::new(hex::decode(&ev_ext.id).unwrap()))
+            .unwrap(),
+        "rejected held external delivery must settle its wrapper before deletion"
+    );
+}
