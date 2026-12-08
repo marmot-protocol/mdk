@@ -930,7 +930,7 @@ mod windows_tests {
     fn failed_replace_restores_target() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("secret.json");
-        fs::write(&path, b"old-key").unwrap();
+        fs_private::write_private(&path, b"old-key").unwrap();
         let reader = File::open(&path).unwrap();
 
         let error = replace_file(&root.path().join("missing.tmp"), &path).unwrap_err();

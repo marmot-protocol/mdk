@@ -978,10 +978,10 @@ pub fn create_dir_all_private(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Create `path` and any missing ancestors as 0700 directories without
-/// traversing untrusted symlinks, leaving every directory that already exists,
-/// the leaf included, at the mode it has. An empty path (the parent of a bare
-/// file name) names the current directory and creates nothing.
+/// Create `path` and its missing ancestors, leaving existing directories unchanged.
+/// On Unix, create directories at 0700 without following untrusted symlinks.
+/// Other platforms use recursive directory creation with the platform defaults.
+/// An empty path (the parent of a bare file name) creates nothing.
 pub fn create_missing_dirs_private(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());

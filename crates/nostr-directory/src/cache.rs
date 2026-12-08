@@ -1253,10 +1253,6 @@ where
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test fixtures create files, directories and sockets under temporary directories"
-)]
 mod tests {
     use super::*;
     use crate::ids::npub_for_account_id_lossy;
@@ -1712,6 +1708,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the fixture writes stale sidecars before reopening the cache"
+    )]
     fn stale_permissive_cache_db_and_sidecars_are_tightened_on_open() {
         use std::os::unix::fs::PermissionsExt;
 
