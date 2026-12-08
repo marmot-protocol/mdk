@@ -1158,7 +1158,14 @@ async fn persisted_pending_and_fanout_retries_respect_removed_or_read_only_relay
         &[read_only],
     );
     runtime.publish_fresh_key_package().await.unwrap_err();
-    let pending = slot_lifecycle(&runtime).pending_replacement.unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
+    let pending = lifecycle.pending_replacement.unwrap();
+    let earliest_expiry = lifecycle
+        .retained_private_material
+        .iter()
+        .map(|material| material.delete_at())
+        .chain(std::iter::once(pending.not_after))
+        .min();
     let signed_event = pending.signed_event.clone().unwrap();
     drop(runtime);
 
@@ -1174,7 +1181,10 @@ async fn persisted_pending_and_fanout_retries_respect_removed_or_read_only_relay
     wall.set(now + 60);
     assert!(!no_routes.key_package_network_maintenance_due().unwrap());
     let due = no_routes.maintenance_due(&[]).unwrap();
-    assert_eq!(due.at, Some(pending.not_after));
+    // `RefusingKeyPackages` returns `unusable_artifact`, which supersedes the
+    // first staged KeyPackage into `retained_private_material`; if the two
+    // builds cross a second boundary, the retained entry expires 1s earlier.
+    assert_eq!(due.at, earliest_expiry);
     assert!(!due.retry_while_owed);
     drop(no_routes);
 
