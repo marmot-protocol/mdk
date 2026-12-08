@@ -129,21 +129,19 @@ impl SqliteAppStorage {
     ) -> StorageResult<Option<AvatarAssetPresentation>> {
         target_presentation(&*self.lock()?, group, member, selected, now)
     }
-    /// Read one conversation's header/identity metadata under one account lock.
+    /// Read one conversation's header/identity metadata under one read-only snapshot.
     pub fn avatar_target_presentations(
         &self,
         group: &str,
         selections: &[(Option<&str>, &SelectedAvatar)],
         now: u64,
     ) -> StorageResult<Vec<Option<AvatarAssetPresentation>>> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let result = selections
-            .iter()
-            .map(|(member, selected)| target_presentation(&tx, group, *member, selected, now))
-            .collect::<StorageResult<Vec<_>>>()?;
-        tx.commit().storage()?;
-        Ok(result)
+        self.connection.with_deferred_read_only(|conn| {
+            selections
+                .iter()
+                .map(|(member, selected)| target_presentation(conn, group, *member, selected, now))
+                .collect()
+        })
     }
     /// Resolve only within this account and the same retained chat incarnation.
     pub fn resolve_avatar_target(

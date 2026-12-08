@@ -1,7 +1,7 @@
 ---
 title: "Conversation readiness and runtime latency telemetry"
 created: 2026-09-18
-updated: 2026-11-30
+updated: 2026-12-08
 status: implementation
 tags: [marmot, runtime, telemetry, performance]
 ---
@@ -108,7 +108,8 @@ Names below omit `app_runtime_` and the suffix. Durations nest and overlap: **do
 | `ingest_engine`, `ingest_effect_publish` | Completed session ingest and completed publication of its returned effects, separately; publication can have no effects |
 | `projection_checkpoint` | App state checkpoint and associated chat-list projection persistence. A checkpoint skipped because nothing is pending records no span here; it counts as one of the two below (mdk#2923) |
 | `projection_checkpoint_skipped`, `projection_checkpoint_skipped_invalidated` | Zero-duration counts of skipped checkpoints: one that wrote nothing and left the chat list alone, and one that marked the chat list stale and woke presentation. A skip invalidates when another connection committed since the last checkpoint, or when no previous version is known: the first skip after open, or one after a failed version read. This process's engine connection also counts as another connection. Beyond about one invalidated skip per open, a high invalidated share on an idle account suggests something commits on idle ticks (mdk#2923) |
-| `storage_connection_wait` | Shared account connection acquisition, including transaction-owner wait |
+| `storage_connection_wait` | Shared read-write account connection acquisition, including transaction-owner wait (and read-only fallbacks when no WAL read-only companion is used) |
+| `storage_read_only_connection_wait` | Dedicated WAL read-only companion connection acquisition for pure UI, conversation-open, and group-state reads, tracked separately from read-write `storage_connection_wait` |
 | `storage_transaction` | Entire account transaction including ownership wait, begin, closure, commit/rollback; nested transactions also report |
 | `storage_write_begin` | SQLite `BEGIN IMMEDIATE`, including existing busy retries |
 | `storage_session_write_begin` | The same, on the engine's own connection to the session database. Only its writer begins are recorded; an idle maintenance tick should take none (mdk#2923) |

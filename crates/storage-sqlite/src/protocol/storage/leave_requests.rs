@@ -47,6 +47,21 @@ impl SqliteAccountStorage {
     }
 }
 
+pub(crate) fn leave_request_tx(
+    conn: &Connection,
+    group_id: &GroupId,
+) -> StorageResult<Option<LeaveRequest>> {
+    conn.query_row_cached(
+        "SELECT record FROM cgka_leave_requests WHERE group_id = ?1",
+        params![group_id.as_slice()],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()
+    .storage()?
+    .map(|bytes| deserialize(&bytes))
+    .transpose()
+}
+
 impl LeaveRequestStorage for SqliteAccountStorage {
     fn put_leave_request(&self, request: &LeaveRequest) -> StorageResult<()> {
         let serialized = serialize(request)?;
@@ -61,16 +76,8 @@ impl LeaveRequestStorage for SqliteAccountStorage {
     }
 
     fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_leave_requests WHERE group_id = ?1",
-                params![group_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|bytes| deserialize(&bytes))
-            .transpose()
+        let conn = self.lock()?;
+        leave_request_tx(&conn, group_id)
     }
 
     fn clear_leave_request(&self, group_id: &GroupId) -> StorageResult<()> {

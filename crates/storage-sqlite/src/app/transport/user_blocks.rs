@@ -89,13 +89,14 @@ impl SqliteAppStorage {
     }
 
     pub fn is_user_blocked(&self, public_key: &str) -> StorageResult<bool> {
-        self.lock()?
-            .query_row(
+        self.connection.with_read_only(|conn| {
+            conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM user_blocks WHERE public_key=?1)",
                 [public_key],
                 |r| r.get(0),
             )
             .storage()
+        })
     }
 
     pub fn stored_block_list(&self) -> StorageResult<StoredBlockList> {

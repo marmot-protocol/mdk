@@ -40,9 +40,10 @@ use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_G
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{GroupEvent, KeyPackage};
 use cgka_traits::storage::{
-    DisbandRequestStatus, DisbandRequestStorage, DisbandTombstoneStorage, KeyPackageBundleStorage,
-    LeaveRequestStorage, MaintenanceStorage,
+    DisbandRequestStatus, DisbandTombstoneStorage, KeyPackageBundleStorage, MaintenanceStorage,
 };
+#[cfg(test)]
+use cgka_traits::storage::{DisbandRequestStorage, LeaveRequestStorage};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::{
     GroupId, MemberId, MessageId, TransportEndpoint, TransportGroupSubscription,
@@ -5632,31 +5633,18 @@ impl MarmotApp {
         // Keep overlays aligned with groups(); keyed_group_matches_list checks parity.
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?;
-        let Some(stored) = storage
-            .app_storage()
-            .account_groups(Some(group_id_hex))?
-            .pop()
-        else {
+        let Some(state) = storage.app_storage().account_group_state(group_id_hex)? else {
             return Ok(None);
         };
-        let mut group = app_group_from_stored_group(stored)?;
-        // Defend parity for noncanonical persisted ids: list overlays only match
-        // lowercase hex keys, even when the projection row itself matches exactly.
-        let Ok(group_id) = hex::decode(group_id_hex) else {
-            return Ok(Some(group));
-        };
-        if hex::encode(&group_id) != group_id_hex {
-            return Ok(Some(group));
-        }
-        let group_id = GroupId::new(group_id);
-        group.stamp_leave_request(storage.leave_request(&group_id)?.as_ref());
-        let request = storage.disband_request(&group_id)?;
-        group.disbanding = request
+        let mut group = app_group_from_stored_group(state.group)?;
+        group.stamp_leave_request(state.leave_request.as_ref());
+        group.disbanding = state
+            .disband_request
             .as_ref()
             .is_some_and(|request| request.status == DisbandRequestStatus::Pending)
-            || storage.has_disband_candidates(&group_id)?;
-        group.disband_request = request.map(Into::into);
-        group.disbanded = storage.disband_tombstone(&group_id)?.is_some();
+            || state.has_disband_candidates;
+        group.disband_request = state.disband_request.map(Into::into);
+        group.disbanded = state.disbanded;
         Ok(Some(group))
     }
 

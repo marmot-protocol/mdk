@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqliteTimingOperation {
     ConnectionWait,
+    ReadOnlyConnectionWait,
     Transaction,
     WriteBegin,
 }
@@ -901,7 +902,7 @@ impl SharedConnection {
         };
         if !fell_back && let Some((observer, started)) = timing {
             observer(
-                SqliteTimingOperation::ConnectionWait,
+                SqliteTimingOperation::ReadOnlyConnectionWait,
                 started.elapsed(),
                 result.is_ok(),
             );

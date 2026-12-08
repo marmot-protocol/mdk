@@ -211,6 +211,7 @@ operations! {
     ReplaySyncRetryPending => "replay_sync_retry_pending",
     Ingest => "ingest",
     StorageConnectionWait => "storage_connection_wait",
+    StorageReadOnlyConnectionWait => "storage_read_only_connection_wait",
     StorageTransaction => "storage_transaction",
     StorageWriteBegin => "storage_write_begin",
     StorageSessionWriteBegin => "storage_session_write_begin",
