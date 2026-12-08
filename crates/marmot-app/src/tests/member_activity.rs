@@ -164,6 +164,20 @@ async fn member_activity_reads_each_accounts_copy_of_the_current_roster() {
         after,
         vec![(bob_id.clone(), true), (alice_id.clone(), false)]
     );
+    assert!(
+        app.timeline_messages_with_query(
+            "alice",
+            TimelineMessageQuery {
+                group_id_hex: Some(hex::encode(group.as_slice())),
+                ..TimelineMessageQuery::default()
+            },
+        )
+        .unwrap()
+        .messages
+        .iter()
+        .any(|message| message.plaintext == "from carol"),
+        "carol's message stays in the timeline after her removal"
+    );
 
     assert!(matches!(
         alice.group_member_activity(

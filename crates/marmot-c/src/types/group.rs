@@ -2124,8 +2124,8 @@ impl From<marmot_uniffi::conversions::GroupLocalCopyStartFfi> for MarmotGroupLoc
 
 c_mirror! {
     /// How much of the group's history this device holds. A member without
-    /// a message means only that this device's history shows none; neither
-    /// flag being set proves the history complete.
+    /// a message means only that this device's history shows none, and
+    /// unset flags do not prove the history is complete.
     MarmotGroupMemberActivityHistory
         from marmot_uniffi::conversions::GroupMemberActivityHistoryFfi {
         /// Where this device's copy of the group starts.

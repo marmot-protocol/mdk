@@ -1586,7 +1586,7 @@ linked device or backup can hold some), or `Unknown` when that was not recorded,
 copy stored by an older version. None of these is anyone's join time; neither is a
 member's oldest message. `history.catching_up` and `history.may_be_incomplete` repeat what
 [history notices](#history-may-be-incomplete-notices) and `account_recovery_status` say
-for this group, and neither being set does not prove the history complete. Disappearing
+for this group, and unset flags do not prove the history complete. Disappearing
 messages also shorten what is kept.
 C callers: see the [C guide](../marmot-c/README.md#member-message-activity).
 

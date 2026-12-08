@@ -1177,6 +1177,9 @@ fn group_member_activity_query_work() {
 /// `seed_member_activity` row, projected as `projection`: `visible`,
 /// `deleted` or `invalidated`.
 fn add_member_messages(store: &SqliteAccountStorage, sender: &str, count: i64, projection: &str) {
+    if count <= 0 {
+        return;
+    }
     let conn = store.lock().unwrap();
     conn.execute(
         "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?2)

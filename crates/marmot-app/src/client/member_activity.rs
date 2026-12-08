@@ -31,7 +31,7 @@ pub enum GroupLocalCopyStart {
 /// How much of the group's history this device holds. A member without a
 /// message on the page means only that this device's history shows none:
 /// the member may have written messages this device never received.
-/// Neither flag being set does not prove the history is complete.
+/// Unset flags do not prove the history is complete.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMemberActivityHistory {
     /// Where this device's copy of the group starts.

@@ -594,7 +594,7 @@ fn threads_and_attachments_count_but_promoted_system_rows_do_not() {
     ]];
     let mut unparented = event("c2", &carol, NIP22_COMMENT_KIND, 35, None);
     unparented.tags = vec![vec!["k".to_owned(), "9".to_owned()]];
-    let mut promoted = event("d2", &dave, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM, 45, None);
+    let mut promoted = event("d2", &dave, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM, 55, None);
     promoted.tags = vec![vec![
         cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG.to_owned(),
         cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_ADDED.to_owned(),

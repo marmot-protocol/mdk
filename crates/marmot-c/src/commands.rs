@@ -1819,7 +1819,6 @@ pub unsafe extern "C" fn marmot_relay_health(
 /// `client` must be a live handle; `account_ref` and `group_id_hex` valid
 /// NUL-terminated strings; `cursor` NULL or one; `out` valid.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn marmot_group_member_activity(
     client: *const MarmotClient,
     account_ref: *const c_char,
