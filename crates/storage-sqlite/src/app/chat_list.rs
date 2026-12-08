@@ -1295,6 +1295,18 @@ const CHAT_LIST_GROUP_ACTIVITY_TYPES: [&str; 5] = [
     GROUP_SYSTEM_TYPE_ADMIN_REMOVED,
 ];
 
+/// SQL disjunction, unparenthesized, for timeline rows that are a message
+/// someone wrote: chat messages (attachments and stickers included), polls,
+/// and kind-1111 rows the projection gave a parent (thread messages). Other
+/// kind-1111 events stay custom events.
+pub(crate) fn authored_message_kind_sql(column_prefix: &str) -> String {
+    format!(
+        "{column_prefix}kind IN ({MARMOT_APP_EVENT_KIND_CHAT}, {MARMOT_APP_EVENT_KIND_POLL}) OR \
+         ({column_prefix}kind = {NIP22_COMMENT_KIND} AND \
+          {column_prefix}reply_to_message_id_hex IS NOT NULL)"
+    )
+}
+
 /// SQL predicate for activity that should behave like a chat message in the
 /// chat list. Kind-1210 also carries metadata changes; #822 intentionally
 /// promotes only membership/admin rows, leaving unrelated system events alone.
@@ -1306,10 +1318,9 @@ pub(crate) fn chat_list_activity_filter_sql(column_prefix: &str) -> String {
         .map(|system_type| format!(r#"'[["{GROUP_SYSTEM_TYPE_TAG}","{system_type}"]]'"#))
         .collect::<Vec<_>>()
         .join(", ");
+    let authored = authored_message_kind_sql(column_prefix);
     format!(
-        "({column_prefix}kind IN ({MARMOT_APP_EVENT_KIND_CHAT}, {MARMOT_APP_EVENT_KIND_POLL}) OR \
-         ({column_prefix}kind = {NIP22_COMMENT_KIND} AND \
-          {column_prefix}reply_to_message_id_hex IS NOT NULL) OR \
+        "({authored} OR \
          ({column_prefix}kind = {MARMOT_APP_EVENT_KIND_GROUP_SYSTEM} AND \
           {column_prefix}tags_json IN ({group_activity_tags}) AND \
           EXISTS (SELECT 1 FROM account_groups AS activity_group \

@@ -1024,3 +1024,151 @@ fn recovery_hot_path_queries_stay_bounded_and_read_only() {
         }
     }
 }
+
+/// Seed one group with `members` senders, each with `history` chat messages,
+/// a newer deleted message and a newer reaction, and one silent account per
+/// eight. Returns the roster, silent accounts included.
+fn seed_member_activity(store: &SqliteAccountStorage, members: i64, history: i64) -> Vec<String> {
+    let conn = store.lock().unwrap();
+    conn.execute_batch("CREATE TEMP TABLE fixture_numbers(x INTEGER PRIMARY KEY);")
+        .unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
+         INSERT INTO fixture_numbers SELECT x FROM n",
+        [members.max(history + 2)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex, direction,
+             sender, plaintext, kind, tags_json, recorded_at, received_at)
+         SELECT 'aa', printf('%032x%032x', m.x, h.x), printf('%064x', m.x * 100000 + h.x),
+                'received', printf('%064x', m.x), 'text',
+                CASE WHEN h.x = ?2 + 2 THEN 7 ELSE 9 END, '[]',
+                h.x * 10 + m.x % 7, h.x * 10 + m.x % 7
+         FROM fixture_numbers AS m, fixture_numbers AS h
+         WHERE m.x <= ?1 AND m.x % 8 != 0 AND h.x <= ?2 + 2",
+        [members, history],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+             direction, sender, plaintext, kind, tags_json, timeline_at, received_at,
+             reactions_json, deleted)
+         SELECT group_id_hex, message_id_hex, source_message_id_hex, direction, sender,
+                plaintext, kind, tags_json, recorded_at, received_at,
+                '{\"by_emoji\":{},\"user_reactions\":[]}',
+                recorded_at / 10 = ?1 + 1
+         FROM app_events WHERE kind = 9",
+        [history],
+    )
+    .unwrap();
+    conn.execute_batch("DROP TABLE fixture_numbers;").unwrap();
+    (1..=members)
+        .map(|member| format!("{member:064x}"))
+        .collect()
+}
+
+/// The member-activity read (mdk#4089) answers a 500+ member roster with one
+/// index seek per member: its VM work does not grow with each member's
+/// history, grows about linearly with the roster, and its plan reads
+/// `app_events` only through the partial index.
+#[test]
+fn group_member_activity_query_work() {
+    use crate::app::timeline::member_activity::member_activity_sql;
+    use crate::{GroupMemberActivityOrder, GroupMemberActivityQuery};
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let mut work = std::collections::BTreeMap::new();
+    for (members, history) in [(512i64, 8i64), (512, 64), (1_024, 8)] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let roster = seed_member_activity(&store, members, history);
+        let app = store.app_storage();
+        let full = GroupMemberActivityQuery {
+            order: GroupMemberActivityOrder::OldestFirst,
+            limit: Some(1_000),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let (page, steps) = measure(&store, || {
+            app.group_member_activity_at("aa", &roster, &full, 1)
+                .unwrap()
+        });
+        let elapsed = started.elapsed();
+        let silent = usize::try_from(members / 8).unwrap();
+        assert_eq!(page.members.len(), roster.len().min(1_000));
+        assert!(
+            page.members[..silent]
+                .iter()
+                .all(|row| row.last_message_at.is_none())
+        );
+        // The newest message is deleted, so the one before it counts.
+        let first_sender = page.members[silent].last_message_at.unwrap();
+        assert_eq!(first_sender / 10, u64::try_from(history).unwrap());
+        let latest_page = GroupMemberActivityQuery {
+            limit: Some(100),
+            inactive_since: Some(u64::try_from(history).unwrap() * 10 + 3),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let (page, page_steps) = measure(&store, || {
+            app.group_member_activity_at("aa", &roster, &latest_page, 1)
+                .unwrap()
+        });
+        let page_elapsed = started.elapsed();
+        assert_eq!(page.members.len(), 100);
+        assert!(page.next_cursor.is_some());
+        eprintln!(
+            "member activity: {members} members x {history} messages: full read {steps} steps \
+             in {elapsed:?}; inactive page of 100 {page_steps} steps in {page_elapsed:?}"
+        );
+        work.insert((members, history), steps);
+
+        let conn = store.lock().unwrap();
+        for (order, cutoff, cursor) in [
+            (GroupMemberActivityOrder::LatestFirst, false, false),
+            (GroupMemberActivityOrder::OldestFirst, true, true),
+        ] {
+            let mut statement = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    member_activity_sql(order, cutoff, cursor)
+                ))
+                .unwrap();
+            let nulls = vec![rusqlite::types::Null; statement.parameter_count()];
+            let plan = statement
+                .query_map(rusqlite::params_from_iter(nulls), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            if members == 512 && history == 8 {
+                eprintln!(
+                    "member activity plan ({order:?}, {cutoff}, {cursor}):\n{}",
+                    plan.join("\n")
+                );
+            }
+            assert!(
+                plan.iter().any(|line| line
+                    .contains("SEARCH source USING INDEX app_events_group_sender_messages")),
+                "{plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.starts_with("SCAN source")
+                    || line.starts_with("SCAN event")
+                    || line.contains("SCAN message_timeline")
+                    || line.starts_with("SCAN app_events")),
+                "{plan:#?}"
+            );
+        }
+    }
+    let (small, deep, wide) = (work[&(512, 8)], work[&(512, 64)], work[&(1_024, 8)]);
+    assert!(
+        deep <= small + small / 20,
+        "eightfold history grew the read from {small} to {deep} steps"
+    );
+    assert!(
+        wide <= small * 2 + small / 5,
+        "doubling the roster grew the read from {small} to {wide} steps"
+    );
+}

@@ -8,6 +8,7 @@ pub use capture::ConversationAccountSnapshot;
 mod agent_item_tests;
 mod chat_history;
 mod edits;
+pub(crate) mod member_activity;
 mod opening;
 mod presentation;
 mod removal_validation;
@@ -20,6 +21,11 @@ pub use chat_history::{
     LatestHistoryImport,
 };
 pub use edits::{TimelineEditHistoryPage, TimelineEditSummary, TimelineEditVersion};
+pub use member_activity::{
+    DEFAULT_GROUP_MEMBER_ACTIVITY_PAGE, GroupMemberActivity, GroupMemberActivityError,
+    GroupMemberActivityOrder, GroupMemberActivityPage, GroupMemberActivityQuery,
+    MAX_GROUP_MEMBER_ACTIVITY_PAGE,
+};
 pub use opening::{
     ConversationAnchor, ConversationOpenAnchorOutcome, ConversationOpenError,
     ConversationOpenQuery, ConversationOpenReadState, ConversationOpenSnapshot,
