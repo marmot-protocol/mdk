@@ -360,6 +360,18 @@ impl AppClient {
             Ok(None) => return preferred,
             Err(_) => return classical_fallback,
         };
+        let Ok(now_ms) = super::recovery::wall_now_ms() else {
+            return classical_fallback;
+        };
+        if self.runtime.device_tag_group() != Some(&exchange.group_id)
+            || !exchange.tagged
+            || match self.epoch_gap_holds_group(&exchange.group_id, now_ms) {
+                Ok(held) => held,
+                Err(_) => return classical_fallback,
+            }
+        {
+            return preferred;
+        }
         let Ok(excluded) = self.excluded_sibling_slots(&exchange) else {
             return classical_fallback;
         };
@@ -371,6 +383,7 @@ impl AppClient {
                     entry.status,
                     DeviceStatusV1::Active | DeviceStatusV1::Inactive
                 )
+                || !exchange.link_made(&slot)
             {
                 continue;
             }

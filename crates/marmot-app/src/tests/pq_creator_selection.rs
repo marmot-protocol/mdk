@@ -1528,6 +1528,284 @@ mod pq_suite_selection {
             PQ_128_ID
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pq_same_account_disjoint_devices_refuses_instead_of_dropping_classical_device() {
+        let alice_dir = tempfile::tempdir().unwrap();
+        let bob_dir = tempfile::tempdir().unwrap();
+        let alice = AccountHome::open(alice_dir.path())
+            .create_account("alice")
+            .unwrap();
+        let bob_home = AccountHome::open(bob_dir.path());
+        let bob = bob_home.create_account("bob").unwrap();
+        let bob_keys = bob_home.load_signing_keys("bob").unwrap();
+
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let pq_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
+
+        let alice_app =
+            MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", pq_cfg)
+                .with_test_relay_client(relay.clone());
+        let bob_d1_app = MarmotApp::with_relay_and_config(
+            bob_dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([PQ_128_ID]),
+        )
+        .with_test_relay_client(relay.clone());
+        let bob_d2_dir = tempfile::tempdir().unwrap();
+        AccountHome::open(bob_d2_dir.path())
+            .import_account("bob", &bob_keys.secret_key().to_secret_hex())
+            .unwrap();
+        let bob_d2_app = MarmotApp::with_relay_and_config(
+            bob_d2_dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+        )
+        .with_test_relay_client(relay.clone());
+        remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
+
+        let d1_kp = bob_d1_app
+            .client("bob")
+            .await
+            .unwrap()
+            .runtime
+            .session_mut()
+            .fresh_key_package_for_ciphersuite(PQ_128_ID)
+            .unwrap();
+        let d2_kp = bob_d2_app
+            .client("bob")
+            .await
+            .unwrap()
+            .runtime
+            .session_mut()
+            .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
+            .unwrap();
+
+        // Bob device 1 publishes fresh 0x0020 ONLY; device 2 publishes fresh 0x0001 ONLY.
+        // Neither suite covers both logical devices on Bob's account.
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .retain(|ev| ev.pubkey != bob.account_id_hex);
+        let now = unix_now_seconds();
+        sign_and_publish_kp(
+            &bob_keys,
+            &bob.account_id_hex,
+            &relay,
+            &d1_kp,
+            [0x51u8; 32],
+            now,
+            "wss://relay.example",
+        );
+        sign_and_publish_kp(
+            &bob_keys,
+            &bob.account_id_hex,
+            &relay,
+            &d2_kp,
+            [0x52u8; 32],
+            now - 1,
+            "wss://relay.example",
+        );
+        publish_signed_inbox_lists(
+            &bob_keys,
+            &bob.account_id_hex,
+            &relay,
+            "wss://relay.example",
+        );
+
+        let mut alice_c = alice_app.client("alice").await.unwrap();
+        assert!(
+            alice_c
+                .create_group_with_options(
+                    "disjoint bob atomic",
+                    &[&bob.account_id_hex],
+                    crate::AppCreateGroupOptions {
+                        member_resolution: MemberResolutionPolicy::Atomic,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err(),
+            "atomic create_group_with_options must fail rather than silently dropping Bob's 0x0001 device"
+        );
+        let partial = alice_c
+            .create_group_with_options(
+                "disjoint bob partial",
+                &[&bob.account_id_hex],
+                crate::AppCreateGroupOptions {
+                    member_resolution: MemberResolutionPolicy::Partial,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            partial.operation.is_none(),
+            "partial create_group must not form a group that silently omits a reachable device; account={}",
+            alice.account_id_hex
+        );
+        assert_eq!(
+            partial.member_outcomes[0].status,
+            MemberResolutionStatus::IncompatibleKeyPackage
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pq_founding_recovery_full_page_preserves_mixed_suite_devices() {
+        let alice_dir = tempfile::tempdir().unwrap();
+        let bob_dir = tempfile::tempdir().unwrap();
+        let carol_dir = tempfile::tempdir().unwrap();
+        AccountHome::open(alice_dir.path())
+            .create_account("alice")
+            .unwrap();
+        let bob_home = AccountHome::open(bob_dir.path());
+        let bob = bob_home.create_account("bob").unwrap();
+        let bob_keys = bob_home.load_signing_keys("bob").unwrap();
+        let carol_home = AccountHome::open(carol_dir.path());
+        let carol = carol_home.create_account("carol").unwrap();
+        let carol_keys = carol_home.load_signing_keys("carol").unwrap();
+
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let pq_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
+
+        let alice_app = MarmotApp::with_relay_and_config(
+            alice_dir.path(),
+            "wss://relay.example",
+            pq_cfg.clone(),
+        )
+        .with_test_relay_client(relay.clone());
+        let bob_app =
+            MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", pq_cfg)
+                .with_test_relay_client(relay.clone());
+        let carol_app = MarmotApp::with_relay_and_config(
+            carol_dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+        )
+        .with_test_relay_client(relay.clone());
+        remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
+        remember_test_member_inbox(&alice_app, &carol.account_id_hex, "wss://relay.example");
+
+        let mut bob_c = bob_app.client("bob").await.unwrap();
+        let bob_primary = bob_c
+            .runtime
+            .session_mut()
+            .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
+            .unwrap();
+        let bob_pq = bob_c
+            .runtime
+            .session_mut()
+            .fresh_key_package_for_ciphersuite(PQ_128_ID)
+            .unwrap();
+        let carol_primary = carol_app
+            .client("carol")
+            .await
+            .unwrap()
+            .runtime
+            .session_mut()
+            .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
+            .unwrap();
+
+        let now = unix_now_seconds();
+        let stale_at = now.saturating_sub(31 * 24 * 60 * 60);
+        let slot_b1 = [0x61u8; 32];
+        let slot_b1_pq = derive_suite_slot(&slot_b1, PQ_128_ID);
+        let slot_c1 = [0x62u8; 32];
+
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .retain(|ev| ev.pubkey != bob.account_id_hex && ev.pubkey != carol.account_id_hex);
+        // Bob publishes fresh 0x0020 + valid stale 0x0001 on one logical device.
+        sign_and_publish_kp(
+            &bob_keys,
+            &bob.account_id_hex,
+            &relay,
+            &bob_pq,
+            slot_b1_pq,
+            now,
+            "wss://relay.example",
+        );
+        sign_and_publish_kp(
+            &bob_keys,
+            &bob.account_id_hex,
+            &relay,
+            &bob_primary,
+            slot_b1,
+            stale_at,
+            "wss://relay.example",
+        );
+        // Add a full page of signed NIP-09 deletions on unrelated retired slots
+        // for Bob so `key_package_read_page_full` forces multi-suite recovery.
+        {
+            let mut events = relay.published_events.lock().unwrap();
+            for i in 0..transport_nostr_adapter::RELAY_REPLAY_PAGE_LIMIT {
+                let signed = EventBuilder::new(Kind::from(5u16), "")
+                    .tags([
+                        Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
+                        Tag::parse([
+                            "a",
+                            &format!(
+                                "{KIND_MARMOT_KEY_PACKAGE}:{}:retired-{i}",
+                                bob.account_id_hex
+                            ),
+                        ])
+                        .unwrap(),
+                    ])
+                    .custom_created_at(NostrTimestamp::from_secs(
+                        stale_at.saturating_sub(i as u64 + 1),
+                    ))
+                    .finalize(&bob_keys)
+                    .unwrap();
+                events.push(NostrTransportEvent::from_nostr_event(&signed).unwrap());
+            }
+        }
+        publish_signed_inbox_lists(
+            &bob_keys,
+            &bob.account_id_hex,
+            &relay,
+            "wss://relay.example",
+        );
+
+        sign_and_publish_kp(
+            &carol_keys,
+            &carol.account_id_hex,
+            &relay,
+            &carol_primary,
+            slot_c1,
+            now,
+            "wss://relay.example",
+        );
+        publish_signed_inbox_lists(
+            &carol_keys,
+            &carol.account_id_hex,
+            &relay,
+            "wss://relay.example",
+        );
+
+        let mut alice_c = alice_app.client("alice").await.unwrap();
+        let gid = alice_c
+            .create_group(
+                "full page mixed recovery",
+                &[&bob.account_id_hex, &carol.account_id_hex],
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("full-page multi-suite recovery must preserve Bob's stale 0x0001 fallback");
+        assert_eq!(
+            alice_c.runtime.group_ciphersuite_id(&gid).unwrap(),
+            DEFAULT_CIPHERSUITE_ID
+        );
+    }
 }
 
 #[cfg(all(

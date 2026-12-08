@@ -181,7 +181,6 @@ mod tests {
         ciphersuite: u16,
         device: &str,
         fresh: bool,
-        _last_resort: bool,
         created_at: u64,
         slot: &str,
     ) -> FoundingCandidate {
@@ -215,13 +214,13 @@ mod tests {
 
         // Both Bob and Carol have fresh PQ_128, Bob also has PQ_192: pick PQ_128.
         let bob = vec![
-            founding_candidate(PQ_192, "p:b1", true, true, 100, "b1-192"),
-            founding_candidate(PQ_128, "p:b1", true, true, 100, "b1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, true, 100, "b1"),
+            founding_candidate(PQ_192, "p:b1", true, 100, "b1-192"),
+            founding_candidate(PQ_128, "p:b1", true, 100, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, 100, "b1"),
         ];
         let carol = vec![
-            founding_candidate(PQ_128, "p:c1", true, true, 100, "c1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:c1", true, true, 100, "c1"),
+            founding_candidate(PQ_128, "p:c1", true, 100, "c1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:c1", true, 100, "c1"),
         ];
         assert_eq!(
             choose_founding_ciphersuite(&preferred, &[&bob, &carol]),
@@ -231,9 +230,9 @@ mod tests {
         // Multi-device Bob has PQ_128 on device 1 and 0x0001-only on device 2:
         // must fall back to 0x0001 rather than dropping device 2.
         let bob_multi = vec![
-            founding_candidate(PQ_128, "p:b1", true, true, 100, "b1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, true, 100, "b1"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, true, 90, "b2"),
+            founding_candidate(PQ_128, "p:b1", true, 100, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, 100, "b1"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, 90, "b2"),
         ];
         assert_eq!(
             choose_founding_ciphersuite(&preferred, &[&bob_multi]),
@@ -244,8 +243,8 @@ mod tests {
 
         // Fresh 0x0001 + stale PQ_128 on Bob -> selects 0x0001 (freshness parity).
         let bob_fresh_classical_stale_pq = vec![
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, true, 100, "b1"),
-            founding_candidate(PQ_128, "p:b1", false, true, 10, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, 100, "b1"),
+            founding_candidate(PQ_128, "p:b1", false, 10, "b1-128"),
         ];
         assert_eq!(
             choose_founding_ciphersuite(&preferred, &[&bob_fresh_classical_stale_pq]),
@@ -258,13 +257,12 @@ mod tests {
             DEFAULT_CIPHERSUITE_ID,
             "p:e1",
             true,
-            true,
             100,
             "e1",
         )];
         let bob_fresh_pq_stale_classical = vec![
-            founding_candidate(PQ_128, "p:b1", true, true, 100, "b1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", false, true, 10, "b1"),
+            founding_candidate(PQ_128, "p:b1", true, 100, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", false, 10, "b1"),
         ];
         assert_eq!(
             choose_founding_ciphersuite(
@@ -280,26 +278,26 @@ mod tests {
 
         // Stale-only PQ_128 + stale-only 0x0001 -> selects PQ_128.
         let bob_all_stale = vec![
-            founding_candidate(PQ_128, "p:b1", false, true, 10, "b1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", false, true, 10, "b1"),
+            founding_candidate(PQ_128, "p:b1", false, 10, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", false, 10, "b1"),
         ];
         assert_eq!(
             choose_founding_ciphersuite(&preferred, &[&bob_all_stale]),
             PQ_128
         );
 
-        // Mixed-freshness multi-device case (Pass 2):
+        // Mixed-freshness multi-device across separate accounts (Pass 2):
         // Bob d1 has stale PQ_128 + fresh 0x0001 and d2 has fresh 0x0001-only,
         // while Carol c1 has fresh PQ_128 + stale 0x0001. Selects 0x0001 so
         // Bob d1+d2 and Carol c1 are all preserved rather than dropping Bob d2.
         let bob_mixed = vec![
-            founding_candidate(PQ_128, "p:b1", false, true, 10, "b1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, true, 100, "b1"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, true, 90, "b2"),
+            founding_candidate(PQ_128, "p:b1", false, 10, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, 100, "b1"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, 90, "b2"),
         ];
         let carol_fresh_pq_stale_classical = vec![
-            founding_candidate(PQ_128, "p:c1", true, true, 100, "c1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:c1", false, true, 10, "c1"),
+            founding_candidate(PQ_128, "p:c1", true, 100, "c1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:c1", false, 10, "c1"),
         ];
         assert_eq!(
             choose_founding_ciphersuite(&preferred, &[&bob_mixed, &carol_fresh_pq_stale_classical],),
@@ -318,13 +316,53 @@ mod tests {
             1
         );
 
-        // Completely disjoint suites (PQ-only vs 0x0001-only) -> Pass 4 picks 0x0001.
-        let dave_pq_only = vec![founding_candidate(
-            PQ_128, "p:d1", true, true, 100, "d1-128",
-        )];
+        // Same-account mixed-freshness regression (codex Finding 1):
+        // Bob d1 has fresh PQ_128 + stale 0x0001, d2 has fresh 0x0001-only,
+        // and d3 has only a stale 0x0001 package. Pass 2 picks 0x0001 and must
+        // keep BOTH d1 (stale 0x0001) and d2 (fresh 0x0001), while still
+        // excluding stale-only d3 because fresh devices exist for Bob.
+        let bob_same_acct_mixed = vec![
+            founding_candidate(PQ_128, "p:b1", true, 110, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, 100, "b2"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", false, 20, "b1"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b3", false, 10, "b3"),
+        ];
+        assert_eq!(
+            choose_founding_ciphersuite(&preferred, &[&bob_same_acct_mixed]),
+            DEFAULT_CIPHERSUITE_ID
+        );
+        let kept_same_acct: Vec<String> =
+            select_packages_for_chosen_suite(bob_same_acct_mixed, DEFAULT_CIPHERSUITE_ID)
+                .into_iter()
+                .map(|pkg| pkg.key_package_id)
+                .collect();
+        assert_eq!(kept_same_acct, vec!["b2", "b1"]);
+
+        // Same-account disjoint-device regression (codex Finding 2):
+        // Bob d1 has PQ_128-only and d2 has 0x0001-only. No suite covers both
+        // devices; final selection for the fallback suite must return empty
+        // rather than silently omitting one of Bob's reachable devices.
+        let bob_disjoint_devices = vec![
+            founding_candidate(PQ_128, "p:b1", true, 100, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, 90, "b2"),
+        ];
+        let disjoint_chosen = choose_founding_ciphersuite(&preferred, &[&bob_disjoint_devices]);
+        assert!(
+            select_packages_for_chosen_suite(bob_disjoint_devices, disjoint_chosen).is_empty(),
+            "must refuse partial same-account coverage instead of silently omitting a device"
+        );
+
+        // Multi-account disjoint suites (PQ-only vs 0x0001-only) -> fallback picks 0x0001;
+        // Erin succeeds under 0x0001 while Dave yields empty (IncompatibleKeyPackage).
+        let dave_pq_only = vec![founding_candidate(PQ_128, "p:d1", true, 100, "d1-128")];
         assert_eq!(
             choose_founding_ciphersuite(&preferred, &[&dave_pq_only, &erin_classical_only]),
             DEFAULT_CIPHERSUITE_ID
+        );
+        assert!(select_packages_for_chosen_suite(dave_pq_only, DEFAULT_CIPHERSUITE_ID).is_empty());
+        assert_eq!(
+            select_packages_for_chosen_suite(erin_classical_only, DEFAULT_CIPHERSUITE_ID).len(),
+            1
         );
     }
 }
@@ -1042,6 +1080,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     });
                 }
                 if purpose != MemberResolutionPurpose::Prewarm {
+                    // Open cache handles after the network waits. The projection
+                    // fence also removes invalidated devices from the result.
                     self.filter_allowed_founding_candidates(&target.account_id_hex, candidates)?;
                     if candidates.is_empty() {
                         return Err(DirectoryError::DirectoryLookupIncomplete(
@@ -1180,8 +1220,13 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             });
         }
 
+        // Even a valid, unexpired cached package may have been consumed on
+        // another device. Every purpose, including composition prewarm, must
+        // fetch current relay publications. A commit takes prewarmed routes
+        // only as hints and still discovers; only prewarm skips discovery.
         let mut reused_prewarmed_routes = HashSet::new();
         for (index, target) in targets.iter_mut().enumerate() {
+            // Recovery deliberately refreshes routes as well as packages.
             if purpose == MemberResolutionPurpose::CommitFresh {
                 continue;
             }
@@ -1216,6 +1261,10 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 }
             }
         }
+
+        // Durable projections have unknown observation age and need a bounded
+        // refresh. Process-local prewarm entries have an enforced TTL and were
+        // already resolved through the outbox path during composition.
         let relay_list_unresolved = (0..targets.len())
             .filter(|index| !reused_prewarmed_routes.contains(index))
             .collect::<Vec<_>>();
@@ -1294,6 +1343,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         index: usize,
         relay_lists_unfinished: Option<&HashSet<usize>>,
     ) -> Result<(), DirectoryError> {
+        // A cancelled relay-list stage can hold a discovery-only snapshot.
         if relay_lists_unfinished.is_none_or(|unfinished| unfinished.contains(&index)) {
             return Ok(());
         }
@@ -2130,12 +2180,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     }
 }
 
-/// The relays a list names, compared as relays: an optional trailing slash
-/// does not make two lists differ.
+/// Downgrade a profile or ciphersuite incompatibility verdict to an incomplete
+/// lookup until the account's relay list has been confirmed.
 fn downgrade_unconfirmed_incompatibility<T>(
     target: &MemberTarget,
     result: Result<T, DirectoryError>,
 ) -> Result<T, DirectoryError> {
+    // An incompatibility verdict needs a confirmed relay list as well as
+    // complete KeyPackage reads.
     match result {
         Err(DirectoryError::KeyPackageRequirements(error))
             if target.relay_list_coverage != RelayListCoverage::Confirmed
@@ -2297,45 +2349,9 @@ fn choose_founding_ciphersuite(
         }
     }
 
-    // Pass 3: among suites where every account has at least one candidate, pick
-    // the suite covering the maximum total count of selected logical devices
-    // across accounts, breaking ties by creator preference order.
-    let mut best_common: Option<(usize, u16)> = None;
-    for &suite_id in preferred_ciphersuites {
-        if !accounts.iter().all(|candidates| {
-            candidates
-                .iter()
-                .any(|candidate| candidate.ciphersuite == suite_id)
-        }) {
-            continue;
-        }
-        let covered_devices: usize = accounts
-            .iter()
-            .zip(&account_targets)
-            .map(|(candidates, (devices, _))| {
-                devices
-                    .iter()
-                    .filter(|&&device| {
-                        candidates.iter().any(|candidate| {
-                            candidate.ciphersuite == suite_id
-                                && candidate.logical_device_key == device
-                        })
-                    })
-                    .count()
-            })
-            .sum();
-        if best_common
-            .as_ref()
-            .is_none_or(|(best_count, _)| covered_devices > *best_count)
-        {
-            best_common = Some((covered_devices, suite_id));
-        }
-    }
-    if let Some((_, suite_id)) = best_common {
-        return suite_id;
-    }
-
-    // Pass 4: disjoint suites (e.g. non-compliant PQ-only vs 0x0001-only).
+    // Fallback (no single suite covers every selected logical device across all
+    // surviving accounts): default toward `0x0001` so compliant classical peers
+    // stay reachable while partial/atomic handlers surface incompatibility.
     if preferred_ciphersuites.contains(&DEFAULT_CIPHERSUITE_ID) {
         DEFAULT_CIPHERSUITE_ID
     } else {
@@ -2347,28 +2363,28 @@ fn select_packages_for_chosen_suite(
     candidates: Vec<FoundingCandidate>,
     selected_ciphersuite: u16,
 ) -> Vec<FetchedKeyPackage> {
-    let matching: Vec<FoundingCandidate> = candidates
+    let target_devices: BTreeSet<String> = founding_account_device_targets(&candidates)
+        .0
         .into_iter()
-        .filter(|candidate| candidate.ciphersuite == selected_ciphersuite)
+        .map(str::to_owned)
         .collect();
-    let has_fresh = matching.iter().any(|candidate| candidate.fresh);
-    let device_cap = if has_fresh {
-        MAX_KEY_PACKAGES_PER_ACCOUNT
-    } else {
-        1
-    };
+    if target_devices.is_empty() {
+        return Vec::new();
+    }
     let mut devices = BTreeSet::new();
     let mut selected = Vec::new();
-    for candidate in matching {
-        if has_fresh && !candidate.fresh {
+    for candidate in candidates {
+        if candidate.ciphersuite != selected_ciphersuite
+            || !target_devices.contains(candidate.logical_device_key.as_str())
+        {
             continue;
         }
         if devices.insert(candidate.logical_device_key) {
             selected.push(candidate.fetched);
-            if selected.len() >= device_cap {
-                break;
-            }
         }
+    }
+    if devices.len() < target_devices.len() {
+        return Vec::new();
     }
     selected
 }

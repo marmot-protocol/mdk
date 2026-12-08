@@ -1342,12 +1342,14 @@ impl AppClient {
         };
         if let Some(stage) = refusal {
             let tell_new_device = matches!(stage, Stage::CannotLink(_) | Stage::TooManyDevices);
+            let canonical_slot = found.canonical_slot;
             prompt.stage = stage;
             prompt.updated_at = now;
             if let Some(existing) = self.device_pairing.existing.as_mut() {
                 existing.cancel(session_id);
             }
             if tell_new_device {
+                self.prune_superseded_refusal_prompts(session_id, canonical_slot);
                 self.device_pairing.send(
                     PairingMessage::Cancel(PairingCancel {
                         session_id: *session_id,
@@ -1377,11 +1379,7 @@ impl AppClient {
                 prompt.updated_at = now;
                 self.device_pairing
                     .send(PairingMessage::Answer(answer), now);
-                self.device_pairing.prompts.retain(|other| {
-                    &other.session_id == session_id
-                        || !matches!(other.stage, Stage::CannotLink(_))
-                        || !prompt_matches_device(other, answered_canonical_slot)
-                });
+                self.prune_superseded_refusal_prompts(session_id, answered_canonical_slot);
             }
             // Answered once the other request ends.
             Err(PairingError::CompetingRequests) => {}
@@ -1399,6 +1397,18 @@ impl AppClient {
             }
         }
         Ok(())
+    }
+
+    fn prune_superseded_refusal_prompts(
+        &mut self,
+        keep_session: &SessionId,
+        canonical_slot: Option<DeviceSlotId>,
+    ) {
+        self.device_pairing.prompts.retain(|other| {
+            &other.session_id == keep_session
+                || !matches!(other.stage, Stage::CannotLink(_) | Stage::TooManyDevices)
+                || !prompt_matches_device(other, canonical_slot)
+        });
     }
 
     fn choose_link_device(

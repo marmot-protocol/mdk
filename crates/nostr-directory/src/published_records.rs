@@ -1359,7 +1359,6 @@ pub(crate) fn recover_founding_package_targets(
     freshness: DirectoryFreshness,
     memo: &mut KeyPackageValidation<'_>,
     fence: Option<FencedLookup<'_>>,
-    allowed_ciphersuites: &[u16],
     wanted: usize,
 ) -> Result<(Vec<KeyPackageRecoveryTarget>, bool), (DirectoryError, Option<KeyPackageRecoveryTarget>)>
 {
@@ -1381,7 +1380,9 @@ pub(crate) fn recover_founding_package_targets(
         }
     };
 
-    // Cover every suite candidate for the overall top `wanted` logical devices.
+    // Cover every allowed-suite candidate (including valid stale fallback
+    // packages needed when another suite is only present on a subset of
+    // devices) for the overall top `wanted` logical devices.
     let overall_has_fresh = ranked.kept.iter().any(|(_, meta)| meta.fresh);
     let overall_cap = if overall_has_fresh { wanted } else { 1 };
     let mut overall_devices = BTreeSet::new();
@@ -1395,31 +1396,7 @@ pub(crate) fn recover_founding_package_targets(
         }
     }
     for (candidate, meta) in &ranked.kept {
-        if overall_devices.contains(&meta.logical_device_key) && (!overall_has_fresh || meta.fresh)
-        {
-            push_target(candidate);
-        }
-    }
-
-    // Also cover the top `wanted` (or top 1 stale) devices within each allowed
-    // ciphersuite so cross-account fallback preserves every suite option.
-    for &suite_id in allowed_ciphersuites {
-        let suite_has_fresh = ranked
-            .kept
-            .iter()
-            .any(|(_, meta)| meta.ciphersuite == suite_id && meta.fresh);
-        let suite_cap = if suite_has_fresh { wanted } else { 1 };
-        let mut suite_devices = BTreeSet::new();
-        for (candidate, meta) in &ranked.kept {
-            if meta.ciphersuite != suite_id || (suite_has_fresh && !meta.fresh) {
-                continue;
-            }
-            if !suite_devices.contains(&meta.logical_device_key) {
-                if suite_devices.len() >= suite_cap {
-                    continue;
-                }
-                suite_devices.insert(meta.logical_device_key.clone());
-            }
+        if overall_devices.contains(&meta.logical_device_key) {
             push_target(candidate);
         }
     }
@@ -3038,5 +3015,130 @@ mod tests {
             selection.candidates[0].fetched.key_package.bytes.as_slice(),
             fresh_last_resort.bytes.as_slice()
         );
+    }
+
+    #[test]
+    fn recover_founding_package_targets_preserves_all_suite_candidates_for_selected_devices() {
+        use cgka_traits::CgkaEngine as _;
+        use nostr::prelude::Timestamp as NostrTimestamp;
+        use std::sync::Arc;
+        use transport_nostr_adapter::NostrKeyPackagePublication;
+
+        struct TestProofSigner(Keys);
+        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                let event = request
+                    .proof_event()
+                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
+                request.signature_from_signed_event(event)
+            }
+        }
+
+        let keys = Keys::generate();
+        let account = keys.public_key().to_hex();
+        let new_kp = || {
+            let mut engine = cgka_engine::EngineBuilder::new(
+                storage_sqlite::SqliteAccountStorage::in_memory().unwrap(),
+            )
+            .identity(hex::decode(&account).unwrap())
+            .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
+            .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
+            .build()
+            .unwrap();
+            engine.fresh_key_package().unwrap()
+        };
+
+        let make_signed_kp =
+            |key_package: cgka_traits::engine::KeyPackage, slot: &str, created_at| {
+                let metadata = cgka_engine::key_package_metadata(&key_package).unwrap();
+                let unsigned = NostrKeyPackagePublication {
+                    client_name: None,
+                    account_id: cgka_traits::MemberId::new(hex::decode(&account).unwrap()),
+                    key_package,
+                    key_package_slot_id: slot.to_owned(),
+                    key_package_ref: metadata.key_package_ref_hex,
+                    mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
+                    mls_extensions: metadata
+                        .mls_extensions
+                        .iter()
+                        .map(|id| format!("0x{id:04x}"))
+                        .collect(),
+                    mls_proposals: metadata
+                        .mls_proposals
+                        .iter()
+                        .map(|id| format!("0x{id:04x}"))
+                        .collect(),
+                    app_components: metadata
+                        .app_components
+                        .iter()
+                        .filter(|id| {
+                            **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
+                        })
+                        .map(|id| format!("0x{id:04x}"))
+                        .collect(),
+                    publish_endpoints: vec![cgka_traits::TransportEndpoint(
+                        "wss://relay.example".into(),
+                    )],
+                }
+                .to_event_at(created_at)
+                .unwrap();
+                let tags = unsigned
+                    .tags
+                    .iter()
+                    .map(|tag| Tag::parse(tag.iter().map(String::as_str)).unwrap())
+                    .collect::<Vec<_>>();
+                let signed =
+                    EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
+                        .tags(tags)
+                        .custom_created_at(NostrTimestamp::from_secs(created_at))
+                        .finalize(&keys)
+                        .unwrap();
+                RelayEventRecord {
+                    endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+                    event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+                }
+            };
+
+        let now = 1_700_000_000u64;
+        let fresh_ts_a = now - 60;
+        let fresh_ts_b = now - 120;
+        let stale_ts = now - 40 * 24 * 60 * 60;
+
+        let kp_d1 = new_kp();
+        let kp_d2 = new_kp();
+        let kp_d3_stale = new_kp();
+
+        let slot_d1 = hex::encode([0x41u8; 32]);
+        let slot_d2 = hex::encode([0x42u8; 32]);
+        let slot_d3 = hex::encode([0x43u8; 32]);
+
+        let records = vec![
+            make_signed_kp(kp_d3_stale, &slot_d3, stale_ts),
+            make_signed_kp(kp_d2, &slot_d2, fresh_ts_b),
+            make_signed_kp(kp_d1, &slot_d1, fresh_ts_a),
+        ];
+        let freshness = DirectoryFreshness::at(now, std::time::Duration::from_secs(300));
+        let allowed = [DEFAULT_CIPHERSUITE_ID];
+        let mut memo = KeyPackageValidation::for_ciphersuites(None, Some(&allowed));
+
+        assert!(has_founding_recovery_package(
+            &account, &records, freshness, &mut memo, None,
+        ));
+        let Ok((targets, rejected_future)) = recover_founding_package_targets(
+            &account,
+            &records,
+            freshness,
+            &mut memo,
+            None,
+            MAX_KEY_PACKAGES_PER_ACCOUNT,
+        ) else {
+            panic!("recover_founding_package_targets failed");
+        };
+        assert!(!rejected_future);
+        let recovered_slots: Vec<String> = targets.into_iter().map(|t| t.slot).collect();
+        assert_eq!(recovered_slots, vec![slot_d1, slot_d2]);
     }
 }

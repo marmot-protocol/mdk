@@ -305,13 +305,12 @@ impl<R: DirectoryResources> Directory<R> {
                     );
                     let journal = refreshed.as_ref().or(fence);
                     let target_result = match multi_suite_founding {
-                        Some(allowed) => recover_founding_package_targets(
+                        Some(_) => recover_founding_package_targets(
                             account,
                             &records,
                             freshness,
                             &mut validation,
                             journal.map(|fence| fence.over(&observed)),
-                            allowed,
                             wanted,
                         ),
                         None => recover_package_targets(
