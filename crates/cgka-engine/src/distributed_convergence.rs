@@ -1288,9 +1288,12 @@ impl<S: StorageProvider> Engine<S> {
         let ceiling = base_epoch
             .0
             .saturating_add(policy.convergence.max_rewind_commits);
-        for (message_id, source_epoch) in
-            retire_stale_convergence_deferred_commits(self.storage.as_ref(), group_id, floor)?
-        {
+        for (message_id, source_epoch) in retire_stale_convergence_deferred_commits(
+            self.storage.as_ref(),
+            group_id,
+            floor,
+            self.wall_clock.now().0,
+        )? {
             self.audit_group(
                 group_id,
                 crate::audit_helpers::message_state_transition_event(
@@ -2554,10 +2557,27 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
                 let application_events =
                     Self::application_replay_events(group_id, &output.observations)?;
+                let now_unix = self.wall_clock.now().0;
                 for event in &application_events {
                     storage
                         .put_pending_application_event(event)
                         .map_err(storage_projection_error)?;
+                    if let GroupEvent::MessageReceived {
+                        sender,
+                        sender_leaf_index: Some(leaf),
+                        epoch,
+                        ..
+                    } = event
+                    {
+                        crate::ratchet_tree_custody::record_canonical_leaf_application_completion(
+                            storage, group_id, *leaf, sender, *epoch, now_unix,
+                        )
+                        .map_err(|e| {
+                            OpenMlsProjectionError::Storage(format!(
+                                "ratchet_tree app completion: {e:?}"
+                            ))
+                        })?;
+                    }
                 }
                 Ok::<_, OpenMlsProjectionError>((
                     output.group_changes,
@@ -3111,6 +3131,17 @@ impl<S: StorageProvider> Engine<S> {
             self.storage
                 .update_message_state(&record.id, MessageState::EpochInvalidated)
                 .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?;
+            crate::ratchet_tree_custody::condemn_blob_for_commit(
+                self.storage.as_ref(),
+                group_id,
+                &record.id,
+                "epoch_invalidated",
+                true,
+                self.wall_clock.now().0,
+            )
+            .map_err(|e| {
+                OpenMlsProjectionError::Storage(format!("condemn invalidated commit blob: {e:?}"))
+            })?;
             self.audit_group(
                 group_id,
                 crate::audit_helpers::message_state_changed_event(

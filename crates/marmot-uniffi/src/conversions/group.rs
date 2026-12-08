@@ -517,12 +517,14 @@ pub struct GroupInviteResultFfi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AppInvitePlanSourceFfi {
     Invite,
+    FoundingCreate,
 }
 
 impl From<marmot_app::AppInvitePlanSource> for AppInvitePlanSourceFfi {
     fn from(value: marmot_app::AppInvitePlanSource) -> Self {
         match value {
             marmot_app::AppInvitePlanSource::Invite => Self::Invite,
+            marmot_app::AppInvitePlanSource::FoundingCreate => Self::FoundingCreate,
             _ => Self::Invite,
         }
     }
@@ -531,12 +533,14 @@ impl From<marmot_app::AppInvitePlanSource> for AppInvitePlanSourceFfi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AppInviteTreeModeFfi {
     Inline,
+    Reference,
 }
 
 impl From<marmot_app::AppInviteTreeMode> for AppInviteTreeModeFfi {
     fn from(value: marmot_app::AppInviteTreeMode) -> Self {
         match value {
             marmot_app::AppInviteTreeMode::Inline => Self::Inline,
+            marmot_app::AppInviteTreeMode::Reference => Self::Reference,
             _ => Self::Inline,
         }
     }
@@ -650,6 +654,8 @@ pub enum AppInvitePlanMemberFailureFfi {
     GroupTerminal,
     GroupUnavailable,
     NoUsableRelay,
+    MissingRequiredCapabilities,
+    BlobUploadFailed,
     StageFailed,
 }
 
@@ -674,6 +680,8 @@ impl From<marmot_app::AppInvitePlanMemberFailure> for AppInvitePlanMemberFailure
             Failure::GroupTerminal => Self::GroupTerminal,
             Failure::GroupUnavailable => Self::GroupUnavailable,
             Failure::NoUsableRelay => Self::NoUsableRelay,
+            Failure::MissingRequiredCapabilities => Self::MissingRequiredCapabilities,
+            Failure::BlobUploadFailed => Self::BlobUploadFailed,
             Failure::StageFailed => Self::StageFailed,
             _ => Self::StageFailed,
         }
@@ -786,6 +794,39 @@ impl From<marmot_app::AppInviteMembersOutcome> for InviteMembersWithPlanResultFf
         Self {
             invite: value.result.into(),
             plan: value.plan.map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AppExpiredInvitationFfi {
+    pub custody_id: String,
+    pub group_id_hex: String,
+    pub invitee_account_id_hex: String,
+    pub key_package_event_id_hex: String,
+    pub commit_id_hex: Option<String>,
+    pub target_epoch: u64,
+    pub leaf_index: u32,
+    pub is_own_device: bool,
+    pub released_at: u64,
+    pub available_until: u64,
+    pub observed_at: u64,
+}
+
+impl From<marmot_app::AppExpiredInvitation> for AppExpiredInvitationFfi {
+    fn from(value: marmot_app::AppExpiredInvitation) -> Self {
+        Self {
+            custody_id: value.custody_id,
+            group_id_hex: value.group_id_hex,
+            invitee_account_id_hex: value.invitee_account_id_hex,
+            key_package_event_id_hex: value.key_package_event_id_hex,
+            commit_id_hex: value.commit_id_hex,
+            target_epoch: value.target_epoch,
+            leaf_index: value.leaf_index,
+            is_own_device: value.is_own_device,
+            released_at: value.released_at,
+            available_until: value.available_until,
+            observed_at: value.observed_at,
         }
     }
 }

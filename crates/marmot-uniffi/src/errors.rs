@@ -277,6 +277,13 @@ pub enum MarmotKitError {
     /// offer a retry: it fails the same way while those relays stay.
     #[error("no usable relay")]
     NoUsableRelay,
+    // Plain comments here (MarmotKitError UniFFI metadata nears 16 KiB limit):
+    // Uploading the encrypted external ratchet tree blob to configured Blossom
+    // media endpoints failed before publishing, and an inline Welcome did not
+    // fit relay limits. Nothing was sent or claimed; retry once media endpoints
+    // recover.
+    #[error("ratchet tree blob upload failed")]
+    RatchetTreeBlobUploadFailed,
     /// No current kind-3 event was found on the account's known outbox/default
     /// relays. Retrying after directory/relay recovery is safe; publishing from
     /// an assumed empty list is not.
@@ -825,6 +832,7 @@ impl From<&AppError> for MarmotKitError {
                 size_class: (*size_class).into(),
             },
             AppError::NoUsableRelay => Self::NoUsableRelay,
+            AppError::RatchetTreeBlobUploadFailed => Self::RatchetTreeBlobUploadFailed,
             AppError::FollowListUnavailable => Self::FollowListUnavailable,
             AppError::FollowListTooLarge => Self::FollowListTooLarge,
             AppError::TransportClosed => Self::TransportClosed,

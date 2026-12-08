@@ -140,25 +140,32 @@ impl SqliteAppStorage {
         candidate: &ReceivedPrivateKeyPackage,
         now: u64,
     ) -> StorageResult<bool> {
-        let taken = self
-            .lock()?
-            .execute_cached(
-                "UPDATE private_key_packages_received SET taken_at = ?7, key_package = X''
-             WHERE key_package_ref_hex = ?1 AND issuer_slot_hex = ?2
-               AND not_before = ?3 AND not_after = ?4 AND key_package = ?5
-               AND received_at = ?6 AND taken_at IS NULL AND not_after > ?7",
-                params![
-                    candidate.key_package_ref_hex,
-                    candidate.issuer_slot_hex,
-                    u64_to_i64(candidate.not_before)?,
-                    u64_to_i64(candidate.not_after)?,
-                    candidate.key_package,
-                    u64_to_i64(candidate.received_at)?,
-                    u64_to_i64(now)?,
-                ],
-            )
-            .storage()?;
-        Ok(taken == 1)
+        let now_i64 = u64_to_i64(now)?;
+        let conn = self.lock()?;
+        execute_take_received_private_key_package_exact(&conn, candidate, now_i64)
+    }
+
+    /// Atomically take all exact `candidates` in a single SQLite transaction, or
+    /// roll back every update and return `Some(failed_index)` for the first
+    /// candidate that is missing, changed, already taken, or expired at `now`.
+    pub fn take_received_private_key_packages_exact_all(
+        &self,
+        candidates: &[&ReceivedPrivateKeyPackage],
+        now: u64,
+    ) -> StorageResult<Option<usize>> {
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let now_i64 = u64_to_i64(now)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().storage()?;
+        for (idx, candidate) in candidates.iter().enumerate() {
+            if !execute_take_received_private_key_package_exact(&tx, candidate, now_i64)? {
+                return Ok(Some(idx));
+            }
+        }
+        tx.commit().storage()?;
+        Ok(None)
     }
 
     /// When the earliest handed-over KeyPackage expires, so maintenance can
@@ -349,6 +356,31 @@ fn parse_need_storage_key(key: &str) -> (&str, u16) {
         return (issuer, ciphersuite);
     }
     (key, cgka_traits::DEFAULT_CIPHERSUITE_ID)
+}
+
+fn execute_take_received_private_key_package_exact(
+    conn: &rusqlite::Connection,
+    candidate: &ReceivedPrivateKeyPackage,
+    now_i64: i64,
+) -> StorageResult<bool> {
+    let taken = conn
+        .execute_cached(
+            "UPDATE private_key_packages_received SET taken_at = ?7, key_package = X''
+         WHERE key_package_ref_hex = ?1 AND issuer_slot_hex = ?2
+           AND not_before = ?3 AND not_after = ?4 AND key_package = ?5
+           AND received_at = ?6 AND taken_at IS NULL AND not_after > ?7",
+            params![
+                candidate.key_package_ref_hex,
+                candidate.issuer_slot_hex,
+                u64_to_i64(candidate.not_before)?,
+                u64_to_i64(candidate.not_after)?,
+                candidate.key_package,
+                u64_to_i64(candidate.received_at)?,
+                now_i64,
+            ],
+        )
+        .storage()?;
+    Ok(taken == 1)
 }
 
 fn received_from(
@@ -825,5 +857,54 @@ mod tests {
                 requested_at: Some(50),
             })
         );
+    }
+
+    #[test]
+    fn take_received_private_key_packages_exact_all_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marmot.sqlite");
+        let key = SqlCipherKey::raw([9; 32]);
+        let store = SqliteAccountStorage::open_encrypted(&path, &key)
+            .unwrap()
+            .app_storage();
+        let pkg1 = received("r1", "aa", 0);
+        let pkg2 = received("r2", "bb", 50); // not_after = 150
+        store
+            .insert_received_private_key_packages(&[pkg1.clone(), pkg2.clone()])
+            .unwrap();
+        let missing = received("missing", "cc", 0);
+
+        // Missing second candidate rolls back claim of pkg1.
+        assert_eq!(
+            store
+                .take_received_private_key_packages_exact_all(&[&pkg1, &missing], 60)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            store.received_private_key_packages().unwrap(),
+            vec![pkg1.clone(), pkg2.clone()]
+        );
+
+        // Expired pkg1 at now=100 rolls back without altering pkg2; expired pkg2 at now=150 rolls back pkg1.
+        assert_eq!(
+            store
+                .take_received_private_key_packages_exact_all(&[&pkg2, &pkg1], 100)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            store.received_private_key_packages().unwrap(),
+            vec![pkg1.clone(), pkg2.clone()]
+        );
+
+        // Unexpired valid pair commits atomically.
+        assert_eq!(
+            store
+                .take_received_private_key_packages_exact_all(&[&pkg1, &pkg2], 60)
+                .unwrap(),
+            None
+        );
+        assert!(store.received_private_key_packages().unwrap().is_empty());
     }
 }

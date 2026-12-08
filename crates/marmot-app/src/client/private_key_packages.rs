@@ -73,18 +73,22 @@ use base64::Engine as _;
 use cgka_traits::app_components::{DeviceSlotId, valid_sibling_welcome_relays};
 use cgka_traits::engine::{EpochPin, ForwardedInvitation, SendIntent, SiblingKeyPackage};
 use cgka_traits::error::{EngineError, SiblingAddRefusal};
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeMode, RATCHET_TREE_INLINE_THRESHOLD_BYTES,
+};
 use cgka_traits::storage::{IssuedPrivateKeyPackage, MessageStorage as _};
 use cgka_traits::welcome::SiblingWelcomeJoin;
 use cgka_traits::{
     EpochId, GroupId, IngestOutcome, KeyPackage, MemberId, MessageId, MessageState, StorageError,
-    Timestamp,
+    Timestamp, TransportAdapter as _, TransportPublishTarget,
 };
 use marmot_session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
     KeyPackageMetadata, KeyPackageRequirements, MAX_PRIVATE_KEY_PACKAGE_WANT,
-    PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET, PrivateKeyPackageHandOff,
-    PrivateKeyPackageRequest, SiblingWelcome, partition_hand_off_batches,
-    private_key_package_ciphersuite_id, private_key_package_stock_for_ciphersuite,
+    PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET, PreparedSessionSend,
+    PrivateKeyPackageHandOff, PrivateKeyPackageRequest, PublishWork, SiblingWelcome,
+    TransportRoutingPolicy, partition_hand_off_batches, private_key_package_ciphersuite_id,
+    private_key_package_stock_for_ciphersuite,
     validate_received_private_key_package_for_ciphersuite,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -1139,31 +1143,81 @@ impl AppClient {
             return Ok(());
         }
         let forwarded = self.forwarded_invitation(chat);
+        let key_package = Self::received_private_key_package(&candidate);
+        let sibling_kp = SiblingKeyPackage {
+            slot: *sibling,
+            key_package,
+        };
+        let device_group_limit = self.device_group_exchange().ok().flatten().and_then(|ex| {
+            let route = self
+                .routing
+                .group_subscriptions()
+                .into_iter()
+                .find(|r| r.group_id == ex.group_id && r.retained_since.is_none())?;
+            let limits = self.adapter.event_size_limits();
+            let target = TransportPublishTarget::Group {
+                group_id: route.group_id,
+                transport_group_id: route.transport_group_id,
+                endpoints: route.endpoints,
+            };
+            let endpoints = limits.publish_endpoints(&target);
+            endpoints
+                .iter()
+                .filter_map(|ep| limits.max_event_bytes(ep))
+                .max()
+        });
+        let has_upload_endpoints = !self.ratchet_tree_upload_endpoints(Some(chat)).is_empty();
+        let (estimated_event_bytes, use_external) =
+            match self.runtime.measure_inline_sibling_add_welcome(
+                chat,
+                std::slice::from_ref(&sibling_kp),
+                forwarded.clone(),
+            ) {
+                Ok((raw_inline_bytes, all_support_ref)) => {
+                    let estimated = (raw_inline_bytes.saturating_mul(16) / 9).saturating_add(1_024);
+                    let threshold = device_group_limit
+                        .map_or(RATCHET_TREE_INLINE_THRESHOLD_BYTES, |lim| {
+                            lim.min(RATCHET_TREE_INLINE_THRESHOLD_BYTES)
+                        });
+                    (
+                        estimated,
+                        has_upload_endpoints && all_support_ref && estimated > threshold,
+                    )
+                }
+                Err(_) => (0, false),
+            };
         if !self.take_private_key_package_exact(sibling, &candidate)? {
             return Err(AppError::DeviceGroupRefused("no_private_key_package"));
         }
-        let key_package = Self::received_private_key_package(&candidate);
         let audit_context = Self::local_human_action_context(
             "add_own_account_devices",
             vec!["members"],
             Vec::new(),
             Some(1),
         );
-        let sent = self
-            .runtime
-            .send_with_audit_context(
-                SendIntent::AddOwnAccountDevices {
-                    group_id: chat.clone(),
-                    siblings: vec![SiblingKeyPackage {
-                        slot: *sibling,
-                        key_package,
-                    }],
-                    forwarded,
-                },
+        let sent = if !use_external {
+            self.runtime
+                .send_with_audit_context(
+                    SendIntent::AddOwnAccountDevices {
+                        group_id: chat.clone(),
+                        siblings: vec![sibling_kp],
+                        forwarded,
+                    },
+                    audit_context,
+                )
+                .await
+                .map_err(AppError::from)
+        } else {
+            self.send_external_sibling_add(
+                chat,
+                sibling_kp,
+                forwarded,
                 audit_context,
+                estimated_event_bytes,
+                device_group_limit,
             )
             .await
-            .map_err(AppError::from);
+        };
         if let Err(error) = &sent
             && matches!(
                 error.as_engine_error(),
@@ -1180,6 +1234,16 @@ impl AppClient {
             self.received_private_key_package_generation =
                 self.received_private_key_package_generation.wrapping_add(1);
             self.sibling_gap_stock_arrived(sibling);
+        } else if matches!(&sent, Err(AppError::RatchetTreeBlobUploadFailed))
+            && self
+                .app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .return_received_private_key_package(&candidate, unix_now_seconds())?
+        {
+            self.received_private_key_package_generation =
+                self.received_private_key_package_generation.wrapping_add(1);
+            self.sibling_gap_stock_arrived(sibling);
         }
         let effects = sent?;
         self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
@@ -1188,6 +1252,140 @@ impl AppClient {
         // leaves the durable Welcome owed if that readiness cannot be read.
         self.send_owed_sibling_welcomes(&[]).await;
         Ok(())
+    }
+
+    async fn send_external_sibling_add(
+        &mut self,
+        chat: &GroupId,
+        sibling_kp: SiblingKeyPackage,
+        forwarded: ForwardedInvitation,
+        audit_context: marmot_forensics::AuditEventContext,
+        estimated_event_bytes: usize,
+        device_group_limit: Option<usize>,
+    ) -> Result<marmot_session::AccountDeviceEffects, AppError> {
+        let endpoints = self.ratchet_tree_upload_endpoints(Some(chat));
+        let intent = SendIntent::AddOwnAccountDevices {
+            group_id: chat.clone(),
+            siblings: vec![sibling_kp.clone()],
+            forwarded: forwarded.clone(),
+        };
+        match self
+            .runtime
+            .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+                intent,
+                OutboundRatchetTreeMode::ExternalReference,
+                &endpoints,
+                audit_context.clone(),
+            )
+            .await
+            .map_err(AppError::from)?
+        {
+            PreparedSessionSend::Commit(prepared) => {
+                let commit_id = prepared
+                    .effects()
+                    .publish
+                    .iter()
+                    .find_map(|work| match work {
+                        PublishWork::GroupEvolution { msg, .. } => Some(msg.id.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        AppError::from(marmot_session::SessionError::from(EngineError::Backend(
+                            "staged sibling Add missing GroupEvolution work".into(),
+                        )))
+                    })?;
+                let blob = self
+                    .runtime
+                    .outbound_ratchet_tree_blob_for_commit(chat, &commit_id)?
+                    .ok_or_else(|| {
+                        AppError::from(marmot_session::SessionError::from(EngineError::Backend(
+                            "staged external sibling Add missing outbound ratchet_tree blob".into(),
+                        )))
+                    })?;
+                match self
+                    .upload_ratchet_tree_blob_to_endpoints(&endpoints, &blob)
+                    .await
+                {
+                    Ok(locators) => {
+                        if let Err(err) = self
+                            .runtime
+                            .attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)
+                        {
+                            let _ = self
+                                .runtime
+                                .rollback_prepared_session_commit(prepared)
+                                .await;
+                            self.note_ratchet_tree_custody_changed();
+                            return Err(err.into());
+                        }
+                        let (session_effects, _) = prepared.into_effects_and_welcomes();
+                        let res = self
+                            .runtime
+                            .publish_prepared_session_effects_with_audit_context(
+                                session_effects,
+                                audit_context,
+                            )
+                            .await
+                            .map_err(AppError::from);
+                        self.note_ratchet_tree_custody_changed();
+                        res
+                    }
+                    Err(_) => {
+                        let _ = self
+                            .runtime
+                            .rollback_prepared_session_commit(prepared)
+                            .await;
+                        self.note_ratchet_tree_custody_changed();
+                        let inline_fits =
+                            device_group_limit.is_none_or(|limit| estimated_event_bytes <= limit);
+                        if inline_fits {
+                            self.runtime
+                                .send_with_audit_context(
+                                    SendIntent::AddOwnAccountDevices {
+                                        group_id: chat.clone(),
+                                        siblings: vec![sibling_kp],
+                                        forwarded,
+                                    },
+                                    audit_context,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    if matches!(
+                                        err,
+                                        marmot_session::AccountError::Engine(
+                                            EngineError::EventTooLarge { .. }
+                                        )
+                                    ) {
+                                        AppError::RatchetTreeBlobUploadFailed
+                                    } else {
+                                        AppError::from(err)
+                                    }
+                                })
+                        } else {
+                            Err(AppError::RatchetTreeBlobUploadFailed)
+                        }
+                    }
+                }
+            }
+            PreparedSessionSend::Queued(session_effects) => {
+                let res = self
+                    .runtime
+                    .publish_prepared_session_effects_with_audit_context(
+                        session_effects,
+                        audit_context,
+                    )
+                    .await
+                    .map_err(AppError::from);
+                self.note_ratchet_tree_custody_changed();
+                res
+            }
+            PreparedSessionSend::Refused(effects) => {
+                self.note_ratchet_tree_custody_changed();
+                self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
+                    .await?;
+                Err(crate::groups::publish_failure_error(&effects.failures))
+            }
+        }
     }
 
     /// Send each sibling Welcome this device owes as a 461 in the trusted

@@ -318,6 +318,14 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 Free a list returned by this library. NULL is a no-op.
 
+### `marmot_app_expired_invitation_free`
+
+Free a `MarmotAppExpiredInvitation` struct returned by this library, including its strings. NULL is a no-op; never free nested fields separately.
+
+### `marmot_app_expired_invitation_list_free`
+
+Free a `MarmotAppExpiredInvitationList` returned by `marmot_expired_invitations`, including every element's owned strings. NULL is a no-op; never free individual elements or fields separately.
+
 ### `marmot_app_invite_plan_free`
 
 Free a `MarmotAppInvitePlan` returned by `marmot_invite_plan`, including its strings, batches, and member statuses. NULL is a no-op; never free nested fields separately.
@@ -1432,6 +1440,18 @@ List durable batched invite plans into required `out` (`MarmotAppInvitePlanList`
 Read one durable batched invite plan by `plan_id` into required `out` (`MarmotAppInvitePlan *`). Writes NULL to `*out` with `MARMOT_STATUS_OK` when no matching plan exists. Free a non-NULL plan with `marmot_app_invite_plan_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotinvite_plan)
+
+### `marmot_expired_invitations`
+
+List durable unresolved expired-invitation observations into required `out` (`MarmotAppExpiredInvitationList`) for `group_id_hex`, or across all groups of the account when `group_id_hex` is NULL. Local SQLite read; sends nothing. Free the entire list with `marmot_app_expired_invitation_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotexpired_invitations)
+
+### `marmot_dismiss_expired_invitation`
+
+Mark one durable expired-invitation observation identified by `custody_id` dismissed locally so `marmot_expired_invitations` no longer returns it. Sends nothing on the network.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdismiss_expired_invitation)
 
 ### `marmot_invite_members_detailed_with_initial_admins`
 

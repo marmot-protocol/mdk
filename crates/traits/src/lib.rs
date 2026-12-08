@@ -117,11 +117,17 @@ pub use polls::{
     validate_poll_selection,
 };
 pub use ratchet_tree_reference::{
-    RATCHET_TREE_AEAD_AAD, RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
-    RATCHET_TREE_MAX_LOCATOR_KIND_LEN, RATCHET_TREE_MAX_LOCATOR_VALUE_LEN,
-    RATCHET_TREE_MAX_LOCATORS, RATCHET_TREE_MIN_BLOB_SIZE, RATCHET_TREE_REFERENCE_CAPABILITY,
-    RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RATCHET_TREE_REFERENCE_FEATURE,
-    RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator, RatchetTreeReference,
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    OutboundRatchetTreeMode, PendingRatchetTreeRef, RATCHET_TREE_AEAD_AAD,
+    RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS, RATCHET_TREE_CUSTODY_RETENTION_SECS,
+    RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
+    RATCHET_TREE_INLINE_THRESHOLD_BYTES, RATCHET_TREE_MAX_LOCATOR_KIND_LEN,
+    RATCHET_TREE_MAX_LOCATOR_VALUE_LEN, RATCHET_TREE_MAX_LOCATORS,
+    RATCHET_TREE_MAX_UPLOAD_ENDPOINTS, RATCHET_TREE_MIN_BLOB_SIZE,
+    RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
+    RATCHET_TREE_REFERENCE_FEATURE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeCustodyPolicy,
+    RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+    RatchetTreeReference,
 };
 pub use storage::{
     CapabilityStorage, CommittedMembers, CommittedRoster, CommittedRosterStorage,
@@ -130,8 +136,8 @@ pub use storage::{
     DisbandRequestStorage, DisbandTombstoneStorage, ED25519_SIGNATURE_SCHEME_ID, GroupStorage,
     KNOWN_SECONDARY_CIPHERSUITE_IDS, LeaveRequest, LeaveRequestStorage, MaintenanceStorage,
     MessageStorage, OpenMlsContentFilter, OutboundFanoutStorage, OutboundIntentStorage,
-    QueuedOutboundIntent, RosterRevision, StorageError, StorageProvider, StorageResult,
-    WelcomeStorage,
+    QueuedOutboundIntent, RatchetTreeCustodyStorage, RosterRevision, StorageError, StorageProvider,
+    StorageResult, WelcomeStorage,
 };
 pub use threads::{
     NIP22_COMMENT_KIND, is_chat_message, is_nip22_comment, thread_message_parent, thread_root_tag,

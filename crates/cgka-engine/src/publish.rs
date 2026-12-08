@@ -245,6 +245,8 @@ impl<S: StorageProvider> Engine<S> {
                             source_epoch,
                             Some(origin_commit_id),
                             MessageState::Sent,
+                            self.wall_clock.now(),
+                            self.ratchet_tree_custody_policy.retention_secs,
                         )?;
                     }
                     let tx_provider =
@@ -256,6 +258,13 @@ impl<S: StorageProvider> Engine<S> {
                     if self_removed && kind != crate::epoch_manager::PendingKind::ReInit {
                         crate::reinit::delete_local_reinit_offers_for_group(storage, &group_id)?;
                     }
+                    crate::ratchet_tree_custody::on_canonical_commit_applied(
+                        storage,
+                        &group_id,
+                        mls_group.own_leaf_index().u32(),
+                        &mls_group,
+                        self.wall_clock.now().0,
+                    )?;
                     if let Some(commit_id) = origin_commit_id.as_ref() {
                         crate::device_roster_departures::record(
                             storage,
@@ -661,6 +670,8 @@ impl<S: StorageProvider> Engine<S> {
                             source_epoch,
                             origin_commit_id.as_ref(),
                             MessageState::Failed,
+                            self.wall_clock.now(),
+                            self.ratchet_tree_custody_policy.retention_secs,
                         )?;
                     } else if kind == crate::epoch_manager::PendingKind::CreateGroup
                         && rolled_back_fanout.is_none()

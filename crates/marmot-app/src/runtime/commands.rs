@@ -3228,6 +3228,39 @@ impl AccountManager {
         Ok(summary)
     }
 
+    pub async fn expired_invitations(
+        &self,
+        account_ref: &str,
+        group_id: Option<&GroupId>,
+    ) -> Result<Vec<crate::AppExpiredInvitation>, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
+        command
+            .send(AccountWorkerCommand::ExpiredInvitations {
+                group_id: group_id.cloned(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
+    pub async fn dismiss_expired_invitation(
+        &self,
+        account_ref: &str,
+        custody_id: &str,
+    ) -> Result<(), AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::DismissExpiredInvitation {
+                custody_id: custody_id.to_owned(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
     pub(crate) async fn device_link(
         &self,
         account_ref: &str,

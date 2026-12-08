@@ -37,6 +37,12 @@ use cgka_traits::maintenance::{
     TransportFanoutAttemptState, TransportFanoutTarget,
 };
 use cgka_traits::peeler::InboxSealer;
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    OutboundRatchetTreeMode, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeCustodyPolicy,
+    RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+    RatchetTreeReference,
+};
 use cgka_traits::storage::{DeviceGroupWelcomeExpectation, RosterTagKey};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::{AppComponentId, DEFAULT_CIPHERSUITE_ID};
@@ -69,9 +75,10 @@ use crate::routing::{
 };
 use crate::session::{
     AccountDeviceSession, CanonicalGroupMembership, CreateGroupEffects, DetachedWelcomeHolds,
-    GroupAuthorityView, HydrationProgress, IngestEffects, KeyPackageMetadata,
-    KeyPackageRequirements, PublishWork, QueuedIntentRef, RatchetTreeFetchInspection,
-    RejoinRatchetTreeResolution, SessionConfig, SessionEffects, SessionError, SessionOpenTimings,
+    FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress, IngestEffects,
+    KeyPackageMetadata, KeyPackageRequirements, PublishWork, QueuedIntentRef,
+    RatchetTreeCustodyReconcileSummary, RatchetTreeFetchInspection, RejoinRatchetTreeResolution,
+    SessionConfig, SessionEffects, SessionError, SessionOpenTimings, SessionPreparedFoundingCreate,
     SessionResult, WelcomeHold, WelcomeWithdrawal, key_package_recipients,
 };
 use crate::time::{
@@ -693,6 +700,7 @@ impl PreparedWelcomePublish {
 pub struct PreparedSessionCommit {
     effects: SessionEffects,
     welcomes: Vec<TransportMessage>,
+    raw_welcomes: Vec<OutboundWelcome>,
     pending: PendingStateRef,
 }
 
@@ -711,6 +719,10 @@ pub enum PreparedSessionSend {
 }
 
 impl PreparedSessionCommit {
+    pub fn effects(&self) -> &SessionEffects {
+        &self.effects
+    }
+
     pub fn welcomes(&self) -> &[TransportMessage] {
         &self.welcomes
     }
@@ -1055,6 +1067,14 @@ where
     #[cfg(any(test, feature = "test-support"))]
     pub fn session_mut(&mut self) -> &mut AccountDeviceSession {
         &mut self.session
+    }
+
+    /// Inject a one-shot storage lookup failure in `create_effects` when
+    /// reading persisted external ratchet-tree references for a founding create.
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_founding_welcome_ref_lookup_for_test(&mut self) {
+        self.session
+            .fail_next_founding_welcome_ref_lookup_for_test();
     }
 
     /// The account-device's audit recorder. A host takes its own clone to
@@ -5066,6 +5086,26 @@ where
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        self.prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
+            request,
+            optional_app_components,
+            siblings,
+            None,
+            context,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::prepare_create_group_with_siblings_and_audit_context`] allowing
+    /// a pre-allocated `chosen_group_id`.
+    pub async fn prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
+        &mut self,
+        request: CreateGroupRequest,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen_group_id: Option<GroupId>,
+        context: AuditEventContext,
+    ) -> AccountResult<CreateGroupEffects> {
         self.warm_size_check_limits(None, &key_package_recipients(&request.members))
             .await;
         let sealer = Arc::clone(&self.session.sealer);
@@ -5077,16 +5117,100 @@ where
         };
         let created = self
             .session
-            .prepare_create_group_with_siblings_and_audit_context(
+            .prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
                 request,
                 optional_app_components,
                 siblings,
+                chosen_group_id,
                 Some(&welcome_sizes),
                 context,
             )
             .await?;
         self.note_founding_welcomes(&created.effects);
         Ok(created)
+    }
+
+    pub fn validate_legacy_invitees_for_founded_group(
+        &self,
+        full_req: &CreateGroupRequest,
+        ciphersuite: Option<u16>,
+        optional_app_components: &[cgka_traits::app_components::AppComponentData],
+        founding_members: &[KeyPackage],
+        legacy_members: &[KeyPackage],
+    ) -> AccountResult<()> {
+        Ok(self.session.validate_legacy_invitees_for_founded_group(
+            full_req,
+            ciphersuite,
+            optional_app_components,
+            founding_members,
+            legacy_members,
+        )?)
+    }
+
+    pub fn measure_founding_inline_welcomes(
+        &self,
+        request: CreateGroupRequest,
+        ciphersuite: Option<u16>,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+    ) -> AccountResult<FoundingInlineMeasurement> {
+        Ok(self.session.measure_founding_inline_welcomes(
+            request,
+            ciphersuite,
+            optional_app_components,
+            siblings,
+        )?)
+    }
+
+    pub fn prepare_founding_create_reference(
+        &self,
+        request: CreateGroupRequest,
+        ciphersuite: Option<u16>,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+    ) -> AccountResult<SessionPreparedFoundingCreate> {
+        Ok(self.session.prepare_founding_create_reference(
+            request,
+            ciphersuite,
+            optional_app_components,
+            siblings,
+        )?)
+    }
+
+    pub async fn commit_prepared_founding_create_with_audit_context(
+        &mut self,
+        prepared: SessionPreparedFoundingCreate,
+        recipients: &[MemberId],
+        context: AuditEventContext,
+    ) -> AccountResult<CreateGroupEffects> {
+        self.warm_size_check_limits(None, recipients).await;
+        let sealer = Arc::clone(&self.session.sealer);
+        let limits = self.adapter.event_size_limits();
+        let welcome_sizes = WelcomeSizes {
+            limits: limits.as_ref(),
+            routing: &self.routing,
+            sealer: sealer.as_ref(),
+        };
+        let created = self
+            .session
+            .commit_prepared_founding_create_with_audit_context(
+                prepared,
+                Some(&welcome_sizes),
+                context,
+            )
+            .await?;
+        self.note_founding_welcomes(&created.effects);
+        Ok(created)
+    }
+
+    pub fn abort_prepared_founding_create(
+        &self,
+        prepared: SessionPreparedFoundingCreate,
+        reason: &str,
+    ) -> AccountResult<()> {
+        Ok(self
+            .session
+            .abort_prepared_founding_create(prepared, reason)?)
     }
 
     /// Prepare creation of a group under a group id chosen before it exists,
@@ -5179,8 +5303,13 @@ where
         intent: SendIntent,
         context: AuditEventContext,
     ) -> AccountResult<AccountDeviceEffects> {
-        self.send_with_audit_context_from(intent, context, SendOrigin::Automatic)
-            .await
+        self.send_with_audit_context_from(
+            intent,
+            context,
+            SendOrigin::Automatic,
+            OutboundRatchetTreeMode::Inline,
+        )
+        .await
     }
 
     /// Send a group change the host asked for, as
@@ -5193,7 +5322,22 @@ where
         intent: SendIntent,
         context: AuditEventContext,
     ) -> AccountResult<AccountDeviceEffects> {
-        self.send_with_audit_context_from(intent, context, SendOrigin::Host)
+        self.send_with_audit_context_from(
+            intent,
+            context,
+            SendOrigin::Host,
+            OutboundRatchetTreeMode::Inline,
+        )
+        .await
+    }
+
+    pub async fn send_host_change_with_ratchet_tree_mode_and_audit_context(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
+        context: AuditEventContext,
+    ) -> AccountResult<AccountDeviceEffects> {
+        self.send_with_audit_context_from(intent, context, SendOrigin::Host, ratchet_tree_mode)
             .await
     }
 
@@ -5202,6 +5346,7 @@ where
         intent: SendIntent,
         context: AuditEventContext,
         origin: SendOrigin,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> AccountResult<AccountDeviceEffects> {
         self.warm_invite_size_limits(&intent).await;
         let disposition_group = match &intent {
@@ -5211,7 +5356,7 @@ where
         let accept_started = Instant::now();
         self.record_commit_refusals_before_disband(&intent)?;
         let effects = self
-            .send_session_intent(intent, context.clone(), origin)
+            .send_session_intent(intent, context.clone(), origin, ratchet_tree_mode)
             .await?;
         let local_accept_duration = accept_started.elapsed();
         let publish_started = Instant::now();
@@ -5247,7 +5392,13 @@ where
         context: AuditEventContext,
     ) -> AccountResult<PreparedSessionSend> {
         let prepared = self
-            .confirm_commit_without_publish_from(intent, context, SendOrigin::Automatic)
+            .confirm_commit_without_publish_from(
+                intent,
+                context,
+                SendOrigin::Automatic,
+                OutboundRatchetTreeMode::Inline,
+                &[],
+            )
             .await?;
         Ok(self.hand_off_prepared_send(prepared))
     }
@@ -5260,8 +5411,30 @@ where
         intent: SendIntent,
         context: AuditEventContext,
     ) -> AccountResult<PreparedSessionSend> {
+        self.confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+            intent,
+            OutboundRatchetTreeMode::Inline,
+            &[],
+            context,
+        )
+        .await
+    }
+
+    pub async fn confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
+        reference_upload_endpoints: &[String],
+        context: AuditEventContext,
+    ) -> AccountResult<PreparedSessionSend> {
         let prepared = self
-            .confirm_commit_without_publish_from(intent, context, SendOrigin::Host)
+            .confirm_commit_without_publish_from(
+                intent,
+                context,
+                SendOrigin::Host,
+                ratchet_tree_mode,
+                reference_upload_endpoints,
+            )
             .await?;
         Ok(self.hand_off_prepared_send(prepared))
     }
@@ -5278,6 +5451,8 @@ where
         intent: SendIntent,
         context: AuditEventContext,
         origin: SendOrigin,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
+        reference_upload_endpoints: &[String],
     ) -> AccountResult<PreparedSessionSend> {
         if !supports_deferred_commit_publish(&intent) {
             return Err(cgka_traits::EngineError::Other(
@@ -5288,14 +5463,46 @@ where
         }
         // Only an invite: other commits that carry Welcomes (recovery, own
         // devices) keep their own handling of a Welcome that cannot be sent.
-        let invite = matches!(intent, SendIntent::Invite { .. });
+        let invite_group_id = match &intent {
+            SendIntent::Invite { group_id, .. } => Some(group_id.clone()),
+            _ => None,
+        };
+        let invite = invite_group_id.is_some();
         self.warm_invite_size_limits(&intent).await;
-        let session_effects = self.send_session_intent(intent, context, origin).await?;
-        let prepared = self.classify_prepared_session_send(session_effects).await?;
+        let session_effects = self
+            .send_session_intent(intent, context, origin, ratchet_tree_mode)
+            .await?;
+        let reference_probe_welcomes = if let Some(group_id) = invite_group_id.as_ref()
+            && ratchet_tree_mode
+                == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+        {
+            self.seal_reference_invite_size_probes(
+                group_id,
+                &session_effects,
+                reference_upload_endpoints,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+        let prepared = self
+            .classify_prepared_session_send_with_mode(session_effects, ratchet_tree_mode)
+            .await?;
         let PreparedSessionSend::Commit(commit) = prepared else {
             return Ok(prepared);
         };
-        if invite && let Some((message_id, refusal)) = self.oversized_invite(&commit) {
+        let oversized = if invite {
+            if ratchet_tree_mode
+                == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+            {
+                self.oversized_invite_with_welcomes(&commit, &reference_probe_welcomes)
+            } else {
+                self.oversized_invite(&commit)
+            }
+        } else {
+            None
+        };
+        if let Some((message_id, refusal)) = oversized {
             // This invite will never get a fanout. Retain its sealed ids for
             // the refusal audit, then retire the rows with the commit.
             if let Some(seals) = self.prepared_welcome_seals.remove(&commit.pending) {
@@ -5325,6 +5532,17 @@ where
         &self,
         prepared: &PreparedSessionCommit,
     ) -> Option<(cgka_traits::MessageId, InviteRefusal)> {
+        self.oversized_invite_with_welcomes(prepared, &prepared.welcomes)
+    }
+
+    /// Variant of [`Self::oversized_invite`] accepting explicitly sealed
+    /// Welcomes (used for external-reference invites probed before Blossom
+    /// upload).
+    fn oversized_invite_with_welcomes(
+        &self,
+        prepared: &PreparedSessionCommit,
+        welcomes: &[TransportMessage],
+    ) -> Option<(cgka_traits::MessageId, InviteRefusal)> {
         let commit = prepared
             .effects
             .publish
@@ -5337,8 +5555,126 @@ where
                 }
                 _ => None,
             })?;
-        let refusal = self.oversized_invite_events(commit, &prepared.welcomes)?;
+        let refusal = self.oversized_invite_events(commit, welcomes)?;
         Some((commit.id.clone(), refusal))
+    }
+
+    fn attach_reference_to_welcomes(
+        welcomes: &[OutboundWelcome],
+        reference: &RatchetTreeReference,
+    ) -> Vec<OutboundWelcome> {
+        welcomes
+            .iter()
+            .cloned()
+            .map(|mut welcome| {
+                welcome
+                    .metadata
+                    .get_or_insert_with(|| cgka_traits::WelcomeMetadata {
+                        key_package_event_id: cgka_traits::MessageId::new(Vec::new()),
+                        key_package_ref: None,
+                        relays: Vec::new(),
+                        ratchet_tree_reference: None,
+                    })
+                    .ratchet_tree_reference = Some(reference.clone());
+                welcome
+            })
+            .collect()
+    }
+
+    fn build_probe_welcomes(
+        publish: &[PublishWork],
+        reference: &RatchetTreeReference,
+    ) -> Vec<OutboundWelcome> {
+        let raw: Vec<OutboundWelcome> = publish
+            .iter()
+            .flat_map(|work| match work {
+                PublishWork::GroupEvolution { welcomes, .. }
+                | PublishWork::GroupCreated { welcomes, .. } => welcomes.iter(),
+                _ => [].iter(),
+            })
+            .cloned()
+            .collect();
+        Self::attach_reference_to_welcomes(&raw, reference)
+    }
+
+    async fn seal_reference_invite_size_probes(
+        &self,
+        group_id: &GroupId,
+        effects: &SessionEffects,
+        reference_upload_endpoints: &[String],
+    ) -> Vec<TransportMessage> {
+        let Some(commit_id) = effects.publish.iter().find_map(|work| match work {
+            PublishWork::GroupEvolution { msg, .. } => Some(&msg.id),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+        let Ok(Some(blob)) = self
+            .session
+            .outbound_ratchet_tree_blob_for_commit(group_id, commit_id)
+        else {
+            return Vec::new();
+        };
+        let locators = RatchetTreeLocator::canonical_blossom_v1_list(
+            reference_upload_endpoints,
+            &blob.blob_sha256,
+        );
+        if locators.is_empty() {
+            return Vec::new();
+        }
+        let available_until = self
+            .wall_clock
+            .now()
+            .0
+            .saturating_add(self.ratchet_tree_custody_policy().retention_secs);
+        let probe_ref = RatchetTreeReference {
+            version: RATCHET_TREE_REFERENCE_VERSION,
+            blob_sha256: blob.blob_sha256,
+            blob_size: blob.blob_size,
+            available_until,
+            locators,
+        };
+        let probes = Self::build_probe_welcomes(&effects.publish, &probe_ref);
+        self.session
+            .seal_welcomes(&probes)
+            .await
+            .map(|sealed| sealed.into_iter().map(|s| s.message).collect())
+            .unwrap_or_default()
+    }
+
+    /// Re-validate the final attached `RatchetTreeReference` against recipient
+    /// inbox relay limits before publishing the Commit (`Codex` Round 1 #2).
+    pub async fn validate_prepared_reference_invite_before_publish(
+        &self,
+        prepared: &PreparedSessionCommit,
+        blob_sha256: &[u8; 32],
+    ) -> AccountResult<Option<OversizedEvent>> {
+        let Some(blob) = self.outbound_ratchet_tree_blob(blob_sha256)? else {
+            return Err(cgka_traits::EngineError::Other(
+                "attached external ratchet_tree blob missing before publish".into(),
+            )
+            .into());
+        };
+        let available_until = self
+            .wall_clock
+            .now()
+            .0
+            .saturating_add(self.ratchet_tree_custody_policy().retention_secs);
+        let actual_ref = blob
+            .to_reference(available_until)
+            .map_err(|err| cgka_traits::EngineError::Backend(err.to_owned()))?;
+        let probes = Self::attach_reference_to_welcomes(&prepared.raw_welcomes, &actual_ref);
+        let sealed: Vec<TransportMessage> = self
+            .session
+            .seal_welcomes(&probes)
+            .await
+            .map_err(EngineError::Peeler)?
+            .into_iter()
+            .map(|s| s.message)
+            .collect();
+        Ok(self
+            .oversized_invite_with_welcomes(prepared, &sealed)
+            .map(|(_, refusal)| refusal.oversized))
     }
 
     /// The oversized artifact when an invite's commit fits none of its group
@@ -5410,9 +5746,14 @@ where
     /// Split a prepared send into its commit and its sealed Welcomes. Bind
     /// them only when the first commit fanout is stored. A Welcome that
     /// cannot be sealed rolls the commit back before any relay I/O.
-    async fn classify_prepared_session_send(
+    ///
+    /// For `ExternalReference` commits, Welcomes remain unsealed (`StagedCommit`
+    /// -> `ConfirmedCommit` on publish confirmation) because their 30-day
+    /// `available_until` deadline cannot be fixed until Welcome release.
+    async fn classify_prepared_session_send_with_mode(
         &mut self,
         mut effects: SessionEffects,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> AccountResult<PreparedSessionSend> {
         let pending = effects.publish.iter().find_map(|work| match work {
             PublishWork::GroupEvolution { pending, .. }
@@ -5429,32 +5770,40 @@ where
             )
             .into());
         };
-        let welcomes = take_deferred_welcomes(&mut effects);
-        let sealed = match self.seal_commit_welcomes(pending, &welcomes).await {
-            Ok(sealed) => sealed,
-            Err(error) => {
-                let commit = PreparedSessionCommit {
-                    effects,
-                    welcomes: Vec::new(),
-                    pending,
+        let raw_welcomes = take_deferred_welcomes(&mut effects);
+        let (welcomes, stored_raw_welcomes) =
+            if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference {
+                (Vec::new(), raw_welcomes)
+            } else {
+                let sealed = match self.seal_commit_welcomes(pending, &raw_welcomes).await {
+                    Ok(sealed) => sealed,
+                    Err(error) => {
+                        let commit = PreparedSessionCommit {
+                            effects,
+                            welcomes: Vec::new(),
+                            raw_welcomes: Vec::new(),
+                            pending,
+                        };
+                        self.rollback_prepared_session_commit_refused(commit, None)
+                            .await?;
+                        return Err(EngineError::Peeler(error).into());
+                    }
                 };
-                self.rollback_prepared_session_commit_refused(commit, None)
-                    .await?;
-                return Err(EngineError::Peeler(error).into());
-            }
-        };
-        let welcomes = sealed.iter().map(|seal| seal.message.clone()).collect();
-        if !sealed.is_empty() {
-            let audited = self.note_prepared_seals(&sealed);
-            // A prepared commit can be superseded before its caller returns.
-            self.prepared_welcome_seals
-                .retain(|pending, _| self.session.pending_group_id(*pending).is_ok());
-            self.prepared_welcome_seals
-                .insert(pending, CommitWelcomeSeals { sealed, audited });
-        }
+                let welcomes = sealed.iter().map(|seal| seal.message.clone()).collect();
+                if !sealed.is_empty() {
+                    let audited = self.note_prepared_seals(&sealed);
+                    // A prepared commit can be superseded before its caller returns.
+                    self.prepared_welcome_seals
+                        .retain(|pending, _| self.session.pending_group_id(*pending).is_ok());
+                    self.prepared_welcome_seals
+                        .insert(pending, CommitWelcomeSeals { sealed, audited });
+                }
+                (welcomes, Vec::new())
+            };
         Ok(PreparedSessionSend::Commit(PreparedSessionCommit {
             effects,
             welcomes,
+            raw_welcomes: stored_raw_welcomes,
             pending,
         }))
     }
@@ -5515,11 +5864,16 @@ where
         intent: SendIntent,
         context: AuditEventContext,
         origin: SendOrigin,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> AccountResult<SessionEffects> {
         Ok(match origin {
             SendOrigin::Host => {
                 self.session
-                    .send_host_change_with_audit_context(intent, context)
+                    .send_host_change_with_ratchet_tree_mode_and_audit_context(
+                        intent,
+                        ratchet_tree_mode,
+                        context,
+                    )
                     .await?
             }
             SendOrigin::Automatic => {
@@ -5546,7 +5900,13 @@ where
             _ => None,
         };
         let prepared = self
-            .confirm_commit_without_publish_from(intent, context.clone(), SendOrigin::Automatic)
+            .confirm_commit_without_publish_from(
+                intent,
+                context.clone(),
+                SendOrigin::Automatic,
+                OutboundRatchetTreeMode::Inline,
+                &[],
+            )
             .await?;
         let (session_effects, welcomes) = match prepared {
             PreparedSessionSend::Commit(prepared) => {
@@ -6303,6 +6663,237 @@ where
 
     pub fn own_leaf_index(&self, group_id: &GroupId) -> AccountResult<u32> {
         Ok(self.session.own_leaf_index(group_id)?)
+    }
+
+    pub fn key_package_supports_ratchet_tree_reference(
+        &self,
+        kp: &KeyPackage,
+    ) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .key_package_supports_ratchet_tree_reference(kp)?)
+    }
+
+    pub fn measure_inline_invite_welcomes(
+        &self,
+        group_id: &GroupId,
+        key_packages: Vec<KeyPackage>,
+        initial_admins: Vec<MemberId>,
+    ) -> AccountResult<(Vec<OutboundWelcome>, bool)> {
+        Ok(self
+            .session
+            .measure_inline_invite_welcomes(group_id, key_packages, initial_admins)?)
+    }
+
+    pub fn measure_inline_sibling_add_welcome(
+        &self,
+        group_id: &GroupId,
+        siblings: &[cgka_traits::engine::SiblingKeyPackage],
+        forwarded: cgka_traits::engine::ForwardedInvitation,
+    ) -> AccountResult<(usize, bool)> {
+        Ok(self
+            .session
+            .measure_inline_sibling_add_welcome(group_id, siblings, forwarded)?)
+    }
+
+    pub fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize {
+        self.session.sealed_welcome_len(welcome)
+    }
+
+    pub async fn warm_size_check_limits_for_group_and_recipients(
+        &self,
+        group_id: Option<&GroupId>,
+        recipients: &[MemberId],
+    ) {
+        self.warm_size_check_limits(group_id, recipients).await;
+    }
+
+    /// Check whether any measured `OutboundWelcome` would exceed its recipient's
+    /// known inbox relay event-size limits (warming relay limits first).
+    pub async fn welcome_oversized_for_relays(
+        &self,
+        recipients: &[MemberId],
+        welcomes: &[OutboundWelcome],
+    ) -> Option<cgka_traits::EventSizeClass> {
+        self.warm_size_check_limits(None, recipients).await;
+        let sealer = Arc::clone(&self.session.sealer);
+        let limits = self.adapter.event_size_limits();
+        let sizes = WelcomeSizes {
+            limits: limits.as_ref(),
+            routing: &self.routing,
+            sealer: sealer.as_ref(),
+        };
+        sizes.oversized_welcome(welcomes)
+    }
+
+    pub fn record_staged_ratchet_tree_attempted_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        attempted_locators: &[RatchetTreeLocator],
+    ) -> AccountResult<()> {
+        Ok(self
+            .session
+            .record_staged_ratchet_tree_attempted_locators(blob_sha256, attempted_locators)?)
+    }
+
+    pub fn attach_staged_ratchet_tree_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        locators: &[RatchetTreeLocator],
+    ) -> AccountResult<()> {
+        Ok(self
+            .session
+            .attach_staged_ratchet_tree_locators(blob_sha256, locators)?)
+    }
+
+    pub fn outbound_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+    ) -> AccountResult<Option<OutboundRatchetTreeBlob>> {
+        Ok(self.session.outbound_ratchet_tree_blob(blob_sha256)?)
+    }
+
+    pub fn outbound_ratchet_tree_blob_for_commit(
+        &self,
+        group_id: &GroupId,
+        commit_id: &cgka_traits::MessageId,
+    ) -> AccountResult<Option<OutboundRatchetTreeBlob>> {
+        Ok(self
+            .session
+            .outbound_ratchet_tree_blob_for_commit(group_id, commit_id)?)
+    }
+
+    pub fn list_outbound_ratchet_tree_blobs(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<OutboundRatchetTreeBlobState>,
+    ) -> AccountResult<Vec<OutboundRatchetTreeBlob>> {
+        Ok(self
+            .session
+            .list_outbound_ratchet_tree_blobs(group_id, state)?)
+    }
+
+    pub fn list_outbound_ratchet_tree_blob_metadata(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<OutboundRatchetTreeBlobState>,
+    ) -> AccountResult<Vec<OutboundRatchetTreeBlobMetadata>> {
+        Ok(self
+            .session
+            .list_outbound_ratchet_tree_blob_metadata(group_id, state)?)
+    }
+
+    pub fn condemn_ratchet_tree_blob_by_sha256(
+        &self,
+        blob_sha256: &[u8; 32],
+        reason: &str,
+        cancel_active_custody: bool,
+    ) -> AccountResult<()> {
+        Ok(self.session.condemn_ratchet_tree_blob_by_sha256(
+            blob_sha256,
+            reason,
+            cancel_active_custody,
+        )?)
+    }
+
+    pub fn condemn_ratchet_tree_blob_by_commit(
+        &self,
+        group_id: &GroupId,
+        commit_id: &cgka_traits::MessageId,
+        reason: &str,
+        cancel_active_custody: bool,
+    ) -> AccountResult<()> {
+        Ok(self.session.condemn_ratchet_tree_blob_by_commit(
+            group_id,
+            commit_id,
+            reason,
+            cancel_active_custody,
+        )?)
+    }
+
+    pub fn record_ratchet_tree_blob_verification(
+        &self,
+        blob_sha256: &[u8; 32],
+        verified_at: u64,
+    ) -> AccountResult<()> {
+        Ok(self
+            .session
+            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)?)
+    }
+
+    pub fn schedule_ratchet_tree_blob_retry(
+        &self,
+        blob_sha256: &[u8; 32],
+        repair_attempts: u32,
+        next_retry_at: u64,
+    ) -> AccountResult<()> {
+        Ok(self.session.schedule_ratchet_tree_blob_retry(
+            blob_sha256,
+            repair_attempts,
+            next_retry_at,
+        )?)
+    }
+
+    pub fn finish_or_retry_ratchet_tree_blob_delete(
+        &self,
+        blob_sha256: &[u8; 32],
+        remaining_locators: &[RatchetTreeLocator],
+        delete_attempts: u32,
+        next_retry_at: Option<u64>,
+    ) -> AccountResult<()> {
+        Ok(self.session.finish_or_retry_ratchet_tree_blob_delete(
+            blob_sha256,
+            remaining_locators,
+            delete_attempts,
+            next_retry_at,
+        )?)
+    }
+
+    pub fn reconcile_ratchet_tree_custody(
+        &self,
+        now: u64,
+    ) -> AccountResult<RatchetTreeCustodyReconcileSummary> {
+        Ok(self.session.reconcile_ratchet_tree_custody(now)?)
+    }
+
+    pub fn list_expired_ratchet_tree_invitations(
+        &self,
+        group_id: Option<&GroupId>,
+    ) -> AccountResult<Vec<RatchetTreeInviteCustodyRecord>> {
+        Ok(self
+            .session
+            .list_expired_ratchet_tree_invitations(group_id)?)
+    }
+
+    pub fn ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+    ) -> AccountResult<Option<RatchetTreeInviteCustodyRecord>> {
+        Ok(self.session.ratchet_tree_invite_custody(custody_id)?)
+    }
+
+    pub fn list_ratchet_tree_invite_custody(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<RatchetTreeInviteCustodyState>,
+    ) -> AccountResult<Vec<RatchetTreeInviteCustodyRecord>> {
+        Ok(self
+            .session
+            .list_ratchet_tree_invite_custody(group_id, state)?)
+    }
+
+    pub fn dismiss_expired_ratchet_tree_invitation(&self, custody_id: &str) -> AccountResult<()> {
+        Ok(self
+            .session
+            .dismiss_expired_ratchet_tree_invitation(custody_id)?)
+    }
+
+    pub fn ratchet_tree_custody_policy(&self) -> RatchetTreeCustodyPolicy {
+        self.session.ratchet_tree_custody_policy()
+    }
+
+    pub fn set_ratchet_tree_custody_policy(&mut self, policy: RatchetTreeCustodyPolicy) {
+        self.session.set_ratchet_tree_custody_policy(policy);
     }
 
     /// Drain any session effects queued by the engine without an inbound
@@ -7517,14 +8108,31 @@ where
             return Ok(());
         }
 
-        // A Welcome that cannot be sealed rolls its commit back before any
-        // relay I/O, as a publish that reached no relay would.
-        let sealed = match self.seal_commit_welcomes(pending, &welcomes).await {
-            Ok(sealed) => sealed,
+        // External-reference Welcomes defer sealing until Commit confirmation
+        // so `available_until` starts at Welcome release (`R8`).
+        let is_external_ref = match self.session.pending_group_id(pending).and_then(|gid| {
+            self.session
+                .outbound_ratchet_tree_blob_for_commit(&gid, &commit.id)
+        }) {
+            Ok(blob) => blob.is_some(),
             Err(error) => {
                 self.rollback_unstaged_pending(Some(pending), output, queue)
                     .await?;
-                return Err(EngineError::Peeler(error).into());
+                return Err(error.into());
+            }
+        };
+        // A Welcome that cannot be sealed rolls its commit back before any
+        // relay I/O, as a publish that reached no relay would.
+        let sealed = if is_external_ref {
+            Vec::new()
+        } else {
+            match self.seal_commit_welcomes(pending, &welcomes).await {
+                Ok(sealed) => sealed,
+                Err(error) => {
+                    self.rollback_unstaged_pending(Some(pending), output, queue)
+                        .await?;
+                    return Err(EngineError::Peeler(error).into());
+                }
             }
         };
         let welcomes: Vec<TransportMessage> =
@@ -9145,6 +9753,17 @@ where
             if fanout.mark_post_confirmation_welcomes_released() {
                 self.session.put_outbound_fanout(fanout)?;
             }
+        } else if matches!(fanout.mls_state(), FanoutMlsState::Confirmed)
+            && fanout.group_id().is_some_and(|gid| {
+                self.session
+                    .outbound_ratchet_tree_blob_for_commit(gid, fanout.message_id())
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+            && self.seal_owed_welcomes().await?
+        {
+            self.drive_watched_welcomes(output).await?;
         }
         Ok(())
     }

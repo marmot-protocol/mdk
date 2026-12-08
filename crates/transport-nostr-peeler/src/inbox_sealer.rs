@@ -441,17 +441,24 @@ fn welcome_rumor(
             ));
         }
     };
-    Ok(EventBuilder::new(
-        Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
-        BASE64_STANDARD.encode(&payload.ciphertext),
-    )
-    .tags([
+    let mut tags = vec![
         key_package_tag,
         Tag::custom(
             WELCOME_RELAYS_TAG,
             metadata.relays.iter().map(|relay| relay.as_str()),
         ),
-    ])
+    ];
+    if let Some(reference) = &metadata.ratchet_tree_reference {
+        let fields = reference
+            .to_tag_fields()
+            .map_err(|err| PeelerError::WrapFailed(err.to_owned()))?;
+        tags.push(Tag::custom(RATCHET_TREE_TAG, fields));
+    }
+    Ok(EventBuilder::new(
+        Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
+        BASE64_STANDARD.encode(&payload.ciphertext),
+    )
+    .tags(tags)
     .custom_created_at(NostrTimestamp::from_secs(created_at))
     .finalize_unsigned(author))
 }
@@ -1647,11 +1654,13 @@ mod tests {
                 key_package_event_id: MessageId::new(vec![0x44; 32]),
                 key_package_ref: Some(vec![0x33; 32]),
                 relays: vec![TransportEndpoint("wss://group-a.example".into())],
+                ratchet_tree_reference: None,
             },
             WelcomeMetadata {
                 key_package_event_id: MessageId::new(Vec::new()),
                 key_package_ref: None,
                 relays: vec![TransportEndpoint("wss://group-a.example".into())],
+                ratchet_tree_reference: None,
             },
             WelcomeMetadata::reinit_offer(
                 Vec::new(),
@@ -1671,5 +1680,60 @@ mod tests {
                 Err(PeelerError::WrapFailed(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn seal_welcome_and_sealed_len_emit_ratchet_tree_tag() {
+        let sender = sender_keys();
+        let receiver = receiver_keys();
+        let recipient = MemberId::new(receiver.public_key().to_bytes().to_vec());
+        let sha = [0x42; 32];
+        let reference = RatchetTreeReference {
+            version: 1,
+            blob_sha256: sha,
+            blob_size: 256,
+            available_until: 1_900_000_000,
+            locators: vec![
+                RatchetTreeLocator::canonical_blossom_v1("https://b1.example", &sha).unwrap(),
+                RatchetTreeLocator::canonical_blossom_v1("https://b2.example", &sha).unwrap(),
+            ],
+        };
+        let metadata = WelcomeMetadata {
+            ratchet_tree_reference: Some(reference.clone()),
+            ..sample_welcome_metadata()
+        };
+        let welcome = outbound(&recipient, b"external-tree-welcome".to_vec(), metadata);
+        let sealed = sealer(&sender)
+            .seal_welcome(&welcome)
+            .await
+            .expect("valid reference seals");
+        assert_eq!(sealed.payload.len(), sealed_welcome_event_len(&welcome));
+        let peeled = sealer(&receiver).unseal(&sealed).await.unwrap();
+        assert_eq!(
+            peeled.content,
+            PeeledContent::Welcome {
+                created_at: Some(FIXED_CREATED_AT),
+                bytes: b"external-tree-welcome".to_vec(),
+                key_package_event_id: Some(sample_welcome_metadata().key_package_event_id),
+                key_package_ref: None,
+                ratchet_tree_reference: Some(reference),
+            }
+        );
+
+        let mut bad_ref_meta = sample_welcome_metadata();
+        bad_ref_meta.ratchet_tree_reference = Some(RatchetTreeReference {
+            version: 9,
+            blob_sha256: sha,
+            blob_size: 256,
+            available_until: 1_900_000_000,
+            locators: vec![
+                RatchetTreeLocator::canonical_blossom_v1("https://b1.example", &sha).unwrap(),
+            ],
+        });
+        let err = sealer(&sender)
+            .seal_welcome(&outbound(&recipient, b"welcome".to_vec(), bad_ref_meta))
+            .await
+            .expect_err("invalid ratchet_tree reference must not seal");
+        assert!(matches!(err, PeelerError::WrapFailed(_)));
     }
 }

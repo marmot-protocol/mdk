@@ -43,6 +43,9 @@ use cgka_traits::error::{EngineError, SiblingAddRefusal};
 use cgka_traits::message::{
     MessageRecord, MessageState, SiblingWelcomeOrigin, StoredMessagePayload,
 };
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeBlobState, OutboundRatchetTreeMode, RatchetTreeReference,
+};
 use cgka_traits::storage::{StorageError, StorageProvider};
 use cgka_traits::transport::{EncryptedPayload, Timestamp};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
@@ -136,18 +139,147 @@ fn sibling_welcome_row_id(commit_id: &MessageId, key_package_ref: &[u8]) -> Mess
 }
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) fn do_send_add_own_account_devices(
+    /// Variant of `SendIntent::AddOwnAccountDevices` that chooses between
+    /// inline ratchet tree delivery and external Blossom reference (`R5`/`R7`).
+    pub fn add_own_devices_with_ratchet_tree_mode(
         &mut self,
         group_id: GroupId,
         siblings: Vec<SiblingKeyPackage>,
         forwarded: ForwardedInvitation,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> Result<SendResult, EngineError> {
         if siblings.is_empty() {
             return Err(EngineError::Other(
                 "adding own account devices requires at least one KeyPackage".into(),
             ));
         }
-        self.do_send_own_account_devices(group_id, siblings, forwarded, Vec::new(), ADD)
+        self.do_send_own_account_devices(
+            group_id,
+            siblings,
+            forwarded,
+            Vec::new(),
+            ADD,
+            ratchet_tree_mode,
+        )
+    }
+
+    /// Measure the encoded `SiblingWelcome` byte size of an inline
+    /// `AddOwnAccountDevices` Commit inside a rolled-back transaction (zero
+    /// persistent SQLite/MLS/cache writes), returning `(max_bytes, all_support_0xf2e1)`.
+    pub fn measure_inline_sibling_add_welcome(
+        &self,
+        group_id: &GroupId,
+        siblings: &[SiblingKeyPackage],
+        forwarded: ForwardedInvitation,
+    ) -> Result<(usize, bool), EngineError> {
+        if siblings.is_empty() {
+            return Ok((0, true));
+        }
+        enum DryExit {
+            Measured(usize, bool),
+            Storage(StorageError),
+            Engine(EngineError),
+        }
+        impl From<StorageError> for DryExit {
+            fn from(error: StorageError) -> Self {
+                Self::Storage(error)
+            }
+        }
+        let account = crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
+        let existing = self.live_group_record(group_id)?;
+        let key_packages: Vec<KeyPackage> = siblings
+            .iter()
+            .map(|sibling| sibling.key_package.clone())
+            .collect();
+        let res = self
+            .storage
+            .with_transaction(|storage| -> Result<(), DryExit> {
+                let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+                let mut mls_group = self
+                    .load_mls_group_in(storage.mls_storage(), group_id)
+                    .map_err(DryExit::Engine)?
+                    .ok_or_else(|| DryExit::Engine(EngineError::UnknownGroup(group_id.clone())))?;
+                if crate::commit_class::classify_member_edit(
+                    &mls_group,
+                    self.identity.self_id(),
+                    self.identity.self_id(),
+                )
+                .map_err(DryExit::Engine)?
+                    != CommitClass::SameAccount
+                {
+                    return Err(DryExit::Engine(EngineError::InvalidTransition(
+                        InvalidTransition {
+                            from: "AccountDevicesNotRequired",
+                            to: ADD,
+                            reason: "the group does not require marmot.group.account-devices.v1",
+                        },
+                    )));
+                }
+                let parsed_kps = self
+                    .own_account_key_packages(&mls_group, &existing, &key_packages, &account)
+                    .map_err(DryExit::Engine)?;
+                let sibling_plan = SiblingWelcomePlan {
+                    forwarded,
+                    ..self
+                        .sibling_welcome_plan(&mls_group, siblings)
+                        .map_err(DryExit::Engine)?
+                };
+                let pre_commit_ctx =
+                    crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)
+                        .map_err(DryExit::Engine)?;
+                let (commit_out, welcome_out) = self
+                    .stage_member_edits_with_ratchet_tree(
+                        &mut mls_group,
+                        &provider,
+                        &parsed_kps,
+                        &[],
+                        true,
+                    )
+                    .map_err(DryExit::Engine)?;
+                let commit_bytes = commit_out
+                    .tls_serialize_detached()
+                    .map_err(|e| DryExit::Engine(EngineError::Serialize(format!("{e:?}"))))?;
+                let commit_msg = self
+                    .peeler
+                    .wrap_group_message(
+                        &EncryptedPayload {
+                            ciphertext: commit_bytes,
+                            aad: vec![],
+                        },
+                        &pre_commit_ctx,
+                    )
+                    .map_err(|e| DryExit::Engine(EngineError::Peeler(e)))?;
+                let welcome = welcome_out.ok_or_else(|| {
+                    DryExit::Engine(EngineError::Backend(
+                        "sibling dry measure produced no Welcome".into(),
+                    ))
+                })?;
+                let split = crate::welcome_split::SplitWelcome::from_mls_message(&welcome)
+                    .map_err(DryExit::Engine)?;
+                let built = build_sibling_welcomes_with_ref(
+                    &sibling_plan,
+                    siblings,
+                    &parsed_kps,
+                    &split,
+                    &commit_msg.id,
+                    None,
+                )
+                .map_err(DryExit::Engine)?;
+                let max_bytes = built.iter().map(|w| w.content.len()).max().unwrap_or(0);
+                let all_support = parsed_kps.iter().all(
+                    crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference,
+                );
+                let _ = mls_group.clear_pending_commit(provider.storage());
+                Err(DryExit::Measured(max_bytes, all_support))
+            });
+        match res {
+            Err(DryExit::Measured(bytes, all_support)) => Ok((bytes, all_support)),
+            Err(DryExit::Storage(err)) => Err(err.into()),
+            Err(DryExit::Engine(err)) => Err(err),
+            Ok(()) => Err(EngineError::Backend(
+                "sibling dry measure exited without result".into(),
+            )),
+        }
     }
 
     /// Refuse now a same-account Add whose siblings a direct send would
@@ -251,6 +383,7 @@ impl<S: StorageProvider> Engine<S> {
             ForwardedInvitation::default(),
             leaf_signature_keys,
             REMOVE,
+            OutboundRatchetTreeMode::Inline,
         )
     }
 
@@ -261,7 +394,14 @@ impl<S: StorageProvider> Engine<S> {
         forwarded: ForwardedInvitation,
         leaf_signature_keys: Vec<Vec<u8>>,
         intent: &'static str,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> Result<SendResult, EngineError> {
+        let include_ratchet_tree = ratchet_tree_mode == OutboundRatchetTreeMode::Inline;
+        if !include_ratchet_tree && siblings.is_empty() {
+            return Err(EngineError::Other(
+                "external ratchet tree requires at least one added sibling".into(),
+            ));
+        }
         self.epoch_manager.ensure_pending_space()?;
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
         let mut mls_group = self.load_mls_group(&group_id)?;
@@ -297,6 +437,15 @@ impl<S: StorageProvider> Engine<S> {
             .collect();
         let parsed_kps =
             self.own_account_key_packages(&mls_group, &existing, &key_packages, &account)?;
+        if !include_ratchet_tree
+            && !parsed_kps
+                .iter()
+                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference)
+        {
+            return Err(EngineError::Other(
+                "external ratchet tree sibling add requires 0xf2e1 capability".into(),
+            ));
+        }
         let removed_leaves = own_account_leaves(&mls_group, &leaf_signature_keys, &account)?;
         // The selected tree may have gained this sibling after the caller's
         // presence read or while this intent waited in the queue. Check the
@@ -314,8 +463,13 @@ impl<S: StorageProvider> Engine<S> {
         let pending_commit_guard = self.arm_pending_commit_guard(group_id.clone());
         let pre_commit_ctx =
             crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
-        let (commit_out, welcome_out) =
-            self.stage_member_edits(&mut mls_group, &provider, &parsed_kps, &removed_leaves)?;
+        let (commit_out, welcome_out) = self.stage_member_edits_with_ratchet_tree(
+            &mut mls_group,
+            &provider,
+            &parsed_kps,
+            &removed_leaves,
+            include_ratchet_tree,
+        )?;
         let staged_commit = mls_group.pending_commit().ok_or_else(|| {
             EngineError::Backend("own account devices produced no pending commit".into())
         })?;
@@ -386,10 +540,43 @@ impl<S: StorageProvider> Engine<S> {
         let commit_msg =
             crate::message_processor::route_wrapped_group_message(commit_msg, &pre_commit_ctx);
         let sibling_welcomes = match split_welcome {
-            Some((welcome, plan)) => {
-                build_sibling_welcomes(plan, &siblings, &parsed_kps, &welcome, &commit_msg.id)?
-            }
+            Some((welcome, plan)) => build_sibling_welcomes_with_ref(
+                plan,
+                &siblings,
+                &parsed_kps,
+                &welcome,
+                &commit_msg.id,
+                None,
+            )?,
             None => Vec::new(),
+        };
+        let new_epoch = EpochId(pre_commit_epoch.0.saturating_add(1));
+        let staged_ratchet_tree_blob = if !include_ratchet_tree {
+            let mut added_leaves = Vec::with_capacity(parsed_kps.len());
+            for parsed in &parsed_kps {
+                let kp_ref = crate::key_package::key_package_ref(parsed)?;
+                added_leaves.push(crate::ratchet_tree_custody::StagedAddedLeafInput {
+                    invitee_identity: self.identity.self_id().as_slice().to_vec(),
+                    key_package_event_id: MessageId::new(kp_ref.as_slice().to_vec()),
+                    leaf_signature_key: parsed.leaf_node().signature_key().as_slice().to_vec(),
+                    is_own_device: true,
+                });
+            }
+            Some(
+                crate::ratchet_tree_custody::build_blob_and_custody_from_staged_commit(
+                    &self.crypto,
+                    &group_id,
+                    pre_commit_epoch,
+                    new_epoch,
+                    Some(commit_msg.id.clone()),
+                    &mls_group,
+                    staged_commit,
+                    &added_leaves,
+                    self.wall_clock.now().0,
+                )?,
+            )
+        } else {
+            None
         };
         // `members()` shows the requested leaves while the publish is
         // pending; `confirm_published` and `publish_failed` re-derive the
@@ -407,7 +594,6 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        let new_epoch = EpochId(pre_commit_epoch.0.saturating_add(1));
         let prepared_pending = self.epoch_manager.prepare_pending(
             group_id.clone(),
             pre_commit_epoch,
@@ -426,6 +612,10 @@ impl<S: StorageProvider> Engine<S> {
                 pre_commit_epoch,
                 None,
             )?;
+            if let Some((blob, custody_records)) = &staged_ratchet_tree_blob {
+                storage.put_outbound_ratchet_tree_blob(blob)?;
+                storage.put_ratchet_tree_invite_custody(custody_records)?;
+            }
             for sibling_welcome in sibling_welcomes {
                 self.record_staged_sibling_welcome(
                     sibling_welcome,
@@ -636,7 +826,7 @@ impl<S: StorageProvider> Engine<S> {
                 };
                 if self.check_sibling_welcome_origin(&record, &origin)?
                     == SiblingWelcomeOriginState::Ready
-                    && now < deliver_until
+                    && !self.sibling_welcome_expired(&welcome, deliver_until, now)
                 {
                     owed.push(OwedSiblingWelcome {
                         id: record.id,
@@ -650,6 +840,32 @@ impl<S: StorageProvider> Engine<S> {
         Ok(owed)
     }
 
+    fn sibling_welcome_expired(
+        &self,
+        welcome: &[u8],
+        deliver_until: Timestamp,
+        now: Timestamp,
+    ) -> bool {
+        if now >= deliver_until {
+            return true;
+        }
+        if let Ok(decoded) = SiblingWelcome::decode(welcome)
+            && let Some(ratchet_tree) = decoded.ratchet_tree
+        {
+            if now.0 >= ratchet_tree.available_until {
+                return true;
+            }
+            if let Ok(Some(blob)) = self
+                .storage
+                .get_outbound_ratchet_tree_blob(&ratchet_tree.blob_sha256)
+                && (blob.state == OutboundRatchetTreeBlobState::Condemned
+                    || blob.available_until.is_some_and(|until| now.0 >= until))
+            {
+                return true;
+            }
+        }
+        false
+    }
     /// End pending new delivery of sibling Welcomes when the host cuts
     /// device-group trust. Only Sent source records retire; delivered records
     /// remain unchanged. Immutable bodies, carriers and admitted native fanout
@@ -793,6 +1009,7 @@ impl<S: StorageProvider> Engine<S> {
             Err(error) => return Err(error.into()),
         };
         let Ok(StoredMessagePayload::OutboundSiblingWelcome {
+            welcome,
             deliver_until,
             origin,
             ..
@@ -803,7 +1020,7 @@ impl<S: StorageProvider> Engine<S> {
         if record.state == MessageState::Failed {
             return Ok(true);
         }
-        if now >= deliver_until {
+        if self.sibling_welcome_expired(&welcome, deliver_until, now) {
             self.update_stored_message_state(id, MessageState::Failed)?;
             return Ok(true);
         }
@@ -1003,7 +1220,9 @@ impl<S: StorageProvider> Engine<S> {
         else {
             return Ok(false);
         };
-        if new_handoff && self.wall_clock.now() >= deliver_until {
+        if new_handoff
+            && self.sibling_welcome_expired(&welcome, deliver_until, self.wall_clock.now())
+        {
             return Ok(false);
         }
         match self.check_sibling_welcome_origin(&record, &origin)? {
@@ -1050,6 +1269,19 @@ impl<S: StorageProvider> Engine<S> {
         adds: &[openmls::prelude::KeyPackage],
         removals: &[LeafNodeIndex],
     ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
+        self.stage_member_edits_with_ratchet_tree(group, provider, adds, removals, true)
+    }
+
+    /// Variant of [`Self::stage_member_edits`] controlling whether this Commit
+    /// carries the inline `ratchet_tree` extension or omits it per Commit (`R7`).
+    pub(crate) fn stage_member_edits_with_ratchet_tree(
+        &self,
+        group: &mut MlsGroup,
+        provider: &EngineOpenMlsProvider<'_, S>,
+        adds: &[openmls::prelude::KeyPackage],
+        removals: &[LeafNodeIndex],
+        include_ratchet_tree: bool,
+    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
         let leaf_node_parameters = self.own_commit_leaf_parameters(group, &[])?;
         let signer = self.signer_for_ciphersuite(group.ciphersuite())?;
         let (commit, welcome, _group_info) = group
@@ -1060,6 +1292,7 @@ impl<S: StorageProvider> Engine<S> {
             .leaf_node_parameters(leaf_node_parameters)
             .load_psks(provider.storage())
             .map_err(|e| EngineError::Backend(format!("member edits load_psks: {e:?}")))?
+            .use_ratchet_tree_extension(include_ratchet_tree)
             .build(provider.crypto(), &signer, |_| true)
             .map_err(|e| EngineError::Backend(format!("member edits build: {e:?}")))?
             .stage_commit(provider)
@@ -1175,12 +1408,13 @@ pub(crate) fn sent_forwarded(
 /// and carrying only that sibling's single-recipient Welcome (device-group.md,
 /// "Sending a sibling Welcome"). It is deliverable until the KeyPackage's
 /// lifetime ends, after which the sibling no longer holds its key.
-pub(crate) fn build_sibling_welcomes(
+pub(crate) fn build_sibling_welcomes_with_ref(
     plan: &SiblingWelcomePlan,
     siblings: &[SiblingKeyPackage],
     parsed_kps: &[openmls::prelude::KeyPackage],
     welcome: &crate::welcome_split::SplitWelcome,
     commit_id: &MessageId,
+    ratchet_tree: Option<RatchetTreeReference>,
 ) -> Result<Vec<BuiltSiblingWelcome>, EngineError> {
     siblings
         .iter()
@@ -1197,7 +1431,7 @@ pub(crate) fn build_sibling_welcomes(
                 key_package_ref: key_package_ref.clone(),
                 welcome: welcome.for_key_package_ref(&key_package_ref)?,
                 relays: plan.relays.clone(),
-                ratchet_tree: None,
+                ratchet_tree: ratchet_tree.clone(),
             }
             .encode()?;
             Ok(BuiltSiblingWelcome {

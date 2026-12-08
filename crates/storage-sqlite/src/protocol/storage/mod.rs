@@ -20,6 +20,7 @@ mod member_validation_cache;
 pub(crate) mod messages;
 mod outbound;
 mod private_key_packages;
+pub(crate) mod ratchet_tree_custody;
 mod roster_tag_keys;
 mod sibling_adds;
 pub(crate) mod snapshots;

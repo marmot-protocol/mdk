@@ -758,6 +758,7 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
     storage: &S,
     group_id: &GroupId,
     replacement_epoch: u64,
+    now: u64,
 ) -> Result<Vec<(MessageId, EpochId)>, cgka_traits::error::EngineError> {
     let mut retired = Vec::new();
     for record in storage.list_messages(group_id, EpochId(0))? {
@@ -783,6 +784,14 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
             continue;
         }
         storage.update_message_state(&record.id, MessageState::EpochInvalidated)?;
+        crate::ratchet_tree_custody::condemn_blob_for_commit(
+            storage,
+            group_id,
+            &record.id,
+            "epoch_invalidated",
+            true,
+            now,
+        )?;
         retired.push((record.id, EpochId(source_epoch)));
     }
     Ok(retired)
@@ -915,6 +924,7 @@ pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
     retained_anchor_epoch: u64,
+    now: u64,
 ) -> Result<Vec<(MessageId, EpochId)>, OpenMlsProjectionError> {
     storage.with_transaction(|storage| {
         let records = storage.list_messages_in_states(
@@ -944,6 +954,17 @@ pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
             }
 
             storage.update_message_state(&record.id, MessageState::EpochInvalidated)?;
+            crate::ratchet_tree_custody::condemn_blob_for_commit(
+                storage,
+                group_id,
+                &record.id,
+                "epoch_invalidated",
+                true,
+                now,
+            )
+            .map_err(|e| {
+                OpenMlsProjectionError::Storage(format!("condemn invalidated blob: {e:?}"))
+            })?;
             retired.push((record.id, EpochId(source_epoch)));
         }
 
@@ -5375,7 +5396,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                             "merge_staged_commit: {other:?}"
                         )),
                     })?;
-                if retain_replayed_anchors.is_some() {
+                if let Some(retention_anchor) = retention {
                     if staged_self_removed && !is_reinit_commit {
                         crate::reinit::delete_local_reinit_offers_for_group(storage, group_id)
                             .map_err(|error| {
@@ -5406,6 +5427,19 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     .map_err(|error| match error {
                         EngineError::Storage(error) => OpenMlsProjectionError::Storage(format!(
                             "record replayed device-roster departures: {error:?}"
+                        )),
+                        other => OpenMlsProjectionError::Replay(other.to_string()),
+                    })?;
+                    crate::ratchet_tree_custody::on_canonical_commit_applied(
+                        storage,
+                        group_id,
+                        committer_index.u32(),
+                        &mls_group,
+                        retention_anchor.applied_at.0,
+                    )
+                    .map_err(|error| match error {
+                        EngineError::Storage(error) => OpenMlsProjectionError::Storage(format!(
+                            "record ratchet_tree commit custody: {error:?}"
                         )),
                         other => OpenMlsProjectionError::Replay(other.to_string()),
                     })?;

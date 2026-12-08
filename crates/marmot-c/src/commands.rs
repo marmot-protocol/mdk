@@ -62,18 +62,19 @@ use crate::types::follow_availability::{
     MarmotFollowAvailabilityPage, MarmotFollowAvailabilityRefreshStatus,
 };
 use crate::types::group::{
-    MarmotAccountDevicesReadiness, MarmotAppBlobEndpoint, MarmotAppGroupMemberIdsList,
-    MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState, MarmotAppGroupRecord,
-    MarmotAppInvitePlan, MarmotAppInvitePlanList, MarmotAppQuarantinedGroupList,
-    MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult, MarmotDirectConversationOptions,
-    MarmotDisbandRequest, MarmotGroupAppComponent, MarmotGroupChangeNotDeliveredList,
-    MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot, MarmotGroupCreationResult,
-    MarmotGroupDetails, MarmotGroupInviteDeclineResult, MarmotGroupInviteResult,
-    MarmotGroupManagementState, MarmotGroupMutationResult, MarmotGroupPendingCommit,
-    MarmotGroupRecoveryStatus, MarmotGroupRoster, MarmotInitialGroupImage,
-    MarmotInviteDeliveryList, MarmotInviteMembersResult, MarmotInviteMembersWithPlanResult,
-    MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingWelcomeDeliveryList,
-    MarmotPreparedGroupImageUpload, MarmotPreparedGroupImageUploadList,
+    MarmotAccountDevicesReadiness, MarmotAppBlobEndpoint, MarmotAppExpiredInvitationList,
+    MarmotAppGroupMemberIdsList, MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState,
+    MarmotAppGroupRecord, MarmotAppInvitePlan, MarmotAppInvitePlanList,
+    MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult,
+    MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotGroupAppComponent,
+    MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot,
+    MarmotGroupCreationResult, MarmotGroupDetails, MarmotGroupInviteDeclineResult,
+    MarmotGroupInviteResult, MarmotGroupManagementState, MarmotGroupMutationResult,
+    MarmotGroupPendingCommit, MarmotGroupRecoveryStatus, MarmotGroupRoster,
+    MarmotInitialGroupImage, MarmotInviteDeliveryList, MarmotInviteMembersResult,
+    MarmotInviteMembersWithPlanResult, MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef,
+    MarmotPendingWelcomeDeliveryList, MarmotPreparedGroupImageUpload,
+    MarmotPreparedGroupImageUploadList,
 };
 use crate::types::history_import::MarmotChatHistoryImportList;
 use crate::types::history_notice::{MarmotAccountRecoveryStatus, MarmotHistoryNoticeList};
@@ -1466,6 +1467,14 @@ c_cmd! {
     /// Read one durable batched invite plan by `plan_id`. Writes NULL with
     /// `MARMOT_STATUS_OK` when absent. Free with `marmot_app_invite_plan_free`.
     async fn marmot_invite_plan(account_ref: str, plan_id: str) -> opt_rec(MarmotAppInvitePlan) = invite_plan;
+
+    /// List durable unresolved expired-invitation observations for `group_id_hex`,
+    /// or across all groups of the account when `group_id_hex` is NULL.
+    /// Free with `marmot_app_expired_invitation_list_free`.
+    async fn marmot_expired_invitations(account_ref: str, group_id_hex: opt_str) -> rec(MarmotAppExpiredInvitationList) = expired_invitations;
+
+    /// Dismiss one durable expired-invitation observation locally by `custody_id`.
+    async fn marmot_dismiss_expired_invitation(account_ref: str, custody_id: str) -> unit = dismiss_expired_invitation;
 
     /// `marmot_invite_members_with_initial_admins` plus refreshed details
     /// and management state in one round trip. Free with

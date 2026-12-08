@@ -16,18 +16,21 @@ const MAX_TERMINAL_INVITE_PLANS: usize = 256;
 #[serde(rename_all = "snake_case")]
 pub enum StoredInvitePlanSource {
     Invite,
+    FoundingCreate,
 }
 
 impl StoredInvitePlanSource {
     fn as_str(self) -> &'static str {
         match self {
             Self::Invite => "invite",
+            Self::FoundingCreate => "founding_create",
         }
     }
 
     fn from_db(value: &str) -> StorageResult<Self> {
         match value {
             "invite" => Ok(Self::Invite),
+            "founding_create" => Ok(Self::FoundingCreate),
             other => Err(StorageError::Serialization(format!(
                 "unknown invite plan source: {other}"
             ))),
@@ -40,18 +43,21 @@ impl StoredInvitePlanSource {
 #[serde(rename_all = "snake_case")]
 pub enum StoredInviteTreeMode {
     Inline,
+    Reference,
 }
 
 impl StoredInviteTreeMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Inline => "inline",
+            Self::Reference => "reference",
         }
     }
 
     fn from_db(value: &str) -> StorageResult<Self> {
         match value {
             "inline" => Ok(Self::Inline),
+            "reference" => Ok(Self::Reference),
             other => Err(StorageError::Serialization(format!(
                 "unknown invite plan tree mode: {other}"
             ))),
@@ -168,12 +174,14 @@ pub enum StoredInvitePlanMemberFailure {
     ObsoleteKeyPackage,
     InvalidKeyPackage,
     IncompatibleKeyPackage,
+    MissingRequiredCapabilities,
     MissingInboxRoute,
     DirectoryLookupIncomplete,
     EventTooLarge {
         artifact: OversizedArtifact,
         size_class: EventSizeClass,
     },
+    BlobUploadFailed,
     NotGroupAdmin,
     GroupTerminal,
     GroupUnavailable,
@@ -188,9 +196,11 @@ impl StoredInvitePlanMemberFailure {
             Self::ObsoleteKeyPackage => "obsolete_key_package",
             Self::InvalidKeyPackage => "invalid_key_package",
             Self::IncompatibleKeyPackage => "incompatible_key_package",
+            Self::MissingRequiredCapabilities => "missing_required_capabilities",
             Self::MissingInboxRoute => "missing_inbox_route",
             Self::DirectoryLookupIncomplete => "directory_lookup_incomplete",
             Self::EventTooLarge { .. } => "event_too_large",
+            Self::BlobUploadFailed => "blob_upload_failed",
             Self::NotGroupAdmin => "not_group_admin",
             Self::GroupTerminal => "group_terminal",
             Self::GroupUnavailable => "group_unavailable",
@@ -223,8 +233,10 @@ impl StoredInvitePlanMemberFailure {
             "obsolete_key_package" => Ok(Self::ObsoleteKeyPackage),
             "invalid_key_package" => Ok(Self::InvalidKeyPackage),
             "incompatible_key_package" => Ok(Self::IncompatibleKeyPackage),
+            "missing_required_capabilities" => Ok(Self::MissingRequiredCapabilities),
             "missing_inbox_route" => Ok(Self::MissingInboxRoute),
             "directory_lookup_incomplete" => Ok(Self::DirectoryLookupIncomplete),
+            "blob_upload_failed" => Ok(Self::BlobUploadFailed),
             "event_too_large" => {
                 let artifact = match artifact {
                     Some("commit") => OversizedArtifact::Commit,
@@ -528,6 +540,24 @@ impl SqliteAppStorage {
                 params![now_i64],
             )
             .storage()
+    }
+
+    /// Delete one invite plan and its member rows atomically.
+    pub fn delete_invite_plan(&self, plan_id: &str) -> StorageResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().storage()?;
+        tx.execute_cached(
+            "DELETE FROM app_invite_plan_members WHERE plan_id = ?1",
+            params![plan_id],
+        )
+        .storage()?;
+        tx.execute_cached(
+            "DELETE FROM app_invite_plans WHERE plan_id = ?1",
+            params![plan_id],
+        )
+        .storage()?;
+        tx.commit().storage()?;
+        Ok(())
     }
 }
 
@@ -1159,5 +1189,9 @@ mod tests {
         store.save_invite_plan(&transitioned).unwrap();
         assert!(store.get_invite_plan("plan-active").unwrap().is_some());
         assert!(store.get_invite_plan("plan-in-flight").unwrap().is_none());
+
+        store.delete_invite_plan("plan-active").unwrap();
+        assert!(store.get_invite_plan("plan-active").unwrap().is_none());
+        assert!(store.list_active_invite_plans().unwrap().is_empty());
     }
 }

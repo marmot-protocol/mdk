@@ -902,7 +902,7 @@ where
     /// seal failed or the process stopped first, and watch them so this pass
     /// publishes them. One that fails to seal stays owed for the next pass
     /// and holds back none of the others.
-    async fn seal_owed_welcomes(&mut self) -> AccountResult<bool> {
+    pub(super) async fn seal_owed_welcomes(&mut self) -> AccountResult<bool> {
         let messages = self.session.seal_owed_founding_welcomes().await?;
         self.note_retained_welcomes(messages.iter(), None);
         Ok(!messages.is_empty())
@@ -931,7 +931,7 @@ where
         Ok(())
     }
 
-    async fn drive_watched_welcomes(
+    pub(super) async fn drive_watched_welcomes(
         &mut self,
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {

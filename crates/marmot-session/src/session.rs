@@ -21,12 +21,16 @@ pub use cgka_engine::account_identity_proof::{
 pub use cgka_engine::application_message_len;
 pub use cgka_engine::canonicalization::{CanonicalizationPolicy, V1_SETTLEMENT_QUIESCENCE_MS};
 use cgka_engine::engine::AuditedIngest;
+pub(crate) use cgka_engine::engine::UnsealedOwedWelcome;
 pub(crate) use cgka_engine::engine::{
     OutboundWelcomeStatus, OutboundWelcomeWork, WelcomeSettlement,
 };
 pub use cgka_engine::engine::{
     OwedSiblingWelcome, SiblingWelcomeResendOutcome, WelcomeDeliveryIndex, WelcomeWithdrawal,
 };
+pub use cgka_engine::group_lifecycle::{FoundingInlineMeasurement, PreparedFoundingCreate};
+pub use cgka_engine::ratchet_tree_custody::RatchetTreeCustodyReconcileSummary;
+pub type SessionPreparedFoundingCreate = PreparedFoundingCreate<SqliteAccountStorage>;
 pub use cgka_engine::feature_registry::FeatureRegistry;
 pub use cgka_engine::group_authority::{CanonicalGroupMembership, GroupAuthoritySnapshot};
 pub use cgka_engine::key_package::{
@@ -86,6 +90,11 @@ use cgka_traits::maintenance::{
 };
 pub(crate) use cgka_traits::message::WelcomeExpiry;
 use cgka_traits::peeler::{InboxSealer, TransportPeeler};
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    OutboundRatchetTreeMode, RatchetTreeCustodyPolicy, RatchetTreeInviteCustodyRecord,
+    RatchetTreeInviteCustodyState, RatchetTreeLocator,
+};
 use cgka_traits::storage::{
     DeviceGroupWelcomeExpectation, MaintenanceStorage, MessageStorage, OutboundFanoutStorage,
     RosterTagKey, StorageError,
@@ -385,6 +394,8 @@ pub struct AccountDeviceSession {
     pub(super) sealer: Arc<dyn InboxSealer>,
     founding_welcome_clock: Arc<dyn WallClock>,
     founding_welcomes_unfinished: bool,
+    #[cfg(feature = "test-support")]
+    fail_next_founding_welcome_ref_lookup: bool,
     maintenance_key_package_read: Arc<std::sync::Mutex<Option<KeyPackagePassRead>>>,
     pub(super) detached_welcome_publishes: HashSet<MessageId>,
     pub(super) detached_welcome_holds: DetachedWelcomeHolds,
@@ -716,6 +727,8 @@ impl AccountDeviceSession {
             sealer: config.sealer,
             founding_welcome_clock,
             founding_welcomes_unfinished: true,
+            #[cfg(feature = "test-support")]
+            fail_next_founding_welcome_ref_lookup: false,
             maintenance_key_package_read: Arc::new(std::sync::Mutex::new(None)),
             detached_welcome_publishes: HashSet::new(),
             detached_welcome_holds: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1952,7 +1965,7 @@ impl AccountDeviceSession {
         let result = self.engine.create_group(req);
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
-        let effects = self.create_effects(result).await?;
+        let effects = self.create_effects(&group_id, result).await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "create_group",
@@ -1992,11 +2005,18 @@ impl AccountDeviceSession {
             method = "create_group_with_audit_context",
             "group created"
         );
-        let effects = self.create_effects(result).await?;
+        let effects = self.create_effects(&group_id, result).await?;
         Ok(CreateGroupEffects { group_id, effects })
     }
 
     /// Prepare a chat whose founding Add includes authenticated private sibling KeyPackages.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(
+            dead_code,
+            reason = "only test-support callers call prepare_create_group_with_siblings_and_audit_context on AccountDeviceSession directly"
+        )
+    )]
     pub async fn prepare_create_group_with_siblings_and_audit_context(
         &mut self,
         request: CreateGroupRequest,
@@ -2005,18 +2025,128 @@ impl AccountDeviceSession {
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.create_group_with_siblings_and_audit_context(
+        self.prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
             request,
             optional_app_components,
             siblings,
+            None,
             welcome_check,
-            Some(context),
-        );
+            context,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::prepare_create_group_with_siblings_and_audit_context`] allowing
+    /// a pre-allocated `chosen_group_id`.
+    pub async fn prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
+        &mut self,
+        request: CreateGroupRequest,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen_group_id: Option<GroupId>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        context: AuditEventContext,
+    ) -> SessionResult<CreateGroupEffects> {
+        let _selection = self.pause_welcome_publishes().await;
+        let result = self
+            .engine
+            .create_group_with_optional_group_id_and_siblings_and_audit_context(
+                request,
+                optional_app_components,
+                siblings,
+                chosen_group_id,
+                welcome_check,
+                Some(context),
+            );
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
-        let effects = self.create_effects(result).await?;
+        let effects = self.create_effects(&group_id, result).await?;
         Ok(CreateGroupEffects { group_id, effects })
+    }
+
+    pub fn validate_legacy_invitees_for_founded_group(
+        &self,
+        full_req: &CreateGroupRequest,
+        ciphersuite: Option<u16>,
+        optional_app_components: &[cgka_traits::app_components::AppComponentData],
+        founding_members: &[KeyPackage],
+        legacy_members: &[KeyPackage],
+    ) -> SessionResult<()> {
+        let suite = match ciphersuite {
+            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id)?,
+            None => self.engine.ciphersuite(),
+        };
+        Ok(self.engine.validate_legacy_invitees_for_founded_group(
+            full_req,
+            suite,
+            optional_app_components,
+            founding_members,
+            legacy_members,
+        )?)
+    }
+
+    pub fn measure_founding_inline_welcomes(
+        &self,
+        req: CreateGroupRequest,
+        ciphersuite: Option<u16>,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+    ) -> SessionResult<FoundingInlineMeasurement> {
+        let suite = match ciphersuite {
+            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id)?,
+            None => self.engine.ciphersuite(),
+        };
+        Ok(self.engine.measure_founding_inline_welcomes(
+            req,
+            suite,
+            optional_app_components,
+            siblings,
+        )?)
+    }
+
+    pub fn prepare_founding_create_reference(
+        &self,
+        req: CreateGroupRequest,
+        ciphersuite: Option<u16>,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+    ) -> SessionResult<SessionPreparedFoundingCreate> {
+        let suite = match ciphersuite {
+            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id)?,
+            None => self.engine.ciphersuite(),
+        };
+        Ok(self.engine.prepare_founding_create_reference(
+            req,
+            suite,
+            optional_app_components,
+            siblings,
+        )?)
+    }
+
+    pub async fn commit_prepared_founding_create_with_audit_context(
+        &mut self,
+        prepared: SessionPreparedFoundingCreate,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        context: AuditEventContext,
+    ) -> SessionResult<CreateGroupEffects> {
+        let _selection = self.pause_welcome_publishes().await;
+        let result =
+            self.engine
+                .commit_prepared_founding_create(prepared, welcome_check, Some(context));
+        self.refresh_welcome_holds();
+        let (group_id, result) = result?;
+        let effects = self.create_effects(&group_id, result).await?;
+        Ok(CreateGroupEffects { group_id, effects })
+    }
+
+    pub fn abort_prepared_founding_create(
+        &self,
+        prepared: SessionPreparedFoundingCreate,
+        reason: &str,
+    ) -> SessionResult<()> {
+        Ok(self
+            .engine
+            .abort_prepared_founding_create(prepared, reason)?)
     }
 
     /// Create a group under a group id chosen before it exists, as a device
@@ -2079,7 +2209,7 @@ impl AccountDeviceSession {
             );
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
-        let effects = self.create_effects(result).await?;
+        let effects = self.create_effects(&group_id, result).await?;
         Ok(CreateGroupEffects { group_id, effects })
     }
 
@@ -2127,12 +2257,12 @@ impl AccountDeviceSession {
         Ok(self.collect_effects(vec![result]))
     }
 
-    /// Send a group change the host asked for, as
-    /// [`Self::send_with_audit_context`] does, noting a commit staged at once
-    /// as the host's so its fanout names it (mdk#2332).
-    pub async fn send_host_change_with_audit_context(
+    /// Send a group change requested by the host using an explicit outbound
+    /// ratchet-tree delivery mode (`Inline` or `ExternalReference`).
+    pub async fn send_host_change_with_ratchet_tree_mode_and_audit_context(
         &mut self,
         intent: SendIntent,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
         context: AuditEventContext,
     ) -> SessionResult<SessionEffects> {
         tracing::debug!(
@@ -2144,7 +2274,11 @@ impl AccountDeviceSession {
         let _selection = self.pause_welcome_publishes().await;
         let result = self
             .engine
-            .send_host_change_with_audit_context(intent, Some(context));
+            .send_host_change_with_ratchet_tree_mode_and_audit_context(
+                intent,
+                ratchet_tree_mode,
+                Some(context),
+            );
         self.refresh_welcome_holds();
         let result = result?;
         tracing::debug!(
@@ -3246,11 +3380,43 @@ impl AccountDeviceSession {
         Ok(())
     }
 
+    pub fn bind_sealed_ratchet_tree_welcomes(
+        &mut self,
+        sealed: &[SealedWelcome],
+        releases: &[([u8; 32], u64, u64)],
+        fanout: Option<&OutboundFanout>,
+    ) -> SessionResult<()> {
+        self.engine
+            .bind_sealed_ratchet_tree_welcomes(sealed, releases, fanout)?;
+        Ok(())
+    }
+
     /// Founding Welcomes still owed and not sealed yet.
     #[cfg(feature = "test-support")]
     pub fn unsealed_owed_welcomes(&self) -> SessionResult<Vec<OutboundWelcome>> {
         let (welcomes, _) = self.engine.unsealed_owed_welcomes()?;
         Ok(welcomes)
+    }
+
+    /// Founding/confirmed-commit Welcomes still owed with their persisted
+    /// optional external ratchet-tree references.
+    #[cfg(feature = "test-support")]
+    pub fn unsealed_owed_welcomes_with_refs(
+        &self,
+    ) -> Result<(Vec<UnsealedOwedWelcome>, bool), EngineError> {
+        self.engine.unsealed_owed_welcomes_with_refs()
+    }
+
+    /// Inject a one-shot storage lookup failure in `create_effects`.
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_founding_welcome_ref_lookup_for_test(&mut self) {
+        self.fail_next_founding_welcome_ref_lookup = true;
+    }
+
+    /// Whether maintenance still owes founding Welcome sealing.
+    #[cfg(feature = "test-support")]
+    pub fn founding_welcomes_unfinished_for_test(&self) -> bool {
+        self.founding_welcomes_unfinished
     }
 
     pub(super) fn set_founding_welcome_clock(&mut self, clock: Arc<dyn WallClock>) {
@@ -3265,7 +3431,7 @@ impl AccountDeviceSession {
         &mut self,
     ) -> SessionResult<Vec<TransportMessage>> {
         self.founding_welcomes_unfinished = true;
-        let (welcomes, unread) = self.engine.unsealed_owed_welcomes()?;
+        let (welcomes, unread) = self.engine.unsealed_owed_welcomes_with_refs()?;
         self.founding_welcomes_unfinished = unread;
         Ok(self
             .seal_founding_welcomes(&welcomes, FoundingSeal::Maintenance)
@@ -3669,6 +3835,211 @@ impl AccountDeviceSession {
         self.engine.withdraw_device_group_welcome(group_id)
     }
 
+    pub fn key_package_supports_ratchet_tree_reference(
+        &self,
+        kp: &KeyPackage,
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .key_package_supports_ratchet_tree_reference(kp)?)
+    }
+
+    pub fn measure_inline_invite_welcomes(
+        &self,
+        group_id: &GroupId,
+        key_packages: Vec<KeyPackage>,
+        initial_admins: Vec<MemberId>,
+    ) -> SessionResult<(Vec<OutboundWelcome>, bool)> {
+        Ok(self
+            .engine
+            .measure_inline_invite_welcomes(group_id, key_packages, initial_admins)?)
+    }
+
+    pub fn measure_inline_sibling_add_welcome(
+        &self,
+        group_id: &GroupId,
+        siblings: &[cgka_traits::engine::SiblingKeyPackage],
+        forwarded: cgka_traits::engine::ForwardedInvitation,
+    ) -> SessionResult<(usize, bool)> {
+        Ok(self
+            .engine
+            .measure_inline_sibling_add_welcome(group_id, siblings, forwarded)?)
+    }
+
+    pub fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize {
+        self.sealer.sealed_welcome_len(welcome)
+    }
+
+    pub fn record_staged_ratchet_tree_attempted_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        attempted_locators: &[RatchetTreeLocator],
+    ) -> SessionResult<()> {
+        Ok(self
+            .engine
+            .record_staged_ratchet_tree_attempted_locators(blob_sha256, attempted_locators)?)
+    }
+
+    pub fn attach_staged_ratchet_tree_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        locators: &[RatchetTreeLocator],
+    ) -> SessionResult<()> {
+        Ok(self
+            .engine
+            .attach_staged_ratchet_tree_locators(blob_sha256, locators)?)
+    }
+
+    pub fn outbound_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+    ) -> SessionResult<Option<OutboundRatchetTreeBlob>> {
+        Ok(self.engine.outbound_ratchet_tree_blob(blob_sha256)?)
+    }
+
+    pub fn outbound_ratchet_tree_blob_for_commit(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+    ) -> SessionResult<Option<OutboundRatchetTreeBlob>> {
+        Ok(self
+            .engine
+            .outbound_ratchet_tree_blob_for_commit(group_id, commit_id)?)
+    }
+
+    pub fn list_outbound_ratchet_tree_blobs(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<OutboundRatchetTreeBlobState>,
+    ) -> SessionResult<Vec<OutboundRatchetTreeBlob>> {
+        Ok(self
+            .engine
+            .list_outbound_ratchet_tree_blobs(group_id, state)?)
+    }
+
+    pub fn list_outbound_ratchet_tree_blob_metadata(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<OutboundRatchetTreeBlobState>,
+    ) -> SessionResult<Vec<OutboundRatchetTreeBlobMetadata>> {
+        Ok(self
+            .engine
+            .list_outbound_ratchet_tree_blob_metadata(group_id, state)?)
+    }
+
+    pub fn condemn_ratchet_tree_blob_by_sha256(
+        &self,
+        blob_sha256: &[u8; 32],
+        reason: &str,
+        cancel_active_custody: bool,
+    ) -> SessionResult<()> {
+        Ok(self.engine.condemn_ratchet_tree_blob_by_sha256(
+            blob_sha256,
+            reason,
+            cancel_active_custody,
+        )?)
+    }
+
+    pub fn condemn_ratchet_tree_blob_by_commit(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+        reason: &str,
+        cancel_active_custody: bool,
+    ) -> SessionResult<()> {
+        Ok(self.engine.condemn_ratchet_tree_blob_by_commit(
+            group_id,
+            commit_id,
+            reason,
+            cancel_active_custody,
+        )?)
+    }
+
+    pub fn record_ratchet_tree_blob_verification(
+        &self,
+        blob_sha256: &[u8; 32],
+        verified_at: u64,
+    ) -> SessionResult<()> {
+        Ok(self
+            .engine
+            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)?)
+    }
+
+    pub fn schedule_ratchet_tree_blob_retry(
+        &self,
+        blob_sha256: &[u8; 32],
+        repair_attempts: u32,
+        next_retry_at: u64,
+    ) -> SessionResult<()> {
+        Ok(self.engine.schedule_ratchet_tree_blob_retry(
+            blob_sha256,
+            repair_attempts,
+            next_retry_at,
+        )?)
+    }
+
+    pub fn finish_or_retry_ratchet_tree_blob_delete(
+        &self,
+        blob_sha256: &[u8; 32],
+        remaining_locators: &[RatchetTreeLocator],
+        delete_attempts: u32,
+        next_retry_at: Option<u64>,
+    ) -> SessionResult<()> {
+        Ok(self.engine.finish_or_retry_ratchet_tree_blob_delete(
+            blob_sha256,
+            remaining_locators,
+            delete_attempts,
+            next_retry_at,
+        )?)
+    }
+
+    pub fn reconcile_ratchet_tree_custody(
+        &self,
+        now: u64,
+    ) -> SessionResult<RatchetTreeCustodyReconcileSummary> {
+        Ok(self.engine.reconcile_ratchet_tree_custody(now)?)
+    }
+
+    pub fn list_expired_ratchet_tree_invitations(
+        &self,
+        group_id: Option<&GroupId>,
+    ) -> SessionResult<Vec<RatchetTreeInviteCustodyRecord>> {
+        Ok(self
+            .engine
+            .list_expired_ratchet_tree_invitations(group_id)?)
+    }
+
+    pub fn ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+    ) -> SessionResult<Option<RatchetTreeInviteCustodyRecord>> {
+        Ok(self.engine.ratchet_tree_invite_custody(custody_id)?)
+    }
+
+    pub fn list_ratchet_tree_invite_custody(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<RatchetTreeInviteCustodyState>,
+    ) -> SessionResult<Vec<RatchetTreeInviteCustodyRecord>> {
+        Ok(self
+            .engine
+            .list_ratchet_tree_invite_custody(group_id, state)?)
+    }
+
+    pub fn dismiss_expired_ratchet_tree_invitation(&self, custody_id: &str) -> SessionResult<()> {
+        Ok(self
+            .engine
+            .dismiss_expired_ratchet_tree_invitation(custody_id)?)
+    }
+
+    pub fn ratchet_tree_custody_policy(&self) -> RatchetTreeCustodyPolicy {
+        self.engine.ratchet_tree_custody_policy()
+    }
+
+    pub fn set_ratchet_tree_custody_policy(&mut self, policy: RatchetTreeCustodyPolicy) {
+        self.engine.set_ratchet_tree_custody_policy(policy);
+    }
+
     #[cfg_attr(
         not(feature = "test-support"),
         expect(
@@ -3702,13 +4073,80 @@ impl AccountDeviceSession {
     /// ids. A failure to seal or bind does not fail the create: the group is
     /// already canonical, the effects list only the Welcomes bound, and
     /// maintenance seals the rest.
-    async fn create_effects(&mut self, result: SendResult) -> SessionResult<SessionEffects> {
+    async fn create_effects(
+        &mut self,
+        group_id: &GroupId,
+        result: SendResult,
+    ) -> SessionResult<SessionEffects> {
         let SendResult::FoundingGroupCreated { welcomes } = result else {
             return Ok(self.collect_effects(vec![result]));
         };
-        let welcomes = self
-            .seal_founding_welcomes(&welcomes, FoundingSeal::Create)
-            .await;
+        if welcomes.is_empty() {
+            let mut effects = self.collect_effects(Vec::new());
+            effects.publish.insert(
+                0,
+                PublishWork::FoundingGroupCreated {
+                    welcomes: Vec::new(),
+                },
+            );
+            return Ok(effects);
+        }
+        #[cfg(feature = "test-support")]
+        let injected_lookup_error = std::mem::take(&mut self.fail_next_founding_welcome_ref_lookup);
+        #[cfg(not(feature = "test-support"))]
+        let injected_lookup_error = false;
+        let lookup = if injected_lookup_error {
+            Err(EngineError::Storage(cgka_traits::StorageError::Backend(
+                "injected founding welcome ref lookup failure".into(),
+            )))
+        } else {
+            self.engine
+                .unsealed_owed_welcomes_with_refs_for_group(group_id)
+        };
+        let mut owed_with_refs: Vec<UnsealedOwedWelcome> = Vec::new();
+        let mut missing_or_failed = false;
+        match lookup {
+            Ok(rows) => {
+                let mut refs_by_id: HashMap<MessageId, Option<_>> = rows
+                    .into_iter()
+                    .map(|(w, pending_ref)| (w.local_id, pending_ref))
+                    .collect();
+                for welcome in &welcomes {
+                    if let Some(pending_ref) = refs_by_id.remove(&welcome.local_id) {
+                        owed_with_refs.push((welcome.clone(), pending_ref));
+                    } else {
+                        missing_or_failed = true;
+                    }
+                }
+                if missing_or_failed {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "create_effects",
+                        welcome_count = welcomes.len(),
+                        matched_count = owed_with_refs.len(),
+                        "deferred missing founding Welcome reference rows for maintenance"
+                    );
+                }
+            }
+            Err(error) => {
+                missing_or_failed = true;
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "create_effects",
+                    transient = error.is_transient(),
+                    "deferred founding Welcome sealing: failed to load persisted Welcome references"
+                );
+            }
+        }
+        let welcomes = if owed_with_refs.is_empty() {
+            Vec::new()
+        } else {
+            self.seal_founding_welcomes(&owed_with_refs, FoundingSeal::Create)
+                .await
+        };
+        if missing_or_failed {
+            self.founding_welcomes_unfinished = true;
+        }
         let mut effects = self.collect_effects(Vec::new());
         effects
             .publish
@@ -3716,26 +4154,65 @@ impl AccountDeviceSession {
         Ok(effects)
     }
 
-    /// Seal and bind each of the founding `welcomes` it can, and return the
-    /// sealed messages bound. Their group is already canonical, so a Welcome
-    /// that fails to seal, or a failed bind, stays unsealed and owed for
-    /// maintenance to retry; one Welcome that never seals holds back no other.
+    /// Seal and bind each of the unsealed `Founding` or `ConfirmedCommit`
+    /// `welcomes` it can, and return the sealed messages bound. One Welcome
+    /// that fails to seal (or whose staged external blob is missing
+    /// locators) holds back no other.
     async fn seal_founding_welcomes(
         &mut self,
-        welcomes: &[OutboundWelcome],
+        welcomes: &[UnsealedOwedWelcome],
         source: FoundingSeal,
     ) -> Vec<TransportMessage> {
         if welcomes.is_empty() {
             return Vec::new();
         }
         // An immediate create can be dropped while waiting for its signer.
+        type ReleaseTuple = ([u8; 32], u64, u64);
         let mut unfinished = std::mem::replace(&mut self.founding_welcomes_unfinished, true);
-        let mut sealed = Vec::with_capacity(welcomes.len());
-        for welcome in welcomes {
+        let mut sealed_entries: Vec<(SealedWelcome, Option<ReleaseTuple>)> =
+            Vec::with_capacity(welcomes.len());
+        let retention_secs = self.engine.ratchet_tree_custody_policy().retention_secs;
+        for (welcome, pending_ref) in welcomes {
             if !self.founding_welcome_may_seal(&welcome.local_id, &mut unfinished) {
                 continue;
             }
-            let seal = self.sealer.seal_welcome(welcome);
+            let now_secs = self.founding_welcome_clock.now().0;
+            let mut welcome_to_seal = welcome.clone();
+            let mut release_entry = None;
+            if let Some(pending) = pending_ref {
+                let Ok(Some(blob)) = self.engine.outbound_ratchet_tree_blob(&pending.blob_sha256)
+                else {
+                    unfinished = true;
+                    continue;
+                };
+                if blob.state == OutboundRatchetTreeBlobState::Condemned || blob.locators.is_empty()
+                {
+                    let _ = self.expire_sent_welcome(&welcome.local_id, Timestamp(now_secs));
+                    continue;
+                }
+                let available_until = blob
+                    .available_until
+                    .unwrap_or_else(|| now_secs.saturating_add(retention_secs));
+                if now_secs >= available_until {
+                    let _ = self.expire_sent_welcome(&welcome.local_id, Timestamp(now_secs));
+                    continue;
+                }
+                let Ok(reference) = blob.to_reference(available_until) else {
+                    unfinished = true;
+                    continue;
+                };
+                welcome_to_seal
+                    .metadata
+                    .get_or_insert_with(|| cgka_traits::WelcomeMetadata {
+                        key_package_event_id: MessageId::new(Vec::new()),
+                        key_package_ref: None,
+                        relays: Vec::new(),
+                        ratchet_tree_reference: None,
+                    })
+                    .ratchet_tree_reference = Some(reference);
+                release_entry = Some((pending.blob_sha256, now_secs, available_until));
+            }
+            let seal = self.sealer.seal_welcome(&welcome_to_seal);
             let message = match source {
                 FoundingSeal::Create => seal.await.ok(),
                 FoundingSeal::Maintenance => tokio::time::timeout(MAINTENANCE_SEAL_TIMEOUT, seal)
@@ -3744,17 +4221,40 @@ impl AccountDeviceSession {
                     .and_then(Result::ok),
             };
             if let Some(message) = message {
-                sealed.push(SealedWelcome {
-                    local_id: welcome.local_id.clone(),
-                    message,
-                });
+                sealed_entries.push((
+                    SealedWelcome {
+                        local_id: welcome.local_id.clone(),
+                        message,
+                    },
+                    release_entry,
+                ));
             } else {
                 unfinished = true;
             }
         }
-        sealed.retain(|welcome| self.founding_welcome_may_seal(&welcome.local_id, &mut unfinished));
+        sealed_entries.retain(|(welcome, _)| {
+            self.founding_welcome_may_seal(&welcome.local_id, &mut unfinished)
+        });
+        let mut sealed: Vec<SealedWelcome> = Vec::with_capacity(sealed_entries.len());
+        let mut release_bounds: BTreeMap<[u8; 32], (u64, u64)> = BTreeMap::new();
+        for (entry, release) in sealed_entries {
+            sealed.push(entry);
+            if let Some((sha, released_at, available_until)) = release {
+                release_bounds
+                    .entry(sha)
+                    .and_modify(|(min_rel, max_until)| {
+                        *min_rel = (*min_rel).min(released_at);
+                        *max_until = (*max_until).max(available_until);
+                    })
+                    .or_insert((released_at, available_until));
+            }
+        }
+        let releases: Vec<([u8; 32], u64, u64)> = release_bounds
+            .into_iter()
+            .map(|(sha, (released_at, available_until))| (sha, released_at, available_until))
+            .collect();
         if !sealed.is_empty()
-            && let Err(error) = self.bind_sealed_welcomes(&sealed, None)
+            && let Err(error) = self.bind_sealed_ratchet_tree_welcomes(&sealed, &releases, None)
         {
             unfinished = true;
             tracing::debug!(

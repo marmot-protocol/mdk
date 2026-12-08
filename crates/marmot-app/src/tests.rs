@@ -44,6 +44,7 @@ mod push_snapshot;
 mod push_token_reshare;
 mod quarantine_receive;
 mod ratchet_tree_reference;
+mod ratchet_tree_send;
 mod read_state;
 mod relay_event_limits;
 mod relay_health_checks;

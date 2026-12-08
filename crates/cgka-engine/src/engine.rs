@@ -35,6 +35,9 @@ use cgka_traits::message::{
     MessageRecord, MessageState, StoredMessagePayload, UnsealedWelcomeOrigin, WelcomeExpiry,
 };
 use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeBlobState, PendingRatchetTreeRef, RatchetTreeCustodyPolicy,
+};
 use cgka_traits::storage::{
     LeaveRequest, OpenMlsContentFilter, RosterTagKey, StorageError, StorageProvider,
 };
@@ -54,6 +57,13 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tls_codec::Serialize as _;
 use web_time::Instant;
+
+/// Unsealed owed Welcome paired with any unreleased external ratchet-tree
+/// reference attached when its Commit was staged.
+pub type UnsealedOwedWelcome = (
+    cgka_traits::engine::OutboundWelcome,
+    Option<PendingRatchetTreeRef>,
+);
 
 /// Default ciphersuite. MLS-1.0 mandatory-to-implement; TLS-ish naming.
 pub const DEFAULT_CIPHERSUITE: Ciphersuite =
@@ -76,12 +86,16 @@ impl StoredWelcomeBatch {
         group: &GroupId,
         payload: Option<&StoredMessagePayload>,
     ) -> MessageState {
-        let Some(StoredMessagePayload::OutboundWelcome {
-            origin_commit_id: Some(origin),
-            ..
-        }) = payload
-        else {
-            return MessageState::Processed;
+        let origin = match payload {
+            Some(StoredMessagePayload::OutboundWelcome {
+                origin_commit_id: Some(origin),
+                ..
+            })
+            | Some(StoredMessagePayload::UnsealedWelcome {
+                origin: UnsealedWelcomeOrigin::ConfirmedCommit(origin),
+                ..
+            }) => origin,
+            _ => return MessageState::Processed,
         };
         welcome_origin_state_from_record(group, self.origins.get(origin))
     }
@@ -615,6 +629,7 @@ pub struct Engine<S: StorageProvider> {
     /// on every ingest/send check. `None` before hydration in raw unit-test
     /// fixtures; `Some(set)` after `hydrate_stable_groups_from_storage`.
     pub(crate) reinitialized_group_ids: Option<HashSet<GroupId>>,
+    pub(crate) ratchet_tree_custody_policy: RatchetTreeCustodyPolicy,
 }
 
 // ── Builder ─────────────────────────────────────────────────────────────────
@@ -1052,6 +1067,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             deferred_reinit_welcome_ids,
             reinit_guard_groups: None,
             reinitialized_group_ids: None,
+            ratchet_tree_custody_policy: RatchetTreeCustodyPolicy::default(),
         })
     }
 }
@@ -1494,7 +1510,9 @@ impl<S: StorageProvider> Engine<S> {
             (
                 StoredMessagePayload::UnsealedWelcome {
                     welcome,
-                    origin: UnsealedWelcomeOrigin::StagedCommit(commit),
+                    origin:
+                        UnsealedWelcomeOrigin::StagedCommit(commit)
+                        | UnsealedWelcomeOrigin::ConfirmedCommit(commit),
                     ..
                 },
                 Some(message),
@@ -1592,6 +1610,20 @@ impl<S: StorageProvider> Engine<S> {
         sealed: &[SealedWelcome],
         fanout: Option<&OutboundFanout>,
     ) -> Result<(), EngineError> {
+        self.bind_sealed_ratchet_tree_welcomes(sealed, &[], fanout)
+    }
+
+    /// Replace unsealed Welcome rows with their sealed messages, writing
+    /// `fanout` and transitioning any external ratchet-tree custody records to
+    /// `Released` / `Active` (`available_until` set at release time, `R8`) in
+    /// the same transaction so the final deadline-bearing wrapper and custody
+    /// deadline are durable before the first Welcome publish attempt.
+    pub fn bind_sealed_ratchet_tree_welcomes(
+        &mut self,
+        sealed: &[SealedWelcome],
+        releases: &[([u8; 32], u64, u64)],
+        fanout: Option<&OutboundFanout>,
+    ) -> Result<(), EngineError> {
         let mut transport_ids = HashSet::with_capacity(sealed.len());
         if !sealed
             .iter()
@@ -1617,12 +1649,17 @@ impl<S: StorageProvider> Engine<S> {
                     key_package_ref,
                     deliver_until,
                     key_package_event_id,
+                    ratchet_tree_pending,
                     ..
                 } = payload
                 else {
                     return Err(EngineError::InvalidWelcome);
                 };
-                if origin == UnsealedWelcomeOrigin::Founding && record.state != MessageState::Sent {
+                if matches!(
+                    origin,
+                    UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_)
+                ) && record.state != MessageState::Sent
+                {
                     return Err(EngineError::InvalidWelcome);
                 }
                 if !matches!(
@@ -1631,6 +1668,16 @@ impl<S: StorageProvider> Engine<S> {
                 ) {
                     return Err(EngineError::Backend(
                         "sealed Welcome does not match its recipient".into(),
+                    ));
+                }
+                let ratchet_tree_blob_sha256 = ratchet_tree_pending
+                    .as_ref()
+                    .map(|pending| pending.blob_sha256);
+                if let Some(blob_sha256) = ratchet_tree_blob_sha256
+                    && !releases.iter().any(|(sha, _, _)| *sha == blob_sha256)
+                {
+                    return Err(EngineError::Backend(
+                        "external ratchet_tree Welcome cannot bind without its blob release".into(),
                     ));
                 }
                 let message = entry.message.clone();
@@ -1643,6 +1690,17 @@ impl<S: StorageProvider> Engine<S> {
                             deliver_until,
                         )
                         .with_key_package_event_id(key_package_event_id)
+                        .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256)
+                    }
+                    UnsealedWelcomeOrigin::ConfirmedCommit(commit_id) => {
+                        StoredMessagePayload::outbound_welcome(
+                            message,
+                            Some(commit_id.clone()),
+                            key_package_ref,
+                            deliver_until,
+                        )
+                        .with_key_package_event_id(key_package_event_id)
+                        .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256)
                     }
                     UnsealedWelcomeOrigin::Founding => StoredMessagePayload::outbound_welcome(
                         message,
@@ -1650,7 +1708,8 @@ impl<S: StorageProvider> Engine<S> {
                         key_package_ref,
                         deliver_until,
                     )
-                    .with_key_package_event_id(key_package_event_id),
+                    .with_key_package_event_id(key_package_event_id)
+                    .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256),
                     UnsealedWelcomeOrigin::LegacyCreate => {
                         StoredMessagePayload::raw_transport(message)
                     }
@@ -1668,6 +1727,9 @@ impl<S: StorageProvider> Engine<S> {
                 storage.delete_message(&entry.local_id)?;
                 bound.push((record, origin));
             }
+            for &(ref blob_sha256, released_at, available_until) in releases {
+                storage.release_ratchet_tree_blob(blob_sha256, released_at, available_until)?;
+            }
             if let Some(fanout) = fanout {
                 storage.put_outbound_fanout(fanout)?;
             }
@@ -1679,9 +1741,9 @@ impl<S: StorageProvider> Engine<S> {
             self.sent_message_ids.insert(entry.message.id.clone());
             let reason = match origin {
                 UnsealedWelcomeOrigin::Founding => "founding_welcome_persisted",
-                UnsealedWelcomeOrigin::StagedCommit(_) | UnsealedWelcomeOrigin::LegacyCreate => {
-                    "persist"
-                }
+                UnsealedWelcomeOrigin::ConfirmedCommit(_)
+                | UnsealedWelcomeOrigin::StagedCommit(_)
+                | UnsealedWelcomeOrigin::LegacyCreate => "persist",
             };
             self.audit_group(
                 &record.group_id,
@@ -2308,7 +2370,12 @@ impl<S: StorageProvider> Engine<S> {
         intent: SendIntent,
         context: Option<AuditEventContext>,
     ) -> Result<SendResult, EngineError> {
-        self.accept_send_with_audit_context(intent, context, SendAcceptance::Prepare)
+        self.accept_send_with_audit_context(
+            intent,
+            context,
+            SendAcceptance::Prepare,
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+        )
     }
 
     /// Send a group change the host asked for (mdk#2332). It is sent as
@@ -2321,8 +2388,28 @@ impl<S: StorageProvider> Engine<S> {
         intent: SendIntent,
         context: Option<AuditEventContext>,
     ) -> Result<SendResult, EngineError> {
+        self.send_host_change_with_ratchet_tree_mode_and_audit_context(
+            intent,
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+            context,
+        )
+    }
+
+    /// Variant of [`Self::send_host_change_with_audit_context`] choosing
+    /// inline vs external Blossom ratchet-tree delivery (`R5`/`R7`).
+    pub fn send_host_change_with_ratchet_tree_mode_and_audit_context(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+        context: Option<AuditEventContext>,
+    ) -> Result<SendResult, EngineError> {
         let intent_kind = crate::audit_helpers::send_intent_kind_str(&intent);
-        let result = self.send_with_audit_context(intent, context)?;
+        let result = self.accept_send_with_audit_context(
+            intent,
+            context,
+            SendAcceptance::Prepare,
+            ratchet_tree_mode,
+        )?;
         if let SendResult::GroupEvolution { pending, .. } = &result
             && let Some(group_id) = self.epoch_manager.group_for_pending(*pending)
         {
@@ -2357,6 +2444,7 @@ impl<S: StorageProvider> Engine<S> {
             },
             context,
             SendAcceptance::QueueAppMessage,
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
         )
     }
 
@@ -2365,6 +2453,7 @@ impl<S: StorageProvider> Engine<S> {
         intent: SendIntent,
         context: Option<AuditEventContext>,
         acceptance: SendAcceptance,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
     ) -> Result<SendResult, EngineError> {
         // Extracting the validated inner id decodes the application payload.
         // Keep that forensic-only work off the ordinary no-recorder path.
@@ -2389,7 +2478,9 @@ impl<S: StorageProvider> Engine<S> {
         let result = {
             let mut engine = OperationAuditScope::enter(self, context.clone());
             match acceptance {
-                SendAcceptance::Prepare => engine.do_send(intent),
+                SendAcceptance::Prepare => {
+                    engine.do_send_with_ratchet_tree_mode(intent, ratchet_tree_mode)
+                }
                 SendAcceptance::QueueAppMessage => {
                     let SendIntent::AppMessage {
                         group_id,
@@ -2498,13 +2589,40 @@ impl<S: StorageProvider> Engine<S> {
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
+        self.create_group_with_optional_group_id_and_siblings_and_audit_context(
+            req,
+            optional_app_components,
+            siblings,
+            None,
+            welcome_check,
+            context,
+        )
+    }
+
+    /// Variant of [`Self::create_group_with_siblings_and_audit_context`] allowing a
+    /// pre-allocated `chosen_group_id` so durable pre-commit state can bind the
+    /// exact group id before canonical creation commits.
+    pub fn create_group_with_optional_group_id_and_siblings_and_audit_context(
+        &mut self,
+        req: CreateGroupRequest,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen_group_id: Option<GroupId>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        context: Option<AuditEventContext>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
         let ciphersuite = self.ciphersuite;
+        let chosen = chosen_group_id.map(|group_id| crate::group_lifecycle::ChosenGroup {
+            group_id,
+            roster_update: None,
+            welcome_deliver_until: None,
+        });
         self.create_group_audited(
             req,
             ciphersuite,
             optional_app_components,
             siblings,
-            None,
+            chosen,
             welcome_check,
             context,
         )
@@ -2555,7 +2673,7 @@ impl<S: StorageProvider> Engine<S> {
         let chosen = crate::group_lifecycle::ChosenGroup {
             group_id,
             roster_update,
-            welcome_deliver_until,
+            welcome_deliver_until: Some(welcome_deliver_until),
         };
         self.create_group_audited(
             req,
@@ -2646,6 +2764,69 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
+    /// Current Blossom custody policy for outbound external ratchet-tree blobs.
+    pub fn ratchet_tree_custody_policy(&self) -> RatchetTreeCustodyPolicy {
+        self.ratchet_tree_custody_policy
+    }
+
+    /// Override the Blossom custody policy (used deterministically in tests for
+    /// short deadlines and repair check cadences).
+    pub fn set_ratchet_tree_custody_policy(&mut self, policy: RatchetTreeCustodyPolicy) {
+        self.ratchet_tree_custody_policy = policy;
+    }
+
+    /// Audited wrapper around Phase 2 external-reference founding create
+    /// (`prepare_founding_create_reference` -> upload Blossom blob ->
+    /// `commit_prepared_founding_create`).
+    pub fn commit_prepared_founding_create(
+        &mut self,
+        prepared: crate::group_lifecycle::PreparedFoundingCreate<S>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        context: Option<AuditEventContext>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        let operation_id = self.next_audit_operation_id();
+        let mut context = context.unwrap_or_default();
+        context.operation_id = Some(operation_id);
+        context.engine = Some(self.audit_engine_context_snapshot());
+        let mut engine = OperationAuditScope::enter(self, context.clone());
+        let result = engine.do_commit_prepared_founding_create(prepared, welcome_check);
+        match &result {
+            Ok((group_id, send_result)) => {
+                let mut outcome_context = context.clone();
+                outcome_context.group = engine.audit_group_context_snapshot(group_id);
+                engine.audit_group_with_context(
+                    group_id,
+                    outcome_context.clone(),
+                    crate::audit_helpers::create_group_outcome_event(send_result),
+                );
+                for (msg_id, expectation) in
+                    engine.recipient_expectation_records(group_id, send_result)
+                {
+                    engine.audit_group_with_context(
+                        group_id,
+                        outcome_context.clone(),
+                        AuditEventKind::RecipientExpectation {
+                            msg_id,
+                            expectation,
+                        },
+                    );
+                }
+                engine.audit_group_context(group_id, "create_group");
+            }
+            Err(err) => {
+                engine.audit_with_context(
+                    None,
+                    Some(context),
+                    AuditEventKind::CreateGroupError {
+                        error_kind: crate::audit_helpers::engine_error_kind(err).to_string(),
+                        detail: crate::audit_helpers::engine_error_detail(err),
+                    },
+                );
+            }
+        }
+        drop(engine);
+        result
+    }
     /// Compute per-message recipient expectations for a completed send/create,
     /// derived from authenticated membership: the main message (commit, app
     /// message, or proposal) targets all OTHER current group members, each
@@ -3067,6 +3248,10 @@ impl<S: StorageProvider> Engine<S> {
         self.reinit_guard_groups = Some(reinit_guards);
         self.reinitialized_group_ids = Some(reinitialized_groups);
 
+        crate::ratchet_tree_custody::condemn_orphan_founding_blobs(
+            self.storage.as_ref(),
+            self.wall_clock.now().0,
+        )?;
         let stored_group_count = stored_group_ids.len();
         tracing::debug!(
             target: "cgka_engine::hydrate",
@@ -3755,6 +3940,8 @@ impl<S: StorageProvider> Engine<S> {
                         source_epoch,
                         None,
                         MessageState::Failed,
+                        self.wall_clock.now(),
+                        self.ratchet_tree_custody_policy.retention_secs,
                     )?;
                     let tx_provider = crate::provider::EngineOpenMlsProvider::<S>::new(
                         &self.crypto,
@@ -5635,35 +5822,62 @@ impl<S: StorageProvider> Engine<S> {
     pub fn unsealed_owed_welcomes(
         &self,
     ) -> Result<(Vec<cgka_traits::engine::OutboundWelcome>, bool), EngineError> {
+        let (welcomes, unread) = self.unsealed_owed_welcomes_with_refs()?;
+        Ok((welcomes.into_iter().map(|(w, _)| w).collect(), unread))
+    }
+
+    /// Every unsealed owed Welcome for `group_id`, paired with its optional
+    /// pending external ratchet-tree reference.
+    pub fn unsealed_owed_welcomes_with_refs_for_group(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<UnsealedOwedWelcome>, EngineError> {
+        self.ensure_group_live(group_id)?;
+        self.unsealed_owed_welcomes_with_refs_for_live_group(group_id)
+    }
+
+    fn unsealed_owed_welcomes_with_refs_for_live_group(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<UnsealedOwedWelcome>, EngineError> {
+        let mut welcomes = Vec::new();
+        self.visit_group_welcome_records(group_id, &[MessageState::Sent], |_, _, payload| {
+            if let StoredMessagePayload::UnsealedWelcome {
+                welcome,
+                origin: UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_),
+                ratchet_tree_pending,
+                ..
+            } = payload
+            {
+                welcomes.push((welcome, ratchet_tree_pending));
+            }
+            Ok(())
+        })?;
+        Ok(welcomes)
+    }
+
+    /// Every unsealed owed Welcome across all live groups, paired with its
+    /// optional pending external ratchet-tree reference.
+    pub fn unsealed_owed_welcomes_with_refs(
+        &self,
+    ) -> Result<(Vec<UnsealedOwedWelcome>, bool), EngineError> {
         let mut welcomes = Vec::new();
         let mut unread = false;
         for group_id in self.storage.list_groups()? {
             if self.ensure_group_live(&group_id).is_err() {
                 continue;
             }
-            let read = self.visit_group_welcome_records(
-                &group_id,
-                &[MessageState::Sent],
-                |_, _, payload| {
-                    if let StoredMessagePayload::UnsealedWelcome {
-                        welcome,
-                        origin: UnsealedWelcomeOrigin::Founding,
-                        ..
-                    } = payload
-                    {
-                        welcomes.push(welcome);
-                    }
-                    Ok(())
-                },
-            );
-            if let Err(error) = read {
-                tracing::warn!(
-                    target: "cgka_engine::engine",
-                    method = "unsealed_owed_welcomes",
-                    error_kind = error.privacy_safe_kind(),
-                    "group unsealed Welcome read failed"
-                );
-                unread = true;
+            match self.unsealed_owed_welcomes_with_refs_for_live_group(&group_id) {
+                Ok(group_welcomes) => welcomes.extend(group_welcomes),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "cgka_engine::engine",
+                        method = "unsealed_owed_welcomes",
+                        error_kind = error.privacy_safe_kind(),
+                        "group unsealed Welcome read failed"
+                    );
+                    unread = true;
+                }
             }
         }
         Ok((welcomes, unread))
@@ -5751,11 +5965,13 @@ impl<S: StorageProvider> Engine<S> {
         };
         let payload = StoredMessagePayload::decode(&record.payload).ok();
         let group_live = !live_group_only || self.ensure_group_live(&record.group_id).is_ok();
+        let blob_unavailable = self.ratchet_tree_blob_unavailable(payload.as_ref(), now)?;
         Self::outbound_welcome_status_from_record(
             &record,
             payload.as_ref(),
             now,
             group_live,
+            blob_unavailable,
             || match payload.as_ref() {
                 Some(payload) => self.welcome_origin_state(&record.group_id, payload),
                 None => Ok(MessageState::Processed),
@@ -5763,11 +5979,89 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
+    fn payload_ratchet_tree_blob_sha256(payload: &StoredMessagePayload) -> Option<[u8; 32]> {
+        payload.welcome_ratchet_tree_blob_sha256().or_else(|| {
+            payload
+                .welcome_ratchet_tree_pending()
+                .map(|p| p.blob_sha256)
+        })
+    }
+
+    fn ratchet_tree_blob_unavailable(
+        &self,
+        payload: Option<&StoredMessagePayload>,
+        now: Timestamp,
+    ) -> Result<bool, EngineError> {
+        let Some(sha) = payload.and_then(Self::payload_ratchet_tree_blob_sha256) else {
+            return Ok(false);
+        };
+        let Some(blob) = self.storage.get_outbound_ratchet_tree_blob(&sha)? else {
+            return Ok(true);
+        };
+        Ok(blob.state == OutboundRatchetTreeBlobState::Condemned
+            || blob.available_until.is_some_and(|until| now.0 >= until))
+    }
+
+    fn maybe_condemn_unreferenced_blob_for_welcome_in(
+        storage: &S,
+        group_id: &GroupId,
+        blob_sha256: [u8; 32],
+        withdrawn: bool,
+        now: u64,
+    ) -> Result<(), EngineError> {
+        let Some(blob) = storage.get_outbound_ratchet_tree_blob(&blob_sha256)? else {
+            return Ok(());
+        };
+        if blob.state == OutboundRatchetTreeBlobState::Condemned {
+            return Ok(());
+        }
+        if !withdrawn && blob.state == OutboundRatchetTreeBlobState::Released {
+            return Ok(());
+        }
+        for record in storage.list_messages_in_states(
+            group_id,
+            &[MessageState::Sent, MessageState::Processed],
+            EpochId(0),
+        )? {
+            let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+                continue;
+            };
+            if Self::payload_ratchet_tree_blob_sha256(&payload) == Some(blob_sha256) {
+                return Ok(());
+            }
+            match &payload {
+                StoredMessagePayload::OutboundSiblingWelcome { welcome, .. } => {
+                    if crate::private_key_packages::SiblingWelcome::decode(welcome)
+                        .ok()
+                        .and_then(|sw| sw.ratchet_tree)
+                        .is_some_and(|r| r.blob_sha256 == blob_sha256)
+                    {
+                        return Ok(());
+                    }
+                }
+                StoredMessagePayload::StagedSiblingWelcome {
+                    origin_commit_id, ..
+                } if blob.origin_commit_id.as_ref() == Some(origin_commit_id) => {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let reason = if withdrawn {
+            "welcome_withdrawn"
+        } else {
+            "welcome_failed_unreleased"
+        };
+        storage.condemn_ratchet_tree_blob(&blob_sha256, reason, true, now)?;
+        Ok(())
+    }
+
     fn outbound_welcome_status_from_record(
         record: &MessageRecord,
         payload: Option<&StoredMessagePayload>,
         now: Timestamp,
         group_live: bool,
+        blob_unavailable: bool,
         origin: impl FnOnce() -> Result<MessageState, EngineError>,
     ) -> Result<OutboundWelcomeStatus, EngineError> {
         match record.state {
@@ -5816,8 +6110,9 @@ impl<S: StorageProvider> Engine<S> {
             }
             _ => {}
         }
-        if crate::welcome_deadline::stored_welcome_deliver_until(payload)
-            .is_some_and(|deliver_until| now >= deliver_until)
+        if blob_unavailable
+            || crate::welcome_deadline::stored_welcome_deliver_until(payload)
+                .is_some_and(|deliver_until| now >= deliver_until)
         {
             return Ok(OutboundWelcomeStatus::PastDeadline);
         }
@@ -5827,7 +6122,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(match payload {
             StoredMessagePayload::StagedInviteWelcome { .. }
             | StoredMessagePayload::UnsealedWelcome {
-                origin: UnsealedWelcomeOrigin::Founding,
+                origin: UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_),
                 ..
             } => OutboundWelcomeStatus::Waiting,
             StoredMessagePayload::OutboundWelcome { message, .. }
@@ -5866,11 +6161,13 @@ impl<S: StorageProvider> Engine<S> {
             let deadline = payload
                 .as_ref()
                 .and_then(crate::welcome_deadline::stored_welcome_deliver_until);
+            let blob_unavailable = self.ratchet_tree_blob_unavailable(payload.as_ref(), now)?;
             let status = Self::outbound_welcome_status_from_record(
                 record,
                 payload.as_ref(),
                 now,
                 true,
+                blob_unavailable,
                 || Ok(batch.origin_state(&record.group_id, payload.as_ref())),
             )?;
             outcomes.insert(id.clone(), (status, deadline));
@@ -5928,6 +6225,10 @@ impl<S: StorageProvider> Engine<S> {
                 match payload.as_ref() {
                     Some(StoredMessagePayload::OutboundWelcome {
                         origin_commit_id: Some(id),
+                        ..
+                    })
+                    | Some(StoredMessagePayload::UnsealedWelcome {
+                        origin: UnsealedWelcomeOrigin::ConfirmedCommit(id),
                         ..
                     }) => Some(id.clone()),
                     _ => None,
@@ -6073,7 +6374,32 @@ impl<S: StorageProvider> Engine<S> {
         }
         match record.state {
             MessageState::Sent => {
-                self.update_stored_message_state(id, MessageState::Failed)?;
+                let blob_sha256 = Self::payload_ratchet_tree_blob_sha256(&payload);
+                let now = self.wall_clock.now().0;
+                self.storage
+                    .with_transaction(|storage| -> Result<(), EngineError> {
+                        storage.update_message_state(id, MessageState::Failed)?;
+                        if let Some(sha) = blob_sha256 {
+                            Self::maybe_condemn_unreferenced_blob_for_welcome_in(
+                                storage,
+                                &record.group_id,
+                                sha,
+                                true,
+                                now,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                self.audit_group(
+                    &record.group_id,
+                    crate::audit_helpers::message_state_transition_event(
+                        hex::encode(id.as_slice()),
+                        Some(record.state),
+                        MessageState::Failed,
+                        Some(record.epoch),
+                        "state_update",
+                    ),
+                );
                 Ok(WelcomeWithdrawal::Withdrawn)
             }
             MessageState::Processed => Ok(WelcomeWithdrawal::AlreadyDelivered),
@@ -6128,18 +6454,21 @@ impl<S: StorageProvider> Engine<S> {
                 true
             }
             StoredMessagePayload::UnsealedWelcome {
-                origin: UnsealedWelcomeOrigin::Founding,
+                origin: UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_),
                 ..
             } => false,
             _ => return Ok(None),
         };
+        let past_deadline = self.ratchet_tree_blob_unavailable(Some(&payload), now)?
+            || crate::welcome_deadline::stored_welcome_deliver_until(&payload)
+                .is_some_and(|deliver_until| now >= deliver_until);
         if record.state != MessageState::Sent
             || self.welcome_origin_state(&record.group_id, &payload)? != MessageState::Processed
-            || !crate::welcome_deadline::stored_welcome_deliver_until(&payload)
-                .is_some_and(|deliver_until| now >= deliver_until)
+            || !past_deadline
         {
             return Ok(None);
         }
+        let blob_sha256 = Self::payload_ratchet_tree_blob_sha256(&payload);
         let mark = if sealed {
             WelcomeExpiry::Unrecorded
         } else {
@@ -6150,7 +6479,20 @@ impl<S: StorageProvider> Engine<S> {
             .encode()
             .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
         record.state = MessageState::Failed;
-        self.storage.put_message(&record)?;
+        self.storage
+            .with_transaction(|storage| -> Result<(), EngineError> {
+                storage.put_message(&record)?;
+                if let Some(sha) = blob_sha256 {
+                    Self::maybe_condemn_unreferenced_blob_for_welcome_in(
+                        storage,
+                        &record.group_id,
+                        sha,
+                        false,
+                        now.0,
+                    )?;
+                }
+                Ok(())
+            })?;
         if sealed {
             self.audit_group(
                 &record.group_id,
@@ -6371,12 +6713,16 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         payload: &StoredMessagePayload,
     ) -> Result<MessageState, EngineError> {
-        let StoredMessagePayload::OutboundWelcome {
-            origin_commit_id: Some(origin),
-            ..
-        } = payload
-        else {
-            return Ok(MessageState::Processed);
+        let origin = match payload {
+            StoredMessagePayload::OutboundWelcome {
+                origin_commit_id: Some(origin),
+                ..
+            }
+            | StoredMessagePayload::UnsealedWelcome {
+                origin: UnsealedWelcomeOrigin::ConfirmedCommit(origin),
+                ..
+            } => origin,
+            _ => return Ok(MessageState::Processed),
         };
         match self.storage.get_message(origin) {
             Ok(commit) => Ok(welcome_origin_state_from_record(group_id, Some(&commit))),

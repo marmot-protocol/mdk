@@ -236,6 +236,7 @@ pub(crate) fn delete_group_tx(tx: &rusqlite::Connection, id: &GroupId) -> Storag
     let mls_group_key = mls_group_key(id)?;
     crate::cross::sibling_welcome_resends::delete_group_resends(tx, id)?;
     crate::cross::routes::delete_group_recovery_state(tx, id.as_slice())?;
+    super::ratchet_tree_custody::condemn_group_blobs_tx(tx, id.as_slice(), "group_wiped", 0)?;
     let deleted = tx
         .execute_cached(
             "DELETE FROM cgka_groups WHERE id = ?1",

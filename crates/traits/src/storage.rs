@@ -18,6 +18,10 @@ use crate::maintenance::{
     MaintenanceObligation, PeriodicMaintenancePolicy, TransportFanoutSchedule,
 };
 use crate::message::{DeferredMessageMetadata, MessageRecord, MessageState};
+use crate::ratchet_tree_reference::{
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+};
 use crate::transport_adapter::OutboundFanout;
 use crate::types::{Backend, EpochId, GroupId, MemberId, MessageId};
 use crate::welcome::PendingWelcome;
@@ -1736,6 +1740,155 @@ pub trait DeferredPeelGenerationStorage {
     fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()>;
 }
 
+// ── RatchetTreeCustodyStorage ────────────────────────────────────────────────
+
+/// Durable sender-side custody for encrypted out-of-band ratchet tree blobs
+/// and per-invitee expiry tracking (`R8`, `R12`, `#3516` PR 5).
+pub trait RatchetTreeCustodyStorage {
+    /// Persist a staged or prepared outbound ratchet-tree blob record.
+    fn put_outbound_ratchet_tree_blob(&self, blob: &OutboundRatchetTreeBlob) -> StorageResult<()>;
+
+    /// Load one outbound ratchet-tree blob record by SHA-256 hash.
+    fn get_outbound_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+    ) -> StorageResult<Option<OutboundRatchetTreeBlob>>;
+
+    /// Find the staged or active outbound blob attached to `(group_id, commit_id)`.
+    fn find_outbound_ratchet_tree_blob_by_commit(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+    ) -> StorageResult<Option<OutboundRatchetTreeBlob>>;
+
+    /// List outbound blobs filtered optionally by group and/or lifecycle state.
+    fn list_outbound_ratchet_tree_blobs(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<OutboundRatchetTreeBlobState>,
+    ) -> StorageResult<Vec<OutboundRatchetTreeBlob>>;
+
+    /// List lightweight metadata views (omitting ciphertext and upload keys)
+    /// filtered optionally by group and/or lifecycle state.
+    fn list_outbound_ratchet_tree_blob_metadata(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<OutboundRatchetTreeBlobState>,
+    ) -> StorageResult<Vec<OutboundRatchetTreeBlobMetadata>>;
+
+    /// Durably record candidate Blossom locators before issuing PUT so crash or
+    /// malformed descriptor responses still retain cleanup targets.
+    fn record_ratchet_tree_blob_attempted_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        attempted_locators: &[RatchetTreeLocator],
+    ) -> StorageResult<()>;
+
+    /// Attach verified Blossom locators and mark the blob `Uploaded` before Commit publish.
+    fn attach_ratchet_tree_blob_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        locators: &[RatchetTreeLocator],
+        uploaded_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Atomically mark a blob `Released` (keeping the latest `available_until` across all
+    /// deliveries referencing it) and promote any `Unreleased` custody rows to `Active`.
+    fn release_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+        released_at: u64,
+        available_until: u64,
+    ) -> StorageResult<()>;
+
+    /// Record a successful availability verification (`HEAD` / repair) on a `Released` blob,
+    /// resetting `repair_attempts` to zero and clearing any retry deadline.
+    fn record_ratchet_tree_blob_verification(
+        &self,
+        blob_sha256: &[u8; 32],
+        verified_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Schedule the next repair check/retry timestamp and persist the incremented
+    /// `repair_attempts` counter without claiming verification succeeded.
+    fn schedule_ratchet_tree_blob_retry(
+        &self,
+        blob_sha256: &[u8; 32],
+        repair_attempts: u32,
+        next_retry_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Atomically mark a blob `Condemned`, clear stored `ciphertext` while merging
+    /// `attempted_locators` into `locators` and retaining `upload_secret_key` for remote
+    /// BUD-02 DELETE, and transition matching `Unreleased` (and when
+    /// `cancel_active_custody`, `Active`) custody rows to `RemovedOrReplaced`.
+    fn condemn_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+        reason: &str,
+        cancel_active_custody: bool,
+        now: u64,
+    ) -> StorageResult<()>;
+
+    /// Persist remaining Blossom locators and exponential retry backoff after a
+    /// partial or transient remote DELETE pass.
+    fn update_ratchet_tree_blob_delete_progress(
+        &self,
+        blob_sha256: &[u8; 32],
+        remaining_locators: &[RatchetTreeLocator],
+        delete_attempts: u32,
+        next_retry_at: Option<u64>,
+    ) -> StorageResult<()>;
+
+    /// Purge a blob row after all remote Blossom locators have returned deleted/404.
+    fn delete_outbound_ratchet_tree_blob(&self, blob_sha256: &[u8; 32]) -> StorageResult<()>;
+
+    /// Insert or replace per-invitee custody tracking records.
+    fn put_ratchet_tree_invite_custody(
+        &self,
+        records: &[RatchetTreeInviteCustodyRecord],
+    ) -> StorageResult<()>;
+
+    /// Load one per-invitee custody record by `custody_id`.
+    fn get_ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+    ) -> StorageResult<Option<RatchetTreeInviteCustodyRecord>>;
+
+    /// List per-invitee custody records filtered optionally by group and/or state.
+    fn list_ratchet_tree_invite_custody(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<RatchetTreeInviteCustodyState>,
+    ) -> StorageResult<Vec<RatchetTreeInviteCustodyRecord>>;
+
+    /// Update one invitee's custody state and observation timestamp.
+    fn update_ratchet_tree_invite_custody_state(
+        &self,
+        custody_id: &str,
+        state: RatchetTreeInviteCustodyState,
+        observed_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Transition an `Expired` invitee custody observation to `Dismissed`;
+    /// returns `StorageError::NotFound` if missing or not currently `Expired`.
+    fn dismiss_expired_ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+        observed_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Condemn unreleased outbound blobs for `group_id` (clearing `ciphertext`
+    /// while preserving deletion keys and verified/attempted locators) and clear
+    /// local custody rows, while keeping `Released` blobs intact until `available_until`.
+    fn condemn_group_ratchet_tree_blobs(
+        &self,
+        group_id: &GroupId,
+        reason: &str,
+        now: u64,
+    ) -> StorageResult<()>;
+}
+
 // ── StorageProvider aggregate ───────────────────────────────────────────────
 
 /// Where one group's durable answer inputs stand, as counted by a backend
@@ -1781,6 +1934,7 @@ pub trait StorageProvider:
     + AccountDeviceHistoryKeyStorage
     + DeviceGroupWelcomeStorage
     + KeyPackageBundleStorage
+    + RatchetTreeCustodyStorage
     + Send
     + Sync
 {

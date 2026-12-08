@@ -9,13 +9,16 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fmt;
 use url::Url;
+use zeroize::Zeroize;
 
 use crate::app_components::{
     BLOSSOM_LOCATOR_KIND_V1, ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
     ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN,
 };
 use crate::capabilities::{Capability, Feature};
+use crate::{EpochId, GroupId, MessageId};
 
 /// Private-use MLS extension capability marker advertised in
 /// `LeafNode.capabilities.extensions` (`marmot.feature.ratchet_tree_reference.v1`).
@@ -55,6 +58,20 @@ pub const RATCHET_TREE_EXPORTER_CONTEXT: &[u8] = b"ratchet-tree-v1";
 
 /// AEAD AAD bytes for external ratchet-tree blob encryption.
 pub const RATCHET_TREE_AEAD_AAD: &[u8] = b"marmot-ratchet-tree-v1";
+
+/// Default inline kind-444 Welcome event byte threshold (64 KiB) above which
+/// external ratchet-tree delivery is selected when all Commit invitees support
+/// `0xF2E1`.
+pub const RATCHET_TREE_INLINE_THRESHOLD_BYTES: usize = 65_536;
+
+/// Default Blossom custody retention duration from Welcome release (30 days).
+pub const RATCHET_TREE_CUSTODY_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Maximum Blossom endpoints targeted per external ratchet-tree blob upload.
+pub const RATCHET_TREE_MAX_UPLOAD_ENDPOINTS: usize = 2;
+
+/// Default interval between periodic `HEAD` availability checks during custody.
+pub const RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 
 /// One ordered storage locator for an external ratchet-tree blob.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -150,6 +167,41 @@ impl RatchetTreeLocator {
         }
         Some(&self.value)
     }
+
+    /// Construct and verify a canonical `blossom-v1` locator from a server base
+    /// URL (trimming trailing `'/'`) and lowercase SHA-256 hash bytes.
+    pub fn canonical_blossom_v1(
+        server_root: &str,
+        blob_sha256: &[u8; 32],
+    ) -> Result<Self, &'static str> {
+        let root = server_root.trim().trim_end_matches('/');
+        if root.is_empty() || root.len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN {
+            return Err("invalid blossom server root URL for ratchet_tree locator");
+        }
+        let locator = Self {
+            kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+            value: format!("{root}/{}", hex::encode(blob_sha256)),
+        };
+        if locator.canonical_blossom_v1_url(blob_sha256).is_none() {
+            return Err("non-canonical blossom-v1 ratchet_tree locator");
+        }
+        Ok(locator)
+    }
+
+    /// Build up to `RATCHET_TREE_MAX_UPLOAD_ENDPOINTS` deduplicated canonical
+    /// `blossom-v1` locators from `endpoints`, skipping invalid entries while
+    /// preserving order.
+    pub fn canonical_blossom_v1_list(endpoints: &[String], blob_sha256: &[u8; 32]) -> Vec<Self> {
+        let mut locators = Vec::with_capacity(RATCHET_TREE_MAX_UPLOAD_ENDPOINTS);
+        for server in endpoints.iter().take(RATCHET_TREE_MAX_UPLOAD_ENDPOINTS) {
+            if let Ok(locator) = Self::canonical_blossom_v1(server, blob_sha256)
+                && !locators.contains(&locator)
+            {
+                locators.push(locator);
+            }
+        }
+        locators
+    }
 }
 
 /// Metadata identifying an out-of-band encrypted MLS ratchet tree blob.
@@ -186,6 +238,356 @@ impl RatchetTreeReference {
             }
         }
         Ok(())
+    }
+
+    /// Encode this reference as the field strings following `"ratchet_tree"` in
+    /// a kind-444 Welcome rumor tag (`["ratchet_tree", "1", <sha256>, <size>, <until>, <locator>, ...]`).
+    pub fn to_tag_fields(&self) -> Result<Vec<String>, &'static str> {
+        self.validate()?;
+        let mut fields = Vec::with_capacity(4 + self.locators.len());
+        fields.push(self.version.to_string());
+        fields.push(hex::encode(self.blob_sha256));
+        fields.push(self.blob_size.to_string());
+        fields.push(self.available_until.to_string());
+        for locator in &self.locators {
+            fields.push(format!("{} {}", locator.kind, locator.value));
+        }
+        Ok(fields)
+    }
+}
+
+/// Per-Commit selection for how the MLS ratchet tree accompanies a Welcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundRatchetTreeMode {
+    /// Embed the MLS `ratchet_tree` extension inside the Welcome's `GroupInfo`.
+    #[default]
+    Inline,
+    /// Omit the inline extension and stage an encrypted out-of-band ratchet
+    /// tree blob whose Blossom locators and `available_until` are bound before publish.
+    ExternalReference,
+}
+
+/// Unsealed external ratchet tree identity staged atomically with a Commit
+/// before Blossom upload locators and release `available_until` are bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PendingRatchetTreeRef {
+    pub version: u8,
+    pub blob_sha256: [u8; 32],
+    pub blob_size: u32,
+}
+
+impl PendingRatchetTreeRef {
+    /// Materialize the final wire [`RatchetTreeReference`] once uploaded
+    /// locators and the release-time `available_until` deadline are known.
+    pub fn into_reference(
+        self,
+        available_until: u64,
+        locators: Vec<RatchetTreeLocator>,
+    ) -> Result<RatchetTreeReference, &'static str> {
+        let reference = RatchetTreeReference {
+            version: self.version,
+            blob_sha256: self.blob_sha256,
+            blob_size: self.blob_size,
+            available_until,
+            locators,
+        };
+        reference.validate()?;
+        Ok(reference)
+    }
+}
+
+/// Lifecycle state of an encrypted outbound ratchet-tree blob under sender custody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundRatchetTreeBlobState {
+    /// Encrypted blob staged atomically with a Commit/Add; not yet uploaded.
+    PendingUpload,
+    /// Uploaded and verified on >= 1 Blossom server before Commit publish; no
+    /// availability deadline is set while Commit confirmation or release is pending.
+    Uploaded,
+    /// Final Welcome delivery was sealed/released with `available_until`; keep
+    /// retrievable and verify/repair until `available_until`, then condemn.
+    Released,
+    /// Obligation ended (deadline passed, Commit abandoned, branch terminally
+    /// lost, all Welcomes failed/withdrawn, or founding create refused); delete
+    /// remotely using `upload_secret_key` and purge row once gone.
+    Condemned,
+}
+
+impl OutboundRatchetTreeBlobState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PendingUpload => "pending_upload",
+            Self::Uploaded => "uploaded",
+            Self::Released => "released",
+            Self::Condemned => "condemned",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "pending_upload" => Ok(Self::PendingUpload),
+            "uploaded" => Ok(Self::Uploaded),
+            "released" => Ok(Self::Released),
+            "condemned" => Ok(Self::Condemned),
+            _ => Err("unknown outbound ratchet_tree blob state"),
+        }
+    }
+}
+
+/// Durable sender-custody record for an outbound encrypted ratchet-tree blob.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboundRatchetTreeBlob {
+    pub blob_sha256: [u8; 32],
+    pub blob_size: u32,
+    pub group_id: GroupId,
+    pub source_epoch: EpochId,
+    pub target_epoch: EpochId,
+    pub origin_commit_id: Option<MessageId>,
+    pub ciphertext: Vec<u8>,
+    pub upload_secret_key: [u8; 32],
+    pub locators: Vec<RatchetTreeLocator>,
+    pub attempted_locators: Vec<RatchetTreeLocator>,
+    pub state: OutboundRatchetTreeBlobState,
+    pub created_at: u64,
+    pub uploaded_at: Option<u64>,
+    pub available_until: Option<u64>,
+    pub last_verified_at: Option<u64>,
+    pub repair_attempts: u32,
+    pub delete_attempts: u32,
+    pub next_retry_at: Option<u64>,
+    pub condemn_reason: Option<String>,
+}
+
+/// Lightweight scheduling/reconciliation view of an [`OutboundRatchetTreeBlob`]
+/// excluding stored ciphertext and the ephemeral delete secret key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundRatchetTreeBlobMetadata {
+    pub blob_sha256: [u8; 32],
+    pub blob_size: u32,
+    pub group_id: GroupId,
+    pub source_epoch: EpochId,
+    pub target_epoch: EpochId,
+    pub origin_commit_id: Option<MessageId>,
+    pub locators: Vec<RatchetTreeLocator>,
+    pub attempted_locators: Vec<RatchetTreeLocator>,
+    pub state: OutboundRatchetTreeBlobState,
+    pub created_at: u64,
+    pub uploaded_at: Option<u64>,
+    pub available_until: Option<u64>,
+    pub last_verified_at: Option<u64>,
+    pub repair_attempts: u32,
+    pub delete_attempts: u32,
+    pub next_retry_at: Option<u64>,
+    pub condemn_reason: Option<String>,
+}
+
+impl fmt::Debug for OutboundRatchetTreeBlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboundRatchetTreeBlob")
+            .field("blob_sha256", &hex::encode(self.blob_sha256))
+            .field("blob_size", &self.blob_size)
+            .field("source_epoch", &self.source_epoch)
+            .field("target_epoch", &self.target_epoch)
+            .field("has_commit_id", &self.origin_commit_id.is_some())
+            .field("ciphertext_len", &self.ciphertext.len())
+            .field("upload_secret_key", &"[REDACTED]")
+            .field("locator_count", &self.locators.len())
+            .field("attempted_locator_count", &self.attempted_locators.len())
+            .field("state", &self.state)
+            .field("available_until", &self.available_until)
+            .field("repair_attempts", &self.repair_attempts)
+            .field("delete_attempts", &self.delete_attempts)
+            .finish()
+    }
+}
+
+impl Drop for OutboundRatchetTreeBlob {
+    fn drop(&mut self) {
+        self.upload_secret_key.zeroize();
+    }
+}
+
+impl OutboundRatchetTreeBlob {
+    pub fn pending_ref(&self) -> PendingRatchetTreeRef {
+        PendingRatchetTreeRef {
+            version: RATCHET_TREE_REFERENCE_VERSION,
+            blob_sha256: self.blob_sha256,
+            blob_size: self.blob_size,
+        }
+    }
+
+    pub fn to_reference(&self, available_until: u64) -> Result<RatchetTreeReference, &'static str> {
+        self.pending_ref()
+            .into_reference(available_until, self.locators.clone())
+    }
+}
+
+/// Lifecycle state of an individual invited leaf tied to an outbound external
+/// ratchet-tree delivery (`R12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RatchetTreeInviteCustodyState {
+    /// Add was staged/founding; awaiting release timestamp (`available_until`).
+    Unreleased,
+    /// Welcome released with `available_until`; awaiting authenticated join evidence.
+    Active,
+    /// Authenticated MLS Commit or application message received on the canonical
+    /// branch from this leaf after its Add and before removal/replacement.
+    Joined,
+    /// Added leaf was removed or replaced, or its branch/Commit was aborted.
+    RemovedOrReplaced,
+    /// `available_until` elapsed with no completion evidence (`R12` observation).
+    Expired,
+    /// Host acknowledged/dismissed the `R12` expired-invitation observation.
+    Dismissed,
+}
+
+impl RatchetTreeInviteCustodyState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unreleased => "unreleased",
+            Self::Active => "active",
+            Self::Joined => "joined",
+            Self::RemovedOrReplaced => "removed_or_replaced",
+            Self::Expired => "expired",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "unreleased" => Ok(Self::Unreleased),
+            "active" => Ok(Self::Active),
+            "joined" => Ok(Self::Joined),
+            "removed_or_replaced" => Ok(Self::RemovedOrReplaced),
+            "expired" => Ok(Self::Expired),
+            "dismissed" => Ok(Self::Dismissed),
+            _ => Err("unknown ratchet_tree invite custody state"),
+        }
+    }
+}
+
+/// Durable per-invitee custody row enabling `R8` / `R12` tracking without
+/// ever inferring join status from relay ACKs or leaf presence alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RatchetTreeInviteCustodyRecord {
+    pub custody_id: String,
+    pub group_id: GroupId,
+    pub blob_sha256: [u8; 32],
+    pub invitee_identity: Vec<u8>,
+    pub key_package_event_id: MessageId,
+    pub commit_id: Option<MessageId>,
+    pub target_epoch: EpochId,
+    pub leaf_index: u32,
+    pub leaf_signature_key: Vec<u8>,
+    pub is_own_device: bool,
+    pub released_at: u64,
+    pub available_until: u64,
+    pub state: RatchetTreeInviteCustodyState,
+    pub observed_at: u64,
+}
+
+/// Configurable sender-custody policy (defaults to 30 days retention and 6h checks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RatchetTreeCustodyPolicy {
+    pub retention_secs: u64,
+    pub repair_check_interval_secs: u64,
+}
+
+impl Default for RatchetTreeCustodyPolicy {
+    fn default() -> Self {
+        Self {
+            retention_secs: RATCHET_TREE_CUSTODY_RETENTION_SECS,
+            repair_check_interval_secs: RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS,
+        }
+    }
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_blossom_v1_and_tag_fields_roundtrip() {
+        let sha = [0x42; 32];
+        let loc =
+            RatchetTreeLocator::canonical_blossom_v1("https://blossom.example/", &sha).unwrap();
+        assert_eq!(loc.kind, "blossom-v1");
+        assert_eq!(
+            loc.value,
+            format!("https://blossom.example/{}", hex::encode(sha))
+        );
+        let reference = RatchetTreeReference {
+            version: RATCHET_TREE_REFERENCE_VERSION,
+            blob_sha256: sha,
+            blob_size: 128,
+            available_until: 1_900_000_000,
+            locators: vec![loc.clone()],
+        };
+        let fields = reference.to_tag_fields().unwrap();
+        assert_eq!(fields[0], "1");
+        assert_eq!(fields[1], hex::encode(sha));
+        assert_eq!(fields[2], "128");
+        assert_eq!(fields[3], "1900000000");
+        assert_eq!(fields[4], format!("{} {}", loc.kind, loc.value));
+    }
+
+    #[test]
+    fn blob_debug_redacts_upload_secret_key() {
+        let blob = OutboundRatchetTreeBlob {
+            blob_sha256: [0x11; 32],
+            blob_size: 64,
+            group_id: GroupId::new([1u8; 16]),
+            source_epoch: EpochId(1),
+            target_epoch: EpochId(2),
+            origin_commit_id: None,
+            ciphertext: vec![0xaa; 64],
+            upload_secret_key: [0x99; 32],
+            locators: Vec::new(),
+            attempted_locators: Vec::new(),
+            state: OutboundRatchetTreeBlobState::PendingUpload,
+            created_at: 100,
+            uploaded_at: None,
+            available_until: None,
+            last_verified_at: None,
+            repair_attempts: 0,
+            delete_attempts: 0,
+            next_retry_at: None,
+            condemn_reason: None,
+        };
+        let rendered = format!("{blob:?}");
+        assert!(!rendered.contains("99999999"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn state_parsers_roundtrip() {
+        for state in [
+            OutboundRatchetTreeBlobState::PendingUpload,
+            OutboundRatchetTreeBlobState::Uploaded,
+            OutboundRatchetTreeBlobState::Released,
+            OutboundRatchetTreeBlobState::Condemned,
+        ] {
+            assert_eq!(
+                OutboundRatchetTreeBlobState::parse(state.as_str()).unwrap(),
+                state
+            );
+        }
+        for state in [
+            RatchetTreeInviteCustodyState::Unreleased,
+            RatchetTreeInviteCustodyState::Active,
+            RatchetTreeInviteCustodyState::Joined,
+            RatchetTreeInviteCustodyState::RemovedOrReplaced,
+            RatchetTreeInviteCustodyState::Expired,
+            RatchetTreeInviteCustodyState::Dismissed,
+        ] {
+            assert_eq!(
+                RatchetTreeInviteCustodyState::parse(state.as_str()).unwrap(),
+                state
+            );
+        }
     }
 }
 

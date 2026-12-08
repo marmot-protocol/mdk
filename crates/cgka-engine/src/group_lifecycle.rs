@@ -40,7 +40,8 @@ use cgka_traits::message::{
     MessageRecord, MessageState, StoredMessagePayload, UnsealedWelcomeOrigin,
 };
 use cgka_traits::ratchet_tree_reference::{
-    RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
+    OutboundRatchetTreeBlobState, PendingRatchetTreeRef, RATCHET_TREE_EXPORTER_CONTEXT,
+    RATCHET_TREE_EXPORTER_LABEL, RatchetTreeInviteCustodyRecord, RatchetTreeReference,
 };
 use cgka_traits::storage::{PrivateKeyPackageKind, StorageError, StorageProvider};
 use cgka_traits::transport::{EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage};
@@ -305,20 +306,26 @@ pub(crate) const ENCRYPTED_MEDIA_EXPORTER_SNAPSHOT_KEY: &str =
 /// transport work has escaped.
 struct NewGroupCleanupGuard<S: StorageProvider> {
     storage: Arc<S>,
+    wall_clock: Arc<dyn cgka_traits::maintenance::WallClock>,
     group_id: GroupId,
     armed: bool,
 }
 
 impl<S: StorageProvider> NewGroupCleanupGuard<S> {
-    fn arm(storage: Arc<S>, group_id: GroupId) -> Self {
+    fn arm(
+        storage: Arc<S>,
+        wall_clock: Arc<dyn cgka_traits::maintenance::WallClock>,
+        group_id: GroupId,
+    ) -> Self {
         Self {
             storage,
+            wall_clock,
             group_id,
             armed: true,
         }
     }
 
-    fn disarm(mut self) {
+    fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -329,6 +336,7 @@ impl<S: StorageProvider> Drop for NewGroupCleanupGuard<S> {
             return;
         }
         let mls_gid = openmls::group::GroupId::from_slice(self.group_id.as_slice());
+        let now = self.wall_clock.now().0;
         let cleanup = self.storage.with_transaction(|storage| {
             let crypto = crate::provider::new_crypto();
             let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
@@ -343,6 +351,16 @@ impl<S: StorageProvider> Drop for NewGroupCleanupGuard<S> {
                 group.delete(provider.storage()).map_err(|error| {
                     StorageError::Backend(format!("delete new group: {error:?}"))
                 })?;
+            }
+            if let Err(error) = crate::ratchet_tree_custody::condemn_all_unreleased_blobs_for_group(
+                storage,
+                &self.group_id,
+                "refused_founding_write",
+                now,
+            ) {
+                return Err(StorageError::Backend(format!(
+                    "condemn aborted founding blob: {error:?}"
+                )));
             }
             match storage.delete_group(&self.group_id) {
                 Ok(()) | Err(StorageError::NotFound) => Ok(()),
@@ -370,7 +388,7 @@ pub(crate) const MAX_CHOSEN_GROUP_ID_LEN: usize = 255;
 pub(crate) struct ChosenGroup {
     pub(crate) group_id: GroupId,
     pub(crate) roster_update: Option<Vec<u8>>,
-    pub(crate) welcome_deliver_until: Timestamp,
+    pub(crate) welcome_deliver_until: Option<Timestamp>,
 }
 
 struct WelcomeRouteAuthInput<'a> {
@@ -455,48 +473,108 @@ impl<S: StorageProvider> Engine<S> {
         }
         Ok(())
     }
+}
 
-    /// Implementation of `CgkaEngine::create_group`, optionally under a group
-    /// id the host chose and an explicit MLS ciphersuite.
-    pub(crate) fn do_create_group(
-        &mut self,
-        req: CreateGroupRequest,
+/// Measurement outcome from a dry inline founding create (zero persistent
+/// SQLite or OpenMLS writes), used to choose inline vs external ratchet tree
+/// and to fold automatically selected founding siblings into tree-source
+/// selection.
+#[derive(Clone, Debug)]
+pub struct FoundingInlineMeasurement {
+    pub welcomes: Vec<OutboundWelcome>,
+    pub all_added_support_ratchet_tree_ref: bool,
+    pub all_ordinary_support_ratchet_tree_ref: bool,
+    pub selected_sibling_slots: Vec<DeviceSlotId>,
+    pub max_sibling_welcome_bytes: usize,
+}
+
+/// Staged two-phase external-reference founding create awaiting Blossom upload
+/// confirmation (`prepare_founding_create_reference`) before canonical commit
+/// (`commit_prepared_founding_create`). Dropping or aborting cleans up OpenMLS
+/// state and condemns any unreleased Blossom blob.
+pub struct PreparedFoundingCreate<S: StorageProvider> {
+    mls_group: MlsGroup,
+    pub(crate) group_id: GroupId,
+    group_record: Group,
+    parsed_kps: Vec<openmls::prelude::KeyPackage>,
+    ordinary_member_count: usize,
+    req_members: Vec<KeyPackage>,
+    siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+    sibling_plan: Option<crate::own_account_devices::SiblingWelcomePlan>,
+    welcomes: Vec<OutboundWelcome>,
+    split_welcome: crate::welcome_split::SplitWelcome,
+    founding_generation: [u8; 32],
+    chosen: Option<ChosenGroup>,
+    pub(crate) blob_sha256: [u8; 32],
+    custody_records: Vec<RatchetTreeInviteCustodyRecord>,
+    new_group_guard: NewGroupCleanupGuard<S>,
+}
+
+impl<S: StorageProvider> PreparedFoundingCreate<S> {
+    /// Identifier of the prepared founding group (valid once committed).
+    pub fn group_id(&self) -> &GroupId {
+        &self.group_id
+    }
+
+    /// SHA-256 digest of the encrypted Blossom ratchet-tree blob to upload
+    /// before canonical commit (`R5`).
+    pub fn blob_sha256(&self) -> &[u8; 32] {
+        &self.blob_sha256
+    }
+
+    /// Extracted per-invitee Welcome payloads carrying this Commit's
+    /// unsealed GroupInfo (used for pre-upload relay limit validation).
+    pub fn welcomes(&self) -> &[OutboundWelcome] {
+        &self.welcomes
+    }
+}
+
+struct FoundingCapabilitySetup {
+    required_caps: GroupCapabilities,
+    mandatory_components: AppComponentSet,
+    required_role_caps: GroupCapabilities,
+    parsed_kps: Vec<openmls::prelude::KeyPackage>,
+    sibling_candidates: Vec<(
+        cgka_traits::engine::SiblingKeyPackage,
+        openmls::prelude::KeyPackage,
+    )>,
+    founding_roster_update: Option<Vec<u8>>,
+    creator_pubkey: [u8; 32],
+    admin_set_for_coupling: Vec<[u8; 32]>,
+    group_config: MlsGroupCreateConfig,
+    ordinary_member_count: usize,
+}
+
+enum DryFoundingMeasureExit {
+    Measured(FoundingInlineMeasurement),
+    Storage(StorageError),
+    Engine(EngineError),
+}
+
+impl From<StorageError> for DryFoundingMeasureExit {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl<S: StorageProvider> Engine<S> {
+    fn build_founding_capability_setup(
+        &self,
+        req: &CreateGroupRequest,
         ciphersuite: Ciphersuite,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        optional_app_components: &[cgka_traits::app_components::AppComponentData],
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen: Option<ChosenGroup>,
-        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        self.ensure_ciphersuite_supported(ciphersuite)?;
-        if self.new_protocol_profile == ProtocolProfile::Legacy {
-            self.epoch_manager.ensure_pending_space()?;
-        }
-        if let Some(chosen) = &chosen {
-            // A legacy create holds its Welcomes with its pending commit,
-            // which keeps no delivery deadline (D40).
-            if self.new_protocol_profile == ProtocolProfile::Legacy {
-                return Err(EngineError::Other(
-                    "only a current-profile group is created under a chosen id".into(),
-                ));
-            }
-            self.ensure_chosen_group_id_is_free(&chosen.group_id)?;
-        }
-        // 1. Validate invitees against required capabilities.
+        chosen: Option<&ChosenGroup>,
+    ) -> Result<FoundingCapabilitySetup, EngineError> {
         let crate::key_package::CreationKeyPackageCapabilities {
             required: mut required_caps,
             mandatory_components,
             required_roles: required_role_caps,
-        } = self.creation_key_package_capabilities(&req)?;
+        } = self.creation_key_package_capabilities(req)?;
         let mut desired_components = AppComponentSet::from(default_group_components());
         for component_id in &required_caps.app_components.ids {
             desired_components.insert(*component_id);
         }
-        // A creator that supports account-devices requires it when its own
-        // leaf and every founding KeyPackage advertise it
-        // (protocol-core/group-setup.md). The per-leaf negotiation below keeps
-        // it exactly then; the host does not choose it. A founding Add that
-        // breaks the component's rules, the leaf limit included, is refused
-        // below before any Welcome exists. Legacy groups never require it.
         if self.new_protocol_profile == ProtocolProfile::Current {
             desired_components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
         }
@@ -513,7 +591,7 @@ impl<S: StorageProvider> Engine<S> {
                 ..GroupCapabilities::default()
             };
             return Err(EngineError::MissingRequiredCapabilities {
-                required: Box::new(required_caps.clone()),
+                required: Box::new(required_caps),
                 had: Box::new(had),
             });
         }
@@ -536,16 +614,8 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        // Per-member role capabilities the agent-text-stream-QUIC component's
-        // `required_member_roles` mask demands (#177,
-        // agent-text-stream-quic-v1.md). These are enforced against every
-        // invitee KeyPackage but are NOT folded into the group's
-        // RequiredCapabilities — they are a component-driven per-member
-        // advertisement requirement, not an MLS-level group requirement.
         let mut parsed_kps = Vec::with_capacity(req.members.len());
         let mut negotiated_components = desired_components.intersection(&self_supported_components);
-        // Engine-owned components (profile + admin policy) are NON-NEGOTIABLE
-        // (mdk#746).
         for kp in &req.members {
             let parsed = self.parse_key_package(kp)?;
             if parsed.ciphersuite() != ciphersuite {
@@ -564,29 +634,22 @@ impl<S: StorageProvider> Engine<S> {
             let missing = required_caps.missing_from(&had);
             if !missing.is_empty() {
                 return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(required_caps.clone()),
+                    required: Box::new(required_caps),
                     had: Box::new(had),
                 });
             }
             let role_missing = required_role_caps.missing_from(&had);
             if !role_missing.is_empty() {
                 return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(required_role_caps.clone()),
+                    required: Box::new(required_role_caps),
                     had: Box::new(had),
                 });
             }
-            // The per-invitee intersection below would otherwise let an invitee
-            // whose leaf omits the profile/admin-policy component negotiate it
-            // out. A group created without admin-policy bytes has an empty admin
-            // set and frozen membership — every admin-gated operation (and every
-            // later join) fails closed forever. Reject such an invitee up front,
-            // exactly like a missing required capability; legitimate clients
-            // always advertise these (mdk#746).
             let mandatory_missing = mandatory_components.missing_from(&had.app_components);
             if !mandatory_missing.is_empty() {
                 return Err(EngineError::MissingRequiredCapabilities {
                     required: Box::new(GroupCapabilities {
-                        app_components: mandatory_components.clone(),
+                        app_components: mandatory_components,
                         ..GroupCapabilities::default()
                     }),
                     had: Box::new(had),
@@ -596,30 +659,19 @@ impl<S: StorageProvider> Engine<S> {
             parsed_kps.push(parsed);
         }
         required_caps.app_components = negotiated_components;
-        // Invariant check (mdk#746): the engine-owned components survived
-        // negotiation. The per-invitee guard above is the real runtime gate (it
-        // rejects any invitee lacking them in every build); this assertion just
-        // documents the post-condition and, because `cargo test` builds with
-        // debug assertions on, trips CI if a future negotiation refactor
-        // reintroduces the drop despite the guard.
         debug_assert!(
             mandatory_components
                 .missing_from(&required_caps.app_components)
                 .is_empty(),
             "engine-owned components must not be negotiated out of a created group"
         );
-        // A device group's founding Add is a link's, as every Add there is
-        // (device-group.md, "Creating the device group"): it adds exactly the
-        // confirmed KeyPackage and sets that device's roster entry, so the
-        // founding roster never lists it (D41).
+
         let founding_add_links = required_caps
             .app_components
             .contains(DEVICE_ROSTER_COMPONENT_ID)
             && !parsed_kps.is_empty();
-        let founding_roster_update = chosen
-            .as_ref()
-            .and_then(|chosen| chosen.roster_update.as_deref());
-        match (founding_add_links, founding_roster_update) {
+        let founding_roster_update = chosen.and_then(|c| c.roster_update.clone());
+        match (founding_add_links, founding_roster_update.as_deref()) {
             (true, Some(update)) if parsed_kps.len() == 1 => {
                 crate::link_device::validate_link_roster_update(update)?;
             }
@@ -636,8 +688,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             (false, None) => {}
         }
-        // Siblings are added after the ordinary negotiation, so they cannot
-        // negotiate away a requirement chosen for the creator and other accounts.
+
         let ordinary_member_count = parsed_kps.len();
         let sibling_candidates = if self.new_protocol_profile == ProtocolProfile::Current
             && required_caps
@@ -669,8 +720,6 @@ impl<S: StorageProvider> Engine<S> {
         };
         let required_caps_ext = extension_from_group_capabilities(&required_caps);
 
-        // 2. Build the group config with leaf capabilities, MLS
-        //    RequiredCapabilities, and Marmot app-component state.
         let leaf_caps = leaf_capabilities(
             &self.registry,
             &self.supported_ciphersuites,
@@ -682,9 +731,6 @@ impl<S: StorageProvider> Engine<S> {
             self.new_protocol_profile,
             "identity proof material must match the new-state profile"
         );
-        // The founding leaf of a device group is tagged from the roster it
-        // founds, so the founder's first leaf there already reads as its own;
-        // a leaf in any other group from the device group's roster.
         let own_tag = if required_caps
             .app_components
             .contains(DEVICE_ROSTER_COMPONENT_ID)
@@ -711,18 +757,11 @@ impl<S: StorageProvider> Engine<S> {
             device_tag,
         )?;
 
-        // Validate the creator (implicit admin) on the SAME x-only secp256k1
-        // basis as the co-admins below (mdk#737 review), so no admin-set entry
-        // is accepted on length alone regardless of how the engine identity was
-        // constructed.
         crate::identity::validate_credential_identity(self.identity.self_id().as_slice())?;
         let creator_pubkey =
             crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
         let mut admin_set: Vec<[u8; 32]> = vec![creator_pubkey];
         for extra in &req.initial_admins {
-            // Validate each co-admin as a real x-only secp256k1 account key, not
-            // just a 32-byte blob (mdk#737); `admin_pubkey_from_member_id` only
-            // length-checks.
             crate::identity::validate_credential_identity(extra.as_slice())?;
             let pk = crate::app_components::admin_pubkey_from_member_id(extra)?;
             if !admin_set.contains(&pk) {
@@ -738,7 +777,7 @@ impl<S: StorageProvider> Engine<S> {
                 description: req.description.clone(),
                 admins: admin_set,
                 app_components: req.app_components.clone(),
-                optional_app_components,
+                optional_app_components: optional_app_components.to_vec(),
             },
         )?;
 
@@ -748,6 +787,10 @@ impl<S: StorageProvider> Engine<S> {
         ])
         .map_err(|e| EngineError::Backend(format!("extensions: {e:?}")))?;
 
+        // Always keep `use_ratchet_tree_extension(true)` enabled on the group
+        // config so subsequent inline Welcomes still carry the ratchet tree
+        // (`R7`); external-reference Commits toggle `use_ratchet_tree_extension(false)`
+        // per Commit only.
         let group_config = MlsGroupCreateConfig::builder()
             .ciphersuite(ciphersuite)
             .capabilities(leaf_caps)
@@ -760,168 +803,402 @@ impl<S: StorageProvider> Engine<S> {
             .sender_ratchet_configuration(default_sender_ratchet_configuration())
             .build();
 
-        let create_initial = |storage: &S| {
-            let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-            let signer = self.signer_for_ciphersuite(ciphersuite)?;
-            let credential_with_key = self.credential_with_key_for_ciphersuite(ciphersuite)?;
-            let mls_group = match &chosen {
-                Some(ChosenGroup { group_id, .. }) => MlsGroup::new_with_group_id(
-                    &provider,
-                    &signer,
-                    &group_config,
-                    openmls::group::GroupId::from_slice(group_id.as_slice()),
-                    credential_with_key,
-                ),
-                None => MlsGroup::new(&provider, &signer, &group_config, credential_with_key),
-            }
-            .map_err(|e| EngineError::Backend(format!("group new: {e:?}")))?;
-            crate::app_components::validate_current_profile_group_invariants(&mls_group)?;
-            Ok::<_, EngineError>(mls_group)
-        };
+        Ok(FoundingCapabilitySetup {
+            required_caps,
+            mandatory_components,
+            required_role_caps,
+            parsed_kps,
+            sibling_candidates,
+            founding_roster_update,
+            creator_pubkey,
+            admin_set_for_coupling,
+            group_config,
+            ordinary_member_count,
+        })
+    }
 
+    /// Decision 9 Option A: check whether every legacy invitee omitted from a
+    /// smaller founding Commit (`req` containing only `founding_members` +
+    /// creator) satisfies every capability, mandatory component, and required
+    /// role the smaller founded group takes on (e.g. `0x800d` `account-devices.v1`).
+    /// Returns [`EngineError::MissingRequiredCapabilities`] at create time if
+    /// any legacy invitee lacks a requirement, before any group or plan exists.
+    pub fn validate_legacy_invitees_for_founded_group(
+        &self,
+        full_req: &CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+        optional_app_components: &[cgka_traits::app_components::AppComponentData],
+        founding_members: &[KeyPackage],
+        legacy_members: &[KeyPackage],
+    ) -> Result<(), EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        crate::identity::validate_credential_identity(self.identity.self_id().as_slice())?;
+        let creator_pubkey =
+            crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
+        let mut all_account_keys = BTreeSet::new();
+        all_account_keys.insert(creator_pubkey);
+
+        let mut founding_req = full_req.clone();
+        founding_req.members = founding_members.to_vec();
+        let mut capable_accounts = BTreeSet::new();
+        capable_accounts.insert(creator_pubkey);
+        for kp in founding_members {
+            let parsed = self.parse_key_package(kp)?;
+            let member_id = member_id_of_key_package(&parsed)?;
+            let pk = crate::app_components::admin_pubkey_from_member_id(&member_id)?;
+            capable_accounts.insert(pk);
+            all_account_keys.insert(pk);
+        }
+        founding_req.initial_admins.retain(|admin| {
+            crate::identity::validate_credential_identity(admin.as_slice()).is_ok()
+                && crate::app_components::admin_pubkey_from_member_id(admin)
+                    .is_ok_and(|pk| capable_accounts.contains(&pk))
+        });
+        let setup = self.build_founding_capability_setup(
+            &founding_req,
+            ciphersuite,
+            optional_app_components,
+            Vec::new(),
+            None,
+        )?;
+        for kp in legacy_members {
+            let parsed = self.parse_key_package(kp)?;
+            if parsed.ciphersuite() != ciphersuite {
+                return Err(EngineError::UnsupportedCiphersuite {
+                    got: u16::from(parsed.ciphersuite()),
+                    required: u16::from(ciphersuite),
+                });
+            }
+            if kp.protocol_profile != self.new_protocol_profile {
+                return Err(EngineError::InvalidAccountIdentityProof(format!(
+                    "cannot create a {:?} group from a {:?} KeyPackage",
+                    self.new_protocol_profile, kp.protocol_profile
+                )));
+            }
+            let had = capabilities_of_key_package(&parsed);
+            if !setup.required_caps.missing_from(&had).is_empty() {
+                return Err(EngineError::MissingRequiredCapabilities {
+                    required: Box::new(setup.required_caps),
+                    had: Box::new(had),
+                });
+            }
+            if !setup.required_role_caps.missing_from(&had).is_empty() {
+                return Err(EngineError::MissingRequiredCapabilities {
+                    required: Box::new(setup.required_role_caps),
+                    had: Box::new(had),
+                });
+            }
+            if !setup
+                .mandatory_components
+                .missing_from(&had.app_components)
+                .is_empty()
+            {
+                return Err(EngineError::MissingRequiredCapabilities {
+                    required: Box::new(GroupCapabilities {
+                        app_components: setup.mandatory_components,
+                        ..GroupCapabilities::default()
+                    }),
+                    had: Box::new(had),
+                });
+            }
+            let member_id = member_id_of_key_package(&parsed)?;
+            let pk = crate::app_components::admin_pubkey_from_member_id(&member_id)?;
+            all_account_keys.insert(pk);
+        }
+        let mut all_admins = Vec::new();
+        for extra in &full_req.initial_admins {
+            crate::identity::validate_credential_identity(extra.as_slice())?;
+            all_admins.push(crate::app_components::admin_pubkey_from_member_id(extra)?);
+        }
+        crate::app_components::reject_admins_without_member_accounts(
+            &all_admins,
+            &all_account_keys,
+            &GroupId::new(vec![0u8; 16]),
+        )?;
+        Ok(())
+    }
+
+    fn create_initial_mls_group(
+        &self,
+        storage: &S,
+        setup: &FoundingCapabilitySetup,
+        ciphersuite: Ciphersuite,
+        chosen: Option<&ChosenGroup>,
+    ) -> Result<MlsGroup, EngineError> {
+        let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+        let signer = self.signer_for_ciphersuite(ciphersuite)?;
+        let credential_with_key = self.credential_with_key_for_ciphersuite(ciphersuite)?;
+        let mls_group = match chosen {
+            Some(ChosenGroup { group_id, .. }) => MlsGroup::new_with_group_id(
+                &provider,
+                &signer,
+                &setup.group_config,
+                openmls::group::GroupId::from_slice(group_id.as_slice()),
+                credential_with_key,
+            ),
+            None => MlsGroup::new(&provider, &signer, &setup.group_config, credential_with_key),
+        }
+        .map_err(|e| EngineError::Backend(format!("group new: {e:?}")))?;
+        crate::app_components::validate_current_profile_group_invariants(&mls_group)?;
+        Ok(mls_group)
+    }
+
+    /// Implementation of `CgkaEngine::create_group`, optionally under a group
+    /// id the host chose and an explicit MLS ciphersuite.
+    pub(crate) fn do_create_group(
+        &mut self,
+        req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen: Option<ChosenGroup>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        if self.new_protocol_profile == ProtocolProfile::Legacy {
+            self.epoch_manager.ensure_pending_space()?;
+        }
+        if let Some(chosen) = &chosen {
+            // A legacy create holds its Welcomes with its pending commit,
+            // which keeps no delivery deadline (D40).
+            if self.new_protocol_profile == ProtocolProfile::Legacy {
+                return Err(EngineError::Other(
+                    "only a current-profile group is created under a chosen id".into(),
+                ));
+            }
+            self.ensure_chosen_group_id_is_free(&chosen.group_id)?;
+        }
+        let mut setup = self.build_founding_capability_setup(
+            &req,
+            ciphersuite,
+            &optional_app_components,
+            siblings,
+            chosen.as_ref(),
+        )?;
+
+        let (mls_group, group_id, split_welcome, new_group_guard, siblings, sibling_plan) =
+            if chosen.is_some() {
+                let mls_group = self.storage.with_transaction(|storage| {
+                    self.create_initial_mls_group(storage, &setup, ciphersuite, chosen.as_ref())
+                })?;
+                self.stage_founding_add(
+                    self.storage.as_ref(),
+                    mls_group,
+                    &mut setup,
+                    ciphersuite,
+                    true,
+                )?
+            } else {
+                self.storage.with_transaction(|storage| {
+                    let mls_group =
+                        self.create_initial_mls_group(storage, &setup, ciphersuite, None)?;
+                    self.stage_founding_add(storage, mls_group, &mut setup, ciphersuite, true)
+                })?
+            };
+
+        self.finish_do_create_group(
+            req,
+            setup,
+            mls_group,
+            group_id,
+            split_welcome,
+            new_group_guard,
+            siblings,
+            sibling_plan,
+            chosen,
+            welcome_check,
+        )
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns all staged founding group artifacts prior to commit or dry measurement rollback"
+    )]
+    fn stage_founding_add(
+        &self,
+        storage: &S,
+        mut mls_group: MlsGroup,
+        setup: &mut FoundingCapabilitySetup,
+        ciphersuite: Ciphersuite,
+        include_ratchet_tree: bool,
+    ) -> Result<
+        (
+            MlsGroup,
+            GroupId,
+            Option<crate::welcome_split::SplitWelcome>,
+            NewGroupCleanupGuard<S>,
+            Vec<cgka_traits::engine::SiblingKeyPackage>,
+            Option<crate::own_account_devices::SiblingWelcomePlan>,
+        ),
+        EngineError,
+    > {
+        let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+        let group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
+        let new_group_guard = NewGroupCleanupGuard::arm(
+            Arc::clone(&self.storage),
+            Arc::clone(&self.wall_clock),
+            group_id.clone(),
+        );
         let mut siblings = Vec::new();
         let mut sibling_plan = None;
-        let stage_founding_add = |storage: &S, mut mls_group: MlsGroup| {
-            let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-            let group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
-            let new_group_guard =
-                NewGroupCleanupGuard::arm(Arc::clone(&self.storage), group_id.clone());
-            for (sibling, parsed) in sibling_candidates {
-                siblings.push(sibling);
-                // These candidates are optional. Reuse authoritative later-Add
-                // admission against the creator-only parent before any Add is
-                // staged, retaining only candidates it can admit together. A stale
-                // package or unavailable device group cannot poison the ordinary
-                // founders or the other eligible siblings.
-                match self.checked_sibling_welcome_plan(&mls_group, &siblings) {
-                    Ok(Ok(plan)) => {
-                        sibling_plan = Some(plan);
-                        parsed_kps.push(parsed);
-                    }
-                    _ => {
-                        siblings.pop();
-                    }
+        for (sibling, parsed) in std::mem::take(&mut setup.sibling_candidates) {
+            siblings.push(sibling);
+            match self.checked_sibling_welcome_plan(&mls_group, &siblings) {
+                Ok(Ok(plan)) => {
+                    sibling_plan = Some(plan);
+                    setup.parsed_kps.push(parsed);
+                }
+                _ => {
+                    siblings.pop();
                 }
             }
+        }
 
-            // Admin-leaf coupling at creation (mdk#737): every admin key MUST
-            // correspond to a member of the initial group (creator + invitees).
-            // `req.initial_admins` is independent of `req.members`, so without this
-            // a group could be created with a phantom/pre-provisioned admin that
-            // becomes active the instant a matching leaf appears — with no
-            // `AdminAdded` commit other members observe, bypassing the audit trail
-            // every commit seam enforces. Runs the SAME coupling validator those
-            // seams use, resolved against the PROJECTED initial member accounts (no
-            // post-merge MlsGroup exists yet). Placed before `add_members` so an
-            // invalid admin set produces no membership/commit side effects.
-            let mut projected_member_accounts = std::collections::BTreeSet::new();
-            projected_member_accounts.insert(creator_pubkey);
-            for parsed in &parsed_kps {
-                let member_id = member_id_of_key_package(parsed)?;
-                projected_member_accounts.insert(
-                    crate::app_components::admin_pubkey_from_member_id(&member_id)?,
-                );
-            }
-            crate::app_components::reject_admins_without_member_accounts(
-                &admin_set_for_coupling,
-                &projected_member_accounts,
-                &group_id,
-            )?;
+        if !include_ratchet_tree
+            && !setup
+                .parsed_kps
+                .iter()
+                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference)
+        {
+            return Err(EngineError::Other(
+                "external ratchet tree founding requires 0xf2e1 support from every added member"
+                    .into(),
+            ));
+        }
 
-            // Stage the Add (unless solo) and split its Welcome per added KeyPackage before merging.
-            let split_welcome: Option<crate::welcome_split::SplitWelcome> = if parsed_kps.is_empty()
-            {
-                None
-            } else {
-                let welcome_out = match founding_roster_update {
-                    // Built from the Add and the roster update only, as a link's
-                    // Commit is, and authorized as every own device-group Commit.
-                    Some(roster_update) => {
-                        let roster_proposal =
-                            Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
-                                DEVICE_ROSTER_COMPONENT_ID,
-                                roster_update.to_vec(),
-                            )));
-                        let (_commit_out, welcome_out) = self
-                            .stage_exact_commit_with_app_data_updates(
-                                &mut mls_group,
-                                &provider,
-                                Vec::new(),
-                                parsed_kps.clone(),
-                                vec![roster_proposal],
-                                "found_device_group",
-                            )?;
-                        let staged = mls_group.pending_commit().ok_or_else(|| {
-                            EngineError::Backend("founding add produced no pending commit".into())
-                        })?;
-                        crate::commit_class::authorize_own_staged_commit(
-                            &mls_group,
-                            &group_id,
-                            self.identity.self_id(),
-                            staged,
-                        )?;
-                        welcome_out.ok_or_else(|| {
-                            EngineError::Backend("founding add produced no Welcome".into())
-                        })?
-                    }
-                    None => {
-                        let signer = self.signer_for_ciphersuite(ciphersuite)?;
-                        let (_commit_out, welcome_out, _group_info) = mls_group
-                            .add_members(&provider, &signer, &parsed_kps)
-                            .map_err(|e| EngineError::Backend(format!("add_members: {e:?}")))?;
-                        welcome_out
-                    }
-                };
-                let own_leaf_index = mls_group.own_leaf_index();
-                let staged = mls_group.pending_commit().ok_or_else(|| {
-                    EngineError::Backend("founding add produced no pending commit".into())
-                })?;
-                crate::app_components::validate_current_profile_invariants_for_staged_commit(
-                    &mls_group,
-                    staged,
-                    own_leaf_index,
-                )?;
-                crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-                    staged,
-                    &mls_group,
-                    self.identity.self_id(),
-                    mls_group.ciphersuite(),
-                )?;
-                Some(crate::welcome_split::SplitWelcome::from_mls_message(
-                    &welcome_out,
-                )?)
-            };
-            Ok::<_, EngineError>((mls_group, group_id, split_welcome, new_group_guard))
-        };
-        let (mut mls_group, group_id, split_welcome, new_group_guard) = if chosen.is_some() {
-            // Reserve a caller-chosen ID before arming cleanup by ID. If
-            // staging fails, another creator cannot claim the rollback gap.
-            let mls_group = self.storage.with_transaction(create_initial)?;
-            stage_founding_add(self.storage.as_ref(), mls_group)
+        let mut projected_member_accounts = std::collections::BTreeSet::new();
+        projected_member_accounts.insert(setup.creator_pubkey);
+        for parsed in &setup.parsed_kps {
+            let member_id = member_id_of_key_package(parsed)?;
+            projected_member_accounts.insert(crate::app_components::admin_pubkey_from_member_id(
+                &member_id,
+            )?);
+        }
+        crate::app_components::reject_admins_without_member_accounts(
+            &setup.admin_set_for_coupling,
+            &projected_member_accounts,
+            &group_id,
+        )?;
+
+        let split_welcome: Option<crate::welcome_split::SplitWelcome> = if setup
+            .parsed_kps
+            .is_empty()
+        {
+            None
         } else {
-            // Initial state and staging for a fresh random ID can share a
-            // commit. The asynchronous Welcome size check stays outside it.
-            self.storage
-                .with_transaction(|storage| stage_founding_add(storage, create_initial(storage)?))
-        }?;
+            let welcome_out = match setup.founding_roster_update.as_deref() {
+                Some(roster_update) => {
+                    let roster_proposal =
+                        Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                            DEVICE_ROSTER_COMPONENT_ID,
+                            roster_update.to_vec(),
+                        )));
+                    let (_commit_out, welcome_out) = self
+                        .stage_exact_commit_with_app_data_updates_with_ratchet_tree(
+                            &mut mls_group,
+                            &provider,
+                            Vec::new(),
+                            setup.parsed_kps.clone(),
+                            vec![roster_proposal],
+                            "found_device_group",
+                            include_ratchet_tree,
+                        )?;
+                    let staged = mls_group.pending_commit().ok_or_else(|| {
+                        EngineError::Backend("founding add produced no pending commit".into())
+                    })?;
+                    crate::commit_class::authorize_own_staged_commit(
+                        &mls_group,
+                        &group_id,
+                        self.identity.self_id(),
+                        staged,
+                    )?;
+                    welcome_out.ok_or_else(|| {
+                        EngineError::Backend("founding add produced no Welcome".into())
+                    })?
+                }
+                None if include_ratchet_tree => {
+                    let signer = self.signer_for_ciphersuite(ciphersuite)?;
+                    let (_commit_out, welcome_out, _group_info) = mls_group
+                        .add_members(&provider, &signer, &setup.parsed_kps)
+                        .map_err(|e| EngineError::Backend(format!("add_members: {e:?}")))?;
+                    welcome_out
+                }
+                None => {
+                    let signer = self.signer_for_ciphersuite(ciphersuite)?;
+                    let mls_store =
+                        <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::storage(
+                            &provider,
+                        );
+                    let mls_crypto =
+                        <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
+                            &provider,
+                        );
+                    let (_commit_out, welcome_opt, _group_info) = mls_group
+                        .commit_builder()
+                        .propose_adds(setup.parsed_kps.clone())
+                        .load_psks(mls_store)
+                        .map_err(|e| {
+                            EngineError::Backend(format!("founding add_members load_psks: {e:?}"))
+                        })?
+                        .use_ratchet_tree_extension(false)
+                        .build(mls_crypto, &signer, |_| true)
+                        .map_err(|e| {
+                            EngineError::Backend(format!("founding add_members build: {e:?}"))
+                        })?
+                        .stage_commit(&provider)
+                        .map_err(|e| {
+                            EngineError::Backend(format!("founding add_members stage: {e:?}"))
+                        })?
+                        .into_messages();
+                    welcome_opt.ok_or_else(|| {
+                        EngineError::Backend("founding add_members produced no Welcome".into())
+                    })?
+                }
+            };
+            let own_leaf_index = mls_group.own_leaf_index();
+            let staged = mls_group.pending_commit().ok_or_else(|| {
+                EngineError::Backend("founding add produced no pending commit".into())
+            })?;
+            crate::app_components::validate_current_profile_invariants_for_staged_commit(
+                &mls_group,
+                staged,
+                own_leaf_index,
+            )?;
+            crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
+                staged,
+                &mls_group,
+                self.identity.self_id(),
+                mls_group.ciphersuite(),
+            )?;
+            Some(crate::welcome_split::SplitWelcome::from_mls_message(
+                &welcome_out,
+            )?)
+        };
+        Ok((
+            mls_group,
+            group_id,
+            split_welcome,
+            new_group_guard,
+            siblings,
+            sibling_plan,
+        ))
+    }
 
-        // 4. Build the Marmot-side group record with the PROJECTED
-        //    post-merge member set.
-        //
-        //    The MLS group is still at epoch 0 pre-merge, but the `members`
-        //    field surfaced via the `CgkaEngine::members` API needs to
-        //    reflect "who the user thinks is in the group" — which includes
-        //    invitees they just added. On `publish_failed` we re-derive from
-        //    the (still-unmerged) MLS state, which naturally rolls the
-        //    projection back.
-        let projected_members = projected_members_with_pending(&mls_group, &parsed_kps)?;
-        let group_record = Group {
+    fn build_founding_group_record(
+        &self,
+        req: &CreateGroupRequest,
+        setup: &FoundingCapabilitySetup,
+        mls_group: &MlsGroup,
+        group_id: &GroupId,
+    ) -> Result<Group, EngineError> {
+        let projected_members = projected_members_with_pending(mls_group, &setup.parsed_kps)?;
+        Ok(Group {
             id: group_id.clone(),
             name: req.name.clone(),
             description: req.description.clone(),
             epoch: EpochId(mls_group.epoch().as_u64()),
             members: projected_members,
-            required_capabilities: required_caps,
+            required_capabilities: setup.required_caps.clone(),
             protocol_profile: self.new_protocol_profile,
             removed: false,
             unrecoverable: false,
@@ -929,32 +1206,29 @@ impl<S: StorageProvider> Engine<S> {
             join_epoch: EpochId(mls_group.epoch().as_u64()),
             local_copy_install_epoch: EpochId(mls_group.epoch().as_u64()),
             self_removed_sibling_slots: Default::default(),
-            // A copy this device created was never installed by a Welcome.
             local_copy_welcome_created_at: None,
             device_roster_departures: Vec::new(),
             leaf_incarnations: crate::reinit::init_group_leaf_incarnations(
-                &mls_group,
+                mls_group,
                 EpochId(mls_group.epoch().as_u64()),
             ),
             reinit_offers: Vec::new(),
             reinitialized: None,
             reinit_origin: None,
-        };
+        })
+    }
 
-        // 5. Address one unsealed Welcome to each invitee, before the group
-        //    record or any Welcome is written. The session seals them.
-        //
-        // Note: we intentionally do NOT emit the commit. The creator is the
-        // only party who'd care about the "commit that creates the group at
-        // epoch 1," and once they confirm publish they'll merge it locally.
-        // Every other member lands in the group via `welcomes`, which carry
-        // the post-commit state directly. Dropping the commit avoids a
-        // welcome-before-commit `AlreadyAtEpoch` bounce.
-        let welcome_relays = welcome_relays_for_group(&mls_group)?;
-
-        let mut welcomes = Vec::with_capacity(parsed_kps.len());
-        if let Some(split_welcome) = &split_welcome {
-            for (source_kp, parsed_kp) in req.members.iter().zip(parsed_kps.iter()) {
+    fn build_founding_welcomes(
+        mls_group: &MlsGroup,
+        group_id: &GroupId,
+        parsed_kps: &[openmls::prelude::KeyPackage],
+        ordinary_members: &[KeyPackage],
+        split_welcome: Option<&crate::welcome_split::SplitWelcome>,
+    ) -> Result<Vec<OutboundWelcome>, EngineError> {
+        let welcome_relays = welcome_relays_for_group(mls_group)?;
+        let mut welcomes = Vec::with_capacity(ordinary_members.len());
+        if let Some(split_welcome) = split_welcome {
+            for (source_kp, parsed_kp) in ordinary_members.iter().zip(parsed_kps.iter()) {
                 let key_package_ref = crate::key_package::key_package_ref(parsed_kp)?;
                 welcomes.push(OutboundWelcome {
                     local_id: crate::message_processor::welcome_local_id(
@@ -974,9 +1248,251 @@ impl<S: StorageProvider> Engine<S> {
                 });
             }
         }
-        // A founder's Welcome that fits none of the relays its publish would
-        // reach refuses the creation here, before its canonical write; the
-        // cleanup guard removes the MLS group (mdk#2334).
+        Ok(welcomes)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "commits all prepared founding group state, Welcomes, custody rows, and sibling plan atomically"
+    )]
+    fn persist_and_commit_current_founding_create(
+        &mut self,
+        mut mls_group: MlsGroup,
+        group_id: GroupId,
+        group_record: Group,
+        parsed_kps: Vec<openmls::prelude::KeyPackage>,
+        ordinary_member_count: usize,
+        req_members: &[KeyPackage],
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        sibling_plan: Option<crate::own_account_devices::SiblingWelcomePlan>,
+        split_welcome: Option<&crate::welcome_split::SplitWelcome>,
+        welcomes: Vec<OutboundWelcome>,
+        founding_generation: [u8; 32],
+        chosen: Option<&ChosenGroup>,
+        ratchet_tree_pending: Option<PendingRatchetTreeRef>,
+        custody_records: &[RatchetTreeInviteCustodyRecord],
+        ratchet_tree_reference_for_siblings: Option<RatchetTreeReference>,
+        enrolled_at: Timestamp,
+        available_until_for_siblings: Option<u64>,
+        mut new_group_guard: NewGroupCleanupGuard<S>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        let sibling_welcomes = match (&sibling_plan, split_welcome) {
+            (Some(plan), Some(split)) => {
+                crate::own_account_devices::build_sibling_welcomes_with_ref(
+                    plan,
+                    &siblings,
+                    &parsed_kps[ordinary_member_count..],
+                    split,
+                    &MessageId::new(group_id.as_slice().to_vec()),
+                    ratchet_tree_reference_for_siblings,
+                )?
+            }
+            _ => Vec::new(),
+        };
+        let unique_local_ids = welcomes
+            .iter()
+            .map(|welcome| welcome.local_id.as_slice().to_vec())
+            .collect::<BTreeSet<_>>();
+        if welcomes.len() != ordinary_member_count
+            || unique_local_ids.len() != ordinary_member_count
+            || sibling_welcomes.len() != siblings.len()
+        {
+            return Err(EngineError::Backend(
+                "founding creation did not produce one distinct Welcome per invitee".into(),
+            ));
+        }
+
+        let canonical_epoch =
+            self.storage
+                .with_transaction(|storage| -> Result<EpochId, EngineError> {
+                    if mls_group.pending_commit().is_some() {
+                        storage.put_group_keeping_roster(&group_record)?;
+                        {
+                            let staged = mls_group.pending_commit().ok_or_else(|| {
+                                EngineError::Backend("founding add lost its pending commit".into())
+                            })?;
+                            crate::capability_manager::check_added_leaf_profiles(
+                                storage, &group_id, staged,
+                            )?;
+                        }
+                        let tx_provider =
+                            EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+                        mls_group
+                            .merge_pending_commit(&tx_provider)
+                            .map_err(|error| {
+                                EngineError::Backend(format!("merge founding add: {error:?}"))
+                            })?;
+                        crate::app_components::validate_current_profile_group_invariants(
+                            &mls_group,
+                        )?;
+                    }
+
+                    let canonical_epoch = EpochId(mls_group.epoch().as_u64());
+                    let mut canonical_record = group_record.clone();
+                    canonical_record.epoch = canonical_epoch;
+                    canonical_record.members = marmot_members(&mls_group);
+                    canonical_record.leaf_incarnations =
+                        crate::reinit::init_group_leaf_incarnations(&mls_group, canonical_epoch);
+                    storage
+                        .put_group_with_roster(&canonical_record, &committed_members(&mls_group))?;
+                    storage.put_invitation_admission(
+                        &group_id,
+                        Some(&cgka_traits::group::InvitationAdmission {
+                            generation: founding_generation,
+                            created_locally: true,
+                            via_welcome: None,
+                        }),
+                    )?;
+                    persist_new_group_maintenance(storage, &group_id, enrolled_at, None, None)?;
+                    crate::roster_tag_keys::record_roster_tag_keys(
+                        storage,
+                        &group_id,
+                        &mls_group,
+                        enrolled_at,
+                    )?;
+
+                    for ((welcome, parsed_kp), source_kp) in
+                        welcomes.iter().zip(&parsed_kps).zip(req_members)
+                    {
+                        let payload = StoredMessagePayload::UnsealedWelcome {
+                            welcome: welcome.clone(),
+                            origin: UnsealedWelcomeOrigin::Founding,
+                            key_package_ref: Some(
+                                crate::key_package::key_package_ref(parsed_kp)?
+                                    .as_slice()
+                                    .to_vec(),
+                            ),
+                            deliver_until: Some(
+                                chosen
+                                    .as_ref()
+                                    .and_then(|chosen| chosen.welcome_deliver_until)
+                                    .unwrap_or_else(|| {
+                                        crate::welcome_deadline::welcome_deliver_until(
+                                            enrolled_at,
+                                            parsed_kp.life_time().not_after(),
+                                        )
+                                    }),
+                            ),
+                            key_package_event_id: source_kp
+                                .source
+                                .as_ref()
+                                .map(|source| source.event_id.clone()),
+                            expiry: None,
+                            ratchet_tree_pending,
+                        }
+                        .encode()
+                        .map_err(|error| {
+                            EngineError::Serialize(format!("encode founding Welcome: {error:?}"))
+                        })?;
+                        storage.put_message(&MessageRecord {
+                            id: welcome.local_id.clone(),
+                            group_id: group_id.clone(),
+                            epoch: canonical_epoch,
+                            state: MessageState::Sent,
+                            payload,
+                            deferred_peel: None,
+                        })?;
+                    }
+                    for welcome in &sibling_welcomes {
+                        let payload = StoredMessagePayload::outbound_sibling_welcome(
+                            welcome.content.clone(),
+                            welcome.key_package_ref.clone(),
+                            welcome.deliver_until,
+                            None,
+                            cgka_traits::message::SiblingWelcomeOrigin::CanonicalFounding,
+                        )
+                        .encode()
+                        .map_err(|error| {
+                            EngineError::Serialize(format!(
+                                "encode founding sibling Welcome: {error:?}"
+                            ))
+                        })?;
+                        storage.put_message(&MessageRecord {
+                            id: welcome.id.clone(),
+                            group_id: group_id.clone(),
+                            epoch: canonical_epoch,
+                            state: MessageState::Sent,
+                            payload,
+                            deferred_peel: None,
+                        })?;
+                    }
+                    storage.put_ratchet_tree_invite_custody(custody_records)?;
+                    if !sibling_welcomes.is_empty()
+                        && let (Some(pending), Some(until)) =
+                            (&ratchet_tree_pending, available_until_for_siblings)
+                    {
+                        storage.release_ratchet_tree_blob(
+                            &pending.blob_sha256,
+                            enrolled_at.0,
+                            until,
+                        )?;
+                    }
+                    crate::capability_manager::check_key_package_profiles(
+                        storage,
+                        &group_id,
+                        &parsed_kps,
+                    )?;
+                    crate::capability_manager::check_own_leaf(
+                        &mls_group,
+                        self.identity.self_id(),
+                        mls_group.ciphersuite(),
+                    )?;
+                    self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
+                    Ok(canonical_epoch)
+                })?;
+
+        new_group_guard.disarm();
+
+        if let Ok(transport_group_id) =
+            crate::app_components::transport_group_id_of_group(&mls_group)
+        {
+            self.index_transport_group_route(transport_group_id, &group_id, canonical_epoch);
+        }
+        self.epoch_manager
+            .set_stable(group_id.clone(), canonical_epoch);
+        self.audit_group(
+            &group_id,
+            crate::audit_helpers::epoch_state_changed_event(
+                None,
+                "stable",
+                canonical_epoch,
+                "founding_create",
+                None,
+                None,
+            ),
+        );
+        self.events_buf
+            .push_back(cgka_traits::engine::GroupEvent::GroupCreated {
+                group_id: group_id.clone(),
+            });
+        Ok((group_id, SendResult::FoundingGroupCreated { welcomes }))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finalizes founding group creation across both legacy and current protocol profiles"
+    )]
+    fn finish_do_create_group(
+        &mut self,
+        req: CreateGroupRequest,
+        setup: FoundingCapabilitySetup,
+        mls_group: MlsGroup,
+        group_id: GroupId,
+        split_welcome: Option<crate::welcome_split::SplitWelcome>,
+        mut new_group_guard: NewGroupCleanupGuard<S>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        mut sibling_plan: Option<crate::own_account_devices::SiblingWelcomePlan>,
+        chosen: Option<ChosenGroup>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        let group_record = self.build_founding_group_record(&req, &setup, &mls_group, &group_id)?;
+        let welcomes = Self::build_founding_welcomes(
+            &mls_group,
+            &group_id,
+            &setup.parsed_kps,
+            &req.members,
+            split_welcome.as_ref(),
+        )?;
         if let Some(check) = welcome_check
             && let Some(size_class) = check.oversized_welcome(&welcomes)
         {
@@ -986,8 +1502,6 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        // Capture the authenticated founding result, not a later epoch. A
-        // founding Add's Welcome names the staged post-Add context.
         let founding_generation = match mls_group.pending_commit() {
             Some(staged) => crate::invitation_admission::invitation_generation(
                 self.identity.self_id(),
@@ -998,220 +1512,35 @@ impl<S: StorageProvider> Engine<S> {
         if let Some(plan) = sibling_plan.as_mut() {
             plan.invitation_generation = Some(founding_generation);
         }
-        let sibling_welcomes = match (&sibling_plan, &split_welcome) {
-            (Some(plan), Some(split)) => crate::own_account_devices::build_sibling_welcomes(
-                plan,
-                &siblings,
-                &parsed_kps[ordinary_member_count..],
-                split,
-                &MessageId::new(group_id.as_slice().to_vec()),
-            )?,
-            _ => Vec::new(),
-        };
 
         if self.new_protocol_profile == ProtocolProfile::Current {
             let enrolled_at = self.wall_clock.now();
-            let unique_local_ids = welcomes
-                .iter()
-                .map(|welcome| welcome.local_id.as_slice().to_vec())
-                .collect::<BTreeSet<_>>();
-            if welcomes.len() != ordinary_member_count
-                || unique_local_ids.len() != ordinary_member_count
-                || sibling_welcomes.len() != siblings.len()
-            {
-                return Err(EngineError::Backend(
-                    "founding creation did not produce one distinct Welcome per invitee".into(),
-                ));
-            }
-            // Founding creation has an empty group-message publication
-            // obligation. Atomically make the optional Add canonical together
-            // with the Marmot projection and durable Welcome artifacts before
-            // any caller can attempt transport delivery.
-            let canonical_epoch =
-                self.storage
-                    .with_transaction(|storage| -> Result<EpochId, EngineError> {
-                        if mls_group.pending_commit().is_some() {
-                            // The added-leaf check reads the persisted
-                            // group's protocol profile. Seed the projected
-                            // record inside this same transaction before
-                            // inspecting the staged Add; it is overwritten
-                            // with the canonical epoch and roster after the
-                            // merge below.
-                            storage.put_group_keeping_roster(&group_record)?;
-                            {
-                                let staged = mls_group.pending_commit().ok_or_else(|| {
-                                    EngineError::Backend(
-                                        "founding add lost its pending commit".into(),
-                                    )
-                                })?;
-                                crate::capability_manager::check_added_leaf_profiles(
-                                    storage, &group_id, staged,
-                                )?;
-                            }
-                            let tx_provider = EngineOpenMlsProvider::<S>::new(
-                                &self.crypto,
-                                storage.mls_storage(),
-                            );
-                            mls_group
-                                .merge_pending_commit(&tx_provider)
-                                .map_err(|error| {
-                                    EngineError::Backend(format!("merge founding add: {error:?}"))
-                                })?;
-                            crate::app_components::validate_current_profile_group_invariants(
-                                &mls_group,
-                            )?;
-                        }
-
-                        let canonical_epoch = EpochId(mls_group.epoch().as_u64());
-                        let mut canonical_record = group_record.clone();
-                        canonical_record.epoch = canonical_epoch;
-                        canonical_record.members = marmot_members(&mls_group);
-                        canonical_record.leaf_incarnations =
-                            crate::reinit::init_group_leaf_incarnations(
-                                &mls_group,
-                                canonical_epoch,
-                            );
-                        storage.put_group_with_roster(
-                            &canonical_record,
-                            &committed_members(&mls_group),
-                        )?;
-                        storage.put_invitation_admission(
-                            &group_id,
-                            Some(&cgka_traits::group::InvitationAdmission {
-                                generation: founding_generation,
-                                created_locally: true,
-                                via_welcome: None,
-                            }),
-                        )?;
-                        persist_new_group_maintenance(storage, &group_id, enrolled_at, None, None)?;
-                        crate::roster_tag_keys::record_roster_tag_keys(
-                            storage,
-                            &group_id,
-                            &mls_group,
-                            enrolled_at,
-                        )?;
-
-                        for ((welcome, parsed_kp), source_kp) in
-                            welcomes.iter().zip(&parsed_kps).zip(&req.members)
-                        {
-                            let payload = StoredMessagePayload::UnsealedWelcome {
-                                welcome: welcome.clone(),
-                                origin: UnsealedWelcomeOrigin::Founding,
-                                key_package_ref: Some(
-                                    crate::key_package::key_package_ref(parsed_kp)?
-                                        .as_slice()
-                                        .to_vec(),
-                                ),
-                                deliver_until: Some(chosen.as_ref().map_or_else(
-                                    || {
-                                        crate::welcome_deadline::welcome_deliver_until(
-                                            enrolled_at,
-                                            parsed_kp.life_time().not_after(),
-                                        )
-                                    },
-                                    |chosen| chosen.welcome_deliver_until,
-                                )),
-                                key_package_event_id: source_kp
-                                    .source
-                                    .as_ref()
-                                    .map(|source| source.event_id.clone()),
-                                expiry: None,
-                            }
-                            .encode()
-                            .map_err(|error| {
-                                EngineError::Serialize(format!(
-                                    "encode founding Welcome: {error:?}"
-                                ))
-                            })?;
-                            storage.put_message(&MessageRecord {
-                                id: welcome.local_id.clone(),
-                                group_id: group_id.clone(),
-                                epoch: canonical_epoch,
-                                state: MessageState::Sent,
-                                payload,
-                                deferred_peel: None,
-                            })?;
-                        }
-                        for welcome in &sibling_welcomes {
-                            let payload = StoredMessagePayload::outbound_sibling_welcome(
-                                welcome.content.clone(),
-                                welcome.key_package_ref.clone(),
-                                welcome.deliver_until,
-                                None,
-                                cgka_traits::message::SiblingWelcomeOrigin::CanonicalFounding,
-                            )
-                            .encode()
-                            .map_err(|error| {
-                                EngineError::Serialize(format!(
-                                    "encode founding sibling Welcome: {error:?}"
-                                ))
-                            })?;
-                            storage.put_message(&MessageRecord {
-                                id: welcome.id.clone(),
-                                group_id: group_id.clone(),
-                                epoch: canonical_epoch,
-                                state: MessageState::Sent,
-                                payload,
-                                deferred_peel: None,
-                            })?;
-                        }
-                        crate::capability_manager::check_key_package_profiles(
-                            storage,
-                            &group_id,
-                            &parsed_kps,
-                        )?;
-                        crate::capability_manager::check_own_leaf(
-                            &mls_group,
-                            self.identity.self_id(),
-                            mls_group.ciphersuite(),
-                        )?;
-                        // Retain the canonical founding epoch anchor inside the
-                        // creation transaction (matching `do_join_welcome`) so a
-                        // healthy founding group never starts without its base
-                        // anchor.
-                        self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
-                        Ok(canonical_epoch)
-                    })?;
-
-            // The durable creation transaction is complete. From here on,
-            // failure must not delete or roll back the canonical group.
-            new_group_guard.disarm();
-
-            if let Ok(transport_group_id) =
-                crate::app_components::transport_group_id_of_group(&mls_group)
-            {
-                self.index_transport_group_route(transport_group_id, &group_id, canonical_epoch);
-            }
-            self.epoch_manager
-                .set_stable(group_id.clone(), canonical_epoch);
-            self.audit_group(
-                &group_id,
-                crate::audit_helpers::epoch_state_changed_event(
-                    None,
-                    "stable",
-                    canonical_epoch,
-                    "founding_create",
-                    None,
-                    None,
-                ),
+            return self.persist_and_commit_current_founding_create(
+                mls_group,
+                group_id,
+                group_record,
+                setup.parsed_kps,
+                setup.ordinary_member_count,
+                &req.members,
+                siblings,
+                sibling_plan,
+                split_welcome.as_ref(),
+                welcomes,
+                founding_generation,
+                chosen.as_ref(),
+                None,
+                &[],
+                None,
+                enrolled_at,
+                None,
+                new_group_guard,
             );
-            self.events_buf
-                .push_back(cgka_traits::engine::GroupEvent::GroupCreated {
-                    group_id: group_id.clone(),
-                });
-            return Ok((group_id, SendResult::FoundingGroupCreated { welcomes }));
         }
 
-        // 7. Legacy profile: validate checks and pending-publish transition
-        //    before committing founding rows, then enter PendingPublish — the
-        //    caller must confirm_published once the transport hands off every
-        //    welcome. The visible epoch becomes the projected post-merge epoch.
-        //    For multi-member create that's epoch 1 (the staged commit's
-        //    target); for solo create it stays 0 (no commit was staged). Tagged
-        //    `PendingKind::CreateGroup` so confirm emits `GroupCreated`.
+        // Legacy profile path.
         crate::capability_manager::check_key_packages_carry_profile(
             group_record.protocol_profile,
-            &parsed_kps,
+            &setup.parsed_kps,
         )?;
         crate::capability_manager::check_own_leaf(
             &mls_group,
@@ -1219,7 +1548,6 @@ impl<S: StorageProvider> Engine<S> {
             mls_group.ciphersuite(),
         )?;
         let projected_epoch = if split_welcome.is_some() {
-            // Multi-member: the pending commit advances to epoch 1.
             EpochId(1)
         } else {
             EpochId(0)
@@ -1232,11 +1560,7 @@ impl<S: StorageProvider> Engine<S> {
             crate::epoch_manager::PendingKind::CreateGroup,
             self.current_audit_context.clone(),
         )?;
-        // The route may replace an existing group's mapping. Keep it
-        // with every founding artifact so any later Welcome error restores
-        // the previous owner. Hot indexes wait until the pending handoff.
         self.storage.with_transaction(|storage| {
-            // Message/group foreign keys require this row first.
             storage.put_group_with_roster(&group_record, &committed_members(&mls_group))?;
             if let Ok(transport_group_id) =
                 crate::app_components::transport_group_id_of_group(&mls_group)
@@ -1256,6 +1580,7 @@ impl<S: StorageProvider> Engine<S> {
                         deliver_until: None,
                         key_package_event_id: None,
                         expiry: None,
+                        ratchet_tree_pending: None,
                     },
                     &group_id,
                     EpochId(0),
@@ -1280,8 +1605,6 @@ impl<S: StorageProvider> Engine<S> {
             ),
         );
 
-        // Every fallible staging step finished. Only now expose the durable
-        // route and outbound ids to this engine's in-memory resolver/dedup.
         if let Ok(transport_group_id) =
             crate::app_components::transport_group_id_of_group(&mls_group)
         {
@@ -1289,8 +1612,6 @@ impl<S: StorageProvider> Engine<S> {
                 .insert(transport_group_id, group_id.clone());
         }
 
-        // The caller now owns the legacy creation through its pending ref;
-        // normal confirmation or publish failure owns the staged MLS state.
         new_group_guard.disarm();
 
         Ok((
@@ -1300,6 +1621,384 @@ impl<S: StorageProvider> Engine<S> {
                 pending: pending_ref,
             },
         ))
+    }
+
+    /// Measure the inline founding Welcomes of `req` inside a rolled-back
+    /// transaction (zero durable SQLite or OpenMLS writes), returning the
+    /// built `OutboundWelcome`s and whether every added member (including any
+    /// automatically selected founding siblings) supports `0xF2E1`.
+    pub fn measure_founding_inline_welcomes(
+        &self,
+        req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+    ) -> Result<FoundingInlineMeasurement, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        let mut setup = self.build_founding_capability_setup(
+            &req,
+            ciphersuite,
+            &optional_app_components,
+            siblings,
+            None,
+        )?;
+        let result =
+            self.storage
+                .with_transaction(|storage| -> Result<(), DryFoundingMeasureExit> {
+                    let mls_group = self
+                        .create_initial_mls_group(storage, &setup, ciphersuite, None)
+                        .map_err(DryFoundingMeasureExit::Engine)?;
+                    let (
+                        mut mls_group,
+                        group_id,
+                        split_welcome,
+                        mut new_group_guard,
+                        selected_siblings,
+                        mut sibling_plan,
+                    ) = self
+                        .stage_founding_add(storage, mls_group, &mut setup, ciphersuite, true)
+                        .map_err(DryFoundingMeasureExit::Engine)?;
+                    new_group_guard.disarm();
+                    let welcomes = Self::build_founding_welcomes(
+                        &mls_group,
+                        &group_id,
+                        &setup.parsed_kps,
+                        &req.members,
+                        split_welcome.as_ref(),
+                    )
+                    .map_err(DryFoundingMeasureExit::Engine)?;
+                    let mut max_sibling_welcome_bytes = 0usize;
+                    if let (Some(plan), Some(split)) = (&mut sibling_plan, &split_welcome) {
+                        let founding_generation = match mls_group.pending_commit() {
+                            Some(staged) => crate::invitation_admission::invitation_generation(
+                                self.identity.self_id(),
+                                staged.group_context(),
+                            )
+                            .map_err(DryFoundingMeasureExit::Engine)?,
+                            None => self
+                                .local_invitation_generation(&mls_group)
+                                .map_err(DryFoundingMeasureExit::Engine)?,
+                        };
+                        plan.invitation_generation = Some(founding_generation);
+                        let built_siblings =
+                            crate::own_account_devices::build_sibling_welcomes_with_ref(
+                                plan,
+                                &selected_siblings,
+                                &setup.parsed_kps[setup.ordinary_member_count..],
+                                split,
+                                &MessageId::new(group_id.as_slice().to_vec()),
+                                None,
+                            )
+                            .map_err(DryFoundingMeasureExit::Engine)?;
+                        max_sibling_welcome_bytes = built_siblings
+                            .iter()
+                            .map(|welcome| welcome.content.len())
+                            .max()
+                            .unwrap_or(0);
+                    }
+                    let all_ordinary_support_ratchet_tree_ref = setup.parsed_kps
+                [..setup.ordinary_member_count]
+                .iter()
+                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
+                    let all_added_support_ratchet_tree_ref = setup
+                .parsed_kps
+                .iter()
+                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
+                    let selected_sibling_slots = selected_siblings
+                        .iter()
+                        .map(|sibling| sibling.slot)
+                        .collect();
+                    let provider =
+                        EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+                    let _ = mls_group.delete(provider.storage());
+                    Err(DryFoundingMeasureExit::Measured(
+                        FoundingInlineMeasurement {
+                            welcomes,
+                            all_added_support_ratchet_tree_ref,
+                            all_ordinary_support_ratchet_tree_ref,
+                            selected_sibling_slots,
+                            max_sibling_welcome_bytes,
+                        },
+                    ))
+                });
+        match result {
+            Err(DryFoundingMeasureExit::Measured(measurement)) => Ok(measurement),
+            Err(DryFoundingMeasureExit::Storage(error)) => Err(error.into()),
+            Err(DryFoundingMeasureExit::Engine(error)) => Err(error),
+            Ok(()) => Err(EngineError::Backend(
+                "dry founding measurement exited without measurement".into(),
+            )),
+        }
+    }
+
+    /// Phase 1 of two-phase external-reference founding create (`R5`): stages the
+    /// founding Add with `use_ratchet_tree_extension(false)` per Commit and
+    /// persists the encrypted Blossom blob (`PendingUpload`), before any
+    /// canonical `Group` or `UnsealedWelcome` exists.
+    pub fn prepare_founding_create_reference(
+        &self,
+        req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+    ) -> Result<PreparedFoundingCreate<S>, EngineError> {
+        self.prepare_founding_create_reference_with_chosen(
+            req,
+            ciphersuite,
+            optional_app_components,
+            siblings,
+            None,
+        )
+    }
+
+    pub(crate) fn prepare_founding_create_reference_with_chosen(
+        &self,
+        req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen: Option<ChosenGroup>,
+    ) -> Result<PreparedFoundingCreate<S>, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        if self.new_protocol_profile != ProtocolProfile::Current {
+            return Err(EngineError::Other(
+                "external ratchet tree founding requires current protocol profile".into(),
+            ));
+        }
+        if req.members.is_empty() && siblings.is_empty() {
+            return Err(EngineError::Other(
+                "solo founding create produces no Welcome or external ratchet tree".into(),
+            ));
+        }
+        if let Some(chosen) = &chosen {
+            self.ensure_chosen_group_id_is_free(&chosen.group_id)?;
+        }
+        let mut setup = self.build_founding_capability_setup(
+            &req,
+            ciphersuite,
+            &optional_app_components,
+            siblings,
+            chosen.as_ref(),
+        )?;
+        let (
+            mls_group,
+            group_id,
+            split_welcome_opt,
+            new_group_guard,
+            selected_siblings,
+            mut sibling_plan,
+        ) = if chosen.is_some() {
+            let mls_group = self.storage.with_transaction(|storage| {
+                self.create_initial_mls_group(storage, &setup, ciphersuite, chosen.as_ref())
+            })?;
+            self.stage_founding_add(
+                self.storage.as_ref(),
+                mls_group,
+                &mut setup,
+                ciphersuite,
+                false,
+            )?
+        } else {
+            self.storage.with_transaction(|storage| {
+                let mls_group =
+                    self.create_initial_mls_group(storage, &setup, ciphersuite, None)?;
+                self.stage_founding_add(storage, mls_group, &mut setup, ciphersuite, false)
+            })?
+        };
+        let split_welcome = split_welcome_opt.ok_or_else(|| {
+            EngineError::Backend("external founding create produced no Welcome".into())
+        })?;
+        let group_record = self.build_founding_group_record(&req, &setup, &mls_group, &group_id)?;
+        let welcomes = Self::build_founding_welcomes(
+            &mls_group,
+            &group_id,
+            &setup.parsed_kps,
+            &req.members,
+            Some(&split_welcome),
+        )?;
+        let staged = mls_group.pending_commit().ok_or_else(|| {
+            EngineError::Backend("external founding create has no pending commit".into())
+        })?;
+        let founding_generation = crate::invitation_admission::invitation_generation(
+            self.identity.self_id(),
+            staged.group_context(),
+        )?;
+        if let Some(plan) = sibling_plan.as_mut() {
+            plan.invitation_generation = Some(founding_generation);
+        }
+
+        let mut added_leaves = Vec::with_capacity(setup.parsed_kps.len());
+        for (idx, parsed) in setup.parsed_kps.iter().enumerate() {
+            let member_id = member_id_of_key_package(parsed)?;
+            let kp_ref = crate::key_package::key_package_ref(parsed)?;
+            let kp_event_id = req
+                .members
+                .get(idx)
+                .and_then(|src| src.source.as_ref())
+                .map(|src| src.event_id.clone())
+                .unwrap_or_else(|| MessageId::new(kp_ref.as_slice().to_vec()));
+            added_leaves.push(crate::ratchet_tree_custody::StagedAddedLeafInput {
+                invitee_identity: member_id.as_slice().to_vec(),
+                key_package_event_id: kp_event_id,
+                leaf_signature_key: parsed.leaf_node().signature_key().as_slice().to_vec(),
+                is_own_device: idx >= setup.ordinary_member_count,
+            });
+        }
+
+        let now = self.wall_clock.now().0;
+        let (blob, custody_records) =
+            crate::ratchet_tree_custody::build_blob_and_custody_from_staged_commit(
+                &self.crypto,
+                &group_id,
+                EpochId(0),
+                EpochId(1),
+                None,
+                &mls_group,
+                staged,
+                &added_leaves,
+                now,
+            )?;
+        let blob_sha256 = blob.blob_sha256;
+        self.storage.put_outbound_ratchet_tree_blob(&blob)?;
+
+        Ok(PreparedFoundingCreate {
+            mls_group,
+            group_id,
+            group_record,
+            parsed_kps: setup.parsed_kps,
+            ordinary_member_count: setup.ordinary_member_count,
+            req_members: req.members,
+            siblings: selected_siblings,
+            sibling_plan,
+            welcomes,
+            split_welcome,
+            founding_generation,
+            chosen,
+            blob_sha256,
+            custody_records,
+            new_group_guard,
+        })
+    }
+
+    /// Phase 2 of two-phase external-reference founding create (`R5`): checks
+    /// that an uploaded Blossom locator exists, validates final Welcome sizes
+    /// with the `ratchet_tree` tag included (`welcome_check`), atomically writes
+    /// the canonical group, `UnsealedWelcome`s (`ratchet_tree_pending`), and
+    /// `RatchetTreeInviteCustody` records. If refused before disarm, dropping
+    /// `prepared` deletes the OpenMLS state and condemns the Blossom blob.
+    pub(crate) fn do_commit_prepared_founding_create(
+        &mut self,
+        prepared: PreparedFoundingCreate<S>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        let blob = self
+            .storage
+            .get_outbound_ratchet_tree_blob(&prepared.blob_sha256)?
+            .ok_or_else(|| {
+                EngineError::Other("staged external ratchet_tree blob missing before commit".into())
+            })?;
+        if blob.state == OutboundRatchetTreeBlobState::Condemned || blob.locators.is_empty() {
+            return Err(EngineError::Other(
+                "external ratchet_tree blob has no uploaded Blossom locator".into(),
+            ));
+        }
+        let enrolled_at = self.wall_clock.now();
+        let preview_until = enrolled_at
+            .0
+            .saturating_add(self.ratchet_tree_custody_policy.retention_secs);
+        let preview_ref = blob
+            .to_reference(preview_until)
+            .map_err(|error| EngineError::Backend(error.into()))?;
+
+        if let Some(check) = welcome_check {
+            let checked_welcomes: Vec<OutboundWelcome> = prepared
+                .welcomes
+                .iter()
+                .cloned()
+                .map(|mut welcome| {
+                    if let Some(metadata) = welcome.metadata.as_mut() {
+                        metadata.ratchet_tree_reference = Some(preview_ref.clone());
+                    } else {
+                        welcome.metadata = Some(WelcomeMetadata {
+                            relays: Vec::new(),
+                            key_package_event_id: MessageId::new(Vec::new()),
+                            key_package_ref: None,
+                            ratchet_tree_reference: Some(preview_ref.clone()),
+                        });
+                    }
+                    welcome
+                })
+                .collect();
+            if let Some(size_class) = check.oversized_welcome(&checked_welcomes) {
+                return Err(EngineError::EventTooLarge {
+                    artifact: cgka_traits::OversizedArtifact::Welcome,
+                    size_class,
+                });
+            }
+        }
+
+        let sibling_ref = (!prepared.siblings.is_empty()).then_some(preview_ref);
+        let available_until_for_siblings = (!prepared.siblings.is_empty()).then_some(preview_until);
+
+        let PreparedFoundingCreate {
+            mls_group,
+            group_id,
+            group_record,
+            parsed_kps,
+            ordinary_member_count,
+            req_members,
+            siblings,
+            sibling_plan,
+            welcomes,
+            split_welcome,
+            founding_generation,
+            chosen,
+            blob_sha256: _,
+            custody_records,
+            new_group_guard,
+        } = prepared;
+
+        self.persist_and_commit_current_founding_create(
+            mls_group,
+            group_id,
+            group_record,
+            parsed_kps,
+            ordinary_member_count,
+            &req_members,
+            siblings,
+            sibling_plan,
+            Some(&split_welcome),
+            welcomes,
+            founding_generation,
+            chosen.as_ref(),
+            Some(blob.pending_ref()),
+            &custody_records,
+            sibling_ref,
+            enrolled_at,
+            available_until_for_siblings,
+            new_group_guard,
+        )
+    }
+
+    /// Explicitly abort a staged external-reference founding create (`R5`/`R8`),
+    /// condemning any uploaded Blossom blob and cleaning up staged OpenMLS
+    /// state without committing a group.
+    pub fn abort_prepared_founding_create(
+        &self,
+        prepared: PreparedFoundingCreate<S>,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        let now = self.wall_clock.now().0;
+        if let Some(blob) = self
+            .storage
+            .get_outbound_ratchet_tree_blob(&prepared.blob_sha256)?
+            && blob.state != OutboundRatchetTreeBlobState::Condemned
+        {
+            self.storage
+                .condemn_ratchet_tree_blob(&blob.blob_sha256, reason, true, now)?;
+        }
+        drop(prepared);
+        Ok(())
     }
 
     /// Filter stored metadata before reading MLS state for consent tokens.
@@ -3346,6 +4045,7 @@ impl<S: StorageProvider> Engine<S> {
                         } else {
                             mls_group.epoch().as_u64()
                         },
+                        self.wall_clock.now().0,
                     )?;
             }
             crate::capability_manager::check_own_leaf(
@@ -3817,6 +4517,7 @@ pub(crate) fn welcome_metadata_for_key_package(
         key_package_event_id: source.event_id.clone(),
         key_package_ref: None,
         relays: relays.to_vec(),
+        ratchet_tree_reference: None,
     }))
 }
 

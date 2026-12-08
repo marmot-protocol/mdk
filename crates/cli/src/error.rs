@@ -793,6 +793,10 @@ fn app_error_json(err: &AppError) -> Value {
             "code": "no_usable_relay",
             "message": err.to_string(),
         }),
+        AppError::RatchetTreeBlobUploadFailed => json!({
+            "code": "ratchet_tree_blob_upload_failed",
+            "message": err.to_string(),
+        }),
         AppError::MissingDefaultRelays => json!({
             "code": "missing_default_relays",
             "message": err.to_string(),

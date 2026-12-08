@@ -367,6 +367,10 @@ pub enum AppError {
     MediaDownloadFailed(String),
     #[error("blob store request failed: {0}")]
     BlobStore(String),
+    /// Uploading a ratchet tree blob failed across all candidate Blossom endpoints
+    /// before welcome publication could proceed.
+    #[error("ratchet tree blob upload failed")]
+    RatchetTreeBlobUploadFailed,
     /// A Blossom upload exhausted its bounded transfer/response budget before
     /// the caller had a valid media descriptor. No message publication can
     /// begin until this operation succeeds, so connector callers may retry.
@@ -825,6 +829,7 @@ impl AppError {
             Self::MediaUnfetchable(_) => "media_unfetchable",
             Self::MediaDownloadFailed(_) => "media_download_failed",
             Self::BlobStore(_) => "blob_store",
+            Self::RatchetTreeBlobUploadFailed => "ratchet_tree_blob_upload_failed",
             Self::MediaUploadTimedOut => "media_upload_timed_out",
             Self::UnsafeMediaFetch(_) => "unsafe_media_fetch",
             Self::InvalidSticker(_) => "invalid_sticker",
