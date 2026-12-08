@@ -1922,12 +1922,52 @@ impl RelayTelemetryExporter {
     }
 }
 
+#[cfg(feature = "otlp-export")]
+type ExportPerformanceSnapshot = (AppPerformanceSnapshot, crate::app_telemetry::DurationSums);
+
+/// Capture the app/runtime histograms and their precise sums together.
+#[cfg(all(feature = "otlp-export", feature = "app-performance-telemetry"))]
+fn export_performance_snapshot(
+    app_performance: Option<&AppPerformanceTelemetry>,
+) -> Option<ExportPerformanceSnapshot> {
+    app_performance.map(AppPerformanceTelemetry::snapshot_for_export)
+}
+
+/// Without `app-performance-telemetry`, no app or runtime histogram is recorded.
+#[cfg(all(feature = "otlp-export", not(feature = "app-performance-telemetry")))]
+fn export_performance_snapshot(
+    _app_performance: Option<&AppPerformanceTelemetry>,
+) -> Option<ExportPerformanceSnapshot> {
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
+struct ExportStartTimes {
+    default: std::time::SystemTime,
+    // Exact microsecond sums for this export. The OTLP encoder converts these
+    // to fractional milliseconds so a 1.5 ms sample is not reported as 1 ms.
+    precise_sums_us: std::collections::BTreeMap<&'static str, u64>,
+}
+
+#[cfg(any(test, feature = "otlp-export"))]
+impl ExportStartTimes {
+    fn new(started: std::time::SystemTime) -> Self {
+        Self {
+            default: started,
+            precise_sums_us: Default::default(),
+        }
+    }
+}
+
 #[cfg(any(test, feature = "otlp-export"))]
 #[derive(Clone)]
 struct ExportCollectionPeriod {
-    started: std::time::SystemTime,
+    started: ExportStartTimes,
     baseline: RelayTelemetryExportBatch,
     previous: RelayTelemetryExportBatch,
+    baseline_sums_us: crate::app_telemetry::DurationSums,
+    previous_sums_us: crate::app_telemetry::DurationSums,
 }
 
 /// Opt-in exporter that pushes relay telemetry to a first-party OTLP collector.
@@ -2071,11 +2111,11 @@ mod otlp {
     ///
     /// Counters become monotonic cumulative sums, gauges become gauges, and
     /// histograms become cumulative OTLP histograms carrying the same bucket
-    /// edges as the device-local snapshots (cumulative since `start_ns`).
+    /// edges as the device-local snapshots (cumulative since the corresponding collection start).
     pub(super) fn to_request(
         batch: &RelayTelemetryExportBatch,
         resource: &RelayTelemetryResource,
-        start_ns: u64,
+        started: &super::ExportStartTimes,
         now_ns: u64,
     ) -> ExportMetricsServiceRequest {
         let metrics = batch
@@ -2083,6 +2123,7 @@ mod otlp {
             .iter()
             .map(|point| {
                 let attributes = point_attributes(point);
+                let start_ns = unix_nano(started.default);
                 let data = match &point.value {
                     ExportMetricValue::Counter(value) => metric::Data::Sum(Sum {
                         data_points: vec![NumberDataPoint {
@@ -2116,7 +2157,13 @@ mod otlp {
                                 start_time_unix_nano: start_ns,
                                 time_unix_nano: now_ns,
                                 count,
-                                sum: Some(histogram.sum_ms as f64),
+                                sum: if let Some(sum_us) =
+                                    started.precise_sums_us.get(point.name)
+                                {
+                                    Some(*sum_us as f64 / 1_000.0)
+                                } else {
+                                    Some(histogram.sum_ms as f64)
+                                },
                                 bucket_counts,
                                 explicit_bounds: histogram
                                     .bounds_ms
@@ -2163,7 +2210,7 @@ mod otlp {
         metrics_url: &str,
         resource: &RelayTelemetryResource,
         authorization_bearer_token: &str,
-        started_at: SystemTime,
+        started_at: &super::ExportStartTimes,
         permit: &crate::DiagnosticsPermit,
     ) -> Result<(), RelayExportError> {
         push_with_resolver(
@@ -2183,7 +2230,7 @@ mod otlp {
         metrics_url: &str,
         resource: &RelayTelemetryResource,
         authorization_bearer_token: &str,
-        started_at: SystemTime,
+        started_at: &super::ExportStartTimes,
         resolver: F,
         permit: &crate::DiagnosticsPermit,
     ) -> Result<(), RelayExportError>
@@ -2207,12 +2254,7 @@ mod otlp {
                 return Err(RelayExportError::Request);
             }
             let client = pin.build_client().map_err(|_| RelayExportError::Request)?;
-            let request = to_request(
-                batch,
-                resource,
-                unix_nano(started_at),
-                unix_nano(SystemTime::now()),
-            );
+            let request = to_request(batch, resource, started_at, unix_nano(SystemTime::now()));
             let body = request.encode_to_vec();
             let request = client
                 .post(pin.url)
@@ -2279,7 +2321,7 @@ mod otlp {
                     &endpoint,
                     &test_resource(),
                     "bearer-secret",
-                    SystemTime::now(),
+                    &super::super::ExportStartTimes::new(SystemTime::now()),
                     |_, _| async { Ok(vec![addr.ip()]) },
                     &permit,
                 )
@@ -2530,7 +2572,7 @@ mod otlp {
                     );
                 }
                 exporter
-                    .export_once_with_app_performance(None, Some(performance.snapshot()))
+                    .export_once_with_app_performance(None, Some(&performance))
                     .await
                     .unwrap();
                 let request = requests.try_recv().unwrap();
@@ -2638,7 +2680,7 @@ mod otlp {
                     "https://collector.example/metrics",
                     &test_resource(),
                     "token",
-                    SystemTime::now(),
+                    &super::super::ExportStartTimes::new(SystemTime::now()),
                     |_, _| async move {
                         tx.send(()).unwrap();
                         std::future::pending::<std::io::Result<Vec<std::net::IpAddr>>>().await
@@ -2669,7 +2711,7 @@ mod otlp {
                 "https://collector.example/metrics",
                 &test_resource(),
                 "token",
-                SystemTime::now(),
+                &super::super::ExportStartTimes::new(SystemTime::now()),
                 |_, _| -> std::future::Ready<std::io::Result<Vec<std::net::IpAddr>>> {
                     panic!("a stale grant reached DNS")
                 },
@@ -2898,7 +2940,9 @@ mod otlp {
                     os_version: "17.5".to_owned(),
                     device_model_identifier: Some("iPhone15,3".to_owned()),
                 },
-                100,
+                &super::super::ExportStartTimes::new(
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(100),
+                ),
                 200,
             );
             let resource = request.resource_metrics[0].resource.as_ref().unwrap();
@@ -3016,6 +3060,7 @@ mod otlp {
             assert_eq!(point.count, 6);
             assert_eq!(point.sum, Some(123.0));
         }
+
     }
 }
 
@@ -3032,10 +3077,25 @@ impl RelayTelemetryExporter {
     }
 
     /// Build the batch with optional app-performance rollups and push it once.
+    ///
+    /// The recorder is captured here so app/runtime histograms always export
+    /// with their precise microsecond sums.
     pub async fn export_once_with_app_performance(
         &self,
         engine: Option<EngineReorgMetrics>,
-        app_performance: Option<AppPerformanceSnapshot>,
+        app_performance: Option<&AppPerformanceTelemetry>,
+    ) -> Result<usize, RelayExportError> {
+        self.export_once_with_precise_app_performance(
+            engine,
+            export_performance_snapshot(app_performance),
+        )
+        .await
+    }
+
+    async fn export_once_with_precise_app_performance(
+        &self,
+        engine: Option<EngineReorgMetrics>,
+        app_performance: Option<ExportPerformanceSnapshot>,
     ) -> Result<usize, RelayExportError> {
         if !self.permit.valid()
             || self
@@ -3072,9 +3132,10 @@ impl RelayTelemetryExporter {
         let raw_batch = build_export_batch_with_app_performance(
             &rollup,
             &internal_labels,
-            app_performance.as_ref(),
+            app_performance.as_ref().map(|(snapshot, _)| snapshot),
         );
-        let (mut batch, started_at) = self.since_baseline(raw_batch);
+        let sums_us = app_performance.map(|(_, sums)| sums).unwrap_or_default();
+        let (mut batch, started_at) = self.since_baseline(raw_batch, &sums_us);
         if !self.permit.valid() {
             return Err(RelayExportError::Request);
         }
@@ -3106,7 +3167,7 @@ impl RelayTelemetryExporter {
             &endpoint,
             resource,
             authorization_bearer_token,
-            started_at,
+            &started_at,
             &self.permit,
         )
         .await
@@ -3141,7 +3202,7 @@ impl RelayTelemetryExporter {
     async fn export_once_with_retries_and_app_performance(
         &self,
         engine: Option<EngineReorgMetrics>,
-        app_performance: Option<AppPerformanceSnapshot>,
+        app_performance: Option<ExportPerformanceSnapshot>,
     ) -> Result<usize, RelayExportError> {
         let deadline = Instant::now() + self.config.interval;
         let mut last_error = None;
@@ -3153,7 +3214,10 @@ impl RelayTelemetryExporter {
             let remaining = deadline.saturating_duration_since(now);
             match tokio::time::timeout(
                 remaining,
-                self.export_once_with_app_performance(engine.clone(), app_performance.clone()),
+                self.export_once_with_precise_app_performance(
+                    engine.clone(),
+                    app_performance.clone(),
+                ),
             )
             .await
             {
@@ -3214,9 +3278,7 @@ impl RelayTelemetryExporter {
         if self
             .export_once_with_retries_and_app_performance(
                 None,
-                app_performance
-                    .as_ref()
-                    .map(AppPerformanceTelemetry::snapshot),
+                export_performance_snapshot(app_performance.as_ref()),
             )
             .await
             .is_err()
@@ -3243,7 +3305,7 @@ impl RelayTelemetryExporter {
                     if self
                         .export_once_with_retries_and_app_performance(
                             None,
-                            app_performance.as_ref().map(AppPerformanceTelemetry::snapshot),
+                            export_performance_snapshot(app_performance.as_ref()),
                         )
                         .await
                         .is_err()
@@ -3272,37 +3334,46 @@ impl RelayTelemetryExporter {
 mod tests;
 
 impl RelayTelemetryExporter {
-    /// Keep local lifetime measurements intact; each exporter has its own collection epoch.
+    /// Subtract the collection-period baseline. App/runtime histograms carry
+    /// precise microsecond sums (`sums_us`); relay histograms subtract in
+    /// whole milliseconds. A decrease in any counter, bucket, or precise sum
+    /// starts a new collection period.
     #[cfg(any(test, feature = "otlp-export"))]
     fn since_baseline(
         &self,
         current: RelayTelemetryExportBatch,
-    ) -> (RelayTelemetryExportBatch, std::time::SystemTime) {
+        sums_us: &crate::app_telemetry::DurationSums,
+    ) -> (RelayTelemetryExportBatch, ExportStartTimes) {
         let mut state = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
         let reset = state.as_ref().is_some_and(|period| {
             current.points.iter().any(|point| {
-                period
-                    .previous
-                    .points
-                    .iter()
-                    .chain(period.baseline.points.iter())
-                    .find(|old| {
-                        old.name == point.name
-                            && old.relay == point.relay
-                            && old.failure == point.failure
-                    })
-                    .is_some_and(|old| metric_reset(&point.value, &old.value))
+                let sum_reset = matches!(
+                    (sums_us.get(point.name), period.previous_sums_us.get(point.name)),
+                    (Some(sum), Some(previous)) if sum < previous
+                );
+                sum_reset
+                    || period
+                        .previous
+                        .points
+                        .iter()
+                        .find(|old| {
+                            old.name == point.name
+                                && old.relay == point.relay
+                                && old.failure == point.failure
+                        })
+                        .is_some_and(|old| metric_reset(&point.value, &old.value))
             })
         });
         if state.is_none() || reset {
             *state = Some(ExportCollectionPeriod {
-                started: std::time::SystemTime::now(),
+                started: ExportStartTimes::new(std::time::SystemTime::now()),
                 baseline: current.clone(),
                 previous: current.clone(),
+                baseline_sums_us: sums_us.clone(),
+                previous_sums_us: sums_us.clone(),
             });
         }
         let period = state.as_mut().expect("initialized export baseline");
-        let started = period.started;
         for point in &current.points {
             if let Some(old) = period.previous.points.iter_mut().find(|old| {
                 old.name == point.name && old.relay == point.relay && old.failure == point.failure
@@ -3312,15 +3383,21 @@ impl RelayTelemetryExporter {
                 period.previous.points.push(point.clone());
             }
         }
+        for (name, sum) in sums_us {
+            period.previous_sums_us.insert(*name, *sum);
+        }
+        let mut started = period.started.clone();
+        started.precise_sums_us.clear();
         let baseline = &mut period.baseline;
-        let mut output = current.clone();
+        let mut output = current;
         for point in &mut output.points {
-            let index = baseline.points.iter().position(|old| {
+            let existing = baseline.points.iter().position(|old| {
                 old.name == point.name && old.relay == point.relay && old.failure == point.failure
             });
+            let is_new = existing.is_none();
             // Optional sources may already contain pre-consent history when first
             // supplied. Establish their baseline before exporting any cumulative data.
-            let index = index.unwrap_or_else(|| {
+            let index = existing.unwrap_or_else(|| {
                 baseline.points.push(point.clone());
                 baseline.points.len() - 1
             });
@@ -3334,7 +3411,31 @@ impl RelayTelemetryExporter {
                         *count -= base;
                     }
                     value.overflow_count -= base.overflow_count;
-                    value.sum_ms -= base.sum_ms;
+                    let precise = sums_us.get(point.name).copied();
+                    let precise_baseline = period.baseline_sums_us.get(point.name).copied();
+                    if let Some(sum) = precise {
+                        match precise_baseline {
+                            Some(base_sum) => {
+                                // Keep the exact microsecond delta for the OTLP
+                                // encoder so fractional milliseconds survive.
+                                let delta_us = sum.saturating_sub(base_sum);
+                                value.sum_ms = delta_us / 1_000;
+                                started.precise_sums_us.insert(point.name, delta_us);
+                            }
+                            None if is_new => {
+                                // A new precise series starts at zero, so its
+                                // exact current sum becomes the baseline.
+                                value.sum_ms = 0;
+                                period.baseline_sums_us.insert(point.name, sum);
+                                started.precise_sums_us.insert(point.name, 0);
+                            }
+                            None => {
+                                value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                            }
+                        }
+                    } else {
+                        value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                    }
                 }
                 _ => {}
             }
@@ -3385,6 +3486,7 @@ impl RelayTelemetryExporter {
         (output, started)
     }
 }
+
 #[cfg(any(test, feature = "otlp-export"))]
 fn metric_reset(value: &ExportMetricValue, baseline: &ExportMetricValue) -> bool {
     match (value, baseline) {
