@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "comment": "Agent-rule violations that predate the gate, as `rule path` -> count. Only decreases are expected; see scripts/check_agent_rules.py.",
+  "violations": {
+    "binding-readme-contents crates/marmot-c/README.md": 4,
+    "binding-readme-contents crates/marmot-uniffi/README.md": 5,
+    "binding-readme-narration crates/marmot-c/README.md": 1,
+    "binding-readme-narration crates/marmot-uniffi/README.md": 1,
+    "marmot-app-read-classes-doc docs/marmot-architecture/runtime-latency-telemetry.md": 3,
+    "marmot-app-tokio-test-flavor crates/marmot-app/src/client/sync.rs": 2,
+    "marmot-app-tokio-test-flavor crates/marmot-app/src/runtime/local_submissions.rs": 1,
+    "readme-cli-flags crates/agent-connector/src/bin/wn-agent.rs": 7,
+    "readme-cli-flags crates/cli/src/args.rs": 6
+  }
+}

@@ -173,8 +173,12 @@ If a seat fails, rerun it once in a freshly prepared round with the same
 its fallback instead). If it fails again, stop and tell the user; one review
 is not enough.
 
-When both seats are decided, run `cleanup-round.sh` on `REVIEW_DIR`. Keep
-`OUT_DIR` until you have answered the findings.
+When both seats are decided, clean up the round's checkouts and inputs, then keep
+`OUT_DIR` until you have answered the findings:
+
+```sh
+bash /abs/repo/.agents/skills/review-local/scripts/cleanup-round.sh /abs/review-dir
+```
 
 ## Answer the findings
 

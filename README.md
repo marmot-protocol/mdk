@@ -169,6 +169,7 @@ still land on the same epoch and group state. The engine — not relay order or 
 | Agents | [`agent-connector`](crates/agent-connector/README.md) | The `wn-agent` connector daemon and its `doctor` setup check |
 | | [`agent-control`](crates/agent-control/README.md) | Agent control protocol messages and framing |
 | | [`integrations/`](integrations/README.md) | Per-runtime plugins and terminal harnesses |
+| | [`terminal-harness`](integrations/terminal-harness/README.md) | Shared runtime of the terminal-agent harnesses |
 | Verification | [`cgka-conformance-simulator`](crates/cgka-conformance-simulator/README.md) | Multi-client scenarios, vectors, chaos, property tests |
 | | [`convergence-campaign-runner`](crates/convergence-campaign-runner/README.md) | Distributed container/VM campaigns |
 | | [`marmot-fuzz`](fuzz/README.md) | Bounded parser fuzzing harnesses, synthetic corpora, and triage CLI |

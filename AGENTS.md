@@ -172,6 +172,10 @@ no merge queue. The shipping flow is:
   `#![allow(lint, reason = "...")]`. Every workspace member, new crates included, opts in with
   `[lints] workspace = true`. Escapes from `clippy.toml` bans (`clippy::disallowed_methods`/`disallowed_types`) in
   production code only shrink: `just lint-escape-gate` checks both. Call the API the ban names instead of adding one.
+- Turn a correction you would add here as prose into a check where a program can see it: a `clippy.toml` ban, a
+  type or API that makes the mistake impossible, or a rule module in `scripts/agent_rules/` (`check(root)` returning
+  `path:line: message [rule-id]`, with a `test_*.py` beside it). `just agent-rules-gate` runs them;
+  `scripts/agent_rules_baseline.json` holds the violations that predate a rule and only shrinks.
 - Treat workspace and conformance-fixture version bumps as manual release operations. Never change the root workspace
   version, workspace package versions in `Cargo.lock`, or vector `conformance_version` values during feature, fix,
   binding, or review-feedback work unless the user explicitly requests that version bump. The post-release move of

@@ -398,6 +398,12 @@ jobs:
           python3 scripts/check_lint_escapes.py
           python3 -B scripts/test_check_lint_escapes.py
 
+      - name: Agent rules gate
+        run: |
+          python3 -B scripts/check_agent_rules.py
+          python3 -B scripts/test_check_agent_rules.py
+          python3 -B -m unittest discover -s scripts/agent_rules -p 'test_*.py'
+
       - name: Tracing and direct-output source audit
         run: |
           ./scripts/check_tracing_audit.sh
