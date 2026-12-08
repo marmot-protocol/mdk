@@ -1,3 +1,4 @@
 ### Security
 
-- On Unix, the user-directory cache, the legacy projection import, the agent connector's allowlist store, and `wn`'s private data and log directories now create missing directories owner-only (0700) instead of at the process umask, and the agent connector's send-idempotency store no longer follows untrusted symlinks when it creates its directories. The allowlist and `wn` directories no longer exist briefly at the umask mode before being tightened; directories that already exist keep their mode, except the allowlist directory and `wn`'s own layout, which are tightened to 0700 as before.
+- On Unix, the user-directory cache, the legacy projection import, the agent connector's allowlist store, and `wn`'s private data and log directories now create missing directories at mode 0700. As before, the allowlist directory, `wn`'s own layout and a directory passed to `--logs-dir` are tightened to 0700 if they already exist. Other existing directories keep their mode.
+- The agent connector's send-idempotency store no longer follows untrusted symlinks when creating its directories on Unix.

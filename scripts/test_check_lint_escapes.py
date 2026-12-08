@@ -75,11 +75,13 @@ const DOC: &str = "#[allow(clippy::disallowed_methods)]";
     def test_escapes_in_test_code_are_not_counted(self):
         escape = '#[expect(clippy::disallowed_methods, reason = "fixture")]\n'
         self.write("crates/app/src/lib.rs", f"""\
+{escape}
 #[cfg(test)]
-{escape}mod tests {{
+mod tests {{
     {escape}    fn fixture() {{}}
 }}
 #[cfg(test)]
+{escape}
 mod out_of_line;
 #[cfg(any(test, feature = "test-support"))]
 {escape}fn support() {{}}

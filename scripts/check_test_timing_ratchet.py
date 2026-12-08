@@ -224,11 +224,17 @@ def test_attributes(code: str) -> list[tuple[int, int]]:
 
 
 def test_items(code: str, pairs: dict[int, int]) -> tuple[list[tuple[int, int]], list[int]]:
-    """Ranges of test functions and inline test modules, and offsets of test-only `mod x;`."""
+    """Ranges of test items (including attributes), and offsets of test-only `mod x;`."""
     ranges = [(module.start(), pairs[module.end() - 1]) for module in INLINE_MOD.finditer(code)
               if module.group(1) == "test_support"]
     declarations = []
-    for start, end in test_attributes(code):
+    attrs = test_attributes(code)
+    if not attrs:
+        return ranges, declarations
+    preceding = {attr.end(): attr.start() for attr in re.finditer(r"#\s*\[[^\]]*\]\s*", code)}
+    for start, end in attrs:
+        while start in preceding:
+            start = preceding[start]
         block = BLOCK_AFTER_ATTR.match(code, end)
         if block:
             ranges.append((start, pairs[block.end() - 1]))
@@ -238,6 +244,7 @@ def test_items(code: str, pairs: dict[int, int]) -> tuple[list[tuple[int, int]],
             if module.group(2) == "{":
                 ranges.append((start, pairs[module.end() - 1]))
             else:
+                ranges.append((start, module.end()))
                 declarations.append(module.start(1))
             continue
         function = FN_OPEN.search(code, end)
