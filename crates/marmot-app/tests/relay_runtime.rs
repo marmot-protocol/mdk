@@ -6204,23 +6204,33 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
+    wait_for_push_group_member(&app, &carol.account.label, &group_id).await;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
         .unwrap();
-    app.upsert_push_registration(
-        &bob.account.account_id_hex,
-        PushPlatform::Fcm,
-        "bob-wake-token",
-        &server_pubkey,
-        Some(url.clone()),
-    )
-    .unwrap();
-    runtime
+    let registration = app
+        .upsert_push_registration(
+            &bob.account.account_id_hex,
+            PushPlatform::Fcm,
+            "bob-wake-token",
+            &server_pubkey,
+            Some(url.clone()),
+        )
+        .unwrap();
+    let share = runtime
         .share_push_registration(&bob.account.account_id_hex)
         .await
         .unwrap();
+    assert_push_share_complete(share);
     runtime.catch_up_accounts().await.unwrap();
-    sleep(Duration::from_millis(300)).await;
+    wait_for_group_push_registration(
+        &runtime,
+        &alice.account.account_id_hex,
+        &group_id,
+        Some(&registration.token_fingerprint),
+    )
+    .await;
 
     let wraps_before = gate.count();
     runtime
@@ -6274,22 +6284,32 @@ async fn remove_members_succeeds_when_wake_publish_fails() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
         .unwrap();
-    app.upsert_push_registration(
-        &bob.account.account_id_hex,
-        PushPlatform::Fcm,
-        "failing-wake-token",
-        &server_pubkey,
-        Some("not-a-relay-url".to_owned()),
-    )
-    .unwrap();
-    runtime
+    let registration = app
+        .upsert_push_registration(
+            &bob.account.account_id_hex,
+            PushPlatform::Fcm,
+            "failing-wake-token",
+            &server_pubkey,
+            Some("not-a-relay-url".to_owned()),
+        )
+        .unwrap();
+    let share = runtime
         .share_push_registration(&bob.account.account_id_hex)
         .await
         .unwrap();
+    assert_push_share_complete(share);
     runtime.catch_up_accounts().await.unwrap();
+    wait_for_group_push_registration(
+        &runtime,
+        &alice.account.account_id_hex,
+        &group_id,
+        Some(&registration.token_fingerprint),
+    )
+    .await;
 
     runtime
         .remove_members(
@@ -6328,8 +6348,7 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    runtime.catch_up_accounts().await.unwrap();
-    sleep(Duration::from_millis(300)).await;
+    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
     let wraps_before = gate.count();
     let unauthorized = runtime
         .remove_members(
@@ -6351,19 +6370,28 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
         .unwrap();
-    app.upsert_push_registration(
-        &bob.account.account_id_hex,
-        PushPlatform::Fcm,
-        "bob-admin-token",
-        &server_pubkey,
-        Some(url.clone()),
-    )
-    .unwrap();
-    runtime
+    let registration = app
+        .upsert_push_registration(
+            &bob.account.account_id_hex,
+            PushPlatform::Fcm,
+            "bob-admin-token",
+            &server_pubkey,
+            Some(url.clone()),
+        )
+        .unwrap();
+    let share = runtime
         .share_push_registration(&bob.account.account_id_hex)
         .await
         .unwrap();
+    assert_push_share_complete(share);
     runtime.catch_up_accounts().await.unwrap();
+    wait_for_group_push_registration(
+        &runtime,
+        &alice.account.account_id_hex,
+        &group_id,
+        Some(&registration.token_fingerprint),
+    )
+    .await;
 
     runtime
         .promote_admin(
