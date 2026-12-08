@@ -73,7 +73,10 @@ pub enum NewDeviceEvent {
 }
 
 /// What this user's confirmation did.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the confirmation is returned once and moved straight out, never stored"
+)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum NewDeviceConfirmation {
     /// The existing device's confirmation has not verified yet. This

@@ -734,7 +734,10 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct commit-builder option its callers vary independently"
+    )]
     fn stage_app_data_commit(
         &self,
         mls_group: &mut MlsGroup,

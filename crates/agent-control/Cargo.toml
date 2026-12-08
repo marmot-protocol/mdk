@@ -13,3 +13,6 @@ tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

@@ -27,7 +27,7 @@
 //!   discriminant. Used where C also *writes* the field (borrowed input
 //!   structs): a caller-supplied out-of-range enum value would be an
 //!   invalid Rust discriminant, so the struct holds an integer and
-//!   `M::from_c` validates it on the way in.
+//!   `M::from_c` (`CEnum`) validates it on the way in.
 //! - `opt_copy has_f/f: T` — `Option<scalar>` → `has_f: bool` + `f: T`
 //!   (zero when unset).
 //! - `rec f: M from F` — nested record by value.
@@ -125,14 +125,21 @@ macro_rules! c_mirror {
         }
 
         impl crate::memory::CFree for $name {
-            // All-scalar mirrors expand to an empty free body.
-            #[allow(unused_unsafe, unused_variables)]
-            unsafe fn free_in_place(&mut self) {
-                // Rebound so the field-spec arms can reference the value
-                // hygienically across macro expansion steps.
-                let $this = self;
-                unsafe { $($fr)* }
-            }
+            c_mirror!(@free_in_place $this {$($fr)*});
+        }
+    };
+
+    // All-scalar mirrors own nothing.
+    (@free_in_place $this:ident {}) => {
+        unsafe fn free_in_place(&mut self) {}
+    };
+
+    (@free_in_place $this:ident {$($fr:tt)+}) => {
+        unsafe fn free_in_place(&mut self) {
+            // Rebound so the field-spec arms can reference the value
+            // hygienically across macro expansion steps.
+            let $this = self;
+            unsafe { $($fr)+ }
         }
     };
 
@@ -349,28 +356,33 @@ macro_rules! c_enum {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum $name { $($(#[$vm])* $v),+ }
 
-        impl $name {
-            /// Validate a caller-supplied discriminant. Enums arrive from C
-            /// as `uint32_t`, never as this type: constructing a Rust enum
-            /// from an out-of-range integer is undefined behavior before any
-            /// guard can run.
-            #[allow(dead_code)]
-            pub(crate) fn from_c(value: u32) -> Result<Self, crate::MarmotStatus> {
-                const VARIANTS: &[$name] = &[$($name::$v),+];
-                VARIANTS.get(value as usize).copied().ok_or_else(|| {
-                    crate::status::set_last_error(concat!(
-                        stringify!($name),
-                        " value was out of range"
-                    ));
-                    crate::MarmotStatus::InvalidArgument
-                })
-            }
+        impl crate::macros::CEnum for $name {
+            const VARIANTS: &'static [Self] = &[$($name::$v),+];
+            const OUT_OF_RANGE: &'static str = concat!(stringify!($name), " value was out of range");
         }
 
         impl crate::memory::CFree for $name {
             unsafe fn free_in_place(&mut self) {}
         }
     };
+}
+
+/// A fieldless `#[repr(C)]` enum mirror (`c_enum!`).
+pub(crate) trait CEnum: Copy + 'static {
+    /// Every variant, in discriminant order.
+    const VARIANTS: &'static [Self];
+    /// The last-error message for an out-of-range discriminant.
+    const OUT_OF_RANGE: &'static str;
+
+    /// Validate a caller-supplied discriminant. Enums arrive from C as
+    /// `uint32_t`, never as this type: constructing a Rust enum from an
+    /// out-of-range integer is undefined behavior before any guard can run.
+    fn from_c(value: u32) -> Result<Self, crate::MarmotStatus> {
+        Self::VARIANTS.get(value as usize).copied().ok_or_else(|| {
+            crate::status::set_last_error(Self::OUT_OF_RANGE);
+            crate::MarmotStatus::InvalidArgument
+        })
+    }
 }
 
 // Enums with payloads (tagged unions in C) are written by hand: their

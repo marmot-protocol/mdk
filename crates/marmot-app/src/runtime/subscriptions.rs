@@ -74,10 +74,10 @@ impl RuntimeMessagesSubscription {
     }
 }
 
-// `Page` carries a fully hydrated `TimelinePage`, so the variant sizes
-// differ — boxing either side would change the channel's public type
-// and propagate through every consumer.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing either variant would change the channel's public type for every consumer"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeTimelineMessageUpdate {
     Page { page: TimelinePage },

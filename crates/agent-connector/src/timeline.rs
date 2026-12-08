@@ -39,7 +39,10 @@ impl AgentConnector {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the timeline list request"
+    )]
     pub(crate) fn timeline_list_response(
         &self,
         request_id: Option<&str>,

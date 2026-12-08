@@ -177,8 +177,10 @@ pub(crate) fn historical_source<S: cgka_traits::StorageProvider>(
             }
             let provider =
                 crate::provider::EngineOpenMlsProvider::<S>::new(crypto, storage.mls_storage());
-            // Loads the retained snapshot this contained window rewound to, on purpose (see clippy.toml).
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "loads the retained snapshot this contained window rewound to, on purpose"
+            )]
             let group = MlsGroup::load(
                 provider.storage(),
                 &openmls::group::GroupId::from_slice(request.group_id.as_slice()),
@@ -325,8 +327,10 @@ impl<S: cgka_traits::StorageProvider> crate::engine::Engine<S> {
 }
 
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 mod tests {
     use super::{decrypted_payload_ref, validate_app_payload_for_sender};
     use cgka_traits::{EngineError, MarmotAppEvent, MemberId};

@@ -575,7 +575,6 @@ impl AppClient {
     ///
     /// Returns whether the link was still waiting. When it was not, the
     /// Welcome already joined and the group settles as linked.
-    #[cfg_attr(not(feature = "test-policy-overrides"), allow(dead_code))]
     pub(crate) fn withdraw_confirmed_device_link(
         &mut self,
         group_id: &GroupId,

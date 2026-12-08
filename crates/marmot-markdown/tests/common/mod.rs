@@ -1,10 +1,6 @@
 //! Shared helpers for the integration test suite.
 //!
 //! `markdown/main.rs` declares this module once for every test module.
-//! Different test modules use different subsets of these helpers, so dead-code
-//! warnings for the rest stay silenced here.
-
-#![allow(dead_code)]
 
 pub mod render;
 

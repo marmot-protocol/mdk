@@ -1916,13 +1916,14 @@ impl RelayTelemetryExporter {
             relay_plane: relay_plane.clone(),
             config,
             permit,
+            #[cfg(any(test, feature = "otlp-export"))]
             baseline: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 }
 
+#[cfg(any(test, feature = "otlp-export"))]
 #[derive(Clone)]
-#[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
 struct ExportCollectionPeriod {
     started: std::time::SystemTime,
     baseline: RelayTelemetryExportBatch,
@@ -1935,7 +1936,7 @@ struct ExportCollectionPeriod {
 #[derive(Clone)]
 pub struct RelayTelemetryExporter {
     permit: crate::DiagnosticsPermit,
-    #[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
+    #[cfg(any(test, feature = "otlp-export"))]
     baseline: std::sync::Arc<std::sync::Mutex<Option<ExportCollectionPeriod>>>,
     relay_plane: MarmotRelayPlane,
     config: RelayTelemetryExportConfig,

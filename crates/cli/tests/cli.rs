@@ -1,6 +1,7 @@
-// These tests read a relay's stored events with nostr-sdk's `fetch_events`,
-// which upstream deprecates in favour of `stream_events`.
-#![allow(deprecated)]
+#![expect(
+    deprecated,
+    reason = "reads stored relay events with nostr-sdk's deprecated `fetch_events`"
+)]
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fmt;

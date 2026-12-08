@@ -15,7 +15,7 @@
 // locked encoder: checksums verify, TLV entries match the per-constant
 // comments, and the encoded lengths match the stated byte budgets.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "each test binary that includes the corpus reads a different subset of fields")]
 pub struct IdentityReferenceCase {
     pub name: &'static str,
     pub reference: String,

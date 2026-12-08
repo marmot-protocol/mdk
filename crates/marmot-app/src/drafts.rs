@@ -41,9 +41,10 @@ impl fmt::Debug for MessageDraftAttachment {
 /// attachment already in the draft, kept as stored, or the id of one to
 /// remove. Retaining places a kept attachment in the save's order without
 /// its bytes crossing again.
-// Public request DTO shared directly with C/UniFFI bindings; keeping `Inline`
-// unboxed preserves the crate boundary without adding host-facing allocation churn.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI/C request DTO crosses the FFI by value; boxing `Inline` changes the binding shape"
+)]
 #[derive(Clone, PartialEq)]
 pub enum MessageDraftAttachmentInput {
     Inline(MessageDraftAttachment),

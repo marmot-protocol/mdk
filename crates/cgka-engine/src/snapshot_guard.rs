@@ -601,8 +601,10 @@ impl<'a, S: StorageProvider> Drop for SnapshotRollbackGuard<'a, S> {
 }
 
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 mod tests {
     use super::{RewindSite, Rewinds, SnapshotRollbackGuard};
     use cgka_traits::capabilities::GroupCapabilities;

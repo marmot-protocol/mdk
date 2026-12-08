@@ -1660,7 +1660,10 @@ pub(crate) fn group_image_summary_json(image: &AppGroupImageComponent) -> Value 
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per group image update input"
+)]
 async fn group_image_update_output(
     app: &MarmotApp,
     runtime: &MarmotAppRuntime,

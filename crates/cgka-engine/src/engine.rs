@@ -223,7 +223,10 @@ enum IngestEntry {
 }
 
 /// Result of [`Engine::begin_ingest_with_audit_context`].
-#[allow(clippy::large_enum_variant)] // Keep the pending context inline; no per-delivery allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep the pending context inline; no per-delivery allocation"
+)]
 pub enum AuditedIngest<'msg> {
     Complete(IngestOutcome),
     InboxSealed(PendingInboxIngest<'msg>),
@@ -284,8 +287,7 @@ pub struct SystemMonotonicClock {
     origin: Instant,
 }
 
-// The system clock itself (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods, reason = "the system clock implementation")]
 impl Default for SystemMonotonicClock {
     fn default() -> Self {
         Self {
@@ -1283,8 +1285,10 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(None);
         }
         let roster = self.storage.committed_roster(group_id)?;
-        // The oracle reads the stored state it checks (see clippy.toml).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the oracle reads the stored state it checks"
+        )]
         match self.storage.get_group(group_id) {
             Ok(_) => {}
             Err(cgka_traits::storage::StorageError::NotFound) => {
@@ -1296,7 +1300,10 @@ impl<S: StorageProvider> Engine<S> {
             cgka_traits::storage::CommittedMembers::of_members(&tombstone.former_members)
         } else {
             let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the oracle loads the OpenMLS state it checks"
+            )]
             let loaded = openmls::group::MlsGroup::load(self.storage.mls_storage(), &mls_gid)
                 .map_err(|error| EngineError::Backend(format!("load: {error:?}")))?;
             let Some(mls_group) = loaded else {
@@ -2522,7 +2529,10 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct create option threaded from a different public entry point"
+    )]
     fn create_group_audited(
         &mut self,
         req: CreateGroupRequest,
@@ -2769,8 +2779,10 @@ impl<S: StorageProvider> Engine<S> {
         // the whole account open (mdk#151 / #417). The bulk read is the fast
         // path; if it fails, re-read per group and carry each failure as the
         // group id it belongs to.
-        // Hydration reads every stored record, including those it quarantines (see clippy.toml).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "hydration reads every stored record, including those it quarantines"
+        )]
         let records: Vec<Result<Group, GroupId>> = match self.storage.list_group_records() {
             Ok(records) => records.into_iter().map(Ok).collect(),
             Err(_) => self
@@ -2985,7 +2997,10 @@ impl<S: StorageProvider> Engine<S> {
         // One listing, not `list_groups` plus a per-group record read: the
         // backend answers id order and terminal marker in a single query. Raw,
         // because the filter below drops quarantined groups itself.
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one raw listing; the filter below drops quarantined groups itself"
+        )]
         let records = self.storage.list_group_records()?;
         Ok(records
             .into_iter()
@@ -3169,8 +3184,10 @@ impl<S: StorageProvider> Engine<S> {
         // The one group-record read for this hydration (mdk#1161): every later
         // consumer (tombstone check, profile mirror check, pending-commit
         // recovery, epoch seeding) shares this post-recovery record.
-        // Hydration reads the record it validates (see clippy.toml).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "hydration reads the record it validates"
+        )]
         let mut group = self
             .storage
             .get_group(group_id)
@@ -3210,7 +3227,10 @@ impl<S: StorageProvider> Engine<S> {
             // failure to its quarantine reason; it never runs on a failed
             // restore's group, which retry refuses and the seed skips (see
             // clippy.toml).
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "hydration loads state the gate has not yet classified; a failed restore's group never reaches it"
+            )]
             let loaded = openmls::group::MlsGroup::load(provider_storage, &mls_gid);
             loaded
                 .map_err(|_| GroupHydrationQuarantineReason::OpenMlsLoadFailed)?
@@ -3366,14 +3386,18 @@ impl<S: StorageProvider> Engine<S> {
                     &preparing[0].id,
                 )
                 .map_err(|_| GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?;
-                // Hydration reloads the state its recovery rolled back (see clippy.toml).
-                #[allow(clippy::disallowed_methods)]
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "hydration reloads the state its recovery rolled back"
+                )]
                 let reloaded = openmls::group::MlsGroup::load(self.storage.mls_storage(), &mls_gid);
                 mls_group = reloaded
                     .map_err(|_| GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?
                     .ok_or(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?;
-                // Hydration reads the record it validates (see clippy.toml).
-                #[allow(clippy::disallowed_methods)]
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "hydration reads the record it validates"
+                )]
                 let reloaded = self
                     .storage
                     .get_group(group_id)
@@ -4563,8 +4587,7 @@ impl<S: StorageProvider> Engine<S> {
         if self.quarantined_reason(group_id).is_some() {
             return Err(EngineError::UnknownGroup(group_id.clone()));
         }
-        // The gated read itself (see clippy.toml).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods, reason = "the gated read itself")]
         let group = storage.get_group(group_id)?;
         Ok(group)
     }

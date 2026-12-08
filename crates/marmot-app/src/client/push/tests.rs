@@ -1,6 +1,7 @@
-// These tests read a relay's stored events with nostr-sdk's `fetch_events`,
-// which upstream deprecates in favour of `stream_events`.
-#![allow(deprecated)]
+#![expect(
+    deprecated,
+    reason = "reads a relay's stored events with nostr-sdk's deprecated `fetch_events`"
+)]
 use crate::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -44,7 +45,10 @@ impl WritePolicy for RejectFirstPush {
     }
 }
 
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test dials local relays directly"
+)]
 async fn push_batch_case(
     tokens: usize,
     mode: PushRelay,

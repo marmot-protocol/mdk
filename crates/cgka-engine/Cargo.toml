@@ -79,3 +79,6 @@ workspace-hack.workspace = true
 [[bench]]
 name = "group_lifecycle"
 harness = false
+
+[lints]
+workspace = true

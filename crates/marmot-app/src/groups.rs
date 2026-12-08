@@ -957,7 +957,10 @@ impl AppGroupRecord {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a separate source of the group record it assembles"
+    )]
     pub(crate) fn from_group(
         group_id: &GroupId,
         nostr_routing: AppGroupNostrRoutingComponent,
@@ -2378,7 +2381,10 @@ mod delete_moderation_grant_tests {
 /// the MLS-authenticated sender. Returns `None` (rejecting the message) when the
 /// canonical id does not match or the inner `pubkey` is not the authenticated
 /// sender — both are integrity failures that must not reach the timeline.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "payload, authenticated sender and receipt context are independent decode inputs"
+)]
 pub fn decode_received_event(
     payload: &[u8],
     sender_hex: &str,
@@ -2451,7 +2457,10 @@ pub fn decode_received_event(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the observed event plus each account-state table it updates"
+)]
 pub(crate) fn observe_event(
     state: &mut AccountState,
     display_names: &HashMap<String, String>,

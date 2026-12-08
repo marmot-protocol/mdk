@@ -1,8 +1,6 @@
 //! Fixtures shared by the pairing tests: one account, one new device, and
 //! existing devices by slot number.
 
-#![allow(dead_code)]
-
 use cgka_traits::GroupId;
 use marmot_pairing::{
     AccountKey, ExistingDeviceEvent, ExistingDevicePairing, KeyPackageEventId, KeyPackageRef,

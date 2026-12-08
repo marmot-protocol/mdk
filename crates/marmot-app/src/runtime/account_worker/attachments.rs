@@ -1078,7 +1078,10 @@ pub(super) fn housekeeping_owed_now(client: &AppClient, admission: &Admission) -
 /// The scheduler's clock. Tests may pin it per account directory to cross
 /// readmission backoffs without sleeping; transfers, leases and publication
 /// keep wall time.
-#[cfg_attr(not(test), allow(unused_variables))]
+#[cfg_attr(
+    not(test),
+    expect(unused_variables, reason = "only the test clock reads the client")
+)]
 fn scheduler_now(client: &AppClient) -> u64 {
     let now = crate::unix_now_seconds();
     #[cfg(test)]
@@ -1659,7 +1662,6 @@ fn full_disk_headroom(
 
 /// Publishes a downloaded body into the media store and records the job's
 /// outcome. Blocking: run it on the blocking pool.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn complete_acquired_stored(
     storage: &SqliteAccountStorage,
     media: &AccountMediaStore,

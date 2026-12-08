@@ -2153,7 +2153,10 @@ impl<S: StorageProvider> Engine<S> {
     /// is aggregate diagnostics (mdk#2684). The announcements after the commit
     /// stay with the caller: by then the pass is complete and a later error
     /// there cannot replay it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct piece of the frozen pass's resolution context"
+    )]
     fn resolve_frozen_convergence_pass(
         &mut self,
         group_id: &GroupId,
@@ -2547,7 +2550,10 @@ impl<S: StorageProvider> Engine<S> {
     /// The apply rolled back, so the stored pass is still `pass`. The caller
     /// returns the attempt's error either way; a record that cannot be written
     /// leaves the batch as it was, and the host's own error backoff covers it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct field of the failure record it writes"
+    )]
     fn record_convergence_pass_failure(
         &mut self,
         pass: &DurableConvergencePass,

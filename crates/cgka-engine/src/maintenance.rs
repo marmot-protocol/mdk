@@ -850,8 +850,10 @@ impl<S: StorageProvider> Engine<S> {
 /// Compensate an evolution whose exact bytes have never left the engine.
 /// Hydration may call this only for Preparing; a live send guard also owns a
 /// Prepared row until the pending handle is handed to its caller.
-// Pending-commit recovery: hydration and the pending-commit guard roll a recovery stage back, reading its record and OpenMLS state, before the group is live (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "hydration and the pending-commit guard roll a recovery stage back before the group is live"
+)]
 pub(crate) fn rollback_recovery_stage<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,

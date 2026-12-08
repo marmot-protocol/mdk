@@ -9,7 +9,7 @@ enum-variant-size-threshold = 128
 # this device (mdk#2628 D67). Build account publishers only through
 # `MarmotApp::relay_client_for_account_id`, which gates them. The one
 # anonymous publisher (moderation reports) and the push-trigger funnel check
-# the unlink themselves and allow these lints there.
+# the unlink themselves and expect these lints there.
 disallowed-methods = [
     { path = "nostr_sdk::client::Client::builder", reason = "use crate::network_proxy::nostr_builder()" },
     { path = "nostr_sdk::client::Client::new", reason = "use crate::network_proxy::nostr_builder()" },

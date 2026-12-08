@@ -7,7 +7,7 @@ enum RecoveryFixtureMode {
     Confirmed,
     Superseded,
     Terminal,
-    #[cfg_attr(not(feature = "test-policy-overrides"), allow(dead_code))]
+    #[cfg_attr(not(feature = "test-policy-overrides"), expect(dead_code, reason = "only policy-override tests queue a recovery grant"))]
     Queued,
 }
 

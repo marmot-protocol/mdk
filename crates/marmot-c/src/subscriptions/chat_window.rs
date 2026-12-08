@@ -1,5 +1,6 @@
 //! Fallible replacement streams use blocking next; paging has independent ownership.
 use super::*;
+use crate::macros::CEnum;
 use crate::types::chat_window::*;
 
 /// Free before its client. Concurrent next and commands are supported; never free during a call.

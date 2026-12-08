@@ -885,7 +885,10 @@ mod tests {
 // (with the `cli` feature the binary requires), so it needs no test harness of
 // its own (`test = false` in Cargo.toml).
 #[cfg(all(test, feature = "cli"))]
-// The binary loads `swift_awaits_completion.rs` itself, a second copy here.
-#[allow(dead_code, clippy::duplicate_mod)]
+#[expect(
+    dead_code,
+    clippy::duplicate_mod,
+    reason = "the binary loads `swift_awaits_completion.rs` itself, a second copy here"
+)]
 #[path = "bin/uniffi-bindgen.rs"]
 mod uniffi_bindgen_bin;

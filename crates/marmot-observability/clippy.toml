@@ -3,7 +3,7 @@
 # wraps a fresh reqwest builder with the `http_builder` marmot-app hands in.
 #
 # The crate also creates and opens no files: marmot-app keeps every audit and
-# id file on fs-private. Only a test that writes a temporary file allows this
+# id file on fs-private. Only a test that writes a temporary file expects this
 # lint.
 disallowed-methods = [
     { path = "reqwest::Client::builder", reason = "build collector clients through collector_host_safety" },

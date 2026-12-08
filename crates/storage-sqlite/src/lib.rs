@@ -203,7 +203,10 @@ pub use base::connection::{SnapshotFault, relax_storage_for_test_process};
 pub use cross::group_writes::expect_uncounted_writes_for_test;
 pub use cross::outbound::MessageDraftCommitObserver;
 pub use protocol::handle::SqliteAccountStorage;
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "re-exports the deprecated alias so existing callers keep compiling"
+)]
 pub use protocol::handle::SqliteStorage;
 pub use protocol::openmls_storage::SqliteOpenMlsStorageError;
 pub use protocol::storage::group_recovery::{

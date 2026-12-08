@@ -436,7 +436,10 @@ impl FinalDeliveryStore {
         self.has_incomplete_final(group_ref).await || self.has_group(group_ref).await
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests list every final-delivery record")
+    )]
     pub(crate) async fn list(&self) -> Vec<(String, FinalDeliveryRecord)> {
         let mut records: Vec<_> = self
             .state

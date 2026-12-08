@@ -2689,8 +2689,10 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    // Routing resolves a quarantined group too, so its input reaches the retaining gate (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "routing resolves a quarantined group too, so its input reaches the retaining gate"
+    )]
     fn group_id_for_transport_group_id(
         &self,
         transport_group_id: &[u8],
@@ -2746,10 +2748,10 @@ impl<S: StorageProvider> Engine<S> {
     /// MLS load failure keeps the id pending because full hydration owns that
     /// failure — every backfill-pending group is also in `unhydrated_groups`,
     /// so `ensure_hydrated` will either index its route or quarantine it.
-    // Routing resolves a quarantined group too, so its input reaches the retaining gate; the probe reads
-    // only a route-pending group's OpenMLS route, and such a group is unhydrated, so no rewind of it has
-    // failed (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "routing must resolve quarantined groups; the probe reads only an unhydrated route-pending group"
+    )]
     fn resolve_or_backfill_group_id_for_transport(
         &mut self,
         transport_group_id: &[u8],

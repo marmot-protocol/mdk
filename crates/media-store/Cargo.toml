@@ -32,3 +32,6 @@ catalog-conformance = []
 # Inert test hooks for dependents' tests (a simulated full disk). Nothing
 # happens unless a test calls one; release builds never enable it.
 test-support = []
+
+[lints]
+workspace = true

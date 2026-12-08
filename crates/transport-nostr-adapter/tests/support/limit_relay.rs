@@ -18,7 +18,10 @@
 //! `["finish"]` on an EOSE that sent every match, `["more"]` when the limit
 //! cut it.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "each test binary that includes this support module uses a different subset of it"
+)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};

@@ -430,13 +430,19 @@ pub(crate) fn generate_telemetry_install_id() -> String {
 /// Captures the grant; clones cannot become valid again after revocation.
 #[derive(Clone)]
 pub struct DiagnosticsPermit {
-    #[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "otlp-export"),
+        expect(dead_code, reason = "only the OTLP exporter reads the controller")
+    )]
     controller: Arc<Mutex<State>>,
     generation: u64,
     current: Arc<AtomicU64>,
     cancel: CancellationToken,
     pub(crate) diagnostic_id: String,
-    #[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "otlp-export"),
+        expect(dead_code, reason = "only the OTLP exporter flags rejected telemetry")
+    )]
     pub(crate) telemetry_rejected: Arc<AtomicBool>,
 }
 impl DiagnosticsPermit {
@@ -463,7 +469,10 @@ pub struct ProductAnalytics {
     clock: Arc<dyn AnalyticsClock>,
     generation: Arc<AtomicU64>,
     telemetry_rejected: Arc<AtomicBool>,
-    #[cfg_attr(not(feature = "product-analytics-export"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "product-analytics-export"),
+        expect(dead_code, reason = "only the analytics exporter serializes sends")
+    )]
     send_lock: Arc<tokio::sync::Mutex<()>>,
     consent_lock: Arc<Mutex<()>>,
 }
@@ -492,7 +501,10 @@ struct State {
 }
 #[derive(Clone)]
 struct QueuedEvent {
-    #[cfg_attr(not(feature = "product-analytics-export"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "product-analytics-export"),
+        expect(dead_code, reason = "only the analytics exporter sends the payload")
+    )]
     payload: serde_json::Value,
     bytes: usize,
     created: Duration,

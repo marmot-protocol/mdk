@@ -968,7 +968,10 @@ impl LocalAuditDelivery {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct file identity field of the adopted record"
+    )]
     fn adopt(
         &mut self,
         scan: &mut Scan,

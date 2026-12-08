@@ -1,6 +1,5 @@
 //! End-to-end integration tests for `marmot-protocol/mdk#3516` PR 3:
 //! receiving external ratchet-tree Welcomes by reference (`0xf2e1`).
-#![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};

@@ -73,6 +73,7 @@ c_mirror! {
 #[cfg(all(test, feature = "alloc-audit"))]
 mod tests {
     use super::*;
+    use crate::macros::CEnum;
     use crate::memory::{audit, boxed};
 
     #[test]

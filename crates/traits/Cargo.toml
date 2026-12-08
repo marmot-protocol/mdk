@@ -31,3 +31,6 @@ workspace-hack.workspace = true
 [[bench]]
 name = "stored_message_codec"
 harness = false
+
+[lints]
+workspace = true

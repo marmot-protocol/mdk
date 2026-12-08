@@ -172,7 +172,6 @@ pub enum SignInResponse {
 
 /// How a check classified one slot. Only [`SlotOutcome::Unrecognized`]
 /// reaches the host; Scene 8's warning (3.7) reads the others.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SlotOutcome {
     /// This device's slot, holding a KeyPackage it made.
@@ -189,7 +188,6 @@ pub(crate) enum SlotOutcome {
 }
 
 /// What one check found: each slot's outcome, by slot.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SignInCheckReport {
     pub(crate) slots: BTreeMap<String, SlotOutcome>,

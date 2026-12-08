@@ -128,7 +128,10 @@ impl CandidateSearch {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct piece of replay context shared down the projection call chain"
+    )]
     pub(super) fn advance<S: StorageProvider>(
         &mut self,
         storage: &S,
@@ -351,8 +354,10 @@ impl PartialEq for ReplaySource {
 }
 
 impl ReplaySource {
-    // Loads a pass's or sweep's replay state; both run only behind their quarantine gates (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "loads a pass's or sweep's replay state; both run only behind their quarantine gates"
+    )]
     fn load<S: StorageProvider>(
         storage: &S,
         rewinds: &Rewinds,
@@ -483,7 +488,10 @@ impl PeelReplay {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of canonicalization context plus the resumable slice state"
+)]
 pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -711,7 +719,10 @@ pub(crate) struct PeelReplay {
     budget: ReplayBudget,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of peel context plus the resumable slice state"
+)]
 pub(crate) fn candidate_peel_slice<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,

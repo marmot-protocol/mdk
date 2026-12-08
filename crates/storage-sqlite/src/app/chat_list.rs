@@ -918,7 +918,10 @@ impl SqliteAppStorage {
     /// Group creation uses this boundary so the host-visible row is durable
     /// when the response is handed off, without a second projection commit or
     /// a follow-up storage read merely to assemble that response.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the projection delta and chat-list row inputs commit in one transaction"
+    )]
     pub fn save_account_projection_delta_and_refresh_chat_list_row(
         &self,
         state: &StoredAccountState,

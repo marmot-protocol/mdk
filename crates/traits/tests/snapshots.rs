@@ -452,7 +452,10 @@ fn snapshot_encrypted_payload() {
 }
 
 #[test]
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "pins the wire shape of the deprecated outcomes old peers still emit"
+)]
 fn snapshot_ingest_outcomes() {
     insta::assert_json_snapshot!("processed", IngestOutcome::Processed);
     insta::assert_json_snapshot!(

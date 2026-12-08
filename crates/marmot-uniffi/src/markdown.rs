@@ -31,7 +31,6 @@ pub struct MarkdownDocumentFfi {
     pub blank_lines_before: Vec<u8>,
 }
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MarkdownBlockFfi {
     Paragraph {
@@ -113,7 +112,6 @@ pub struct MarkdownTableCellFfi {
     pub inlines: Vec<MarkdownInlineFfi>,
 }
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MarkdownInlineFfi {
     Text {

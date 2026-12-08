@@ -347,11 +347,11 @@ sweep peels. `Engine::retry_deferred_peels` offers those contexts to every retai
   `Engine::live_group_record` or `Engine::stored_group_record`, which refuse a quarantined group with `UnknownGroup`:
   `clippy.toml` bans `GroupStorage::get_group` and `list_group_records` in this crate, and each raw read (open-time
   recovery and hydration, forget, routing, retention and byte accounting of a quarantined group's input, code inside an
-  already gated window, diagnostics) allows the lint with its reason. OpenMLS state loads only through
+  already gated window, diagnostics) expects the lint with its reason. OpenMLS state loads only through
   `Engine::load_mls_group_in` (`load_mls_group` and the cached `take_mls_group` sit on it), which refuses
   `RewindRestoreFailed` alone, since every other reason's repair reads the group's genuine local state; `clippy.toml`
   bans `MlsGroup::load`, and each raw load (hydration, the cleanup of state its own create or send made, code inside
-  a rewind window or the pass) allows the lint with its reason (mdk#3280). `check_group_live` is the gate's public form: the session
+  a rewind window or the pass) expects the lint with its reason (mdk#3280). `check_group_live` is the gate's public form: the session
   calls it before every group-scoped account record it keeps on its own storage handle, so only the engine decides
   liveness (mdk#2602). Quarantine clears only through `retry_hydrate_quarantined_group` or an authenticated re-join
   Welcome, both of which schedule retained input for replay, except `RewindRestoreFailed`, which only the next open

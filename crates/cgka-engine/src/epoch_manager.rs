@@ -268,7 +268,10 @@ impl EpochManager {
 
     /// Validate that `group_id` can enter `PendingPublish` under an explicit
     /// `pending_ref` without mutating any manager state.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct field of the pending state it validates"
+    )]
     fn prepare_pending_with_ref(
         &self,
         group_id: GroupId,
@@ -320,7 +323,6 @@ impl EpochManager {
     /// Recreate a pending-publish slot from its durable frozen fanout after a
     /// process restart. The restored ref also advances the allocator so a new
     /// pending operation cannot reuse it in this session.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_pending(
         &mut self,
         group_id: GroupId,

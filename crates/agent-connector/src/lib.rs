@@ -612,6 +612,9 @@ pub use usage_diagnostics::{
 #[cfg(test)]
 extern crate self as agent_connector;
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the binary's `main` and helpers are unused when it is compiled as a test module"
+)]
 #[path = "bin/wn-agent.rs"]
 mod wn_agent_bin;

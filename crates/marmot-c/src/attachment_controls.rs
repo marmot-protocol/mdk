@@ -3,7 +3,7 @@ use crate::attachment_access::MarmotAttachmentLocalTarget;
 use crate::commands::{
     deliver, deliver_opt_string, deliver_scalar, deliver_string, deliver_unit, try_arg,
 };
-use crate::macros::{c_enum, c_mirror};
+use crate::macros::{CEnum, c_enum, c_mirror};
 use crate::memory::required_str;
 use crate::{MarmotClient, MarmotStatus, client_ref, ffi_guard, preflight_out, preflight_out_ptr};
 use marmot_uniffi::conversions::*;

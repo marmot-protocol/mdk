@@ -6,8 +6,10 @@
 //! Admin-related guards are enforced through Marmot group data and capability
 //! tracking rather than by OpenMLS alone.
 
-// Tests load OpenMLS state directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests load OpenMLS state directly to assert what the engine persisted"
+)]
 
 use cgka_engine::canonicalization::DroppedMessageReason;
 use cgka_engine::commit_class::classify_staged_commit;

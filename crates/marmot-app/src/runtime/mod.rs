@@ -1708,10 +1708,10 @@ impl RuntimeMessageUpdate {
         }
     }
 }
-// Boxing the heavier variants would ripple through every public consumer of
-// this fan-out event type; the small overhead in the lighter variants is the
-// intentional trade-off.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the heavier variants would ripple through every public consumer of this event"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarmotAppEvent {
     GroupJoined {
@@ -3742,7 +3742,10 @@ impl MarmotAppRuntime {
 
     /// Create a poll with reply, thread, or effect tags. Caller tags cannot
     /// contain poll fields or `imeta`; the complete poll is limited to 32 tags.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per poll field"
+    )]
     pub async fn create_tagged_poll(
         &self,
         account_ref: &str,

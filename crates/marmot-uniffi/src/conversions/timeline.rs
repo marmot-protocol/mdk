@@ -618,7 +618,10 @@ impl From<TimelinePage> for TimelinePageFfi {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI enums cross the FFI by value; boxing changes the binding shape"
+)]
 #[derive(Clone, Debug, uniffi::Enum)]
 pub enum TimelineMessageChangeFfi {
     Upsert {
@@ -780,10 +783,10 @@ impl From<RuntimeProjectionUpdate> for RuntimeProjectionUpdateFfi {
     }
 }
 
-// FFI enum: variants carry rich payloads by value because UniFFI doesn't
-// support `Box` in the wire format — boxing here would not satisfy the lint
-// in practice and would force every host language to dereference.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI enums cross the FFI by value; boxing changes the binding shape"
+)]
 #[derive(Clone, Debug, uniffi::Enum)]
 pub enum TimelineSubscriptionUpdateFfi {
     Page { page: TimelinePageFfi },

@@ -806,7 +806,6 @@ fn held_item_tx(
     Ok(held_row_tx(conn, group_id_hex, name)?.map(|row| row.item))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_item(
     group_id_hex: &str,
     name: SmallStateItemName,

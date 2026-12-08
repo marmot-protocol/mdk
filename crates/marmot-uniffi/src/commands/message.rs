@@ -369,7 +369,10 @@ impl Marmot {
     /// Create a poll with reply (`e`), NIP-22 (`E`, `K`, `P`), or effect tags.
     /// Rejects `imeta`, `option`, `polltype`, `endsAt`, and `response` context tags.
     /// Generated poll tags plus context tags must total at most 32.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
     pub async fn create_tagged_poll(
         &self,
         account_ref: String,

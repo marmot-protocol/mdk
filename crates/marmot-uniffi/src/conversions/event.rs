@@ -38,9 +38,10 @@ fn group_id_from_event(event: &GroupEvent) -> &GroupId {
 }
 
 /// Top-level event firehose, FFI-shaped.
-// FFI enum: see `TimelineSubscriptionUpdateFfi` — UniFFI lowers each variant
-// by value, so boxing wouldn't change the wire size.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI enums cross the FFI by value; boxing changes the binding shape"
+)]
 #[derive(Clone, Debug, uniffi::Enum)]
 pub enum MarmotEventFfi {
     GroupJoined {

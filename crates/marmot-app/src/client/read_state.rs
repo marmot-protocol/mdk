@@ -135,7 +135,6 @@ pub(crate) struct AccountAnswers {
     pub(crate) key_package_maintenance_status: ReadAnswer<Option<KeyPackageLifecycleState>>,
     pub(crate) durably_owned_key_packages: ReadAnswer<Vec<KeyPackage>>,
     pub(crate) periodic_maintenance_policy: ReadAnswer<PeriodicMaintenancePolicy>,
-    #[cfg_attr(not(test), allow(dead_code))] // Only the oracle reads it.
     pub(crate) maintenance_paused: bool,
     pub(crate) backup_restore_status: BackupRestoreStatus,
     /// A receiver of the client's backup-restore progress channel, which
@@ -470,7 +469,7 @@ impl ReadState {
 
     /// Whether the host may see a group in the mirror; `None` outside it,
     /// where every group read already answers `UnknownGroup`.
-    #[cfg_attr(not(test), allow(dead_code))] // Only the oracle reads it.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn host_may_see(&self, group_id: &GroupId) -> Option<bool> {
         self.groups.get(group_id).map(|group| group.host_may_see)
     }
@@ -552,7 +551,13 @@ impl ReadState {
     /// quarantined nor awaiting hydration) and the host may see, at the
     /// committed roster revision it recorded. A group with no roster, or
     /// whose revision read failed, is not trusted.
-    #[cfg_attr(not(test), allow(dead_code))] // People search reads it (mdk#2983 slice 6).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "people search (mdk#2983 slice 6) reads it; only tests do so far"
+        )
+    )]
     pub(crate) fn trusted_rosters(&self) -> Vec<(GroupId, RosterRevision)> {
         let mut trusted: Vec<(GroupId, RosterRevision)> = self
             .groups
@@ -570,7 +575,13 @@ impl ReadState {
     /// The members of each roster this version trusts, read from `storage`
     /// at the revisions it recorded alone (mdk#3273 PR 6): a roster written
     /// since, which no version has published yet, never matches.
-    #[cfg_attr(not(test), allow(dead_code))] // People search reads it (mdk#2983 slice 6).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "people search (mdk#2983 slice 6) reads it; only tests do so far"
+        )
+    )]
     pub(crate) fn trusted_roster_members(
         &self,
         storage: &storage_sqlite::SqliteAppStorage,
@@ -2076,7 +2087,10 @@ pub(crate) fn with_uploads_in_flight(
 /// with what they were read at. `earlier` is the entry this one replaces,
 /// whose app components are kept while they hold; `recovery` is the
 /// publish's recovery read.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a separately read part of the group entry"
+)]
 fn group_entry(
     client: &AppClient,
     group_id: &GroupId,

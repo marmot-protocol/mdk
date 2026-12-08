@@ -74,7 +74,10 @@ impl Identity {
     /// Load or create an identity initializing `default_ciphersuite` plus each
     /// suite in `extra_ciphersuites`. Strictly lazy: never generates keys or
     /// requests proofs for unrequested ciphersuites.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public constructor; each input is a distinct identity, storage or proof dependency"
+    )]
     pub fn load_or_generate_for_ciphersuites<S>(
         default_ciphersuite: Ciphersuite,
         extra_ciphersuites: &[Ciphersuite],

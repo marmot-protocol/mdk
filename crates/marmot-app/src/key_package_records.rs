@@ -404,7 +404,10 @@ mod merge_tests {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct column of the slot record it writes"
+    )]
     fn record_on_slot(
         account: &str,
         slot: &str,

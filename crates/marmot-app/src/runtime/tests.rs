@@ -4623,8 +4623,13 @@ async fn idle_ticks_with_device_groups_and_no_backups_stop_history_dispatch() {
 /// three idle ticks, and the writer transactions those ticks took.
 struct IdleTicks {
     runtime: MarmotAppRuntime,
-    // Read only by the device-groups variant, which needs the feature.
-    #[cfg_attr(not(feature = "test-policy-overrides"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "test-policy-overrides"),
+        expect(
+            dead_code,
+            reason = "only the device-groups variant reads it, and it needs the feature"
+        )
+    )]
     dispatched_at_startup: u64,
     app_writes: u64,
     session_writes: u64,

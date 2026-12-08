@@ -568,7 +568,10 @@ impl AppClient {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries the delivery metadata fields directly"
+    )]
     fn try_history_delivery_event(
         &self,
         exchange: &Exchange,
@@ -1128,7 +1131,10 @@ impl AppClient {
 
     /// A parked delivery's chat, its sender while still a sibling, and its
     /// bundle key and hash, opened again with this device's history key.
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "one tuple of the opened chat, sender, key and hash"
+    )]
     fn open_parked_history_delivery(
         &self,
         exchange: &Exchange,

@@ -50,7 +50,10 @@ impl AppClient {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct field of the recovery audit record"
+    )]
     pub(crate) fn record_need_changed(
         &self,
         group: Option<&GroupId>,

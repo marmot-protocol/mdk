@@ -5357,8 +5357,10 @@ fn relay_rejection_endpoint_failure(
 }
 
 #[cfg(test)]
-// Test fixtures dial local relays directly.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures dial local relays directly"
+)]
 mod tests {
     use super::*;
     use crate::{NostrKeyPackagePublication, SubscriptionAttempt};

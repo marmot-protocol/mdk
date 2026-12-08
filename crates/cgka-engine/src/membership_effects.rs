@@ -283,8 +283,10 @@ impl<S: StorageProvider> Engine<S> {
 }
 
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 mod tests {
     use super::*;
     use crate::distributed_convergence::tests::test_engine;

@@ -134,7 +134,10 @@ pub struct SweepReport {
 
 /// The sweep lock, held by a test. See [`MediaStore::hold_sweep_for_test`].
 #[cfg(any(test, feature = "test-support"))]
-pub struct SweepHoldForTest<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, SweepCursor>);
+pub struct SweepHoldForTest<'a>(
+    #[expect(dead_code, reason = "the guard is held for its lock, never read")]
+    std::sync::MutexGuard<'a, SweepCursor>,
+);
 
 #[derive(Default)]
 struct SweepCursor {
@@ -477,7 +480,10 @@ impl<C: MediaCatalog> MediaStore<C> {
     /// Publishes `byte_len` bytes of plaintext from `body`, which must hash
     /// to `digest`, for `target`. A present ready file with the same content
     /// is attached instead, without reading `body`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the content, its digest, and the cancel hook are independent publish inputs"
+    )]
     pub fn publish(
         &self,
         target: &dyn PublishTarget,

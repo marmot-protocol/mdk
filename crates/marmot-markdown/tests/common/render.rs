@@ -5,8 +5,6 @@
 //! audited end-to-end. Output mirrors the CommonMark reference renderer
 //! closely enough for hand-written equivalence tests.
 
-#![allow(dead_code, unused_imports)]
-
 use marmot_markdown::{Alignment, AutolinkKind, Block, Document, Inline, ListKind, TimestampStyle};
 
 pub fn render(doc: &Document) -> String {

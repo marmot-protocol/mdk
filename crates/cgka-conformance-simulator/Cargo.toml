@@ -89,3 +89,6 @@ tracing-subscriber.workspace = true
 rusqlite.workspace = true
 stateright.workspace = true
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

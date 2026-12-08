@@ -7541,7 +7541,10 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fallback client is a bare SDK client against a local relay, outside the proxy policy"
+)]
 async fn publish_allows_independent_account_registration() {
     use nostr_relay_builder::{LocalRelay, RelayBuilder};
     use nostr_sdk::prelude::{EventBuilder, Keys};

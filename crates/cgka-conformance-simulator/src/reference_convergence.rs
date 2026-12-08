@@ -408,7 +408,10 @@ fn attach_witnesses(input: &ReferenceInput, graph: &mut BTreeMap<String, Materia
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a separate view of the selected branch graph"
+)]
 fn proposal_disposition(
     input: &ReferenceInput,
     proposal: &ReferenceProposal,

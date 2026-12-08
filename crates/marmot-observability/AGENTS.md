@@ -26,12 +26,12 @@ The code that ships diagnostics off the device (step 6 of the 2026-10 architectu
   telemetry origin, the exporters' runtime config and the audit destination go on `wiring`.
 - **No files.** Production code creates and opens no files. `marmot-app` keeps every audit and id file on
   `fs-private`; the audit OTLP sender gets an owned batch. `clippy.toml` bans std and tokio file creation and opening;
-  only a test that writes a temporary file allows the lint.
+  only a test that writes a temporary file expects the lint.
 - **Every collector client goes through `collector_host_safety`.** It validates every resolved address, pins it,
   disables redirects and system proxies, takes TLS trust from the configured URL, and applies the connect and request
   timeouts; loopback is allowed only for an exact loopback test endpoint. It builds clients through the process-wide
   `http_builder` `marmot-app` hands in (`hand_in_http_builder`, the process SOCKS5 policy); until then it builds none,
-  so nothing dials. `clippy.toml` bans direct reqwest constructors: allow the lint only where a fresh builder goes
+  so nothing dials. `clippy.toml` bans direct reqwest constructors: expect the lint only where a fresh builder goes
   straight into the helper, or in a test fixture. The audit OTLP sender also rejects retired hosts (`host_is_retired`)
   before the helper; product analytics and relay telemetry have no denylist (adding one is its own change). See
   `docs/marmot-architecture/overview/dial-safety.md`.

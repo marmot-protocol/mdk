@@ -711,7 +711,10 @@ pub async fn run_directory_sync_worker<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the event loop's mutable state is borrowed field by field"
+)]
 fn handle_directory_plane_event<R: DirectoryResources + DirectoryObserver + BlockListSink>(
     event: Result<DirectoryRelayPlaneEvent, tokio::sync::broadcast::error::RecvError>,
     directory: &Directory<R>,

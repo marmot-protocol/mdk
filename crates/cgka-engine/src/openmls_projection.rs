@@ -40,8 +40,10 @@ use crate::canonicalization::{
 use crate::convergence::BranchCandidate;
 
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 #[path = "openmls_projection/tests.rs"]
 mod graph_tests;
 
@@ -1007,7 +1009,10 @@ fn replay_openmls_messages_prevalidated_output<S: StorageProvider>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of replay context shared down the projection call chain"
+)]
 fn replay_openmls_messages_prevalidated_output_inner<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -1149,7 +1154,10 @@ pub fn materialize_openmls_candidate_paths<S: StorageProvider>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of replay context shared down the projection call chain"
+)]
 fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -1171,7 +1179,7 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
         budget.consume()?;
         // Test-only probe measurement (see clippy.toml).
         #[cfg(test)]
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods, reason = "test-only probe measurement")]
         let probe_started = std::time::Instant::now();
         let replay = replay_openmls_messages_prevalidated_output_inner(
             storage,
@@ -1285,7 +1293,10 @@ struct SharedSeenBatch {
     shared_seen_message_ids: Option<std::sync::Arc<BTreeSet<String>>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of replay context shared down the projection call chain"
+)]
 fn canonicalize_openmls_batch_prevalidated<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -1398,7 +1409,10 @@ pub fn canonicalize_stored_openmls_messages<S: StorageProvider>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of canonicalization context from the pass that calls it"
+)]
 pub(crate) fn canonicalize_stored_openmls_messages_with_profile_policy<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -1698,7 +1712,10 @@ pub(crate) fn missing_anchor_is_proven_local_history_with_anchored_epochs<S: Sto
     // run behind their failed-rewind quarantine gates (see clippy.toml).
     let provider = EngineOpenMlsProvider::<S>::new(crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group.id.as_slice());
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "history lineage proof runs only behind its caller's failed-rewind quarantine gate"
+    )]
     let Some(live_group) = MlsGroup::load(provider.storage(), &mls_gid).map_err(|error| {
         EngineError::Backend(format!("load group for history lineage proof: {error:?}"))
     })?
@@ -1748,8 +1765,10 @@ pub(crate) fn missing_anchor_is_proven_local_history_with_anchored_epochs<S: Sto
     Ok(true)
 }
 
-// Seeds the pass, which runs only behind its quarantine gate (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "seeds the pass, which runs only behind its quarantine gate"
+)]
 fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -2801,8 +2820,10 @@ fn candidate_branch_enumeration_halt_reason(err: &OpenMlsProjectionError) -> &'s
     }
 }
 
-// Same shared-context argument set as `build_stored_openmls_candidate_paths`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same shared-context argument set as build_stored_openmls_candidate_paths"
+)]
 fn candidate_path_peel_context<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -2892,8 +2913,10 @@ fn capture_candidate_tip_context<S: StorageProvider>(
     let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    // Reads the candidate tip this rewind window just replayed (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads the candidate tip this rewind window just replayed"
+    )]
     let Some(mls_group) = MlsGroup::load(
         <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::storage(&provider),
         &mls_gid,
@@ -2916,9 +2939,10 @@ fn capture_candidate_tip_context<S: StorageProvider>(
     }))
 }
 
-// The last two arguments carry independent replay context; folding them into a
-// struct would just relocate the same fields.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the last two arguments carry independent replay context; a struct would only relocate them"
+)]
 fn build_stored_openmls_candidate_paths<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -2947,7 +2971,10 @@ fn build_stored_openmls_candidate_paths<S: StorageProvider>(
 // Frozen pre-continuation BFS: deliberately independent of CandidateSearch to
 // detect changes in probe order and deduplication, not just slice-size parity.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "frozen reference copy of the pre-continuation BFS keeps its original signature"
+)]
 fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -3164,8 +3191,10 @@ fn pending_proposal_messages(
     Ok(proposals)
 }
 
-// Screen standalone proposals inside a gated convergence pass or rewind window (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "screens standalone proposals inside a gated convergence pass or rewind window"
+)]
 fn unscreened_legacy_proposals_at_epoch<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -3193,7 +3222,10 @@ fn unscreened_legacy_proposals_at_epoch<S: StorageProvider>(
     Ok(epoch_proposals)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of replay context shared down the projection call chain"
+)]
 fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -3245,8 +3277,10 @@ fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
     Ok(())
 }
 
-// See `build_stored_openmls_candidate_paths` — same shared-context argument set.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same shared-context argument set as build_stored_openmls_candidate_paths"
+)]
 fn probe_candidate_path<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -3341,8 +3375,10 @@ pub fn apply_openmls_canonicalization_result<S: StorageProvider>(
 
 /// Apply with the caller's profile-admission policy, preserving each new commit's activity.
 /// Already-applied prefixes and checkpoint-restored own commits do not regenerate activity.
-// The pass's apply, behind its quarantine gate; a window that failed to restore fails the pass before this (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the pass's apply, behind its quarantine gate; a window that failed to restore fails the pass first"
+)]
 pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -3851,8 +3887,10 @@ pub(crate) fn recover_interrupted_apply_snapshot<S: StorageProvider>(
     rollback_and_release_group_snapshot(storage, group_id, snapshot)
 }
 
-// Runs on a canonical advance inside a pass or confirm, both behind their gates, or inside a rewind window on its rewound state (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on a canonical advance inside a gated pass or confirm, or on a rewind window's rewound state"
+)]
 pub(crate) fn retain_current_group_epoch_snapshot<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -4072,8 +4110,10 @@ enum ReplayedRecord {
     Final,
 }
 
-// Replay inside the pass or a rewind window reads and writes the record and OpenMLS state it replayed (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "replay inside the pass or a rewind window reads and writes the state it replayed"
+)]
 fn update_group_record_from_replay<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -4596,8 +4636,10 @@ fn project_pending_canonicalization_messages(
 /// Authenticate messages against successive source trees for probe or canonical apply.
 /// `retain_replayed_anchors` enables durable apply and per-commit presentation deltas;
 /// probes omit both while still validating the complete candidate branch.
-// Replays inside a rewind window, where the rewound record and OpenMLS state are the state being replayed (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "replays inside a rewind window, where the rewound record and OpenMLS state are being replayed"
+)]
 fn process_openmls_messages_inner<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -5496,7 +5538,10 @@ pub(crate) fn retained_anchor_epoch_from_snapshot_name(name: &str) -> Option<u64
 /// contained rewind window, then restore live state. `Ok(None)` when no anchor
 /// is retained for `epoch`, it vanished before the rewind, or it restores a
 /// different epoch.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of the rewind window's context plus the read it runs"
+)]
 pub(crate) fn with_retained_anchor_group<S: StorageProvider, T>(
     storage: &S,
     rewinds: &Rewinds,
@@ -5541,8 +5586,10 @@ fn read_retained_anchor_group<S: StorageProvider, T>(
     }
     let provider = EngineOpenMlsProvider::<S>::new(crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    // Loads the retained anchor this contained window rewound to, on purpose (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "loads the retained anchor this contained window rewound to, on purpose"
+    )]
     let historical_group = MlsGroup::load(provider.storage(), &mls_gid)
         .map_err(|error| EngineError::Backend(format!("load retained anchor: {error:?}")))?
         .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
@@ -5841,7 +5888,9 @@ mod unresolved_commit_state_tests {
 /// exactly the one a hand-built [`CandidateBranchPeel`] cannot show: that the
 /// verdict survives losing the contexts.
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 #[path = "openmls_projection/tests/candidate_replay.rs"]
 mod candidate_branch_peel_halt_tests;

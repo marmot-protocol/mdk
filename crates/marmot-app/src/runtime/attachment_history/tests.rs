@@ -40,9 +40,9 @@ async fn cached_attachment_policy_reads_preserve_first_open_history() {
 
 /// Concurrent cache-lock waits consume one scope each and remain snapshot-visible without evicting history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(
+#[expect(
     clippy::await_holding_lock,
-    reason = "Exercise snapshotting while an independent native cache resource is held."
+    reason = "the test snapshots while an independent native cache lock is held"
 )]
 async fn blocked_attachment_policy_reads_use_one_scope_each() {
     const READS: usize = 8;
@@ -97,9 +97,9 @@ async fn blocked_attachment_policy_reads_use_one_scope_each() {
 
 /// Dropping the host future cannot hide a still-running blocking read; its last owner records abandonment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(
+#[expect(
     clippy::await_holding_lock,
-    reason = "Exercise cancellation while an independent native read resource is held."
+    reason = "the test cancels while an independent native read lock is held"
 )]
 async fn dropped_attachment_future_keeps_worker_observable_until_exit() {
     let (_dir, runtime, account) = cached_diagnostic_runtime();

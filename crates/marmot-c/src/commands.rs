@@ -16,6 +16,7 @@
 //! block.
 
 use crate::attachment_access::MarmotAttachmentLocalBytes;
+use crate::macros::CEnum;
 use crate::types::MarmotNativeStartupSnapshot;
 use crate::types::avatar::{MarmotAvatarAssetList, MarmotAvatarBytesList};
 use crate::types::presentation::{MarmotPresentedChatListSnapshot, MarmotPresentedChatRow};

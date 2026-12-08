@@ -249,6 +249,9 @@ pub use stateful_generator::{PUBLIC_APP_LARGE_GROUP_FAMILY, generate_public_app_
 #[cfg(test)]
 extern crate self as cgka_conformance_simulator;
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the binary's `main` and helpers are unused when it is compiled as a test module"
+)]
 #[path = "bin/cgka-conformance-campaign.rs"]
 mod campaign_bin;

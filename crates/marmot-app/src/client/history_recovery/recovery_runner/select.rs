@@ -852,7 +852,10 @@ fn is_epoch_gap(candidate: &Candidate, epoch_gap_groups: &BTreeSet<Vec<u8>>) -> 
 /// has been served; without it (an explicit pass) every eligible unit of every
 /// class is served once, and then the pick ends. Re-checks run only when NO
 /// debt unit is eligible on any relay (including relays in `excluded_relays`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "survey, memory, hints and limits are separate pick inputs"
+)]
 pub(super) fn pick_many(
     survey: Survey,
     memory: &mut Memory,
@@ -1038,7 +1041,10 @@ pub(super) fn pick_many(
 /// `excluded_relays`), healthy non-demoted routes first and least recently
 /// served first, once no debt unit is eligible. `next_due` is the debt's; the
 /// re-checks' due times join it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "candidates, memory, clock and limits are separate pick inputs"
+)]
 fn pick_rechecks_many(
     rechecks: Vec<Candidate>,
     memory: &mut Memory,
@@ -1166,7 +1172,10 @@ pub(super) enum BegunBatch {
 }
 
 /// Plan one unit without recording caps or charging an attempt yet.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn, admission and unit inputs stay separate borrows"
+)]
 fn plan_unit(
     turn: &DebtTurn<'_>,
     admission: &mut Admission<'_>,
@@ -1304,7 +1313,10 @@ fn plan_unit(
 /// Peers that require NIP-77 comparison, no longer owe overlapping windows,
 /// are blocked/ineligible, or would exceed the remaining hourly attempt cap
 /// are skipped without charging attempts.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn, admission and candidate inputs stay separate borrows"
+)]
 pub(super) fn begin_batch(
     turn: &DebtTurn<'_>,
     admission: &mut Admission<'_>,

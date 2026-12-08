@@ -100,8 +100,10 @@ fn parse_proxy(endpoint: &str) -> Result<SocketAddr, &'static str> {
 }
 
 /// Build an SDK client, refusing connections when configuration is invalid.
-// The one sanctioned SDK client constructor; see this crate's `clippy.toml`.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one sanctioned SDK client constructor"
+)]
 pub fn nostr_builder(config: Result<Option<Arc<ProxyConfig>>, &'static str>) -> ClientBuilder {
     let builder = Client::builder();
     let (builder, authenticated) = match config {
@@ -432,7 +434,10 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the handshake callback must return tungstenite's large `ErrorResponse` as its error"
+    )]
     async fn native_upgrade_matches_sdk() {
         use nostr_sdk::transport::websocket::DefaultWebsocketTransport;
         use tungstenite::handshake::server::Request;

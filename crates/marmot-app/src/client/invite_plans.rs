@@ -732,7 +732,10 @@ impl AppClient {
     /// Persist a durable batched invite plan from resolved member outcomes and
     /// drive as many ready batches synchronously as `MAX_BATCHES_PER_INVITE_CALL`
     /// and relay confirmations allow.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a separate option of the invite plan it starts"
+    )]
     pub(crate) async fn start_and_run_durable_invite_plan(
         &mut self,
         group_id: &GroupId,
@@ -1146,7 +1149,10 @@ impl AppClient {
         Ok(outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "plan state and per-call driving limits stay separate"
+    )]
     async fn drive_invite_plan_inner(
         &mut self,
         group_id: &GroupId,

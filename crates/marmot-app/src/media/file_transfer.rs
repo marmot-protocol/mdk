@@ -227,7 +227,10 @@ impl PrivateMediaFile {
         Ok(file)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests inspect the staged file path")
+    )]
     pub(crate) fn path(&self) -> &Path {
         self.file.path()
     }
@@ -407,7 +410,10 @@ fn read_tag(input: &mut dyn Read) -> Result<[u8; 16], AppError> {
 /// Authenticate and hash the complete `len`-byte ciphertext read from
 /// `input`, writing the plaintext to `output` (a discard sink when only
 /// verifying). Reads once, front to back; never retains a whole array.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of the encrypted file layout or its sink"
+)]
 pub(crate) fn decrypt_file_to_writer(
     input: &mut dyn Read,
     len: u64,
@@ -543,7 +549,10 @@ impl Read for DecryptingReader<'_> {
 /// authenticate the ciphertext without writing plaintext anywhere. The caller
 /// retains source/attempt permission and publishes the body into the media
 /// store, decrypting it again as it writes.
-#[allow(clippy::too_many_arguments)] // Shared media policy, protected sink and operation controls.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared media policy, protected sink and operation controls"
+)]
 pub(crate) async fn download_file(
     reference: super::MediaAttachmentReference,
     media_key: super::MediaKey<'_>,

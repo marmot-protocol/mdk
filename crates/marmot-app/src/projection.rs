@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "the old projection store is kept only for migration reads, which use part of it"
+)]
 
 use std::fs;
 use std::path::PathBuf;
