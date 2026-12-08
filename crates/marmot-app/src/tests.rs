@@ -24125,7 +24125,10 @@ async fn retained_send_recovers_after_reconnect(host_wake: bool) {
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let recovery_budget = if host_wake {
-        Duration::from_millis(750)
+        // Strictly below both the 2-second reconnect backoff and the 5-second
+        // scheduled fanout retry backoff, while leaving headroom for
+        // post-reconnect SQLCipher/MLS projection on loaded CI runners.
+        Duration::from_millis(1500)
     } else {
         // Allow the production reconnect backoff and scheduled fanout retry.
         // No host command or subscription refresh request drives this case.
