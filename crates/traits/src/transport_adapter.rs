@@ -328,6 +328,10 @@ pub struct OutboundFanout {
     /// asked for it directly (mdk#2332). See [`Self::host_change_kind`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_change_kind: Option<String>,
+    /// Whether this pending commit re-syncs a member. See
+    /// [`Self::is_member_resync`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    member_resync: bool,
     /// Per target, the acknowledgement that ended it `Accepted` without a
     /// publish answer. Empty until one does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -382,6 +386,8 @@ struct OutboundFanoutWire {
     #[serde(default)]
     host_change_kind: Option<String>,
     #[serde(default)]
+    member_resync: bool,
+    #[serde(default)]
     target_acknowledgements: Vec<Option<FanoutAcknowledgement>>,
     #[serde(default)]
     post_confirmation_welcomes: Vec<TransportMessage>,
@@ -426,6 +432,7 @@ impl TryFrom<OutboundFanoutWire> for OutboundFanout {
             reachability_read_at_ms: wire.reachability_read_at_ms,
             queued_intent_id: wire.queued_intent_id,
             host_change_kind: wire.host_change_kind,
+            member_resync: wire.member_resync,
             target_acknowledgements: wire.target_acknowledgements,
             post_confirmation_welcomes: wire.post_confirmation_welcomes,
             post_confirmation_welcomes_pending: wire.post_confirmation_welcomes_pending,
@@ -605,6 +612,7 @@ impl OutboundFanout {
             reachability_read_at_ms: None,
             queued_intent_id: None,
             host_change_kind: None,
+            member_resync: false,
             target_acknowledgements: Vec::new(),
             post_confirmation_welcomes_pending: !post_confirmation_welcomes.is_empty(),
             post_confirmation_welcomes,
@@ -724,6 +732,30 @@ impl OutboundFanout {
     /// (mdk#2332). Immutable once stored (see [`Self::validate_successor_of`]).
     pub fn host_change_kind(&self) -> Option<&str> {
         self.host_change_kind.as_deref()
+    }
+
+    /// Record that this pending commit re-syncs a member, before the fanout
+    /// is first stored. Until the commit may have reached a relay, each send
+    /// first checks that its replacement Welcomes can still be delivered: a
+    /// commit whose Welcome was withdrawn or expired rolls back instead of
+    /// replacing working leaves that no Welcome can restore. The engine sets
+    /// it too when the fanout retires the re-sync's record. A fanout with no
+    /// pending commit is refused.
+    pub fn set_member_resync(&mut self) -> Result<(), TransportAdapterError> {
+        if !matches!(self.mls_state, FanoutMlsState::Pending(_)) {
+            return Err(TransportAdapterError::Other(
+                "only a pending commit's fanout re-syncs a member".into(),
+            ));
+        }
+        self.member_resync = true;
+        Ok(())
+    }
+
+    /// Whether this pending commit re-syncs a member (see
+    /// [`Self::set_member_resync`]). Immutable once stored (see
+    /// [`Self::validate_successor_of`]).
+    pub fn is_member_resync(&self) -> bool {
+        self.member_resync
     }
 
     /// Stored OpenMLS commit row used to restore this pending lifecycle.
@@ -1569,6 +1601,7 @@ impl OutboundFanout {
             && self.pending_origin_message_id == previous.pending_origin_message_id
             && self.queued_intent_id == previous.queued_intent_id
             && self.host_change_kind == previous.host_change_kind
+            && self.member_resync == previous.member_resync
             && self.pending_kind == previous.pending_kind
             && self.created_at_ms == previous.created_at_ms
             && self.post_confirmation_welcomes == previous.post_confirmation_welcomes
@@ -3754,6 +3787,51 @@ mod tests {
             !serde_json::to_string(&unnamed)
                 .unwrap()
                 .contains("queued_intent_id")
+        );
+    }
+
+    #[test]
+    fn a_pending_fanout_marks_a_member_resync_for_good() {
+        let unmarked = OutboundFanout::stage(
+            fanout_request(),
+            Some(crate::engine_state::PendingStateRef::new(4)),
+            Some(GroupId::new(vec![0xD4; 16])),
+            55,
+        )
+        .unwrap();
+
+        let mut resolved = unmarked.clone();
+        resolved.mark_mls_rolled_back().unwrap();
+        assert!(resolved.set_member_resync().is_err());
+
+        let mut marked = unmarked.clone();
+        marked.set_member_resync().unwrap();
+        assert!(marked.is_member_resync());
+        assert!(marked.validate_successor_of(&marked).is_ok());
+        assert!(
+            marked.validate_successor_of(&unmarked).is_err(),
+            "marked after storing"
+        );
+        assert!(
+            unmarked.validate_successor_of(&marked).is_err(),
+            "mark dropped"
+        );
+
+        let stored = serde_json::to_value(&marked).unwrap();
+        let reloaded: OutboundFanout = serde_json::from_value(stored.clone()).unwrap();
+        assert!(reloaded.is_member_resync());
+        let mut legacy = stored;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("member_resync")
+            .unwrap();
+        let legacy: OutboundFanout = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.is_member_resync());
+        assert!(
+            !serde_json::to_string(&unmarked)
+                .unwrap()
+                .contains("member_resync")
         );
     }
 

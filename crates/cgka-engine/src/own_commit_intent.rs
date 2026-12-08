@@ -93,6 +93,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             SendIntent::AppMessage { .. }
             | SendIntent::RecoverMembers { .. }
+            | SendIntent::ResyncMember { .. }
             | SendIntent::Leave { .. }
             | SendIntent::StepDownAndLeave { .. }
             | SendIntent::SelfUpdate { .. }

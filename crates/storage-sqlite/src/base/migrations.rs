@@ -505,6 +505,8 @@ mod migration_0256_leaf_pq_key_incarnation;
 mod migration_0257_leaf_pq_key_held;
 #[path = "migrations/0258_peer_pq_key_pin_sets.rs"]
 mod migration_0258_peer_pq_key_pin_sets;
+#[path = "migrations/0259_member_resync_schema_floor.rs"]
+mod migration_0259_member_resync_schema_floor;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1907,6 +1909,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0258_peer_pq_key_pin_sets",
         suspend_foreign_keys: &[],
         apply: migration_0258_peer_pq_key_pin_sets::apply,
+    },
+    Migration {
+        version: 259,
+        name: "0259_member_resync_schema_floor",
+        suspend_foreign_keys: &[],
+        apply: migration_0259_member_resync_schema_floor::apply,
     },
 ];
 
@@ -6697,6 +6705,23 @@ mod poll_response_edge_tests {
             .query_row("SELECT count(*) FROM avatar_assets", [], |row| row.get(0))
             .unwrap();
         assert_eq!(assets, 6, "held chats keep their bound sources");
+    }
+
+    #[test]
+    fn migration_0259_makes_a_reader_without_member_resync_refuse_the_database() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 259).unwrap();
+        let without_member_resync = MIGRATIONS
+            .iter()
+            .position(|migration| migration.version == 259)
+            .unwrap();
+        assert!(matches!(
+            run(&mut conn, &MIGRATIONS[..without_member_resync]),
+            Err(StorageError::UnsupportedSchemaVersion {
+                found: 259,
+                latest_supported: 258,
+            })
+        ));
     }
 
     #[test]

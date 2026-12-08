@@ -289,8 +289,11 @@ pub enum EngineError {
     #[error("group is unrecoverable and needs a verified repair before it can send")]
     GroupUnrecoverableRepairRequired { group_id: GroupId },
 
-    /// Recovery cannot stage while the source group has unsettled evolution.
-    #[error("group recovery requires a settled source")]
+    /// Recovery, or an admin's [`SendIntent::ResyncMember`], cannot stage
+    /// while the source group has unsettled evolution.
+    ///
+    /// [`SendIntent::ResyncMember`]: crate::engine::SendIntent::ResyncMember
+    #[error("group recovery or member re-sync requires a settled source")]
     GroupRecoveryUnsettled { group_id: GroupId },
 
     /// The authenticated recovery source advanced or changed. Start a fresh

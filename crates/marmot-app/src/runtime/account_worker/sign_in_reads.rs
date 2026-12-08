@@ -264,6 +264,7 @@ impl AccountWorkerCommand {
             | Self::ExporterSecret { .. }
             | Self::InviteMembers { .. }
             | Self::InviteMembersWithPlan { .. }
+            | Self::ResyncMember { .. }
             | Self::RemoveMembers { .. }
             | Self::LeaveGroup { .. }
             | Self::CancelLeave { .. }

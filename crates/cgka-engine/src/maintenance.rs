@@ -16,8 +16,12 @@ use cgka_traits::engine::{KeyPackage, SendIntent, SendResult};
 use cgka_traits::error::EngineError;
 use cgka_traits::group_recovery::GroupRecoverySource;
 use cgka_traits::maintenance::{
-    KeyPackageLifecycleState, MaintenanceObligation, MaintenancePhase, MaintenanceTrigger,
-    PendingKeyPackageReplacement, RetainedKeyPackagePrivateMaterial, TransportFanoutTarget,
+    GroupEvolutionPhase, GroupEvolutionSemantic, KeyPackageLifecycleState, MaintenanceObligation,
+    MaintenancePhase, MaintenanceTrigger, PendingKeyPackageReplacement,
+    RetainedKeyPackagePrivateMaterial, TransportFanoutTarget,
+};
+use cgka_traits::message::{
+    MessageRecord, MessageState, StoredMessagePayload, UnsealedWelcomeOrigin,
 };
 use cgka_traits::storage::{StorageError, StorageProvider};
 use cgka_traits::transport::Timestamp;
@@ -254,6 +258,98 @@ impl<S: StorageProvider> Engine<S> {
                 return Err(EngineError::GroupRecoveryUnsettled {
                     group_id: group_id.clone(),
                 });
+            }
+            // A re-sync descriptor left without staging owns nothing (OpenMLS
+            // holds no pending commit here); two Preparing rows would
+            // quarantine the group on reopen.
+            for record in maintenance.list_group_evolutions_for_group(group_id)? {
+                if record.phase == GroupEvolutionPhase::Preparing
+                    && record.signed_message_id.is_none()
+                    && matches!(record.semantic, GroupEvolutionSemantic::ResyncMember { .. })
+                {
+                    maintenance.delete_group_evolution(&record.id)?;
+                }
+            }
+            maintenance.put_group_evolution(&evolution)?;
+            Ok::<_, EngineError>(())
+        })?;
+        Ok(evolution)
+    }
+
+    /// Record a member re-sync before OpenMLS can stage its remove-and-add
+    /// commit. Like a recovery's descriptor, `Preparing` proves no
+    /// publication escaped, so hydration may abandon the commit; binding the
+    /// commit's first fanout retires it (see [`retire_bound_resync_evolution`]).
+    pub(crate) fn prepare_member_resync(
+        &self,
+        group_id: &GroupId,
+        group: &openmls::group::MlsGroup,
+        member: &MemberId,
+    ) -> Result<cgka_traits::maintenance::DurableGroupEvolution, EngineError> {
+        use cgka_traits::maintenance::{
+            DurableGroupEvolution, GroupEvolutionPhase, GroupEvolutionSemantic,
+        };
+        let source_epoch = EpochId(group.epoch().as_u64());
+        let own_leaf = group
+            .own_leaf_node()
+            .ok_or_else(|| EngineError::Backend("group has no local leaf".into()))?
+            .tls_serialize_detached()
+            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+        let own_leaf_hash = Sha256::digest(&own_leaf).to_vec();
+        let mut hash = Sha256::new();
+        hash.update(b"mdk/member-resync/evolution/v1\0");
+        hash.update((group_id.as_slice().len() as u64).to_be_bytes());
+        hash.update(group_id.as_slice());
+        hash.update(source_epoch.0.to_be_bytes());
+        hash.update(&own_leaf_hash);
+        hash.update((member.as_slice().len() as u64).to_be_bytes());
+        hash.update(member.as_slice());
+        let evolution = DurableGroupEvolution {
+            id: cgka_traits::types::MessageId::new(hash.finalize().to_vec()),
+            group_id: group_id.clone(),
+            source_epoch,
+            target_epoch: EpochId(source_epoch.0.saturating_add(1)),
+            phase: GroupEvolutionPhase::Preparing,
+            semantic: GroupEvolutionSemantic::ResyncMember {
+                member: member.as_slice().to_vec(),
+            },
+            own_leaf_before_hash: Some(own_leaf_hash),
+            removal_members: vec![member.as_slice().to_vec()],
+            signed_message_id: None,
+            pending_ref: None,
+        };
+        self.storage.with_transaction(|storage| {
+            let maintenance = storage
+                .maintenance_storage()
+                .ok_or_else(|| EngineError::Backend("maintenance storage is unavailable".into()))?;
+            // OpenMLS refuses a second staged commit, so a live descriptor
+            // here is one an earlier attempt left without staging: it owns
+            // nothing and the new attempt replaces it. Anything that may own
+            // a signed commit settles first.
+            for record in maintenance.list_group_evolutions_for_group(group_id)? {
+                let live = matches!(
+                    record.phase,
+                    GroupEvolutionPhase::Preparing
+                        | GroupEvolutionPhase::Prepared
+                        | GroupEvolutionPhase::Attempting
+                );
+                if !live {
+                    continue;
+                }
+                let unstaged_resync = record.phase == GroupEvolutionPhase::Preparing
+                    && record.signed_message_id.is_none()
+                    && matches!(record.semantic, GroupEvolutionSemantic::ResyncMember { .. });
+                if unstaged_resync {
+                    maintenance.delete_group_evolution(&record.id)?;
+                } else if matches!(
+                    record.semantic,
+                    GroupEvolutionSemantic::RecoverMembers { .. }
+                        | GroupEvolutionSemantic::ResyncMember { .. }
+                ) {
+                    return Err(EngineError::GroupRecoveryUnsettled {
+                        group_id: group_id.clone(),
+                    });
+                }
             }
             maintenance.put_group_evolution(&evolution)?;
             Ok::<_, EngineError>(())
@@ -851,6 +947,89 @@ impl<S: StorageProvider> Engine<S> {
             .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
         Ok(Sha256::digest(leaf).to_vec())
     }
+}
+
+/// Retire the `Preparing` member re-sync whose commit `fanout` just became
+/// the first durable fanout of, inside the caller's transaction. From here the
+/// fanout owns the publication: hydration restores it and confirm or failure
+/// settles it.
+///
+/// The fanout takes ownership only with every Welcome of the commit bound.
+/// A Welcome left unsealed is marked failed when the commit confirms, and its
+/// device would lose its leaf with nothing to rejoin from, so an incomplete
+/// handoff fails and the caller's transaction rolls back. A Welcome withdrawn
+/// before binding still counts: bound, it keeps its failed state and the send
+/// check rolls the commit back; left out, nothing would.
+///
+/// Returns the fanout to store. The retired record is what names the commit
+/// a member re-sync, so a fanout handed off without the re-sync marker gets
+/// it here: after a restart the marker alone makes each send check that the
+/// replacement Welcomes can still be delivered.
+pub(crate) fn retire_bound_resync_evolution<'a, S: StorageProvider>(
+    storage: &S,
+    fanout: &'a cgka_traits::transport_adapter::OutboundFanout,
+    bound: &[(MessageRecord, UnsealedWelcomeOrigin)],
+) -> Result<std::borrow::Cow<'a, cgka_traits::transport_adapter::OutboundFanout>, EngineError> {
+    let unchanged = Ok(std::borrow::Cow::Borrowed(fanout));
+    let (Some(group_id), Some(origin)) = (fanout.group_id(), fanout.pending_origin_message_id())
+    else {
+        return unchanged;
+    };
+    let Some(maintenance) = storage.maintenance_storage() else {
+        return unchanged;
+    };
+    let Some(record) = maintenance
+        .list_group_evolutions_for_group(group_id)?
+        .into_iter()
+        .find(|record| {
+            record.phase == GroupEvolutionPhase::Preparing
+                && matches!(record.semantic, GroupEvolutionSemantic::ResyncMember { .. })
+                && record.signed_message_id.as_ref() == Some(origin)
+        })
+    else {
+        return unchanged;
+    };
+    let from_origin = |welcome_origin: &UnsealedWelcomeOrigin| matches!(welcome_origin, UnsealedWelcomeOrigin::StagedCommit(id) if id == origin);
+    let incomplete = || {
+        EngineError::Backend(
+            "a member re-sync's first fanout must bind every Welcome of its commit".into(),
+        )
+    };
+    if !bound
+        .iter()
+        .any(|(_, welcome_origin)| from_origin(welcome_origin))
+    {
+        return Err(incomplete());
+    }
+    for message in storage.list_messages_in_states(
+        group_id,
+        &[
+            MessageState::Sent,
+            MessageState::Failed,
+            MessageState::Processed,
+        ],
+        record.source_epoch,
+    )? {
+        if message.epoch != record.source_epoch {
+            continue;
+        }
+        let payload = StoredMessagePayload::decode(&message.payload)
+            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+        if let StoredMessagePayload::UnsealedWelcome { origin, .. } = &payload
+            && from_origin(origin)
+        {
+            return Err(incomplete());
+        }
+    }
+    let mut fanout = std::borrow::Cow::Borrowed(fanout);
+    if !fanout.is_member_resync() {
+        fanout
+            .to_mut()
+            .set_member_resync()
+            .map_err(|error| EngineError::Backend(format!("member re-sync fanout: {error}")))?;
+    }
+    maintenance.delete_group_evolution(&record.id)?;
+    Ok(fanout)
 }
 
 /// Compensate an evolution whose exact bytes have never left the engine.

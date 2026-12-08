@@ -1,0 +1,32 @@
+---
+source: crates/traits/tests/snapshots.rs
+expression: "SendIntent::ResyncMember\n{\n    group_id: gid(), member: mem_id(), key_packages:\n    vec![KeyPackage::new(vec![0xEF; 4])],\n}"
+---
+{
+  "ResyncMember": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "member": [
+      97,
+      108,
+      105,
+      99,
+      101
+    ],
+    "key_packages": [
+      {
+        "bytes": [
+          239,
+          239,
+          239,
+          239
+        ],
+        "protocol_profile": "legacy"
+      }
+    ]
+  }
+}

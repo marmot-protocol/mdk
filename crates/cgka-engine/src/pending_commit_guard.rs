@@ -24,9 +24,12 @@ const TRACE_TARGET: &str = "cgka_engine::pending_commit_guard";
 /// so a failed cleanup records its group and exact stored `ProposalRef`s here
 /// instead of silently dropping them. Normal engine retry and send paths resume
 /// the atomic cleanup transaction before reading or mutating the group.
+/// A recovery or re-sync whose rollback failed records its evolution id the
+/// same way, so the retry rolls back the descriptor with the staged commit.
 #[derive(Clone, Default)]
 pub(crate) struct UnfinishedStagingCleanups {
     pending: Arc<Mutex<HashMap<GroupId, Vec<ProposalRef>>>>,
+    recovery_evolutions: Arc<Mutex<HashMap<GroupId, MessageId>>>,
 }
 
 impl UnfinishedStagingCleanups {
@@ -51,11 +54,46 @@ impl UnfinishedStagingCleanups {
             .cloned()
     }
 
+    pub(crate) fn record_recovery(&self, group_id: GroupId, evolution_id: MessageId) {
+        self.recovery_evolutions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(group_id, evolution_id);
+    }
+
+    pub(crate) fn pending_recovery(&self, group_id: &GroupId) -> Option<MessageId> {
+        self.recovery_evolutions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(group_id)
+            .cloned()
+    }
+
     pub(crate) fn clear(&self, group_id: &GroupId) {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(group_id);
+        self.recovery_evolutions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(group_id);
+    }
+}
+
+/// Roll back an unpublished recovery or re-sync evolution together with its
+/// staged commit. When the descriptor is already gone, nothing else owns the
+/// staged commit, so clear it alone.
+pub(crate) fn rollback_recovery_or_clear_staged<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    evolution_id: &MessageId,
+) -> Result<(), EngineError> {
+    match crate::maintenance::rollback_recovery_stage(storage, group_id, evolution_id) {
+        Err(EngineError::Storage(StorageError::NotFound)) => {
+            Ok(cleanup_staged_commit_and_proposals(storage, group_id, &[])?)
+        }
+        result => result,
     }
 }
 
@@ -179,12 +217,23 @@ impl<S: StorageProvider> Drop for PendingCommitCleanupGuard<S> {
             return;
         }
 
-        if self.recovery_evolution.is_some() {
-            if self.rollback_recovery().is_err() {
+        // A failed rollback hands the evolution id to the engine, as a failed
+        // cleanup below hands over its proposal refs, so the next retry or
+        // send rolls the descriptor and staged commit back.
+        if let Some(evolution_id) = self.recovery_evolution.take() {
+            if rollback_recovery_or_clear_staged(
+                self.storage.as_ref(),
+                &self.group_id,
+                &evolution_id,
+            )
+            .is_err()
+            {
+                self.unfinished_cleanups
+                    .record_recovery(self.group_id.clone(), evolution_id);
                 tracing::warn!(
                     target: TRACE_TARGET,
                     method = "drop",
-                    "pending recovery guard could not compensate unpublished evolution"
+                    "pending recovery guard could not compensate unpublished evolution; deferred to engine retry"
                 );
             }
             return;
@@ -436,5 +485,102 @@ mod tests {
 
         drop(observer);
         alice_storage.close().unwrap();
+    }
+
+    #[test]
+    fn failed_recovery_rollback_is_deferred_and_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-guard-recovery.sqlite");
+        let key = SqlCipherKey::raw([0x43; 32]);
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let crypto = new_crypto();
+        let provider =
+            EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+        let signer = SignatureKeyPair::new(SUITE.signature_algorithm()).unwrap();
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(vec![0x33; 32]).into(),
+            signature_key: signer.public().into(),
+        };
+        let create_cfg = MlsGroupCreateConfig::builder()
+            .ciphersuite(SUITE)
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let mut group = MlsGroup::new(&provider, &signer, &create_cfg, credential).unwrap();
+        let _staged = group
+            .commit_builder()
+            .load_psks(provider.storage())
+            .unwrap()
+            .build(provider.crypto(), &signer, |_| true)
+            .unwrap()
+            .stage_commit(&provider)
+            .unwrap();
+        assert!(group.pending_commit().is_some());
+
+        // Every OpenMLS write fails, so the guard can neither roll back the
+        // evolution nor clear the staged commit on Drop.
+        let observer = Connection::open(&path).unwrap();
+        open_hardened_sqlcipher(&observer, &key, SqlCipherHardening::live_cache()).unwrap();
+        observer
+            .execute_batch(
+                "CREATE TRIGGER fail_openmls_delete BEFORE DELETE ON openmls_values \
+                 BEGIN SELECT RAISE(ABORT, 'injected-openmls-fault'); END; \
+                 CREATE TRIGGER fail_openmls_update BEFORE UPDATE ON openmls_values \
+                 BEGIN SELECT RAISE(ABORT, 'injected-openmls-fault'); END; \
+                 CREATE TRIGGER fail_openmls_insert BEFORE INSERT ON openmls_values \
+                 BEGIN SELECT RAISE(ABORT, 'injected-openmls-fault'); END;",
+            )
+            .unwrap();
+
+        let storage_arc = Arc::new(storage.clone());
+        let unfinished_cleanups = UnfinishedStagingCleanups::default();
+        let group_id = GroupId::new(group.group_id().as_slice().to_vec());
+        // The descriptor is already gone, so recovery falls back to clearing
+        // the staged commit, which the fault blocks too.
+        let evolution_id = MessageId::new(vec![0x44; 32]);
+        {
+            let mut guard = PendingCommitCleanupGuard::arm(
+                Arc::clone(&storage_arc),
+                unfinished_cleanups.clone(),
+                group_id.clone(),
+            );
+            guard.set_recovery_evolution(evolution_id.clone());
+        }
+        assert_eq!(
+            unfinished_cleanups.pending_recovery(&group_id),
+            Some(evolution_id.clone()),
+            "a failed recovery rollback must hand its evolution to the engine"
+        );
+        assert!(
+            MlsGroup::load(storage.mls_storage(), group.group_id())
+                .unwrap()
+                .unwrap()
+                .pending_commit()
+                .is_some()
+        );
+
+        observer
+            .execute_batch(
+                "DROP TRIGGER fail_openmls_delete; DROP TRIGGER fail_openmls_update; \
+                 DROP TRIGGER fail_openmls_insert;",
+            )
+            .unwrap();
+        let recorded = unfinished_cleanups
+            .pending_recovery(&group_id)
+            .expect("the evolution stays owned until resumed");
+        rollback_recovery_or_clear_staged(storage_arc.as_ref(), &group_id, &recorded)
+            .expect("resumed recovery cleanup succeeds once the fault clears");
+        unfinished_cleanups.clear(&group_id);
+        assert!(unfinished_cleanups.pending_recovery(&group_id).is_none());
+        assert!(
+            MlsGroup::load(storage.mls_storage(), group.group_id())
+                .unwrap()
+                .unwrap()
+                .pending_commit()
+                .is_none()
+        );
+
+        drop(observer);
+        storage.close().unwrap();
     }
 }

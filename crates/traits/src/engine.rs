@@ -280,6 +280,27 @@ pub enum SendIntent {
         group_id: GroupId,
         members: Vec<GroupMemberRecovery>,
     },
+    /// Replace a stuck member's device leaves with fresh KeyPackages from
+    /// the same devices, in one admin Commit.
+    ///
+    /// Every KeyPackage must belong to `member`, a current member other than
+    /// this device's account. A KeyPackage whose signature key matches one of
+    /// the member's current leaves replaces that leaf by value; a second one
+    /// from the same device is skipped; one from a device not in the group is
+    /// added. The member's other leaves and the admin set stay as they are.
+    /// The engine refuses the intent when no KeyPackage matches a current
+    /// leaf, and in a device group. Like [`SendIntent::RecoverMembers`] it is
+    /// never queued ([`EngineError::GroupRecoveryUnsettled`] while the group
+    /// is unsettled) and never reissued after branch supersession. A durable
+    /// `Preparing` record owns the staged Commit until its first fanout is
+    /// bound, so a reopen before then abandons the Commit and its Welcomes,
+    /// and a reopen after resumes that same publication. As with every staged
+    /// Commit, a host must bind its fanout before publishing it.
+    ResyncMember {
+        group_id: GroupId,
+        member: MemberId,
+        key_packages: Vec<KeyPackage>,
+    },
     /// Remove existing members from the group.
     RemoveMembers {
         group_id: GroupId,

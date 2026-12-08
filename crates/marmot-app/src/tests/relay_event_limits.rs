@@ -283,6 +283,160 @@ async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
     );
 }
 
+/// A member re-sync sent straight through the runtime is judged as an
+/// invite is: when its Welcome fits none of the member's inbox relays, the
+/// Commit rolls back unsent, so the member's device is never removed without
+/// the Welcome that adds it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_resync_whose_welcome_fits_no_inbox_relay_is_rolled_back_unsent() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_with_event_limits(&dir, relay.clone(), &[("wss://inbox.example", 200)]);
+    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let mut bob_client = app.client("bob").await.unwrap();
+    bob_client.publish_key_package().await.unwrap();
+    let mut alice = app.client("alice").await.unwrap();
+    let group = alice
+        .create_group("resync", &[bob.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    // Bob's inbox moves to a relay too small for any Welcome.
+    remember_member_inbox_at(&app, &bob.account_id_hex, "wss://inbox.example", 2);
+    let mut fresh = bob_client.publish_key_package().await.unwrap();
+    let key_package_event = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.kind == 30443 && event.pubkey == bob.account_id_hex)
+        .unwrap()
+        .id
+        .clone();
+    fresh.source = Some(cgka_traits::engine::KeyPackageSource {
+        event_id: MessageId::new(hex::decode(key_package_event).unwrap()),
+    });
+    alice.refresh_routing().unwrap();
+    let members = alice.runtime.group_record(&group).unwrap().members;
+    let epoch = alice.runtime.epoch_state(&group).unwrap().epoch();
+    let attempted = relay.attempted_events().len();
+
+    let effects = alice
+        .runtime
+        .send(cgka_traits::engine::SendIntent::ResyncMember {
+            group_id: group.clone(),
+            member: MemberId::new(hex::decode(&bob.account_id_hex).unwrap()),
+            key_packages: vec![fresh],
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        effects.pending.iter().any(|resolution| matches!(
+            resolution,
+            marmot_session::PendingResolution::RolledBack { .. }
+        )),
+        "{:?}",
+        effects.pending
+    );
+    assert_eq!(
+        effects
+            .failures
+            .iter()
+            .filter(|failure| matches!(
+                failure.oversized,
+                Some(marmot_session::OversizedEvent {
+                    artifact: OversizedArtifact::Welcome,
+                    ..
+                })
+            ))
+            .count(),
+        1,
+        "the caller learns once which artifact was too large: {:?}",
+        effects.failures
+    );
+    let state = alice.runtime.epoch_state(&group).unwrap();
+    assert!(
+        matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
+        "the refused re-sync rolled back: {state:?}"
+    );
+    assert_eq!(state.epoch(), epoch);
+    assert_eq!(
+        alice.runtime.group_record(&group).unwrap().members,
+        members,
+        "bob's device was not removed"
+    );
+    assert!(alice.pending_welcome_deliveries().unwrap().is_empty());
+    assert_eq!(
+        relay.attempted_events().len(),
+        attempted,
+        "neither the commit nor the Welcome reached a relay"
+    );
+}
+
+/// A member re-sync always stages an inline ratchet tree, so asking for an
+/// external reference is refused before anything is staged: under that mode
+/// its Welcomes would skip sealing and the commit could publish without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_resync_with_an_external_ratchet_tree_is_refused_before_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_with_event_limits(&dir, relay.clone(), &[]);
+    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let mut bob_client = app.client("bob").await.unwrap();
+    bob_client.publish_key_package().await.unwrap();
+    let mut alice = app.client("alice").await.unwrap();
+    let group = alice
+        .create_group("resync", &[bob.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let fresh = bob_client.publish_key_package().await.unwrap();
+    alice.refresh_routing().unwrap();
+    let members = alice.runtime.group_record(&group).unwrap().members;
+    let epoch = alice.runtime.epoch_state(&group).unwrap().epoch();
+    let attempted = relay.attempted_events().len();
+
+    let error = alice
+        .runtime
+        .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::ResyncMember {
+                group_id: group.clone(),
+                member: MemberId::new(hex::decode(&bob.account_id_hex).unwrap()),
+                key_packages: vec![fresh],
+            },
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference,
+            &[],
+            marmot_forensics::AuditEventContext::default(),
+        )
+        .await
+        .err()
+        .expect("an external-reference re-sync is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("member re-sync stages an inline ratchet tree"),
+        "{error}"
+    );
+    let state = alice.runtime.epoch_state(&group).unwrap();
+    assert!(
+        matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
+        "nothing was staged: {state:?}"
+    );
+    assert_eq!(state.epoch(), epoch);
+    assert_eq!(alice.runtime.group_record(&group).unwrap().members, members);
+    assert_eq!(relay.attempted_events().len(), attempted);
+}
+
 /// Account publishes, a profile here, go through the same refusal: no relay is
 /// sent an event over its known limit, and an event over every relay's limit
 /// fails as too large, sent nowhere.

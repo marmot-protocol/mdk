@@ -845,3 +845,150 @@ async fn second_device_joins_and_leaves_without_membership_notices() {
         );
     }
 }
+
+/// Re-syncing an admin whose laptop missed a Commit replaces both of the
+/// account's leaves in one Commit with a Welcome for each fresh KeyPackage.
+/// The account stays an admin, the phone rejoins on its own, and the stuck
+/// laptop rejoins from the offer it holds once its user confirms it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resync_member_rejoins_a_stuck_device_and_keeps_the_admin_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let laptop_dirs = [tempfile::tempdir().unwrap()];
+    let home = AccountHome::open(dir.path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let bob_id = home.create_account("bob").unwrap().account_id_hex;
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_at(&dir, relay.clone());
+    remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
+    let (mut bobs, bob_apps, _) =
+        devices_with_key_packages(&app, &home, "bob", &laptop_dirs, &relay).await;
+    let mut alice = app.client("alice").await.unwrap();
+    let group = alice
+        .create_group("team", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    alice
+        .invite_members_with_plan(
+            &group,
+            &[bob_id.as_str()],
+            &[bob_id.as_str()],
+            crate::MemberResolutionPolicy::Partial,
+        )
+        .await
+        .unwrap()
+        .result
+        .operation
+        .expect("eligible fixture members");
+    let mut cursors = [0, 0];
+    for (bob, cursor) in bobs.iter_mut().zip(cursors.iter_mut()) {
+        deliver_new(bob, &relay, cursor).await;
+        bob.sync().await.unwrap();
+        bob.accept_group_invite(&group).unwrap();
+    }
+
+    // The laptop never sees the next Commit and falls behind.
+    let effects = alice
+        .runtime
+        .send(SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    alice
+        .observe_drained_session_events(&effects)
+        .await
+        .unwrap();
+    deliver_new(&mut bobs[0], &relay, &mut cursors[0]).await;
+    bobs[0].sync().await.unwrap();
+    cursors[1] = relay.published_events.lock().unwrap().len();
+    let mut fresh = Vec::new();
+    for bob in &mut bobs {
+        let key_package = published_key_package(bob, &relay).await;
+        fresh.push(
+            marmot_session::key_package_metadata(&key_package)
+                .unwrap()
+                .key_package_ref_hex,
+        );
+    }
+    fresh.sort();
+
+    assert!(alice.resync_member(&group, &alice_id).await.is_err());
+    let before = relay.published_events.lock().unwrap().len();
+    let resynced = alice.resync_member(&group, &bob_id).await.unwrap();
+    assert!(resynced.operation.is_some());
+    assert_eq!(
+        resynced.member_outcomes,
+        vec![MemberResolutionOutcome {
+            account_id_hex: bob_id.clone(),
+            status: MemberResolutionStatus::Selected,
+            selected_device_count: 2,
+        }]
+    );
+    let published = relay.published_events.lock().unwrap()[before..].to_vec();
+    assert_eq!(
+        published
+            .iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
+            .count(),
+        1,
+        "one Commit replaces both devices"
+    );
+    assert_eq!(
+        welcome_rumor_key_packages(&home, "bob", &bob_apps, &published).await,
+        fresh
+    );
+    let two_devices = sorted(vec![(alice_id, 1), (bob_id, 2)]);
+    assert_eq!(member_view(&alice, &group), two_devices);
+    let admin_count = |client: &AppClient| {
+        client
+            .runtime
+            .session()
+            .group_authority(&group)
+            .unwrap()
+            .facts
+            .admin_count
+    };
+    assert_eq!(admin_count(&alice), 2);
+
+    for (bob, cursor) in bobs.iter_mut().zip(cursors.iter_mut()) {
+        deliver_new(bob, &relay, cursor).await;
+        bob.sync().await.unwrap();
+    }
+    let offers = bobs[1]
+        .group_recovery_status(&group)
+        .unwrap()
+        .rejoin_invitations;
+    assert_eq!(offers.len(), 1, "the stuck laptop holds one rejoin offer");
+    bobs[1]
+        .confirm_group_rejoin(
+            &cgka_traits::MessageId::new(hex::decode(&offers[0].welcome_id_hex).unwrap()),
+            &hex::decode(&offers[0].local_state_token).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let epoch = alice.runtime.group_record(&group).unwrap().epoch;
+    let mut alice_cursor = relay.published_events.lock().unwrap().len();
+    for (device, bob) in bobs.iter_mut().enumerate() {
+        assert_eq!(
+            bob.runtime.group_record(&group).unwrap().epoch,
+            epoch,
+            "bob device {device}"
+        );
+        assert!(
+            bob.runtime
+                .session()
+                .group_authority(&group)
+                .unwrap()
+                .facts
+                .is_admin,
+            "bob device {device} is still an admin"
+        );
+        assert_eq!(member_view(bob, &group), two_devices, "bob device {device}");
+        bob.send(&group, b"back in sync").await.unwrap();
+    }
+    let summary = deliver_new(&mut alice, &relay, &mut alice_cursor).await;
+    assert_eq!(summary.messages.len(), 2, "alice reads both devices");
+}
