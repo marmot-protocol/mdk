@@ -136,6 +136,16 @@ const KEY_PACKAGE_SIGNING_BUILD: &str = env!("CARGO_PKG_VERSION");
 const MAINTENANCE_EOSE_TIMEOUT_SECS: u64 = 5 * 60;
 const MAINTENANCE_POST_EOSE_GRACE_SECS: u64 = 15;
 const MAINTENANCE_QUIET_SECS: u64 = 60;
+/// Above this member count, post-join contention jitter scales with group size
+/// so large-group joiners do not collide inside the 30 s small-group window
+/// (mdk#2102).
+const POST_JOIN_JITTER_SCALE_THRESHOLD: usize = 10;
+const POST_JOIN_JITTER_PER_MEMBER_MS: u64 = 3_000;
+const POST_JOIN_JITTER_SCALED_MAX_MS: u64 = 15 * 60 * 1_000;
+/// If a large-group post-join `Jitter` deadline expired more than this long ago
+/// (for example while the process or relay was down), re-arm it on reopen
+/// instead of firing all expired joiners simultaneously at t = 0 (mdk#2102).
+const POST_JOIN_STALE_JITTER_GRACE_SECS: u64 = 30;
 /// Maximum brand-new `SelfUpdate` commits generated in one
 /// [`AccountDeviceRuntime::run_due_maintenance_holding`] pass. When many
 /// obligations fall due together (for example after an upgrade or device
@@ -187,18 +197,23 @@ const PENDING_COMMIT_REACHABILITY_READ_INTERVAL_MS: u64 = 60 * 60 * 1_000;
 /// rotation waits until the group has been free of valid state-bearing input
 /// for `quiet`, then a sampled delay of up to `contention_jitter_max` spreads
 /// simultaneous rotations apart so freshly joined devices do not all commit in
-/// the same second. Production always runs the defaults. Test harnesses that
-/// drive [`AccountDeviceRuntime::run_due_maintenance`] explicitly may shorten
-/// them through [`AccountDeviceRuntime::with_maintenance_timing`]. Periodic
-/// rotation scheduling, its 24 to 36 day cadence and 15 minute jitter, is not
-/// covered by this type.
+/// the same second. For `PostJoin` obligations in groups with more than
+/// `POST_JOIN_JITTER_SCALE_THRESHOLD` members, the effective post-quiet delay
+/// scales with group size (up to 15 minutes) when `contention_jitter_max` is at
+/// least the default 30-second window. Production always runs the defaults. Test
+/// harnesses that drive [`AccountDeviceRuntime::run_due_maintenance`] explicitly
+/// may shorten them through [`AccountDeviceRuntime::with_maintenance_timing`].
+/// Periodic rotation scheduling, its 24 to 36 day cadence and 15 minute jitter,
+/// is not covered by this type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaintenanceTiming {
     /// Minimum time a group must stay free of valid commits and proposals
     /// before an obligation may rotate.
     pub quiet: Duration,
-    /// Upper bound of the sampled post-quiet delay for post-join and manual
-    /// rotations. Persisted deadlines have whole-second granularity.
+    /// Upper bound of the sampled post-quiet delay for manual rotations and
+    /// small-group post-join rotations (large-group post-join obligations scale
+    /// above this default up to 15 minutes). Persisted deadlines have
+    /// whole-second granularity.
     pub contention_jitter_max: Duration,
     /// How long a post-join obligation waits for the retained-history
     /// subscription's end-of-stored-events marker before giving up on it.
@@ -248,6 +263,51 @@ impl Default for MaintenanceTiming {
 
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn effective_contention_jitter_ms(
+    sampled_jitter_ms: u64,
+    configured_max_ms: u64,
+    trigger: MaintenanceTrigger,
+    member_count: usize,
+) -> u64 {
+    if trigger == MaintenanceTrigger::Periodic {
+        return sampled_jitter_ms;
+    }
+    let default_max_ms = cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS;
+    if trigger == MaintenanceTrigger::PostJoin
+        && configured_max_ms >= default_max_ms
+        && member_count > POST_JOIN_JITTER_SCALE_THRESHOLD
+    {
+        let scaled_max_ms = (member_count as u64)
+            .saturating_mul(POST_JOIN_JITTER_PER_MEMBER_MS)
+            .min(POST_JOIN_JITTER_SCALED_MAX_MS)
+            .max(configured_max_ms);
+        let capped = sampled_jitter_ms.min(default_max_ms);
+        return u64::try_from(
+            (u128::from(capped) * u128::from(scaled_max_ms)) / u128::from(default_max_ms),
+        )
+        .unwrap_or(scaled_max_ms);
+    }
+    sampled_jitter_ms.min(configured_max_ms)
+}
+
+fn obligation_owns_in_flight_self_update(
+    evolutions: &[DurableGroupEvolution],
+    obligation_id: &cgka_traits::MessageId,
+) -> bool {
+    evolutions.iter().any(|evolution| {
+        matches!(
+            &evolution.semantic,
+            GroupEvolutionSemantic::SelfUpdate {
+                obligation_id: Some(id),
+                ..
+            } if id == obligation_id
+        ) && matches!(
+            evolution.phase,
+            GroupEvolutionPhase::Prepared | GroupEvolutionPhase::Attempting
+        )
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -857,6 +917,9 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     device_tag_group: Option<GroupId>,
     maintenance_activity: std::sync::Mutex<MaintenanceActivity>,
     maintenance_quiet_monotonic: HashMap<cgka_traits::MessageId, Duration>,
+    /// Large-group post-join obligations whose stale persisted `Jitter` deadline
+    /// has already been re-armed once in this runtime incarnation (mdk#2102).
+    rearmed_stale_jitter: HashSet<cgka_traits::MessageId>,
     /// Monotonic time each group's own-leaf currency, and its eligibility
     /// for automatic account-devices activation, were last read from the
     /// engine. The per-tick sweep reads them at most every
@@ -992,6 +1055,7 @@ where
             device_tag_group: None,
             maintenance_activity: std::sync::Mutex::new(MaintenanceActivity::default()),
             maintenance_quiet_monotonic: HashMap::new(),
+            rearmed_stale_jitter: HashSet::new(),
             component_migration_checked_at: HashMap::new(),
             account_devices_auto_activation: false,
             account_devices_activation_due: HashMap::new(),
@@ -3982,9 +4046,20 @@ where
                 | MaintenancePhase::Grace
                 | MaintenancePhase::Quiet
                 | MaintenancePhase::Jitter
+                | MaintenancePhase::Retry
                 | MaintenancePhase::Overdue
         ) {
             return Ok(());
+        }
+        // A retrying obligation that already owns an in-flight `SelfUpdate`
+        // evolution must keep resuming it until convergence supersedes it.
+        if obligation.phase == MaintenancePhase::Retry {
+            let evolutions = self
+                .session
+                .group_evolutions_for_group(&obligation.group_id)?;
+            if obligation_owns_in_flight_self_update(&evolutions, &obligation.id) {
+                return Ok(());
+            }
         }
         obligation.phase = MaintenancePhase::Quiet;
         obligation.quiet_since = Some(now);
@@ -4286,6 +4361,7 @@ where
                 obligation.last_failure_code = Some("local_member_removed".into());
                 self.persist_maintenance_obligation(&obligation)?;
                 self.maintenance_quiet_monotonic.remove(&obligation.id);
+                self.rearmed_stale_jitter.remove(&obligation.id);
                 continue;
             }
             // A pending departure refuses every send but its own. It waits
@@ -4325,21 +4401,7 @@ where
                 else {
                     continue;
                 };
-                let has_prepared_evolution = evolutions.into_iter().any(|evolution| {
-                    evolution.phase != GroupEvolutionPhase::SupersededByConvergence
-                        && matches!(
-                            &evolution.semantic,
-                            GroupEvolutionSemantic::SelfUpdate {
-                                obligation_id,
-                                ..
-                            } if obligation_id.as_ref() == Some(&obligation.id)
-                        )
-                        && matches!(
-                            evolution.phase,
-                            GroupEvolutionPhase::Prepared | GroupEvolutionPhase::Attempting
-                        )
-                });
-                if !has_prepared_evolution {
+                if !obligation_owns_in_flight_self_update(&evolutions, &obligation.id) {
                     self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
                     continue;
                 }
@@ -4396,16 +4458,16 @@ where
                         )?;
                         continue;
                     }
-                    // Periodic rotations keep their own wide spread; only the
-                    // contention jitter of post-join and manual rotations is
-                    // bounded by the configured window.
-                    let jitter_ms = if obligation.trigger == MaintenanceTrigger::Periodic {
-                        obligation.sampled_jitter_ms
-                    } else {
-                        obligation
-                            .sampled_jitter_ms
-                            .min(self.maintenance_timing.contention_jitter_max_ms())
-                    };
+                    // Periodic rotations keep their own wide spread; post-join
+                    // contention jitter scales with large group size while
+                    // respecting smaller configured windows such as immediate
+                    // test timings (mdk#2102).
+                    let jitter_ms = effective_contention_jitter_ms(
+                        obligation.sampled_jitter_ms,
+                        self.maintenance_timing.contention_jitter_max_ms(),
+                        obligation.trigger,
+                        group.members.len(),
+                    );
                     let jitter_secs = jitter_ms.saturating_add(999) / 1_000;
                     obligation.phase = MaintenancePhase::Jitter;
                     obligation.not_before = Some(Timestamp(now.0.saturating_add(jitter_secs)));
@@ -4419,6 +4481,30 @@ where
                             &obligation,
                         )?;
                         continue;
+                    }
+                    if obligation.trigger == MaintenanceTrigger::PostJoin
+                        && !obligation.overdue
+                        && group.members.len() > POST_JOIN_JITTER_SCALE_THRESHOLD
+                        && let Some(deadline) = obligation.not_before
+                        && now.0.saturating_sub(deadline.0) > POST_JOIN_STALE_JITTER_GRACE_SECS
+                        && self.rearmed_stale_jitter.insert(obligation.id.clone())
+                    {
+                        let jitter_ms = effective_contention_jitter_ms(
+                            obligation.sampled_jitter_ms,
+                            self.maintenance_timing.contention_jitter_max_ms(),
+                            obligation.trigger,
+                            group.members.len(),
+                        );
+                        let jitter_secs = jitter_ms.saturating_add(999) / 1_000;
+                        if jitter_secs > 0 {
+                            obligation.not_before =
+                                Some(Timestamp(now.0.saturating_add(jitter_secs)));
+                            self.put_maintenance_obligation_if_changed(
+                                &original_obligation,
+                                &obligation,
+                            )?;
+                            continue;
+                        }
                     }
                 }
                 MaintenancePhase::PendingPublication | MaintenancePhase::Retry => {
@@ -4990,6 +5076,7 @@ where
         obligation.last_failure_code = None;
         self.persist_maintenance_obligation(obligation)?;
         self.maintenance_quiet_monotonic.remove(&obligation.id);
+        self.rearmed_stale_jitter.remove(&obligation.id);
         Ok(())
     }
 
@@ -7500,6 +7587,7 @@ where
                 obligation.last_failure_code = Some("local_member_removed".into());
                 self.persist_maintenance_obligation(&obligation)?;
                 self.maintenance_quiet_monotonic.remove(&obligation.id);
+                self.rearmed_stale_jitter.remove(&obligation.id);
             }
             if let Some(mut state) = self.session.group_maintenance(group_id)? {
                 // Enrollment is policy, not current membership. Preserve it

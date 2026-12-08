@@ -1461,7 +1461,7 @@ impl AppRuntimeHarness {
                 Err(error) => ConcurrentMutationOutcome {
                     client,
                     accepted: false,
-                    error_kind: Some(app_error_kind(&error).to_owned()),
+                    error_kind: Some(app_error_kind(&error).into_owned()),
                 },
             });
         }
@@ -2955,15 +2955,23 @@ pub(crate) async fn accept_group_invite_retrying_busy(
 
 /// Privacy-safe classification of a public runtime error: a fixed label per
 /// variant family, never the variant's inner details.
-fn app_error_kind(error: &AppError) -> &str {
+fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
     if let AppError::Io(error) = error
         && let Some(remote) = error
             .get_ref()
             .and_then(|e| e.downcast_ref::<process_io::WireError>())
     {
-        return &remote.kind;
+        return std::borrow::Cow::Borrowed(&remote.kind);
     }
-    match error {
+    if let AppError::AccountCatchUp(failure) = error {
+        let classification = failure.classification();
+        return std::borrow::Cow::Owned(format!(
+            "account_catch_up({}:{})",
+            classification.failure_stage.as_str(),
+            classification.error_class.as_str(),
+        ));
+    }
+    let label = match error {
         AppError::AccountSessionBusy => "account_session_busy",
         AppError::AccountWorkerBusy => "account_worker_busy",
         AppError::AccountWorkerResponseTimedOut => "account_worker_response_timed_out",
@@ -2973,7 +2981,6 @@ fn app_error_kind(error: &AppError) -> &str {
         AppError::RuntimeStopping => "runtime_stopping",
         AppError::RelayCheckRunning => "relay_check_running",
         AppError::TransportClosed => "transport_closed",
-        AppError::AccountCatchUp(_) => "account_catch_up",
         AppError::Publish(_) => "publish",
         AppError::Storage(_) | AppError::Sqlite(_) | AppError::SqlcipherKeyDerivation(_) => {
             "storage"
@@ -3010,11 +3017,12 @@ fn app_error_kind(error: &AppError) -> &str {
         AppError::EmojiSetChanged { .. } => "emoji_set_changed",
         AppError::EmojiSetInstallCancelled => "emoji_set_install_cancelled",
         _ => "app_runtime_operation",
-    }
+    };
+    std::borrow::Cow::Borrowed(label)
 }
 
 fn record_failure(participant: &mut Participant, error: &AppError) {
-    participant.last_error_kind = Some(app_error_kind(error).to_owned());
+    participant.last_error_kind = Some(app_error_kind(error).into_owned());
     if app_error_retryable(error) {
         participant.retryable_failures = participant.retryable_failures.saturating_add(1);
     } else {

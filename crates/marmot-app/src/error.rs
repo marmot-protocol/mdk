@@ -39,7 +39,7 @@ impl AccountCatchUpFailure {
         }
     }
 
-    pub(crate) const fn classification(&self) -> SyncFailureClassification {
+    pub const fn classification(&self) -> SyncFailureClassification {
         self.classification
     }
 }
