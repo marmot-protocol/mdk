@@ -153,6 +153,14 @@ token-bound request. Upload completion must precede message acceptance;
 does not abandon the owned upload task, but process restart before admission does
 not resume an upload.
 
+Each uploaded attachment holds a staging row until a message admits it or the
+row expires after seven days, and an account with 256 such rows refuses further
+uploads. A host that uploads with `send=false` and then decides not to admit the
+references, after a Cancel or a refusal it will not retry, releases them with
+`abandon_uploaded_media`. References a pending or engine-owned message already
+owns keep their staging, so the call is safe for references a send may have
+admitted. Keep the references of a refusal you will retry.
+
 While the submission and its upload receipt are retained, retrying with the
 same caption, reply, application tags, upload endpoint, and ordered attachment
 metadata and bytes returns the original references and acceptance without

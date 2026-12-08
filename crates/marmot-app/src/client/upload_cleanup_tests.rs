@@ -1164,3 +1164,233 @@ async fn media_token_retries_respect_admission_before_blossom_put() {
     server.abort();
     let _ = server.await;
 }
+
+/// A one-member group behind a publish-holding relay and a loopback Blossom
+/// endpoint, for uploads a host abandons instead of admitting.
+struct AbandonFixture {
+    _dir: tempfile::TempDir,
+    app: MarmotApp,
+    relay: Arc<crate::tests::ScriptedPushRelayClient>,
+    group: GroupId,
+    runtime: crate::MarmotAppRuntime,
+    url: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl AbandonFixture {
+    /// Boxed so the client open and group create stay out of each test's poll frame.
+    fn new() -> impl Future<Output = Self> {
+        boxed(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap();
+            let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+            let app = MarmotApp::with_relay_and_config(
+                dir.path(),
+                "wss://relay.example",
+                crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+            )
+            .with_test_relay_client(relay.clone());
+            let mut client = boxed(|| app.client("alice")).await.unwrap();
+            let group = boxed(|| client.create_group("abandoned uploads", &[]))
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+            drop(client);
+            let (url, _, server) = upload_endpoint().await;
+            let runtime = crate::MarmotAppRuntime::new(app.clone());
+            Self {
+                _dir: dir,
+                app,
+                relay,
+                group,
+                runtime,
+                url,
+                server,
+            }
+        })
+    }
+
+    /// Upload one attachment without admitting it, as a host's split send does.
+    fn upload(
+        &self,
+        byte: u8,
+    ) -> impl Future<Output = Result<Vec<crate::MediaAttachmentReference>, AppError>> + '_ {
+        boxed(move || async move {
+            let request = crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "abandoned.bin".into(),
+                    media_type: "application/octet-stream".into(),
+                    plaintext: vec![byte; 1024],
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: false,
+                blossom_server: Some(self.url.clone()),
+                message_tags: Vec::new(),
+            };
+            let (upload, _) = boxed(|| {
+                self.runtime.upload_media_with_client_token(
+                    "alice",
+                    &self.group,
+                    request,
+                    format!("upload-{byte}"),
+                )
+            })
+            .await?;
+            Ok(upload
+                .attachments
+                .into_iter()
+                .map(|attachment| attachment.reference)
+                .collect())
+        })
+    }
+
+    /// Staging rows bound to an uploaded descriptor, by plaintext digest.
+    fn bound_staging(&self) -> std::collections::BTreeSet<String> {
+        let connection = fault_connection(&self.app);
+        let mut statement = connection
+            .prepare("SELECT hex(plaintext_digest) FROM outgoing_attachment_uploads WHERE slot_json IS NOT NULL")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|digest| digest.unwrap().to_ascii_lowercase())
+            .collect()
+    }
+
+    async fn close(self) {
+        self.relay.release_publish();
+        boxed(|| self.runtime.shutdown_and_close()).await.unwrap();
+        self.server.abort();
+        let _ = self.server.await;
+    }
+}
+
+/// Abandoning an upload the host will not admit frees its staging row, so an
+/// account whose staging is full can upload again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_upload_frees_its_staging_for_the_next_upload() {
+    let f = AbandonFixture::new().await;
+    let abandoned = f.upload(1).await.unwrap();
+    let connection = fault_connection(&f.app);
+    let storage = f.app.account_storage("alice").unwrap().app_storage();
+    let group_hex = hex::encode(f.group.as_slice());
+    let mut free = 256 - count(&connection, "outgoing_attachment_uploads") as usize;
+    while free > 0 {
+        let batch = free.min(64);
+        storage
+            .stage_attachment_uploads(
+                &group_hex,
+                0,
+                &vec![b"x".as_slice(); batch],
+                crate::unix_now_seconds(),
+                1_000_000,
+            )
+            .unwrap();
+        free -= batch;
+    }
+    match f.upload(2).await {
+        Err(AppError::InvalidEncryptedMedia(message)) => {
+            assert_eq!(message, "too many attachments are awaiting publication")
+        }
+        Err(_) => panic!("a full staging table refused with the wrong error"),
+        Ok(_) => panic!("uploaded past a full staging table"),
+    }
+
+    f.runtime
+        .abandon_uploaded_media("alice", &f.group, abandoned)
+        .await
+        .unwrap();
+    assert_eq!(count(&connection, "outgoing_attachment_uploads"), 255);
+    let replacement = f.upload(2).await.unwrap();
+    assert_eq!(
+        f.bound_staging(),
+        [replacement[0].plaintext_sha256.clone()].into()
+    );
+    f.close().await;
+}
+
+/// A refused admission leaves its uploads staged until the host abandons
+/// them, and the same references can still be admitted on a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_admission_keeps_its_staging_for_a_retry() {
+    let f = AbandonFixture::new().await;
+    let uploaded = f.upload(1).await.unwrap();
+    f.runtime
+        .submit_text("alice", &f.group, "taken".into(), "media-send".into())
+        .await
+        .unwrap();
+    let send = |token: &str| {
+        f.runtime.submit_prepared_media_snapshot(
+            "alice",
+            &f.group,
+            uploaded.clone(),
+            None,
+            token.into(),
+            None,
+        )
+    };
+    match send("media-send").await {
+        Err(AppError::InvalidAppMessagePayload(message)) => assert_eq!(
+            message,
+            "client token is already bound to another submission"
+        ),
+        Err(_) => panic!("a reused token was refused with the wrong error"),
+        Ok(_) => panic!("a reused token admitted the media"),
+    }
+    let staged = [uploaded[0].plaintext_sha256.clone()].into();
+    assert_eq!(f.bound_staging(), staged);
+
+    send("media-retry").await.unwrap();
+    f.close().await;
+}
+
+/// Abandoning references keeps any a message already owns: an engine-owned
+/// send keeps its upload while the unadmitted one is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoning_uploads_keeps_those_a_message_owns() {
+    let f = AbandonFixture::new().await;
+    let owned = f.upload(1).await.unwrap();
+    let unadmitted = f.upload(2).await.unwrap();
+    f.relay
+        .block_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    f.runtime
+        .submit_prepared_media_snapshot(
+            "alice",
+            &f.group,
+            owned.clone(),
+            None,
+            "owned".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        f.relay.wait_for_blocked_publish(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.runtime
+            .local_send_status("alice", &f.group, "owned")
+            .unwrap(),
+        Some(crate::LocalSendStatus::EngineOwned { .. })
+    ));
+
+    let mut both = owned.clone();
+    both.extend(unadmitted);
+    f.runtime
+        .abandon_uploaded_media("alice", &f.group, both)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.bound_staging(),
+        [owned[0].plaintext_sha256.clone()].into()
+    );
+    f.close().await;
+}

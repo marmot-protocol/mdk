@@ -2461,6 +2461,37 @@ pub unsafe extern "C" fn marmot_upload_media_with_client_token(
     })
 }
 
+/// Release the staging of uploaded attachments the host will not admit. An
+/// attachment a pending or engine-owned message already owns keeps its staging.
+///
+/// # Safety
+/// Client and strings must be valid; attachments must be readable for their
+/// length (NULL allowed at zero).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_abandon_uploaded_media(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    attachments: *const MarmotMediaAttachmentReference,
+    attachments_len: usize,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let attachments = try_arg!(unsafe {
+            struct_array(attachments, attachments_len, |attachment| {
+                attachment.to_ffi()
+            })
+        });
+        deliver_unit(client.block_on(client.marmot.abandon_uploaded_media(
+            account_ref,
+            group_id_hex,
+            attachments,
+        )))
+    })
+}
+
 /// Download, verify, and decrypt one attachment. Free with
 /// `marmot_media_download_result_free`.
 ///

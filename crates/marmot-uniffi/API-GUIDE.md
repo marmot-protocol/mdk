@@ -3045,6 +3045,10 @@ The result includes uploaded references and optional local acceptance. Uploads t
 are not idempotent or restart-resumable; query token status after unknown outcomes.
 See [local sends](LOCAL-SENDS.md) for cancellation and epoch-bound media handling.
 
+### `Marmot::abandon_uploaded_media`
+
+Release the staging of uploaded references the host will not admit, such as a `send = false` upload whose send was cancelled or refused for good. References a pending or engine-owned message owns keep their staging; repeating the call is safe. Returns once the release is durable. See [local sends](LOCAL-SENDS.md#media).
+
 ### `Marmot::upload_media_files_with_client_token`
 
 **C:** `marmot_upload_media_files_with_client_token`.
