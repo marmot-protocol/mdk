@@ -1,5 +1,5 @@
 //! The local send submission queue: cross-account storage isolation, committed-deletion timing
-//! boundaries, and durable sends to a group still waiting for hydration.
+//! boundaries, and durable sends admitted before transport activation.
 
 use super::*;
 use cgka_traits::storage::StorageProvider;
@@ -183,10 +183,14 @@ async fn failed_permanent_removal_preserves_live_row_timing_then_committed_remov
         .operation
         .expect("eligible fixture members");
     let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let hold = Arc::new(tokio::sync::Barrier::new(2));
     runtime
         .shared_services()
-        .set_next_startup_sync_barrier(Arc::new(tokio::sync::Barrier::new(2)));
+        .set_next_startup_sync_barrier(hold.clone());
     runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), hold.wait())
+        .await
+        .expect("startup sync is held before the durable send is admitted");
     let accepted = runtime
         .submit_text(
             &account.label,
@@ -240,14 +244,12 @@ async fn failed_permanent_removal_preserves_live_row_timing_then_committed_remov
     runtime.shutdown_and_close().await.unwrap();
 }
 
-/// A send to a group still waiting for startup hydration stays queued, reaches
-/// no relay before its safety work, survives a terminal close, and publishes
-/// once after the restored worker hydrates the group.
+/// Admission before activation reaches no relay, survives terminal close,
+/// and publishes exactly once when the account reopens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unhydrated_durable_send_waits_for_safety_and_survives_terminal_close() {
+async fn preactivation_durable_send_stays_local_and_survives_terminal_close() {
     use nostr_relay_builder::prelude::{
-        EventId, Filter as RelayFilter, Kind as RelayKind, MemoryDatabase, MemoryDatabaseOptions,
-        NostrDatabase,
+        EventId, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase,
     };
     use nostr_relay_builder::{LocalRelay, RelayBuilder};
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
@@ -273,43 +275,28 @@ async fn unhydrated_durable_send_waits_for_safety_and_survives_terminal_close() 
             .operation
             .expect("eligible fixture members")
     };
-    let held = normal
-        .clone()
-        .with_dev_startup_hydration_batch_delay_ms(30_000);
-    let app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), held);
+    let held = Arc::new(ScriptedPushRelayClient::default());
+    held.block_next_subscribe();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        normal
+            .clone()
+            .with_dev_startup_hydration_batch_delay_ms(30_000),
+    )
+    .with_test_relay_client(held.clone());
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(2), async {
-        loop {
-            if runtime
-                .app_performance_snapshot()
-                .runtime_operations
-                .iter()
-                .any(|snapshot| {
-                    snapshot.operation == RuntimeOp::WorkerHydration && snapshot.in_flight == 1
-                })
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the sole stored group enters the held unhydrated pipeline");
-    let before = database
-        .query(RelayFilter::new().kind(RelayKind::MlsGroupMessage))
-        .await
-        .unwrap()
-        .iter()
-        .map(|event| event.id)
-        .collect::<std::collections::HashSet<_>>();
+    let attempted = held.attempted_event_ids();
     let token = "unhydrated-durable-token";
     let content = "send after hydration is safe";
     let accepted = runtime
         .submit_text(&account.label, &group, content.into(), token.into())
         .await
         .unwrap();
-    sleep(Duration::from_millis(100)).await;
+    timeout(Duration::from_secs(5), held.wait_for_blocked_subscribe())
+        .await
+        .expect("startup reaches transport activation");
     assert!(matches!(
         runtime
             .local_send_status(&account.label, &group, token)
@@ -326,17 +313,7 @@ async fn unhydrated_durable_send_waits_for_safety_and_survives_terminal_close() 
             .state,
         0
     );
-    let after = database
-        .query(RelayFilter::new().kind(RelayKind::MlsGroupMessage))
-        .await
-        .unwrap()
-        .iter()
-        .map(|event| event.id)
-        .collect::<std::collections::HashSet<_>>();
-    assert_eq!(
-        after, before,
-        "unhydrated sends cannot reach transport before required safety work"
-    );
+    assert_eq!(held.attempted_event_ids(), attempted);
     assert_eq!(
         runtime
             .app_performance_snapshot()
@@ -344,10 +321,17 @@ async fn unhydrated_durable_send_waits_for_safety_and_survives_terminal_close() 
             .attempts,
         0
     );
-    timeout(Duration::from_secs(2), runtime.shutdown_and_close())
-        .await
-        .expect("terminal close interrupts the thirty-second hydration hold")
-        .unwrap();
+    let mut stopping = runtime.shared_services().lifecycle().subscribe_shutdown();
+    timeout(Duration::from_secs(2), async {
+        let (closed, ()) = tokio::join!(runtime.shutdown_and_close(), async {
+            wait_for_runtime_shutdown(&mut stopping).await;
+            held.release_subscribe();
+        });
+        closed.unwrap();
+    })
+    .await
+    .expect("terminal close does not wait for the remaining hydration batch");
+    assert_eq!(held.attempted_event_ids(), attempted);
     drop(runtime);
     drop(app);
     let restored = MarmotApp::with_relay_and_config(dir.path(), url, normal);

@@ -8662,7 +8662,7 @@ impl AccountManager {
                     )
                 });
             }
-            let mut failed_account_ids = Vec::new();
+            let mut workers_to_stop = Vec::new();
             while let Some((account_id, account_open_elapsed, ready_result, startup_progress)) =
                 ready_waits.next().await
             {
@@ -8730,18 +8730,29 @@ impl AccountManager {
                     classification,
                 );
                 if let Err(error) = outcome {
+                    workers_to_stop.push(account_id.clone());
+                    if matches!(
+                        error,
+                        AppError::AccountHome(AccountHomeError::AccountUnlinked(_))
+                    ) {
+                        // This account stopped by design; its siblings may still start.
+                        self.clear_startup_retry(&account_id);
+                        if target_account_id == Some(account_id.as_str()) {
+                            report.failures.insert(account_id, error);
+                        }
+                        continue;
+                    }
                     self.startup_retries
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .fail(account_id.clone(), tokio::time::Instant::now());
-                    failed_account_ids.push(account_id.clone());
                     report.failures.insert(account_id, error);
                 } else {
                     self.clear_startup_retry(&account_id);
                 }
             }
-            if !failed_account_ids.is_empty() {
-                self.shutdown_workers_for_account_ids(&failed_account_ids)
+            if !workers_to_stop.is_empty() {
+                self.shutdown_workers_for_account_ids(&workers_to_stop)
                     .await;
             }
             Ok(report)

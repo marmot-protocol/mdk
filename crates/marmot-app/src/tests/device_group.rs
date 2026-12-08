@@ -1684,6 +1684,10 @@ async fn an_unreadable_roster_never_names_the_group_and_a_terminal_one_lists_not
     assert!(phone.runtime.group_record(&group).is_err());
     unavailable(&mut phone);
     unavailable(&mut phone);
+    assert!(matches!(
+        phone.prepare_managed_start_authority().await,
+        Err(AppError::DeviceGroupRefused("roster_unavailable"))
+    ));
     let chat = phone
         .create_group("chat during deferred quarantine", &[])
         .await
@@ -2696,9 +2700,8 @@ async fn a_refresh_waiting_for_the_tag_signature_key_is_overdue_after_a_week() {
     assert!(laptop.take_key_package_refresh_overdue_changed());
 }
 
-/// An eager open names the device group to tag from before it returns; a
-/// deferred one only once hydration has run, since naming hydrates it. Each
-/// maintenance pass names it again, as it does the group it announces in.
+/// An eager open names the device group immediately. A managed worker restores
+/// the same authority without hydrating a user chat, and maintenance renews it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_names_the_device_group_to_tag_from_once_it_is_hydrated() {
     let (
@@ -2706,12 +2709,18 @@ async fn an_open_names_the_device_group_to_tag_from_once_it_is_hydrated() {
             _dirs,
             relay,
             phone_app,
-            phone,
+            mut phone,
             ..
         },
         group,
     ) = linked_devices().await;
     assert_eq!(phone.runtime.device_tag_group(), Some(&group));
+    let chat = phone
+        .create_group("unrelated chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
     drop(phone);
     let phone = phone_app.client("alice").await.unwrap();
     assert_eq!(phone.runtime.device_tag_group(), Some(&group));
@@ -2723,10 +2732,12 @@ async fn an_open_names_the_device_group_to_tag_from_once_it_is_hydrated() {
         .await
         .unwrap();
     assert_eq!(phone.runtime.device_tag_group(), None);
+    phone.prepare_managed_start_authority().await.unwrap();
+    assert!(phone.runtime.unhydrated_group_ids().contains(&chat));
+    assert_eq!(phone.runtime.device_tag_group(), Some(&group));
     crate::runtime::account_worker::drain_deferred_hydration(&mut phone)
         .await
         .unwrap();
-    assert_eq!(phone.runtime.device_tag_group(), Some(&group));
 
     phone.runtime.set_device_tag_group(None).unwrap();
     phone.run_due_maintenance().await.unwrap();

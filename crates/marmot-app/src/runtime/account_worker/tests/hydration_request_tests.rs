@@ -221,6 +221,96 @@ async fn groups_with_stranded_commits(
     groups
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_publishes_to_one_chat_while_another_is_still_unhydrated() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let groups = groups_with_stranded_commits(&dir, relay.clone(), 2).await;
+    let app = held_app(&dir, relay.clone());
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe_events();
+    runtime.reconcile_accounts().await.unwrap();
+
+    let target = &groups[0];
+    let delivered = timeout(Duration::from_secs(5), async {
+        let accepted = runtime
+            .submit_text("alice", target, "hello".into(), "startup-send".into())
+            .await
+            .unwrap();
+        let group = hex::encode(target.as_slice());
+        loop {
+            if let Some(source) = app
+                .timeline_message("alice", &group, &accepted.message_id_hex)
+                .unwrap()
+                .and_then(|row| row.source_message_id_hex)
+            {
+                assert!(relay.published_event_ids().contains(&source));
+                break;
+            }
+            events.recv().await.expect("runtime event stream closed");
+        }
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(
+        delivered.expect("publication waited for the held hydration batch"),
+        1,
+        "only the target chat should have hydrated"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_upload_reaches_blossom_before_an_unrelated_chat_hydrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let groups = groups_with_stranded_commits(&dir, relay.clone(), 2).await;
+    let runtime = crate::MarmotAppRuntime::new(
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise()
+                .with_dev_startup_hydration_batch_delay_ms(BATCH_HOLD_MS)
+                .with_allow_loopback_blob_endpoints(true),
+        )
+        .with_test_relay_client(relay),
+    );
+    let (url, puts, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
+    runtime.reconcile_accounts().await.unwrap();
+    let request = crate::MediaUploadRequest {
+        attachments: vec![crate::MediaUploadAttachmentRequest {
+            file_name: "note.txt".into(),
+            media_type: "text/plain".into(),
+            plaintext: b"attachment sent during startup".to_vec(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: true,
+        blossom_server: Some(url),
+        message_tags: Vec::new(),
+    };
+    let sent = timeout(Duration::from_secs(5), async {
+        let (_, receipt) = runtime
+            .upload_media_with_client_token("alice", &groups[0], request, "startup-media".into())
+            .await
+            .unwrap();
+        assert!(receipt.is_some(), "the uploaded message was not admitted");
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    server.abort();
+    assert_eq!(sent.expect("upload waited for unrelated hydration"), 1);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 fn hydration_attempts(runtime: &crate::MarmotAppRuntime) -> u64 {
     runtime
         .shared_services()

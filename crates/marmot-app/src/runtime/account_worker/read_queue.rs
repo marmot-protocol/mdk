@@ -778,31 +778,13 @@ impl WorkerInbox {
     }
 
     pub(crate) fn try_recv(&mut self) -> Result<QueuedCommand, mpsc::error::TryRecvError> {
-        self.try_recv_admitting(true, true)
-    }
-
-    pub(crate) fn try_recv_admitting(
-        &mut self,
-        admit_group: bool,
-        admit_account: bool,
-    ) -> Result<QueuedCommand, mpsc::error::TryRecvError> {
         if let Ok(command) = self.own.try_recv() {
             return Ok(command);
         }
         match &mut self.host {
-            HostInbox::Split(receivers) => {
-                if !admit_group && !admit_account {
-                    return Err(mpsc::error::TryRecvError::Empty);
-                }
-                receivers.queue.try_pop(admit_group, admit_account)
-            }
+            HostInbox::Split(receivers) => receivers.queue.try_pop(true, true),
             #[cfg(test)]
-            HostInbox::Single(host) => {
-                if !admit_group {
-                    return Err(mpsc::error::TryRecvError::Empty);
-                }
-                host.try_recv()
-            }
+            HostInbox::Single(host) => host.try_recv(),
         }
     }
 

@@ -1863,6 +1863,16 @@ impl AppClient {
     ) -> Result<(), ClassifiedSyncFailure> {
         if self.app.cursor_persistence() == CursorPersistence::Frozen {
             self.adapter.require_fresh_activation().await;
+        } else {
+            self.restore_hidden_group_routes(&self.routing)
+                .and_then(|()| self.prune_seeded_terminal_routes(&self.routing))
+                .map_err(|error| {
+                    ClassifiedSyncFailure::at_stage(
+                        SyncSummary::default(),
+                        error,
+                        SyncFailureStage::StatePersist,
+                    )
+                })?;
         }
         self.prepare_transport_for_sync(telemetry)
             .await

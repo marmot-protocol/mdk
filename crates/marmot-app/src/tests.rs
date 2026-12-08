@@ -19411,6 +19411,21 @@ async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
         .local_client_with_relay_plane_and_hydration("bob", &plane, None, true, None)
         .await
         .unwrap();
+    reopened.prepare_managed_start_authority().await.unwrap();
+    reopened.refresh_sync_routes().unwrap();
+    reopened.activate_live_transport(None).await.unwrap();
+    assert!(
+        reopened
+            .runtime
+            .unhydrated_group_ids()
+            .contains(&kept_group)
+    );
+    assert_eq!(
+        group_subscriptions(&relay, &removed_group),
+        subscriptions_before_reopen,
+        "early activation must exclude the durable departure without hydrating other chats"
+    );
+    assert!(installed_group_routes(&reopened, &kept_group) > 0);
     // The worker's pipeline, run to completion the way a reconnect does.
     crate::runtime::account_worker::drain_deferred_hydration(&mut reopened)
         .await

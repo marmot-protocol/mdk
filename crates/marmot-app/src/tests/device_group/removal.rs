@@ -1042,6 +1042,15 @@ fn the_removal_look_needs_a_database_it_can_see() {
 /// goes out from it (D67).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_applied_before_a_restart_unlinks_before_catch_up() {
+    restart_after_removal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarting_a_removed_account_reports_unlinked_before_catch_up() {
+    restart_after_removal(true).await;
+}
+
+async fn restart_after_removal(targeted: bool) {
     let (devices, group) = tagging_devices().await;
     let mut laptop_cursor = published_count(&devices.relay);
     let Devices {
@@ -1082,7 +1091,16 @@ async fn a_removal_applied_before_a_restart_unlinks_before_catch_up() {
     let subscriptions = relay.subscription_count();
     let runtime = MarmotAppRuntime::new(laptop_app.clone());
     let mut events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
+    if targeted {
+        assert!(matches!(
+            runtime.accounts().restart_account(&account_id_hex).await,
+            Err(crate::AppError::AccountHome(
+                marmot_account::AccountHomeError::AccountUnlinked(_)
+            ))
+        ));
+    } else {
+        runtime.reconcile_accounts().await.unwrap();
+    }
     next_device_group_change(&mut events, "DeviceUnlinked", |event| {
         matches!(event, MarmotAppEvent::DeviceUnlinked {
             account_id_hex: unlinked,

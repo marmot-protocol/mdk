@@ -546,33 +546,27 @@ impl AppClient {
         Ok(true)
     }
 
-    /// Add intentionally hidden live-group routes to a freshly rebuilt routing
-    /// snapshot before it atomically replaces the active snapshot.
-    pub(crate) fn preserve_local_deleted_group_routes(
+    /// Restore routes which have no chat projection. A locally deleted chat
+    /// keeps its stored routes even when its MLS state is quarantined.
+    pub(super) fn restore_hidden_group_routes(
         &self,
         routing: &AppTransportRouting,
     ) -> Result<(), AppError> {
-        // A quarantined hidden group is not live but keeps its stored route.
-        let quarantined = self
-            .runtime
-            .quarantined_groups()
-            .into_iter()
-            .map(|(group_id, _)| group_id);
-        for group_id in self
-            .runtime
-            .live_group_ids()?
-            .into_iter()
-            .chain(quarantined)
-        {
-            if self.state_group_record(&group_id).is_some()
-                || !self.has_local_group_deletion_frontier(&group_id)?
-            {
+        for group_id in self.engine_storage.list_groups()? {
+            if self.state.groups.get(&group_id).is_some() {
                 continue;
             }
-            routing.replace_group_routes(
-                &group_id,
-                self.local_deleted_group_subscriptions(&group_id)?,
-            );
+            if self.has_local_group_deletion_frontier(&group_id)? {
+                routing.replace_group_routes(
+                    &group_id,
+                    self.local_deleted_group_subscriptions(&group_id)?,
+                );
+            } else if !super::group_is_quarantined(&self.runtime, &group_id)
+                && self.is_device_group(&group_id)?
+            {
+                routing
+                    .replace_group_routes(&group_id, self.device_group_subscriptions(&group_id)?);
+            }
         }
         Ok(())
     }

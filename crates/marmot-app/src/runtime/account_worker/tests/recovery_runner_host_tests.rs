@@ -1273,3 +1273,49 @@ async fn sends_and_downloads_complete_during_recovery() {
         .expect("group sweeps continued after foreground work")
         .unwrap();
 }
+
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_dev_startup_hydration_batch_delay_ms(30_000)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut setup = app.client("alice").await.unwrap();
+    let chat = setup
+        .create_group("photo", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    setup
+        .create_group("unrelated", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let photo = attachment::prepare(&setup, &chat).await;
+    drop(setup);
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    runtime.reconcile_accounts().await.unwrap();
+    let acquired = timeout(Duration::from_secs(5), async {
+        photo.download(&runtime, "alice", &chat).await;
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    assert!(acquired.expect("explicit download waited for unrelated hydration") > 0);
+}

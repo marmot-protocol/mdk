@@ -215,7 +215,7 @@ impl AppClient {
     /// prior ones. A deferred open has not hydrated the group yet: it has no
     /// route until the post-hydration reconcile installs one, and a routing
     /// rebuild before then must not fail on it.
-    fn device_group_subscriptions(
+    pub(super) fn device_group_subscriptions(
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<TransportGroupSubscription>, AppError> {
@@ -246,20 +246,6 @@ impl AppClient {
     ) -> Result<bool, AppError> {
         let subscriptions = self.device_group_subscriptions(group_id)?;
         Ok(self.routing.replace_group_routes(group_id, subscriptions))
-    }
-
-    /// Add every device group's route to a rebuilt routing snapshot.
-    pub(crate) fn preserve_device_group_routes(
-        &self,
-        routing: &crate::AppTransportRouting,
-    ) -> Result<(), AppError> {
-        for group_id in self.runtime.live_group_ids()? {
-            if self.state_group_record(&group_id).is_none() && self.is_device_group(&group_id)? {
-                routing
-                    .replace_group_routes(&group_id, self.device_group_subscriptions(&group_id)?);
-            }
-        }
-        Ok(())
     }
 
     /// The existing device's side of a confirmed link: create the device group
@@ -744,6 +730,40 @@ impl AppClient {
         Ok(())
     }
 
+    /// Establish the account's signing authority before any managed startup
+    /// publication or drain. Confirming an accepted SelfRemove in a chat needs
+    /// the device roster to identify the departing sibling.
+    pub(crate) async fn prepare_managed_start_authority(&mut self) -> Result<(), AppError> {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
+            || !self.app.device_groups_enabled()
+            || self.device_unlinked()
+        {
+            return Ok(());
+        }
+        self.reconcile_device_groups()?;
+        for record in self.engine_storage.app_storage().device_groups()? {
+            if record.trust == DeviceGroupTrust::AwaitingWelcome {
+                let group_id = GroupId::new(hex::decode(record.group_id_hex)?);
+                self.settle_held_device_group(&group_id)?;
+            }
+        }
+        if let Some(group) = self.trusted_device_group()? {
+            let unavailable = || AppError::DeviceGroupRefused("roster_unavailable");
+            let record = self
+                .stored_group(&group)?
+                .filter(requires_roster)
+                .ok_or_else(unavailable)?;
+            if !record.is_terminal() {
+                self.runtime
+                    .set_device_tag_group(Some(group.clone()))
+                    .map_err(|_| unavailable())?;
+                self.ensure_device_group_route(&group)?;
+            }
+        }
+        super::boxed(|| self.follow_device_group_removal_live()).await?;
+        self.sync_key_package_announcement_group()
+    }
+
     /// Lightweight open/reconnect preparation for `CursorPersistence::Frozen`
     /// runtimes (iOS NSE, notification actions): keep all user chats lazily
     /// hydrated (0 user chats hydrated), reconcile durable device-group state,
@@ -880,10 +900,8 @@ impl AppClient {
     }
 
     /// Tell the runtime which device group this device tags its KeyPackages
-    /// and leaves from (mdk#2628 3.1d): the one it announces in. Naming the
-    /// group hydrates it, so a deferred open names it only once hydration
-    /// has run; before then, and while the group is not live, this device
-    /// builds untagged. The group stays named either way.
+    /// and leaves from (mdk#2628 3.1d): the one it announces in. Naming a
+    /// seeded group hydrates it. If it is not live, it stays named.
     pub(crate) fn sync_device_tag_group(&mut self) -> Result<(), AppError> {
         let group = self.rostered_device_group()?;
         let renamed = self.runtime.device_tag_group() != group.as_ref();

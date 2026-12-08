@@ -143,8 +143,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   it, and its replacement cannot see that change. Startup and reconnect settle trust with no command after them, so a
   new seam that settles trust must reach one of those two.
 - Name the device group to tag from (mdk#2628 3.1d) with `sync_device_tag_group`, which picks the same group the
-  announcement does. Naming hydrates it, so never name it at an `Advance` deferred open's end: the post-hydration
-  reconcile does, as do settling a join, creating a group, maintenance and every KeyPackage publication. Under
+  announcement does. A managed `Advance` worker calls `prepare_managed_start_authority` before it reports ready:
+  settle device-group trust, establish the tag and route for the trusted group, and follow any recorded removal.
+  An unreadable trusted roster must not authorize publication. Ordinary chats need not hydrate for this check.
+  Settling a join, creating a group, maintenance and KeyPackage publication also refresh the tag. Under
   `CursorPersistence::Frozen` (iOS NSE / notification actions), user chats stay lazily hydrated on open and reconnect
   (0 user chats hydrated until targeted by an inbound push, send, or query), while `prepare_frozen_device_group` runs
   during open to reconcile durable device-group state, settle any held `AwaitingWelcome` join, call
