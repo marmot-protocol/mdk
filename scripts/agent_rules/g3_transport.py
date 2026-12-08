@@ -38,7 +38,7 @@ import tomllib
 from pathlib import Path
 from typing import Iterator
 
-from _common import attributes_above, leaked_test_features, numbered_lines, production_lines, tracked_files
+from _common import attributes_above, leaked_test_features, numbered_lines, production_lines, repo_files
 
 SAFETY_RS = "crates/transport-nostr/src/safety.rs"
 RETIRED_LIST = re.compile(r"RETIRED_RELAY_HOSTS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", re.S)
@@ -115,7 +115,7 @@ def _is_history(rel: Path) -> bool:
 
 def _production_rust(root: Path, *prefixes: str) -> Iterator[Path]:
     specs = [f":(glob){prefix}/**/*.rs" for prefix in prefixes]
-    for rel in tracked_files(root, *specs):
+    for rel in repo_files(root, *specs):
         if "examples" in rel.parts or _is_test_path(rel) or not (root / rel).is_file():
             continue
         yield rel
@@ -144,7 +144,7 @@ def _retired_relay_literals(root: Path) -> list[str]:
         return [f"{SAFETY_RS}:1: RETIRED_RELAY_HOSTS not found; update this rule [g3-retired-relay-literal]"]
     needles = [host.lower().encode() for host in hosts]
     out = []
-    for rel in tracked_files(root, ":(glob)**/*"):
+    for rel in repo_files(root, ":(glob)**/*"):
         if rel.as_posix() == SAFETY_RS or _is_test_path(rel) or _is_history(rel):
             continue
         path = root / rel
@@ -302,7 +302,7 @@ def _directory_error_rows(root: Path) -> list[str]:
 def _directory_frozen_schemas(root: Path) -> list[str]:
     out = []
     cache = "crates/nostr-directory/src/cache"
-    for rel in tracked_files(root, f":(glob){cache}/v*.sql"):
+    for rel in repo_files(root, f":(glob){cache}/v*.sql"):
         path = root / rel
         if not re.fullmatch(r"v\d+\.sql", rel.name) or not path.is_file():
             continue

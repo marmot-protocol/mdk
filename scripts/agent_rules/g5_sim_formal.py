@@ -12,7 +12,7 @@ import json
 import re
 from pathlib import Path
 
-from _common import numbered_lines, tracked_files
+from _common import numbered_lines, repo_files
 
 SIM = "crates/cgka-conformance-simulator"
 VECTORS = f"{SIM}/vectors"
@@ -35,7 +35,7 @@ SENSITIVE_JSON = re.compile(r'"sensitive_local"|"sensitive_checkpoint"\s*:')
 
 def _vector_layout(root: Path) -> list[str]:
     out = []
-    for rel in tracked_files(root, f":(glob){VECTORS}/**/*"):
+    for rel in repo_files(root, f":(glob){VECTORS}/**/*"):
         inner = rel.relative_to(VECTORS)
         name = inner.name
         parent = inner.parent.as_posix()
@@ -58,7 +58,7 @@ def _vector_layout(root: Path) -> list[str]:
 
 def _sensitive_artifacts(root: Path) -> list[str]:
     out = []
-    for rel in tracked_files(root, ":(glob)**/*.json"):
+    for rel in repo_files(root, ":(glob)**/*.json"):
         if rel.name.endswith(".schema.json"):
             continue
         path = root / rel
@@ -77,7 +77,7 @@ def _scenario_registry(root: Path) -> list[str]:
         return []
     registry = registry_path.read_text(encoding="utf-8")
     out = []
-    for rel in tracked_files(root, f":(glob){VECTORS}/*.v1.json", f":(glob){VECTORS}/incidents/*.v1.json"):
+    for rel in repo_files(root, f":(glob){VECTORS}/*.v1.json", f":(glob){VECTORS}/incidents/*.v1.json"):
         if rel.name == "manifest.v1.json":
             continue
         try:
@@ -99,7 +99,7 @@ def _family_registry(root: Path) -> list[str]:
     if not family_rs.is_file():
         return []
     consts = {}
-    for rel in tracked_files(root, f":(glob){SIM}/src/**/*.rs"):
+    for rel in repo_files(root, f":(glob){SIM}/src/**/*.rs"):
         consts.update(FAMILY_CONST.findall((root / rel).read_text(encoding="utf-8")))
     text = family_rs.read_text(encoding="utf-8")
     start = text.find("pub fn generate_family_case(")
@@ -138,7 +138,7 @@ def _property_registry(root: Path) -> list[str]:
         match = PROPERTY_HEADING.match(line)
         if match:
             headings[match.group(1)] = number
-    sources = {rel: (root / rel).read_text(encoding="utf-8") for rel in tracked_files(root, f":(glob){SIM}/tests/**/*.rs")}
+    sources = {rel: (root / rel).read_text(encoding="utf-8") for rel in repo_files(root, f":(glob){SIM}/tests/**/*.rs")}
     out = []
     for rel, text in sources.items():
         for block in re.finditer(r"proptest!\s*\{", text):
@@ -151,7 +151,7 @@ def _property_registry(root: Path) -> list[str]:
                     line = text.count("\n", 0, test.start()) + 1
                     out.append(f"{rel}:{line}: property test {test.group(1)} has no heading in {SIM}/PROPERTY_TESTS.md [sim-property-registry]")
     all_text = "\n".join(sources.values()) + "\n".join(
-        (root / rel).read_text(encoding="utf-8") for rel in tracked_files(root, f":(glob){RUNNER}/tests/**/*.rs")
+        (root / rel).read_text(encoding="utf-8") for rel in repo_files(root, f":(glob){RUNNER}/tests/**/*.rs")
     )
     for name, number in headings.items():
         if not re.search(rf"\bfn {name}\b", all_text):
@@ -179,7 +179,7 @@ def _reference_independent(root: Path) -> list[str]:
 
 def _no_mutation_feature(root: Path) -> list[str]:
     out = []
-    for rel in tracked_files(root, "Cargo.toml", ":(glob)crates/*/Cargo.toml"):
+    for rel in repo_files(root, "Cargo.toml", ":(glob)crates/*/Cargo.toml"):
         in_features = False
         for number, line in numbered_lines(root / rel):
             if line.startswith("["):
@@ -218,7 +218,7 @@ LEGACY_UNGREPPABLE_SCENARIOS = frozenset({
 
 def _tamarin_lemmas(root: Path) -> dict[str, tuple[Path, int]]:
     lemmas = {}
-    for rel in tracked_files(root, f":(glob){TAMARIN}/*.spthy"):
+    for rel in repo_files(root, f":(glob){TAMARIN}/*.spthy"):
         for number, line in numbered_lines(root / rel):
             match = LEMMA.match(line)
             if match:
@@ -259,7 +259,7 @@ def _tamarin_scenario_grep(root: Path) -> list[str]:
         return []
     corpus = "\n".join(
         (root / rel).read_text(encoding="utf-8", errors="replace")
-        for rel in tracked_files(root, ":(glob)crates/**/*.rs", f":(glob){VECTORS}/**/*.json", f"{TAMARIN}/policy_cases.json")
+        for rel in repo_files(root, ":(glob)crates/**/*.rs", f":(glob){VECTORS}/**/*.json", f"{TAMARIN}/policy_cases.json")
     )
     out = []
     for name, (rel, number) in sorted(lemmas.items()):
@@ -348,7 +348,7 @@ def _observability(root: Path) -> list[str]:
         "obs-deps",
         "marmot-app depends on this crate, not the reverse; no storage or fs-private",
     )
-    for rel in tracked_files(root, ":(glob)crates/*/Cargo.toml"):
+    for rel in repo_files(root, ":(glob)crates/*/Cargo.toml"):
         owner = rel.parent.as_posix()
         if owner == OBSERVABILITY:
             continue
@@ -365,7 +365,7 @@ def _observability(root: Path) -> list[str]:
             match = re.match(r"pub mod ([a-z0-9_]+)", line)
             if match and match.group(1) not in OBSERVABILITY_PUB_MODULES:
                 out.append(f"{OBSERVABILITY}/src/lib.rs:{number}: module {match.group(1)} must stay private; re-export its items at the root [obs-pub-modules]")
-    for rel in tracked_files(root, f":(glob){OBSERVABILITY}/src/**/*.rs"):
+    for rel in repo_files(root, f":(glob){OBSERVABILITY}/src/**/*.rs"):
         parts = rel.relative_to(f"{OBSERVABILITY}/src").parts
         module = parts[0].removesuffix(".rs")
         expected = f"marmot_observability::{module}"
@@ -388,7 +388,7 @@ FN_DEF = re.compile(r"^\s*(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?fn\s+([a-z0-9_]
 
 def _runner(root: Path) -> list[str]:
     out = []
-    for rel in tracked_files(root, f":(glob){RUNNER}/src/**/*.rs"):
+    for rel in repo_files(root, f":(glob){RUNNER}/src/**/*.rs"):
         current_fn = ""
         for number, line in numbered_lines(root / rel):
             code = line.split("//", 1)[0]

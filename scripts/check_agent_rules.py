@@ -62,7 +62,9 @@ def key(violation: str) -> str:
     match = VIOLATION.match(violation)
     if match is None:
         raise ValueError(f"agent rule output is not `path:line: message [rule-id]`: {violation!r}")
-    return f"{match['rule']} {match['path']}"
+    # A rule that formats a `Path` with `{rel}` prints `\` separators on Windows.
+    path = match["path"].replace("\\", "/")
+    return f"{match['rule']} {path}"
 
 
 def load_baseline(path: Path) -> Counter[str]:

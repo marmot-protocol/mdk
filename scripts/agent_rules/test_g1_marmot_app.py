@@ -47,6 +47,18 @@ class TokioTestFlavor(TreeTest):
         self.assertIn("a.rs:5:", found[0])
         self.assertIn("[marmot-app-tokio-test-flavor]", found[0])
 
+    def test_reason_above_a_multiline_attribute_counts(self):
+        write(self.root, "crates/marmot-app/src/a.rs", """
+            // The waiter must run on the test's own thread.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the fixture writes a scratch file"
+            )]
+            #[tokio::test]
+            async fn reasoned() {}
+        """)
+        self.assertEqual(rules.check_tokio_test_flavor(self.root), [])
+
     def test_current_thread_builder_in_tests_needs_reason(self):
         write(self.root, "crates/marmot-app/tests/b.rs", """
             fn run() {

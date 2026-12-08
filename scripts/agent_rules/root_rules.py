@@ -13,7 +13,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import tracked_files
+from _common import repo_files
 
 
 def check(root: Path) -> list[str]:
@@ -36,7 +36,7 @@ def check(root: Path) -> list[str]:
                 violations.append(
                     f"README.md:1: workspace member {member} has no `{link})` crate-map link [readme-crate-map]"
                 )
-    for rel in tracked_files(root, "*CLAUDE.md"):
+    for rel in repo_files(root, "*CLAUDE.md"):
         if rel.name == "CLAUDE.md":
             violations.append(f"{rel.as_posix()}:1: use AGENTS.md, not CLAUDE.md [no-claude-md]")
     if (root / ".agents" / "skills").is_dir():

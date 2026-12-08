@@ -30,7 +30,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import github_slug, numbered_lines, skip_attributes, tracked_files
+from _common import github_slug, numbered_lines, repo_files, skip_attributes
 
 # --- marmot-c -----------------------------------------------------------------
 
@@ -76,7 +76,7 @@ def _line(text: str, offset: int) -> int:
 def _rust_sources(root: Path, base: str) -> dict[Path, str]:
     return {
         path: (root / path).read_text(encoding="utf-8")
-        for path in tracked_files(root, f"{base}/**/*.rs", f"{base}/*.rs")
+        for path in repo_files(root, f"{base}/**/*.rs", f"{base}/*.rs")
     }
 
 
@@ -229,7 +229,7 @@ def check_manifests(root: Path) -> list[str]:
 
 def check_packagers(root: Path) -> list[str]:
     problems = []
-    for path in tracked_files(root, "crates/marmot-uniffi/*.sh", "crates/marmot-c/*.sh"):
+    for path in repo_files(root, "crates/marmot-uniffi/*.sh", "crates/marmot-c/*.sh"):
         for number, line in numbered_lines(root / path):
             if "test-policy-overrides" in line:
                 problems.append(f"{path}:{number}: binding scripts must not enable test-policy-overrides [packager-no-test-policy]")
@@ -386,7 +386,7 @@ UNSAFE_ESCAPE = re.compile(r"""\b(?:allow|expect)\s*\((?:[^"()]|"[^"]*")*?\bunsa
 
 def check_markdown(root: Path) -> list[str]:
     problems = []
-    for path in tracked_files(root, "crates/marmot-markdown/src/**/*.rs", "crates/marmot-markdown/src/*.rs"):
+    for path in repo_files(root, "crates/marmot-markdown/src/**/*.rs", "crates/marmot-markdown/src/*.rs"):
         texts = [text for _n, text in numbered_lines(root / path)]
         for index, line in enumerate(texts):
             if not line.lstrip().startswith(("#[", "#![")):
@@ -403,7 +403,7 @@ def check_markdown(root: Path) -> list[str]:
             # An inner `#![...]` escapes the enclosing module, whatever item follows it.
             if line.lstrip().startswith("#![") or following != "mod native;":
                 problems.append(f"{path}:{index + 1}: only `mod native;` may escape unsafe_code [markdown-unsafe-scope]")
-    for path in tracked_files(root, "crates/marmot-markdown/odin/*.odin"):
+    for path in repo_files(root, "crates/marmot-markdown/odin/*.odin"):
         if path.name.endswith("_test.odin"):
             continue
         for number, line in numbered_lines(root / path):

@@ -42,6 +42,10 @@ class AgentRulesDriver(unittest.TestCase):
         self.violations("docs/a.md:3: broken [doc-link]", "docs/a.md:90: broken [doc-link]")
         self.assertEqual(self.gate()[0], 0)
 
+    def test_windows_separators_match_the_posix_baseline(self):
+        self.violations("docs\\a.md:3: broken [doc-link]", "docs\\a.md:90: broken [doc-link]")
+        self.assertEqual(self.gate()[0], 0)
+
     def test_a_new_violation_fails_and_names_only_the_grown_group(self):
         self.violations("docs/a.md:3: broken [doc-link]", "docs/b.md:1: broken [doc-link]",
                         "docs/a.md:5: front matter [g9-front-matter]")

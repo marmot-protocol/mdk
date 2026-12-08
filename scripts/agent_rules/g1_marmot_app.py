@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from _common import leaked_test_features, numbered_lines, production_lines, tracked_files
+from _common import block_above, leaked_test_features, numbered_lines, production_lines, repo_files
 
 CRATE = "crates/marmot-app"
 
@@ -65,16 +65,7 @@ def _is_test_path(path: Path) -> bool:
 
 def _has_reason(lines: list[str], index: int) -> bool:
     """A `//` comment in the comment/attribute block right above `index`."""
-    j = index - 1
-    while j >= 0:
-        stripped = lines[j].strip()
-        if stripped.startswith("//"):
-            return True
-        if stripped.startswith("#[") or stripped.startswith("#!["):
-            j -= 1
-            continue
-        return False
-    return False
+    return any(line.startswith("//") for line in block_above(lines, index))
 
 
 def _next_fn(lines: list[str], index: int) -> str:
@@ -95,7 +86,7 @@ def _enclosing_fn(lines: list[str], index: int) -> str:
 
 def check_tokio_test_flavor(root: Path) -> list[str]:
     violations = []
-    for rel in tracked_files(root, *_rust_specs(f"{CRATE}/src", f"{CRATE}/tests")):
+    for rel in repo_files(root, *_rust_specs(f"{CRATE}/src", f"{CRATE}/tests")):
         path = root / rel
         lines = [line for _, line in numbered_lines(path)]
         for index, line in enumerate(lines):
@@ -142,7 +133,7 @@ def check_rust_min_stack(root: Path) -> list[str]:
                     f".cargo/config.toml:{number}: RUST_MIN_STACK above {MAX_RUST_MIN_STACK}; box deep futures "
                     "(crate::client::boxed) instead [marmot-app-rust-min-stack]"
                 )
-    for rel in tracked_files(root, f"{CRATE}/*.toml", *_rust_specs(CRATE), f"{CRATE}/**/*.toml"):
+    for rel in repo_files(root, f"{CRATE}/*.toml", *_rust_specs(CRATE), f"{CRATE}/**/*.toml"):
         for number, line in numbered_lines(root / rel):
             if "RUST_MIN_STACK" in line:
                 violations.append(
@@ -172,7 +163,7 @@ CURSOR_WRITERS = {"seal_transport_cursor", "abandon_transport_cursor"}
 
 def check_cursor_seal(root: Path) -> list[str]:
     violations = []
-    for rel in tracked_files(root, *_rust_specs(f"{CRATE}/src")):
+    for rel in repo_files(root, *_rust_specs(f"{CRATE}/src")):
         if _is_test_path(rel):
             continue
         lines = [line for _, line in numbered_lines(root / rel)]

@@ -15,7 +15,7 @@ import os
 import re
 from pathlib import Path
 
-from _common import numbered_lines, tracked_files
+from _common import numbered_lines, repo_files
 
 SKILLS = Path(".agents/skills")
 NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -57,7 +57,7 @@ def recipes(root: Path) -> set[str]:
 
 def check_skills(root: Path) -> list[str]:
     violations: list[str] = []
-    files = [f for f in tracked_files(root, ":(glob).agents/skills/**/*") if (root / f).exists()]
+    files = [f for f in repo_files(root, ":(glob).agents/skills/**/*") if (root / f).exists()]
     skill_dirs = sorted({f.parts[len(SKILLS.parts)] for f in files if len(f.parts) > len(SKILLS.parts) + 1})
     known_recipes = recipes(root)
     for name in skill_dirs:

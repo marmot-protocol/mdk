@@ -41,7 +41,7 @@ import tomllib
 from pathlib import Path
 
 from _common import (
-    leaked_test_features, numbered_lines, production_lines, strip_comments_and_strings, tracked_files,
+    leaked_test_features, numbered_lines, production_lines, repo_files, strip_comments_and_strings,
 )
 
 # --- shared helpers ---------------------------------------------------------
@@ -107,7 +107,7 @@ def _code(line: str) -> str:
 
 
 def _rust_sources(root: Path, crate: str) -> list[Path]:
-    return [p for p in tracked_files(root, f"{crate}/src/*.rs", f"{crate}/src/**/*.rs") if p.suffix == ".rs"]
+    return [p for p in repo_files(root, f"{crate}/src/*.rs", f"{crate}/src/**/*.rs") if p.suffix == ".rs"]
 
 
 # --- g4-crate-deps ----------------------------------------------------------
@@ -190,7 +190,7 @@ def check_test_features(root: Path) -> list[str]:
 
 def check_session_hosts_no_engine(root: Path) -> list[str]:
     violations = []
-    for rel in tracked_files(root, "Cargo.toml", "**/Cargo.toml"):
+    for rel in repo_files(root, "Cargo.toml", "**/Cargo.toml"):
         if rel.name != "Cargo.toml" or rel.parent.as_posix() in TEST_ONLY_CONSUMERS:
             continue
         path = root / rel
@@ -218,7 +218,7 @@ def check_migration_registry(root: Path) -> list[str]:
     if not registry_path.is_file():
         return []
     violations = []
-    files = [p for p in tracked_files(root, f"{MIGRATIONS_DIR}/*.rs") if p.parent.as_posix() == MIGRATIONS_DIR]
+    files = [p for p in repo_files(root, f"{MIGRATIONS_DIR}/*.rs") if p.parent.as_posix() == MIGRATIONS_DIR]
     stems = set()
     for rel in files:
         if NUMBERED.match(rel.name):
@@ -302,7 +302,7 @@ OCTAL_PARSE = re.compile(r"from_str_radix\s*\([^;]*?,\s*8\s*,?\s*\)", re.S)
 
 def check_octal_mode_parser(root: Path) -> list[str]:
     violations = []
-    for rel in tracked_files(root, "*.rs", "**/*.rs"):
+    for rel in repo_files(root, "*.rs", "**/*.rs"):
         if rel.suffix != ".rs" or rel.parts[:2] == ("crates", "fs-private"):
             continue
         try:

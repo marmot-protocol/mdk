@@ -14,8 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from check_test_timing_ratchet import cfg_requires_test, strip_comments_and_strings  # noqa: E402
 
 
-def tracked_files(root: Path, *pathspecs: str) -> list[Path]:
-    """Tracked files under `root` matching git pathspecs, relative to `root`.
+def repo_files(root: Path, *pathspecs: str) -> list[Path]:
+    """Tracked and untracked, not ignored, files under `root` matching git
+    pathspecs, relative to `root`, so a local run sees files not yet staged.
 
     Outside a git checkout (unit tests build throwaway trees) it walks the
     filesystem with git's pathspec semantics: a plain `*` also matches `/`,
@@ -23,14 +24,15 @@ def tracked_files(root: Path, *pathspecs: str) -> list[Path]:
     """
     try:
         out = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z", "--", *pathspecs],
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+             *pathspecs],
             check=True,
             capture_output=True,
         ).stdout
     except (subprocess.CalledProcessError, FileNotFoundError):
         return _walk(root, pathspecs or ("*",))
     # Uncommitted deletions stay in the index; the checks see the worktree.
-    paths = (Path(p) for p in out.decode().split("\0") if p)
+    paths = (Path(p) for p in dict.fromkeys(out.decode().split("\0")) if p)
     return [p for p in paths if (root / p).is_file() or (root / p).is_symlink()]
 
 
@@ -117,9 +119,9 @@ def default_features(features: dict[str, list[str]]) -> set[str]:
     return reach(features, features.get("default", ()))
 
 
-def attributes_above(lines: list[str], index: int) -> str:
-    """The comments and attributes directly above `lines[index]`, joined; an
-    attribute may span lines (`#[cfg(\\n    test,\\n)]`)."""
+def block_above(lines: list[str], index: int) -> list[str]:
+    """The stripped comment and attribute lines directly above `lines[index]`,
+    top first; an attribute may span lines (`#[cfg(\\n    test,\\n)]`)."""
     found = []
     depth = 0
     back = index - 1
@@ -132,7 +134,12 @@ def attributes_above(lines: list[str], index: int) -> str:
             depth += closes
         found.append(stripped)
         back -= 1
-    return " ".join(reversed(found))
+    return found[::-1]
+
+
+def attributes_above(lines: list[str], index: int) -> str:
+    """The comments and attributes directly above `lines[index]`, joined."""
+    return " ".join(block_above(lines, index))
 
 
 def github_slug(heading: str) -> str:
@@ -171,7 +178,7 @@ def leaked_test_features(root: Path, guarded: dict[str, Callable[[str], bool]], 
     test features included; and when its `default` features reach one.
     """
     violations = []
-    for rel in tracked_files(root, "Cargo.toml", "**/Cargo.toml"):
+    for rel in repo_files(root, "Cargo.toml", "**/Cargo.toml"):
         path = root / rel
         if rel.name != "Cargo.toml" or not path.is_file():
             continue

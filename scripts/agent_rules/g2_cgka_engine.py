@@ -25,7 +25,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import leaked_test_features, numbered_lines, production_lines, tracked_files
+from _common import leaked_test_features, numbered_lines, production_lines, repo_files
 
 ENGINE = "crates/cgka-engine"
 ENGINE_MANIFEST = f"{ENGINE}/Cargo.toml"
@@ -119,7 +119,7 @@ def _check_engine_deps(root: Path) -> list[str]:
 
 def _check_nostr_confined(root: Path) -> list[str]:
     violations = []
-    for rel in tracked_files(root, f"{ENGINE}/src/**/*.rs", f"{ENGINE}/src/*.rs"):
+    for rel in repo_files(root, f"{ENGINE}/src/**/*.rs", f"{ENGINE}/src/*.rs"):
         if rel.as_posix() in NOSTR_ALLOWED:
             continue
         for number, line in production_lines(root / rel):
@@ -155,7 +155,7 @@ def _check_openmls_single_rev(root: Path) -> list[str]:
                     f"Cargo.toml:{_dep_line(manifest_path, name)}: `{name}` source {dict(sources[name])} differs "
                     "from its openmls siblings; move every openmls* crate together [openmls-single-rev]"
                 )
-    for rel in tracked_files(root, "**/Cargo.toml"):
+    for rel in repo_files(root, "**/Cargo.toml"):
         # Hakari generates workspace-hack from the resolved graph, so its
         # openmls entries name the same sources the workspace pins.
         if rel.as_posix() in ("Cargo.toml", "crates/workspace-hack/Cargo.toml"):
@@ -180,7 +180,7 @@ def _check_openmls_single_rev(root: Path) -> list[str]:
 
 def _check_no_pairwise_fork(root: Path) -> list[str]:
     violations = []
-    for rel in tracked_files(root, "crates/**/*.rs", "integrations/**/*.rs"):
+    for rel in repo_files(root, "crates/**/*.rs", "integrations/**/*.rs"):
         for number, line in numbered_lines(root / rel):
             match = PAIRWISE_FORK.search(_code(line))
             if match:

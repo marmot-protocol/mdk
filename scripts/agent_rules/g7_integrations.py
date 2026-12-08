@@ -14,7 +14,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import numbered_lines, tracked_files
+from _common import numbered_lines, repo_files
 
 # Workspace crates an integration may depend on. Everything else in the
 # workspace (engine, storage, transport, account, app runtime) is protocol or
@@ -59,8 +59,8 @@ QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 
 
 def _files_under(root: Path, prefix: str, suffix: str = "") -> list[Path]:
-    """Tracked files below directory `prefix` (any depth) ending in `suffix`."""
-    files = tracked_files(root, prefix) or [
+    """Repository files below directory `prefix` (any depth) ending in `suffix`."""
+    files = repo_files(root, prefix) or [
         p.relative_to(root) for p in (root / prefix).rglob("*") if p.is_file()
     ]
     return sorted(
@@ -116,7 +116,7 @@ def _curl_calls(commands: list[tuple[int, str]]) -> list[tuple[int, str]]:
 
 def check_installers(root: Path) -> list[str]:
     errors = []
-    for rel in tracked_files(root, *INSTALLER_SPECS):
+    for rel in repo_files(root, *INSTALLER_SPECS):
         if not (root / rel).is_file():
             continue
         commands = _shell_commands(root / rel)
@@ -265,7 +265,7 @@ def _runtime_names(clause: str) -> list[str] | None:
 
 def _openclaw_production(root: Path) -> list[Path]:
     files = [rel for rel in _files_under(root, f"{OPENCLAW}/src", ".ts") if not rel.name.endswith(".d.ts")]
-    files += [rel for entry in OPENCLAW_ENTRIES for rel in tracked_files(root, f"{OPENCLAW}/{entry}") if (root / rel).is_file()]
+    files += [rel for entry in OPENCLAW_ENTRIES for rel in repo_files(root, f"{OPENCLAW}/{entry}") if (root / rel).is_file()]
     return files
 
 
