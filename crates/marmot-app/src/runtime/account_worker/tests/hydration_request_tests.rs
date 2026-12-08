@@ -163,6 +163,55 @@ async fn hydration_is_acknowledged_as_live_and_quarantined() {
     runtime.shutdown().await;
 }
 
+/// Member activity (mdk#4089) hydrates its group like the roster reads: a
+/// group whose hydration fails is quarantined and answers `UnknownGroup`,
+/// never an empty or stale page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_activity_of_an_unhydratable_group_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fixture = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let damaged = fixture
+        .client("alice")
+        .await
+        .unwrap()
+        .create_group("damaged", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("a group with no other members");
+    let storage = fixture.account_storage("alice").unwrap();
+    let mut record = storage.get_group(&damaged).unwrap();
+    record.protocol_profile = cgka_traits::group::ProtocolProfile::Legacy;
+    storage.put_group(&record).unwrap();
+    drop(storage);
+
+    let runtime = crate::MarmotAppRuntime::new(held_app(&dir, relay));
+    runtime.reconcile_accounts().await.unwrap();
+    let page = within_hold(
+        "member activity of a group awaiting hydration",
+        runtime.group_member_activity("alice", &damaged, Default::default()),
+    )
+    .await;
+    assert!(is_unknown_group(&page), "{page:?}");
+    assert_eq!(
+        runtime
+            .quarantined_groups("alice")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|group| group.group_id_hex)
+            .collect::<Vec<_>>(),
+        vec![hex::encode(damaged.as_slice())],
+        "the read hydrated the group, which quarantined it"
+    );
+    runtime.shutdown().await;
+}
+
 /// Paced so a command sent once the account is ready runs in the hold before
 /// the first batch, and short enough for the pipeline to finish.
 const BATCH_PACE_MS: u64 = 2_500;

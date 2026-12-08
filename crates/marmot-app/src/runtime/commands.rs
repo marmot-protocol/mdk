@@ -2079,16 +2079,30 @@ impl AccountManager {
         group_id: &GroupId,
         query: crate::GroupMemberActivityQuery,
     ) -> Result<crate::AppGroupMemberActivityPage, AppError> {
-        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
-        command
-            .send(AccountWorkerCommand::GroupMemberActivity {
+        let lane = self.worker_lane(account_ref).await?;
+        // Hydrate as the roster reads do, so a group its hydration
+        // quarantines answers `UnknownGroup`. The page itself reads storage
+        // on the worker.
+        self.read_group_from_state(
+            &lane,
+            ReadClass::R3,
+            StateRead::DiagnosedLocal,
+            Admission::Queue,
+            std::slice::from_ref(group_id),
+            HydrationFailure::Ignored,
+            |state| async move {
+                match reissue(state.member_ids_page(std::slice::from_ref(group_id)))? {
+                    Ok(_) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            },
+            |respond| AccountWorkerCommand::GroupMemberActivity {
                 group_id: group_id.clone(),
                 query: Box::new(query),
                 respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        local_account_worker_response(response).await
+            },
+        )
+        .await
     }
 
     pub async fn backup_history_availability(

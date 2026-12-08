@@ -89,12 +89,12 @@ async fn member_activity_reads_each_accounts_copy_of_the_current_roster() {
         rows(&bob, &group, GroupMemberActivityOrder::LatestFirst).contains(&(bob_id.clone(), true))
     );
 
-    // The creator's copy has no Welcome; a joiner's records its Welcome.
+    // The founder's copy starts with the group; a joiner's at its Welcome.
     let alice_history = alice
         .group_member_activity(&group, &GroupMemberActivityQuery::default())
         .unwrap()
         .history;
-    assert_eq!(alice_history.local_copy_since, None);
+    assert_eq!(alice_history.local_copy_start, GroupLocalCopyStart::Founded);
     // The flags restate the account's recovery status for this group.
     let recovery = alice.account_recovery_status().unwrap();
     assert_eq!(
@@ -103,14 +103,17 @@ async fn member_activity_reads_each_accounts_copy_of_the_current_roster() {
             .catching_up_group_ids_hex
             .contains(&hex::encode(group.as_slice()))
     );
-    assert_eq!(alice_history.may_be_incomplete, !recovery.notices.is_empty());
-    assert!(
+    assert_eq!(
+        alice_history.may_be_incomplete,
+        !recovery.notices.is_empty()
+    );
+    assert!(matches!(
         bob.group_member_activity(&group, &GroupMemberActivityQuery::default())
             .unwrap()
             .history
-            .local_copy_since
-            .is_some()
-    );
+            .local_copy_start,
+        GroupLocalCopyStart::Joined { .. }
+    ));
 
     // Pages chain through the cursor without repeating anyone.
     let first = alice
@@ -146,7 +149,15 @@ async fn member_activity_reads_each_accounts_copy_of_the_current_roster() {
     everyone.sort();
     assert_eq!(paged, everyone);
 
-    // A removed member is no longer on the roster.
+    // A removed member is no longer on the roster, though her messages
+    // stay stored.
+    carol.send(&group, b"from carol").await.unwrap();
+    deliver_new(&mut alice, &relay, &mut alice_cursor).await;
+    alice.sync().await.unwrap();
+    assert!(
+        rows(&alice, &group, GroupMemberActivityOrder::LatestFirst)
+            .contains(&(carol_id.clone(), true))
+    );
     alice.remove_members(&group, &[&carol_id]).await.unwrap();
     let after = rows(&alice, &group, GroupMemberActivityOrder::LatestFirst);
     assert_eq!(
@@ -180,6 +191,24 @@ async fn member_activity_reads_each_accounts_copy_of_the_current_roster() {
             Err(AppError::InvalidGroupMemberActivityQuery(_))
         ));
     }
+
+    // A copy stored before this device recorded how it started is unknown,
+    // never read as founded.
+    {
+        use cgka_traits::storage::GroupStorage;
+        app.account_storage("alice")
+            .unwrap()
+            .put_invitation_admission(&group, None)
+            .unwrap();
+    }
+    assert_eq!(
+        alice
+            .group_member_activity(&group, &GroupMemberActivityQuery::default())
+            .unwrap()
+            .history
+            .local_copy_start,
+        GroupLocalCopyStart::Unknown
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

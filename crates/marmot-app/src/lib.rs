@@ -292,7 +292,9 @@ pub use client::device_pairing::{
     LinkChatProgress, NewDeviceLinkState,
 };
 pub use client::history_imports::{ChatHistoryImport, ChatHistoryImportState};
-pub use client::member_activity::{AppGroupMemberActivityPage, GroupMemberActivityHistory};
+pub use client::member_activity::{
+    AppGroupMemberActivityPage, GroupLocalCopyStart, GroupMemberActivityHistory,
+};
 pub use client::sign_ins::{SignInResponse, UnrecognizedSignIn, UnrecognizedSignInState};
 pub(crate) use client::{ConvergenceScheduleState, EpochBackfillRunOutcome};
 pub use config::{

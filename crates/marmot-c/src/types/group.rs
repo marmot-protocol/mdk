@@ -1800,7 +1800,7 @@ mod tests {
     #[test]
     fn member_activity_page_marks_absent_values_and_frees_deeply() {
         use marmot_uniffi::conversions::{
-            GroupMemberActivityFfi, GroupMemberActivityHistoryFfi,
+            GroupLocalCopyStartFfi, GroupMemberActivityFfi, GroupMemberActivityHistoryFfi,
             GroupMemberActivityOrderFfi as Order, GroupMemberActivityPageFfi,
         };
         let _guard = crate::memory::audit::test_lock();
@@ -1828,7 +1828,9 @@ mod tests {
             ],
             next_cursor: Some("m1.l.-.-.33".into()),
             history: GroupMemberActivityHistoryFfi {
-                local_copy_since: None,
+                local_copy_start: GroupLocalCopyStartFfi::Joined {
+                    welcome_created_at: 0,
+                },
                 catching_up: true,
                 may_be_incomplete: false,
             },
@@ -1845,7 +1847,12 @@ mod tests {
                 std::ffi::CStr::from_ptr(page.next_cursor).to_str().unwrap(),
                 "m1.l.-.-.33"
             );
-            assert!(!page.history.has_local_copy_since);
+            assert_eq!(
+                page.history.local_copy_start,
+                MarmotGroupLocalCopyStart::Joined {
+                    welcome_created_at: 0
+                }
+            );
             assert!(page.history.catching_up && !page.history.may_be_incomplete);
             marmot_group_member_activity_page_free(boxed(page));
             marmot_group_member_activity_page_free(std::ptr::null_mut());
@@ -2088,14 +2095,41 @@ c_mirror! {
     }
 }
 
+/// Where this device's copy of the group starts. Messages from before it
+/// could not be opened here, though imported history can hold some. Never a
+/// member's join time.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarmotGroupLocalCopyStart {
+    /// This device founded the group, so its copy starts with the group.
+    Founded,
+    /// This device joined through a Welcome created at this Unix time in
+    /// seconds, clamped to no later than the join.
+    Joined { welcome_created_at: u64 },
+    /// Not known: a join with no recorded Welcome time, or a copy stored
+    /// before this device recorded how it started.
+    Unknown,
+}
+
+impl From<marmot_uniffi::conversions::GroupLocalCopyStartFfi> for MarmotGroupLocalCopyStart {
+    fn from(value: marmot_uniffi::conversions::GroupLocalCopyStartFfi) -> Self {
+        use marmot_uniffi::conversions::GroupLocalCopyStartFfi as Start;
+        match value {
+            Start::Founded => Self::Founded,
+            Start::Joined { welcome_created_at } => Self::Joined { welcome_created_at },
+            Start::Unknown => Self::Unknown,
+        }
+    }
+}
+
 c_mirror! {
-    /// How much of the group's history this device can vouch for.
+    /// How much of the group's history this device holds. A member without
+    /// a message means only that this device's history shows none; neither
+    /// flag being set proves the history complete.
     MarmotGroupMemberActivityHistory
         from marmot_uniffi::conversions::GroupMemberActivityHistoryFfi {
-        /// Creation time, Unix seconds, of the Welcome that installed this
-        /// device's copy of the group; unset when this device created it or
-        /// the time was never recorded. Not a join time.
-        opt_copy has_local_copy_since/local_copy_since: u64,
+        /// Where this device's copy of the group starts.
+        copy local_copy_start: MarmotGroupLocalCopyStart,
         /// History recovery is still fetching this group's messages.
         copy catching_up: bool,
         /// A history notice covers this group or the whole account.

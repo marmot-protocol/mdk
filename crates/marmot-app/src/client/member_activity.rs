@@ -7,23 +7,35 @@
 use super::AppClient;
 use crate::AppError;
 use cgka_traits::GroupId;
+use cgka_traits::storage::GroupStorage;
 use serde::{Deserialize, Serialize};
 use storage_sqlite::{GroupMemberActivity, GroupMemberActivityError, GroupMemberActivityQuery};
 
-/// How much of the group's history this device can vouch for. A member
-/// reported without a message, or as quiet since some time, may still have
-/// written something this device never received.
+/// Where this device's copy of the group starts. Messages from before it
+/// could not be opened here, though history imported from a linked device or
+/// a backup can still hold some. It is never a member's join time, and
+/// neither is any member's oldest message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupLocalCopyStart {
+    /// This device founded the group, so its copy starts with the group.
+    Founded,
+    /// This device joined through a Welcome created at this Unix time in
+    /// seconds, clamped by the engine to no later than the join.
+    Joined { welcome_created_at: u64 },
+    /// Not known: a copy that joined without a recorded Welcome time, or one
+    /// stored before this device recorded how its copy started.
+    #[default]
+    Unknown,
+}
+
+/// How much of the group's history this device holds. A member without a
+/// message on the page means only that this device's history shows none:
+/// the member may have written messages this device never received.
+/// Neither flag being set does not prove the history is complete.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMemberActivityHistory {
-    /// Creation time, Unix seconds, of the Welcome that installed this
-    /// device's copy of the group, clamped by the engine to no later than the
-    /// join. This copy cannot open messages sent before about then, so
-    /// silence before it means nothing; history imported from a linked
-    /// device or a backup can still hold older messages. `None` when this
-    /// device created the group, or the copy predates recording the time. It
-    /// is not the member's join time, and neither is any member's oldest
-    /// message.
-    pub local_copy_since: Option<u64>,
+    /// Where this device's copy of the group starts.
+    pub local_copy_start: GroupLocalCopyStart,
     /// History recovery is still fetching this group's messages.
     pub catching_up: bool,
     /// A history notice covers this group or the whole account: messages may
@@ -65,17 +77,33 @@ impl AppClient {
                 GroupMemberActivityError::Storage(error) => AppError::from(error),
                 error => AppError::InvalidGroupMemberActivityQuery(error.to_string()),
             })?;
-        let local_copy_since = self
+        let local_copy_start = match self
             .runtime
             .group_record(group_id)?
             .local_copy_welcome_created_at
-            .map(|created_at| created_at.0);
+        {
+            Some(created_at) => GroupLocalCopyStart::Joined {
+                welcome_created_at: created_at.0,
+            },
+            None => {
+                let founded = self
+                    .app
+                    .account_storage(&self.state.label)?
+                    .invitation_admission(group_id)?
+                    .is_some_and(|admission| admission.created_locally);
+                if founded {
+                    GroupLocalCopyStart::Founded
+                } else {
+                    GroupLocalCopyStart::Unknown
+                }
+            }
+        };
         let recovery = self.account_recovery_status()?;
         Ok(AppGroupMemberActivityPage {
             members: page.members,
             next_cursor: page.next_cursor,
             history: GroupMemberActivityHistory {
-                local_copy_since,
+                local_copy_start,
                 catching_up: recovery.catching_up_group_ids_hex.contains(&group_id_hex),
                 may_be_incomplete: recovery.notices.iter().any(|notice| {
                     notice

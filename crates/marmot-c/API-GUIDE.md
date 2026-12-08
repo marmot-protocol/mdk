@@ -1257,7 +1257,7 @@ Member account and admin ids for several groups in one read, each account once. 
 
 ### `marmot_group_member_activity`
 
-One page of the group's current members with each one's latest visible message on this device. `order` is a `MarmotGroupMemberActivityOrder` discriminant; set `has_inactive_since` to filter; `cursor` is NULL for the first page; `limit` 0 reads 100 rows. A bad limit or cursor returns `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`. Free with `marmot_group_member_activity_page_free`.
+One page of the group's current members with each one's latest visible message on this device. `order` is a `MarmotGroupMemberActivityOrder` discriminant, and any other value returns `MARMOT_STATUS_INVALID_ARGUMENT`; set `has_inactive_since` to filter; `cursor` is NULL for the first page; `limit` 0 reads 100 rows. A limit above 1000, or a cursor that is malformed or from another order or filter, returns `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`. A member without a message has none in this device's history, which never shows that the member never wrote. `history.local_copy_start` is a tagged `MarmotGroupLocalCopyStart`: read `welcome_created_at` only for `JOINED`. Unset `catching_up` and `may_be_incomplete` do not prove the history complete. Free with `marmot_group_member_activity_page_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotgroup_member_activity)
 

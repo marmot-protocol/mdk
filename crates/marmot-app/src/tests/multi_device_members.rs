@@ -297,6 +297,25 @@ async fn invite_adds_every_device_of_the_account_in_one_commit() {
         );
     }
     assert_eq!(stored_member_count(&app, "alice", &group), Some(2));
+
+    // Two of bob's devices write: member activity lists his account once.
+    for bob in &mut bobs[1..] {
+        bob.send(&group, b"from a bob device").await.unwrap();
+    }
+    let mut alice_cursor = 0;
+    deliver_new(&mut alice, &relay, &mut alice_cursor).await;
+    alice.sync().await.unwrap();
+    let activity = alice
+        .group_member_activity(&group, &GroupMemberActivityQuery::default())
+        .unwrap()
+        .members
+        .into_iter()
+        .map(|row| (row.member_id_hex, row.last_message_at.is_some()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        activity,
+        [(bob_id.clone(), true), (alice_id.clone(), false)]
+    );
 }
 
 /// Inviting an account again adds only its device outside the group: the

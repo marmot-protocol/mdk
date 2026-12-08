@@ -8,9 +8,9 @@ use marmot_app::{
     AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberActivityPage,
     AppGroupMemberIds, AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
     AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppProtocolProfile,
-    AppQuarantinedGroup, CreatedGroup, GroupInviteDeclineResult, GroupMemberActivity,
-    GroupMemberActivityHistory, GroupMemberActivityOrder, GroupMemberActivityQuery,
-    account_id_hex_from_ref, npub_for_account_id,
+    AppQuarantinedGroup, CreatedGroup, GroupInviteDeclineResult, GroupLocalCopyStart,
+    GroupMemberActivity, GroupMemberActivityHistory, GroupMemberActivityOrder,
+    GroupMemberActivityQuery, account_id_hex_from_ref, npub_for_account_id,
 };
 
 use super::account::SendSummaryFfi;
@@ -1206,17 +1206,40 @@ impl From<GroupMemberActivity> for GroupMemberActivityFfi {
     }
 }
 
-/// How much of the group's history this device can vouch for. A member
-/// without a message, or quiet since a time, may have written something
-/// this device never received.
+/// Where this device's copy of the group starts. Messages from before it
+/// could not be opened here, though history imported from a linked device or
+/// a backup can hold some. Never a member's join time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum GroupLocalCopyStartFfi {
+    /// This device founded the group, so its copy starts with the group.
+    Founded,
+    /// This device joined through a Welcome created at this Unix time in
+    /// seconds, clamped to no later than the join.
+    Joined { welcome_created_at: u64 },
+    /// Not known: a join with no recorded Welcome time, or a copy stored
+    /// before this device recorded how it started.
+    Unknown,
+}
+
+impl From<GroupLocalCopyStart> for GroupLocalCopyStartFfi {
+    fn from(value: GroupLocalCopyStart) -> Self {
+        match value {
+            GroupLocalCopyStart::Founded => Self::Founded,
+            GroupLocalCopyStart::Joined { welcome_created_at } => {
+                Self::Joined { welcome_created_at }
+            }
+            GroupLocalCopyStart::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// How much of the group's history this device holds. A member without a
+/// message means only that this device's history shows none; neither flag
+/// being set proves the history complete.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct GroupMemberActivityHistoryFfi {
-    /// Creation time, Unix seconds, of the Welcome that installed this
-    /// device's copy of the group. Messages from before about then cannot be
-    /// opened here, though imported history can hold some. `None` when this
-    /// device created the group or the time was never recorded. Not a join
-    /// time.
-    pub local_copy_since: Option<u64>,
+    /// Where this device's copy of the group starts.
+    pub local_copy_start: GroupLocalCopyStartFfi,
     /// History recovery is still fetching this group's messages.
     pub catching_up: bool,
     /// A history notice covers this group or the whole account.
@@ -1226,7 +1249,7 @@ pub struct GroupMemberActivityHistoryFfi {
 impl From<GroupMemberActivityHistory> for GroupMemberActivityHistoryFfi {
     fn from(value: GroupMemberActivityHistory) -> Self {
         Self {
-            local_copy_since: value.local_copy_since,
+            local_copy_start: value.local_copy_start.into(),
             catching_up: value.catching_up,
             may_be_incomplete: value.may_be_incomplete,
         }
@@ -1886,7 +1909,7 @@ mod group_state_tests {
         let query = GroupMemberActivityQuery::from(GroupMemberActivityQueryFfi {
             order: GroupMemberActivityOrderFfi::OldestFirst,
             inactive_since: Some(0),
-            cursor: Some("m1.o.-.-.aa".into()),
+            cursor: Some("m1.o.0.-.-.aa".into()),
             limit: Some(1000),
         });
         assert_eq!(
@@ -1894,7 +1917,7 @@ mod group_state_tests {
             GroupMemberActivityQuery {
                 order: GroupMemberActivityOrder::OldestFirst,
                 inactive_since: Some(0),
-                cursor: Some("m1.o.-.-.aa".into()),
+                cursor: Some("m1.o.0.-.-.aa".into()),
                 limit: Some(1000),
             }
         );
@@ -1910,7 +1933,9 @@ mod group_state_tests {
             }],
             next_cursor: None,
             history: GroupMemberActivityHistory {
-                local_copy_since: Some(3),
+                local_copy_start: GroupLocalCopyStart::Joined {
+                    welcome_created_at: 3,
+                },
                 catching_up: false,
                 may_be_incomplete: true,
             },
@@ -1925,7 +1950,9 @@ mod group_state_tests {
                 }],
                 next_cursor: None,
                 history: GroupMemberActivityHistoryFfi {
-                    local_copy_since: Some(3),
+                    local_copy_start: GroupLocalCopyStartFfi::Joined {
+                        welcome_created_at: 3,
+                    },
                     catching_up: false,
                     may_be_incomplete: true,
                 },

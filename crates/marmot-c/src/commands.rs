@@ -1805,12 +1805,14 @@ pub unsafe extern "C" fn marmot_relay_health(
 /// listing members inactive since a time. One row per account; removed
 /// members never appear. Reads local storage only.
 ///
-/// `order` is a `MarmotGroupMemberActivityOrder` discriminant. With
+/// `order` is a `MarmotGroupMemberActivityOrder` discriminant; any other
+/// value fails with `MARMOT_STATUS_INVALID_ARGUMENT`. With
 /// `has_inactive_since` nonzero, only members with no visible message at or
 /// after `inactive_since` (Unix seconds) are kept. `cursor` is NULL for the
 /// first page, else the previous page's `next_cursor` read with the same
-/// order and filter. `limit` 0 reads 100 rows; at most 1000. A bad limit or
-/// cursor fails with `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`.
+/// order and filter. `limit` 0 reads 100 rows; at most 1000. A limit above
+/// that, or a cursor that is malformed or from another order or filter, fails
+/// with `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`.
 /// Free the result with `marmot_group_member_activity_page_free`.
 ///
 /// # Safety

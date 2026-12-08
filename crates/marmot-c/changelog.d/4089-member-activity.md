@@ -4,4 +4,4 @@
 
 ### Added
 
-- `marmot_group_member_activity` returns a `MarmotGroupMemberActivityPage` of the group's current members with each one's latest visible message, freed with `marmot_group_member_activity_page_free` (`#4089`).
+- `marmot_group_member_activity` returns a `MarmotGroupMemberActivityPage` of the group's current members with each one's latest visible message, freed with `marmot_group_member_activity_page_free`, with the `MarmotGroupMemberActivityOrder` and tagged `MarmotGroupLocalCopyStart` types (`#4089`).

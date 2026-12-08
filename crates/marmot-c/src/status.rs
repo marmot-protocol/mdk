@@ -250,8 +250,9 @@ pub enum MarmotStatus {
     /// A relay check of the account is running; nothing more was checked.
     /// Ask again once its rows stop saying `checking`.
     RelayCheckRunning = 135,
-    /// A member activity page limit outside 1 to 1000, or a cursor that is
-    /// malformed or came from a read in the other order. Nothing was read.
+    /// A member activity page limit above 1000, or a cursor that is malformed
+    /// or came from a read with another order or `inactive_since`. Nothing
+    /// was read.
     InvalidGroupMemberActivityQuery = 136,
 }
 

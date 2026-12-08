@@ -596,9 +596,7 @@ pub enum MarmotKitError {
     /// Ask again once its rows stop saying `checking`.
     #[error("a relay check of this account is already running")]
     RelayCheckRunning,
-    // A `group_member_activity` limit outside 1 to 1000, or a cursor that is
-    // malformed or came from a read in the other order. Nothing was read.
-    /// Fix the query; retrying it fails the same way.
+    /// Bad limit or cursor. Nothing was read.
     #[error("invalid group member activity query: {details}")]
     InvalidGroupMemberActivityQuery { details: String },
 }

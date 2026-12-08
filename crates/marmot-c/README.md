@@ -553,8 +553,12 @@ can briefly show an accepted relay until MDK marks the Welcome delivered.
 Pass `order` as a `MarmotGroupMemberActivityOrder` discriminant, set `has_inactive_since` to filter, NULL
 `cursor` for the first page, and `limit` 0 for the default 100 rows. Each `MarmotGroupMemberActivity` sets
 `has_last_message_at` and a non-NULL `last_message_id_hex` together, only when the member has a counted message.
+A member without one has no message in this device's history, which never shows that the member never wrote.
+`history.local_copy_start` is a tagged `MarmotGroupLocalCopyStart` (`FOUNDED`, `JOINED` with `welcome_created_at`, or `UNKNOWN`);
+unset `catching_up` and `may_be_incomplete` do not prove the history complete.
 `next_cursor` is NULL on the last page; copy it before freeing the page with `marmot_group_member_activity_page_free`.
-A bad limit or cursor returns `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`.
+An `order` outside the enum returns `MARMOT_STATUS_INVALID_ARGUMENT`. A limit above 1000, or a cursor that is malformed or
+from another order or filter, returns `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`.
 
 ## Selected chat-list presentation
 

@@ -8648,9 +8648,12 @@ fn account_worker_command_future<'a>(
             query,
             respond,
         } => crate::client::boxed(move || async move {
-            // Hydrate on demand, as the member read does.
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
-            let result = client.group_member_activity(&group_id, &query);
+            // As the roster reads: a seeded group promotes on demand, and a
+            // failed promotion quarantines it and answers `UnknownGroup`.
+            let result = (|| {
+                client.runtime.ensure_group_hydrated(&group_id)?;
+                client.group_member_activity(&group_id, &query)
+            })();
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
