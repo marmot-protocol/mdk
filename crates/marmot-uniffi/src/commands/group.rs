@@ -1643,6 +1643,45 @@ impl Marmot {
         })
     }
 
+    /// Re-sync `member_ref` in one commit so a device of theirs that fell
+    /// behind can rejoin. Each of the member's devices with a fresh
+    /// KeyPackage is removed and added back from it in the same commit;
+    /// their admin role and devices without a fresh KeyPackage stay as they
+    /// are. If the app stops before the commit is queued for publishing,
+    /// reopening drops it; after that, reopening resumes the same commit.
+    /// Admins only, and never for the local account. When no
+    /// KeyPackage resolves nothing is sent: `invite.summary` is empty and
+    /// the member outcome says why. Returns the post-mutation group snapshot.
+    pub async fn resync_member_detailed(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        member_ref: String,
+    ) -> Result<GroupInviteResultFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let state =
+            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
+        ensure_group_admin(&state, &group_id_hex)?;
+        let (_, member) = group_member_action(&state, &group_id_hex, &member_ref)?;
+        let summary = self
+            .runtime
+            .resync_member(&account_ref, &group_id, &member.account_id_hex)
+            .await?;
+        let details = group_details_for(self, &account_ref, &group_id).await?;
+        let account = self.runtime.accounts().resolve(&account_ref)?;
+        let management_state = group_management_state_ffi(
+            &account.account_id_hex,
+            &details,
+            self.app.admin_leave_steps_down(),
+        );
+        Ok(GroupInviteResultFfi {
+            invite: summary.into(),
+            details,
+            management_state,
+        })
+    }
+
     pub async fn remove_members_detailed(
         &self,
         account_ref: String,

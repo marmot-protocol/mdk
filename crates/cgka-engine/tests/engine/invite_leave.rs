@@ -52,6 +52,8 @@ use support::raw_inbox::{join_raw, raw_seal, raw_unseal, seal_and_bind};
 mod admin_leave;
 #[path = "invite_leave/recovery_batch.rs"]
 mod recovery_batch;
+#[path = "invite_leave/resync_member.rs"]
+mod resync_member;
 
 fn advance_selfremove_auto_commit(
     engine: &mut Engine<SqliteAccountStorage>,
@@ -1902,6 +1904,15 @@ fn recovery_legacy_coordinator() {
         }),
         Err(EngineError::InvalidTransition(transition))
             if transition.from == "LegacyProfile" && transition.to == "Invite"
+    ));
+    assert!(matches!(
+        admin.send(SendIntent::ResyncMember {
+            group_id: group_id.clone(),
+            member: target.self_id(),
+            key_packages: vec![target.fresh_key_package().unwrap()],
+        }),
+        Err(EngineError::InvalidTransition(transition))
+            if transition.from == "LegacyProfile" && transition.to == "ResyncMember"
     ));
     assert_eq!(storage.get_group(&group_id).unwrap(), record);
     assert_eq!(storage.list_group_snapshots(&group_id).unwrap(), snapshots);

@@ -2298,6 +2298,12 @@ Remove members from the group. Requires admin; preflight rejects self-removal an
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotremove_members_detailed)
 
+### `marmot_resync_member_detailed`
+
+Re-sync one member in a single commit so a device of theirs that fell behind can rejoin, plus refreshed details and management state. Requires admin; refuses the local account. Free the whole result with `marmot_group_invite_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotresync_member_detailed)
+
 ### `marmot_retry_hydrate_quarantined_group`
 
 Re-attempt hydration of a single quarantined group. Writes true if the group recovered and is now a live chat, false if it stays quarantined. Unknown-group status if the id is not quarantined.

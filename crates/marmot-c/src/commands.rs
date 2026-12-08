@@ -1125,6 +1125,11 @@ c_cmd! {
     /// state. Free with `marmot_group_mutation_result_free`.
     async fn marmot_remove_members_detailed(account_ref: str, group_id_hex: str, member_refs/member_refs_len: str_arr) -> rec(MarmotGroupMutationResult) = remove_members_detailed;
 
+    /// Re-sync one member in a single commit so a device of theirs that
+    /// fell behind can rejoin, plus refreshed details and management state.
+    /// Free with `marmot_group_invite_free`.
+    async fn marmot_resync_member_detailed(account_ref: str, group_id_hex: str, member_ref: str) -> rec(MarmotGroupInviteResult) = resync_member_detailed;
+
     /// `marmot_promote_admin` plus refreshed details and management
     /// state. Free with `marmot_group_mutation_result_free`.
     async fn marmot_promote_admin_detailed(account_ref: str, group_id_hex: str, member_ref: str) -> rec(MarmotGroupMutationResult) = promote_admin_detailed;

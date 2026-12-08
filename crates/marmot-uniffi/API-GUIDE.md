@@ -1436,6 +1436,14 @@ Return the same invitation result as `invite_members_with_initial_admins`, plus 
 
 Remove selected members and return detailed operation outcome.
 
+### `Marmot::resync_member_detailed`
+
+**Current.**
+
+Re-sync one member so a device of theirs that fell behind can rejoin. One commit removes each of the member's devices that has a fresh KeyPackage and adds it back from that KeyPackage; the device then rejoins from the new Welcome. The member's admin role and their devices without a fresh KeyPackage stay as they are. If the app stops before the commit is queued for publishing, reopening drops it and the member's devices stay unchanged; after that, reopening resumes publishing the same commit. The member is never left removed without the add.
+
+Admins only. Refuses the local account (use a self-update), a member not in the group, a device group, and a group whose own change is still unsettled. When no KeyPackage resolves, nothing is sent: `invite.summary` is empty and the member outcome says why. A stuck device whose copy of the group is still usable, and that has not applied its removal, holds the Welcome as a rejoin offer until its user confirms it. A device whose copy is unrecoverable or already shows the removal rejoins on its own, as healthy sibling devices do. Messages from epochs the stuck device never had keys for stay unreadable.
+
 ### `Marmot::promote_admin_detailed`
 
 **Current.**

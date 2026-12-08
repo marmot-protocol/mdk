@@ -4407,6 +4407,169 @@ impl AppClient {
         Ok(result)
     }
 
+    /// Re-sync `member_ref` in `group_id`: one Commit removes each of that
+    /// member's leaves whose device has a fresh KeyPackage and adds the
+    /// device back from it, so a device that fell behind can rejoin from the
+    /// new Welcome. The member's admin role, the admin set and devices
+    /// without a fresh KeyPackage stay as they are. A crash before the
+    /// Commit is queued for publishing drops it on reopen; after that,
+    /// reopen resumes the same Commit. The member is never left removed
+    /// without the add.
+    ///
+    /// Only admins can re-sync, never their own account. When no fresh
+    /// KeyPackage resolves, nothing is staged and `operation` is `None`;
+    /// `member_outcomes` says why.
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    pub async fn resync_member(
+        &mut self,
+        group_id: &GroupId,
+        member_ref: &str,
+    ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
+        Ok(self
+            .resync_member_optional_telemetry(group_id, member_ref, None)
+            .await?
+            .result)
+    }
+
+    pub(crate) async fn resync_member_optional_telemetry(
+        &mut self,
+        group_id: &GroupId,
+        member_ref: &str,
+        telemetry: Option<&PerformanceRecorder>,
+    ) -> Result<crate::AppInviteMembersOutcome, AppError> {
+        self.ensure_group(group_id)?;
+        self.ensure_group_commit_admitted(group_id)?;
+        if self.has_active_invite_plan_for_group(group_id)? {
+            return Err(AppError::GroupCommitPending(hex::encode(
+                group_id.as_slice(),
+            )));
+        }
+        let member = self.app.member_id(member_ref)?;
+        if member == self.app.member_id(&self.state.label)? {
+            return Err(marmot_session::SessionError::from(EngineError::Other(
+                "use SendIntent::SelfUpdate to refresh the local member's own leaves".into(),
+            ))
+            .into());
+        }
+        let authority = self
+            .runtime
+            .group_authority_view()
+            .with_group_authority_snapshot(group_id, |_, authority| Ok::<_, AppError>(authority))?;
+        if !authority.facts.is_admin {
+            return Err(
+                marmot_session::SessionError::from(EngineError::NotGroupAdmin {
+                    group_id: group_id.clone(),
+                })
+                .into(),
+            );
+        }
+        if !self
+            .runtime
+            .members(group_id)?
+            .iter()
+            .any(|current| current.id == member)
+        {
+            return Err(
+                marmot_session::SessionError::from(EngineError::UnknownMember {
+                    group_id: group_id.clone(),
+                    member,
+                })
+                .into(),
+            );
+        }
+
+        let requirements = self
+            .runtime
+            .invite_key_package_requirements(group_id)
+            .map_err(marmot_session::SessionError::from)?;
+        let resolution = self.lane_step(crate::RuntimePerformanceOperation::KeyPackageResolution);
+        let key_packages = self
+            .app
+            .directory()
+            .resolve_compatible_member_key_packages(
+                vec![member_ref.to_owned()],
+                &requirements,
+                nostr_directory::MemberResolutionPurpose::Commit,
+                crate::MemberResolutionPolicy::Partial,
+            )
+            .await;
+        resolution.finish(&key_packages);
+        let nostr_directory::ResolvedMemberKeyPackages {
+            key_packages,
+            member_outcomes,
+            stats,
+        } = key_packages?;
+        self.record_key_package_read_coverage(stats.key_package_reads);
+        if key_packages.is_empty() {
+            return Ok(crate::AppInviteMembersOutcome {
+                result: crate::GroupMemberResult {
+                    operation: None,
+                    member_outcomes,
+                },
+                plan: None,
+            });
+        }
+
+        self.refresh_routing()?;
+        let audit_context =
+            Self::local_human_action_context("resync_member", vec!["members"], Vec::new(), Some(1));
+        let pre_send_sync = self.sync_runtime_group_for_send(Some(group_id)).await;
+        self.tolerate_pre_send_sync_failure("resync_member", pre_send_sync)?;
+
+        let summary = match self
+            .stage_and_publish_invite_commit_in_mode(
+                group_id,
+                SendIntent::ResyncMember {
+                    group_id: group_id.clone(),
+                    member,
+                    key_packages,
+                },
+                cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+                &audit_context,
+                telemetry,
+                |_| Ok(()),
+            )
+            .await?
+        {
+            // The engine never queues a re-sync; report a queued send as is.
+            invite_plans::StagedInviteCommitOutcome::Queued(summary) => summary,
+            invite_plans::StagedInviteCommitOutcome::Refused(error)
+            | invite_plans::StagedInviteCommitOutcome::PublishFailed { error, .. } => {
+                return Err(error);
+            }
+            invite_plans::StagedInviteCommitOutcome::HeldUnresolved { effects, summary }
+            | invite_plans::StagedInviteCommitOutcome::Published {
+                effects, summary, ..
+            } => {
+                self.finish_confirmed_invite_local_side_effects(
+                    group_id,
+                    &audit_context,
+                    &effects,
+                    telemetry,
+                );
+                self.cleanup_stale_push_tokens_best_effort(group_id);
+                self.emit_group_invite_notification_with_telemetry(group_id, telemetry)
+                    .await;
+                summary
+            }
+        };
+        // Direct `AppClient` callers have no account worker to fan out the
+        // Welcomes, as for `invite_members`.
+        if telemetry.is_none()
+            && (summary.accept_disposition == cgka_traits::SendAcceptDisposition::Published
+                || summary.published > 0)
+        {
+            let _ = self.drive_unpublished_welcome_delivery(None).await;
+        }
+        Ok(crate::AppInviteMembersOutcome {
+            result: crate::GroupMemberResult {
+                operation: Some(summary),
+                member_outcomes,
+            },
+            plan: None,
+        })
+    }
+
     pub async fn remove_members(
         &mut self,
         group_id: &GroupId,

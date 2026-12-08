@@ -566,6 +566,7 @@
     "marmot_reset_incomplete_account_setup": "MarmotStatus marmot_reset_incomplete_account_setup(const struct MarmotClient *client, const char *nsec, uint8_t acknowledge_possible_key_package_orphan);",
     "marmot_resolve_public_event_preview": "MarmotStatus marmot_resolve_public_event_preview(const struct MarmotClient *client, const char *account_ref, const char *reference, struct MarmotPublicEventPreview **out);",
     "marmot_resume_maintenance": "MarmotStatus marmot_resume_maintenance(const struct MarmotClient *client, const char *account_ref);",
+    "marmot_resync_member_detailed": "MarmotStatus marmot_resync_member_detailed(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *member_ref, struct MarmotGroupInviteResult **out);",
     "marmot_retained_attachments_page_free": "void marmot_retained_attachments_page_free(struct MarmotRetainedAttachmentsPage *value);",
     "marmot_retention_sweep_due_free": "void marmot_retention_sweep_due_free(struct MarmotRetentionSweepDue *ptr);",
     "marmot_retention_sweep_report_free": "void marmot_retention_sweep_report_free(struct MarmotRetentionSweepReport *ptr);",

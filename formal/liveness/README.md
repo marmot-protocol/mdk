@@ -126,6 +126,15 @@ retry timer. Explicit convergence retry redirection (`AppClient::resolve_group_i
 successors (keeping unjoined `Reinitialized` predecessors terminal on exact-hop inspection), and retiring a predecessor
 preserves `NoFrozenPassWhileRemoved` and `SelfRemoveWakePreserved` on the active successor head.
 
+An admin's `SendIntent::ResyncMember` adds no engine state or epoch transition. Until the Commit's first fanout is
+bound, a `Preparing` `GroupEvolutionSemantic::ResyncMember` record marks it as an unexposed staged Commit, and
+restart rehydration discards it with its Welcomes: the crash-lost volatile staged revision of
+`ConvergenceLifecycle.tla`. `Engine::bind_sealed_welcomes` deletes that record in the transaction that stores the
+fanout, and only once every Welcome of the Commit is bound. The Commit is then an ordinary pending fanout with MLS
+Pending -> Confirmed | RolledBack, as in `OutboundFanout.tla`; while no target may hold it, an expired Welcome takes
+the RolledBack edge. Like `SendIntent::RecoverMembers`, it is not an `OwnCommitIntent`, so the bounded supersession
+reissue (`SettlePassSupersedesAdmin`) does not apply to it.
+
 ## Rust mirror
 
 The Rust/Stateright mirror is

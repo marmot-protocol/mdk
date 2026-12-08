@@ -367,11 +367,12 @@ fn a_link_needs_a_device_group() {
     }
 }
 
-/// A device joins the device group only through a link, never by an Invite
-/// or a same-account Add, whose Commit would write no roster entry.
+/// A device joins the device group only through a link, never by an Invite,
+/// a same-account Add or a member re-sync, whose Commit would write no roster
+/// entry.
 #[test]
 fn a_device_joins_the_device_group_only_through_a_link() {
-    let (mut phone, _laptop, gid) = phone_and_laptop();
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
     let epoch = phone.engine.epoch(&gid).unwrap();
     for intent in [
@@ -387,6 +388,11 @@ fn a_device_joins_the_device_group_only_through_a_link() {
                 key_package: tablet.engine.fresh_key_package().unwrap(),
             }],
             forwarded: Default::default(),
+        },
+        SendIntent::ResyncMember {
+            group_id: gid.clone(),
+            member: laptop.engine.self_id(),
+            key_packages: vec![laptop.engine.fresh_key_package().unwrap()],
         },
     ] {
         let refused = phone.engine.send(intent);
