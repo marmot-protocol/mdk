@@ -24,7 +24,7 @@ pub use event::NostrTransportEvent;
 pub use inbox_sealer::{
     AccountGiftWrap, NostrInboxSealer, WelcomePeelProvenance, sealed_welcome_event_len,
 };
-pub use nip59::gift_wrap_rumor;
+pub use nip59::{MAX_GIFT_WRAP_POW_DIFFICULTY, gift_wrap_rumor, gift_wrap_rumor_with_pow};
 pub use peeler::NostrMlsPeeler;
 pub use signer::{MarmotNostrSigner, MarmotSignerError, SdkSigner, SignerFuture};
 

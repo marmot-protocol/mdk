@@ -1794,6 +1794,7 @@ async fn account_records_report_a_closed_store_as_the_engine_storage_failure() {
                 transport_group_id: vec![],
             },
         },
+        pow_message: None,
         target: TransportPublishTarget::Group {
             group_id: group_id.clone(),
             transport_group_id: vec![],

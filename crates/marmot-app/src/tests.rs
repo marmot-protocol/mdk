@@ -1715,6 +1715,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             return Err(cgka_traits::TransportEndpointFailure {
                 pre_send: true,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: endpoint.clone(),
                 reason: "relay unavailable".into(),
                 kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
@@ -1905,6 +1906,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             // read as a relay's retryable answer (mdk#2332).
                             pre_send: true,
                             size_class: None,
+                            required_pow_difficulty: None,
                             endpoint,
                             reason: "relay unavailable".into(),
                             kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
@@ -1946,6 +1948,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             size_class: (category
                                 == cgka_traits::TransportEndpointRejectionCategory::TooLarge)
                                 .then_some(class),
+                            required_pow_difficulty: None,
                             reason: format!("relay rejected event ({})", category.as_str()),
                             endpoint,
                             kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
@@ -1969,6 +1972,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                         .map(|endpoint| cgka_traits::TransportEndpointFailure {
                             pre_send: false,
                             size_class: None,
+                            required_pow_difficulty: None,
                             endpoint,
                             reason: "send event timed out".into(),
                             kind: cgka_traits::TransportEndpointFailureKind::PossiblyExposed,
@@ -2040,6 +2044,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                     .map(|endpoint| cgka_traits::TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint,
                         reason: "injected terminal rejection".into(),
                         kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
@@ -2079,6 +2084,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             cgka_traits::TransportEndpointRejectionCategory::TooLarge,
                         ),
                         size_class: Some(class),
+                        required_pow_difficulty: None,
                     })
                     .collect(),
             )

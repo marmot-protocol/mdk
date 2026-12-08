@@ -48,6 +48,7 @@ fn refused(endpoints: &[TransportEndpoint]) -> Vec<TransportEndpointFailure> {
             kind: TransportEndpointFailureKind::TerminalRejected,
             rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
             size_class: None,
+            required_pow_difficulty: None,
         })
         .collect()
 }

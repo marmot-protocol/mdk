@@ -2443,6 +2443,7 @@ impl HarnessClient {
             };
             sealed.push(SealedWelcome {
                 local_id: welcome.local_id.clone(),
+                rewrap_material: None,
                 message,
             });
         }

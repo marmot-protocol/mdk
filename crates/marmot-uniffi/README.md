@@ -1515,7 +1515,8 @@ said no for any reason (including rate-limited and auth-required), `unreachable`
 `untried` relays it did not try. `last_problem` says why the latest attempt fell short: `NoInboxRelays`,
 `InboxLookupFailed` (no usable inbox relay is known and MDK's latest lookup of the recipient's inbox relay list
 failed; MDK looks it up again at its next retry), `RefusedByRelays` (every relay tried said no, possibly only for now),
-`RelaysUnreachable` or `Mixed`. `Sending` can briefly show an accepted relay: MDK saves a relay's acceptance before it marks the
+`ProofOfWorkRequired` (every relay tried refused the Welcome for insufficient NIP-13 proof of work even after MDK's
+bounded PoW pre-check and retry), `RelaysUnreachable` or `Mixed`. `Sending` can briefly show an accepted relay: MDK saves a relay's acceptance before it marks the
 Welcome delivered, and until that mark lands (in the same pass, or on the next maintenance pass if it failed) MDK may
 still send it; the state then becomes `RelayAccepted` and an `InviteDeliveryChanged` follows.
 

@@ -31,6 +31,12 @@ pub use cgka_engine::engine::{
 pub use cgka_engine::group_lifecycle::{FoundingInlineMeasurement, PreparedFoundingCreate};
 pub use cgka_engine::ratchet_tree_custody::RatchetTreeCustodyReconcileSummary;
 pub type SessionPreparedFoundingCreate = PreparedFoundingCreate<SqliteAccountStorage>;
+
+/// Size check and per-recipient NIP-13 PoW targets for sealing founding Welcomes.
+pub(crate) struct FoundingWelcomeOptions<'a> {
+    pub(crate) size_check: Option<&'a dyn cgka_traits::WelcomeSizeCheck>,
+    pub(crate) pow_targets: &'a HashMap<MemberId, u8>,
+}
 pub use cgka_engine::feature_registry::FeatureRegistry;
 pub use cgka_engine::group_authority::{CanonicalGroupMembership, GroupAuthoritySnapshot};
 pub use cgka_engine::key_package::{
@@ -1965,7 +1971,9 @@ impl AccountDeviceSession {
         let result = self.engine.create_group(req);
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
-        let effects = self.create_effects(&group_id, result).await?;
+        let effects = self
+            .create_effects(&group_id, result, &HashMap::new())
+            .await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "create_group",
@@ -1974,11 +1982,12 @@ impl AccountDeviceSession {
         Ok(CreateGroupEffects { group_id, effects })
     }
 
-    pub async fn create_group_with_optional_app_components_and_audit_context(
+    pub(crate) async fn create_group_with_optional_app_components_and_pow_and_audit_context(
         &mut self,
         req: CreateGroupRequest,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        welcome_pow: &HashMap<MemberId, u8>,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
         tracing::debug!(
@@ -2005,7 +2014,7 @@ impl AccountDeviceSession {
             method = "create_group_with_audit_context",
             "group created"
         );
-        let effects = self.create_effects(&group_id, result).await?;
+        let effects = self.create_effects(&group_id, result, welcome_pow).await?;
         Ok(CreateGroupEffects { group_id, effects })
     }
 
@@ -2025,26 +2034,30 @@ impl AccountDeviceSession {
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
-        self.prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
+        let no_pow = HashMap::new();
+        self.prepare_create_group_with_optional_group_id_and_siblings_and_pow_and_audit_context(
             request,
             optional_app_components,
             siblings,
             None,
-            welcome_check,
+            FoundingWelcomeOptions {
+                size_check: welcome_check,
+                pow_targets: &no_pow,
+            },
             context,
         )
         .await
     }
 
     /// Variant of [`Self::prepare_create_group_with_siblings_and_audit_context`] allowing
-    /// a pre-allocated `chosen_group_id`.
-    pub async fn prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
+    /// a pre-allocated `chosen_group_id` and per-recipient NIP-13 PoW targets.
+    pub(crate) async fn prepare_create_group_with_optional_group_id_and_siblings_and_pow_and_audit_context(
         &mut self,
         request: CreateGroupRequest,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
         chosen_group_id: Option<GroupId>,
-        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        welcome_options: FoundingWelcomeOptions<'_>,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
         let _selection = self.pause_welcome_publishes().await;
@@ -2055,12 +2068,14 @@ impl AccountDeviceSession {
                 optional_app_components,
                 siblings,
                 chosen_group_id,
-                welcome_check,
+                welcome_options.size_check,
                 Some(context),
             );
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
-        let effects = self.create_effects(&group_id, result).await?;
+        let effects = self
+            .create_effects(&group_id, result, welcome_options.pow_targets)
+            .await?;
         Ok(CreateGroupEffects { group_id, effects })
     }
 
@@ -2123,10 +2138,11 @@ impl AccountDeviceSession {
         )?)
     }
 
-    pub async fn commit_prepared_founding_create_with_audit_context(
+    pub(crate) async fn commit_prepared_founding_create_with_pow_and_audit_context(
         &mut self,
         prepared: SessionPreparedFoundingCreate,
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        welcome_pow: &HashMap<MemberId, u8>,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
         let _selection = self.pause_welcome_publishes().await;
@@ -2135,7 +2151,7 @@ impl AccountDeviceSession {
                 .commit_prepared_founding_create(prepared, welcome_check, Some(context));
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
-        let effects = self.create_effects(&group_id, result).await?;
+        let effects = self.create_effects(&group_id, result, welcome_pow).await?;
         Ok(CreateGroupEffects { group_id, effects })
     }
 
@@ -2209,7 +2225,9 @@ impl AccountDeviceSession {
             );
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
-        let effects = self.create_effects(&group_id, result).await?;
+        let effects = self
+            .create_effects(&group_id, result, &HashMap::new())
+            .await?;
         Ok(CreateGroupEffects { group_id, effects })
     }
 
@@ -3359,14 +3377,36 @@ impl AccountDeviceSession {
         &self,
         welcomes: &[OutboundWelcome],
     ) -> Result<Vec<SealedWelcome>, PeelerError> {
+        self.seal_welcomes_with_pow(welcomes, |_| 0).await
+    }
+
+    /// Seal `welcomes` in order with per-recipient NIP-13 PoW hints, stopping
+    /// at the first failure.
+    pub(crate) async fn seal_welcomes_with_pow(
+        &self,
+        welcomes: &[OutboundWelcome],
+        pow_for_recipient: impl Fn(&MemberId) -> u8,
+    ) -> Result<Vec<SealedWelcome>, PeelerError> {
         let mut sealed = Vec::with_capacity(welcomes.len());
         for welcome in welcomes {
+            let pow = pow_for_recipient(&welcome.recipient);
+            let (message, rewrap_material) = self.sealer.seal_welcome_for_pow(welcome, pow).await?;
             sealed.push(SealedWelcome {
                 local_id: welcome.local_id.clone(),
-                message: self.sealer.seal_welcome(welcome).await?,
+                message,
+                rewrap_material,
             });
         }
         Ok(sealed)
+    }
+
+    /// Read persisted opaque PoW re-wrap material for a retained outbound
+    /// Welcome `id`, if stored.
+    pub fn outbound_welcome_rewrap_material(
+        &self,
+        id: &MessageId,
+    ) -> SessionResult<Option<Vec<u8>>> {
+        Ok(self.engine.outbound_welcome_rewrap_material(id)?)
     }
 
     /// Replace unsealed Welcome rows with their sealed messages, writing
@@ -3429,12 +3469,22 @@ impl AccountDeviceSession {
 
     pub(super) async fn seal_owed_founding_welcomes(
         &mut self,
+        pow_for_recipient: impl Fn(&MemberId) -> u8,
     ) -> SessionResult<Vec<TransportMessage>> {
         self.founding_welcomes_unfinished = true;
         let (welcomes, unread) = self.engine.unsealed_owed_welcomes_with_refs()?;
         self.founding_welcomes_unfinished = unread;
+        let pow_targets: HashMap<MemberId, u8> = welcomes
+            .iter()
+            .map(|(welcome, _)| {
+                (
+                    welcome.recipient.clone(),
+                    pow_for_recipient(&welcome.recipient),
+                )
+            })
+            .collect();
         Ok(self
-            .seal_founding_welcomes(&welcomes, FoundingSeal::Maintenance)
+            .seal_founding_welcomes(&welcomes, &pow_targets, FoundingSeal::Maintenance)
             .await)
     }
 
@@ -3866,8 +3916,13 @@ impl AccountDeviceSession {
             .measure_inline_sibling_add_welcome(group_id, siblings, forwarded)?)
     }
 
-    pub fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize {
-        self.sealer.sealed_welcome_len(welcome)
+    pub(crate) fn sealed_welcome_len_with_pow(
+        &self,
+        welcome: &OutboundWelcome,
+        pow_difficulty: u8,
+    ) -> usize {
+        self.sealer
+            .sealed_welcome_len_with_pow(welcome, pow_difficulty)
     }
 
     pub fn record_staged_ratchet_tree_attempted_locators(
@@ -4077,6 +4132,7 @@ impl AccountDeviceSession {
         &mut self,
         group_id: &GroupId,
         result: SendResult,
+        welcome_pow: &HashMap<MemberId, u8>,
     ) -> SessionResult<SessionEffects> {
         let SendResult::FoundingGroupCreated { welcomes } = result else {
             return Ok(self.collect_effects(vec![result]));
@@ -4141,7 +4197,7 @@ impl AccountDeviceSession {
         let welcomes = if owed_with_refs.is_empty() {
             Vec::new()
         } else {
-            self.seal_founding_welcomes(&owed_with_refs, FoundingSeal::Create)
+            self.seal_founding_welcomes(&owed_with_refs, welcome_pow, FoundingSeal::Create)
                 .await
         };
         if missing_or_failed {
@@ -4161,6 +4217,7 @@ impl AccountDeviceSession {
     async fn seal_founding_welcomes(
         &mut self,
         welcomes: &[UnsealedOwedWelcome],
+        welcome_pow: &HashMap<MemberId, u8>,
         source: FoundingSeal,
     ) -> Vec<TransportMessage> {
         if welcomes.is_empty() {
@@ -4212,19 +4269,21 @@ impl AccountDeviceSession {
                     .ratchet_tree_reference = Some(reference);
                 release_entry = Some((pending.blob_sha256, now_secs, available_until));
             }
-            let seal = self.sealer.seal_welcome(&welcome_to_seal);
-            let message = match source {
+            let pow = welcome_pow.get(&welcome.recipient).copied().unwrap_or(0);
+            let seal = self.sealer.seal_welcome_for_pow(&welcome_to_seal, pow);
+            let sealed_wrap = match source {
                 FoundingSeal::Create => seal.await.ok(),
                 FoundingSeal::Maintenance => tokio::time::timeout(MAINTENANCE_SEAL_TIMEOUT, seal)
                     .await
                     .ok()
                     .and_then(Result::ok),
             };
-            if let Some(message) = message {
+            if let Some((message, rewrap_material)) = sealed_wrap {
                 sealed_entries.push((
                     SealedWelcome {
                         local_id: welcome.local_id.clone(),
                         message,
+                        rewrap_material,
                     },
                     release_entry,
                 ));

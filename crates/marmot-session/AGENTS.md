@@ -114,6 +114,11 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     before its finished row; never mark it elsewhere. Start a pass
     (`V5WelcomePass::start`) only where the transport is called, after the last hold check, so a stopped attempt
     records nothing. Every row of a Welcome carries `welcome_audit_operation_id`.
+  - `runtime/welcome_pow.rs` — NIP-13 proof-of-work difficulty pre-check (`target_welcome_pow_difficulty`, bounded by
+    `MAX_WELCOME_POW_DIFFICULTY = 22`) and reactive retry on `pow:` relay refusals (`publish_welcome_with_pow_retry`,
+    re-wrapping persisted kind-13 seals via `InboxSealer::rewrap_welcome_with_pow` without re-invoking the account
+    signer, persisting the highest mined wrap onto `DurableTransportFanout::pow_message`, and feeding actual mined
+    outer event ids back to v5 Welcome audit).
   - `runtime/welcome_relays.rs` — a Welcome pass's per-relay requests, the result they join into, and the
     remaining pass of the relays still answering when the pass was done (see `runtime/welcome_delivery.rs`).
   - `runtime/welcome_delivery.rs` — outbound Welcome delivery (mdk#2628 3.5a). The engine's Welcome row is the

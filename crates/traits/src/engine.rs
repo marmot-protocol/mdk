@@ -94,6 +94,11 @@ pub struct OutboundWelcome {
 pub struct SealedWelcome {
     pub local_id: MessageId,
     pub message: TransportMessage,
+    /// Opaque transport-owned material (for Nostr, the signed NIP-59 kind-13
+    /// seal) that allows [`crate::peeler::InboxSealer::rewrap_welcome_with_pow`]
+    /// to mine a higher-PoW outer wrapper across restarts without invoking the
+    /// account signer again.
+    pub rewrap_material: Option<Vec<u8>>,
 }
 
 /// Opaque KeyPackage bytes plus optional transport provenance.

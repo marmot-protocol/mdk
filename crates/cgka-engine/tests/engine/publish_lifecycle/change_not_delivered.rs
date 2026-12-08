@@ -101,6 +101,7 @@ fn refused_change(
                 kind: TransportEndpointFailureKind::TerminalRejected,
                 rejection_category: None,
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: false,
             },
         )

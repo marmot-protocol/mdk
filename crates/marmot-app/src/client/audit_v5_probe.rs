@@ -184,6 +184,41 @@ impl InboxSealer for ProbeSealer {
         self.inner.seal_welcome(welcome).await
     }
 
+    async fn seal_welcome_with_pow(
+        &self,
+        welcome: &OutboundWelcome,
+        pow_difficulty: u8,
+    ) -> Result<TransportMessage, PeelerError> {
+        self.inner
+            .seal_welcome_with_pow(welcome, pow_difficulty)
+            .await
+    }
+
+    async fn seal_welcome_for_pow(
+        &self,
+        welcome: &OutboundWelcome,
+        pow_difficulty: u8,
+    ) -> Result<(TransportMessage, Option<Vec<u8>>), PeelerError> {
+        self.inner
+            .seal_welcome_for_pow(welcome, pow_difficulty)
+            .await
+    }
+
+    async fn rewrap_welcome_with_pow(
+        &self,
+        message: &TransportMessage,
+        rewrap_material: Option<&[u8]>,
+        pow_difficulty: u8,
+    ) -> Result<Option<TransportMessage>, PeelerError> {
+        self.inner
+            .rewrap_welcome_with_pow(message, rewrap_material, pow_difficulty)
+            .await
+    }
+
+    fn message_pow_difficulty(&self, message: &TransportMessage) -> u8 {
+        self.inner.message_pow_difficulty(message)
+    }
+
     async fn seal_group_recovery(
         &self,
         message: &cgka_traits::GroupRecoveryMessage,
@@ -194,6 +229,11 @@ impl InboxSealer for ProbeSealer {
 
     fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize {
         self.inner.sealed_welcome_len(welcome)
+    }
+
+    fn sealed_welcome_len_with_pow(&self, welcome: &OutboundWelcome, pow_difficulty: u8) -> usize {
+        self.inner
+            .sealed_welcome_len_with_pow(welcome, pow_difficulty)
     }
 }
 

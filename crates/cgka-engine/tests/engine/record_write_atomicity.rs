@@ -4032,6 +4032,7 @@ fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() 
         kind,
         rejection_category: None,
         size_class: None,
+        required_pow_difficulty: None,
         pre_send,
     };
     engine.put_outbound_fanout(&fanout).unwrap();
@@ -4381,6 +4382,7 @@ fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
             kind,
             rejection_category: None,
             size_class: None,
+            required_pow_difficulty: None,
             pre_send,
         };
         match resolution {

@@ -238,6 +238,7 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
                 .find_outbound_ratchet_tree_blob_by_commit(group_id, staged_origin_commit_id)?
                 .map(|blob| blob.blob_sha256),
         )
+        .with_rewrap_material(payload.welcome_rewrap_material().map(<[u8]>::to_vec))
         .encode()
         .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
         record.state = state;

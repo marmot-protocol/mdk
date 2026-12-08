@@ -108,6 +108,7 @@ mod slot_announcement;
 mod welcome_audit;
 mod welcome_delivery;
 mod welcome_outcomes;
+mod welcome_pow;
 mod welcome_relays;
 mod welcome_routes;
 use welcome_audit::{InviteRefusal, V5WelcomePass};
@@ -416,6 +417,17 @@ struct PreparedLegacyPublishAttempt {
     /// A device link's Welcome's delivery deadline: a batch does not start
     /// the attempt from then on.
     deliver_until: Option<Timestamp>,
+    /// Persisted opaque re-wrap material (for Nostr, the signed kind-13 seal)
+    /// loaded at prepare time so reactive PoW retries survive restarts and
+    /// large invite batches without calling the account signer again.
+    rewrap_material: Option<Arc<[u8]>>,
+    /// Per-Welcome cache sharing mined PoW wrappers across concurrent endpoint
+    /// requests and exposing the highest mined wrap for fanout persistence.
+    pow_wraps: Arc<welcome_pow::PowWrapCache>,
+    /// Endpoints whose sends completed in Pass 1 (before any remaining relays
+    /// were split into `RemainingPass`); `None` when Pass 1 owns all
+    /// `retry_endpoints`.
+    answered_endpoints: Option<Vec<TransportEndpoint>>,
     request: TransportPublishRequest,
 }
 
@@ -461,6 +473,7 @@ enum WelcomeTaskRun {
     /// A wave's passes, each started once its hold allows.
     Wave {
         adapter: Arc<dyn TransportAdapter>,
+        sealer: Arc<dyn cgka_traits::peeler::InboxSealer>,
         wall_clock: Arc<dyn WallClock>,
         prepared: PreparedWelcomePublish,
         holds: DetachedWelcomeHolds,
@@ -543,11 +556,17 @@ fn record_dropped_completion(audit: &SharedRecorder, completion: &LegacyPublishC
     match completion {
         LegacyPublishCompletion::Network(attempt, result) => {
             if let Some(pass) = &attempt.v5_welcome {
+                let owned_endpoints = attempt
+                    .answered_endpoints
+                    .as_deref()
+                    .unwrap_or(&attempt.retry_endpoints);
                 pass.record_dropped(
                     audit,
                     result,
                     &attempt.retry_endpoints,
                     attempt.required_acks,
+                    Some(&attempt.pow_wraps),
+                    owned_endpoints,
                 );
             }
         }
@@ -571,17 +590,33 @@ impl PreparedWelcomePublishTask {
         match self.run {
             WelcomeTaskRun::Wave {
                 adapter,
+                sealer,
                 wall_clock,
                 prepared,
                 holds,
                 selection,
             } => {
-                // Each relay request owns the adapter, so a relay still
-                // answering can outlive this wave.
-                let send = move |request| -> RelayPublish<'static> {
-                    let adapter = adapter.clone();
-                    async move { adapter.publish(request).await }.boxed()
-                };
+                // Each relay request owns the adapter, sealer, and wall clock,
+                // so a relay still answering (or retrying with NIP-13 PoW) can
+                // outlive this wave while still checking expiry and holds.
+                let send_wall_clock = wall_clock.clone();
+                let send =
+                    move |request, pow_args: welcome_pow::PowRetryArgs| -> RelayPublish<'static> {
+                        let adapter = adapter.clone();
+                        let sealer = sealer.clone();
+                        let wall_clock = send_wall_clock.clone();
+                        async move {
+                            welcome_pow::publish_welcome_with_pow_retry(
+                                adapter.as_ref(),
+                                sealer.as_ref(),
+                                wall_clock.as_ref(),
+                                &pow_args,
+                                request,
+                            )
+                            .await
+                        }
+                        .boxed()
+                    };
                 let (completed, remaining) = prepared
                     .publish(&send, wall_clock.as_ref(), Some(&holds), Some(&selection))
                     .await;
@@ -624,11 +659,11 @@ impl PreparedWelcomePublish {
         selection: Option<&Arc<futures::lock::Mutex<()>>>,
     ) -> (CompletedWelcomePublish, Option<RemainingWelcomeSends<'a>>)
     where
-        S: Fn(TransportPublishRequest) -> RelayPublish<'a> + Sync,
+        S: Fn(TransportPublishRequest, welcome_pow::PowRetryArgs) -> RelayPublish<'a> + Sync,
     {
         let audit = &self.audit;
         let publish = |index, mut attempt: Box<PreparedLegacyPublishAttempt>| async move {
-            let mut selection = match selection {
+            let mut selection_guard = match selection {
                 Some(selection) => Some(selection.lock().await),
                 None => None,
             };
@@ -639,7 +674,7 @@ impl PreparedWelcomePublish {
                 }
                 // Keep the permit locked through the adapter's first poll:
                 // native selection cannot revoke it between check and start.
-                let holds =
+                let holds_guard =
                     holds.map(|holds| holds.lock().unwrap_or_else(|error| error.into_inner()));
                 let hold = if attempt
                     .deliver_until
@@ -647,7 +682,7 @@ impl PreparedWelcomePublish {
                 {
                     Some(WelcomeHold::Expired)
                 } else {
-                    holds
+                    holds_guard
                         .as_ref()
                         .and_then(|holds| holds.get(&attempt.message_id).copied().flatten())
                 };
@@ -657,14 +692,24 @@ impl PreparedWelcomePublish {
                 if let Some(pass) = attempt.v5_welcome.as_mut() {
                     pass.start(audit);
                 }
+                let pow_args = welcome_pow::PowRetryArgs {
+                    canonical_message_id: attempt.message_id.clone(),
+                    rewrap_material: attempt.rewrap_material.clone(),
+                    wrap_cache: Arc::clone(&attempt.pow_wraps),
+                    deliver_until: attempt.deliver_until,
+                    holds: holds.cloned(),
+                    selection: selection.cloned(),
+                };
+                let send_for_attempt = |request| send(request, pow_args.clone());
                 let mut future = until_met(
-                    relay_sends(send, &attempt.request),
+                    relay_sends(&send_for_attempt, &attempt.request),
                     attempt.request.required_acks,
                 )
                 .boxed();
                 let result = future.poll_unpin(cx).map(Ok);
                 publishing = Some(future);
-                drop(selection.take());
+                drop(holds_guard);
+                drop(selection_guard.take());
                 result
             })
             .await;
@@ -728,12 +773,18 @@ impl PreparedWelcomePublish {
 
         let mut remaining =
             RemainingWelcomeSends::new(late, self.group_id.clone(), self.audit.clone());
-        for (index, attempt, answers) in done {
+        for (index, mut attempt, answers) in done {
             remaining.push(
                 index,
                 &attempt,
                 self.metadata[index].group_id.clone(),
                 &answers,
+            );
+            attempt.answered_endpoints = Some(
+                answers
+                    .iter()
+                    .flat_map(|(asked, _)| asked.iter().cloned())
+                    .collect(),
             );
             let result = join_relay_answers(&attempt.request, answers);
             self.completions[index] = Some(LegacyPublishCompletion::Network(attempt, result));
@@ -5141,21 +5192,25 @@ where
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
-        self.warm_size_check_limits(None, &key_package_recipients(&request.members))
-            .await;
+        let recipients = key_package_recipients(&request.members);
+        self.warm_size_check_limits(None, &recipients).await;
+        let welcome_pow =
+            welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, &recipients);
         let sealer = Arc::clone(&self.session.sealer);
         let limits = self.adapter.event_size_limits();
         let welcome_sizes = WelcomeSizes {
             limits: limits.as_ref(),
             routing: &self.routing,
             sealer: sealer.as_ref(),
+            pow_targets: &welcome_pow,
         };
         let created = self
             .session
-            .create_group_with_optional_app_components_and_audit_context(
+            .create_group_with_optional_app_components_and_pow_and_audit_context(
                 request,
                 optional_app_components,
                 Some(&welcome_sizes),
+                &welcome_pow,
                 context,
             )
             .await?;
@@ -5193,23 +5248,32 @@ where
         chosen_group_id: Option<GroupId>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
-        self.warm_size_check_limits(None, &key_package_recipients(&request.members))
-            .await;
+        let mut recipients = key_package_recipients(&request.members);
+        if !siblings.is_empty() {
+            recipients.push(self.session.self_id().clone());
+        }
+        self.warm_size_check_limits(None, &recipients).await;
+        let welcome_pow =
+            welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, &recipients);
         let sealer = Arc::clone(&self.session.sealer);
         let limits = self.adapter.event_size_limits();
         let welcome_sizes = WelcomeSizes {
             limits: limits.as_ref(),
             routing: &self.routing,
             sealer: sealer.as_ref(),
+            pow_targets: &welcome_pow,
         };
         let created = self
             .session
-            .prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
+            .prepare_create_group_with_optional_group_id_and_siblings_and_pow_and_audit_context(
                 request,
                 optional_app_components,
                 siblings,
                 chosen_group_id,
-                Some(&welcome_sizes),
+                crate::session::FoundingWelcomeOptions {
+                    size_check: Some(&welcome_sizes),
+                    pow_targets: &welcome_pow,
+                },
                 context,
             )
             .await?;
@@ -5271,18 +5335,22 @@ where
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
         self.warm_size_check_limits(None, recipients).await;
+        let welcome_pow =
+            welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, recipients);
         let sealer = Arc::clone(&self.session.sealer);
         let limits = self.adapter.event_size_limits();
         let welcome_sizes = WelcomeSizes {
             limits: limits.as_ref(),
             routing: &self.routing,
             sealer: sealer.as_ref(),
+            pow_targets: &welcome_pow,
         };
         let created = self
             .session
-            .commit_prepared_founding_create_with_audit_context(
+            .commit_prepared_founding_create_with_pow_and_audit_context(
                 prepared,
                 Some(&welcome_sizes),
+                &welcome_pow,
                 context,
             )
             .await?;
@@ -6784,7 +6852,12 @@ where
     }
 
     pub fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize {
-        self.session.sealed_welcome_len(welcome)
+        let pow = welcome_pow::target_welcome_pow_difficulty(
+            &self.adapter,
+            &self.routing,
+            &welcome.recipient,
+        );
+        self.session.sealed_welcome_len_with_pow(welcome, pow)
     }
 
     pub async fn warm_size_check_limits_for_group_and_recipients(
@@ -6803,12 +6876,15 @@ where
         welcomes: &[OutboundWelcome],
     ) -> Option<cgka_traits::EventSizeClass> {
         self.warm_size_check_limits(None, recipients).await;
+        let welcome_pow =
+            welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, recipients);
         let sealer = Arc::clone(&self.session.sealer);
         let limits = self.adapter.event_size_limits();
         let sizes = WelcomeSizes {
             limits: limits.as_ref(),
             routing: &self.routing,
             sealer: sealer.as_ref(),
+            pow_targets: &welcome_pow,
         };
         sizes.oversized_welcome(welcomes)
     }
@@ -8562,8 +8638,13 @@ where
                 .group_id
                 .clone()
                 .or_else(|| welcome_facts.as_ref().map(|facts| facts.group_id.clone()));
+            let send_message = fanout
+                .pow_message
+                .clone()
+                .unwrap_or_else(|| fanout.exact_message.clone());
             let mut v5_welcome = self.v5_welcome_pass(
                 welcome_facts,
+                &send_message,
                 &remaining,
                 required_acks,
                 accepted_before,
@@ -8615,15 +8696,52 @@ where
             // `drive_outbound_fanout` for why a multi-endpoint batch would
             // turn partial acceptance into a whole-call error.
             let adapter = &self.adapter;
+            let sealer = self.session.sealer.as_ref();
+            let wall_clock = self.wall_clock.as_ref();
             let account_id = self.session.self_id();
+            let is_welcome = matches!(
+                fanout.exact_message.envelope,
+                TransportEnvelope::Welcome { .. }
+            );
+            let rewrap_material = if is_welcome {
+                self.session
+                    .outbound_welcome_rewrap_material(message_id)?
+                    .map(Arc::<[u8]>::from)
+            } else {
+                None
+            };
+            let deliver_until = if is_welcome {
+                self.session.sent_welcome_deliver_until(message_id)?
+            } else {
+                None
+            };
+            let pow_wraps = Arc::new(welcome_pow::PowWrapCache::default());
+            let pow_args = welcome_pow::PowRetryArgs {
+                canonical_message_id: fanout.id.clone(),
+                rewrap_material,
+                wrap_cache: Arc::clone(&pow_wraps),
+                deliver_until,
+                holds: None,
+                selection: None,
+            };
+            let send_message = &send_message;
             let attempts = remaining.iter().map(|endpoint| {
                 let request = TransportPublishRequest {
                     account_id: account_id.clone(),
-                    message: fanout.exact_message.clone(),
+                    message: send_message.clone(),
                     target: publish_target_with_endpoints(&fanout.target, vec![endpoint.clone()]),
                     required_acks: 1,
                 };
-                async move { (endpoint.clone(), adapter.publish(request).await) }
+                let pow_args = &pow_args;
+                async move {
+                    (
+                        endpoint.clone(),
+                        welcome_pow::publish_welcome_with_pow_retry(
+                            adapter, sealer, wall_clock, pow_args, request,
+                        )
+                        .await,
+                    )
+                }
             });
             if let Some(pass) = v5_welcome.as_mut() {
                 pass.start(&self.audit);
@@ -8704,7 +8822,15 @@ where
                     }
                 }
             }
-            self.put_pass_fanout(&fanout, &v5_welcome, Some(&pass_report), &remaining)?;
+            persist_higher_pow_wrap(&mut fanout, &pow_wraps, self.session.sealer.as_ref());
+            self.put_pass_fanout(
+                &fanout,
+                &v5_welcome,
+                Some(&pass_report),
+                &remaining,
+                Some(&pow_wraps),
+                &remaining,
+            )?;
             let accepted_total = accepted_fanout_targets(&fanout);
             self.record_audit_event(
                 audit_group_id.as_ref(),
@@ -8736,6 +8862,8 @@ where
                 &remaining,
                 Some(accepted_total),
                 required_acks,
+                Some(&pow_wraps),
+                &remaining,
             );
         }
         Ok(())
@@ -8960,7 +9088,13 @@ where
         if !welcomes.is_empty() {
             self.note_sealing_commit(pending);
         }
-        self.session.seal_welcomes(welcomes).await
+        let adapter = &self.adapter;
+        let routing = &self.routing;
+        self.session
+            .seal_welcomes_with_pow(welcomes, |recipient| {
+                welcome_pow::target_welcome_pow_difficulty(adapter, routing, recipient)
+            })
+            .await
     }
 
     fn note_sealing_commit(&mut self, pending: PendingStateRef) {
@@ -9889,7 +10023,22 @@ where
                 if let Some(pass) = attempt.v5_welcome.as_mut() {
                     pass.start(&self.audit);
                 }
-                let result = self.adapter.publish(attempt.request.clone()).await;
+                let pow_args = welcome_pow::PowRetryArgs {
+                    canonical_message_id: attempt.message_id.clone(),
+                    rewrap_material: attempt.rewrap_material.clone(),
+                    wrap_cache: Arc::clone(&attempt.pow_wraps),
+                    deliver_until: attempt.deliver_until,
+                    holds: None,
+                    selection: None,
+                };
+                let result = welcome_pow::publish_welcome_with_pow_retry(
+                    &self.adapter,
+                    self.session.sealer.as_ref(),
+                    self.wall_clock.as_ref(),
+                    &pow_args,
+                    attempt.request.clone(),
+                )
+                .await;
                 self.finish_prepared_legacy_publish(*attempt, result, output)
                     .await
             }
@@ -10037,6 +10186,7 @@ where
                         .map(|evolution| evolution.id)
                 },
                 exact_message: message.clone(),
+                pow_message: None,
                 target: target.clone(),
                 targets: target
                     .endpoints()
@@ -10145,14 +10295,22 @@ where
             .max(1)
             .min(retry_endpoints.len());
 
+        let rewrap_material = if matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
+            self.session
+                .outbound_welcome_rewrap_material(&message_id)?
+                .map(Arc::<[u8]>::from)
+        } else {
+            None
+        };
+        let request_message = fanout.pow_message.clone().unwrap_or(message);
         let v5_welcome = self.v5_welcome_pass(
             welcome_facts,
+            &request_message,
             &retry_endpoints,
             required_acks,
             accepted_before,
             route_source,
         );
-
         Ok(PreparedLegacyPublish::Network(Box::new(
             PreparedLegacyPublishAttempt {
                 message_id,
@@ -10170,9 +10328,12 @@ where
                 audit_group_id,
                 defers_remaining_fanout_until_confirmation,
                 deliver_until,
+                rewrap_material,
+                pow_wraps: Arc::new(welcome_pow::PowWrapCache::default()),
+                answered_endpoints: None,
                 request: TransportPublishRequest {
                     account_id: self.session.self_id(),
-                    message,
+                    message: request_message,
                     target: attempt_target,
                     required_acks: attempt_required_acks,
                 },
@@ -10190,6 +10351,8 @@ where
         v5_welcome: &Option<V5WelcomePass>,
         report: Option<&TransportPublishReport>,
         attempted: &[TransportEndpoint],
+        pow_wraps: Option<&welcome_pow::PowWrapCache>,
+        owned_endpoints: &[TransportEndpoint],
     ) -> AccountResult<()> {
         self.put_pass_fanout_counting(
             fanout,
@@ -10201,11 +10364,17 @@ where
                 report,
                 counts_attempt: true,
             },
+            pow_wraps,
+            owned_endpoints,
         )
     }
 
     /// [`Self::put_pass_fanout`], counting the pass on the delivery record
     /// as `counts` says.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "saving fanout bookkeeping and recording fallback v5 publish-finished rows requires fanout, pass, report, endpoints, counts, PoW cache, and owned endpoints"
+    )]
     fn put_pass_fanout_counting(
         &self,
         fanout: &DurableTransportFanout,
@@ -10213,6 +10382,8 @@ where
         report: Option<&TransportPublishReport>,
         attempted: &[TransportEndpoint],
         counts: welcome_outcomes::PassCounts<'_>,
+        pow_wraps: Option<&welcome_pow::PowWrapCache>,
+        owned_endpoints: &[TransportEndpoint],
     ) -> AccountResult<()> {
         // Test-only fault injection (`arm_finish_stage_failure`): the write
         // fails with transient contention.
@@ -10257,6 +10428,8 @@ where
                 attempted,
                 None,
                 fanout.required_acks,
+                pow_wraps,
+                owned_endpoints,
             );
         }
         written
@@ -10284,8 +10457,13 @@ where
             audit_group_id,
             defers_remaining_fanout_until_confirmation,
             deliver_until: _,
+            rewrap_material: _,
+            pow_wraps,
+            answered_endpoints,
             request: _,
         } = attempt;
+        let owned_endpoints = answered_endpoints.as_deref().unwrap_or(&retry_endpoints);
+        persist_higher_pow_wrap(&mut fanout, &pow_wraps, self.session.sealer.as_ref());
         // Diagnostic only: no exposure, retry or rollback decision below reads
         // it. Legacy publication's coarse durable prior-attempt records cannot
         // reconstruct a definitive earlier refusal. A crash before finish
@@ -10348,6 +10526,8 @@ where
                     &v5_welcome,
                     endpoint_report.as_ref(),
                     &retry_endpoints,
+                    Some(&pow_wraps),
+                    owned_endpoints,
                 )?;
                 // An earlier acceptance may already meet the policy, stored
                 // before a stop interrupted its mark.
@@ -10358,6 +10538,8 @@ where
                     &retry_endpoints,
                     Some(accepted_before),
                     required_acks,
+                    Some(&pow_wraps),
+                    owned_endpoints,
                 );
                 if let Some(report) = &endpoint_report {
                     self.record_audit_event(
@@ -10460,7 +10642,14 @@ where
                     .map_or(secondary_until, |existing| existing.min(secondary_until)),
             );
         }
-        self.put_pass_fanout(&fanout, &v5_welcome, Some(&report), &retry_endpoints)?;
+        self.put_pass_fanout(
+            &fanout,
+            &v5_welcome,
+            Some(&report),
+            &retry_endpoints,
+            Some(&pow_wraps),
+            owned_endpoints,
+        )?;
         // Whichever attempt meets a Welcome's policy marks it delivered; the
         // finished row then reports what the mark left stored.
         self.settle_met_welcome(&fanout.exact_message, accepted_total, required_acks);
@@ -10470,6 +10659,8 @@ where
             &retry_endpoints,
             Some(accepted_total),
             required_acks,
+            Some(&pow_wraps),
+            owned_endpoints,
         );
         let accepted_by_any_endpoint = accepted_total > 0;
         self.record_audit_event(
@@ -10628,6 +10819,7 @@ fn ambiguous_endpoint_failure(endpoint: TransportEndpoint) -> TransportEndpointF
     TransportEndpointFailure {
         pre_send: false,
         size_class: None,
+        required_pow_difficulty: None,
         endpoint,
         reason: "publish acknowledgement unknown".into(),
         kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -10884,6 +11076,7 @@ fn frozen_fanout_report(fanout: &OutboundFanout) -> TransportPublishReport {
                     TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint: endpoint.clone(),
                         reason: if possibly_exposed {
                             "publish attempt ended after possible exposure".into()
@@ -11276,6 +11469,23 @@ fn transport_retry_delay_ms(target: &TransportFanoutTarget, now_ms: u64) -> Opti
     }))
 }
 
+fn persist_higher_pow_wrap(
+    fanout: &mut DurableTransportFanout,
+    pow_wraps: &welcome_pow::PowWrapCache,
+    sealer: &dyn InboxSealer,
+) {
+    let Some((mined_pow, mined_msg)) = pow_wraps.highest_wrap() else {
+        return;
+    };
+    let existing_pow = fanout.pow_message.as_ref().map_or_else(
+        || sealer.message_pow_difficulty(&fanout.exact_message),
+        |msg| sealer.message_pow_difficulty(msg),
+    );
+    if mined_pow > existing_pow {
+        fanout.pow_message = Some(mined_msg);
+    }
+}
+
 /// A founding create's Welcomes judged against the relays their publish
 /// would reach: each by the inbox target the routing policy resolves for its
 /// recipient, and the adapter's endpoint rule and cached limits for that
@@ -11284,6 +11494,7 @@ struct WelcomeSizes<'a, R> {
     limits: &'a dyn cgka_traits::EventSizeLimits,
     routing: &'a R,
     sealer: &'a dyn InboxSealer,
+    pow_targets: &'a std::collections::HashMap<MemberId, u8>,
 }
 
 impl<R: TransportRoutingPolicy> WelcomeSizeCheck for WelcomeSizes<'_, R> {
@@ -11294,8 +11505,15 @@ impl<R: TransportRoutingPolicy> WelcomeSizeCheck for WelcomeSizes<'_, R> {
         welcomes.iter().find_map(|welcome| {
             // A Welcome without a route fails when it is published.
             let target = self.routing.inbox_target(&welcome.recipient).ok()?;
-            self.limits
-                .size_class_over(self.sealer.sealed_welcome_len(welcome), &target)
+            let pow = self
+                .pow_targets
+                .get(&welcome.recipient)
+                .copied()
+                .unwrap_or(0);
+            self.limits.size_class_over(
+                self.sealer.sealed_welcome_len_with_pow(welcome, pow),
+                &target,
+            )
         })
     }
 }
@@ -12034,6 +12252,7 @@ mod tests {
                 kind,
                 rejection_category: category,
                 size_class: None,
+                required_pow_difficulty: None,
             };
             let result = v5_failed_endpoint_result(&failure).unwrap_or_else(|| {
                 panic!("the audit must retain the endpoint for {kind:?}/{category:?}")
@@ -12054,6 +12273,7 @@ mod tests {
                     // An unavailable failure here is a connect failure.
                     pre_send: kind == TransportEndpointFailureKind::RetryableUnavailable,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: fanout.request().target.endpoints()[0].clone(),
                     reason: "test failure".into(),
                     kind,
@@ -12122,6 +12342,7 @@ mod tests {
         let failure = |kind, category, pre_send| TransportEndpointFailure {
             pre_send,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: TransportEndpoint("wss://relay.example".into()),
             reason: "test failure".into(),
             kind,
@@ -12198,6 +12419,7 @@ mod tests {
                     kind: TransportEndpointFailureKind::TerminalRejected,
                     rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
                     size_class: Some(cgka_traits::EventSizeClass::Under64Kib),
+                    required_pow_difficulty: None,
                 },
             )
             .unwrap();
@@ -12297,6 +12519,7 @@ mod tests {
             group_id: None,
             evolution_id: None,
             exact_message: request.message.clone(),
+            pow_message: None,
             target: request.target,
             targets: vec![TransportFanoutTarget {
                 endpoint: endpoint.clone(),
@@ -12321,6 +12544,7 @@ mod tests {
                     kind: TransportEndpointFailureKind::TerminalRejected,
                     rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
                     size_class: Some(cgka_traits::EventSizeClass::Under64Kib),
+                    required_pow_difficulty: None,
                 }],
             ),
         ));

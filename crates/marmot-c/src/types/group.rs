@@ -433,7 +433,8 @@ c_enum! {
     /// `KeyPackageRetired` are not produced yet. `InboxLookupFailed`: no
     /// usable inbox relay is known for the recipient and MDK's latest lookup
     /// of their inbox relay list failed; MDK looks it up again at its next
-    /// retry.
+    /// retry. `ProofOfWorkRequired`: every relay tried refused the Welcome for
+    /// insufficient NIP-13 proof of work even after MDK's bounded PoW retry.
     #[derive(Default)]
     MarmotInviteDeliveryProblem from marmot_uniffi::conversions::InviteDeliveryProblemFfi {
         #[default]
@@ -444,6 +445,7 @@ c_enum! {
         TooLarge,
         KeyPackageRetired,
         InboxLookupFailed,
+        ProofOfWorkRequired,
     }
 }
 
@@ -1128,6 +1130,22 @@ mod tests {
                 },
                 MarmotInviteDeliveryStateKind::Undeliverable,
                 Some(MarmotInviteDeliveryProblem::RefusedByRelays),
+                None,
+            ),
+            (
+                State::Sending {
+                    last_problem: Some(Problem::ProofOfWorkRequired),
+                },
+                MarmotInviteDeliveryStateKind::Sending,
+                Some(MarmotInviteDeliveryProblem::ProofOfWorkRequired),
+                None,
+            ),
+            (
+                State::Undeliverable {
+                    cause: Problem::ProofOfWorkRequired,
+                },
+                MarmotInviteDeliveryStateKind::Undeliverable,
+                Some(MarmotInviteDeliveryProblem::ProofOfWorkRequired),
                 None,
             ),
             (

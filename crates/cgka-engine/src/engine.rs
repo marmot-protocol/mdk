@@ -1613,6 +1613,22 @@ impl<S: StorageProvider> Engine<S> {
         self.bind_sealed_ratchet_tree_welcomes(sealed, &[], fanout)
     }
 
+    /// Read persisted opaque PoW re-wrap material for a retained outbound
+    /// Welcome `id`, if stored.
+    pub fn outbound_welcome_rewrap_material(
+        &self,
+        id: &MessageId,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let record = match self.storage.get_message(id) {
+            Ok(record) => record,
+            Err(StorageError::NotFound) => return Ok(None),
+            Err(error) => return Err(EngineError::Storage(error)),
+        };
+        let payload = StoredMessagePayload::decode(&record.payload)
+            .map_err(|e| EngineError::Backend(format!("stored payload decode: {e}")))?;
+        Ok(payload.welcome_rewrap_material().map(<[u8]>::to_vec))
+    }
+
     /// Replace unsealed Welcome rows with their sealed messages, writing
     /// `fanout` and transitioning any external ratchet-tree custody records to
     /// `Released` / `Active` (`available_until` set at release time, `R8`) in
@@ -1691,6 +1707,7 @@ impl<S: StorageProvider> Engine<S> {
                         )
                         .with_key_package_event_id(key_package_event_id)
                         .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256)
+                        .with_rewrap_material(entry.rewrap_material.clone())
                     }
                     UnsealedWelcomeOrigin::ConfirmedCommit(commit_id) => {
                         StoredMessagePayload::outbound_welcome(
@@ -1701,6 +1718,7 @@ impl<S: StorageProvider> Engine<S> {
                         )
                         .with_key_package_event_id(key_package_event_id)
                         .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256)
+                        .with_rewrap_material(entry.rewrap_material.clone())
                     }
                     UnsealedWelcomeOrigin::Founding => StoredMessagePayload::outbound_welcome(
                         message,
@@ -1709,7 +1727,8 @@ impl<S: StorageProvider> Engine<S> {
                         deliver_until,
                     )
                     .with_key_package_event_id(key_package_event_id)
-                    .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256),
+                    .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256)
+                    .with_rewrap_material(entry.rewrap_material.clone()),
                     UnsealedWelcomeOrigin::LegacyCreate => {
                         StoredMessagePayload::raw_transport(message)
                     }

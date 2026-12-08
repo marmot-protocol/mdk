@@ -478,6 +478,7 @@ mod tests {
                         transport_group_id: vec![0xcd; 32],
                     },
                 },
+                pow_message: None,
                 target: TransportPublishTarget::Group {
                     group_id: group,
                     transport_group_id: vec![0xcd; 32],

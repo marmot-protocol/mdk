@@ -383,6 +383,7 @@ async fn a_relay_that_answered_rate_limited_keeps_an_unreached_commit_pending() 
         kind: TransportEndpointFailureKind::TerminalRejected,
         rejection_category: Some(TransportEndpointRejectionCategory::Invalid),
         size_class: None,
+        required_pow_difficulty: None,
         pre_send: false,
     };
     let adapter = RecordingAdapter::default();
