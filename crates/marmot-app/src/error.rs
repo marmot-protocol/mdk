@@ -678,6 +678,37 @@ impl AppError {
         )
     }
 
+    /// Whether a live-receive ingest or receipt-check failure is transient and
+    /// safe to isolate via durable delivery spill / deferred projection retry
+    /// rather than tearing down `AppClient` (mdk#4018).
+    ///
+    /// Transport-fatal (`TransportClosed`, `AccountNotActive`), lifecycle
+    /// (`RuntimeStopping`), closed/corrupt/full storage, and unrecoverable
+    /// backend/session failures return `false` so the worker falls back to
+    /// teardown and reconnect recovery.
+    pub(crate) fn is_transient_live_receive_error(&self) -> bool {
+        if self.is_account_not_active() {
+            return false;
+        }
+        match self {
+            Self::Storage(error) => error.is_transient(),
+            Self::Sqlite(error) => matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ),
+            Self::Io(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+            ),
+            Self::Session(_) | Self::Account(_) | Self::IncompatibleKeyPackage(_) => self
+                .as_engine_error()
+                .is_some_and(cgka_traits::error::EngineError::is_transient),
+            _ => false,
+        }
+    }
+
     /// The same observed size cause through the lower stack's actual wrappers.
     /// For legacy Welcomes it does not rule out earlier exposure.
     /// Direct transport publications have no MLS semantic attribution.
@@ -1405,6 +1436,99 @@ mod directory_error_tests {
                 "directory kind for {expected:?}"
             );
             assert_eq!(format!("{converted:?}"), format!("{expected:?}"));
+        }
+    }
+
+    #[test]
+    fn live_receive_error_classification_isolates_only_transient_faults() {
+        use cgka_traits::error::EngineError;
+        use cgka_traits::storage::StorageError;
+        use cgka_traits::transport_adapter::TransportAdapterError;
+        use marmot_session::AccountError;
+
+        let sqlite = |code: std::ffi::c_int| {
+            AppError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+
+        let transient = [
+            AppError::Storage(StorageError::Busy("locked".into())),
+            sqlite(rusqlite::ffi::SQLITE_BUSY),
+            sqlite(rusqlite::ffi::SQLITE_LOCKED),
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "interrupted",
+            )),
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "would block",
+            )),
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            )),
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                StorageError::Busy("engine busy".into()),
+            ))),
+            AppError::Account(AccountError::Engine(EngineError::Storage(
+                StorageError::Busy("account engine busy".into()),
+            ))),
+            AppError::Session(marmot_session::SessionError::from(
+                EngineError::GroupRecoveryUnsettled {
+                    group_id: cgka_traits::GroupId::new(vec![1; 16]),
+                },
+            )),
+        ];
+        for error in transient {
+            assert!(
+                error.is_transient_live_receive_error(),
+                "expected transient live-receive error: {error:?}"
+            );
+        }
+
+        let fatal = [
+            AppError::TransportClosed,
+            AppError::Transport(TransportAdapterError::Closed),
+            AppError::Transport(TransportAdapterError::AccountNotActive(
+                cgka_traits::MemberId::new(vec![0xAA; 32]),
+            )),
+            AppError::Account(AccountError::Transport(
+                TransportAdapterError::AccountNotActive(cgka_traits::MemberId::new(vec![0xAA; 32])),
+            )),
+            AppError::RuntimeStopping,
+            AppError::AccountSessionBusy,
+            AppError::ExternalSignerRejected,
+            AppError::Storage(StorageError::Closed("closed".into())),
+            AppError::Storage(StorageError::Corruption("corrupt".into())),
+            AppError::Storage(StorageError::Capacity("disk full".into())),
+            AppError::Storage(StorageError::Backend("unusable".into())),
+            AppError::Storage(StorageError::UnsupportedSchemaVersion {
+                found: 999,
+                latest_supported: 200,
+            }),
+            sqlite(rusqlite::ffi::SQLITE_CORRUPT),
+            sqlite(rusqlite::ffi::SQLITE_FULL),
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                StorageError::Closed("closed".into()),
+            ))),
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                StorageError::Corruption("corrupt".into()),
+            ))),
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                StorageError::Backend("backend".into()),
+            ))),
+        ];
+        for error in fatal {
+            assert!(
+                !error.is_transient_live_receive_error(),
+                "expected fatal/non-transient live-receive error: {error:?}"
+            );
         }
     }
 }

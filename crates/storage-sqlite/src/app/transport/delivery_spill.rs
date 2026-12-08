@@ -165,6 +165,69 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Persist one live delivery whose ingest or receipt check failed
+    /// transiently so the account worker can retry it later with backoff
+    /// without dropping the delivery or tearing down its client (mdk#4018).
+    ///
+    /// Unlike [`Self::spill_account_deliveries`], this does not skip events
+    /// already in `seen_events` (a pending own-echo may already be in
+    /// `seen_events` when its echo check fails transiently) and sets an
+    /// explicit `not_before` retry floor.
+    pub fn spill_account_delivery_deferred(
+        &self,
+        delivery: &TransportDelivery,
+        limits: DeliverySpillLimits,
+        now_secs: u64,
+        not_before_secs: u64,
+    ) -> StorageResult<DeliverySpillDisposition> {
+        let encoded = EncodedDelivery::encode(delivery)?;
+        let spilled_at = u64_to_i64(now_secs)?;
+        let not_before = u64_to_i64(not_before_secs)?;
+        retry_on_busy(|| {
+            self.connection.with_transaction(|| {
+                let conn = self.lock()?;
+                if already_spilled(&conn, &encoded.event_id)? {
+                    conn.execute_cached(
+                        "UPDATE account_delivery_spill
+                         SET not_before = MAX(not_before, ?2)
+                         WHERE event_id = ?1",
+                        params![encoded.event_id, not_before],
+                    )
+                    .storage()?;
+                    return Ok(DeliverySpillDisposition::Stored);
+                }
+                let (rows, bytes): (i64, i64) = conn
+                    .query_row_cached(
+                        "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_delivery_spill",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .storage()?;
+                let (rows, bytes) = (i64_to_u64(rows)?, i64_to_u64(bytes)?);
+                if rows >= limits.max_rows || bytes.saturating_add(encoded.bytes) > limits.max_bytes
+                {
+                    return Ok(DeliverySpillDisposition::Full);
+                }
+                conn.execute_cached(
+                    "INSERT INTO account_delivery_spill
+                        (event_id, payload, metadata, format, bytes, spilled_at, not_before)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        encoded.event_id,
+                        encoded.payload,
+                        encoded.metadata,
+                        SPILL_FORMAT,
+                        u64_to_i64(encoded.bytes)?,
+                        spilled_at,
+                        not_before,
+                    ],
+                )
+                .storage()?;
+                Ok(DeliverySpillDisposition::Stored)
+            })
+        })
+    }
+
     /// Oldest due rows first. A row whose metadata no longer decodes is
     /// reported in `undecodable` and does not end the read early.
     pub fn spilled_account_deliveries(
@@ -604,6 +667,77 @@ mod tests {
             loss_evidence(&store).len(),
             1,
             "discarding an absent row records no loss"
+        );
+    }
+
+    #[test]
+    fn deferred_live_spill_sets_not_before_keeps_seen_events_and_enforces_limits() {
+        use DeliverySpillDisposition::{Full, Stored};
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        // Mark event 1 already seen (modeling a pending own-echo whose echo
+        // check failed transiently): deferred live spill must still store it.
+        mark_seen(&store, 1);
+
+        assert_eq!(
+            app.spill_account_delivery_deferred(&delivery(1), LIMITS, 100, 102)
+                .unwrap(),
+            Stored
+        );
+        let early = due(&app, 101);
+        assert!(early.deliveries.is_empty());
+        assert_eq!(early.next_retry_at, Some(102));
+        let ready = due(&app, 102);
+        assert_eq!(ready.deliveries.len(), 1);
+        assert_eq!(ready.deliveries[0].delivery, delivery(1));
+
+        // Re-spilling an already-spilled event advances `not_before` via MAX
+        // without duplicating the row or clearing attempts.
+        let deferral = app
+            .defer_spilled_account_delivery(ready.deliveries[0].seq, 102)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deferral.attempts, 1);
+        assert_eq!(deferral.not_before, 162);
+        assert_eq!(
+            app.spill_account_delivery_deferred(&delivery(1), LIMITS, 103, 105)
+                .unwrap(),
+            Stored
+        );
+        // Existing `not_before` (162) stays above the shorter 105 floor.
+        assert_eq!(due(&app, 161).next_retry_at, Some(162));
+        assert_eq!(due(&app, 162).deliveries.len(), 1);
+
+        // Advances when the new floor is later than the existing one.
+        assert_eq!(
+            app.spill_account_delivery_deferred(&delivery(1), LIMITS, 103, 200)
+                .unwrap(),
+            Stored
+        );
+        assert_eq!(due(&app, 199).next_retry_at, Some(200));
+        assert_eq!(due(&app, 200).deliveries.len(), 1);
+
+        // Limits are enforced for new rows, while copies of held rows succeed.
+        assert_eq!(
+            app.spill_account_delivery_deferred(&delivery(2), LIMITS, 103, 105)
+                .unwrap(),
+            Stored
+        );
+        assert_eq!(
+            app.spill_account_delivery_deferred(&delivery(3), LIMITS, 103, 105)
+                .unwrap(),
+            Stored
+        );
+        assert_eq!(
+            app.spill_account_delivery_deferred(&delivery(4), LIMITS, 103, 105)
+                .unwrap(),
+            Full
+        );
+        assert_eq!(
+            app.spill_account_delivery_deferred(&delivery(3), LIMITS, 103, 110)
+                .unwrap(),
+            Stored
         );
     }
 }

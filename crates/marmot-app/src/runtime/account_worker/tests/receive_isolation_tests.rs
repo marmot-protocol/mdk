@@ -359,3 +359,276 @@ async fn corrupted_openmls_event_in_group_b_does_not_reconnect_or_block_group_a(
 
     runtime.shutdown().await;
 }
+
+/// mdk#4018: A transient `StorageError::Busy` during live receive / receipt
+/// check on Group B must park that delivery in durable `account_delivery_spill`
+/// and retry it after backoff without tearing down Bob's `AppClient`, without
+/// entering reconnect backoff, and without blocking healthy Group A sends or
+/// live receives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting() {
+    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob_id = home.create_account("bob").unwrap().account_id_hex;
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    remember_test_member_inbox(&app, &bob_id, &url);
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime
+        .accounts()
+        .wait_for_account_network_startup_to_settle("alice")
+        .await
+        .unwrap();
+    runtime
+        .accounts()
+        .wait_for_account_network_startup_to_settle("bob")
+        .await
+        .unwrap();
+
+    let group_a = runtime
+        .create_group_with_options(
+            "alice",
+            "healthy-group-a",
+            std::slice::from_ref(&bob_id),
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+
+    let group_a_hex = hex::encode(group_a.as_slice());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if app.group("bob", &group_a_hex).unwrap().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob joins group A");
+    runtime.catch_up_accounts().await.unwrap();
+
+    let bob_storage = app.account_storage("bob").unwrap();
+
+    // Arm a one-shot transient `StorageError::Busy` on Bob's next live inbox
+    // (Welcome) delivery BEFORE Alice creates Group B, so the real live Welcome
+    // pushed over MockRelay hits the transient receipt-check failure on Bob's
+    // live receive path (`receive_next_delivery` -> `ingest_live_received_delivery`).
+    let mut events = runtime.subscribe();
+    *runtime
+        .shared_services()
+        .fail_live_receipt_check_once
+        .lock()
+        .unwrap() = Some(crate::runtime::LiveReceiptFaultTarget {
+        account_label: "bob".to_owned(),
+        transport_group_id: None,
+    });
+    let group_b = runtime
+        .create_group_with_options(
+            "alice",
+            "spilled-welcome-group-b",
+            std::slice::from_ref(&bob_id),
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![url]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_b_hex = hex::encode(group_b.as_slice());
+
+    // Wait until Bob's worker consumes the armed fault and parks the Welcome in
+    // `account_delivery_spill`. Before the fix, this emits
+    // `AccountError("runtime receive failed: ...")` and tears down `AppClient`
+    // into reconnect backoff.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.try_recv() {
+                Ok(MarmotAppEvent::AccountError(error))
+                    if error.account_id_hex == bob_id
+                        && error.message.starts_with("runtime receive failed") =>
+                {
+                    let reconnects = runtime_op_count(&runtime, RuntimeOp::WorkerReconnectWait);
+                    let reopens = runtime_op_count(&runtime, RuntimeOp::WorkerReopen);
+                    runtime.shutdown().await;
+                    panic!(
+                        "transient live-receive Busy error tore down worker ({}) \
+                         with reconnects={reconnects}, reopens={reopens}",
+                        error.message
+                    );
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                    panic!("runtime events closed");
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
+            }
+            let fault_consumed = runtime
+                .shared_services()
+                .fail_live_receipt_check_once
+                .lock()
+                .unwrap()
+                .is_none();
+            let spilled_rows = bob_storage
+                .app_storage()
+                .spilled_account_deliveries(10, u64::MAX >> 2)
+                .unwrap()
+                .deliveries
+                .len();
+            if fault_consumed && spilled_rows > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let fault_consumed = runtime
+            .shared_services()
+            .fail_live_receipt_check_once
+            .lock()
+            .unwrap()
+            .is_none();
+        let spilled_rows = bob_storage
+            .app_storage()
+            .spilled_account_deliveries(10, u64::MAX >> 2)
+            .unwrap()
+            .deliveries
+            .len();
+        let has_b = app.group("bob", &group_b_hex).unwrap().is_some();
+        panic!(
+            "bob's worker did not spill faulted Group B Welcome: \
+             fault_consumed={fault_consumed}, spilled_rows={spilled_rows}, has_b={has_b}"
+        );
+    });
+
+    // Immediately verify zero teardown/reconnect and healthy Group A liveness
+    // (both send AND live receive) while Group B's Welcome is parked in spill.
+    assert_eq!(
+        runtime_op_count(&runtime, RuntimeOp::WorkerReconnectWait),
+        0,
+        "transient Busy error must not enter reconnect backoff"
+    );
+    assert_eq!(
+        runtime_op_count(&runtime, RuntimeOp::WorkerReopen),
+        0,
+        "transient Busy error must not tear down and reopen AppClient"
+    );
+    assert_eq!(
+        runtime_op_count(&runtime, RuntimeOp::ReconnectCommandRejected),
+        0,
+        "transient Busy error must not drop commands"
+    );
+
+    let send_a = runtime
+        .send_message("bob", &group_a, b"healthy-group-a-during-spill".to_vec())
+        .await
+        .expect("healthy group A send must succeed immediately");
+    assert_eq!(
+        send_a.accept_disposition,
+        cgka_traits::SendAcceptDisposition::Published
+    );
+    runtime
+        .send_message("alice", &group_a, b"healthy-group-a-live-receive".to_vec())
+        .await
+        .unwrap();
+    wait_for_bob_timeline_len(&app, &group_a_hex, 2).await;
+
+    // Wait for the deferred spill row to be retried, join Bob to Group B, and
+    // clear `account_delivery_spill`.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending_spill = bob_storage
+                .app_storage()
+                .spilled_account_deliveries(10, u64::MAX >> 2)
+                .unwrap()
+                .deliveries;
+            let joined_b = app.group("bob", &group_b_hex).unwrap().is_some();
+            if pending_spill.is_empty() && joined_b {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("spilled Group B Welcome must retry and join without teardown");
+
+    assert_eq!(
+        runtime_op_count(&runtime, RuntimeOp::WorkerReconnectWait),
+        0
+    );
+    assert_eq!(runtime_op_count(&runtime, RuntimeOp::WorkerReopen), 0);
+    assert_eq!(
+        runtime_op_count(&runtime, RuntimeOp::ReconnectCommandRejected),
+        0
+    );
+
+    runtime.shutdown().await;
+}
+
+/// mdk#4018: Transport-fatal errors (`TransportClosed`) must still tear down
+/// `AppClient` and trigger reconnect/reopen recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transport_closed_still_tears_down_and_reopens_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, runtime, _relay, _bob_id, group_a, _group_b, _seed_b_event) =
+        setup_alice_and_bob_in_two_groups(&dir).await;
+    let group_a_hex = hex::encode(group_a.as_slice());
+
+    assert_eq!(runtime_op_count(&runtime, RuntimeOp::WorkerReopen), 0);
+    runtime
+        .shared_services()
+        .relay_plane()
+        .simulate_notification_consumer_exit_for_test();
+
+    // Both Alice and Bob share the relay plane, so wait for both workers to
+    // reopen and serve commands again before sending follow-up traffic.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if runtime_op_count(&runtime, RuntimeOp::WorkerReopen) >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("TransportClosed must still trigger worker reopen");
+
+    for account in ["alice", "bob"] {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if crate::worker_fences::worker_round_trip(&runtime, account)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("reopened {account} worker did not serve commands again"));
+    }
+    runtime
+        .send_message("alice", &group_a, b"after-transport-reopen".to_vec())
+        .await
+        .unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+    wait_for_bob_timeline_len(&app, &group_a_hex, 1).await;
+
+    runtime.shutdown().await;
+}

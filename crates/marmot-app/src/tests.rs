@@ -14222,7 +14222,10 @@ fn full_account_queue_spills_durably_and_admits_every_delivery_without_loss() {
             let transport_nostr::AccountDeliveryReceive::Delivery(delivery) = received else {
                 panic!("a spill never creates a loss generation");
             };
-            client.ingest_received_delivery(*delivery).await.unwrap();
+            client
+                .ingest_live_received_delivery(*delivery)
+                .await
+                .unwrap();
         }
         let spilled_before_reopen = storage
             .spilled_account_deliveries(1_000, crate::unix_now_seconds())
@@ -14347,7 +14350,7 @@ fn process_local_overflow_fence_freezes_cursor_while_marker_write_retries() {
                 panic!("the pre-overflow delivery must not produce a control record");
             };
             client
-                .ingest_received_delivery(*delivery)
+                .ingest_live_received_delivery(*delivery)
                 .await
                 .expect("the pre-overflow delivery must checkpoint its projection");
         }
@@ -14386,7 +14389,7 @@ fn process_local_overflow_fence_freezes_cursor_while_marker_write_retries() {
             panic!("the retained newest-first prefix must precede the overflow signal");
         };
         client
-            .ingest_received_delivery(*delivery)
+            .ingest_live_received_delivery(*delivery)
             .await
             .expect("the retained prefix delivery must checkpoint");
 
@@ -14862,7 +14865,7 @@ impl LiveCursorFixture {
         };
         let event_id = hex::encode(delivery.message.id.as_slice());
         self.client
-            .ingest_received_delivery(*delivery)
+            .ingest_live_received_delivery(*delivery)
             .await
             .unwrap();
         event_id
@@ -14930,7 +14933,10 @@ fn live_ingest_keeps_the_cursor_until_every_subscription_replayed_stored_history
         let transport_nostr::AccountDeliveryReceive::Delivery(delivery) = received else {
             panic!("a live delivery must not produce a control record");
         };
-        client.ingest_received_delivery(*delivery).await.unwrap();
+        client
+            .ingest_live_received_delivery(*delivery)
+            .await
+            .unwrap();
         assert_eq!(
             client.state.last_transport_timestamp,
             Some(cursor_before + 4_000)
