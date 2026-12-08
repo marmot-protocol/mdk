@@ -1029,6 +1029,7 @@ async fn cold_start_publishes_another_groups_send_before_a_retained_secondary_ac
     relay.block_indexer_publish.store(true, Ordering::SeqCst);
     relay.block_next_subscribe();
     let runtime = MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe_events();
     runtime.reconcile_accounts().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), relay.wait_for_blocked_subscribe())
         .await
@@ -1061,7 +1062,7 @@ async fn cold_start_publishes_another_groups_send_before_a_retained_secondary_ac
             {
                 break source;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            events.recv().await.expect("runtime event stream closed");
         }
     })
     .await;
@@ -1074,7 +1075,7 @@ async fn cold_start_publishes_another_groups_send_before_a_retained_secondary_ac
             .unwrap()
             .is_some()
         {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            events.recv().await.expect("runtime event stream closed");
         }
     })
     .await;
