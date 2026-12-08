@@ -1103,7 +1103,10 @@ mod attachment;
 /// Counts the bounded history requests (sweeps) a relay answers; it holds
 /// none, so the runner's relay lanes return as fast as the relay replies.
 #[derive(Clone, Debug)]
-struct CountedSweeps(tokio::sync::watch::Sender<usize>);
+struct CountedSweeps {
+    before: u64,
+    observed: tokio::sync::watch::Sender<usize>,
+}
 
 impl QueryPolicy for CountedSweeps {
     fn admit_query<'a>(
@@ -1111,13 +1114,15 @@ impl QueryPolicy for CountedSweeps {
         query: &'a RelayFilter,
         _addr: &'a std::net::SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
-        if query.until.is_some()
+        if query
+            .until
+            .is_some_and(|until| until.as_secs() < self.before)
             && query.ids.is_none()
             && query
                 .generic_tags
                 .contains_key(&SingleLetterTag::from_char('h').unwrap())
         {
-            self.0.send_modify(|count| *count += 1);
+            self.observed.send_modify(|count| *count += 1);
         }
         Box::pin(async { PolicyResult::Accept })
     }
@@ -1125,14 +1130,18 @@ impl QueryPolicy for CountedSweeps {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sends_and_downloads_complete_during_recovery() {
-    const OWING_GROUPS: usize = 64;
+    const GROUPS: usize = 12;
+    const GAPS: u64 = 8;
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let (observed, mut sweeps) = tokio::sync::watch::channel(0);
+    let history = CountedSweeps {
+        before: crate::unix_now_seconds(),
+        observed,
+    };
     let mut relays = Vec::new();
     let mut urls = Vec::new();
     for _ in 0..3 {
-        let relay =
-            LocalRelay::new(RelayBuilder::default().query_policy(CountedSweeps(observed.clone())));
+        let relay = LocalRelay::new(RelayBuilder::default().query_policy(history.clone()));
         relay.run().await.unwrap();
         urls.push(relay.url().await.to_string());
         relays.push(relay);
@@ -1173,43 +1182,42 @@ async fn sends_and_downloads_complete_during_recovery() {
         (group, route)
     };
     let (healthy, _) = create("healthy".into(), &urls[0]).await;
-    let mut owing = Vec::with_capacity(OWING_GROUPS);
-    for index in 0..OWING_GROUPS {
-        let relay = &urls[index % urls.len()];
-        owing.push((
-            create(format!("owing {index}"), relay).await.1,
-            relay.clone(),
-        ));
+    let mut owing = Vec::with_capacity(GROUPS);
+    for (index, relay) in urls.iter().cycle().take(GROUPS).enumerate() {
+        owing.push(create(format!("owing {index}"), relay).await.1);
     }
     let attachment = attachment::prepare(&client, &healthy).await;
     drop(client);
 
-    // Each owing route misses its own hour of history, one at a time back
-    // from now, and has the rest up to now: each is a sweep of its own.
+    // Stagger the missing hours so the runner cannot serve the whole relay
+    // in one query. Only pre-startup history requests count as sweeps.
     let now = crate::unix_now_seconds();
     let storage = app.account_storage(&label).unwrap();
-    for (index, (route, relay)) in owing.iter().enumerate() {
-        let lost_until = now - 2 * HOUR * (index as u64 + 1);
+    for (index, (route, relay)) in owing.iter().zip(urls.iter().cycle()).enumerate() {
+        let relay = transport_nostr::canonical_relay(relay);
+        let floor = now - (2 * GAPS * HOUR + index as u64 * 60);
         let storage = storage.app_storage();
         storage
             .widen_recovery_coverage_goals(
                 std::slice::from_ref(route),
-                lost_until - HOUR,
+                floor,
                 storage_sqlite::CopyFloorReason::Clamp,
             )
             .unwrap();
-        storage
-            .record_recovery_coverage(
-                &[storage_sqlite::RecoveryCoverageSlice {
-                    route,
-                    relay: &transport_nostr::canonical_relay(relay),
-                    since_seconds: lost_until,
-                    until_seconds: now,
-                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
-                }],
-                now,
-            )
-            .unwrap();
+        let slices: Vec<_> = (0..GAPS)
+            .map(|i| storage_sqlite::RecoveryCoverageSlice {
+                route,
+                relay: &relay,
+                since_seconds: floor + (2 * i + 1) * HOUR,
+                until_seconds: if i + 1 == GAPS {
+                    now
+                } else {
+                    floor + (2 * i + 2) * HOUR
+                },
+                proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+            })
+            .collect();
+        storage.record_recovery_coverage(&slices, now).unwrap();
     }
     drop(storage);
 
