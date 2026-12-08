@@ -369,6 +369,40 @@ pub enum EngineError {
     #[error("sibling welcome carried before the chat was forgotten")]
     SiblingWelcomePredatesForget,
 
+    /// An Epoch-1 `ReInit` Welcome or external non-`ReInit` Welcome failed
+    /// predecessor validation against `G_old` / `ReInitInfo`
+    /// (`protocol-core/reinit.md`, Category `authorization_failed`).
+    #[error("reinit predecessor mismatch")]
+    ReInitPredecessorMismatch,
+
+    /// An Epoch-1 `ReInit` Welcome failed 1-to-1 leaf continuity or
+    /// `ReInitLeafProofV1` verification (`protocol-core/reinit.md`,
+    /// Category `authorization_failed`).
+    #[error("reinit leaf continuity mismatch")]
+    ReInitLeafMismatch,
+
+    /// A `ReInit` Welcome or concurrent non-`ReInit` successor-group Welcome
+    /// is deferred pending bounded predecessor `G_old` convergence.
+    /// Non-terminal: preserves KeyPackage, init_key, and `resumption_psk_secret`.
+    #[error("reinit welcome deferred pending predecessor convergence")]
+    ReInitDeferred,
+
+    /// The local deferred `ReInit` Welcome queue is at capacity; non-terminal
+    /// refusal so redelivery can retry once space frees up.
+    #[error("reinit deferred welcome queue at capacity")]
+    ReInitDeferredCapacity { group_id: GroupId },
+
+    /// A staged non-creator `kind 463` KeyPackage offer lapsed past
+    /// `Lifetime.not_after` before `primary_creator` could build `G_new` Epoch 1.
+    /// Phase 2 aborted fail-closed and erased `resumption_psk_secret`.
+    #[error("reinit staged offer lapsed past not_after")]
+    ReInitOfferLapsed,
+
+    /// A `ReInit` control or commit action violated authorization or
+    /// precondition invariants (`protocol-core/reinit.md`).
+    #[error("reinit authorization failed: {0}")]
+    ReInitAuthorizationFailed(&'static str),
+
     /// Last-resort bucket. Prefer adding a typed variant.
     #[error("backend failure: {0}")]
     Backend(String),
@@ -451,6 +485,12 @@ impl EngineError {
             EngineError::WelcomeAlreadyProcessed => "welcome_already_processed",
             EngineError::SiblingWelcomeHeld { .. } => "sibling_welcome_held",
             EngineError::SiblingWelcomePredatesForget => "sibling_welcome_predates_forget",
+            EngineError::ReInitPredecessorMismatch => "reinit_predecessor_mismatch",
+            EngineError::ReInitLeafMismatch => "reinit_leaf_mismatch",
+            EngineError::ReInitDeferred => "reinit_deferred",
+            EngineError::ReInitDeferredCapacity { .. } => "reinit_deferred_capacity",
+            EngineError::ReInitOfferLapsed => "reinit_offer_lapsed",
+            EngineError::ReInitAuthorizationFailed(_) => "reinit_authorization_failed",
             EngineError::Backend(_) => "backend",
             EngineError::Other(_) => "other",
         }

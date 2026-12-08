@@ -332,6 +332,11 @@ pub(crate) fn decoded_key_package_metadata(
     kp: &KeyPackage,
 ) -> Result<(MlsKeyPackage, KeyPackageMetadata), EngineError> {
     let key_package = decode_key_package(kp)?;
+    if crate::app_components::leaf_has_reinit_proof(key_package.leaf_node()) {
+        return Err(EngineError::Serialize(
+            "ordinary KeyPackage cannot carry LeafNode 0x8010 reinit proof".into(),
+        ));
+    }
     let member_id = crate::identity::validated_member_id_of_leaf(key_package.leaf_node())?;
     // Validate the account-identity proof against the KeyPackage's OWN
     // ciphersuite, matching `parse_key_package` (mdk#747). `DEFAULT_CIPHERSUITE`
@@ -838,6 +843,43 @@ impl<S: StorageProvider> Engine<S> {
         last_resort: bool,
         ciphersuite: openmls_traits::types::Ciphersuite,
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
+        self.build_key_package_for_ciphersuite_inner(
+            storage,
+            last_resort,
+            ciphersuite,
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn build_reinit_offer_key_package_for_ciphersuite(
+        &self,
+        storage: &S,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+        supported_app_components: cgka_traits::app_components::AppComponentSet,
+        lifetime: Lifetime,
+        reinit_leaf_proof: Vec<u8>,
+    ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
+        self.build_key_package_for_ciphersuite_inner(
+            storage,
+            false,
+            ciphersuite,
+            Some(supported_app_components),
+            Some(lifetime),
+            Some(reinit_leaf_proof),
+        )
+    }
+
+    fn build_key_package_for_ciphersuite_inner(
+        &self,
+        storage: &S,
+        last_resort: bool,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+        supported_override: Option<cgka_traits::app_components::AppComponentSet>,
+        lifetime_override: Option<Lifetime>,
+        reinit_leaf_proof: Option<Vec<u8>>,
+    ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.ensure_ciphersuite_supported(ciphersuite)?;
         let caps = leaf_capabilities(
             &self.registry,
@@ -851,17 +893,23 @@ impl<S: StorageProvider> Engine<S> {
             .flatten()
             .map(|own| self.seal_own_device_tag_for_ciphersuite(&own, ciphersuite))
             .transpose()?;
-        let leaf_extensions = self.identity.leaf_extensions_for(
+        let supported = supported_override
+            .as_ref()
+            .unwrap_or(&self.supported_app_components);
+        let leaf_extensions = self.identity.leaf_extensions_for_with_reinit_proof(
             ciphersuite,
-            &self.supported_app_components,
+            supported,
             device_tag,
+            reinit_leaf_proof,
         )?;
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
         let signer = self.signer_for_ciphersuite(ciphersuite)?;
         let credential_with_key = self.credential_with_key_for_ciphersuite(ciphersuite)?;
 
         let mut builder = MlsKeyPackage::builder()
-            .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
+            .key_package_lifetime(
+                lifetime_override.unwrap_or_else(|| Lifetime::new(KEY_PACKAGE_LIFETIME_SECS)),
+            )
             .leaf_node_capabilities(caps)
             .leaf_node_extensions(leaf_extensions);
         if last_resort {
@@ -987,6 +1035,11 @@ fn parse_invitation_key_package(kp: &KeyPackage) -> Result<MlsKeyPackage, Engine
     };
 
     let key_package = validation_crypto::validate(kp_in)?;
+    if crate::app_components::leaf_has_reinit_proof(key_package.leaf_node()) {
+        return Err(EngineError::Serialize(
+            "ordinary invitation KeyPackage cannot carry LeafNode 0x8010 reinit proof".into(),
+        ));
+    }
     // foundation/key-packages.md: reject a KeyPackage whose credential
     // identity is not a valid Marmot account identity. This single gate
     // covers both the create-group and invite invitee paths.
@@ -1068,6 +1121,18 @@ fn validate_key_package_with_lifetime_policy(
     let key_package = kp_in
         .validate_with_lifetime_policy(crypto, ProtocolVersion::Mls10, lifetime_policy)
         .map_err(key_package_verify_error)?;
+    if key_package
+        .extensions()
+        .app_data_dictionary()
+        .is_some_and(|dict| {
+            dict.dictionary()
+                .contains(&cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID)
+        })
+    {
+        return Err(EngineError::Serialize(
+            "KeyPackage extensions app_data_dictionary cannot carry 0x8010".into(),
+        ));
+    }
     validate_key_package_lifetime_range(&key_package)?;
     Ok(key_package)
 }

@@ -5807,7 +5807,9 @@ impl AppClient {
             cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated { group_id, .. }
             | cgka_traits::engine::GroupEvent::GroupStateChanged {
                 group_id,
-                change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+                change:
+                    cgka_traits::engine::GroupStateChange::GroupDisbanded
+                    | cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
                 ..
             } => group_id,
             _ => return Ok(()),
@@ -5946,7 +5948,9 @@ impl AppClient {
         }
         if let cgka_traits::engine::GroupEvent::GroupStateChanged {
             group_id,
-            change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+            change:
+                cgka_traits::engine::GroupStateChange::GroupDisbanded
+                | cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
             ..
         } = event
         {

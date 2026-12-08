@@ -372,6 +372,24 @@ impl Identity {
         supported_app_components: &cgka_traits::app_components::AppComponentSet,
         device_tag: Option<Vec<u8>>,
     ) -> Result<Extensions<LeafNode>, EngineError> {
+        self.leaf_extensions_for_with_reinit_proof(
+            ciphersuite,
+            supported_app_components,
+            device_tag,
+            None,
+        )
+    }
+
+    /// Extensions for a new own `LeafNode` for `ciphersuite`, optionally
+    /// embedding an encoded `LeafNode[0x8010]` (`ReInitLeafProofV1`) for an
+    /// unpublished single-use `kind 463` `ReInit` KeyPackage offer.
+    pub(crate) fn leaf_extensions_for_with_reinit_proof(
+        &self,
+        ciphersuite: Ciphersuite,
+        supported_app_components: &cgka_traits::app_components::AppComponentSet,
+        device_tag: Option<Vec<u8>>,
+        reinit_leaf_proof: Option<Vec<u8>>,
+    ) -> Result<Extensions<LeafNode>, EngineError> {
         let proof = self
             .account_identity_proof_for(ciphersuite)
             .ok_or_else(|| {
@@ -384,20 +402,24 @@ impl Identity {
             crate::account_identity_proof::AccountIdentityProofMaterial::LegacyExtension(
                 extension,
             ) => vec![
-                crate::app_components::leaf_app_components_extension(
+                crate::app_components::leaf_app_components_extension_with_reinit_proof(
                     supported_app_components,
                     None,
                     device_tag,
+                    reinit_leaf_proof,
                 )?,
                 extension.clone(),
             ],
             crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
                 component,
-            ) => vec![crate::app_components::leaf_app_components_extension(
-                supported_app_components,
-                Some(component),
-                device_tag,
-            )?],
+            ) => vec![
+                crate::app_components::leaf_app_components_extension_with_reinit_proof(
+                    supported_app_components,
+                    Some(component),
+                    device_tag,
+                    reinit_leaf_proof,
+                )?,
+            ],
         };
         Extensions::from_vec(extensions)
             .map_err(|error| EngineError::Backend(format!("leaf extensions: {error:?}")))

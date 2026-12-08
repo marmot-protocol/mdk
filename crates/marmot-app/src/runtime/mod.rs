@@ -6607,7 +6607,11 @@ impl MarmotAppRuntime {
             .filter(|row| {
                 row.conversation_kind == crate::ChatConversationKind::Direct
                     && row.self_membership == crate::SelfMembership::Member
-                    && row.lifecycle_state != cgka_traits::GroupLifecycleState::Disbanded
+                    && !matches!(
+                        row.lifecycle_state,
+                        cgka_traits::GroupLifecycleState::Disbanded
+                            | cgka_traits::GroupLifecycleState::Reinitialized
+                    )
                     && !row.disbanding
                     && row.leave_requested_at_ms.is_none()
             })

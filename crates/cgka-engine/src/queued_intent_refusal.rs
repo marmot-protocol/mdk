@@ -97,6 +97,8 @@ fn reports_the_device(error: &EngineError) -> bool {
         | EngineError::ForkedEpoch { .. }
         | EngineError::QueuedOutboundAtCapacity { .. }
         | EngineError::WelcomeRatchetTreeUnavailable
+        | EngineError::ReInitDeferred
+        | EngineError::ReInitDeferredCapacity { .. }
         | EngineError::UnknownPending => true,
         EngineError::NotAMember { .. }
         | EngineError::NotGroupAdmin { .. }
@@ -137,6 +139,10 @@ fn reports_the_device(error: &EngineError) -> bool {
         | EngineError::SiblingWelcomePredatesForget
         | EngineError::UnexpectedDeviceGroupWelcome
         | EngineError::EventTooLarge { .. }
+        | EngineError::ReInitPredecessorMismatch
+        | EngineError::ReInitLeafMismatch
+        | EngineError::ReInitOfferLapsed
+        | EngineError::ReInitAuthorizationFailed(_)
         | EngineError::Other(_) => false,
     }
 }
@@ -183,6 +189,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(group.as_ref().is_none_or(|group| group.is_terminal())
             || self.sync_unrecoverable_halt_from_record(group_id, group.as_ref())
             || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?
             || self
                 .epoch_manager
                 .state(group_id)

@@ -1188,15 +1188,26 @@ impl<S: StorageProvider> Engine<S> {
         // stage, queue, or publish anything — a confirm would set_stable and
         // silently un-quarantine it out of band (mdk#364).
         self.ensure_group_live(&group_id)?;
-        if self.storage.disband_tombstone(&group_id)?.is_some() {
+        if self.storage.disband_tombstone(&group_id)?.is_some()
+            || self.has_reinit_tombstone(&group_id)?
+        {
             if matches!(intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::NotAMember { group_id });
             }
+            let from = if self.storage.disband_tombstone(&group_id)?.is_some() {
+                "Disbanded"
+            } else {
+                "Reinitialized"
+            };
             return Err(EngineError::InvalidTransition(
                 cgka_traits::engine_state::InvalidTransition {
-                    from: "Disbanded",
+                    from,
                     to: crate::audit_helpers::send_intent_kind_str(intent),
-                    reason: "Disbanded is terminal",
+                    reason: if from == "Disbanded" {
+                        "Disbanded is terminal"
+                    } else {
+                        "Reinitialized is terminal"
+                    },
                 },
             ));
         }
@@ -1297,6 +1308,18 @@ impl<S: StorageProvider> Engine<S> {
                     from: "Disbanding",
                     to: crate::audit_helpers::send_intent_kind_str(intent),
                     reason: "disband requested or awaiting convergence",
+                },
+            ));
+        }
+        if self.reinitializing_in_progress(&group_id)? {
+            if matches!(intent, SendIntent::RecoverMembers { .. }) {
+                return Err(EngineError::GroupRecoveryUnsettled { group_id });
+            }
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "Reinitializing",
+                    to: crate::audit_helpers::send_intent_kind_str(intent),
+                    reason: "reinit staged or awaiting convergence",
                 },
             ));
         }
@@ -1736,6 +1759,42 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self
             .has_queued_intent_awaiting_preparation(group_id)?
             .then_some(OutboundQueueReason::EarlierIntentQueued))
+    }
+
+    /// Advance bounded foreground convergence before staging a standalone
+    /// `ReInit` Commit. Returns `Ok(true)` once convergence is settled and no
+    /// unresolved convergence inputs remain; `Ok(false)` while a pass or
+    /// unresolved input still awaits resolution.
+    pub(crate) fn preflight_convergence_for_staging(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<bool, EngineError> {
+        let now_ms = self.convergence_now_ms();
+        let mut budget = ForegroundPeelBudget::new(
+            self.foreground_deferred_peel_budget_ms,
+            self.foreground_deferred_peel_rows,
+        );
+        match self.advance_convergence_inputs_with_execution(
+            group_id,
+            now_ms,
+            DeferredPeelExecution::Foreground(&mut budget),
+        )? {
+            AdvanceConvergenceStatus::Settled => {
+                if self.has_pending_convergence_inputs(group_id)? {
+                    return Ok(false);
+                }
+            }
+            AdvanceConvergenceStatus::Pending
+            | AdvanceConvergenceStatus::ForegroundBudgetExhausted => {
+                return Ok(false);
+            }
+        }
+        if let Some(state) = self.epoch_manager.state(group_id)
+            && !matches!(state, EpochState::Stable { .. })
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Whether an intent queued for `group_id` still waits for the drain to
@@ -2255,7 +2314,7 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(true);
         }
-        self.disband_candidate_pending(group_id)
+        Ok(self.disband_candidate_pending(group_id)? || self.reinit_candidate_pending(group_id)?)
     }
 
     /// The convergence horizon is bounded on BOTH sides (mdk#736). The past

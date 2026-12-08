@@ -215,7 +215,8 @@ impl AppClient {
         let terminal = matches!(
             event,
             cgka_traits::engine::GroupEvent::GroupStateChanged {
-                change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+                change: cgka_traits::engine::GroupStateChange::GroupDisbanded
+                    | cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
                 ..
             }
         ) || super::group_is_terminal(&self.runtime, group_id);
@@ -244,7 +245,9 @@ impl AppClient {
         for event in &effects.events {
             let cgka_traits::engine::GroupEvent::GroupStateChanged {
                 group_id,
-                change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+                change:
+                    cgka_traits::engine::GroupStateChange::GroupDisbanded
+                    | cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
                 ..
             } = event
             else {
@@ -665,6 +668,16 @@ impl AppClient {
     /// Deferred runtime opens call this after their background hydration
     /// pipeline; eager clients call it before returning from open.
     pub(crate) fn reconcile_hydrated_account_state(&mut self) -> Result<(), AppError> {
+        if self.runtime.has_pending_deferred_reinit_welcomes()
+            && self.runtime.reevaluate_pending_reinit_welcomes().is_err()
+        {
+            tracing::debug!(
+                target: "marmot_app::groups",
+                method = "reconcile_hydrated_account_state",
+                error_kind = "reevaluate_pending_reinit_welcomes_failed",
+                "deferred ReInit Welcome retry during account reconciliation failed cleanly; retained for retry"
+            );
+        }
         self.reconcile_device_groups()?;
         self.sync_device_tag_group()?;
         if self.reconcile_live_engine_groups()? {

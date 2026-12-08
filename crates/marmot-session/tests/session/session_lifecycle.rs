@@ -14,14 +14,16 @@ use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, Requ
 use cgka_traits::engine::{CreateGroupRequest, GroupEvent, SendIntent};
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group::ProtocolProfile;
+use cgka_traits::group::ReInitTombstone;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage};
 use cgka_traits::peeler::{InboxSealer, TransportPeeler};
-use cgka_traits::storage::KeyPackageBundleStorage;
+use cgka_traits::storage::{GroupStorage as _, KeyPackageBundleStorage, WelcomeStorage as _};
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+use cgka_traits::welcome::{DeferredReInitWelcome, PendingWelcome};
 use cgka_traits::{
     TransportDelivery, TransportDeliveryPlane, TransportDeliverySource, TransportEndpoint,
     TransportWireMetadata,
@@ -136,6 +138,7 @@ impl InboxSealer for MockSealer {
                 bytes: msg.payload.clone(),
                 key_package_event_id: None,
                 ratchet_tree_reference: None,
+                key_package_ref: None,
             },
             origin: msg.clone(),
         })
@@ -1480,6 +1483,8 @@ fn group_account_records(
         next_periodic_rotation_at: Some(Timestamp(1_000)),
         leaf_refresh_due_at: None,
         post_join_history: None,
+        reinit_request: None,
+        reinit_candidates: Vec::new(),
     };
     let obligation = MaintenanceObligation {
         id: record_id("obligation", group_id),
@@ -1604,6 +1609,10 @@ async fn group_scoped_account_records_answer_only_for_live_groups() {
                 self_removed_sibling_slots: Default::default(),
                 local_copy_welcome_created_at: None,
                 device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized: None,
+                reinit_origin: None,
             })
             .unwrap();
         for (group_id, _) in &groups {
@@ -3009,4 +3018,237 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
             assert!(!pq_path.exists());
         }
     }
+}
+
+#[tokio::test]
+async fn deferred_hydration_background_drain_recovers_deferred_reinit_welcome_after_predecessor_settlement()
+ {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("deferred-reinit-session-key").unwrap();
+    let alice_db = dir.path().join("alice.sqlite");
+    let bob_db = dir.path().join("bob.sqlite");
+
+    let mut alice = AccountDeviceSession::open(config(&alice_db, &key, b"alice")).unwrap();
+    let mut bob = AccountDeviceSession::open(config(&bob_db, &key, b"bob")).unwrap();
+
+    // Seed Bob with one confirmed predecessor group we mark settled `Reinitialized`, and
+    // prepare two real Welcomes from Alice (`new_gid` and `new_gid_2`) stored as deferred
+    // ReInit-waiting Welcomes while Bob's predecessor already settled.
+    let old_gid = create_confirmed_group(&mut bob, "settled-predecessor").await;
+    let bob_kp_1 = bob.fresh_key_package().await.unwrap();
+    let bob_kp_2 = bob.fresh_key_package().await.unwrap();
+    drop(bob);
+
+    let created1 = alice
+        .create_group(CreateGroupRequest {
+            name: "successor-1".into(),
+            description: String::new(),
+            members: vec![bob_kp_1],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let new_gid = created1.group_id.clone();
+    let (p1, w1) = match &created1.effects.publish[0] {
+        PublishWork::GroupCreated { pending, welcomes } => (
+            *pending,
+            seal_and_bind(&mut alice, welcomes).await.remove(0),
+        ),
+        other => panic!("expected GroupCreated publish work, got {other:?}"),
+    };
+    alice.confirm_published(p1).await.unwrap();
+
+    {
+        let bob_storage = SqliteAccountStorage::open_encrypted(&bob_db, &key).unwrap();
+        let mut old_group = bob_storage.get_group(&old_gid).unwrap();
+        old_group.reinitialized = Some(ReInitTombstone {
+            old_group_epoch: EpochId(1),
+            old_ciphersuite: 0x0001,
+            new_group_id: new_gid.clone(),
+            new_version: 1,
+            new_ciphersuite: 0x0001,
+            new_extensions_tls: Vec::new(),
+            primary_creator: alice.self_id(),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: Vec::new(),
+            local_was_committer_leaf: false,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0x11; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: true,
+            staged_creator_offers: None,
+            settled_at: 1_700_000_000,
+            abandonment_deadline: u64::MAX,
+            dismissed: false,
+            announced: true,
+            accepted_reinit_welcomes: Vec::new(),
+        });
+        bob_storage.put_group(&old_group).unwrap();
+        bob_storage
+            .put_welcome(&PendingWelcome {
+                message_id: w1.id.clone(),
+                group_id: new_gid.clone(),
+                welcome_bytes: serde_json::to_vec(&w1).unwrap(),
+                rejoin: None,
+                reinit_deferred: Some(DeferredReInitWelcome {
+                    old_group_id: old_gid.clone(),
+                    is_reinit_welcome: false,
+                    psk_epoch: None,
+                    key_package_not_after: u64::MAX,
+                    unsealed_welcome_bytes: w1.payload.clone(),
+                    created_at: None,
+                    sender: Some(alice.self_id()),
+                    key_package_event_id: None,
+                    key_package_ref: None,
+                    ratchet_tree: None,
+                }),
+            })
+            .unwrap();
+    }
+
+    // Subcase A: deferred open sees settled `old_gid`, skips `unhydrated_groups`, stays cheap,
+    // ignores budget-0 probes, and recovers `new_gid` on normal background drain.
+    let mut reopened =
+        AccountDeviceSession::open(config(&bob_db, &key, b"bob").defer_group_hydration()).unwrap();
+    assert!(reopened.unhydrated_group_ids().is_empty());
+    assert!(reopened.has_pending_deferred_reinit_welcomes());
+    assert!(!reopened.live_group_ids().unwrap().contains(&new_gid));
+
+    assert_eq!(
+        reopened.hydrate_next_groups(&[], 0).unwrap(),
+        HydrationProgress {
+            hydrated: 0,
+            quarantined: 0,
+            remaining: 0,
+        }
+    );
+    assert!(reopened.has_pending_deferred_reinit_welcomes());
+    assert!(!reopened.live_group_ids().unwrap().contains(&new_gid));
+
+    assert_eq!(
+        reopened.hydrate_next_groups(&[], 4).unwrap(),
+        HydrationProgress {
+            hydrated: 0,
+            quarantined: 0,
+            remaining: 0,
+        }
+    );
+    assert!(!reopened.has_pending_deferred_reinit_welcomes());
+    assert!(reopened.live_group_ids().unwrap().contains(&new_gid));
+    let drained_events = reopened.drain().events;
+    assert!(
+        drained_events.iter().any(|ev| matches!(
+            ev,
+            GroupEvent::GroupJoined { group_id, .. } if group_id == &new_gid
+        )),
+        "expected GroupJoined for {new_gid:?}, got {drained_events:?}"
+    );
+
+    let sent = alice
+        .send(SendIntent::AppMessage {
+            group_id: new_gid.clone(),
+            payload: app_payload_for(&alice, b"hello after deferred background drain"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap();
+    let app_msg = match &sent.publish[0] {
+        PublishWork::ApplicationMessage { msg, .. } => route(msg.clone(), &new_gid),
+        other => panic!("expected ApplicationMessage publish work, got {other:?}"),
+    };
+    let received = reopened.ingest(app_msg).await.unwrap();
+    let [GroupEvent::MessageReceived { payload, .. }] = received.effects.events.as_slice() else {
+        panic!(
+            "expected MessageReceived, got {:?}",
+            received.effects.events
+        );
+    };
+    assert_eq!(
+        MarmotAppEvent::decode(payload).unwrap().content,
+        "hello after deferred background drain"
+    );
+
+    // Subcase B: with an unrelated unhydrated group alongside settled `old_gid`, the final
+    // `hydrate_next_groups` batch that clears `remaining == 0` also drains pending deferred Welcomes.
+    let other_gid = create_confirmed_group(&mut reopened, "unrelated-live").await;
+    drop(reopened);
+
+    let created2 = alice
+        .create_group(CreateGroupRequest {
+            name: "successor-2".into(),
+            description: String::new(),
+            members: vec![bob_kp_2],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let new_gid_2 = created2.group_id.clone();
+    let (p2, w2) = match &created2.effects.publish[0] {
+        PublishWork::GroupCreated { pending, welcomes } => (
+            *pending,
+            seal_and_bind(&mut alice, welcomes).await.remove(0),
+        ),
+        other => panic!("expected GroupCreated publish work, got {other:?}"),
+    };
+    alice.confirm_published(p2).await.unwrap();
+    {
+        let bob_storage = SqliteAccountStorage::open_encrypted(&bob_db, &key).unwrap();
+        bob_storage
+            .put_welcome(&PendingWelcome {
+                message_id: w2.id.clone(),
+                group_id: new_gid_2.clone(),
+                welcome_bytes: serde_json::to_vec(&w2).unwrap(),
+                rejoin: None,
+                reinit_deferred: Some(DeferredReInitWelcome {
+                    old_group_id: old_gid,
+                    is_reinit_welcome: false,
+                    psk_epoch: None,
+                    key_package_not_after: u64::MAX,
+                    unsealed_welcome_bytes: w2.payload,
+                    created_at: None,
+                    sender: Some(alice.self_id()),
+                    key_package_event_id: None,
+                    key_package_ref: None,
+                    ratchet_tree: None,
+                }),
+            })
+            .unwrap();
+    }
+
+    let mut reopened2 =
+        AccountDeviceSession::open(config(&bob_db, &key, b"bob").defer_group_hydration()).unwrap();
+    let unhydrated2 = reopened2.unhydrated_group_ids();
+    assert_eq!(unhydrated2.len(), 2);
+    assert!(unhydrated2.contains(&new_gid));
+    assert!(unhydrated2.contains(&other_gid));
+    assert!(reopened2.has_pending_deferred_reinit_welcomes());
+    assert_eq!(
+        reopened2.hydrate_next_groups(&[], 1).unwrap(),
+        HydrationProgress {
+            hydrated: 1,
+            quarantined: 0,
+            remaining: 1,
+        }
+    );
+    assert!(reopened2.has_pending_deferred_reinit_welcomes());
+    assert_eq!(
+        reopened2.hydrate_next_groups(&[], 1).unwrap(),
+        HydrationProgress {
+            hydrated: 1,
+            quarantined: 0,
+            remaining: 0,
+        }
+    );
+    assert!(!reopened2.has_pending_deferred_reinit_welcomes());
+    let live = reopened2.live_group_ids().unwrap();
+    assert!(live.contains(&new_gid));
+    assert!(live.contains(&other_gid));
+    assert!(live.contains(&new_gid_2));
 }

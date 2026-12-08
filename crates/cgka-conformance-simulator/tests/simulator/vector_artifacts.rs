@@ -478,7 +478,11 @@ async fn open_extended_length_welcome(receiver: &Keys, gift_wrap: &Event) -> Nos
         seal_plaintext_len: rumor_json.len(),
         rumor_id: hex::encode(provenance.rumor_event_id),
         rumor_kind: u16::from(rumor.kind),
-        key_package_event_id: hex::encode(provenance.key_package_event_id),
+        key_package_event_id: hex::encode(
+            provenance
+                .key_package_event_id
+                .expect("Welcome fixture carries e tag"),
+        ),
         relays,
         welcome_len: welcome.len(),
         welcome_sha256: hex::encode(Sha256::digest(&welcome)),
@@ -500,13 +504,13 @@ async fn wrap_fixture_welcome(
                 ciphertext: (0..welcome_len).map(|i| i as u8).collect(),
                 aad: vec![],
             },
-            metadata: Some(WelcomeMetadata {
-                key_package_event_id: MessageId::new(vec![0x44; 32]),
-                relays: vec![TransportEndpoint(format!(
+            metadata: Some(WelcomeMetadata::published(
+                MessageId::new(vec![0x44; 32]),
+                vec![TransportEndpoint(format!(
                     "wss://relay{}.example",
                     "x".repeat(relay_padding)
                 ))],
-            }),
+            )),
         })
         .await
         .expect("wrap succeeds");

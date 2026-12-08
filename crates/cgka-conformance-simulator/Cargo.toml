@@ -11,6 +11,8 @@ app-performance-telemetry = ["marmot-app/app-performance-telemetry"]
 # Long-running property-based tests (1000+ iterations). Quick CI runs the
 # default profile; nightly CI runs with this feature enabled.
 conformance-slow = []
+# Opt-in draft-08 PQ ciphersuite testing against multi-client simulator flows.
+pq-ciphersuites-experimental = ["cgka-engine/pq-ciphersuites-experimental"]
 # Full-engine A/B campaigns that disable only application-message witness
 # admission. This is a simulator experiment, not a supported wire policy.
 test-policy-overrides = [

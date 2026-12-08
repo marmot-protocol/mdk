@@ -283,6 +283,7 @@ impl<S: StorageProvider> Engine<S> {
             .is_some_and(|state| !state.is_stable())
             || self.leave_in_progress(group_id)?
             || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?
             || !self.needs_replay_rotation(group_id)?
         {
             return Ok(false);
@@ -579,6 +580,7 @@ impl<S: StorageProvider> Engine<S> {
         }
         if self.leave_in_progress(group_id)?
             || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?
             || !self
                 .epoch_manager
                 .state(group_id)
@@ -777,7 +779,10 @@ impl<S: StorageProvider> Engine<S> {
                 group_id: group_id.clone(),
             });
         }
-        if self.leave_in_progress(group_id)? || self.disbanding_in_progress(group_id)? {
+        if self.leave_in_progress(group_id)?
+            || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?
+        {
             return Err(EngineError::GroupRecoveryUnsettled {
                 group_id: group_id.clone(),
             });

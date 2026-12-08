@@ -47,6 +47,10 @@ pub(crate) fn sample_group(id: GroupId, epoch: u64, members: usize) -> Group {
         self_removed_sibling_slots: Default::default(),
         local_copy_welcome_created_at: None,
         device_roster_departures: Vec::new(),
+        leaf_incarnations: Default::default(),
+        reinit_offers: Vec::new(),
+        reinitialized: None,
+        reinit_origin: None,
     }
 }
 

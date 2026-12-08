@@ -1614,6 +1614,18 @@ impl AccountDeviceSession {
         self.engine.unhydrated_group_ids()
     }
 
+    /// Whether any durable deferred `ReInit` Welcome awaits re-evaluation.
+    pub fn has_pending_deferred_reinit_welcomes(&self) -> bool {
+        self.engine.has_pending_deferred_reinit_welcomes()
+    }
+
+    /// Retry all durable deferred `ReInit` Welcomes and return how many joined.
+    pub fn reevaluate_pending_reinit_welcomes(&mut self) -> SessionResult<usize> {
+        self.with_welcome_publishes_paused(|session| {
+            Ok(session.engine.reevaluate_pending_reinit_welcomes()?)
+        })
+    }
+
     /// Fully hydrate one seeded group now. Returns `Ok(true)` when the group
     /// is live after the call (hydrated now, or it already was), `Ok(false)`
     /// when hydration failed and the group moved to the quarantine surface —
@@ -1660,7 +1672,10 @@ impl AccountDeviceSession {
             remaining: unhydrated.len(),
             ..HydrationProgress::default()
         };
-        if !batch.is_empty() {
+        let retry_deferred_welcomes = budget > 0
+            && progress.remaining == 0
+            && self.engine.has_pending_deferred_reinit_welcomes();
+        if !batch.is_empty() || retry_deferred_welcomes {
             self.with_welcome_publishes_paused(|session| -> SessionResult<()> {
                 for group_id in batch {
                     match session.engine.ensure_hydrated(&group_id) {
@@ -1671,6 +1686,17 @@ impl AccountDeviceSession {
                         Err(EngineError::UnknownGroup(_)) => progress.quarantined += 1,
                         Err(other) => return Err(other.into()),
                     }
+                }
+                if retry_deferred_welcomes
+                    && session.engine.has_pending_deferred_reinit_welcomes()
+                    && session.engine.reevaluate_pending_reinit_welcomes().is_err()
+                {
+                    tracing::debug!(
+                        target: TRACE_TARGET,
+                        method = "hydrate_next_groups",
+                        error_kind = "reevaluate_pending_reinit_welcomes_failed",
+                        "deferred ReInit Welcome retry after background hydration failed cleanly; retained for retry"
+                    );
                 }
                 Ok(())
             })?;

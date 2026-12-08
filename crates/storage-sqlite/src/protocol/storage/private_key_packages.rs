@@ -85,6 +85,7 @@ mod tests {
             hand_off_queued: false,
             counted: true,
             request_id: None,
+            kind: Default::default(),
         }
     }
 

@@ -34,6 +34,8 @@ use std::fmt;
 use std::sync::Arc;
 
 const KEY_PACKAGE_EVENT_TAG: &str = "e";
+const KEY_PACKAGE_REF_TAG: &str = "i";
+const MAX_KEY_PACKAGE_REF_LEN: usize = 64;
 const WELCOME_RELAYS_TAG: &str = "relays";
 const RATCHET_TREE_TAG: &str = "ratchet_tree";
 /// Bound on the welcome rumor `relays` tag value count (#392). Parity with
@@ -61,7 +63,8 @@ const WIDTH_PROBE_KEY: [u8; 32] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WelcomePeelProvenance {
     pub rumor_event_id: [u8; 32],
-    pub key_package_event_id: [u8; 32],
+    pub key_package_event_id: Option<[u8; 32]>,
+    pub key_package_ref: Option<Vec<u8>>,
 }
 
 /// A gift wrap to the account, opened once.
@@ -208,17 +211,41 @@ impl NostrInboxSealer {
         // author to the seal. It does not verify UnsignedEvent.id; compute the
         // canonical ID from those authenticated rumor fields instead.
         let rumor_event_id = unwrapped.rumor.compute_id().to_bytes();
-        // spec/transports/nostr.md — the kind-444 welcome rumor links to the
-        // KeyPackage event consumed for this welcome and carries the group
-        // relay list the new member should use next. Both tags are
-        // routing-significant, so duplicates are rejected and the relay values
-        // are content-validated before anything downstream sees them (#709).
-        let key_package_event_id = rumor_single_tag_value(&unwrapped.rumor, KEY_PACKAGE_EVENT_TAG)?;
-        let key_package_event_id: [u8; 32] =
-            decode_hex_exact("welcome e tag", key_package_event_id, 32)
-                .map_err(to_peeler_error)?
-                .try_into()
-                .map_err(|_| PeelerError::Malformed("welcome e tag is not 32 bytes".into()))?;
+        // spec/transports/nostr.md & spec/features/group-reinit.md — the kind-444
+        // welcome rumor links either via `e` (published KeyPackage event id) OR
+        // via `i` (unpublished `ReInit` KeyPackageRef), never both and never neither,
+        // and carries the group relay list. All routing-significant tags forbid
+        // duplicates (#709).
+        let e_tag = rumor_optional_single_tag_value(&unwrapped.rumor, KEY_PACKAGE_EVENT_TAG)?;
+        let i_tag = rumor_optional_single_tag_value(&unwrapped.rumor, KEY_PACKAGE_REF_TAG)?;
+        let (key_package_event_id, key_package_ref) = match (e_tag, i_tag) {
+            (Some(_), Some(_)) => {
+                return Err(PeelerError::Malformed(
+                    "welcome rumor cannot contain both e and i tags".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(PeelerError::Malformed(
+                    "welcome rumor must contain either an e or an i tag".into(),
+                ));
+            }
+            (Some(e_val), None) => {
+                let bytes: [u8; 32] = decode_hex_exact("welcome e tag", e_val, 32)
+                    .map_err(to_peeler_error)?
+                    .try_into()
+                    .map_err(|_| PeelerError::Malformed("welcome e tag is not 32 bytes".into()))?;
+                (Some(bytes), None)
+            }
+            (None, Some(i_val)) => {
+                let bytes = decode_lowercase_hex_bounded(
+                    "welcome i tag",
+                    i_val,
+                    1,
+                    MAX_KEY_PACKAGE_REF_LEN,
+                )?;
+                (None, Some(bytes))
+            }
+        };
         let relays = rumor_single_tag_values(&unwrapped.rumor, WELCOME_RELAYS_TAG)?;
         validate_welcome_relays(&relays).map_err(PeelerError::Malformed)?;
         let ratchet_tree_reference = extract_welcome_ratchet_tree_reference(&unwrapped.rumor)?;
@@ -242,7 +269,9 @@ impl NostrInboxSealer {
                 content: PeeledContent::Welcome {
                     created_at: Some(cgka_traits::Timestamp(unwrapped.rumor.created_at.as_secs())),
                     bytes: welcome_bytes,
-                    key_package_event_id: Some(MessageId::new(key_package_event_id.to_vec())),
+                    key_package_event_id: key_package_event_id
+                        .map(|id| MessageId::new(id.to_vec())),
+                    key_package_ref: key_package_ref.clone(),
                     ratchet_tree_reference,
                 },
                 origin: msg.clone(),
@@ -250,6 +279,7 @@ impl NostrInboxSealer {
             WelcomePeelProvenance {
                 rumor_event_id,
                 key_package_event_id,
+                key_package_ref,
             },
         ))
     }
@@ -294,7 +324,7 @@ impl InboxSealer for NostrInboxSealer {
         // would reject on ingest (#392).
         let relay_strs: Vec<&str> = metadata.relays.iter().map(|relay| relay.as_str()).collect();
         validate_welcome_relays(&relay_strs).map_err(PeelerError::WrapFailed)?;
-        let rumor = welcome_rumor(payload, metadata, self.clock.now().0, sender_pubkey);
+        let rumor = welcome_rumor(payload, metadata, self.clock.now().0, sender_pubkey)?;
         let gift_wrap =
             crate::gift_wrap_rumor(self.signer.clone(), recipient_pubkey, rumor).await?;
         let event = NostrTransportEvent::from_nostr_event(&gift_wrap).map_err(to_peeler_error)?;
@@ -348,7 +378,9 @@ pub fn sealed_welcome_event_len(welcome: &OutboundWelcome) -> usize {
     // Any valid x-only key and a ten-digit time serialize to the same width
     // as the real ones. Building the real rumor gets JSON escaping right.
     let author = PublicKey::from_slice(&WIDTH_PROBE_KEY).expect("the generator is a valid key");
-    let mut rumor = welcome_rumor(&welcome.payload, metadata, 1_000_000_000, author);
+    let Ok(mut rumor) = welcome_rumor(&welcome.payload, metadata, 1_000_000_000, author) else {
+        return 0;
+    };
     rumor.ensure_id();
     let rumor_len = rumor.as_json().len();
     let seal_len = SEAL_JSON_OVERHEAD + nip44_payload_len(rumor_len);
@@ -373,29 +405,105 @@ fn nip44_payload_len(n: usize) -> usize {
     (1 + 32 + prefix + padded + 32).div_ceil(3) * 4
 }
 
-/// The kind-444 rumor a Welcome is sealed in.
+/// The kind-444 rumor a Welcome is sealed in. Enforces mutual exclusion between
+/// `e` (`key_package_event_id`) and `i` (`key_package_ref`).
 fn welcome_rumor(
     payload: &EncryptedPayload,
     metadata: &WelcomeMetadata,
     created_at: u64,
     author: PublicKey,
-) -> UnsignedEvent {
-    EventBuilder::new(
+) -> Result<UnsignedEvent, PeelerError> {
+    let key_package_tag = match (
+        metadata.key_package_event_id.as_slice().is_empty(),
+        metadata.key_package_ref.as_deref(),
+    ) {
+        (true, Some(kp_ref)) => {
+            if kp_ref.is_empty() || kp_ref.len() > MAX_KEY_PACKAGE_REF_LEN {
+                return Err(PeelerError::WrapFailed(format!(
+                    "welcome key_package_ref must be 1..={MAX_KEY_PACKAGE_REF_LEN} bytes"
+                )));
+            }
+            Tag::custom(KEY_PACKAGE_REF_TAG, [hex::encode(kp_ref)])
+        }
+        (false, None) => Tag::custom(
+            KEY_PACKAGE_EVENT_TAG,
+            [hex::encode(metadata.key_package_event_id.as_slice())],
+        ),
+        (false, Some(_)) => {
+            return Err(PeelerError::WrapFailed(
+                "welcome metadata cannot carry both key_package_event_id and key_package_ref"
+                    .into(),
+            ));
+        }
+        (true, None) => {
+            return Err(PeelerError::WrapFailed(
+                "welcome metadata must carry either key_package_event_id or key_package_ref".into(),
+            ));
+        }
+    };
+    Ok(EventBuilder::new(
         Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
         BASE64_STANDARD.encode(&payload.ciphertext),
     )
     .tags([
-        Tag::custom(
-            KEY_PACKAGE_EVENT_TAG,
-            [hex::encode(metadata.key_package_event_id.as_slice())],
-        ),
+        key_package_tag,
         Tag::custom(
             WELCOME_RELAYS_TAG,
             metadata.relays.iter().map(|relay| relay.as_str()),
         ),
     ])
     .custom_created_at(NostrTimestamp::from_secs(created_at))
-    .finalize_unsigned(author)
+    .finalize_unsigned(author))
+}
+
+fn rumor_optional_single_tag_value<'a>(
+    rumor: &'a UnsignedEvent,
+    name: &str,
+) -> Result<Option<&'a str>, PeelerError> {
+    let mut matches = rumor.tags.iter().filter_map(|tag| {
+        let slice = tag.as_slice();
+        match slice.first() {
+            Some(tag_name) if tag_name == name => Some(slice),
+            _ => None,
+        }
+    });
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(PeelerError::Malformed(format!(
+            "welcome rumor must contain at most one {name} tag"
+        )));
+    }
+    first
+        .get(1)
+        .map(|val| Some(val.as_str()))
+        .ok_or_else(|| PeelerError::Malformed(format!("welcome rumor {name} tag has no value")))
+}
+
+fn decode_lowercase_hex_bounded(
+    label: &str,
+    value: &str,
+    min_bytes: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PeelerError> {
+    if !value
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(PeelerError::Malformed(format!(
+            "{label} must be lowercase hex"
+        )));
+    }
+    let bytes = hex::decode(value)
+        .map_err(|_| PeelerError::Malformed(format!("{label} has invalid hex encoding")))?;
+    if bytes.len() < min_bytes || bytes.len() > max_bytes {
+        return Err(PeelerError::Malformed(format!(
+            "{label} must be {min_bytes} to {max_bytes} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
 }
 
 fn recipient_pubkey(recipient: &MemberId) -> Result<PublicKey, PeelerError> {
@@ -429,6 +537,7 @@ fn rumor_single_tag<'a>(rumor: &'a UnsignedEvent, name: &str) -> Result<&'a [Str
 }
 
 /// Value of the single `[name, value]` tag on an unwrapped NIP-59 rumor.
+#[cfg(test)]
 fn rumor_single_tag_value<'a>(
     rumor: &'a UnsignedEvent,
     name: &str,
@@ -682,10 +791,7 @@ mod tests {
             let welcome = outbound(
                 &recipient,
                 ciphertext,
-                WelcomeMetadata {
-                    key_package_event_id: MessageId::new(key_package_event_id),
-                    relays,
-                },
+                WelcomeMetadata::published(MessageId::new(key_package_event_id), relays),
             );
 
             let sealed = sender.seal_welcome(&welcome).await.expect("seal succeeds");
@@ -748,6 +854,7 @@ mod tests {
                 // is addressed to this device, so it travels with the bytes.
                 key_package_event_id: Some(sample_welcome_metadata().key_package_event_id),
                 ratchet_tree_reference: None,
+                key_package_ref: None,
             }
         );
     }
@@ -857,7 +964,8 @@ mod tests {
             assert!(matches!(peeled.content, PeeledContent::Welcome { .. }));
             let provenance = provenance.expect("Welcome has authenticated provenance");
             assert_eq!(provenance.rumor_event_id, expected);
-            assert_eq!(provenance.key_package_event_id, [0x44; 32]);
+            assert_eq!(provenance.key_package_event_id, Some([0x44; 32]));
+            assert_eq!(provenance.key_package_ref, None);
         }
     }
 
@@ -1138,10 +1246,7 @@ mod tests {
             vec![TransportEndpoint("https://relay.example".into())],
             too_many,
         ] {
-            let metadata = WelcomeMetadata {
-                key_package_event_id: MessageId::new(vec![0x44; 32]),
-                relays,
-            };
+            let metadata = WelcomeMetadata::published(MessageId::new(vec![0x44; 32]), relays);
             let err = peeler
                 .seal_welcome(&outbound(
                     &recipient,
@@ -1193,13 +1298,13 @@ mod tests {
     }
 
     fn sample_welcome_metadata() -> WelcomeMetadata {
-        WelcomeMetadata {
-            key_package_event_id: MessageId::new(vec![0x44; 32]),
-            relays: vec![
+        WelcomeMetadata::published(
+            MessageId::new(vec![0x44; 32]),
+            vec![
                 TransportEndpoint("wss://group-a.example".into()),
                 TransportEndpoint("wss://group-b.example".into()),
             ],
-        }
+        )
     }
 
     fn sender_keys() -> Keys {
@@ -1432,6 +1537,139 @@ mod tests {
                 ),
                 "malformed ratchet_tree tag should be rejected: {fields:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn reinit_i_tag_welcome_round_trips_and_matches_sealed_len() {
+        let sender = sender_keys();
+        let receiver = receiver_keys();
+        let recipient = MemberId::new(receiver.public_key().to_bytes().to_vec());
+        let sender_peeler = sealer(&sender);
+        let receiver_peeler = sealer(&receiver);
+
+        for kp_ref in [vec![0x3a; 32], vec![0x7c; 48]] {
+            let metadata = WelcomeMetadata::reinit_offer(
+                kp_ref.clone(),
+                vec![TransportEndpoint("wss://group-a.example".into())],
+            );
+            let welcome = outbound(&recipient, b"reinit welcome bytes".to_vec(), metadata);
+            let wrapped = sender_peeler
+                .seal_welcome(&welcome)
+                .await
+                .expect("reinit i-tag wrap succeeds");
+            assert_eq!(wrapped.payload.len(), sealed_welcome_event_len(&welcome));
+
+            let (peeled, provenance) = receiver_peeler
+                .unseal_with_provenance(&wrapped)
+                .await
+                .expect("reinit i-tag unseal succeeds");
+            assert_eq!(
+                peeled.content,
+                PeeledContent::Welcome {
+                    created_at: Some(FIXED_CREATED_AT),
+                    bytes: b"reinit welcome bytes".to_vec(),
+                    key_package_event_id: None,
+                    key_package_ref: Some(kp_ref.clone()),
+                    ratchet_tree_reference: None,
+                }
+            );
+            let provenance = provenance.expect("provenance present");
+            assert_eq!(provenance.key_package_event_id, None);
+            assert_eq!(provenance.key_package_ref, Some(kp_ref));
+        }
+    }
+
+    #[tokio::test]
+    async fn welcome_rejects_mutually_exclusive_and_malformed_i_tags() {
+        let sender = sender_keys();
+        let receiver = receiver_keys();
+        let recipient = MemberId::new(receiver.public_key().to_bytes().to_vec());
+        let sender_peeler = sealer(&sender);
+        let receiver_peeler = sealer(&receiver);
+
+        let wrap_tags = |tags: Vec<Tag>| {
+            let rumor = EventBuilder::new(
+                Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
+                BASE64_STANDARD.encode(b"mls welcome bytes"),
+            )
+            .tags(tags)
+            .finalize_unsigned(sender.public_key());
+            let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
+                .finalize(&sender)
+                .unwrap();
+            NostrTransportEvent::from_nostr_event(&gift_wrap)
+                .unwrap()
+                .to_transport_message()
+                .unwrap()
+        };
+
+        let relay_tag = Tag::custom(WELCOME_RELAYS_TAG, ["wss://group-a.example"]);
+        let valid_e = Tag::custom(KEY_PACKAGE_EVENT_TAG, ["44".repeat(32)]);
+        let valid_i = Tag::custom(KEY_PACKAGE_REF_TAG, ["33".repeat(32)]);
+
+        let bad_cases = vec![
+            vec![valid_e, valid_i.clone(), relay_tag.clone()],
+            vec![relay_tag.clone()],
+            vec![valid_i.clone(), valid_i, relay_tag.clone()],
+            vec![Tag::custom(KEY_PACKAGE_REF_TAG, [""]), relay_tag.clone()],
+            vec![Tag::custom(KEY_PACKAGE_REF_TAG, ["abc"]), relay_tag.clone()],
+            vec![
+                Tag::custom(KEY_PACKAGE_REF_TAG, ["AA".repeat(32)]),
+                relay_tag.clone(),
+            ],
+            vec![
+                Tag::custom(KEY_PACKAGE_REF_TAG, ["zz".repeat(32)]),
+                relay_tag.clone(),
+            ],
+            vec![
+                Tag::custom(
+                    KEY_PACKAGE_REF_TAG,
+                    ["11".repeat(MAX_KEY_PACKAGE_REF_LEN + 1)],
+                ),
+                relay_tag,
+            ],
+        ];
+
+        for tags in bad_cases {
+            let msg = wrap_tags(tags);
+            assert!(
+                matches!(
+                    receiver_peeler.unseal(&msg).await,
+                    Err(PeelerError::Malformed(_))
+                ),
+                "malformed e/i tag combination must be rejected"
+            );
+        }
+
+        let invalid_seal_metas = [
+            WelcomeMetadata {
+                key_package_event_id: MessageId::new(vec![0x44; 32]),
+                key_package_ref: Some(vec![0x33; 32]),
+                relays: vec![TransportEndpoint("wss://group-a.example".into())],
+            },
+            WelcomeMetadata {
+                key_package_event_id: MessageId::new(Vec::new()),
+                key_package_ref: None,
+                relays: vec![TransportEndpoint("wss://group-a.example".into())],
+            },
+            WelcomeMetadata::reinit_offer(
+                Vec::new(),
+                vec![TransportEndpoint("wss://group-a.example".into())],
+            ),
+            WelcomeMetadata::reinit_offer(
+                vec![0x11; MAX_KEY_PACKAGE_REF_LEN + 1],
+                vec![TransportEndpoint("wss://group-a.example".into())],
+            ),
+        ];
+
+        for meta in invalid_seal_metas {
+            let w = outbound(&recipient, b"mls welcome bytes".to_vec(), meta);
+            assert_eq!(sealed_welcome_event_len(&w), 0);
+            assert!(matches!(
+                sender_peeler.seal_welcome(&w).await,
+                Err(PeelerError::WrapFailed(_))
+            ));
         }
     }
 }

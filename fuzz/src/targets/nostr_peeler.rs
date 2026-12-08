@@ -391,6 +391,7 @@ fn fuzz_inbox_sealer(cursor: &mut BoundedCursor<'_>) {
         },
         metadata: Some(WelcomeMetadata {
             key_package_event_id: MessageId::new(kp_id.to_vec()),
+            key_package_ref: None,
             relays,
         }),
     };
@@ -412,6 +413,7 @@ fn fuzz_inbox_sealer(cursor: &mut BoundedCursor<'_>) {
                             bytes: welcome_bytes,
                             key_package_event_id: Some(MessageId::new(kp_id.to_vec())),
                             ratchet_tree_reference: None,
+                            key_package_ref: None,
                         }
                     );
                     assert!(prov.is_some());

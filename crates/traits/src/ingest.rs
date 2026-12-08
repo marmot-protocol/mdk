@@ -308,5 +308,10 @@ pub enum PeeledContent {
         /// carried inside `GroupInfo`, and never includes decryption key material.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ratchet_tree_reference: Option<crate::ratchet_tree_reference::RatchetTreeReference>,
+        /// The unpublished `ReInit` KeyPackageRef the delivery names as
+        /// consumed: on Nostr, the kind 444 rumor's `i` tag (mutually exclusive
+        /// with `key_package_event_id`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_package_ref: Option<Vec<u8>>,
     },
 }

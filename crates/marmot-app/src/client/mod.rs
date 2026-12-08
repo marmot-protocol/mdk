@@ -2408,7 +2408,11 @@ impl AppClient {
         for row in &candidates {
             if row.conversation_kind != crate::ChatConversationKind::Direct
                 || row.self_membership != crate::SelfMembership::Member
-                || row.lifecycle_state == cgka_traits::GroupLifecycleState::Disbanded
+                || matches!(
+                    row.lifecycle_state,
+                    cgka_traits::GroupLifecycleState::Disbanded
+                        | cgka_traits::GroupLifecycleState::Reinitialized
+                )
                 || row.disbanding
                 || row.leave_requested_at_ms.is_some()
             {
@@ -3224,7 +3228,7 @@ impl AppClient {
             .map(cgka_traits::GroupLifecycleState::from)
             .map(Into::into)
             .unwrap_or_else(|| {
-                if group.disbanded.is_some() {
+                if group.disbanded.is_some() || group.reinitialized.is_some() {
                     crate::AppGroupLifecycleState::Disbanded
                 } else if group.unrecoverable {
                     crate::AppGroupLifecycleState::Unrecoverable
@@ -3236,8 +3240,8 @@ impl AppClient {
             .required_capabilities
             .app_components
             .contains(cgka_traits::app_components::GROUP_LIFECYCLE_COMPONENT_ID)
-            && group.disbanded.is_none();
-        let blockers: Vec<_> = if disbanding_enabled || group.disbanded.is_some() {
+            && !group.is_terminal();
+        let blockers: Vec<_> = if disbanding_enabled || group.is_terminal() {
             Vec::new()
         } else {
             self.runtime

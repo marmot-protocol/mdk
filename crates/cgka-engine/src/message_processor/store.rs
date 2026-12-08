@@ -10,7 +10,7 @@ use cgka_traits::message::{
     DeferredMessageMetadata, DeferredPeelLifecycle, MessageRecord, MessageState,
     OwnApplicationConvergenceStamp, StoredMessagePayload, UnsealedWelcomeOrigin,
 };
-use cgka_traits::storage::{LeaveRequest, StorageError, StorageProvider};
+use cgka_traits::storage::{IssuedPrivateKeyPackage, LeaveRequest, StorageError, StorageProvider};
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MessageId};
 use sha2::{Digest, Sha256};
@@ -332,6 +332,9 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         id: &MessageId,
     ) -> Result<bool, EngineError> {
+        if self.deferred_reinit_welcome_ids.contains(id) {
+            return Ok(false);
+        }
         let record = match self.storage.get_message(id) {
             Ok(record) => record,
             Err(StorageError::NotFound) => return Ok(true),
@@ -459,6 +462,34 @@ impl<S: StorageProvider> Engine<S> {
             epoch,
             Some(stamp),
         )
+    }
+
+    pub(crate) fn record_sent_openmls_application_message_with_reinit_offer(
+        &mut self,
+        msg: &TransportMessage,
+        mls_bytes: &[u8],
+        group_id: &GroupId,
+        epoch: EpochId,
+        stamp: OwnApplicationConvergenceStamp,
+        answered_offer: &IssuedPrivateKeyPackage,
+    ) -> Result<(), EngineError> {
+        let content_id = self.storage.with_transaction(|storage| {
+            let content_id = self.persist_sent_openmls_message_with_application_stamp(
+                msg,
+                mls_bytes,
+                group_id,
+                epoch,
+                Some(stamp),
+            )?;
+            let private = storage.private_key_package_storage().ok_or_else(|| {
+                EngineError::Backend("private KeyPackage storage unavailable".into())
+            })?;
+            private.put_issued_private_key_package(answered_offer)?;
+            Ok::<_, EngineError>(content_id)
+        })?;
+        self.sent_message_ids.insert(msg.id.clone());
+        self.sent_message_ids.insert(content_id);
+        Ok(())
     }
 
     fn record_sent_openmls_message_with_application_stamp(
@@ -1478,6 +1509,10 @@ mod tests {
                 self_removed_sibling_slots: Default::default(),
                 local_copy_welcome_created_at: None,
                 device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized: None,
+                reinit_origin: None,
             })
             .unwrap();
         (storage, engine, group_id)

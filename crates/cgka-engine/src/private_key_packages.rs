@@ -701,7 +701,10 @@ pub fn private_key_package_stock(
     records
         .iter()
         .filter(|record| {
-            &record.recipient_slot == recipient
+            matches!(
+                record.kind,
+                cgka_traits::storage::PrivateKeyPackageKind::Sibling
+            ) && &record.recipient_slot == recipient
                 && record.counted
                 && now < private_key_package_halfway(record.not_before, record.not_after)
         })
@@ -719,7 +722,10 @@ pub fn private_key_package_stock_for_ciphersuite(
     records
         .iter()
         .filter(|record| {
-            &record.recipient_slot == recipient
+            matches!(
+                record.kind,
+                cgka_traits::storage::PrivateKeyPackageKind::Sibling
+            ) && &record.recipient_slot == recipient
                 && record.counted
                 && now < private_key_package_halfway(record.not_before, record.not_after)
                 && private_key_package_ciphersuite_id(&record.key_package) == Some(ciphersuite)
@@ -805,7 +811,12 @@ impl<S: StorageProvider> Engine<S> {
             let records = private.list_issued_private_key_packages()?;
             let record_matches: Vec<bool> = records
                 .iter()
-                .map(|record| issued_record_ciphersuite(record) == Some(ciphersuite))
+                .map(|record| {
+                    matches!(
+                        record.kind,
+                        cgka_traits::storage::PrivateKeyPackageKind::Sibling
+                    ) && issued_record_ciphersuite(record) == Some(ciphersuite)
+                })
                 .collect();
             if let Some(request) = request {
                 if records
@@ -844,6 +855,7 @@ impl<S: StorageProvider> Engine<S> {
                     hand_off_queued: false,
                     counted: true,
                     request_id: request.cloned(),
+                    kind: cgka_traits::storage::PrivateKeyPackageKind::Sibling,
                 })?;
             }
             let Some(request) = request else {
@@ -933,6 +945,7 @@ impl<S: StorageProvider> Engine<S> {
                 created_at,
                 key_package_event_id: None,
                 ratchet_tree_reference: welcome.ratchet_tree.clone(),
+                key_package_ref: None,
             },
             origin: msg.clone(),
         };
@@ -956,9 +969,19 @@ impl<S: StorageProvider> Engine<S> {
             .map(SiblingWelcomeJoin::Settled)
     }
 
-    /// Every private KeyPackage this device issued, oldest first.
+    /// Every sibling private KeyPackage this device issued, oldest first.
+    /// ReInit offer KeyPackages are excluded from sibling stock and hand-offs.
     pub fn issued_private_key_packages(&self) -> Result<Vec<IssuedPrivateKeyPackage>, EngineError> {
-        Ok(private_storage(self.storage.as_ref())?.list_issued_private_key_packages()?)
+        Ok(private_storage(self.storage.as_ref())?
+            .list_issued_private_key_packages()?
+            .into_iter()
+            .filter(|record| {
+                matches!(
+                    record.kind,
+                    cgka_traits::storage::PrivateKeyPackageKind::Sibling
+                )
+            })
+            .collect())
     }
 
     /// Record whether the hand-offs of `references` are queued: before they
@@ -1051,7 +1074,11 @@ impl<S: StorageProvider> Engine<S> {
         recipient: Option<&DeviceSlotId>,
     ) -> Result<usize, EngineError> {
         let discards = |record: &IssuedPrivateKeyPackage| {
-            record.not_after <= now || recipient == Some(&record.recipient_slot)
+            record.not_after <= now
+                || (matches!(
+                    record.kind,
+                    cgka_traits::storage::PrivateKeyPackageKind::Sibling
+                ) && recipient == Some(&record.recipient_slot))
         };
         if !private_storage(self.storage.as_ref())?
             .list_issued_private_key_packages()?

@@ -102,6 +102,8 @@ impl<S: StorageProvider> Engine<S> {
             let facts = self.capture_group_authority_facts(group_id)?;
             let lifecycle = if facts.disbanded {
                 GroupLifecycleState::Disbanded
+            } else if self.has_reinit_tombstone(group_id)? {
+                GroupLifecycleState::Reinitialized
             } else {
                 self.epoch_manager
                     .state(group_id)

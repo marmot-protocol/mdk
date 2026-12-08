@@ -149,10 +149,10 @@ async fn blocked_inbox_demux() {
                 ciphertext: b"blocked invitation".to_vec(),
                 aad: Vec::new(),
             },
-            metadata: Some(WelcomeMetadata {
-                key_package_event_id: MessageId::new(vec![4; 32]),
-                relays: vec!["wss://relay.example".into()],
-            }),
+            metadata: Some(WelcomeMetadata::published(
+                MessageId::new(vec![4; 32]),
+                vec!["wss://relay.example".into()],
+            )),
         })
         .await
         .unwrap();
@@ -2342,10 +2342,10 @@ async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
                 ciphertext: b"synthetic MLS bytes".to_vec(),
                 aad: Vec::new(),
             },
-            metadata: Some(WelcomeMetadata {
-                key_package_event_id: cgka_traits::MessageId::new(vec![0x44; 32]),
-                relays: vec![cgka_traits::TransportEndpoint("wss://group.example".into())],
-            }),
+            metadata: Some(WelcomeMetadata::published(
+                cgka_traits::MessageId::new(vec![0x44; 32]),
+                vec![cgka_traits::TransportEndpoint("wss://group.example".into())],
+            )),
         })
         .await
         .unwrap();

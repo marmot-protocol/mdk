@@ -864,6 +864,7 @@ dependencies = [
 name = "cgka-engine"
 version = "0.23.0-dev"
 dependencies = [
+ "base64",
  "cgka-traits",
  "chacha20poly1305 0.10.1",
  "criterion",

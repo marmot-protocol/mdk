@@ -689,7 +689,11 @@ impl AppClient {
             return PushGossipGate::Void;
         };
         match self.runtime.epoch_state(&group_id) {
-            Some(cgka_traits::EpochState::Disbanded(_)) => return PushGossipGate::Void,
+            Some(
+                cgka_traits::EpochState::Disbanded(_) | cgka_traits::EpochState::Reinitialized(_),
+            ) => {
+                return PushGossipGate::Void;
+            }
             Some(cgka_traits::EpochState::Stable { epoch })
                 if after_epoch.is_none_or(|after_epoch| epoch.0 > after_epoch) => {}
             // Not hydrated or quarantined, still resolving a publish, or

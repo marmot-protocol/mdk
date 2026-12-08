@@ -70,6 +70,15 @@ impl<S: StorageProvider> Engine<S> {
                 },
             ));
         }
+        if self.has_reinit_tombstone(&group_id)? {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "Reinitialized",
+                    to: crate::audit_helpers::send_intent_kind_str(&intent),
+                    reason: "Reinitialized is terminal",
+                },
+            ));
+        }
         // A local copy marked removed is terminal for outbound work: the spec
         // forbids preparing/publishing anything for it (member-departure.md,
         // "Realizing removal"), and the underlying OpenMLS state would only
@@ -107,6 +116,15 @@ impl<S: StorageProvider> Engine<S> {
                     from: "Disbanding",
                     to: crate::audit_helpers::send_intent_kind_str(&intent),
                     reason: "disband requested or awaiting convergence",
+                },
+            ));
+        }
+        if self.reinitializing_in_progress(&group_id)? {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "Reinitializing",
+                    to: crate::audit_helpers::send_intent_kind_str(&intent),
+                    reason: "reinit staged or awaiting convergence",
                 },
             ));
         }
@@ -1377,12 +1395,29 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
-    fn do_send_app_message(
+    pub(crate) fn do_send_app_message(
         &mut self,
         group_id: GroupId,
         payload: Vec<u8>,
         expected_epoch: Option<EpochPin>,
         only_to_members: Option<Vec<MemberId>>,
+    ) -> Result<SendResult, EngineError> {
+        self.do_send_app_message_with_reinit_offer(
+            group_id,
+            payload,
+            expected_epoch,
+            only_to_members,
+            None,
+        )
+    }
+
+    pub(crate) fn do_send_app_message_with_reinit_offer(
+        &mut self,
+        group_id: GroupId,
+        payload: Vec<u8>,
+        expected_epoch: Option<EpochPin>,
+        only_to_members: Option<Vec<MemberId>>,
+        answered_offer: Option<&cgka_traits::storage::IssuedPrivateKeyPackage>,
     ) -> Result<SendResult, EngineError> {
         // Direct sending still requires Stable after convergence gating.
         if let Some(state) = self.epoch_manager.state(&group_id)
@@ -1458,6 +1493,14 @@ impl<S: StorageProvider> Engine<S> {
                 "retired agent stream start".into(),
             ));
         }
+        if let Err(err) = crate::reinit::validate_outbound_reinit_app_event(
+            &mls_group,
+            self.identity.self_id(),
+            &app_event,
+        ) {
+            self.return_unmodified_mls_group(&group_id, mls_group);
+            return Err(err);
+        }
         let authority = if cgka_traits::reporting::requires_source_authority(app_event.kind) {
             Some(crate::app_payload::source_authority(
                 &mls_group,
@@ -1516,13 +1559,24 @@ impl<S: StorageProvider> Engine<S> {
             .map_err(EngineError::Peeler)?;
 
         let wrapped = route_wrapped_group_message(wrapped, &ctx);
-        self.record_sent_openmls_application_message(
-            &wrapped,
-            out_bytes.as_slice(),
-            &group_id,
-            source_epoch,
-            own_application_stamp,
-        )?;
+        if let Some(offer_record) = answered_offer {
+            self.record_sent_openmls_application_message_with_reinit_offer(
+                &wrapped,
+                out_bytes.as_slice(),
+                &group_id,
+                source_epoch,
+                own_application_stamp,
+                offer_record,
+            )?;
+        } else {
+            self.record_sent_openmls_application_message(
+                &wrapped,
+                out_bytes.as_slice(),
+                &group_id,
+                source_epoch,
+                own_application_stamp,
+            )?;
+        }
         self.return_mls_group(&group_id, mls_group);
 
         Ok(SendResult::ApplicationMessage {

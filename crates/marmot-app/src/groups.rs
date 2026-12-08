@@ -600,6 +600,8 @@ impl From<cgka_traits::GroupLifecycleState> for AppGroupLifecycleState {
             cgka_traits::GroupLifecycleState::Recovering => Self::Recovering,
             cgka_traits::GroupLifecycleState::Unrecoverable => Self::Unrecoverable,
             cgka_traits::GroupLifecycleState::Disbanded => Self::Disbanded,
+            // PR 2.3b will expose dedicated Reinitialized lineage/continuity state.
+            cgka_traits::GroupLifecycleState::Reinitialized => Self::Disbanded,
         }
     }
 }
@@ -1330,6 +1332,10 @@ mod prior_nostr_route_tests {
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         }
     }
 
@@ -2280,6 +2286,10 @@ mod delete_moderation_grant_tests {
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         }
     }
 

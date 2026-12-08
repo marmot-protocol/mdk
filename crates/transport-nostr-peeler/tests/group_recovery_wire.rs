@@ -173,10 +173,10 @@ async fn recovery_outer_is_private() {
                 ciphertext: b"welcome bytes".to_vec(),
                 aad: Vec::new(),
             },
-            metadata: Some(cgka_traits::engine::WelcomeMetadata {
-                key_package_event_id: cgka_traits::MessageId::new(vec![4; 32]),
-                relays: vec!["wss://relay.example".into()],
-            }),
+            metadata: Some(cgka_traits::engine::WelcomeMetadata::published(
+                cgka_traits::MessageId::new(vec![4; 32]),
+                vec!["wss://relay.example".into()],
+            )),
         })
         .await
         .unwrap();

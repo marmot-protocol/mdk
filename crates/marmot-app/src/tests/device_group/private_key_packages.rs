@@ -914,6 +914,7 @@ async fn a_join_from_the_stash_tells_the_host_of_the_offers_it_retires() {
                 welcomer: devices.phone.runtime.session().self_id(),
                 local_state_token: vec![],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     assert_eq!(

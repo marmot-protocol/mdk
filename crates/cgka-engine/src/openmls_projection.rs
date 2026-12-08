@@ -360,6 +360,12 @@ struct OpenMlsReplayOutput {
     /// record in the apply's transaction (mdk#2761). Empty for a candidate
     /// probe.
     roster_tag_keys: Vec<RosterTagSighting>,
+    /// Durable `ReInit` `(leaf_incarnations, reinit_offers)` state tracked during
+    /// canonical replay; `None` for candidate probes.
+    final_reinit_state: Option<(
+        BTreeMap<u32, EpochId>,
+        Vec<cgka_traits::group::ReceivedReInitOffer>,
+    )>,
 }
 
 /// Presentation output stays private; public replay observations retain their API.
@@ -1565,6 +1571,71 @@ pub(crate) fn effective_retained_anchor_epoch(
     retained_anchor_epoch: u64,
 ) -> u64 {
     retained_anchor_epoch.max(copy_history_floor(group))
+}
+
+/// Extract inline `Remove` / `SelfRemove` leaf indices from an already-authenticated
+/// public Commit wire payload so own-checkpoint replay detects same-slot,
+/// same-signer removals (e.g., `RecoverMembers`) without diffing signature keys.
+fn decode_authenticated_public_commit_inline_removed_leaf_indices(
+    wire_payload: &[u8],
+) -> Result<BTreeSet<u32>, OpenMlsProjectionError> {
+    use openmls::messages::proposals_in::{ProposalIn, ProposalOrRefIn};
+    use openmls::versions::ProtocolVersion;
+    use tls_codec::VLBytes;
+
+    let mut cursor: &[u8] = wire_payload;
+    let version = ProtocolVersion::tls_deserialize(&mut cursor)
+        .map_err(|error| OpenMlsProjectionError::Replay(format!("commit version: {error:?}")))?;
+    if version != ProtocolVersion::Mls10 {
+        return Err(OpenMlsProjectionError::Replay(format!(
+            "unexpected own checkpoint commit protocol version: {version:?}"
+        )));
+    }
+    let wire_format = WireFormat::tls_deserialize(&mut cursor).map_err(|error| {
+        OpenMlsProjectionError::Replay(format!("commit wire_format: {error:?}"))
+    })?;
+    if wire_format != WireFormat::PublicMessage {
+        return Err(OpenMlsProjectionError::Replay(
+            "own checkpoint requires a public commit wire format".into(),
+        ));
+    }
+    // Skip FramedContent header prefix (`group_id`, `epoch`), read `sender`, skip `aad`.
+    let _group_id = VLBytes::tls_deserialize(&mut cursor)
+        .map_err(|error| OpenMlsProjectionError::Replay(format!("commit group_id: {error:?}")))?;
+    let _epoch = u64::tls_deserialize(&mut cursor)
+        .map_err(|error| OpenMlsProjectionError::Replay(format!("commit epoch: {error:?}")))?;
+    let sender = Sender::tls_deserialize(&mut cursor)
+        .map_err(|error| OpenMlsProjectionError::Replay(format!("commit sender: {error:?}")))?;
+    let _aad = VLBytes::tls_deserialize(&mut cursor)
+        .map_err(|error| OpenMlsProjectionError::Replay(format!("commit aad: {error:?}")))?;
+    let content_type = ContentType::tls_deserialize(&mut cursor).map_err(|error| {
+        OpenMlsProjectionError::Replay(format!("commit content_type: {error:?}"))
+    })?;
+    if content_type != ContentType::Commit {
+        return Err(OpenMlsProjectionError::Replay(
+            "own checkpoint content is not a Commit".into(),
+        ));
+    }
+    let proposals = Vec::<ProposalOrRefIn>::tls_deserialize(&mut cursor)
+        .map_err(|error| OpenMlsProjectionError::Replay(format!("commit proposals: {error:?}")))?;
+    let mut removed = BTreeSet::new();
+    for proposal_or_ref in proposals {
+        let ProposalOrRefIn::Proposal(proposal) = proposal_or_ref else {
+            continue;
+        };
+        match proposal.as_ref() {
+            ProposalIn::Remove(rem) => {
+                removed.insert(rem.removed().u32());
+            }
+            ProposalIn::SelfRemove => {
+                if let Sender::Member(idx) = sender {
+                    removed.insert(idx.u32());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(removed)
 }
 
 struct ProcessedCommitLineageEvidence {
@@ -4130,6 +4201,10 @@ fn update_group_record_from_replay<S: StorageProvider>(
         .clone_from(current_departures);
     group.epoch = EpochId(output.final_epoch);
     group.members = output.final_members.clone();
+    if let Some((incarnations, offers)) = output.final_reinit_state.as_ref() {
+        group.leaf_incarnations.clone_from(incarnations);
+        group.reinit_offers.clone_from(offers);
+    }
 
     // The replay just merged any GCE/AppData commits on the canonical path, so
     // the live MlsGroup carries the post-canonical RequiredCapabilities and
@@ -4673,6 +4748,11 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     let mut group_changes = Vec::new();
     let mut roster_tag_keys = Vec::new();
     let mut disband_former_members = None;
+    let mut tracked_reinit_state = if retain_replayed_anchors.is_some() {
+        Some(storage.get_group(group_id)?)
+    } else {
+        None
+    };
     let mut epoch_authenticators = BTreeMap::from([(
         mls_group.epoch().as_u64(),
         own_commit_post_merge_epoch_authenticator(&mls_group),
@@ -4758,6 +4838,30 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             ) else {
                 return Err(OpenMlsProjectionError::MissingOwnCommitCheckpoint);
             };
+            let mut checkpoint_removed_indices = BTreeSet::new();
+            if tracked_reinit_state.is_some() {
+                for proposal in mls_group.pending_proposals() {
+                    let proposal_ref = tls_hex(proposal.proposal_reference_ref())?;
+                    if stamp.consumed_proposal_refs.contains(&proposal_ref) {
+                        match proposal.proposal() {
+                            Proposal::Remove(rem) => {
+                                checkpoint_removed_indices.insert(rem.removed().u32());
+                            }
+                            Proposal::SelfRemove => {
+                                if let Sender::Member(idx) = proposal.sender() {
+                                    checkpoint_removed_indices.insert(idx.u32());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                checkpoint_removed_indices.extend(
+                    decode_authenticated_public_commit_inline_removed_leaf_indices(
+                        &message.payload,
+                    )?,
+                );
+            }
             if retain_replayed_anchors.is_some()
                 && let Some(context) = sibling_context
             {
@@ -4779,6 +4883,9 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             let parent_former_members = retain_replayed_anchors
                 .is_some()
                 .then(|| crate::disband::former_members_of(&mls_group));
+            let before_leaves = tracked_reinit_state
+                .as_ref()
+                .map(|_| crate::reinit::snapshot_leaf_keys(&mls_group));
             if let Some(max_rewind) = retain_replayed_anchors {
                 // Keep applications and referenced proposals replayed at the
                 // source epoch before installing its post-commit checkpoint.
@@ -4801,6 +4908,17 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 || actual_authenticator != expected_authenticator
             {
                 return Err(OpenMlsProjectionError::CheckpointStateMismatch);
+            }
+            if let (Some(g), Some(before)) = (tracked_reinit_state.as_mut(), before_leaves.as_ref())
+                && mls_group.is_active()
+            {
+                crate::reinit::apply_commit_incarnations_and_evict_offers(
+                    g,
+                    before,
+                    &checkpoint_removed_indices,
+                    &mls_group,
+                    EpochId(resulting_epoch),
+                );
             }
             epoch_authenticators.insert(mls_group.epoch().as_u64(), actual_authenticator);
             epoch_retention_seconds.insert(
@@ -4840,6 +4958,9 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     disband_former_members: None,
                     epoch_authenticators: BTreeMap::new(),
                     roster_tag_keys: Vec::new(),
+                    final_reinit_state: tracked_reinit_state
+                        .as_ref()
+                        .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
                 };
                 update_group_record_from_replay(
                     storage,
@@ -4941,6 +5062,37 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             }
             Err(e) => return Err(replay_error("process_message", e)),
         };
+        if processed
+            .safe_aad_item(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID)
+            .is_some()
+        {
+            match projection.kind {
+                OpenMlsContentKind::Commit => {
+                    return Err(OpenMlsProjectionError::InvalidCommit {
+                        message_id,
+                        reason: "safe_aad_carries_group_reinit".into(),
+                        rejection_category: Some(
+                            cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
+                        ),
+                    });
+                }
+                OpenMlsContentKind::Proposal => {
+                    return Err(OpenMlsProjectionError::RejectedProposal {
+                        message_id,
+                        category: cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
+                    });
+                }
+                OpenMlsContentKind::Application
+                | OpenMlsContentKind::Welcome
+                | OpenMlsContentKind::Other => {
+                    observations.push(OpenMlsReplayObservation::Ignored {
+                        message_id,
+                        kind: projection.kind,
+                    });
+                    continue;
+                }
+            }
+        }
         let sender_leaf_index = match processed.sender() {
             Sender::Member(index) => Some(*index),
             _ => None,
@@ -5154,6 +5306,28 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     })?;
                     disband_former_members = Some(former_members);
                 }
+                if let Some(reinit_prop) = staged.reinit_proposal()
+                    && retain_replayed_anchors.is_some()
+                {
+                    let candidate = crate::reinit::build_reinit_candidate_from_staged(
+                        &mls_group,
+                        reinit_prop,
+                        message.id.clone(),
+                        crate::message_processor::content_dedup_id(&message.payload),
+                        projection.message_digest,
+                        sender.clone(),
+                        committer_index.u32(),
+                    )
+                    .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?;
+                    crate::reinit::persist_reinit_candidate_in_storage(storage, candidate)
+                        .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
+                }
+                let is_reinit_commit = staged.reinit_proposal().is_some();
+                let staged_self_removed = staged.self_removed();
+                let before_leaves = tracked_reinit_state
+                    .as_ref()
+                    .map(|_| crate::reinit::snapshot_leaf_keys(&mls_group));
+                let removed_leaf_indices = crate::reinit::staged_removed_leaf_indices(&staged);
                 let resulting_epoch = mls_group.epoch().as_u64().saturating_add(1);
                 let mut consumed_proposal_refs = staged
                     .queued_proposals()
@@ -5202,6 +5376,26 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         )),
                     })?;
                 if retain_replayed_anchors.is_some() {
+                    if staged_self_removed && !is_reinit_commit {
+                        crate::reinit::delete_local_reinit_offers_for_group(storage, group_id)
+                            .map_err(|error| {
+                                OpenMlsProjectionError::Storage(format!(
+                                    "delete local reinit offers on removal: {error}"
+                                ))
+                            })?;
+                    }
+                    if !is_reinit_commit
+                        && let (Some(g), Some(before)) =
+                            (tracked_reinit_state.as_mut(), before_leaves.as_ref())
+                    {
+                        crate::reinit::apply_commit_incarnations_and_evict_offers(
+                            g,
+                            before,
+                            &removed_leaf_indices,
+                            &mls_group,
+                            EpochId(resulting_epoch),
+                        );
+                    }
                     crate::device_roster_departures::record(
                         storage,
                         group_id,
@@ -5264,6 +5458,9 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         disband_former_members: None,
                         epoch_authenticators: BTreeMap::new(),
                         roster_tag_keys: Vec::new(),
+                        final_reinit_state: tracked_reinit_state
+                            .as_ref()
+                            .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
                     };
                     update_group_record_from_replay(
                         storage,
@@ -5300,6 +5497,53 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         .map(|event| (sender, event))
                 });
                 if let Some((sender, app_event)) = validated {
+                    if app_event.kind == crate::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST {
+                        let valid_req = sender_leaf_index.is_some_and(|leaf_idx| {
+                            crate::reinit::validate_inbound_reinit_request_event(
+                                &mls_group,
+                                leaf_idx.u32(),
+                                sender,
+                                &app_event,
+                            )
+                            .is_ok()
+                        });
+                        if !valid_req {
+                            observations.push(OpenMlsReplayObservation::Ignored {
+                                message_id,
+                                kind: projection.kind,
+                            });
+                            continue;
+                        }
+                    } else if app_event.kind == crate::reinit::KIND_REINIT_KEY_PACKAGE_OFFER {
+                        let valid_offer = if let (Some(g), Some(ret), Some(leaf_idx)) =
+                            (tracked_reinit_state.as_mut(), retention, sender_leaf_index)
+                        {
+                            crate::reinit::record_valid_reinit_offer_in_group(
+                                &crypto,
+                                &mls_group,
+                                g,
+                                leaf_idx.u32(),
+                                sender,
+                                &app_event,
+                                ret.applied_at.0,
+                            )
+                            .is_ok()
+                        } else {
+                            crate::reinit::ReInitKeyPackageOfferV1::decode_base64(
+                                &app_event.content,
+                            )
+                            .is_ok()
+                                && crate::app_components::group_requires_device_roster(&mls_group)
+                                    .is_ok_and(|required| !required)
+                        };
+                        if !valid_offer {
+                            observations.push(OpenMlsReplayObservation::Ignored {
+                                message_id,
+                                kind: projection.kind,
+                            });
+                            continue;
+                        }
+                    }
                     let at_source_epoch = source_epoch == mls_group.epoch().as_u64();
                     let retention = match epoch_retention_seconds.get(&source_epoch) {
                         Some(Ok(seconds)) => Some(AppMessageRetentionDecision::new(
@@ -5388,6 +5632,9 @@ fn process_openmls_messages_inner<S: StorageProvider>(
         disband_former_members,
         epoch_authenticators,
         roster_tag_keys,
+        final_reinit_state: tracked_reinit_state
+            .as_ref()
+            .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
     };
     if retain_replayed_anchors.is_some() {
         update_group_record_from_replay(

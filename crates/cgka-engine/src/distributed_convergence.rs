@@ -1306,13 +1306,23 @@ impl<S: StorageProvider> Engine<S> {
         // trigger needs either a row in a pass-opening state or a disband
         // candidate. Answer the common "nothing to open" case with two indexed
         // reads before projecting the window.
-        let candidate_ids: HashSet<MessageId> = self
+        let mut candidate_ids: HashSet<MessageId> = self
             .storage
             .list_disband_candidates(group_id)
             .map_err(storage_projection_error)?
             .into_iter()
             .flat_map(|candidate| [candidate.commit_id, candidate.content_commit_id])
             .collect();
+        if let Some(maintenance) = self.storage.maintenance_storage()
+            && let Some(state) = maintenance
+                .group_maintenance(group_id)
+                .map_err(storage_projection_error)?
+        {
+            for candidate in state.reinit_candidates {
+                candidate_ids.insert(candidate.commit_id);
+                candidate_ids.insert(candidate.content_commit_id);
+            }
+        }
         if candidate_ids.is_empty()
             && !self
                 .storage
@@ -2079,19 +2089,43 @@ impl<S: StorageProvider> Engine<S> {
                         .filter(|commit| commit.resulting_epoch < selected_tip),
                 );
             }
-            self.settle_disband_after_convergence(
-                group_id,
-                &result.accepted_commits,
-                origin_commit_id.as_ref(),
-            )
-            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            let disband_settled = self
+                .settle_disband_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
+            let reinit_settled = if disband_settled {
+                false
+            } else {
+                self.settle_reinit_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            };
+            disband_settled || reinit_settled
         } else {
-            self.settle_disband_after_convergence(
-                group_id,
-                &result.accepted_commits,
-                origin_commit_id.as_ref(),
-            )
-            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            let disband_settled = self
+                .settle_disband_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
+            let reinit_settled = if disband_settled {
+                false
+            } else {
+                self.settle_reinit_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            };
+            disband_settled || reinit_settled
         };
         self.events_buf.extend(application_events);
         self.emit_invalidated_app_events(group_id, &result)?;

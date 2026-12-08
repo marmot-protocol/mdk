@@ -849,8 +849,12 @@ fn encode_stored_message_payload_v2(
             key_package_event_id,
             expiry,
         } => {
-            out.push(17);
-            encode_outbound_welcome(welcome, &mut out)?;
+            let has_metadata_kp_ref = welcome
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.key_package_ref.is_some());
+            out.push(if has_metadata_kp_ref { 18 } else { 17 });
+            encode_outbound_welcome_with_metadata_kp_ref(welcome, has_metadata_kp_ref, &mut out)?;
             match origin {
                 UnsealedWelcomeOrigin::StagedCommit(id) => {
                     out.push(0);
@@ -1036,37 +1040,8 @@ fn decode_stored_message_payload_v2(
             })?,
             expiry: Some(decoder.welcome_expiry()?),
         },
-        17 => {
-            let welcome = decoder.outbound_welcome()?;
-            let origin = match decoder.u8("unsealed Welcome origin")? {
-                0 => UnsealedWelcomeOrigin::StagedCommit(MessageId::new(
-                    decoder.var_bytes("unsealed Welcome origin commit id")?,
-                )),
-                1 => UnsealedWelcomeOrigin::Founding,
-                2 => UnsealedWelcomeOrigin::LegacyCreate,
-                _ => return Err(invalid("unsealed Welcome origin")),
-            };
-            StoredMessagePayload::UnsealedWelcome {
-                welcome,
-                key_package_ref: decoder
-                    .option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?,
-                deliver_until: decoder
-                    .option(|decoder| Ok(Timestamp(decoder.u64("Welcome delivery deadline")?)))?,
-                key_package_event_id: decoder.option(|decoder| {
-                    Ok(MessageId::new(
-                        decoder.var_bytes("Welcome KeyPackage event id")?,
-                    ))
-                })?,
-                expiry: if origin == UnsealedWelcomeOrigin::Founding
-                    && !decoder.remaining.is_empty()
-                {
-                    Some(decoder.welcome_expiry()?)
-                } else {
-                    None
-                },
-                origin,
-            }
-        }
+        17 => decoder.unsealed_welcome(false)?,
+        18 => decoder.unsealed_welcome(true)?,
         variant => {
             return Err(invalid(format!(
                 "unknown stored-message payload variant {variant}"
@@ -1177,9 +1152,11 @@ fn welcome_expiry_byte(expiry: WelcomeExpiry) -> u8 {
 }
 
 /// An unsealed Welcome: its local id, recipient, payload ciphertext and AAD,
-/// then its optional metadata (KeyPackage event id and relay list).
-fn encode_outbound_welcome(
+/// then its optional metadata (KeyPackage event id, relay list, and optionally
+/// `key_package_ref` for tag-18 `ReInit` offers).
+fn encode_outbound_welcome_with_metadata_kp_ref(
     welcome: &OutboundWelcome,
+    include_metadata_kp_ref: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), StoredMessagePayloadCodecError> {
     encode_var_bytes(
@@ -1198,7 +1175,13 @@ fn encode_outbound_welcome(
         )?;
         encode_list(&metadata.relays, out, |relay, body| {
             encode_var_bytes(relay.as_str().as_bytes(), body, "Welcome relay")
-        })
+        })?;
+        if include_metadata_kp_ref {
+            encode_option(metadata.key_package_ref.as_ref(), out, |kp_ref, body| {
+                encode_var_bytes(kp_ref, body, "Welcome metadata KeyPackageRef")
+            })?;
+        }
+        Ok(())
     })
 }
 
@@ -1387,7 +1370,42 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn outbound_welcome(&mut self) -> Result<OutboundWelcome, StoredMessagePayloadCodecError> {
+    fn unsealed_welcome(
+        &mut self,
+        include_metadata_kp_ref: bool,
+    ) -> Result<StoredMessagePayload, StoredMessagePayloadCodecError> {
+        let welcome = self.outbound_welcome_with_metadata_kp_ref(include_metadata_kp_ref)?;
+        let origin = match self.u8("unsealed Welcome origin")? {
+            0 => UnsealedWelcomeOrigin::StagedCommit(MessageId::new(
+                self.var_bytes("unsealed Welcome origin commit id")?,
+            )),
+            1 => UnsealedWelcomeOrigin::Founding,
+            2 => UnsealedWelcomeOrigin::LegacyCreate,
+            _ => return Err(invalid("unsealed Welcome origin")),
+        };
+        Ok(StoredMessagePayload::UnsealedWelcome {
+            welcome,
+            key_package_ref: self.option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?,
+            deliver_until: self
+                .option(|decoder| Ok(Timestamp(decoder.u64("Welcome delivery deadline")?)))?,
+            key_package_event_id: self.option(|decoder| {
+                Ok(MessageId::new(
+                    decoder.var_bytes("Welcome KeyPackage event id")?,
+                ))
+            })?,
+            expiry: if origin == UnsealedWelcomeOrigin::Founding && !self.remaining.is_empty() {
+                Some(self.welcome_expiry()?)
+            } else {
+                None
+            },
+            origin,
+        })
+    }
+
+    fn outbound_welcome_with_metadata_kp_ref(
+        &mut self,
+        include_metadata_kp_ref: bool,
+    ) -> Result<OutboundWelcome, StoredMessagePayloadCodecError> {
         Ok(OutboundWelcome {
             local_id: MessageId::new(self.var_bytes("unsealed Welcome local id")?),
             recipient: MemberId::new(self.var_bytes("welcome recipient")?),
@@ -1396,13 +1414,20 @@ impl<'a> Decoder<'a> {
                 aad: self.var_bytes("Welcome AAD")?,
             },
             metadata: self.option(|decoder| {
+                let key_package_event_id =
+                    MessageId::new(decoder.var_bytes("Welcome KeyPackage event id")?);
+                let relays = decoder.list("Welcome relays", |decoder| {
+                    decoder.string("Welcome relay").map(TransportEndpoint)
+                })?;
+                let key_package_ref = if include_metadata_kp_ref {
+                    decoder.option(|decoder| decoder.var_bytes("Welcome metadata KeyPackageRef"))?
+                } else {
+                    None
+                };
                 Ok(WelcomeMetadata {
-                    key_package_event_id: MessageId::new(
-                        decoder.var_bytes("Welcome KeyPackage event id")?,
-                    ),
-                    relays: decoder.list("Welcome relays", |decoder| {
-                        decoder.string("Welcome relay").map(TransportEndpoint)
-                    })?,
+                    key_package_event_id,
+                    key_package_ref,
+                    relays,
                 })
             })?,
         })
@@ -1642,13 +1667,20 @@ mod stored_payload_codec_tests {
                 ciphertext: vec![0x64; 50],
                 aad: vec![0x65],
             },
-            metadata: Some(WelcomeMetadata {
-                key_package_event_id: MessageId::new([0x59; 32]),
-                relays: vec![
+            metadata: Some(WelcomeMetadata::published(
+                MessageId::new([0x59; 32]),
+                vec![
                     TransportEndpoint("wss://a.example".to_owned()),
                     TransportEndpoint("wss://b.example".to_owned()),
                 ],
-            }),
+            )),
+        };
+        let reinit_unsealed = OutboundWelcome {
+            metadata: Some(WelcomeMetadata::reinit_offer(
+                vec![0x7a; 48],
+                vec![TransportEndpoint("wss://a.example".to_owned())],
+            )),
+            ..unsealed.clone()
         };
         let values = [
             StoredMessagePayload::RawTransport(transport(TransportEnvelope::Welcome {
@@ -1781,6 +1813,14 @@ mod stored_payload_codec_tests {
                 deliver_until: None,
                 key_package_event_id: None,
                 expiry: None,
+            },
+            StoredMessagePayload::UnsealedWelcome {
+                welcome: reinit_unsealed,
+                origin: UnsealedWelcomeOrigin::Founding,
+                key_package_ref: Some(vec![0x7a; 48]),
+                deliver_until: Some(Timestamp(1_700_000_600)),
+                key_package_event_id: None,
+                expiry: Some(WelcomeExpiry::Unrecorded),
             },
         ];
 

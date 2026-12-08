@@ -349,6 +349,7 @@ fn group_state_change_tag(change: &GroupStateChange) -> &'static str {
         GroupStateChange::GroupAvatarChanged => "group_avatar_changed",
         GroupStateChange::MessageRetentionChanged { .. } => "disappearing_timer_changed",
         GroupStateChange::GroupDisbanded => "group_disbanded",
+        GroupStateChange::GroupReinitialized { .. } => "group_reinitialized",
     }
 }
 
@@ -888,6 +889,13 @@ mod tests {
                 "disappearing_timer_changed",
             ),
             (GroupStateChange::GroupDisbanded, "group_disbanded"),
+            (
+                GroupStateChange::GroupReinitialized {
+                    new_group_id: GroupId::new(vec![0x22; 16]),
+                    new_ciphersuite: 0x0020,
+                },
+                "group_reinitialized",
+            ),
         ] {
             for (actor_present, origin_present) in
                 [(false, false), (true, false), (false, true), (true, true)]

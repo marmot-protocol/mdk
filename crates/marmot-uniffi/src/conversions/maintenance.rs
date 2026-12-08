@@ -517,6 +517,8 @@ mod tests {
                     next_periodic_rotation_at: Some(Timestamp(2_073_623)),
                     leaf_refresh_due_at: None,
                     post_join_history: None,
+                    reinit_request: None,
+                    reinit_candidates: Vec::new(),
                 }),
                 (Some(11), true, Some(23), Some(2_073_623)),
             ),

@@ -125,6 +125,7 @@ fn raw_unseal(msg: &TransportMessage) -> PeeledMessage {
             bytes: msg.payload.clone(),
             key_package_event_id: None,
             ratchet_tree_reference: None,
+            key_package_ref: None,
         },
         origin: msg.clone(),
     }

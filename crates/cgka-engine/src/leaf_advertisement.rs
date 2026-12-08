@@ -53,7 +53,8 @@ pub(crate) fn own_leaf_refresh_extensions(
     device_tag: Option<Vec<u8>>,
 ) -> Result<Option<Extensions<LeafNode>>, EngineError> {
     let advertised = crate::app_components::app_components_of_leaf(leaf)?;
-    if supported.missing_from(&advertised).is_empty() && device_tag.is_none() {
+    let has_reinit_proof = crate::app_components::leaf_has_reinit_proof(leaf);
+    if supported.missing_from(&advertised).is_empty() && device_tag.is_none() && !has_reinit_proof {
         return Ok(None);
     }
     let mut merged: BTreeSet<AppComponentId> = advertised.ids;
@@ -70,6 +71,10 @@ pub(crate) fn own_leaf_refresh_extensions(
             Extension::AppDataDictionary(existing) => {
                 saw_dictionary = true;
                 let mut dictionary = existing.dictionary().clone();
+                // group-reinit-v1.md: strip Epoch-1 `LeafNode[0x8010]` proof
+                // on every Epoch >= 2 replacement LeafNode while preserving
+                // `0x8010` inside `0x0001` advertised support.
+                dictionary.remove(&cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID);
                 dictionary.insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&merged));
                 if let Some(tag) = &device_tag {
                     dictionary.insert(DEVICE_TAG_COMPONENT_ID, tag.clone());
@@ -227,6 +232,12 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<LeafNodeParameters, EngineError> {
         let extensions = match self.device_tag_due(mls_group, proposals) {
             Some(due) => self.replace_own_leaf(mls_group, Some(due))?,
+            None if mls_group
+                .own_leaf_node()
+                .is_some_and(crate::app_components::leaf_has_reinit_proof) =>
+            {
+                self.replace_own_leaf(mls_group, None)?
+            }
             None => None,
         };
         let capabilities = self.own_leaf_refresh_capabilities_for_group(mls_group);
