@@ -5523,7 +5523,7 @@ impl AppClient {
                         None => i64::from(option_ids.is_empty()),
                     };
                 }
-                let event = match draft.as_ref().and_then(|(_, reply)| reply.as_deref()) {
+                let mut event = match draft.as_ref().and_then(|(_, reply)| reply.as_deref()) {
                     Some(reply) => build_inner_event_with_media_reply(
                         &intent,
                         &sender,
@@ -5532,6 +5532,24 @@ impl AppClient {
                     )?,
                     None => build_inner_event(&intent, &sender, created_at)?,
                 };
+                // Reaction inner event ids are NIP-01 hashes over
+                // (sender, created_at, kind, tags, emoji). Re-adding an emoji
+                // within the same wall-clock second after a kind-5 retraction
+                // would mint the exact deleted id, which stays tombstoned on
+                // every device. Advance `created_at` past any already-recorded
+                // reaction id in this group so re-reacting always mints a fresh id.
+                if matches!(intent, AppMessageIntent::Reaction { .. }) {
+                    let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                    let mut bumped_at = created_at;
+                    while storage.app_message(&group_id_hex, &event.id)?.is_some() {
+                        bumped_at = bumped_at.checked_add(1).ok_or_else(|| {
+                            AppError::InvalidAppMessagePayload(
+                                "reaction timestamp overflow".into(),
+                            )
+                        })?;
+                        event = build_inner_event(&intent, &sender, bumped_at)?;
+                    }
+                }
                 let payload = encode_inner_event(&event)?;
                 (event, payload)
             };
