@@ -81,13 +81,14 @@ use cgka_traits::{
 };
 use marmot_session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
-    KeyPackageMetadata, KeyPackageRequirements, MAX_HAND_OFF_KEY_PACKAGES,
-    MAX_PRIVATE_KEY_PACKAGE_WANT, PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET,
-    PrivateKeyPackageHandOff, PrivateKeyPackageRequest, SiblingWelcome, private_key_package_stock,
+    KeyPackageMetadata, KeyPackageRequirements, MAX_PRIVATE_KEY_PACKAGE_WANT,
+    PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET, PrivateKeyPackageHandOff,
+    PrivateKeyPackageRequest, SiblingWelcome, partition_hand_off_batches,
+    private_key_package_ciphersuite_id, private_key_package_stock_for_ciphersuite,
     validate_received_private_key_package_for_ciphersuite,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use storage_sqlite::{PrivateKeyPackageNeed, ReceivedPrivateKeyPackage, StashedSiblingWelcome};
+use storage_sqlite::{ReceivedPrivateKeyPackage, StashedSiblingWelcome};
 
 use super::AppClient;
 use super::device_group::Exchange;
@@ -244,11 +245,19 @@ impl AppClient {
         if !exchange.tagged {
             return Ok(());
         }
-        let issued = self.runtime.issue_private_key_packages(
+        if !self
+            .runtime
+            .supported_ciphersuite_ids()
+            .contains(&request.ciphersuite)
+        {
+            return Err(AppError::DeviceGroupRefused("unsupported_ciphersuite"));
+        }
+        let issued = self.runtime.issue_private_key_packages_for_ciphersuite(
             &request.from,
             request.want as usize,
             Some(message_id),
             unix_now_seconds(),
+            request.ciphersuite,
         )?;
         tracing::debug!(
             target: TRACE_TARGET,
@@ -284,6 +293,7 @@ impl AppClient {
         let account = self.app.account_home().account(&self.state.label)?;
         let account = MemberId::new(hex::decode(&account.account_id_hex)?);
         let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
+        let supported_ciphersuites = self.runtime.supported_ciphersuite_ids();
         let now = unix_now_seconds();
         let issuer_slot_hex = hex::encode(hand_off.from);
         let received = hand_off
@@ -299,6 +309,9 @@ impl AppClient {
                     device_group_ciphersuite,
                 )
                 .map_err(|_| AppError::DeviceGroupRefused("private_key_package_refused"))?;
+                if !supported_ciphersuites.contains(&metadata.ciphersuite) {
+                    return Err(AppError::DeviceGroupRefused("private_key_package_refused"));
+                }
                 Ok(ReceivedPrivateKeyPackage {
                     key_package_ref_hex: metadata.key_package_ref_hex,
                     issuer_slot_hex: issuer_slot_hex.clone(),
@@ -618,6 +631,32 @@ impl AppClient {
         }
     }
 
+    /// Ciphersuites this device maintains private KeyPackage stock for with
+    /// `sibling`: always `0x0001`, plus any additional locally supported suite
+    /// advertised in `sibling`'s device-group leaf.
+    fn private_stock_ciphersuites_for_sibling(
+        &self,
+        exchange: &Exchange,
+        sibling: &DeviceSlotId,
+    ) -> Vec<u16> {
+        self.runtime
+            .supported_ciphersuite_ids()
+            .into_iter()
+            .filter(|&ciphersuite| {
+                ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID
+                    || self
+                        .runtime
+                        .sibling_leaf_advertises_ciphersuite_id(
+                            &exchange.group_id,
+                            &exchange.roster,
+                            sibling,
+                            ciphersuite,
+                        )
+                        .unwrap_or(false)
+            })
+            .collect()
+    }
+
     async fn try_sibling_key_package_upkeep(&mut self, held: &[GroupId]) -> Result<(), AppError> {
         let now = unix_now_seconds();
         let Some(exchange) = self.device_group_exchange()? else {
@@ -631,14 +670,18 @@ impl AppClient {
         self.runtime.uncount_outdated_private_key_packages()?;
         let issued = self.runtime.issued_private_key_packages()?;
         for sibling in exchange.siblings() {
-            let stock = private_key_package_stock(&issued, &sibling, now);
-            if stock < PRIVATE_KEY_PACKAGE_STOCK_LOW {
-                self.runtime.issue_private_key_packages(
-                    &sibling,
-                    PRIVATE_KEY_PACKAGE_STOCK_TARGET - stock,
-                    None,
-                    now,
-                )?;
+            for ciphersuite in self.private_stock_ciphersuites_for_sibling(&exchange, &sibling) {
+                let stock =
+                    private_key_package_stock_for_ciphersuite(&issued, &sibling, ciphersuite, now);
+                if stock < PRIVATE_KEY_PACKAGE_STOCK_LOW {
+                    self.runtime.issue_private_key_packages_for_ciphersuite(
+                        &sibling,
+                        PRIVATE_KEY_PACKAGE_STOCK_TARGET - stock,
+                        None,
+                        now,
+                        ciphersuite,
+                    )?;
+                }
             }
         }
         self.send_private_key_package_hand_offs(&exchange).await?;
@@ -650,27 +693,30 @@ impl AppClient {
         Ok(())
     }
 
-    /// Send every hand-off not yet queued to a sibling the roster lists, at
-    /// most [`MAX_HAND_OFF_KEY_PACKAGES`] KeyPackages each. Each batch is
-    /// marked queued before it is sent, so an outcome left unknown never sends
-    /// it twice (a lost one is repaired by the sibling's request), and
-    /// unmarked when its publication reaches no one, so the next upkeep sends
-    /// it again.
+    /// Send every hand-off not yet queued to a sibling the roster lists, each
+    /// batch scoped to a single ciphersuite (`partition_hand_off_batches`:
+    /// 1 to 20 KeyPackages and within the 28 KiB raw envelope limit). Each
+    /// batch is marked queued before it is sent, so an outcome left unknown
+    /// never sends it twice (a lost one is repaired by the sibling's request),
+    /// and unmarked when its publication reaches no one, so the next upkeep
+    /// sends it again.
     async fn send_private_key_package_hand_offs(
         &mut self,
         exchange: &Exchange,
     ) -> Result<(), AppError> {
-        let mut unqueued = BTreeMap::<DeviceSlotId, Vec<IssuedPrivateKeyPackage>>::new();
+        let mut unqueued = BTreeMap::<(DeviceSlotId, u16), Vec<IssuedPrivateKeyPackage>>::new();
         for record in self.runtime.issued_private_key_packages()? {
             if !record.hand_off_queued && exchange.is_sibling(&record.recipient_slot) {
+                let ciphersuite = private_key_package_ciphersuite_id(&record.key_package)
+                    .unwrap_or(cgka_traits::DEFAULT_CIPHERSUITE_ID);
                 unqueued
-                    .entry(record.recipient_slot)
+                    .entry((record.recipient_slot, ciphersuite))
                     .or_default()
                     .push(record);
             }
         }
-        for (recipient, records) in unqueued {
-            for batch in records.chunks(MAX_HAND_OFF_KEY_PACKAGES) {
+        for ((recipient, _ciphersuite), records) in unqueued {
+            for batch in partition_hand_off_batches(&records, |record| record.key_package.len()) {
                 let hand_off = PrivateKeyPackageHandOff {
                     from: exchange.own_slot,
                     to: recipient,
@@ -706,13 +752,13 @@ impl AppClient {
         Ok(())
     }
 
-    /// Ask `sibling` for KeyPackages when this device holds fewer usable ones
-    /// than it needs (one, or a burst [`Self::want_private_key_packages`]
-    /// set), or when a chat waits for one it can use
-    /// ([`Self::compatible_stock_wanted`]), at most once an hour while that
-    /// need lasts. A met need is cleared. The request time is
-    /// recorded before the request is sent, and put back only when its
-    /// publication reaches no one.
+    /// Ask `sibling` for KeyPackages per needed ciphersuite when this device
+    /// holds fewer usable ones of that suite than it needs (one, or a burst
+    /// [`Self::want_private_key_packages_for_ciphersuite`] set), or when a chat
+    /// waits for one it can use ([`Self::compatible_stock_wanted_ciphersuites`]),
+    /// at most once an hour per `(sibling, ciphersuite)` while that need lasts.
+    /// A met need is cleared. The request time is recorded before the request
+    /// is sent, and put back only when its publication reaches no one.
     async fn request_private_key_packages_when_needed(
         &mut self,
         exchange: &Exchange,
@@ -721,70 +767,122 @@ impl AppClient {
     ) -> Result<(), AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let issuer_slot_hex = hex::encode(sibling);
-        let usable = storage
-            .received_private_key_packages()?
-            .iter()
-            .filter(|record| record.issuer_slot_hex == issuer_slot_hex && record.usable_at(now))
-            .count();
-        let need = storage.private_key_package_need(&issuer_slot_hex)?;
-        let wanted = need.as_ref().map_or(1, |need| need.need);
-        if usable >= wanted as usize && !self.compatible_stock_wanted(exchange, sibling, now) {
-            if need.is_some() {
-                storage.delete_private_key_package_need(&issuer_slot_hex)?;
+        let supported: BTreeSet<u16> = self
+            .runtime
+            .supported_ciphersuite_ids()
+            .into_iter()
+            .collect();
+        let compatible_suites = self.compatible_stock_wanted_ciphersuites(exchange, sibling, now);
+        let mut stored_needs = BTreeMap::new();
+        for (ciphersuite, need) in
+            storage.list_private_key_package_needs_for_issuer(&issuer_slot_hex)?
+        {
+            if supported.contains(&ciphersuite) {
+                stored_needs.insert(ciphersuite, need);
+            } else {
+                storage.delete_private_key_package_need_for_ciphersuite(
+                    &issuer_slot_hex,
+                    ciphersuite,
+                )?;
             }
-            return Ok(());
         }
-        if need
-            .as_ref()
-            .and_then(|need| need.requested_at)
-            .is_some_and(|requested_at| now < requested_at.saturating_add(REQUEST_INTERVAL_SECS))
-        {
-            return Ok(());
-        }
-        let want = wanted
-            .max(PRIVATE_KEY_PACKAGE_STOCK_TARGET as u32)
-            .min(MAX_PRIVATE_KEY_PACKAGE_WANT);
-        let request = PrivateKeyPackageRequest {
-            from: exchange.own_slot,
-            to: *sibling,
-            want,
-        };
-        storage.put_private_key_package_need(&PrivateKeyPackageNeed {
-            issuer_slot_hex: issuer_slot_hex.clone(),
-            need: wanted,
-            requested_at: Some(now),
-        })?;
-        if !self
-            .send_device_group_message(
-                &exchange.group_id,
-                KIND_PRIVATE_KEY_PACKAGE_REQUEST,
-                request.encode(),
-            )
-            .await?
-        {
-            match need {
-                Some(need) => storage.put_private_key_package_need(&need)?,
-                None => storage.delete_private_key_package_need(&issuer_slot_hex)?,
+        let mut suites: BTreeSet<u16> = self
+            .private_stock_ciphersuites_for_sibling(exchange, sibling)
+            .into_iter()
+            .collect();
+        suites.extend(
+            compatible_suites
+                .iter()
+                .copied()
+                .filter(|ciphersuite| supported.contains(ciphersuite)),
+        );
+        suites.extend(stored_needs.keys().copied());
+        let received = storage.received_private_key_packages()?;
+        for ciphersuite in suites {
+            let usable = received
+                .iter()
+                .filter(|record| {
+                    record.issuer_slot_hex == issuer_slot_hex
+                        && record.usable_at(now)
+                        && private_key_package_ciphersuite_id(&record.key_package)
+                            == Some(ciphersuite)
+                })
+                .count();
+            let need = stored_needs.get(&ciphersuite);
+            let wanted = need.map_or(1, |need| need.need);
+            if usable >= wanted as usize && !compatible_suites.contains(&ciphersuite) {
+                if need.is_some() {
+                    storage.delete_private_key_package_need_for_ciphersuite(
+                        &issuer_slot_hex,
+                        ciphersuite,
+                    )?;
+                }
+                continue;
+            }
+            if need
+                .and_then(|need| need.requested_at)
+                .is_some_and(|requested_at| {
+                    now < requested_at.saturating_add(REQUEST_INTERVAL_SECS)
+                })
+            {
+                continue;
+            }
+            let want = wanted
+                .max(PRIVATE_KEY_PACKAGE_STOCK_TARGET as u32)
+                .min(MAX_PRIVATE_KEY_PACKAGE_WANT);
+            let request = PrivateKeyPackageRequest {
+                from: exchange.own_slot,
+                to: *sibling,
+                want,
+                ciphersuite,
+            };
+            storage.put_private_key_package_need_for_ciphersuite(
+                &issuer_slot_hex,
+                ciphersuite,
+                wanted,
+                Some(now),
+            )?;
+            if !self
+                .send_device_group_message(
+                    &exchange.group_id,
+                    KIND_PRIVATE_KEY_PACKAGE_REQUEST,
+                    request.encode(),
+                )
+                .await?
+            {
+                match need {
+                    Some(old) => storage.put_private_key_package_need_for_ciphersuite(
+                        &issuer_slot_hex,
+                        ciphersuite,
+                        old.need,
+                        old.requested_at,
+                    )?,
+                    None => storage.delete_private_key_package_need_for_ciphersuite(
+                        &issuer_slot_hex,
+                        ciphersuite,
+                    )?,
+                }
             }
         }
         Ok(())
     }
 
-    /// Whether a chat that gap filling left waiting on `sibling` can use none
-    /// of the KeyPackages this device holds from it, while the sibling's leaf
-    /// in the device group advertises everything that chat requires
-    /// (mdk#2883). Held stock then does not meet the need: a request makes
-    /// the sibling issue fresh KeyPackages, and its client builds them with
-    /// at least what its leaf advertises. A sibling that cannot serve the
-    /// chat is not asked on its behalf, nor is one gap filling would not add
-    /// now. A chat whose reads fail counts as not waiting, so the others and
-    /// ordinary stock requests go on; gap filling reports that chat.
-    fn compatible_stock_wanted(
+    /// The ciphersuites of any chats that gap filling left waiting on `sibling`
+    /// that can use none of the KeyPackages this device holds from it, while
+    /// the sibling's leaf in the device group advertises everything that chat
+    /// requires (mdk#2883). Held stock then does not meet the need: a request
+    /// makes the sibling issue fresh KeyPackages in that ciphersuite, and its
+    /// client builds them with at least what its leaf advertises. A sibling
+    /// that cannot serve the chat is not asked on its behalf, nor is one gap
+    /// filling would not add now. A chat whose reads fail counts as not
+    /// waiting, so the others and ordinary stock requests go on; gap filling
+    /// reports that chat.
+    fn compatible_stock_wanted_ciphersuites(
         &mut self,
         exchange: &Exchange,
         sibling: &DeviceSlotId,
         now: u64,
-    ) -> bool {
+    ) -> BTreeSet<u16> {
         let mut first_error = None;
         let chats = self
             .chats_waiting_for_private_stock(exchange, sibling)
@@ -793,9 +891,19 @@ impl AppClient {
                 Vec::new()
             });
         let mut selection = PrivateKeyPackageSelection::default();
+        let mut wanted = BTreeSet::new();
         for chat in chats {
             match self.chat_stock_support(&chat, exchange, sibling, now, &mut selection) {
-                Ok(ChatStockSupport::Advertised) => return true,
+                Ok(ChatStockSupport::Advertised) => {
+                    match self.runtime.group_ciphersuite_id(&chat) {
+                        Ok(ciphersuite) => {
+                            wanted.insert(ciphersuite);
+                        }
+                        Err(error) => {
+                            first_error.get_or_insert(error.into());
+                        }
+                    }
+                }
                 Ok(_) => {}
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -805,12 +913,12 @@ impl AppClient {
         if let Some(error) = first_error {
             tracing::warn!(
                 target: TRACE_TARGET,
-                method = "compatible_stock_wanted",
+                method = "compatible_stock_wanted_ciphersuites",
                 error_kind = error.privacy_safe_kind(),
                 "could not read whether a waiting chat needs compatible private KeyPackages"
             );
         }
-        false
+        wanted
     }
 
     pub(super) fn chat_stock_support(
@@ -859,6 +967,7 @@ impl AppClient {
             let account = self.app.account_home().account(&self.state.label)?;
             let account = MemberId::new(hex::decode(account.account_id_hex)?);
             let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
+            let supported_ciphersuites = self.runtime.supported_ciphersuite_ids();
             let records = self
                 .app
                 .account_storage(&self.state.label)?
@@ -884,6 +993,9 @@ impl AppClient {
                 ) else {
                     continue;
                 };
+                if !supported_ciphersuites.contains(&metadata.ciphersuite) {
+                    continue;
+                }
                 let class = stock
                     .classes
                     .iter()
@@ -1368,26 +1480,36 @@ impl AppClient {
             })
     }
 
-    /// Need `want` usable KeyPackages from `issuer`, a burst for adding it to
-    /// many chats (3.5). A larger need than before is asked for at the next
-    /// upkeep, not an hour after the last request.
-    pub(crate) fn want_private_key_packages(
+    /// Need `want` usable KeyPackages of `ciphersuite` from `issuer`, a burst
+    /// for adding it to many chats (3.5). A larger need than before is asked
+    /// for at the next upkeep, not an hour after the last request.
+    pub(crate) fn want_private_key_packages_for_ciphersuite(
         &mut self,
         issuer: &DeviceSlotId,
+        ciphersuite: u16,
         want: u32,
     ) -> Result<(), AppError> {
+        if !self
+            .runtime
+            .supported_ciphersuite_ids()
+            .contains(&ciphersuite)
+        {
+            return Ok(());
+        }
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let issuer_slot_hex = hex::encode(issuer);
         let want = want.clamp(1, MAX_PRIVATE_KEY_PACKAGE_WANT);
-        let need = storage.private_key_package_need(&issuer_slot_hex)?;
+        let need =
+            storage.private_key_package_need_for_ciphersuite(&issuer_slot_hex, ciphersuite)?;
         if need.as_ref().is_some_and(|need| need.need >= want) {
             return Ok(());
         }
-        storage.put_private_key_package_need(&PrivateKeyPackageNeed {
-            issuer_slot_hex,
-            need: want,
-            requested_at: None,
-        })?;
+        storage.put_private_key_package_need_for_ciphersuite(
+            &issuer_slot_hex,
+            ciphersuite,
+            want,
+            None,
+        )?;
         Ok(())
     }
 

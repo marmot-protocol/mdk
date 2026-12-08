@@ -58,7 +58,8 @@ use crate::history_bundle::{ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, seal_his
 use crate::history_delivery::{
     DeliveredBundle, HistoryDelivery, INLINE_BUNDLE_MAX_PLAINTEXT, KIND_HISTORY_DELIVERY,
     MAX_BLOSSOM_BUNDLES, MAX_HISTORY_DELIVERY_CONTENT_BYTES, MAX_INLINE_BUNDLES,
-    blossom_server_for_endpoint, delivery_context, opened_key_and_hash, sealed_plaintext,
+    blossom_server_for_endpoint, delivery_context, inline_bundle_max_plaintext_for_ciphersuite,
+    inline_bundle_max_plaintext_for_sealed_len, opened_key_and_hash, sealed_plaintext,
 };
 use crate::media::{BlossomHttpTransport, fetch_history_blob, upload_history_blob};
 use crate::{AppError, unix_now_seconds};
@@ -98,6 +99,12 @@ fn parked_fetch_attempts(parked: &ParkedHistoryDelivery) -> u64 {
 fn blossom_retry_at(now: u64, attempts: u64) -> u64 {
     let wait = (BLOSSOM_RETRY_SECS << attempts.min(6)).min(MAX_BLOSSOM_RETRY_SECS);
     now.saturating_add(wait)
+}
+
+enum InlineBuildOutcome {
+    Ready(Vec<MarmotAppEvent>),
+    Oversized { sealed_len: usize },
+    UseBlossom,
 }
 
 /// A history to send through Blossom, prepared on the account worker by
@@ -464,32 +471,75 @@ impl AppClient {
         owed: &OwedHistoryDelivery,
     ) -> Result<Option<Vec<MarmotAppEvent>>, AppError> {
         let (receiver, chat) = self.history_destination(exchange, owed)?;
+        let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
+        let initial_max = inline_bundle_max_plaintext_for_ciphersuite(device_group_ciphersuite)
+            .min(INLINE_BUNDLE_MAX_PLAINTEXT);
+        match self.build_inline_delivery_events(
+            exchange,
+            device_group_ciphersuite,
+            &receiver,
+            &chat,
+            initial_max,
+        )? {
+            InlineBuildOutcome::Ready(events) => Ok(Some(events)),
+            InlineBuildOutcome::UseBlossom => Ok(None),
+            InlineBuildOutcome::Oversized { sealed_len } => {
+                let tightened =
+                    inline_bundle_max_plaintext_for_sealed_len(sealed_len, chat.as_slice().len())
+                        .min(INLINE_BUNDLE_MAX_PLAINTEXT);
+                if tightened == 0 || tightened >= initial_max {
+                    return Ok(None);
+                }
+                match self.build_inline_delivery_events(
+                    exchange,
+                    device_group_ciphersuite,
+                    &receiver,
+                    &chat,
+                    tightened,
+                )? {
+                    InlineBuildOutcome::Ready(events) => Ok(Some(events)),
+                    InlineBuildOutcome::Oversized { .. } | InlineBuildOutcome::UseBlossom => {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_inline_delivery_events(
+        &self,
+        exchange: &Exchange,
+        device_group_ciphersuite: u16,
+        receiver: &DeviceSlotId,
+        chat: &GroupId,
+        max_plaintext: usize,
+    ) -> Result<InlineBuildOutcome, AppError> {
         let mut bundles = Vec::new();
         let mut after = None;
-        while let Some(exported) =
-            self.export_chat_history(&chat, after.as_ref(), INLINE_BUNDLE_MAX_PLAINTEXT)?
-        {
+        while let Some(exported) = self.export_chat_history(chat, after.as_ref(), max_plaintext)? {
             if bundles.len() == MAX_INLINE_BUNDLES || exported.left_out_oversized {
-                return Ok(None);
+                return Ok(InlineBuildOutcome::UseBlossom);
             }
             after = Some(exported.bundle.to.clone());
             bundles.push(exported.bundle);
         }
-        bundles
-            .iter()
-            .map(|bundle| {
-                let sealed_bundle = seal_history_bundle(bundle)?;
-                self.history_delivery_event(
-                    exchange,
-                    &receiver,
-                    &chat,
-                    &sealed_bundle.key,
-                    &sealed_bundle.ciphertext_sha256,
-                    DeliveredBundle::Inline(sealed_bundle.ciphertext),
-                )
-            })
-            .collect::<Result<_, _>>()
-            .map(Some)
+        let mut events = Vec::with_capacity(bundles.len());
+        for bundle in &bundles {
+            let sealed_bundle = seal_history_bundle(bundle)?;
+            match self.try_history_delivery_event(
+                exchange,
+                device_group_ciphersuite,
+                receiver,
+                chat,
+                &sealed_bundle.key,
+                &sealed_bundle.ciphertext_sha256,
+                DeliveredBundle::Inline(sealed_bundle.ciphertext),
+            )? {
+                Ok(event) => events.push(event),
+                Err(sealed_len) => return Ok(InlineBuildOutcome::Oversized { sealed_len }),
+            }
+        }
+        Ok(InlineBuildOutcome::Ready(events))
     }
 
     /// The delivery of one bundle to `receiver`, its key and hash sealed to
@@ -503,6 +553,32 @@ impl AppClient {
         ciphertext_sha256: &[u8; 32],
         bundle: DeliveredBundle,
     ) -> Result<MarmotAppEvent, AppError> {
+        let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
+        match self.try_history_delivery_event(
+            exchange,
+            device_group_ciphersuite,
+            receiver,
+            chat,
+            key,
+            ciphertext_sha256,
+            bundle,
+        )? {
+            Ok(event) => Ok(event),
+            Err(_) => Err(AppError::DeviceGroupRefused("history_delivery_too_large")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_history_delivery_event(
+        &self,
+        exchange: &Exchange,
+        device_group_ciphersuite: u16,
+        receiver: &DeviceSlotId,
+        chat: &GroupId,
+        key: &[u8; 32],
+        ciphertext_sha256: &[u8; 32],
+        bundle: DeliveredBundle,
+    ) -> Result<Result<MarmotAppEvent, usize>, AppError> {
         let refused = AppError::DeviceGroupRefused;
         let history_key = exchange.roster.devices[receiver]
             .history_key
@@ -510,12 +586,14 @@ impl AppClient {
             .ok_or(refused("history_delivery_key"))?;
         let sealed = self
             .runtime
-            .seal_history(
+            .seal_history_for_ciphersuite(
                 history_key,
                 &delivery_context(&exchange.own_slot, receiver, chat.as_slice()),
                 &sealed_plaintext(key, ciphertext_sha256),
-            )
+                device_group_ciphersuite,
+            )?
             .ok_or(refused("history_delivery_key"))?;
+        let sealed_len = sealed.len();
         let content = HistoryDelivery {
             from: exchange.own_slot,
             to: *receiver,
@@ -525,9 +603,9 @@ impl AppClient {
         }
         .encode();
         if content.len() > MAX_HISTORY_DELIVERY_CONTENT_BYTES {
-            return Err(refused("history_delivery_too_large"));
+            return Ok(Err(sealed_len));
         }
-        self.device_group_event(KIND_HISTORY_DELIVERY, content)
+        Ok(Ok(self.device_group_event(KIND_HISTORY_DELIVERY, content)?))
     }
 
     /// The Blossom servers this device uploads `chat`'s history to: the
@@ -958,6 +1036,7 @@ impl AppClient {
         self.ensure_sent_by(group_id, &exchange.roster, sender, &delivery.from)?;
         // Opened now, so one that never opens is refused rather than parked.
         let (key, hash) = self.open_history_delivery(
+            &exchange,
             &delivery.from,
             &exchange.own_slot,
             &delivery.chat,
@@ -1063,7 +1142,7 @@ impl AppClient {
         let chat = hex::decode(&parked.group_id_hex)
             .map_err(|_| AppError::DeviceGroupRefused("history_delivery_chat"))?;
         let (key, hash) =
-            self.open_history_delivery(&from, &exchange.own_slot, &chat, &parked.sealed)?;
+            self.open_history_delivery(exchange, &from, &exchange.own_slot, &chat, &parked.sealed)?;
         Ok((GroupId::new(chat), from, key, hash))
     }
 
@@ -1071,14 +1150,18 @@ impl AppClient {
     /// history key.
     fn open_history_delivery(
         &self,
+        exchange: &Exchange,
         from: &DeviceSlotId,
         to: &DeviceSlotId,
         chat: &[u8],
         sealed: &[u8],
     ) -> Result<(Zeroizing<[u8; 32]>, [u8; 32]), AppError> {
-        let opened = self
-            .runtime
-            .open_history(&delivery_context(from, to, chat), sealed)?;
+        let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
+        let opened = self.runtime.open_history_for_ciphersuite(
+            &delivery_context(from, to, chat),
+            sealed,
+            device_group_ciphersuite,
+        )?;
         opened
             .as_deref()
             .and_then(opened_key_and_hash)

@@ -1697,11 +1697,13 @@ mod pq {
     }
 
     #[test]
-    fn private_key_package_request_for_second_suite_at_cap_does_not_reissue_wrong_suite() {
+    fn private_key_package_cap_is_per_ciphersuite_and_never_reissues_wrong_suite() {
         use cgka_engine::private_key_packages::{
             MAX_PRIVATE_KEY_PACKAGE_WANT, MAX_RETAINED_PRIVATE_KEY_PACKAGES,
-            private_key_package_stock,
+            private_key_package_stock_for_ciphersuite,
         };
+        use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        use cgka_traits::storage::{IssuedPrivateKeyPackage, PrivateKeyPackageStorage as _};
         use std::collections::HashSet;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1710,8 +1712,9 @@ mod pq {
         let slot: DeviceSlotId = [0x42; 32];
         let now = SystemWallClock.now().0;
 
-        // Case 1: Sibling already holds MAX_RETAINED_PRIVATE_KEY_PACKAGES (300) classical packages.
-        // A PQ request must return 0 without uncounting or requeuing classical packages.
+        // Case 1: Sibling holds 300 classical packages at the 0x0001 cap.
+        // A PQ request still issues fresh PQ stock (per-(sibling, ciphersuite) cap
+        // per marmot#544) and never uncounts or requeues existing classical stock.
         let db1 = dir.path().join("cap-classical-only.sqlite");
         let (mut issuer1, _, _) = open_multi_suite_on_path(&db1, b"cap-issuer-1", &all_suites);
         for batch in 0..(MAX_RETAINED_PRIVATE_KEY_PACKAGES / want) {
@@ -1736,83 +1739,83 @@ mod pq {
         issuer1
             .set_private_key_package_hand_offs_queued(&classical_refs, true)
             .unwrap();
-        let stock_before =
-            private_key_package_stock(&issuer1.issued_private_key_packages().unwrap(), &slot, now);
+        let stock_before = private_key_package_stock_for_ciphersuite(
+            &issuer1.issued_private_key_packages().unwrap(),
+            &slot,
+            DEFAULT_CIPHERSUITE_ID,
+            now,
+        );
         assert_eq!(stock_before, want);
 
-        let pq_req_at_cap = MessageId::new(vec![0xaa; 32]);
+        let pq_req = MessageId::new(vec![0xaa; 32]);
         let pq_answered = issuer1
             .issue_private_key_packages_for_ciphersuite(
                 &slot,
-                want,
-                Some(&pq_req_at_cap),
+                10,
+                Some(&pq_req),
                 now + 10,
                 PQ_SUITE,
             )
             .unwrap();
         assert_eq!(
-            pq_answered, 0,
-            "PQ request at 300-package classical cap must return 0 rather than classical packages"
+            pq_answered, 10,
+            "full classical cap must not starve PQ private KeyPackage issuance"
         );
         let after_case1 = issuer1.issued_private_key_packages().unwrap();
-        assert_eq!(after_case1.len(), MAX_RETAINED_PRIVATE_KEY_PACKAGES);
+        assert_eq!(after_case1.len(), MAX_RETAINED_PRIVATE_KEY_PACKAGES + 10);
         assert_eq!(
-            private_key_package_stock(&after_case1, &slot, now),
+            private_key_package_stock_for_ciphersuite(
+                &after_case1,
+                &slot,
+                DEFAULT_CIPHERSUITE_ID,
+                now
+            ),
             want,
             "PQ request must not uncount existing classical stock"
         );
+        assert_eq!(
+            private_key_package_stock_for_ciphersuite(
+                &after_case1,
+                &slot,
+                u16::from(PQ_SUITE),
+                now
+            ),
+            10
+        );
         for record in &after_case1 {
-            assert!(
-                record.hand_off_queued,
-                "PQ request must not requeue classical hand-offs"
-            );
-            assert_ne!(
-                record.request_id.as_ref(),
-                Some(&pq_req_at_cap),
-                "no classical package may carry the PQ request_id"
-            );
+            if classical_refs.contains(&record.key_package_ref) {
+                assert!(
+                    record.hand_off_queued,
+                    "PQ request must not requeue classical hand-offs"
+                );
+                assert_ne!(
+                    record.request_id.as_ref(),
+                    Some(&pq_req),
+                    "no classical package may carry the PQ request_id"
+                );
+            } else {
+                assert!(!record.hand_off_queued);
+                assert_eq!(record.request_id.as_ref(), Some(&pq_req));
+            }
         }
 
-        // Case 2: Sibling holds 295 classical + 5 PQ = 300 at cap.
-        // A PQ request asking for 10 returns only the 5 matching PQ packages and leaves the
-        // 295 classical packages untouched.
-        let db2 = dir.path().join("cap-mixed.sqlite");
-        let (mut issuer2, _, _) = open_multi_suite_on_path(&db2, b"cap-issuer-2", &all_suites);
+        // Case 2: Sibling holds 5 classical + 300 PQ packages (at PQ cap).
+        // A PQ request for 10 reissues only the 10 newest PQ packages and leaves
+        // classical stock untouched.
+        let db2 = dir.path().join("cap-pq-full.sqlite");
+        let (mut issuer2, storage2, _) =
+            open_multi_suite_on_path(&db2, b"cap-issuer-2", &all_suites);
         assert_eq!(
             issuer2
                 .issue_private_key_packages_for_ciphersuite(
                     &slot,
-                    want,
+                    5,
                     None,
                     now,
-                    DEFAULT_CIPHERSUITE
+                    DEFAULT_CIPHERSUITE,
                 )
                 .unwrap(),
-            want
-        );
-        assert_eq!(
-            issuer2
-                .issue_private_key_packages_for_ciphersuite(
-                    &slot,
-                    want,
-                    None,
-                    now + 1,
-                    DEFAULT_CIPHERSUITE
-                )
-                .unwrap(),
-            want
-        );
-        assert_eq!(
-            issuer2
-                .issue_private_key_packages_for_ciphersuite(
-                    &slot,
-                    want - 5,
-                    None,
-                    now + 2,
-                    DEFAULT_CIPHERSUITE
-                )
-                .unwrap(),
-            want - 5
+            5
         );
         let classical_set: HashSet<Vec<u8>> = issuer2
             .issued_private_key_packages()
@@ -1820,45 +1823,74 @@ mod pq {
             .into_iter()
             .map(|r| r.key_package_ref)
             .collect();
-        assert_eq!(classical_set.len(), MAX_RETAINED_PRIVATE_KEY_PACKAGES - 5);
+        assert_eq!(classical_set.len(), 5);
 
         assert_eq!(
             issuer2
-                .issue_private_key_packages_for_ciphersuite(&slot, 5, None, now + 3, PQ_SUITE)
+                .issue_private_key_packages_for_ciphersuite(&slot, 10, None, now + 5, PQ_SUITE)
                 .unwrap(),
-            5
+            10
         );
+        let newest_pq_records: Vec<_> = issuer2
+            .issued_private_key_packages()
+            .unwrap()
+            .into_iter()
+            .filter(|r| !classical_set.contains(&r.key_package_ref))
+            .collect();
+        let newest_pq_refs: HashSet<Vec<u8>> = newest_pq_records
+            .iter()
+            .map(|r| r.key_package_ref.clone())
+            .collect();
+        let pq_template = newest_pq_records[0].clone();
+        for idx in 0..(MAX_RETAINED_PRIVATE_KEY_PACKAGES - 10) {
+            let mut fake_ref = vec![0u8; 48];
+            fake_ref[..4].copy_from_slice(&u32::try_from(idx + 1).unwrap().to_be_bytes());
+            storage2
+                .put_issued_private_key_package(&IssuedPrivateKeyPackage {
+                    key_package_ref: fake_ref,
+                    issued_at: now + 1,
+                    hand_off_queued: true,
+                    counted: true,
+                    request_id: None,
+                    ..pq_template.clone()
+                })
+                .unwrap();
+        }
         let every: Vec<Vec<u8>> = issuer2
             .issued_private_key_packages()
             .unwrap()
             .into_iter()
             .map(|r| r.key_package_ref)
             .collect();
-        assert_eq!(every.len(), MAX_RETAINED_PRIVATE_KEY_PACKAGES);
+        assert_eq!(every.len(), 5 + MAX_RETAINED_PRIVATE_KEY_PACKAGES);
         issuer2
             .set_private_key_package_hand_offs_queued(&every, true)
             .unwrap();
 
-        let pq_req_mixed = MessageId::new(vec![0xbb; 32]);
-        let mixed_answered = issuer2
+        let pq_req_at_cap = MessageId::new(vec![0xbb; 32]);
+        let answered = issuer2
             .issue_private_key_packages_for_ciphersuite(
                 &slot,
                 10,
-                Some(&pq_req_mixed),
+                Some(&pq_req_at_cap),
                 now + 10,
                 PQ_SUITE,
             )
             .unwrap();
-        assert_eq!(mixed_answered, 5);
+        assert_eq!(answered, 10);
         for record in issuer2.issued_private_key_packages().unwrap() {
             if classical_set.contains(&record.key_package_ref) {
                 assert!(record.counted);
                 assert!(record.hand_off_queued);
                 assert_eq!(record.request_id, None);
-            } else {
+            } else if newest_pq_refs.contains(&record.key_package_ref) {
                 assert!(record.counted);
                 assert!(!record.hand_off_queued);
-                assert_eq!(record.request_id.as_ref(), Some(&pq_req_mixed));
+                assert_eq!(record.request_id.as_ref(), Some(&pq_req_at_cap));
+            } else {
+                assert!(!record.counted);
+                assert!(record.hand_off_queued);
+                assert_eq!(record.request_id, None);
             }
         }
     }
@@ -2530,6 +2562,26 @@ mod pq {
                 )
                 .unwrap()
         );
+
+        let pq_chat_reqs = primary
+            .create_key_package_requirements_for_ciphersuite(
+                &CreateGroupRequest {
+                    name: "PQ Chat".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .unwrap();
+        assert!(
+            primary
+                .sibling_leaf_supports(&device_gid, &roster, &sibling_slot, &pq_chat_reqs)
+                .unwrap(),
+            "0x0001 device-group leaf advertising 0x0020 must support 0x0020 chat requirements"
+        );
     }
 
     #[test]
@@ -3078,5 +3130,129 @@ mod pq {
 
             let _ = phone_storage;
         }
+
+        // In the 0x0020 device group, `sibling_leaf_advertised_ciphersuites` and
+        // cross-suite `sibling_leaf_supports` work using ML-DSA-44 tag verification.
+        let advertised = phone
+            .sibling_leaf_advertised_ciphersuites(&device_gid, &roster, &laptop_slot)
+            .unwrap();
+        assert_eq!(
+            advertised,
+            vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(PQ_SUITE)]
+        );
+        for target_suite in [DEFAULT_CIPHERSUITE, PQ_SUITE] {
+            let reqs = phone
+                .create_key_package_requirements_for_ciphersuite(
+                    &CreateGroupRequest {
+                        name: "Cross-suite".into(),
+                        description: String::new(),
+                        members: vec![],
+                        required_features: vec![],
+                        app_components: vec![],
+                        initial_admins: vec![],
+                    },
+                    target_suite,
+                )
+                .unwrap();
+            assert!(
+                phone
+                    .sibling_leaf_supports(&device_gid, &roster, &laptop_slot, &reqs)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn engine_history_keys_isolate_classical_and_pq_suites_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("history-suites.sqlite");
+        let (sender, _, _) = open_multi_suite_on_path(
+            &dir.path().join("sender.sqlite"),
+            b"sender",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+        );
+
+        let (classical_pub, pq_pub) = {
+            let (receiver, _, _) =
+                open_multi_suite_on_path(&db, b"alice-history", &[DEFAULT_CIPHERSUITE, PQ_SUITE]);
+            let classical_pub = receiver
+                .history_public_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                .unwrap();
+            let pq_pub = receiver
+                .history_public_key_for_ciphersuite(PQ_SUITE)
+                .unwrap();
+            assert_eq!(classical_pub.len(), 32);
+            assert_eq!(pq_pub.len(), 1_216);
+            assert_eq!(
+                receiver
+                    .history_public_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                    .unwrap(),
+                classical_pub
+            );
+            assert_eq!(
+                receiver
+                    .history_public_key_for_ciphersuite(PQ_SUITE)
+                    .unwrap(),
+                pq_pub
+            );
+            (classical_pub, pq_pub)
+        };
+
+        let ctx = b"marmot history delivery v1";
+        let payload = [0x5a; 64];
+        let sealed_classical = sender
+            .seal_history_for_ciphersuite(&classical_pub, ctx, &payload, DEFAULT_CIPHERSUITE)
+            .unwrap()
+            .unwrap();
+        let sealed_pq = sender
+            .seal_history_for_ciphersuite(&pq_pub, ctx, &payload, PQ_SUITE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sealed_classical.len(), 115);
+        assert_eq!(sealed_pq.len(), 1_204);
+
+        let (reopened, _, _) =
+            open_multi_suite_on_path(&db, b"alice-history", &[DEFAULT_CIPHERSUITE, PQ_SUITE]);
+        assert_eq!(
+            reopened
+                .history_public_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                .unwrap(),
+            classical_pub
+        );
+        assert_eq!(
+            reopened
+                .history_public_key_for_ciphersuite(PQ_SUITE)
+                .unwrap(),
+            pq_pub
+        );
+        assert_eq!(
+            reopened
+                .open_history_for_ciphersuite(ctx, &sealed_classical, DEFAULT_CIPHERSUITE)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            &payload
+        );
+        assert_eq!(
+            reopened
+                .open_history_for_ciphersuite(ctx, &sealed_pq, PQ_SUITE)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            &payload
+        );
+        // Cross-suite open fails closed with None.
+        assert_eq!(
+            reopened
+                .open_history_for_ciphersuite(ctx, &sealed_pq, DEFAULT_CIPHERSUITE)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reopened
+                .open_history_for_ciphersuite(ctx, &sealed_classical, PQ_SUITE)
+                .unwrap(),
+            None
+        );
     }
 }

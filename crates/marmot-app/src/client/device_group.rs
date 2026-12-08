@@ -376,9 +376,10 @@ impl AppClient {
                 },
                 announced_key_package: own_lifecycle.current_key_package_ref,
                 tag_signature_key: Some(own_tag_signature_key),
-                history_key: (target_ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID)
-                    .then(|| self.runtime.history_public_key().ok())
-                    .flatten(),
+                history_key: self
+                    .runtime
+                    .history_public_key_for_ciphersuite(target_ciphersuite)
+                    .ok(),
                 ..DeviceEntryV1::default()
             },
         );

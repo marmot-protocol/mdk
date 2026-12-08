@@ -34,9 +34,11 @@ pub use cgka_engine::key_package::{
 };
 pub use cgka_engine::private_key_packages::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
-    MAX_HAND_OFF_KEY_PACKAGES, MAX_PRIVATE_KEY_PACKAGE_WANT, PRIVATE_KEY_PACKAGE_STOCK_LOW,
-    PRIVATE_KEY_PACKAGE_STOCK_TARGET, PrivateKeyPackageHandOff, PrivateKeyPackageRequest,
-    SiblingWelcome, private_key_package_stock, validate_received_private_key_package,
+    MAX_HAND_OFF_KEY_PACKAGES, MAX_HAND_OFF_RAW_BYTES, MAX_PRIVATE_KEY_PACKAGE_WANT,
+    PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET, PrivateKeyPackageHandOff,
+    PrivateKeyPackageRequest, SiblingWelcome, hand_off_encoded_len, partition_hand_off_batches,
+    private_key_package_ciphersuite_id, private_key_package_stock,
+    private_key_package_stock_for_ciphersuite, validate_received_private_key_package,
 };
 
 /// Validate a private KeyPackage handed over inside a device group under that
@@ -1044,6 +1046,21 @@ impl AccountDeviceSession {
             .issue_private_key_packages(recipient, count, request, now)?)
     }
 
+    /// See [`cgka_engine::Engine::issue_private_key_packages_for_ciphersuite`].
+    pub fn issue_private_key_packages_for_ciphersuite(
+        &mut self,
+        recipient: &cgka_traits::app_components::DeviceSlotId,
+        count: usize,
+        request: Option<&MessageId>,
+        now: u64,
+        ciphersuite: u16,
+    ) -> SessionResult<usize> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        Ok(self
+            .engine
+            .issue_private_key_packages_for_ciphersuite(recipient, count, request, now, suite)?)
+    }
+
     pub fn issued_private_key_packages(
         &self,
     ) -> SessionResult<Vec<cgka_traits::storage::IssuedPrivateKeyPackage>> {
@@ -1832,6 +1849,17 @@ impl AccountDeviceSession {
         request: &CreateGroupRequest,
     ) -> Result<cgka_engine::key_package::KeyPackageRequirements, EngineError> {
         self.engine.create_key_package_requirements(request)
+    }
+
+    /// See [`cgka_engine::Engine::create_key_package_requirements_for_ciphersuite`].
+    pub fn create_key_package_requirements_for_ciphersuite(
+        &self,
+        request: &CreateGroupRequest,
+        ciphersuite: u16,
+    ) -> Result<cgka_engine::key_package::KeyPackageRequirements, EngineError> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        self.engine
+            .create_key_package_requirements_for_ciphersuite(request, suite)
     }
 
     pub fn constructable_capabilities(
@@ -3172,6 +3200,12 @@ impl AccountDeviceSession {
         Ok(self.engine.history_public_key()?)
     }
 
+    /// See [`cgka_engine::engine::Engine::history_public_key_for_ciphersuite`].
+    pub fn history_public_key_for_ciphersuite(&self, ciphersuite: u16) -> SessionResult<Vec<u8>> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        Ok(self.engine.history_public_key_for_ciphersuite(suite)?)
+    }
+
     /// See [`cgka_engine::engine::Engine::seal_history`].
     pub fn seal_history(
         &self,
@@ -3183,6 +3217,23 @@ impl AccountDeviceSession {
             .seal_history(recipient_public_key, context, plaintext)
     }
 
+    /// See [`cgka_engine::engine::Engine::seal_history_for_ciphersuite`].
+    pub fn seal_history_for_ciphersuite(
+        &self,
+        recipient_public_key: &[u8],
+        context: &[u8],
+        plaintext: &[u8],
+        ciphersuite: u16,
+    ) -> SessionResult<Option<Vec<u8>>> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        Ok(self.engine.seal_history_for_ciphersuite(
+            recipient_public_key,
+            context,
+            plaintext,
+            suite,
+        )?)
+    }
+
     /// See [`cgka_engine::engine::Engine::open_history`].
     pub fn open_history(
         &self,
@@ -3190,6 +3241,19 @@ impl AccountDeviceSession {
         sealed: &[u8],
     ) -> SessionResult<Option<SecretBytes>> {
         Ok(self.engine.open_history(context, sealed)?)
+    }
+
+    /// See [`cgka_engine::engine::Engine::open_history_for_ciphersuite`].
+    pub fn open_history_for_ciphersuite(
+        &self,
+        context: &[u8],
+        sealed: &[u8],
+        ciphersuite: u16,
+    ) -> SessionResult<Option<SecretBytes>> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        Ok(self
+            .engine
+            .open_history_for_ciphersuite(context, sealed, suite)?)
     }
 
     /// See [`cgka_engine::engine::Engine::recovery_public_key`].

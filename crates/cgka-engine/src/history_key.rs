@@ -529,4 +529,67 @@ mod tests {
             })
         ));
     }
+
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    #[test]
+    fn mlkem768_x25519_history_key_round_trips_and_matches_spec_sizes() {
+        let crypto = RustCrypto::default();
+        let pq_suite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+        let pair = generate_history_key_pair(&crypto, pq_suite).unwrap();
+        assert_eq!(pair.public.len(), 1_216);
+
+        // 64-byte delivery plaintext (`key || ciphertext_sha256`):
+        // 2-byte varint + 1,120-byte kem_output + 2-byte varint + 80-byte AEAD ciphertext = 1,204 B.
+        let sealed = seal_history(&crypto, pq_suite, &pair.public, CONTEXT, &[0xa5; 64]).unwrap();
+        assert_eq!(sealed.len(), 1_204);
+        assert_eq!(sealed.len().div_ceil(3) * 4, 1_608);
+
+        assert_eq!(
+            open_history(&crypto, pq_suite, &pair.private, CONTEXT, &sealed),
+            Some(SecretBytes::new(vec![0xa5; 64]))
+        );
+        assert_eq!(
+            open_history(&crypto, pq_suite, &pair.private, b"wrong context", &sealed),
+            None
+        );
+
+        let other = generate_history_key_pair(&crypto, pq_suite).unwrap();
+        assert_eq!(
+            open_history(&crypto, pq_suite, &other.private, CONTEXT, &sealed),
+            None
+        );
+
+        let mut trailing = sealed.clone();
+        trailing.push(0);
+        assert_eq!(
+            open_history(&crypto, pq_suite, &pair.private, CONTEXT, &trailing),
+            None
+        );
+        let mut tampered = sealed.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            open_history(&crypto, pq_suite, &pair.private, CONTEXT, &tampered),
+            None
+        );
+        assert_eq!(
+            open_history(&crypto, pq_suite, &pair.private, CONTEXT, &sealed[..100]),
+            None
+        );
+
+        let classical = generate_history_key_pair(&crypto, DEFAULT_CIPHERSUITE).unwrap();
+        assert_eq!(
+            seal_history(&crypto, pq_suite, &classical.public, CONTEXT, &[0; 64]),
+            None
+        );
+        assert_eq!(
+            seal_history(
+                &crypto,
+                DEFAULT_CIPHERSUITE,
+                &pair.public,
+                CONTEXT,
+                &[0; 64]
+            ),
+            None
+        );
+    }
 }

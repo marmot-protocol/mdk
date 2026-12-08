@@ -54,14 +54,21 @@ pub const PRIVATE_KEY_PACKAGE_STOCK_LOW: usize = 5;
 pub const MAX_PRIVATE_KEY_PACKAGE_WANT: u32 = 100;
 /// The most private KeyPackages one hand-off carries.
 pub const MAX_HAND_OFF_KEY_PACKAGES: usize = 20;
-/// Unexpired records an issuer keeps per sibling, three full requests' worth.
-/// Issuing stops there until some are used or expire, so repeated requests
-/// cannot grow storage, and no key goes before its `not_after`. A request
-/// that finds the cap reached is answered with KeyPackages the sibling was
-/// already given, handed over again (mdk#2628 D42).
+/// Maximum raw byte length of a single `PrivateKeyPackageHandOffV1` payload
+/// (`28 KiB`, `marmot#544`). A single KeyPackage exceeding this still goes out
+/// alone as a 1-package hand-off.
+pub const MAX_HAND_OFF_RAW_BYTES: usize = 28 * 1024;
+/// Unexpired records an issuer keeps per `(sibling, ciphersuite)` (`marmot#544`),
+/// three full requests' worth. Issuing stops there until some are used or
+/// expire, so repeated requests cannot grow storage, and no key goes before
+/// its `not_after`. A request that finds the cap reached is answered with
+/// KeyPackages of that ciphersuite the sibling was already given, handed over
+/// again (mdk#2628 D42).
 pub const MAX_RETAINED_PRIVATE_KEY_PACKAGES: usize = 3 * MAX_PRIVATE_KEY_PACKAGE_WANT as usize;
 const HAND_OFF_VERSION: u8 = 1;
-const REQUEST_VERSION: u64 = 1;
+const HAND_OFF_HEADER_BYTES: usize = 1 + 32 + 32;
+const REQUEST_VERSION_V1: u64 = 1;
+const REQUEST_VERSION_V2: u64 = 2;
 const SIBLING_WELCOME_VERSION: u8 = 1;
 /// Adds an inherited invitation generation to version 1.
 const SIBLING_WELCOME_INHERITED_VERSION: u8 = 2;
@@ -72,28 +79,52 @@ const MAX_KEY_PACKAGE_REF_LEN: usize = 64;
 /// The longest relay URL a sibling Welcome carries.
 const MAX_SIBLING_WELCOME_RELAY_LEN: usize = 512;
 
-/// A sibling asks the addressee for `want` new private KeyPackages.
+/// A sibling asks the addressee for `want` new private KeyPackages in
+/// `ciphersuite` (`0x0001` encodes as `v: 1` by default; any other suite
+/// encodes as `v: 2` with `"ciphersuite"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateKeyPackageRequest {
     pub from: DeviceSlotId,
     pub to: DeviceSlotId,
     /// 1 to [`MAX_PRIVATE_KEY_PACKAGE_WANT`].
     pub want: u32,
+    /// Target MLS ciphersuite identifier.
+    pub ciphersuite: u16,
 }
 
 impl PrivateKeyPackageRequest {
-    /// The request's content: canonical JSON
-    /// `{"v":1,"from":"<slot>","to":"<slot>","want":n}`.
-    pub fn encode(&self) -> String {
+    fn encode_v1(&self) -> String {
         format!(
-            r#"{{"v":{REQUEST_VERSION},"from":"{}","to":"{}","want":{}}}"#,
+            r#"{{"v":{REQUEST_VERSION_V1},"from":"{}","to":"{}","want":{}}}"#,
             hex::encode(self.from),
             hex::encode(self.to),
             self.want
         )
     }
 
-    /// Decode a request's content, accepting only the canonical form.
+    /// Canonical v2 JSON:
+    /// `{"v":2,"from":"<slot>","to":"<slot>","want":n,"ciphersuite":"0x<hex>"}`.
+    pub fn encode_v2(&self) -> String {
+        format!(
+            r#"{{"v":{REQUEST_VERSION_V2},"from":"{}","to":"{}","want":{},"ciphersuite":"0x{:04x}"}}"#,
+            hex::encode(self.from),
+            hex::encode(self.to),
+            self.want,
+            self.ciphersuite
+        )
+    }
+
+    /// The request's canonical JSON content: `v: 1` for `0x0001` and `v: 2`
+    /// with `"ciphersuite"` for any other ciphersuite (`marmot#544`).
+    pub fn encode(&self) -> String {
+        if self.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+            self.encode_v1()
+        } else {
+            self.encode_v2()
+        }
+    }
+
+    /// Decode a v1 or v2 request's content, accepting only the canonical form.
     pub fn decode(content: &str) -> Result<Self, EngineError> {
         let invalid = || EngineError::Serialize("invalid private KeyPackage request".into());
         #[derive(serde::Deserialize)]
@@ -103,6 +134,7 @@ impl PrivateKeyPackageRequest {
             from: String,
             to: String,
             want: u32,
+            ciphersuite: Option<String>,
         }
         let wire: Wire = serde_json::from_str(content).map_err(|_| invalid())?;
         let slot = |hex_slot: &str| -> Result<DeviceSlotId, EngineError> {
@@ -111,19 +143,94 @@ impl PrivateKeyPackageRequest {
                 .and_then(|bytes| DeviceSlotId::try_from(bytes).ok())
                 .ok_or_else(invalid)
         };
-        let request = Self {
-            from: slot(&wire.from)?,
-            to: slot(&wire.to)?,
-            want: wire.want,
-        };
-        if wire.v != REQUEST_VERSION
-            || !(1..=MAX_PRIVATE_KEY_PACKAGE_WANT).contains(&request.want)
-            || request.encode() != content
-        {
+        let from = slot(&wire.from)?;
+        let to = slot(&wire.to)?;
+        if !(1..=MAX_PRIVATE_KEY_PACKAGE_WANT).contains(&wire.want) {
             return Err(invalid());
         }
-        Ok(request)
+        match wire.v {
+            REQUEST_VERSION_V1 => {
+                if wire.ciphersuite.is_some() {
+                    return Err(invalid());
+                }
+                let request = Self {
+                    from,
+                    to,
+                    want: wire.want,
+                    ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                };
+                if request.encode_v1() != content {
+                    return Err(invalid());
+                }
+                Ok(request)
+            }
+            REQUEST_VERSION_V2 => {
+                let cs_hex = wire.ciphersuite.as_deref().ok_or_else(invalid)?;
+                let hex_digits = cs_hex.strip_prefix("0x").ok_or_else(invalid)?;
+                if hex_digits.len() != 4 {
+                    return Err(invalid());
+                }
+                let ciphersuite = u16::from_str_radix(hex_digits, 16).map_err(|_| invalid())?;
+                let request = Self {
+                    from,
+                    to,
+                    want: wire.want,
+                    ciphersuite,
+                };
+                if request.encode_v2() != content {
+                    return Err(invalid());
+                }
+                Ok(request)
+            }
+            _ => Err(invalid()),
+        }
     }
+}
+
+/// Byte length of the TLS variable-length vector header for `payload_len`.
+fn tls_vlbytes_prefix_len(payload_len: usize) -> usize {
+    if payload_len < 64 {
+        1
+    } else if payload_len < 16_384 {
+        2
+    } else if payload_len < 1_073_741_824 {
+        4
+    } else {
+        8
+    }
+}
+
+/// Exact raw byte length of a `PrivateKeyPackageHandOffV1` envelope whose
+/// concatenated `key_packages` MLSMessage bytes total `key_packages_payload_len`.
+pub fn hand_off_encoded_len(key_packages_payload_len: usize) -> usize {
+    HAND_OFF_HEADER_BYTES
+        + tls_vlbytes_prefix_len(key_packages_payload_len)
+        + key_packages_payload_len
+}
+
+/// Partition single-ciphersuite hand-off items into batches of
+/// `1..=MAX_HAND_OFF_KEY_PACKAGES` (`1..=20`) items keeping each raw
+/// `PrivateKeyPackageHandOffV1` payload within [`MAX_HAND_OFF_RAW_BYTES`]
+/// (`28 KiB`). A single item exceeding the byte cap still goes out alone as a
+/// 1-item batch.
+pub fn partition_hand_off_batches<T>(items: &[T], byte_len: impl Fn(&T) -> usize) -> Vec<&[T]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < items.len() {
+        let mut end = start;
+        let mut payload_len = 0usize;
+        while end < items.len() && end - start < MAX_HAND_OFF_KEY_PACKAGES {
+            let next_payload_len = payload_len.saturating_add(byte_len(&items[end]));
+            if end > start && hand_off_encoded_len(next_payload_len) > MAX_HAND_OFF_RAW_BYTES {
+                break;
+            }
+            payload_len = next_payload_len;
+            end += 1;
+        }
+        batches.push(&items[start..end]);
+        start = end;
+    }
+    batches
 }
 
 /// An issuer hands private KeyPackages to the addressee.
@@ -511,10 +618,29 @@ pub fn private_key_package_stock(
         .count()
 }
 
-fn issued_record_ciphersuite(
-    record: &IssuedPrivateKeyPackage,
-) -> Option<openmls_traits::types::Ciphersuite> {
-    let mut cursor = record.key_package.as_slice();
+/// How many of `records` matching `ciphersuite` count toward `recipient`'s
+/// stock at `now`: counted, before halfway, and matching `ciphersuite`.
+pub fn private_key_package_stock_for_ciphersuite(
+    records: &[IssuedPrivateKeyPackage],
+    recipient: &DeviceSlotId,
+    ciphersuite: u16,
+    now: u64,
+) -> usize {
+    records
+        .iter()
+        .filter(|record| {
+            &record.recipient_slot == recipient
+                && record.counted
+                && now < private_key_package_halfway(record.not_before, record.not_after)
+                && private_key_package_ciphersuite_id(&record.key_package) == Some(ciphersuite)
+        })
+        .count()
+}
+
+/// Read the MLS ciphersuite identifier from a serialized `mls_key_package`
+/// `MLSMessage`, without requiring the ciphersuite to be supported locally.
+pub fn private_key_package_ciphersuite_id(key_package: &[u8]) -> Option<u16> {
+    let mut cursor = key_package;
     let msg_version = openmls::prelude::ProtocolVersion::tls_deserialize(&mut cursor).ok()?;
     let wire_format = openmls::prelude::WireFormat::tls_deserialize(&mut cursor).ok()?;
     if msg_version != openmls::prelude::ProtocolVersion::Mls10
@@ -526,14 +652,22 @@ fn issued_record_ciphersuite(
     if kp_version != openmls::prelude::ProtocolVersion::Mls10 {
         return None;
     }
-    openmls_traits::types::Ciphersuite::tls_deserialize(&mut cursor).ok()
+    u16::tls_deserialize(&mut cursor).ok()
+}
+
+fn issued_record_ciphersuite(
+    record: &IssuedPrivateKeyPackage,
+) -> Option<openmls_traits::types::Ciphersuite> {
+    private_key_package_ciphersuite_id(&record.key_package)
+        .and_then(|id| openmls_traits::types::Ciphersuite::try_from(id).ok())
 }
 
 impl<S: StorageProvider> Engine<S> {
     /// Issue `count` private KeyPackages to the sibling in `recipient`, each
     /// recorded in the same transaction as its private bundle, its hand-off
     /// not yet queued. Returns how many answer it: fewer once the sibling
-    /// holds [`MAX_RETAINED_PRIVATE_KEY_PACKAGES`] unexpired records.
+    /// holds [`MAX_RETAINED_PRIVATE_KEY_PACKAGES`] unexpired records for that
+    /// ciphersuite.
     ///
     /// With `request`, they answer that request from the sibling: every
     /// earlier record for it stops counting, since their hand-offs may have
@@ -561,10 +695,11 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Issue single-use private KeyPackages under `ciphersuite` to `recipient`.
     ///
-    /// Preserves the global per-recipient [`MAX_RETAINED_PRIVATE_KEY_PACKAGES`]
-    /// bound across all ciphersuites while scoping request uncounting and
-    /// at-cap retained reissuance strictly to packages matching `ciphersuite`,
-    /// returning fewer (including `0`) if fewer matching packages fit or exist.
+    /// Enforces the per-`(recipient, ciphersuite)`
+    /// [`MAX_RETAINED_PRIVATE_KEY_PACKAGES`] bound (`marmot#544`) while scoping
+    /// request uncounting and at-cap retained reissuance strictly to packages
+    /// matching `ciphersuite`, returning fewer (including `0`) if fewer
+    /// matching packages fit or exist.
     pub fn issue_private_key_packages_for_ciphersuite(
         &mut self,
         recipient: &DeviceSlotId,
@@ -600,7 +735,10 @@ impl<S: StorageProvider> Engine<S> {
             }
             let retained = records
                 .iter()
-                .filter(|record| &record.recipient_slot == recipient && now < record.not_after)
+                .zip(&record_matches)
+                .filter(|(record, matches_suite)| {
+                    **matches_suite && &record.recipient_slot == recipient && now < record.not_after
+                })
                 .count();
             let fresh = count.min(MAX_RETAINED_PRIVATE_KEY_PACKAGES.saturating_sub(retained));
             for _ in 0..fresh {
@@ -890,6 +1028,7 @@ mod tests {
             from: [0xab; 32],
             to: [0x01; 32],
             want: 10,
+            ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
         };
         let content = request.encode();
         assert_eq!(
@@ -914,10 +1053,14 @@ mod tests {
         for refused in [
             content.replace(r#""want":10"#, r#""want":0"#),
             content.replace(r#""want":10"#, r#""want":101"#),
+            content.replace(r#""v":1"#, r#""v":0"#),
             content.replace(r#""v":1"#, r#""v":2"#),
+            content.replace(r#""v":1"#, r#""v":3"#),
             content.replace("ab", "AB"),
             content.replace(r#","want""#, r#", "want""#),
             content.replace('}', r#","extra":1}"#),
+            content.replace('}', r#","ciphersuite":"0x0001"}"#),
+            content.replace('}', r#","ciphersuite":null}"#),
             content.replace(&"01".repeat(32), &"01".repeat(31)),
         ] {
             assert_serialize_error(
@@ -925,6 +1068,152 @@ mod tests {
                 "invalid private KeyPackage request",
             );
         }
+
+        let pq_request = PrivateKeyPackageRequest {
+            from: [0xab; 32],
+            to: [0x01; 32],
+            want: 10,
+            ciphersuite: 0x0020,
+        };
+        let pq_content = pq_request.encode();
+        assert_eq!(
+            pq_content,
+            format!(
+                r#"{{"v":2,"from":"{}","to":"{}","want":10,"ciphersuite":"0x0020"}}"#,
+                "ab".repeat(32),
+                "01".repeat(32)
+            )
+        );
+        assert_eq!(
+            PrivateKeyPackageRequest::decode(&pq_content).unwrap(),
+            pq_request
+        );
+        // v2 explicitly naming 0x0001 decodes cleanly for backward-flexible peers.
+        let v2_classical = request.encode_v2();
+        assert_eq!(
+            v2_classical,
+            format!(
+                r#"{{"v":2,"from":"{}","to":"{}","want":10,"ciphersuite":"0x0001"}}"#,
+                "ab".repeat(32),
+                "01".repeat(32)
+            )
+        );
+        assert_eq!(
+            PrivateKeyPackageRequest::decode(&v2_classical).unwrap(),
+            request
+        );
+        for refused_v2 in [
+            pq_content.replace(r#""want":10"#, r#""want":0"#),
+            pq_content.replace(r#""want":10"#, r#""want":101"#),
+            pq_content.replace(r#""v":2"#, r#""v":3"#),
+            pq_content
+                .replace(r#""0x0020""#, r#""0x002a""#)
+                .replace("2a", "2A"),
+            pq_content.replace(r#""0x0020""#, r#""0X0020""#),
+            pq_content.replace(r#""0x0020""#, r#""0x20""#),
+            pq_content.replace(r#""0x0020""#, r#""0020""#),
+            pq_content.replace(r#""0x0020""#, "null"),
+            pq_content.replace(r#","ciphersuite":"0x0020""#, ""),
+            pq_content.replace(r#","ciphersuite""#, r#", "ciphersuite""#),
+            pq_content.replace('}', r#","extra":1}"#),
+            format!(
+                r#"{{"v":2,"ciphersuite":"0x0020","from":"{}","to":"{}","want":10}}"#,
+                "ab".repeat(32),
+                "01".repeat(32)
+            ),
+        ] {
+            assert_serialize_error(
+                PrivateKeyPackageRequest::decode(&refused_v2),
+                "invalid private KeyPackage request",
+            );
+        }
+    }
+
+    #[test]
+    fn hand_off_encoded_len_and_batch_partition_enforce_28_kib_cap() {
+        let kp = one_key_package();
+        let kp_len = kp.bytes().len();
+        assert_eq!(
+            private_key_package_ciphersuite_id(kp.bytes()),
+            Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        );
+        assert_eq!(private_key_package_ciphersuite_id(&[0, 1, 2]), None);
+
+        // Verify exact byte length parity against `PrivateKeyPackageHandOff::encode`
+        // across <64, 64..16_383, and >=16_384 varint boundaries.
+        let one_encoded = PrivateKeyPackageHandOff {
+            from: [1; 32],
+            to: [2; 32],
+            key_packages: vec![kp.clone()],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(one_encoded.len(), hand_off_encoded_len(kp_len));
+
+        let two_encoded = PrivateKeyPackageHandOff {
+            from: [1; 32],
+            to: [2; 32],
+            key_packages: vec![kp.clone(); 2],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(two_encoded.len(), hand_off_encoded_len(kp_len * 2));
+
+        let mut large_kp = vec![0xab; 17_000];
+        large_kp[..kp_len].copy_from_slice(kp.bytes());
+        let mut large_raw = vec![HAND_OFF_VERSION];
+        large_raw.extend_from_slice(&[1; 32]);
+        large_raw.extend_from_slice(&[2; 32]);
+        VLBytes::new(large_kp.clone())
+            .tls_serialize(&mut large_raw)
+            .unwrap();
+        assert_eq!(large_raw.len(), hand_off_encoded_len(large_kp.len()));
+        assert_eq!(hand_off_encoded_len(63), HAND_OFF_HEADER_BYTES + 1 + 63);
+        assert_eq!(hand_off_encoded_len(64), HAND_OFF_HEADER_BYTES + 2 + 64);
+        assert_eq!(
+            hand_off_encoded_len(16_383),
+            HAND_OFF_HEADER_BYTES + 2 + 16_383
+        );
+        assert_eq!(
+            hand_off_encoded_len(16_384),
+            HAND_OFF_HEADER_BYTES + 4 + 16_384
+        );
+
+        // 21 small classical KeyPackages partition as [20, 1].
+        let small = vec![kp_len; 21];
+        let small_batches: Vec<usize> = partition_hand_off_batches(&small, |len| *len)
+            .into_iter()
+            .map(<[usize]>::len)
+            .collect();
+        assert_eq!(small_batches, vec![20, 1]);
+
+        // Exact 28,672-byte boundary: 65 (header) + 4 (varint >= 16,384) = 69 overhead.
+        // 28,672 - 69 = 28,603 bytes payload fits in 1 hand-off; 28,604 splits.
+        assert_eq!(hand_off_encoded_len(28_603), MAX_HAND_OFF_RAW_BYTES);
+        assert_eq!(hand_off_encoded_len(28_604), MAX_HAND_OFF_RAW_BYTES + 1);
+        assert_eq!(
+            partition_hand_off_batches(&[28_600usize, 3usize], |len| *len),
+            vec![&[28_600usize, 3usize][..]]
+        );
+        assert_eq!(
+            partition_hand_off_batches(&[28_600usize, 4usize], |len| *len),
+            vec![&[28_600usize][..], &[4usize][..]]
+        );
+
+        // ~11 KiB PQ-sized packages batch at 2 per hand-off (2 * 11,000 + 69 = 22,069 <= 28,672;
+        // 3 * 11,000 + 69 = 33,069 > 28,672).
+        let pq_sized = vec![11_000usize; 5];
+        let pq_batches: Vec<usize> = partition_hand_off_batches(&pq_sized, |len| *len)
+            .into_iter()
+            .map(<[usize]>::len)
+            .collect();
+        assert_eq!(pq_batches, vec![2, 2, 1]);
+
+        // A single package exceeding MAX_HAND_OFF_RAW_BYTES still goes out alone as 1.
+        assert_eq!(
+            partition_hand_off_batches(&[30_000usize, 1_000usize], |len| *len),
+            vec![&[30_000usize][..], &[1_000usize][..]]
+        );
     }
 
     #[test]

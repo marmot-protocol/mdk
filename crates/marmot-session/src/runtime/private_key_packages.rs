@@ -40,6 +40,25 @@ where
             .issue_private_key_packages(recipient, count, request, now)?)
     }
 
+    /// Issue `count` private KeyPackages under `ciphersuite` to the sibling
+    /// in `recipient`. See [`cgka_engine::Engine::issue_private_key_packages_for_ciphersuite`].
+    pub fn issue_private_key_packages_for_ciphersuite(
+        &mut self,
+        recipient: &DeviceSlotId,
+        count: usize,
+        request: Option<&MessageId>,
+        now: u64,
+        ciphersuite: u16,
+    ) -> AccountResult<usize> {
+        Ok(self.session.issue_private_key_packages_for_ciphersuite(
+            recipient,
+            count,
+            request,
+            now,
+            ciphersuite,
+        )?)
+    }
+
     /// Join a chat from a sibling Welcome carried by the device-group message
     /// `message_id`. The caller admits it from the trusted device group first,
     /// and drains the join's events afterwards, as for a confirmed rejoin.
