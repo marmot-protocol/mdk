@@ -334,6 +334,25 @@ impl Marmot {
         })
     }
 
+    /// Release the staging of uploaded `attachments` this host will not admit, such as a
+    /// send cancelled after its upload returned or one refused for good. An attachment a
+    /// pending or engine-owned message already owns keeps its staging. Repeating it is safe.
+    pub async fn abandon_uploaded_media(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        attachments: Vec<MediaAttachmentReferenceFfi>,
+    ) -> Result<(), MarmotKitError> {
+        Ok(self
+            .runtime
+            .abandon_uploaded_media(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                attachments.into_iter().map(Into::into).collect(),
+            )
+            .await?)
+    }
+
     /// Local-only status lookup, including after restart. Timeline subscriptions
     /// remain the source of subsequent transport delivery and failure updates.
     pub fn local_send_status(

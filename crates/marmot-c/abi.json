@@ -1,5 +1,6 @@
 {
   "functions": {
+    "marmot_abandon_uploaded_media": "MarmotStatus marmot_abandon_uploaded_media(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const struct MarmotMediaAttachmentReference *attachments, uintptr_t attachments_len);",
     "marmot_accept_group_invite": "MarmotStatus marmot_accept_group_invite(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, struct MarmotAppGroupRecord **out);",
     "marmot_account_attachment_history_page": "MarmotStatus marmot_account_attachment_history_page(const struct MarmotClient *client, const char *account_ref, const struct MarmotAccountAttachmentQuery *query, uint32_t limit, const struct MarmotAccountAttachmentCursor *cursor, struct MarmotAccountAttachmentPageRead **out);",
     "marmot_account_attachment_history_version": "MarmotStatus marmot_account_attachment_history_version(const struct MarmotClient *client, const char *account_ref, struct MarmotAccountAttachmentVersion **out);",

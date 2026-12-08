@@ -512,44 +512,79 @@ impl MarmotAppRuntime {
         match submission {
             Ok(accepted) => Ok((upload, Some(accepted))),
             Err(error) => {
-                let group_hex = hex::encode(group.as_slice());
-                let accounts = self.accounts.clone();
-                let admission = accounts
-                    .shared
-                    .local_submission_gate(&owner.account_id_hex)
-                    .lock_owned()
-                    .await;
-                let cleanup = blocking_app_task(move || {
-                    let _admission = admission;
-                    let account = accounts.resolve_original(&owner)?;
-                    let storage = if accounts.shared.lifecycle().is_stopping() {
-                        accounts
-                            .app
-                            .open_account_storage(&account.label)
-                            .ok_or(AppError::RuntimeStopping)?
-                    } else {
-                        accounts.app.account_storage(&account.label)?
-                    };
-                    let slots = upload
-                        .attachments
-                        .iter()
-                        .map(|attachment| {
-                            serde_json::to_value(attachment.reference.imeta_tag()).map_err(|_| {
-                                AppError::InvalidEncryptedMedia("invalid upload descriptor".into())
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    storage
-                        .app_storage()
-                        .abandon_bound_attachment_uploads(&group_hex, &slots)?;
-                    Ok(())
-                })
-                .await;
+                let references = upload
+                    .attachments
+                    .into_iter()
+                    .map(|attachment| attachment.reference)
+                    .collect();
+                let cleanup = self.release_bound_uploads(owner, group, references).await;
                 Err(crate::client::preserve_encrypted_media_upload_error(
                     error, cleanup,
                 ))
             }
         }
+    }
+
+    /// Release the staging of uploaded `attachments` the host will not admit:
+    /// a send cancelled after its upload returned, or one refused for good.
+    /// Staging a pending or engine-owned message owns is kept, so a reference
+    /// that was admitted after all, or is shared with an admitted send, stays.
+    /// Staged files are reclaimed by the media sweep. Repeating it is a no-op.
+    pub async fn abandon_uploaded_media(
+        &self,
+        account: &str,
+        group: &GroupId,
+        attachments: Vec<MediaAttachmentReference>,
+    ) -> Result<(), AppError> {
+        self.accounts.shared.lifecycle().ensure_running()?;
+        let owner = self.accounts.resolve(account)?;
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        self.release_bound_uploads(owner, group, attachments).await
+    }
+
+    /// Release the bound staging of `references`. The account's admission gate
+    /// is held throughout, so no admission can take ownership of a reference
+    /// between the ownership check and the release.
+    async fn release_bound_uploads(
+        &self,
+        owner: AccountSummary,
+        group: &GroupId,
+        references: Vec<MediaAttachmentReference>,
+    ) -> Result<(), AppError> {
+        let group_hex = hex::encode(group.as_slice());
+        let accounts = self.accounts.clone();
+        let admission = accounts
+            .shared
+            .local_submission_gate(&owner.account_id_hex)
+            .lock_owned()
+            .await;
+        blocking_app_task(move || {
+            let _admission = admission;
+            let account = accounts.resolve_original(&owner)?;
+            let storage = if accounts.shared.lifecycle().is_stopping() {
+                accounts
+                    .app
+                    .open_account_storage(&account.label)
+                    .ok_or(AppError::RuntimeStopping)?
+            } else {
+                accounts.app.account_storage(&account.label)?
+            };
+            let slots = references
+                .iter()
+                .map(|reference| {
+                    serde_json::to_value(reference.imeta_tag()).map_err(|_| {
+                        AppError::InvalidEncryptedMedia("invalid upload descriptor".into())
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            storage
+                .app_storage()
+                .abandon_bound_attachment_uploads(&group_hex, &slots)?;
+            Ok(())
+        })
+        .await
     }
 
     pub fn local_send_status(
