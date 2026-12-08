@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet};
 use marmot_app::{
     AppAccountDevicesActivation, AppBlobEndpoint, AppDisbandFailureReason, AppDisbandRequest,
     AppGroupAdminPolicyComponent, AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
-    AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberIds,
-    AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
+    AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberActivityPage,
+    AppGroupMemberIds, AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
     AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppProtocolProfile,
-    AppQuarantinedGroup, CreatedGroup, GroupInviteDeclineResult, account_id_hex_from_ref,
-    npub_for_account_id,
+    AppQuarantinedGroup, CreatedGroup, GroupInviteDeclineResult, GroupMemberActivity,
+    GroupMemberActivityHistory, GroupMemberActivityOrder, GroupMemberActivityQuery,
+    account_id_hex_from_ref, npub_for_account_id,
 };
 
 use super::account::SendSummaryFfi;
@@ -1138,6 +1139,119 @@ impl From<AppGroupMemberRecord> for AppGroupMemberRecordFfi {
     }
 }
 
+/// Order of a `group_member_activity` page. Ties on the message time break
+/// by message id, then member id, in the same direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum GroupMemberActivityOrderFfi {
+    /// Most recent message first; members with no message come last.
+    LatestFirst,
+    /// Members with no message first, then the oldest latest message.
+    OldestFirst,
+}
+
+impl From<GroupMemberActivityOrderFfi> for GroupMemberActivityOrder {
+    fn from(value: GroupMemberActivityOrderFfi) -> Self {
+        match value {
+            GroupMemberActivityOrderFfi::LatestFirst => Self::LatestFirst,
+            GroupMemberActivityOrderFfi::OldestFirst => Self::OldestFirst,
+        }
+    }
+}
+
+/// What one `group_member_activity` page reads.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GroupMemberActivityQueryFfi {
+    pub order: GroupMemberActivityOrderFfi,
+    /// Keep only members with no visible message at or after this Unix time
+    /// in seconds, including members with none at all.
+    #[uniffi(default = None)]
+    pub inactive_since: Option<u64>,
+    /// `next_cursor` of the previous page, read with the same order and
+    /// `inactive_since`.
+    #[uniffi(default = None)]
+    pub cursor: Option<String>,
+    /// Rows per page, 1 to 1000; `None` reads 100.
+    #[uniffi(default = None)]
+    pub limit: Option<u32>,
+}
+
+impl From<GroupMemberActivityQueryFfi> for GroupMemberActivityQuery {
+    fn from(value: GroupMemberActivityQueryFfi) -> Self {
+        Self {
+            order: value.order.into(),
+            inactive_since: value.inactive_since,
+            cursor: value.cursor,
+            limit: value.limit,
+        }
+    }
+}
+
+/// One current member account and its latest visible message on this
+/// device, if any.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GroupMemberActivityFfi {
+    pub member_id_hex: String,
+    /// The message's timeline time, Unix seconds.
+    pub last_message_at: Option<u64>,
+    pub last_message_id_hex: Option<String>,
+}
+
+impl From<GroupMemberActivity> for GroupMemberActivityFfi {
+    fn from(value: GroupMemberActivity) -> Self {
+        Self {
+            member_id_hex: value.member_id_hex,
+            last_message_at: value.last_message_at,
+            last_message_id_hex: value.last_message_id_hex,
+        }
+    }
+}
+
+/// How much of the group's history this device can vouch for. A member
+/// without a message, or quiet since a time, may have written something
+/// this device never received.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GroupMemberActivityHistoryFfi {
+    /// Creation time, Unix seconds, of the Welcome that installed this
+    /// device's copy of the group. Messages from before about then cannot be
+    /// opened here, though imported history can hold some. `None` when this
+    /// device created the group or the time was never recorded. Not a join
+    /// time.
+    pub local_copy_since: Option<u64>,
+    /// History recovery is still fetching this group's messages.
+    pub catching_up: bool,
+    /// A history notice covers this group or the whole account.
+    pub may_be_incomplete: bool,
+}
+
+impl From<GroupMemberActivityHistory> for GroupMemberActivityHistoryFfi {
+    fn from(value: GroupMemberActivityHistory) -> Self {
+        Self {
+            local_copy_since: value.local_copy_since,
+            catching_up: value.catching_up,
+            may_be_incomplete: value.may_be_incomplete,
+        }
+    }
+}
+
+/// One page of `group_member_activity`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GroupMemberActivityPageFfi {
+    pub members: Vec<GroupMemberActivityFfi>,
+    /// Present exactly when more rows follow.
+    pub next_cursor: Option<String>,
+    pub history: GroupMemberActivityHistoryFfi,
+}
+
+impl From<AppGroupMemberActivityPage> for GroupMemberActivityPageFfi {
+    fn from(value: AppGroupMemberActivityPage) -> Self {
+        Self {
+            members: value.members.into_iter().map(Into::into).collect(),
+            next_cursor: value.next_cursor,
+            history: value.history.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MemberRefFfi {
     pub member_ref: String,
@@ -1766,6 +1880,58 @@ impl From<marmot_app::GroupRecoveryStatus> for GroupRecoveryStatusFfi {
 #[cfg(test)]
 mod group_state_tests {
     use super::*;
+
+    #[test]
+    fn member_activity_query_and_page_cross_unchanged() {
+        let query = GroupMemberActivityQuery::from(GroupMemberActivityQueryFfi {
+            order: GroupMemberActivityOrderFfi::OldestFirst,
+            inactive_since: Some(0),
+            cursor: Some("m1.o.-.-.aa".into()),
+            limit: Some(1000),
+        });
+        assert_eq!(
+            query,
+            GroupMemberActivityQuery {
+                order: GroupMemberActivityOrder::OldestFirst,
+                inactive_since: Some(0),
+                cursor: Some("m1.o.-.-.aa".into()),
+                limit: Some(1000),
+            }
+        );
+        assert_eq!(
+            GroupMemberActivityOrder::from(GroupMemberActivityOrderFfi::LatestFirst),
+            GroupMemberActivityOrder::LatestFirst
+        );
+        let page = GroupMemberActivityPageFfi::from(AppGroupMemberActivityPage {
+            members: vec![GroupMemberActivity {
+                member_id_hex: "aa".repeat(32),
+                last_message_at: Some(7),
+                last_message_id_hex: Some("bb".repeat(32)),
+            }],
+            next_cursor: None,
+            history: GroupMemberActivityHistory {
+                local_copy_since: Some(3),
+                catching_up: false,
+                may_be_incomplete: true,
+            },
+        });
+        assert_eq!(
+            page,
+            GroupMemberActivityPageFfi {
+                members: vec![GroupMemberActivityFfi {
+                    member_id_hex: "aa".repeat(32),
+                    last_message_at: Some(7),
+                    last_message_id_hex: Some("bb".repeat(32)),
+                }],
+                next_cursor: None,
+                history: GroupMemberActivityHistoryFfi {
+                    local_copy_since: Some(3),
+                    catching_up: false,
+                    may_be_incomplete: true,
+                },
+            }
+        );
+    }
 
     #[test]
     fn account_devices_activation_ffi_preserves_eligible_answer() {

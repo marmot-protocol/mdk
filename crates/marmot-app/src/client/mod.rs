@@ -100,6 +100,7 @@ pub(crate) mod invite_plans;
 mod invite_recovery;
 mod link_chat_progress;
 pub(crate) mod linked_device_chats;
+pub(crate) mod member_activity;
 mod private_key_packages;
 mod projection;
 pub(crate) mod push;

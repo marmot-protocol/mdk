@@ -250,6 +250,9 @@ pub enum MarmotStatus {
     /// A relay check of the account is running; nothing more was checked.
     /// Ask again once its rows stop saying `checking`.
     RelayCheckRunning = 135,
+    /// A member activity page limit outside 1 to 1000, or a cursor that is
+    /// malformed or came from a read in the other order. Nothing was read.
+    InvalidGroupMemberActivityQuery = 136,
 }
 
 thread_local! {
@@ -441,6 +444,9 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::ReactionNotFound => MarmotStatus::ReactionNotFound,
         MarmotKitError::IncompatibleKeyPackage => MarmotStatus::IncompatibleKeyPackage,
         MarmotKitError::RelayCheckRunning => MarmotStatus::RelayCheckRunning,
+        MarmotKitError::InvalidGroupMemberActivityQuery { .. } => {
+            MarmotStatus::InvalidGroupMemberActivityQuery
+        }
     }
 }
 
@@ -653,6 +659,9 @@ mod tests {
             MarmotKitError::NoUsableRelay,
             MarmotKitError::IncompatibleKeyPackage,
             MarmotKitError::RelayCheckRunning,
+            MarmotKitError::InvalidGroupMemberActivityQuery {
+                details: "bad cursor".into(),
+            },
             MarmotKitError::MemberNotInGroup {
                 group_id_hex: "aa".into(),
                 member_id_hex: "bb".into(),
@@ -854,6 +863,12 @@ mod tests {
         assert_eq!(
             take_last_error().as_deref(),
             Some("a relay check of this account is already running")
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::InvalidGroupMemberActivityQuery {
+                details: "bad cursor".into(),
+            }) as i32,
+            136
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

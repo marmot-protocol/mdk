@@ -1550,6 +1550,9 @@ fn read_marker_error_code(error: &AppError) -> &'static str {
         AppError::InvalidGroupMembershipPage(_) => {
             "read_marker_failed:invalid_group_membership_page"
         }
+        AppError::InvalidGroupMemberActivityQuery(_) => {
+            "read_marker_failed:invalid_group_member_activity_query"
+        }
         AppError::ChatPresentationNotReady => "read_marker_failed:chat_presentation_not_ready",
         AppError::InvalidChatListQuery(_) => "read_marker_failed:invalid_chat_list_query",
         AppError::DirectConversationIndexNotReady => {

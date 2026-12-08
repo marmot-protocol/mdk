@@ -1255,6 +1255,12 @@ Member account and admin ids for several groups in one read, each account once. 
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotgroup_member_ids_page)
 
+### `marmot_group_member_activity`
+
+One page of the group's current members with each one's latest visible message on this device. `order` is a `MarmotGroupMemberActivityOrder` discriminant; set `has_inactive_since` to filter; `cursor` is NULL for the first page; `limit` 0 reads 100 rows. A bad limit or cursor returns `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`. Free with `marmot_group_member_activity_page_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotgroup_member_activity)
+
 ### `marmot_group_conversation_snapshot`
 
 Group details and management state in one read. Free with `marmot_group_conversation_snapshot_free`.
@@ -1332,6 +1338,10 @@ Free a value of this type returned by this library. NULL is a no-op.
 ### `marmot_group_push_debug_info_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
+
+### `marmot_group_member_activity_page_free`
+
+Release a `MarmotGroupMemberActivityPage` returned by `marmot_group_member_activity`, with its member rows, their strings and the cursor. NULL is a no-op; never free a field on its own.
 
 </details>
 

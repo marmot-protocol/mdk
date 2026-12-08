@@ -124,6 +124,7 @@ fn host_reads(
         Waits BackupSettings {}
         Waits ChatsClosedToLinkedDevices {}
         Waits BackupHistoryAvailability { group_id: group_id() }
+        Waits GroupMemberActivity { group_id: group_id(), query: Box::default() }
         Waits BuildMediaImetaTag {
             group_id: group_id(),
             reference: Box::new(MediaAttachmentReference {

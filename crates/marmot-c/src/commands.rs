@@ -69,9 +69,10 @@ use crate::types::group::{
     MarmotDisbandRequest, MarmotGroupAppComponent, MarmotGroupChangeNotDeliveredList,
     MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot, MarmotGroupCreationResult,
     MarmotGroupDetails, MarmotGroupInviteDeclineResult, MarmotGroupInviteResult,
-    MarmotGroupManagementState, MarmotGroupMutationResult, MarmotGroupPendingCommit,
-    MarmotGroupRecoveryStatus, MarmotGroupRoster, MarmotInitialGroupImage,
-    MarmotInviteDeliveryList, MarmotInviteMembersResult, MarmotInviteMembersWithPlanResult,
+    MarmotGroupManagementState, MarmotGroupMemberActivityOrder, MarmotGroupMemberActivityPage,
+    MarmotGroupMutationResult, MarmotGroupPendingCommit, MarmotGroupRecoveryStatus,
+    MarmotGroupRoster, MarmotInitialGroupImage, MarmotInviteDeliveryList,
+    MarmotInviteMembersResult, MarmotInviteMembersWithPlanResult,
     MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingWelcomeDeliveryList,
     MarmotPreparedGroupImageUpload, MarmotPreparedGroupImageUploadList,
 };
@@ -1796,6 +1797,61 @@ pub unsafe extern "C" fn marmot_relay_health(
         let client = try_arg!(unsafe { client_ref(client) });
         let health = client.block_on(client.marmot.relay_health());
         unsafe { deliver(Ok::<_, MarmotKitError>(health), out) }
+    })
+}
+
+/// One page of the group's current members, each with its latest visible
+/// message on this device, for sorting a members page by last message or
+/// listing members inactive since a time. One row per account; removed
+/// members never appear. Reads local storage only.
+///
+/// `order` is a `MarmotGroupMemberActivityOrder` discriminant. With
+/// `has_inactive_since` nonzero, only members with no visible message at or
+/// after `inactive_since` (Unix seconds) are kept. `cursor` is NULL for the
+/// first page, else the previous page's `next_cursor` read with the same
+/// order and filter. `limit` 0 reads 100 rows; at most 1000. A bad limit or
+/// cursor fails with `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`.
+/// Free the result with `marmot_group_member_activity_page_free`.
+///
+/// # Safety
+/// `client` must be a live handle; `account_ref` and `group_id_hex` valid
+/// NUL-terminated strings; `cursor` NULL or one; `out` valid.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn marmot_group_member_activity(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    order: u32,
+    has_inactive_since: u8,
+    inactive_since: u64,
+    cursor: *const c_char,
+    limit: u32,
+    out: *mut *mut MarmotGroupMemberActivityPage,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let order = try_arg!(MarmotGroupMemberActivityOrder::from_c(order)).to_ffi();
+        let cursor = try_arg!(unsafe { crate::memory::optional_str(cursor) });
+        let query = marmot_uniffi::conversions::GroupMemberActivityQueryFfi {
+            order,
+            inactive_since: crate::memory::c_bool(has_inactive_since).then_some(inactive_since),
+            cursor,
+            limit: (limit != 0).then_some(limit),
+        };
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.group_member_activity(
+                    account_ref,
+                    group_id_hex,
+                    query,
+                )),
+                out,
+            )
+        }
     })
 }
 
@@ -4565,6 +4621,29 @@ mod identity_pointer_tests {
             MarmotStatus::NullPointer
         );
         assert!(out.is_null());
+    }
+
+    #[test]
+    fn member_activity_wrapper_clears_out_when_client_is_null() {
+        use super::{MarmotGroupMemberActivityPage, marmot_group_member_activity};
+        let text = CString::new("aa").unwrap();
+        let mut out = 0x10 as *mut MarmotGroupMemberActivityPage;
+        let call = |out| unsafe {
+            marmot_group_member_activity(
+                ptr::null(),
+                text.as_ptr(),
+                text.as_ptr(),
+                0,
+                0,
+                0,
+                ptr::null(),
+                0,
+                out,
+            )
+        };
+        assert_eq!(call(&raw mut out), MarmotStatus::NullPointer);
+        assert!(out.is_null());
+        assert_eq!(call(ptr::null_mut()), MarmotStatus::NullPointer);
     }
 
     #[test]

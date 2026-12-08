@@ -35,6 +35,7 @@ per feature.
   [group reporting](#group-reporting),
   [turning on account devices](#turning-on-account-devices),
   [undelivered Welcomes](#undelivered-welcomes), [invite delivery](#invite-delivery),
+  [member message activity](#member-message-activity),
   [backup recovery](#backup-recovery),
   [audit v5 recording and delivery](#audit-v5-recording-and-delivery), [audit source metadata and legacy files](#audit-source-metadata-and-legacy-files)
 - [Smoke test and example](#smoke-test-and-example)
@@ -545,6 +546,15 @@ relay today, and MDK recorded it delivered), not that the recipient received it 
 query is the source of truth; a missed, late or repeated event is harmless. The relay counts mean what the shared
 contract says: `refused` relays answered and said no for any reason, `unreachable` relays gave no answer. `Sending`
 can briefly show an accepted relay until MDK marks the Welcome delivered.
+
+## Member message activity
+
+`marmot_group_member_activity` implements the [shared member activity contract](../marmot-uniffi/README.md#member-message-activity).
+Pass `order` as a `MarmotGroupMemberActivityOrder` discriminant, set `has_inactive_since` to filter, NULL
+`cursor` for the first page, and `limit` 0 for the default 100 rows. Each `MarmotGroupMemberActivity` sets
+`has_last_message_at` and a non-NULL `last_message_id_hex` together, only when the member has a counted message.
+`next_cursor` is NULL on the last page; copy it before freeing the page with `marmot_group_member_activity_page_free`.
+A bad limit or cursor returns `MARMOT_STATUS_INVALID_GROUP_MEMBER_ACTIVITY_QUERY`.
 
 ## Selected chat-list presentation
 

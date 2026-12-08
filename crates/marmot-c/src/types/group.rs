@@ -1794,6 +1794,65 @@ mod tests {
         #[cfg(feature = "alloc-audit")]
         assert_eq!(crate::memory::audit::live_allocations(), start);
     }
+
+    /// A member activity page keeps unset times and cursors apart from zero,
+    /// orders cross in both directions, and the page frees deeply.
+    #[test]
+    fn member_activity_page_marks_absent_values_and_frees_deeply() {
+        use marmot_uniffi::conversions::{
+            GroupMemberActivityFfi, GroupMemberActivityHistoryFfi,
+            GroupMemberActivityOrderFfi as Order, GroupMemberActivityPageFfi,
+        };
+        let _guard = crate::memory::audit::test_lock();
+        #[cfg(feature = "alloc-audit")]
+        let before = crate::memory::audit::live_allocations();
+        for order in [Order::LatestFirst, Order::OldestFirst] {
+            assert_eq!(MarmotGroupMemberActivityOrder::from(order).to_ffi(), order);
+        }
+        assert_eq!(
+            MarmotGroupMemberActivityOrder::from_c(2),
+            Err(crate::MarmotStatus::InvalidArgument)
+        );
+        let page: MarmotGroupMemberActivityPage = GroupMemberActivityPageFfi {
+            members: vec![
+                GroupMemberActivityFfi {
+                    member_id_hex: "11".repeat(32),
+                    last_message_at: Some(0),
+                    last_message_id_hex: Some("22".repeat(32)),
+                },
+                GroupMemberActivityFfi {
+                    member_id_hex: "33".repeat(32),
+                    last_message_at: None,
+                    last_message_id_hex: None,
+                },
+            ],
+            next_cursor: Some("m1.l.-.-.33".into()),
+            history: GroupMemberActivityHistoryFfi {
+                local_copy_since: None,
+                catching_up: true,
+                may_be_incomplete: false,
+            },
+        }
+        .into();
+        unsafe {
+            assert_eq!(page.members_len, 2);
+            let members = std::slice::from_raw_parts(page.members, 2);
+            assert!(members[0].has_last_message_at);
+            assert_eq!(members[0].last_message_at, 0);
+            assert!(!members[1].has_last_message_at);
+            assert!(members[1].last_message_id_hex.is_null());
+            assert_eq!(
+                std::ffi::CStr::from_ptr(page.next_cursor).to_str().unwrap(),
+                "m1.l.-.-.33"
+            );
+            assert!(!page.history.has_local_copy_since);
+            assert!(page.history.catching_up && !page.history.may_be_incomplete);
+            marmot_group_member_activity_page_free(boxed(page));
+            marmot_group_member_activity_page_free(std::ptr::null_mut());
+        }
+        #[cfg(feature = "alloc-audit")]
+        assert_eq!(crate::memory::audit::live_allocations(), before);
+    }
 }
 
 c_mirror! {
@@ -1994,5 +2053,64 @@ c_mirror! {
         vec rejoin_invitations/rejoin_invitations_len: MarmotGroupRejoinInvitation,
         copy history_may_be_incomplete: bool,
         str_vec history_notice_ids/history_notice_ids_len,
+    }
+}
+
+c_enum! {
+    /// Order of a member activity page. Ties on the message time break by
+    /// message id, then member id, in the same direction.
+    MarmotGroupMemberActivityOrder from marmot_uniffi::conversions::GroupMemberActivityOrderFfi {
+        /// Most recent message first; members with no message come last.
+        LatestFirst,
+        /// Members with no message first, then the oldest latest message.
+        OldestFirst,
+    }
+}
+
+impl MarmotGroupMemberActivityOrder {
+    pub(crate) fn to_ffi(self) -> marmot_uniffi::conversions::GroupMemberActivityOrderFfi {
+        use marmot_uniffi::conversions::GroupMemberActivityOrderFfi as Order;
+        match self {
+            Self::LatestFirst => Order::LatestFirst,
+            Self::OldestFirst => Order::OldestFirst,
+        }
+    }
+}
+
+c_mirror! {
+    /// One current member account and its latest visible message on this
+    /// device, if any. Released by the page's deep-free.
+    MarmotGroupMemberActivity from marmot_uniffi::conversions::GroupMemberActivityFfi {
+        str member_id_hex,
+        /// The message's timeline time, Unix seconds.
+        opt_copy has_last_message_at/last_message_at: u64,
+        opt_str last_message_id_hex,
+    }
+}
+
+c_mirror! {
+    /// How much of the group's history this device can vouch for.
+    MarmotGroupMemberActivityHistory
+        from marmot_uniffi::conversions::GroupMemberActivityHistoryFfi {
+        /// Creation time, Unix seconds, of the Welcome that installed this
+        /// device's copy of the group; unset when this device created it or
+        /// the time was never recorded. Not a join time.
+        opt_copy has_local_copy_since/local_copy_since: u64,
+        /// History recovery is still fetching this group's messages.
+        copy catching_up: bool,
+        /// A history notice covers this group or the whole account.
+        copy may_be_incomplete: bool,
+    }
+}
+
+c_mirror! {
+    /// One page of `marmot_group_member_activity`. Free with
+    /// `marmot_group_member_activity_page_free`.
+    MarmotGroupMemberActivityPage from marmot_uniffi::conversions::GroupMemberActivityPageFfi,
+    free marmot_group_member_activity_page_free {
+        vec members/members_len: MarmotGroupMemberActivity,
+        /// NULL on the last page; otherwise pass it back as `cursor`.
+        opt_str next_cursor,
+        rec history: MarmotGroupMemberActivityHistory,
     }
 }

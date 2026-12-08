@@ -704,6 +704,11 @@ pub(crate) enum AccountWorkerCommand {
         group_id: GroupId,
         respond: ReadReply<Result<Vec<crate::BackupHistoryAvailability>, AppError>>,
     },
+    GroupMemberActivity {
+        group_id: GroupId,
+        query: Box<crate::GroupMemberActivityQuery>,
+        respond: ReadReply<Result<crate::AppGroupMemberActivityPage, AppError>>,
+    },
     BackupSettings {
         respond: ReadReply<Result<crate::BackupSettings, AppError>>,
     },
@@ -4643,6 +4648,11 @@ mod maintenance_change_tests {
             },
             AccountWorkerCommand::MemberIdsPage {
                 group_ids: vec![group_id.clone()],
+                respond: ReadReply::unobserved().0,
+            },
+            AccountWorkerCommand::GroupMemberActivity {
+                group_id: group_id.clone(),
+                query: Box::default(),
                 respond: ReadReply::unobserved().0,
             },
             AccountWorkerCommand::GroupMlsState {
@@ -8633,6 +8643,17 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
+        AccountWorkerCommand::GroupMemberActivity {
+            group_id,
+            query,
+            respond,
+        } => crate::client::boxed(move || async move {
+            // Hydrate on demand, as the member read does.
+            let _ = client.runtime.ensure_group_hydrated(&group_id);
+            let result = client.group_member_activity(&group_id, &query);
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
         AccountWorkerCommand::BackupSettings { respond } => {
             crate::client::boxed(move || async move {
                 let _ = respond_diagnosed(

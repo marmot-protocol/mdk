@@ -16,11 +16,12 @@ use crate::conversions::{
     DetailedGroupCreationResultFfi, DisbandRequestFfi, GroupAppComponentFfi,
     GroupCommitDeliveryFfi, GroupConversationSnapshotFfi, GroupCreationResultFfi, GroupDetailsFfi,
     GroupInviteDeclineResultFfi, GroupInviteResultFfi, GroupMaintenanceStatusFfi,
-    GroupManagementStateFfi, GroupMemberActionStateFfi, GroupMutationResultFfi, GroupRosterFfi,
-    InviteMembersResultFfi, InviteMembersWithPlanResultFfi, KeyPackageMaintenanceStatusFfi,
-    MaintenanceRunSummaryFfi, MemberRefFfi, PeriodicMaintenancePolicyFfi, SendSummaryFfi,
-    group_conversation_snapshot_ffi, group_details_from_conversation_snapshot_ffi,
-    group_id_from_hex, group_management_state_ffi, group_roster_ffi, normalize_member_ref_ffi,
+    GroupManagementStateFfi, GroupMemberActionStateFfi, GroupMemberActivityPageFfi,
+    GroupMemberActivityQueryFfi, GroupMutationResultFfi, GroupRosterFfi, InviteMembersResultFfi,
+    InviteMembersWithPlanResultFfi, KeyPackageMaintenanceStatusFfi, MaintenanceRunSummaryFfi,
+    MemberRefFfi, PeriodicMaintenancePolicyFfi, SendSummaryFfi, group_conversation_snapshot_ffi,
+    group_details_from_conversation_snapshot_ffi, group_id_from_hex, group_management_state_ffi,
+    group_roster_ffi, normalize_member_ref_ffi,
 };
 use crate::errors::MarmotKitError;
 
@@ -734,6 +735,26 @@ impl Marmot {
             .into_iter()
             .map(Into::into)
             .collect())
+    }
+
+    /// One page of the group's current members, each with its latest
+    /// visible message on this device, for sorting a members page by last
+    /// message or listing members inactive since a time. One row per
+    /// account; removed members never appear. Reads local storage only.
+    /// Fails with `InvalidGroupMemberActivityQuery` for a bad limit or
+    /// cursor, `UnknownGroup` for a group this account does not have.
+    pub async fn group_member_activity(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        query: GroupMemberActivityQueryFfi,
+    ) -> Result<GroupMemberActivityPageFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .group_member_activity(&account_ref, &group_id, query.into())
+            .await?
+            .into())
     }
 
     /// Group plus enriched member rows for detail screens, one per member

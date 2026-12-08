@@ -273,6 +273,7 @@ impl AccountWorkerCommand {
             | Self::GroupRecoveryStatus { .. }
             | Self::HistoryImportProvenance { .. }
             | Self::BackupHistoryAvailability { .. }
+            | Self::GroupMemberActivity { .. }
             | Self::AcknowledgeGroupCatchingUp { .. }
             | Self::AcknowledgeGroupCommitUndelivered { .. }
             | Self::GroupCommitDelivery { .. }

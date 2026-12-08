@@ -33,6 +33,7 @@ Read the documentation at the tag matching your binaries; `master` can describe 
   [deletion provenance and custom events](#deletion-provenance-and-custom-events),
   [group-system previews](#group-system-previews),
   [device-local membership events](#device-local-membership-events), [members are accounts](#members-are-accounts),
+  [member message activity](#member-message-activity),
   [a group change still being sent](#a-group-change-still-being-sent),
   [group changes that were not applied](#group-changes-that-were-not-applied),
   [discarding a failed send](#discarding-a-failed-send), [undelivered Welcomes](#undelivered-welcomes), [invite delivery](#invite-delivery),
@@ -1552,6 +1553,38 @@ information about another account's devices is what [invite delivery](#invite-de
 reports for accounts this account invited: one entry per invited device with its Welcome's
 id, delivery state, attempt times and relay counts, never relay names. A group-system row marks only
 an account's first device joining or its last device leaving.
+
+## Member message activity
+
+`group_member_activity(account_ref, group_id_hex, query)` returns one page of the group's
+current members, each with its latest visible message on this device
+(`last_message_at`, `last_message_id_hex`, both `None` without one). Use it to sort a
+members page by last message or to list members inactive since a time. One call reads
+the whole roster in one SQLite statement, one index seek per member, whatever the
+group's history; it never touches the network.
+
+- Rows come from the roster `group_members` reads, one per account: a removed member
+  never appears, and an account's devices share its latest message.
+- A message counts when the timeline still shows it as one: chat messages
+  (attachments and stickers included), polls and thread messages. Reactions, edits,
+  deletions and group-system rows never count, nor deleted, expired, withdrawn,
+  failed or unpublished messages, nor messages from a blocked account.
+- `LatestFirst` puts members without a message last; `OldestFirst` puts them first.
+  Ties break by message id, then member id. `inactive_since` keeps members with no
+  counted message at or after that time.
+- Pages hold 1 to 1000 rows (100 by default). Pass `next_cursor` back with the same
+  order and filter. A cursor marks a position, not a snapshot: re-read from the first
+  page after `TimelineUpdated` or a roster change.
+
+Silence is only as good as this device's history. `history.local_copy_since` is when the
+Welcome that installed this device's copy was created; messages from before then could
+not be opened here, although history imported from a linked device or backup can hold
+some. It is `None` when this device created the group, and it is not anyone's join
+time; neither is a member's oldest message. `history.catching_up` and
+`history.may_be_incomplete` repeat what [history notices](#history-may-be-incomplete-notices)
+and `account_recovery_status` say for this group. Disappearing messages also shorten
+what is kept. Show "no messages seen" rather than "never wrote" when any of these
+apply. C callers: see the [C guide](../marmot-c/README.md#member-message-activity).
 
 ## Turning on account devices
 

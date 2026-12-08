@@ -1335,6 +1335,7 @@ host_reads!(
     BackupSettings,
     ChatsClosedToLinkedDevices,
     BackupHistoryAvailability,
+    GroupMemberActivity,
     BackupRestoreStatus,
     WatchBackupRestore,
     BuildMediaImetaTag,

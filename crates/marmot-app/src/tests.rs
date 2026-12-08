@@ -21,6 +21,8 @@ mod key_package_client_tag;
 pub(crate) mod key_package_inventory;
 mod key_package_relay_lists;
 mod key_package_selection;
+#[cfg(feature = "test-policy-overrides")]
+mod member_activity;
 mod message_journeys;
 #[cfg(feature = "test-policy-overrides")]
 mod multi_device_members;

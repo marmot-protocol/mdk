@@ -2073,6 +2073,24 @@ impl AccountManager {
         local_account_worker_response(response).await
     }
 
+    pub async fn group_member_activity(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        query: crate::GroupMemberActivityQuery,
+    ) -> Result<crate::AppGroupMemberActivityPage, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
+        command
+            .send(AccountWorkerCommand::GroupMemberActivity {
+                group_id: group_id.clone(),
+                query: Box::new(query),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        local_account_worker_response(response).await
+    }
+
     pub async fn backup_history_availability(
         &self,
         account_ref: &str,

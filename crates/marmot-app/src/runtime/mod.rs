@@ -3278,6 +3278,21 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// One page of the group's current members, each with its latest
+    /// visible message on this device, for sorting a members page by last
+    /// message or listing members inactive since a time (mdk#4089). Reads
+    /// local storage only; see [`crate::AppGroupMemberActivityPage`].
+    pub async fn group_member_activity(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        query: crate::GroupMemberActivityQuery,
+    ) -> Result<crate::AppGroupMemberActivityPage, AppError> {
+        self.accounts
+            .group_member_activity(account_ref, group_id, query)
+            .await
+    }
+
     pub async fn backup_history_availability(
         &self,
         account_ref: &str,

@@ -596,6 +596,11 @@ pub enum MarmotKitError {
     /// Ask again once its rows stop saying `checking`.
     #[error("a relay check of this account is already running")]
     RelayCheckRunning,
+    // A `group_member_activity` limit outside 1 to 1000, or a cursor that is
+    // malformed or came from a read in the other order. Nothing was read.
+    /// Fix the query; retrying it fails the same way.
+    #[error("invalid group member activity query: {details}")]
+    InvalidGroupMemberActivityQuery { details: String },
 }
 
 impl From<AppError> for MarmotKitError {
@@ -645,6 +650,11 @@ impl From<&AppError> for MarmotKitError {
             AppError::InvalidEditTarget => Self::InvalidEditTarget,
             AppError::ReactionNotFound => Self::ReactionNotFound,
             AppError::RelayCheckRunning => Self::RelayCheckRunning,
+            AppError::InvalidGroupMemberActivityQuery(details) => {
+                Self::InvalidGroupMemberActivityQuery {
+                    details: details.clone(),
+                }
+            }
             AppError::ProductAnalytics(marmot_app::ProductAnalyticsError::ConsentRequired) => {
                 Self::ConsentRequired
             }
@@ -1327,6 +1337,16 @@ mod tests {
         let ffi: MarmotKitError = AppError::GroupInviteNotPending.into();
         assert!(matches!(ffi, MarmotKitError::GroupInviteNotPending));
         assert_eq!(ffi.to_string(), "group invite is not pending");
+    }
+
+    #[test]
+    fn bad_member_activity_query_crosses_ffi_with_its_reason() {
+        let ffi: MarmotKitError =
+            AppError::InvalidGroupMemberActivityQuery("bad cursor".into()).into();
+        assert!(matches!(
+            &ffi,
+            MarmotKitError::InvalidGroupMemberActivityQuery { details } if details == "bad cursor"
+        ));
     }
 
     #[test]

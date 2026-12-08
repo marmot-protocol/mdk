@@ -292,6 +292,7 @@ pub use client::device_pairing::{
     LinkChatProgress, NewDeviceLinkState,
 };
 pub use client::history_imports::{ChatHistoryImport, ChatHistoryImportState};
+pub use client::member_activity::{AppGroupMemberActivityPage, GroupMemberActivityHistory};
 pub use client::sign_ins::{SignInResponse, UnrecognizedSignIn, UnrecognizedSignInState};
 pub(crate) use client::{ConvergenceScheduleState, EpochBackfillRunOutcome};
 pub use config::{
@@ -10337,6 +10338,10 @@ pub use storage_sqlite::{
     AvatarAssetTarget, AvatarAvailability,
 };
 pub use storage_sqlite::{ContentReport, ContentReportPage, ReportDismissal, ReportDismissalPage};
+pub use storage_sqlite::{
+    DEFAULT_GROUP_MEMBER_ACTIVITY_PAGE, GroupMemberActivity, GroupMemberActivityOrder,
+    GroupMemberActivityQuery, MAX_GROUP_MEMBER_ACTIVITY_PAGE,
+};
 
 pub use runtime::{
     AttachmentAssetRef, AttachmentAutomaticPermission, AttachmentBodyRemoval,

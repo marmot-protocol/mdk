@@ -175,6 +175,11 @@ pub enum AppError {
     CreatedGroupMemberReportUnavailable(String),
     #[error("invalid group membership page: {0}")]
     InvalidGroupMembershipPage(String),
+    /// A `group_member_activity` page limit outside 1 to
+    /// [`crate::MAX_GROUP_MEMBER_ACTIVITY_PAGE`], or a cursor that is
+    /// malformed or was read in another order. Nothing was read.
+    #[error("invalid group member activity query: {0}")]
+    InvalidGroupMemberActivityQuery(String),
     /// The once-per-open peer-index backfill has not finished. Retry after
     /// account hydration/reconciliation completes; do not treat this as a miss.
     #[error("direct conversation index is not ready; retry after account hydration")]
@@ -742,6 +747,7 @@ impl AppError {
                 "created_group_member_report_unavailable"
             }
             Self::InvalidGroupMembershipPage(_) => "invalid_group_membership_page",
+            Self::InvalidGroupMemberActivityQuery(_) => "invalid_group_member_activity_query",
             Self::ChatPresentationNotReady => "chat_presentation_not_ready",
             Self::InvalidChatListQuery(_) => "invalid_chat_list_query",
             Self::DirectConversationIndexNotReady => "direct_conversation_index_not_ready",
