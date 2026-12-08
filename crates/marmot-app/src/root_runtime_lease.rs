@@ -90,10 +90,6 @@ impl MarmotRootRuntimeLease {
 }
 
 #[cfg(all(test, any(unix, windows)))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test fixtures create files, directories and sockets under temporary directories"
-)]
 mod tests {
     use super::*;
     use crate::{MarmotApp, MarmotAppConfig};
@@ -145,6 +141,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixtures create files and directories under a temporary directory"
+    )]
     fn root_lease_rejects_symlink_root_and_lock_file() {
         use std::os::unix::fs::symlink;
 
