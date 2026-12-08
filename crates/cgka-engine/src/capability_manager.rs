@@ -153,8 +153,17 @@ fn leaf_capabilities_of_group(mls_group: &MlsGroup) -> Result<Vec<GroupCapabilit
 /// to a Marmot `GroupCapabilities`. Returns default (empty) if no RC ext is
 /// set.
 pub(crate) fn required_capabilities_from_group(mls_group: &MlsGroup) -> GroupCapabilities {
+    required_capabilities_from_extensions(mls_group.extensions())
+}
+
+/// Same as [`required_capabilities_from_group`], reading directly from
+/// `GroupContext` extensions (shared by non-consuming pre-fetch Welcome
+/// inspection).
+pub(crate) fn required_capabilities_from_extensions(
+    extensions: &openmls::prelude::Extensions<openmls::prelude::GroupContext>,
+) -> GroupCapabilities {
     let mut out = GroupCapabilities::default();
-    for ext in mls_group.extensions().iter() {
+    for ext in extensions.iter() {
         if let Extension::RequiredCapabilities(rc) = ext {
             for t in rc.extension_types() {
                 out.extensions.insert(u16::from(*t));
@@ -164,7 +173,9 @@ pub(crate) fn required_capabilities_from_group(mls_group: &MlsGroup) -> GroupCap
             }
         }
     }
-    if let Ok(components) = crate::app_components::required_app_components_of_group(mls_group) {
+    if let Ok(components) =
+        crate::app_components::required_app_components_of_group_extensions(extensions)
+    {
         out.app_components = components;
     }
     out
@@ -182,14 +193,20 @@ pub(crate) fn required_capabilities_from_group(mls_group: &MlsGroup) -> GroupCap
 /// `GroupCapabilities` so callers reuse the same `missing_from` check used for
 /// required components.
 pub(crate) fn required_role_capabilities_from_group(mls_group: &MlsGroup) -> GroupCapabilities {
-    let Some(bytes) = crate::app_components::app_component_data_of_group(
-        mls_group,
+    required_role_capabilities_from_extensions(mls_group.extensions())
+}
+
+pub(crate) fn required_role_capabilities_from_extensions(
+    extensions: &openmls::prelude::Extensions<openmls::prelude::GroupContext>,
+) -> GroupCapabilities {
+    let Some(bytes) = crate::app_components::app_component_bytes_of_extensions(
+        extensions,
         cgka_traits::app_components::AGENT_TEXT_STREAM_QUIC_COMPONENT_ID,
     ) else {
         return GroupCapabilities::default();
     };
     let Ok(policy) =
-        cgka_traits::agent_text_stream::AgentTextStreamQuicPolicyV1::decode_component_state(&bytes)
+        cgka_traits::agent_text_stream::AgentTextStreamQuicPolicyV1::decode_component_state(bytes)
     else {
         // A malformed component is rejected elsewhere (component validation);
         // surface no role requirement here rather than guessing a mask.
@@ -276,10 +293,14 @@ impl<S: StorageProvider> Engine<S> {
             // Requiring account-devices is an explicit admin decision that a
             // group can never undo (account-devices-v1.md, "Activation in an
             // existing group"), so an upgrade never adds it by itself.
+            // Likewise `0xf2e1` (`marmot.feature.ratchet_tree_reference.v1`) is
+            // a per-leaf capability marker and never enters group
+            // `RequiredCapabilities` (`features/ratchet-tree-reference.md`).
             if cap
                 == Capability::AppComponent(
                     cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID,
                 )
+                || cap == cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY
             {
                 continue;
             }

@@ -511,6 +511,7 @@ fn raw_welcome_peeled(msg: &TransportMessage) -> PeeledMessage {
             created_at: Some(msg.timestamp),
             bytes: msg.payload.clone(),
             key_package_event_id: None,
+            ratchet_tree_reference: None,
         },
         origin: msg.clone(),
     }

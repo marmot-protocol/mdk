@@ -28,6 +28,11 @@ use cgka_traits::engine::{ForwardedInvitation, KeyPackage};
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+use cgka_traits::ratchet_tree_reference::{
+    RATCHET_TREE_MAX_LOCATOR_KIND_LEN, RATCHET_TREE_MAX_LOCATOR_VALUE_LEN,
+    RATCHET_TREE_MAX_LOCATORS, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator,
+    RatchetTreeReference,
+};
 use cgka_traits::storage::{
     IssuedPrivateKeyPackage, PrivateKeyPackageStorage, StorageProvider, private_key_package_halfway,
 };
@@ -74,6 +79,8 @@ const SIBLING_WELCOME_VERSION: u8 = 1;
 const SIBLING_WELCOME_INHERITED_VERSION: u8 = 2;
 /// Adds the adding device's [`ForwardedInvitation`].
 const SIBLING_WELCOME_FORWARDED_VERSION: u8 = 3;
+/// Adds `RatchetTreeReferenceV1` (`features/device-group.md#sibling-welcomes`).
+const SIBLING_WELCOME_REFERENCE_VERSION: u8 = 4;
 /// The longest `KeyPackageRefV1` the roster's encoding allows.
 const MAX_KEY_PACKAGE_REF_LEN: usize = 64;
 /// The longest relay URL a sibling Welcome carries.
@@ -328,6 +335,9 @@ pub struct SiblingWelcome {
     pub welcome: Vec<u8>,
     /// Where the new member fetches the chat's group messages.
     pub relays: Vec<String>,
+    /// External ratchet tree reference (`SiblingWelcomeV4`), when the Commit
+    /// omits the inline `ratchet_tree` extension.
+    pub ratchet_tree: Option<RatchetTreeReference>,
 }
 
 impl SiblingWelcome {
@@ -338,8 +348,10 @@ impl SiblingWelcome {
     /// after `to`; otherwise this remains byte-identical V1. With anything
     /// forwarded, V3 instead inserts `optional<opaque generation[32]>`,
     /// `optional<opaque inviter[32]>` and `uint8 confirmed` after `to`, and
-    /// `confirmed` is 1 only without a generation. The message content is its
-    /// standard base64.
+    /// `confirmed` is 1 only without a generation. When `ratchet_tree` is
+    /// present, V4 encodes those fields (allowing empty `forwarded`) and
+    /// appends `RatchetTreeReferenceV1`. The message content is its standard
+    /// base64.
     pub fn encode(&self) -> Result<Vec<u8>, EngineError> {
         let invalid = |reason: &str| EngineError::Serialize(format!("sibling Welcome: {reason}"));
         if !(1..=MAX_KEY_PACKAGE_REF_LEN).contains(&self.key_package_ref.len()) {
@@ -347,6 +359,9 @@ impl SiblingWelcome {
         }
         if !is_one_welcome(&self.welcome) {
             return Err(invalid("not one mls_welcome MLSMessage"));
+        }
+        if let Some(reference) = &self.ratchet_tree {
+            reference.validate().map_err(invalid)?;
         }
         let mut relays = Vec::new();
         for relay in &self.relays {
@@ -358,7 +373,7 @@ impl SiblingWelcome {
                 .map_err(|error| invalid(&format!("{error:?}")))?;
         }
         let mut bytes = Vec::new();
-        if self.forwarded.is_empty() {
+        if self.ratchet_tree.is_none() && self.forwarded.is_empty() {
             bytes.push(if self.invitation_generation.is_some() {
                 SIBLING_WELCOME_INHERITED_VERSION
             } else {
@@ -371,7 +386,11 @@ impl SiblingWelcome {
             if self.forwarded.confirmed && self.invitation_generation.is_some() {
                 return Err(invalid("an identified invitation forwards no confirmation"));
             }
-            bytes.push(SIBLING_WELCOME_FORWARDED_VERSION);
+            bytes.push(if self.ratchet_tree.is_some() {
+                SIBLING_WELCOME_REFERENCE_VERSION
+            } else {
+                SIBLING_WELCOME_FORWARDED_VERSION
+            });
             bytes.extend_from_slice(&self.from);
             bytes.extend_from_slice(&self.to);
             for optional in [self.invitation_generation, self.forwarded.inviter] {
@@ -387,16 +406,20 @@ impl SiblingWelcome {
         VLBytes::new(relays)
             .tls_serialize(&mut bytes)
             .map_err(|error| invalid(&format!("{error:?}")))?;
+        if let Some(reference) = &self.ratchet_tree {
+            encode_ratchet_tree_v1(reference, &mut bytes).map_err(invalid)?;
+        }
         Ok(bytes)
     }
 
     /// Decode a sibling Welcome, accepting only the exact encoding: version
-    /// 1, 2 (with its fixed inherited generation) or 3 (with something
-    /// forwarded, a presence byte of 0 or 1 before each optional field, and
-    /// no confirmation beside a generation), a ref of 1 to 64 bytes,
-    /// one `mls_welcome` MLSMessage, at most [`NOSTR_ROUTING_MAX_RELAYS`] relay
-    /// URLs of 1 to 512 bytes of UTF-8, and nothing left over. The Welcome
-    /// itself is not processed here.
+    /// 1, 2 (with its fixed inherited generation), 3 (with something forwarded,
+    /// a presence byte of 0 or 1 before each optional field, and no confirmation
+    /// beside a generation), or 4 (same optional fields permitting both
+    /// `inviter` absent and `confirmed` `0`, plus trailing `RatchetTreeReferenceV1`),
+    /// a ref of 1 to 64 bytes, one `mls_welcome` MLSMessage, at most
+    /// [`NOSTR_ROUTING_MAX_RELAYS`] relay URLs of 1 to 512 bytes of UTF-8, and
+    /// nothing left over. The Welcome itself is not processed here.
     pub fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
         let invalid = || EngineError::Serialize("invalid sibling Welcome".into());
         let (&version, mut rest) = bytes.split_first().ok_or_else(invalid)?;
@@ -408,7 +431,7 @@ impl SiblingWelcome {
                 Some(take_array(&mut rest).ok_or_else(invalid)?),
                 ForwardedInvitation::default(),
             ),
-            SIBLING_WELCOME_FORWARDED_VERSION => {
+            SIBLING_WELCOME_FORWARDED_VERSION | SIBLING_WELCOME_REFERENCE_VERSION => {
                 let mut optional = || match take_array(&mut rest) {
                     Some([0]) => Ok(None),
                     Some([1]) => take_array::<32>(&mut rest).map(Some).ok_or_else(invalid),
@@ -422,8 +445,8 @@ impl SiblingWelcome {
                     _ => return Err(invalid()),
                 };
                 let forwarded = ForwardedInvitation { inviter, confirmed };
-                // An empty one is exactly version 1 or 2.
-                if forwarded.is_empty() {
+                // In v3 an empty forwarded is forbidden (encoded as v1 or v2); v4 permits it.
+                if version == SIBLING_WELCOME_FORWARDED_VERSION && forwarded.is_empty() {
                     return Err(invalid());
                 }
                 (generation, forwarded)
@@ -441,6 +464,11 @@ impl SiblingWelcome {
         }
         let welcome = before[..before.len() - rest.len()].to_vec();
         let list = VLBytes::tls_deserialize(&mut rest).map_err(|_| invalid())?;
+        let ratchet_tree = if version == SIBLING_WELCOME_REFERENCE_VERSION {
+            Some(decode_ratchet_tree_v1(&mut rest).map_err(|_| invalid())?)
+        } else {
+            None
+        };
         if !rest.is_empty() {
             return Err(invalid());
         }
@@ -464,8 +492,70 @@ impl SiblingWelcome {
             key_package_ref: key_package_ref.as_slice().to_vec(),
             welcome,
             relays,
+            ratchet_tree,
         })
     }
+}
+
+fn encode_ratchet_tree_v1(
+    reference: &RatchetTreeReference,
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    out.push(reference.version);
+    out.extend_from_slice(&reference.blob_sha256);
+    out.extend_from_slice(&reference.blob_size.to_be_bytes());
+    out.extend_from_slice(&reference.available_until.to_be_bytes());
+    let mut locators = Vec::new();
+    for locator in &reference.locators {
+        VLBytes::new(locator.kind.as_bytes().to_vec())
+            .tls_serialize(&mut locators)
+            .map_err(|_| "locator kind encode")?;
+        VLBytes::new(locator.value.as_bytes().to_vec())
+            .tls_serialize(&mut locators)
+            .map_err(|_| "locator value encode")?;
+    }
+    VLBytes::new(locators)
+        .tls_serialize(out)
+        .map_err(|_| "locators list encode")?;
+    Ok(())
+}
+
+fn decode_ratchet_tree_v1(rest: &mut &[u8]) -> Result<RatchetTreeReference, ()> {
+    let [version] = take_array::<1>(rest).ok_or(())?;
+    if version != RATCHET_TREE_REFERENCE_VERSION {
+        return Err(());
+    }
+    let blob_sha256 = take_array::<32>(rest).ok_or(())?;
+    let blob_size = u32::from_be_bytes(take_array::<4>(rest).ok_or(())?);
+    let available_until = u64::from_be_bytes(take_array::<8>(rest).ok_or(())?);
+    let list = VLBytes::tls_deserialize(rest).map_err(|_| ())?;
+    let mut remaining = list.as_slice();
+    let mut locators = Vec::new();
+    while !remaining.is_empty() {
+        if locators.len() >= RATCHET_TREE_MAX_LOCATORS {
+            return Err(());
+        }
+        let kind_bytes = VLBytes::tls_deserialize(&mut remaining).map_err(|_| ())?;
+        if !(1..=RATCHET_TREE_MAX_LOCATOR_KIND_LEN).contains(&kind_bytes.as_slice().len()) {
+            return Err(());
+        }
+        let kind = String::from_utf8(kind_bytes.as_slice().to_vec()).map_err(|_| ())?;
+        let value_bytes = VLBytes::tls_deserialize(&mut remaining).map_err(|_| ())?;
+        if !(1..=RATCHET_TREE_MAX_LOCATOR_VALUE_LEN).contains(&value_bytes.as_slice().len()) {
+            return Err(());
+        }
+        let value = String::from_utf8(value_bytes.as_slice().to_vec()).map_err(|_| ())?;
+        locators.push(RatchetTreeLocator { kind, value });
+    }
+    let reference = RatchetTreeReference {
+        version,
+        blob_sha256,
+        blob_size,
+        available_until,
+        locators,
+    };
+    reference.validate().map_err(|_| ())?;
+    Ok(reference)
 }
 
 /// The first `N` bytes of `rest`, leaving `rest` after them.
@@ -842,6 +932,7 @@ impl<S: StorageProvider> Engine<S> {
                 bytes: welcome.welcome.clone(),
                 created_at,
                 key_package_event_id: None,
+                ratchet_tree_reference: welcome.ratchet_tree.clone(),
             },
             origin: msg.clone(),
         };
@@ -1328,6 +1419,7 @@ mod tests {
             key_package_ref: vec![0x48; 48],
             welcome: welcome_bytes.clone(),
             relays: vec!["wss://relay.example".into()],
+            ratchet_tree: None,
         };
         let encoded = msg.encode().unwrap();
         assert_eq!(SiblingWelcome::decode(&encoded).unwrap(), msg);

@@ -59,9 +59,11 @@ pub use session::RECOVERY_ENTROPY_LEN;
 pub use session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, CanonicalGroupMembership,
     CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot, KeyPackageMetadata,
-    KeyPackageRequirements, OwedSiblingWelcome, SiblingWelcomeResendOutcome,
+    KeyPackageRequirements, OwedSiblingWelcome, RatchetTreeBlobError, RatchetTreeBlobKey,
+    RatchetTreeFetchInspection, RejoinRatchetTreeResolution, SiblingWelcomeResendOutcome,
     V1_SETTLEMENT_QUIESCENCE_MS, WelcomeDeliveryIndex, WelcomeWithdrawal, application_message_len,
-    durably_owned_key_packages, key_package_metadata,
+    decrypt_and_verify_ratchet_tree_blob, durably_owned_key_packages, encrypt_ratchet_tree_blob,
+    key_package_metadata, padded_len,
 };
 pub use session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,

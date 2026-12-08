@@ -102,7 +102,12 @@ mod link_chat_progress;
 pub(crate) mod linked_device_chats;
 mod private_key_packages;
 mod projection;
-mod push;
+pub(crate) mod push;
+pub(crate) mod ratchet_tree_receive;
+pub(crate) use ratchet_tree_receive::{
+    ConfirmRejoinStep, DeferredRatchetTreeWelcomeResult, PreparedConfirmRejoinFetch,
+    PreparedConfirmRejoinFinish, RatchetTreeFetchOutcome,
+};
 pub(crate) mod read_state;
 mod receipts;
 pub(crate) mod recovery;
@@ -1316,6 +1321,10 @@ pub struct AppClient {
     /// A history delivery was owed or parked since the worker last looked
     /// (mdk#2923).
     pub(crate) history_dispatch_changed: std::sync::atomic::AtomicBool,
+    /// An external ratchet-tree delivery was held or changed since the worker
+    /// last looked (`marmot-protocol/mdk#3516` PR 3).
+    pub(crate) ratchet_tree_fetch_changed: std::sync::atomic::AtomicBool,
+    pub(crate) ratchet_tree_receive: Box<ratchet_tree_receive::RatchetTreeReceiveState>,
     /// Whether the backup pass last found backups configured, and what
     /// decided it then. History dispatch counts backup deadlines only while
     /// they may be (mdk#2923).

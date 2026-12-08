@@ -139,6 +139,10 @@ pub use app::message_drafts::{
 };
 pub use app::pending_welcome_delivery::PendingWelcomeDeliveryRecord;
 pub use app::private_key_packages::{PrivateKeyPackageNeed, ReceivedPrivateKeyPackage};
+pub use app::ratchet_tree_welcomes::{
+    ExpiredRatchetTreeInvite, HeldRatchetTreeUpsertOutcome, HeldRatchetTreeWelcome,
+    HeldRatchetTreeWelcomeKind,
+};
 pub use app::recovery_copies::{
     CopyFloorReason, RecoveryCopy, RecoveryRejoin, RecoveryRejoinNotice,
 };

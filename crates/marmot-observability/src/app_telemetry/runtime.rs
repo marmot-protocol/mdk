@@ -172,6 +172,7 @@ operations! {
     WorkerMaintenanceSession => "worker_maintenance_session",
     WorkerMaintenanceEffects => "worker_maintenance_effects",
     WorkerMaintenanceHistoryDispatch => "worker_maintenance_history_dispatch",
+    WorkerMaintenanceRatchetTreeFetch => "worker_maintenance_ratchet_tree_fetch",
     // The read of when session maintenance next has work (mdk#3265), once
     // per wake that may have moved it.
     WorkerMaintenanceNextDue => "worker_maintenance_next_due",
@@ -193,6 +194,7 @@ operations! {
     WatchdogMissedWakeKeyPackageCatchUp => "watchdog_missed_wake_key_package_catch_up",
     WatchdogMissedWakePush => "watchdog_missed_wake_push",
     WatchdogMissedWakeHistoryDispatch => "watchdog_missed_wake_history_dispatch",
+    WatchdogMissedWakeRatchetTreeFetch => "watchdog_missed_wake_ratchet_tree_fetch",
     // Session maintenance had work due that its deadline should already have
     // run, and the relay-config retry had no deadline (mdk#3265).
     WatchdogMissedWakeSessionMaintenance => "watchdog_missed_wake_session_maintenance",

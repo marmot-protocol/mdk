@@ -75,6 +75,46 @@ where
             .await?)
     }
 
+    /// Perform non-consuming pre-fetch inspection for a `SiblingWelcomeV4`
+    /// admitted from the trusted device group.
+    pub fn inspect_sibling_welcome_for_ratchet_tree_fetch(
+        &self,
+        message_id: &MessageId,
+        welcome: &SiblingWelcome,
+        created_at: Option<Timestamp>,
+    ) -> AccountResult<crate::RatchetTreeFetchInspection> {
+        Ok(self
+            .session
+            .inspect_sibling_welcome_for_ratchet_tree_fetch(message_id, welcome, created_at)?)
+    }
+
+    /// Join a chat from a `SiblingWelcomeV4` using an optional verified
+    /// caller-supplied TLS ratchet tree.
+    pub async fn join_sibling_welcome_with_ratchet_tree(
+        &mut self,
+        message_id: &MessageId,
+        welcome: &SiblingWelcome,
+        created_at: Option<Timestamp>,
+        ratchet_tree: Option<&[u8]>,
+    ) -> AccountResult<SiblingWelcomeJoin> {
+        Ok(self
+            .session
+            .join_sibling_welcome_with_ratchet_tree(message_id, welcome, created_at, ratchet_tree)
+            .await?)
+    }
+
+    /// Settle a rejected `SiblingWelcomeV4` delivery, marking only its wrapper.
+    pub async fn settle_rejected_sibling_welcome(
+        &mut self,
+        message_id: &MessageId,
+        error: cgka_traits::EngineError,
+    ) -> AccountResult<SiblingWelcomeJoin> {
+        Ok(self
+            .session
+            .settle_rejected_sibling_welcome(message_id, error)
+            .await?)
+    }
+
     /// Every sibling Welcome this device owes at `now`, for the host to send
     /// in the device group. See [`cgka_engine::Engine::owed_sibling_welcomes`].
     pub fn owed_sibling_welcomes(&self, now: Timestamp) -> AccountResult<Vec<OwedSiblingWelcome>> {

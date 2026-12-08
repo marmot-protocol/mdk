@@ -22,6 +22,7 @@ pub mod maintenance;
 pub mod message;
 pub mod peeler;
 pub mod polls;
+pub mod ratchet_tree_reference;
 pub mod storage;
 pub mod threads;
 pub mod transport;
@@ -111,6 +112,13 @@ pub use polls::{
     PollOptionDefinition, PollOptionResult, PollProjection, PollType, PollVote, PollVotePage,
     parse_poll, parse_poll_response, poll_response_tags, poll_tags, validate_poll_response,
     validate_poll_selection,
+};
+pub use ratchet_tree_reference::{
+    RATCHET_TREE_AEAD_AAD, RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
+    RATCHET_TREE_MAX_LOCATOR_KIND_LEN, RATCHET_TREE_MAX_LOCATOR_VALUE_LEN,
+    RATCHET_TREE_MAX_LOCATORS, RATCHET_TREE_MIN_BLOB_SIZE, RATCHET_TREE_REFERENCE_CAPABILITY,
+    RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RATCHET_TREE_REFERENCE_FEATURE,
+    RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator, RatchetTreeReference,
 };
 pub use storage::{
     CapabilityStorage, CommittedMembers, CommittedRoster, CommittedRosterStorage,

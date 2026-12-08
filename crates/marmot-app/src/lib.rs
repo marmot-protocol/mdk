@@ -2740,6 +2740,8 @@ impl MarmotApp {
             post_join_advanced: false,
             key_package_lifecycle_changed: false,
             history_dispatch_changed: Default::default(),
+            ratchet_tree_fetch_changed: Default::default(),
+            ratchet_tree_receive: Box::default(),
             backups_configured: None,
             encrypted_media_not_required_epochs: HashMap::new(),
             checkpoint_route_refresh_recomputes: 0,
@@ -2897,6 +2899,33 @@ impl MarmotApp {
                 .directory()
                 .account_relay_list_status_for_account_id(&account.account_id_hex)?,
         })
+    }
+
+    /// Active Decision 7 expired external-ratchet-tree invite notices for
+    /// `label`, naming each delivery's authenticated transport sender, after
+    /// pruning notices past the 30-day retention window.
+    pub fn expired_ratchet_tree_invites(
+        &self,
+        label: &str,
+    ) -> Result<Vec<storage_sqlite::ExpiredRatchetTreeInvite>, AppError> {
+        let storage = self.account_storage(label)?.app_storage();
+        let cutoff = unix_now_seconds().saturating_sub(
+            client::ratchet_tree_receive::RatchetTreeFetchBudgets::default()
+                .max_hold_from_receipt_secs,
+        );
+        let _ = storage.prune_expired_ratchet_tree_invites(cutoff);
+        Ok(storage.list_expired_ratchet_tree_invites(false)?)
+    }
+
+    /// Dismiss one Decision 7 expired external-ratchet-tree invite notice for
+    /// `label`.
+    pub fn dismiss_expired_ratchet_tree_invite(
+        &self,
+        label: &str,
+        delivery_id_hex: &str,
+    ) -> Result<bool, AppError> {
+        let storage = self.account_storage(label)?.app_storage();
+        Ok(storage.dismiss_expired_ratchet_tree_invite(delivery_id_hex)?)
     }
 
     pub async fn publish_account_relay_lists(
@@ -9234,6 +9263,14 @@ fn app_feature_registry() -> FeatureRegistry {
             requires: AGENT_TEXT_STREAM_QUIC_RECEIVE_CAPABILITY,
             level: RequirementLevel::Optional,
             description: "retired agent text stream receive role",
+        },
+    );
+    registry.register(
+        cgka_traits::RATCHET_TREE_REFERENCE_FEATURE,
+        CapabilityRequirement {
+            requires: cgka_traits::RATCHET_TREE_REFERENCE_CAPABILITY,
+            level: RequirementLevel::Optional,
+            description: "external ratchet-tree reference receive support",
         },
     );
     registry

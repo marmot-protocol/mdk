@@ -536,6 +536,27 @@ impl AppClient {
                     Ok(HeldChat::LetGo) => {}
                 }
             }
+            if let Some(reference) = welcome.ratchet_tree.clone() {
+                match self
+                    .handle_stashed_sibling_welcome_v4(
+                        &record,
+                        &message_id,
+                        &welcome,
+                        &reference,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(super::ratchet_tree_receive::SiblingV4Disposition::Joined) => joined += 1,
+                    Ok(super::ratchet_tree_receive::SiblingV4Disposition::Held) => held += 1,
+                    Ok(super::ratchet_tree_receive::SiblingV4Disposition::Refused) => refused += 1,
+                    Ok(super::ratchet_tree_receive::SiblingV4Disposition::Expired) => expired += 1,
+                    Ok(super::ratchet_tree_receive::SiblingV4Disposition::Failed) | Err(_) => {
+                        failed += 1
+                    }
+                }
+                continue;
+            }
             match self
                 .runtime
                 .join_sibling_welcome(&message_id, &welcome, Some(Timestamp(record.created_at)))

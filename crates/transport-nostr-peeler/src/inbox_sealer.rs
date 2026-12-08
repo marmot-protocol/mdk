@@ -19,6 +19,10 @@ use cgka_traits::error::PeelerError;
 use cgka_traits::group_recovery::{AuthenticatedGroupRecovery, GroupRecoveryMessage};
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
 use cgka_traits::peeler::InboxSealer;
+use cgka_traits::ratchet_tree_reference::{
+    RATCHET_TREE_MAX_LOCATORS, RATCHET_TREE_MIN_BLOB_SIZE, RATCHET_TREE_REFERENCE_VERSION,
+    RatchetTreeLocator, RatchetTreeReference,
+};
 use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{MemberId, MessageId};
 use nostr::nips::nip59::UnwrappedGift;
@@ -31,6 +35,7 @@ use std::sync::Arc;
 
 const KEY_PACKAGE_EVENT_TAG: &str = "e";
 const WELCOME_RELAYS_TAG: &str = "relays";
+const RATCHET_TREE_TAG: &str = "ratchet_tree";
 /// Bound on the welcome rumor `relays` tag value count (#392). Parity with
 /// `MAX_RELAY_ENDPOINTS_PER_ROUTE` in `marmot-app`'s relay safety policy.
 const MAX_WELCOME_RELAYS: usize = 16;
@@ -216,6 +221,7 @@ impl NostrInboxSealer {
                 .map_err(|_| PeelerError::Malformed("welcome e tag is not 32 bytes".into()))?;
         let relays = rumor_single_tag_values(&unwrapped.rumor, WELCOME_RELAYS_TAG)?;
         validate_welcome_relays(&relays).map_err(PeelerError::Malformed)?;
+        let ratchet_tree_reference = extract_welcome_ratchet_tree_reference(&unwrapped.rumor)?;
 
         let welcome_bytes = BASE64_STANDARD
             .decode(unwrapped.rumor.content.as_bytes())
@@ -237,6 +243,7 @@ impl NostrInboxSealer {
                     created_at: Some(cgka_traits::Timestamp(unwrapped.rumor.created_at.as_secs())),
                     bytes: welcome_bytes,
                     key_package_event_id: Some(MessageId::new(key_package_event_id.to_vec())),
+                    ratchet_tree_reference,
                 },
                 origin: msg.clone(),
             }),
@@ -473,6 +480,111 @@ fn validate_welcome_relays(relays: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Extract and strictly validate the optional singleton `ratchet_tree` tag on
+/// a kind-444 Welcome rumor (`transports/nostr.md`).
+fn extract_welcome_ratchet_tree_reference(
+    rumor: &UnsignedEvent,
+) -> Result<Option<RatchetTreeReference>, PeelerError> {
+    let mut matches = rumor.tags.iter().filter_map(|tag| {
+        let slice = tag.as_slice();
+        (slice.first().map(String::as_str) == Some(RATCHET_TREE_TAG)).then_some(slice)
+    });
+    let Some(fields) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(PeelerError::Malformed(
+            "welcome rumor must contain at most one ratchet_tree tag".into(),
+        ));
+    }
+    // ["ratchet_tree", "1", <blob_sha256>, <blob_size>, <available_until>, <locator>, ...]
+    if !(6..=5 + RATCHET_TREE_MAX_LOCATORS).contains(&fields.len()) {
+        return Err(PeelerError::Malformed(
+            "welcome ratchet_tree tag has invalid field count".into(),
+        ));
+    }
+    if fields[1] != "1" {
+        return Err(PeelerError::Malformed(
+            "welcome ratchet_tree tag has unsupported version".into(),
+        ));
+    }
+    let blob_sha256 = parse_lowercase_hex_32(&fields[2])?;
+    let blob_size = parse_strict_u32(&fields[3])?;
+    if blob_size < RATCHET_TREE_MIN_BLOB_SIZE {
+        return Err(PeelerError::Malformed(
+            "welcome ratchet_tree blob_size is below minimum".into(),
+        ));
+    }
+    let available_until = parse_strict_u64(&fields[4])?;
+    let mut locators = Vec::with_capacity(fields.len() - 5);
+    for raw in &fields[5..] {
+        let Some((kind, value)) = raw.split_once(' ') else {
+            return Err(PeelerError::Malformed(
+                "welcome ratchet_tree locator is missing separator".into(),
+            ));
+        };
+        locators.push(RatchetTreeLocator {
+            kind: kind.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    let reference = RatchetTreeReference {
+        version: RATCHET_TREE_REFERENCE_VERSION,
+        blob_sha256,
+        blob_size,
+        available_until,
+        locators,
+    };
+    reference
+        .validate()
+        .map_err(|err| PeelerError::Malformed(err.to_owned()))?;
+    Ok(Some(reference))
+}
+
+fn parse_lowercase_hex_32(raw: &str) -> Result<[u8; 32], PeelerError> {
+    if raw.len() != 64
+        || !raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(PeelerError::Malformed(
+            "welcome ratchet_tree blob_sha256 must be 64 lowercase hex chars".into(),
+        ));
+    }
+    let bytes = hex::decode(raw).map_err(|_| {
+        PeelerError::Malformed("welcome ratchet_tree blob_sha256 is invalid hex".into())
+    })?;
+    bytes.try_into().map_err(|_| {
+        PeelerError::Malformed("welcome ratchet_tree blob_sha256 is not 32 bytes".into())
+    })
+}
+
+fn parse_strict_u32(raw: &str) -> Result<u32, PeelerError> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PeelerError::Malformed(
+            "welcome ratchet_tree blob_size must be a canonical unsigned decimal integer".into(),
+        ));
+    }
+    raw.parse::<u32>().map_err(|_| {
+        PeelerError::Malformed("welcome ratchet_tree blob_size must fit in u32".into())
+    })
+}
+
+fn parse_strict_u64(raw: &str) -> Result<u64, PeelerError> {
+    if raw.is_empty()
+        || (raw.starts_with('0') && raw.len() > 1)
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(PeelerError::Malformed(
+            "welcome ratchet_tree available_until must be a canonical unsigned decimal integer"
+                .into(),
+        ));
+    }
+    raw.parse::<u64>().map_err(|_| {
+        PeelerError::Malformed("welcome ratchet_tree available_until must fit in u64".into())
+    })
+}
+
 fn ensure_welcome_routing_matches(
     event: &NostrTransportEvent,
     msg: &TransportMessage,
@@ -635,6 +747,7 @@ mod tests {
                 // The engine decides from the `e` claim whether the delivery
                 // is addressed to this device, so it travels with the bytes.
                 key_package_event_id: Some(sample_welcome_metadata().key_package_event_id),
+                ratchet_tree_reference: None,
             }
         );
     }
@@ -1131,5 +1244,194 @@ mod tests {
             receiver_peeler.unseal(&bad_msg).await,
             Err(PeelerError::Malformed(_))
         ));
+    }
+
+    async fn welcome_rumor_with_ratchet_tree_tags(
+        sender: &Keys,
+        receiver: &Keys,
+        ratchet_tree_tags: &[&[&str]],
+    ) -> TransportMessage {
+        let mut tags = vec![
+            Tag::custom(
+                KEY_PACKAGE_EVENT_TAG,
+                [hex::encode(
+                    sample_welcome_metadata().key_package_event_id.as_slice(),
+                )],
+            ),
+            Tag::custom(WELCOME_RELAYS_TAG, ["wss://group-a.example"]),
+        ];
+        for fields in ratchet_tree_tags {
+            tags.push(Tag::custom(RATCHET_TREE_TAG, fields.iter().copied()));
+        }
+        let rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
+            BASE64_STANDARD.encode(b"mls welcome bytes"),
+        )
+        .tags(tags)
+        .finalize_unsigned(sender.public_key());
+        let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
+            .finalize(sender)
+            .unwrap();
+        NostrTransportEvent::from_nostr_event(&gift_wrap)
+            .unwrap()
+            .to_transport_message()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn welcome_peel_parses_valid_ratchet_tree_tag_and_skips_unknown_or_non_canonical_locators()
+     {
+        let sender = sender_keys();
+        let receiver = receiver_keys();
+        let receiver_peeler = sealer(&receiver);
+        let hash_hex = "ab".repeat(32);
+        let blossom = format!("blossom-v1 https://blossom.example/{hash_hex}");
+        let non_canonical_blossom = format!("blossom-v1 https://cdn.example/{hash_hex}.bin");
+        let unknown_kind = format!("ipfs-v1 ipfs://{hash_hex}");
+        let max_len_locator = format!("other-v1 {}", "x".repeat(2176));
+
+        let msg = welcome_rumor_with_ratchet_tree_tags(
+            &sender,
+            &receiver,
+            &[&[
+                "1",
+                &hash_hex,
+                "4294967295",
+                "0",
+                &blossom,
+                &non_canonical_blossom,
+                &unknown_kind,
+                &max_len_locator,
+            ]],
+        )
+        .await;
+        let peeled = receiver_peeler
+            .unseal(&msg)
+            .await
+            .expect("valid ratchet_tree tag with 4 distinct locators peels cleanly");
+        let PeeledContent::Welcome {
+            ratchet_tree_reference: Some(reference),
+            ..
+        } = peeled.content
+        else {
+            panic!("expected extracted ratchet_tree_reference");
+        };
+        assert_eq!(reference.version, 1);
+        assert_eq!(reference.blob_sha256, [0xab; 32]);
+        assert_eq!(reference.blob_size, u32::MAX);
+        assert_eq!(reference.available_until, 0);
+        assert_eq!(reference.locators.len(), 4);
+
+        // u64::MAX available_until and blob_size == 64 also accepted.
+        let min_size_max_ttl = format!("blossom-v1 https://b2.example/{hash_hex}");
+        let msg = welcome_rumor_with_ratchet_tree_tags(
+            &sender,
+            &receiver,
+            &[&[
+                "1",
+                &hash_hex,
+                "64",
+                "18446744073709551615",
+                &min_size_max_ttl,
+            ]],
+        )
+        .await;
+        assert!(receiver_peeler.unseal(&msg).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn welcome_peel_rejects_malformed_ratchet_tree_tags() {
+        let sender = sender_keys();
+        let receiver = receiver_keys();
+        let receiver_peeler = sealer(&receiver);
+        let hash_hex = "ab".repeat(32);
+        let valid_loc = format!("blossom-v1 https://blossom.example/{hash_hex}");
+        let valid_loc2 = format!("blossom-v1 https://b2.example/{hash_hex}");
+        let valid_loc3 = format!("blossom-v1 https://b3.example/{hash_hex}");
+        let valid_loc4 = format!("blossom-v1 https://b4.example/{hash_hex}");
+        let valid_loc5 = format!("blossom-v1 https://b5.example/{hash_hex}");
+
+        // Duplicate ratchet_tree tags
+        let dup_tags = welcome_rumor_with_ratchet_tree_tags(
+            &sender,
+            &receiver,
+            &[
+                &["1", &hash_hex, "64", "1800000000", &valid_loc],
+                &["1", &hash_hex, "64", "1800000000", &valid_loc2],
+            ],
+        )
+        .await;
+        assert!(matches!(
+            receiver_peeler.unseal(&dup_tags).await,
+            Err(PeelerError::Malformed(_))
+        ));
+
+        let bad_hex_upper = "AB".repeat(32);
+        let bad_hex_short = "ab".repeat(31);
+        let bad_double_space = format!("blossom-v1  https://blossom.example/{hash_hex}");
+        let bad_trailing_space = format!("blossom-v1 https://blossom.example/{hash_hex} ");
+        let bad_over_value = format!("blossom-v1 {}", "a".repeat(2177));
+        let bad_cases: Vec<Vec<&str>> = vec![
+            // Wrong versions
+            vec!["2", &hash_hex, "64", "1800000000", &valid_loc],
+            vec!["01", &hash_hex, "64", "1800000000", &valid_loc],
+            // Bad hashes
+            vec!["1", &bad_hex_upper, "64", "1800000000", &valid_loc],
+            vec!["1", &bad_hex_short, "64", "1800000000", &valid_loc],
+            // Bad blob_size
+            vec!["1", &hash_hex, "63", "1800000000", &valid_loc],
+            vec!["1", &hash_hex, "064", "1800000000", &valid_loc],
+            vec!["1", &hash_hex, "+64", "1800000000", &valid_loc],
+            vec!["1", &hash_hex, "4294967296", "1800000000", &valid_loc],
+            vec!["1", &hash_hex, "0", "1800000000", &valid_loc],
+            // Bad available_until
+            vec!["1", &hash_hex, "64", "00", &valid_loc],
+            vec!["1", &hash_hex, "64", "01", &valid_loc],
+            vec!["1", &hash_hex, "64", "-1", &valid_loc],
+            vec!["1", &hash_hex, "64", "18446744073709551616", &valid_loc],
+            // Locator count bounds & uniqueness
+            vec!["1", &hash_hex, "64", "1800000000"],
+            vec![
+                "1",
+                &hash_hex,
+                "64",
+                "1800000000",
+                &valid_loc,
+                &valid_loc2,
+                &valid_loc3,
+                &valid_loc4,
+                &valid_loc5,
+            ],
+            vec!["1", &hash_hex, "64", "1800000000", &valid_loc, &valid_loc],
+            // Malformed locator strings & kinds
+            vec!["1", &hash_hex, "64", "1800000000", "blossom-v1"],
+            vec!["1", &hash_hex, "64", "1800000000", &bad_double_space],
+            vec!["1", &hash_hex, "64", "1800000000", &bad_trailing_space],
+            vec![
+                "1",
+                &hash_hex,
+                "64",
+                "1800000000",
+                "Blossom https://b.example",
+            ],
+            vec![
+                "1",
+                &hash_hex,
+                "64",
+                "1800000000",
+                "blossom_v1 https://b.example",
+            ],
+            vec!["1", &hash_hex, "64", "1800000000", &bad_over_value],
+        ];
+        for fields in bad_cases {
+            let msg = welcome_rumor_with_ratchet_tree_tags(&sender, &receiver, &[&fields]).await;
+            assert!(
+                matches!(
+                    receiver_peeler.unseal(&msg).await,
+                    Err(PeelerError::Malformed(_))
+                ),
+                "malformed ratchet_tree tag should be rejected: {fields:?}"
+            );
+        }
     }
 }

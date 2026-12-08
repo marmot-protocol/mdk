@@ -411,6 +411,7 @@ fn fuzz_inbox_sealer(cursor: &mut BoundedCursor<'_>) {
                             created_at: Some(FIXED_TIMESTAMP),
                             bytes: welcome_bytes,
                             key_package_event_id: Some(MessageId::new(kp_id.to_vec())),
+                            ratchet_tree_reference: None,
                         }
                     );
                     assert!(prov.is_some());

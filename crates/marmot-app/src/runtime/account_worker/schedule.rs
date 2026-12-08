@@ -59,6 +59,8 @@ pub(super) enum Job {
     Push,
     /// History uploads, fetches, backup passes and restores.
     HistoryDispatch,
+    /// Out-of-band external ratchet-tree fetches and expiry sweeps.
+    RatchetTreeFetch,
     /// Session maintenance (`run_due_maintenance`), at the earliest time its
     /// data gives (mdk#3265).
     SessionMaintenance,
@@ -67,7 +69,7 @@ pub(super) enum Job {
 }
 
 impl Job {
-    pub(super) const ALL: [Self; 15] = [
+    pub(super) const ALL: [Self; 16] = [
         Self::Recovery,
         Self::PostJoin,
         Self::AttachmentPass,
@@ -81,6 +83,7 @@ impl Job {
         Self::KeyPackageCatchUp,
         Self::Push,
         Self::HistoryDispatch,
+        Self::RatchetTreeFetch,
         Self::SessionMaintenance,
         Self::RelayConfig,
     ];
@@ -100,6 +103,7 @@ impl Job {
             Self::KeyPackageCatchUp => "key_package_catch_up",
             Self::Push => "push",
             Self::HistoryDispatch => "history_dispatch",
+            Self::RatchetTreeFetch => "ratchet_tree_fetch",
             Self::SessionMaintenance => "session_maintenance",
             Self::RelayConfig => "relay_config",
         }

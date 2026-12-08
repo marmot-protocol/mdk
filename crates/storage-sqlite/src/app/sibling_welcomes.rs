@@ -26,6 +26,64 @@ pub struct StashedSiblingWelcome {
     pub held_group_id_hex: Option<String>,
 }
 
+pub(crate) enum StashSiblingOutcome {
+    Inserted,
+    AlreadyPresent,
+    FullUnheld,
+}
+
+pub(crate) fn stash_sibling_welcome_on_conn(
+    conn: &rusqlite::Connection,
+    welcome: &StashedSiblingWelcome,
+) -> StorageResult<StashSiblingOutcome> {
+    let (kept, already): (i64, bool) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(message_id_hex = ?1), 0) > 0
+             FROM sibling_welcomes_received",
+            params![welcome.message_id_hex],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .storage()?;
+    if already {
+        return Ok(StashSiblingOutcome::AlreadyPresent);
+    }
+    if i64_to_u64(kept)? >= MAX_STASHED_SIBLING_WELCOMES as u64 {
+        let evicted = conn
+            .execute_cached(
+                "DELETE FROM sibling_welcomes_received WHERE message_id_hex = (
+                     SELECT message_id_hex FROM sibling_welcomes_received
+                     WHERE held_group_id_hex IS NOT NULL
+                     ORDER BY received_at, message_id_hex LIMIT 1
+                 )",
+                [],
+            )
+            .storage()?;
+        if evicted == 0 {
+            return Ok(StashSiblingOutcome::FullUnheld);
+        }
+    }
+    let held_group_id_hex = canonical_group_id_hex_opt(welcome.held_group_id_hex.as_deref());
+    let inserted = conn
+        .execute_cached(
+            "INSERT INTO sibling_welcomes_received
+                 (message_id_hex, content, created_at, received_at, held_group_id_hex)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                welcome.message_id_hex,
+                welcome.content,
+                u64_to_i64(welcome.created_at)?,
+                u64_to_i64(welcome.received_at)?,
+                held_group_id_hex.as_deref()
+            ],
+        )
+        .storage()?;
+    Ok(if inserted == 1 {
+        StashSiblingOutcome::Inserted
+    } else {
+        StashSiblingOutcome::AlreadyPresent
+    })
+}
+
 impl SqliteAppStorage {
     /// Keep an admitted sibling Welcome until it is joined, in place of the
     /// oldest held one when [`MAX_STASHED_SIBLING_WELCOMES`] are kept. `false`
@@ -33,49 +91,14 @@ impl SqliteAppStorage {
     pub fn stash_sibling_welcome(&self, welcome: &StashedSiblingWelcome) -> StorageResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().storage()?;
-        let (kept, already): (i64, bool) = tx
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(message_id_hex = ?1), 0) > 0
-                 FROM sibling_welcomes_received",
-                params![welcome.message_id_hex],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .storage()?;
-        if already {
-            return Ok(false);
-        }
-        if i64_to_u64(kept)? >= MAX_STASHED_SIBLING_WELCOMES as u64 {
-            let evicted = tx
-                .execute_cached(
-                    "DELETE FROM sibling_welcomes_received WHERE message_id_hex = (
-                         SELECT message_id_hex FROM sibling_welcomes_received
-                         WHERE held_group_id_hex IS NOT NULL
-                         ORDER BY received_at, message_id_hex LIMIT 1
-                     )",
-                    [],
-                )
-                .storage()?;
-            if evicted == 0 {
-                return Ok(false);
+        let outcome = stash_sibling_welcome_on_conn(&tx, welcome)?;
+        match outcome {
+            StashSiblingOutcome::Inserted => {
+                tx.commit().storage()?;
+                Ok(true)
             }
+            StashSiblingOutcome::AlreadyPresent | StashSiblingOutcome::FullUnheld => Ok(false),
         }
-        let held_group_id_hex = canonical_group_id_hex_opt(welcome.held_group_id_hex.as_deref());
-        let inserted = tx
-            .execute_cached(
-                "INSERT INTO sibling_welcomes_received
-                     (message_id_hex, content, created_at, received_at, held_group_id_hex)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    welcome.message_id_hex,
-                    welcome.content,
-                    u64_to_i64(welcome.created_at)?,
-                    u64_to_i64(welcome.received_at)?,
-                    held_group_id_hex.as_deref()
-                ],
-            )
-            .storage()?;
-        tx.commit().storage()?;
-        Ok(inserted == 1)
     }
 
     /// Every stashed sibling Welcome, oldest first.

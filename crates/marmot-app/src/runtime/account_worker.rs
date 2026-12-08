@@ -1759,6 +1759,7 @@ async fn run_app_runtime_account_worker(
         permits: Arc::new(Semaphore::new(MEDIA_HTTP_IN_FLIGHT_LIMIT)),
         prepared_group_image_uploads,
         history_blobs: HistoryBlobFlights::default(),
+        pending_confirm_rejoins: Mutex::new(VecDeque::new()),
         backup_background_conditions: shared.backup_background_conditions.clone(),
         tasks: worker_tasks.clone(),
     };
@@ -2108,6 +2109,12 @@ async fn run_app_runtime_account_worker(
                 && client.backup_eligibility_changed())
         {
             schedule.wake(schedule::Job::HistoryDispatch);
+        }
+        if client
+            .ratchet_tree_fetch_changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            schedule.wake(schedule::Job::RatchetTreeFetch);
         }
         // Tests turn this wake off to show the watchdog finds owed timing.
         #[cfg(test)]
@@ -2600,7 +2607,7 @@ async fn run_app_runtime_account_worker(
                 client.open_read_state_unit();
                 match done {
                     Some(done) => {
-                        let history_unsettled = crate::client::boxed(|| {
+                        let settled = crate::client::boxed(|| {
                             complete_media_http(&mut client, done, &shared, &media_http)
                         })
                         .await;
@@ -2609,12 +2616,22 @@ async fn run_app_runtime_account_worker(
                         maintenance_due_dirty = true;
                         // Ordinary transfers return the same credits used by
                         // restore; resume only after completion released one.
+                        // Foreground external-tree rejoin confirmations take freed
+                        // media slots ahead of background work.
+                        dispatch_pending_confirm_rejoins(&media_http);
                         dispatch_backup_restore(&mut client, &media_http);
                         dispatch_backup_pass(&mut client, &media_http);
+                        dispatch_ratchet_tree_fetches(&mut client, &media_http);
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
                         // maintenance pass.
                         publish_client_pending_projection_updates(
+                            &mut client,
+                            &events,
+                            &account_id_hex,
+                            &account_label,
+                        );
+                        publish_client_pending_applied_summary(
                             &mut client,
                             &events,
                             &account_id_hex,
@@ -2626,15 +2643,42 @@ async fn run_app_runtime_account_worker(
                             &account_id_hex,
                             &account_label,
                         );
+                        if let Some((respond, result)) = settled.confirm_rejoin_reply {
+                            let _ = reply(respond, result, &client);
+                        }
+                        scheduled_runtime_group_subscription_refresh.observe_pending(
+                            client.has_pending_runtime_group_subscription_refresh(),
+                            &command_tx,
+                        );
+                        scheduled_push_retry.observe_pending(
+                            client.has_pending_push_registration_work(),
+                            &command_tx,
+                        );
                         avatar_due = true;
                         attachment_due = true;
+                        if settled.ratchet_tree_joined {
+                            schedule.wake(schedule::Job::PostJoin);
+                            schedule.wake(schedule::Job::Recovery);
+                        }
+                        if settled.ratchet_tree_completed
+                            || client
+                                .ratchet_tree_fetch_changed
+                                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            schedule.arm_wall(
+                                schedule::Job::RatchetTreeFetch,
+                                client.ratchet_tree_fetch_next_at(),
+                                crate::unix_now_seconds(),
+                                TokioInstant::now(),
+                            );
+                        }
                         // A slot freed, and a history transfer may have
                         // finished or backed off. One that failed and could
                         // not record its deferral is still due now: retry it
                         // in 15 s, never in a tight loop. A later completion
                         // wakes dispatch and may retry it sooner; it is still
                         // never more than once per completion.
-                        if history_unsettled {
+                        if settled.history_unsettled {
                             schedule.arm(
                                 schedule::Job::HistoryDispatch,
                                 Some(TokioInstant::now() + schedule::RETRY_WHILE_OWED),
@@ -4100,6 +4144,17 @@ async fn run_app_runtime_account_worker(
                     TokioInstant::now(),
                 );
             }
+            if schedule.due(schedule::Job::RatchetTreeFetch, now, now_wall) {
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceRatchetTreeFetch);
+                dispatch_ratchet_tree_fetches(&mut client, &media_http);
+                step.finish(TelemetryOutcome::Success);
+                schedule.arm_wall(
+                    schedule::Job::RatchetTreeFetch,
+                    client.ratchet_tree_fetch_next_at(),
+                    crate::unix_now_seconds(),
+                    TokioInstant::now(),
+                );
+            }
             if schedule.due(schedule::Job::RelayConfig, now, now_wall) {
                 if relay_config_work == RelayConfigWork::Retry {
                     relay_config_work = RelayConfigWork::Ready;
@@ -4443,6 +4498,9 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
         schedule::Job::HistoryDispatch => client
             .history_dispatch_next_at()
             .is_some_and(|at| at <= crate::unix_now_seconds()),
+        schedule::Job::RatchetTreeFetch => client
+            .ratchet_tree_fetch_next_at()
+            .is_some_and(|at| at <= crate::unix_now_seconds()),
         schedule::Job::RelayConfig => flags.relay_config_retry,
         // Its own check compares its plan with its due time (mdk#3265).
         schedule::Job::SessionMaintenance => false,
@@ -4771,6 +4829,7 @@ fn watchdog_missed_wake_op(job: schedule::Job) -> RuntimeOp {
         Job::KeyPackageCatchUp => RuntimeOp::WatchdogMissedWakeKeyPackageCatchUp,
         Job::Push => RuntimeOp::WatchdogMissedWakePush,
         Job::HistoryDispatch => RuntimeOp::WatchdogMissedWakeHistoryDispatch,
+        Job::RatchetTreeFetch => RuntimeOp::WatchdogMissedWakeRatchetTreeFetch,
         Job::SessionMaintenance => RuntimeOp::WatchdogMissedWakeSessionMaintenance,
         Job::RelayConfig => RuntimeOp::WatchdogMissedWakeRelayConfig,
     }
@@ -5670,16 +5729,59 @@ async fn handle_startup_hydration_command(
             token,
             respond,
         } => {
-            wait.take_up();
-            let result = client.confirm_group_rejoin(&welcome_id, &token).await;
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
-            let _ = reply(respond, result, client);
+            match client
+                .prepare_confirm_group_rejoin_step(&welcome_id, &token)
+                .await
+            {
+                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
+                    wait.take_up();
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    let _ = reply(respond, result, client);
+                }
+                Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
+                    // External-tree Blossom fetches must run off the worker; defer
+                    // until startup hydration finishes and steady-state `spawn_media_http`
+                    // runs with media permits.
+                    client.cancel_prepared_confirm_rejoin_fetch(fetch);
+                    deferred.push(DeferredStartupCommand::Command(Box::new(
+                        QueuedCommand::from_parts(
+                            AccountWorkerCommand::ConfirmGroupRejoin {
+                                welcome_id,
+                                token,
+                                respond,
+                            },
+                            wait,
+                        ),
+                    )));
+                }
+                Err(err) => {
+                    wait.take_up();
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    let _ = reply(respond, Err(err), client);
+                }
+            }
         }
         AccountWorkerCommand::DeclineGroupRejoin {
             welcome_id,
@@ -5901,6 +6003,34 @@ async fn handle_startup_hydration_command(
 /// background admission keeps free for foreground work.
 pub(crate) const MEDIA_HTTP_IN_FLIGHT_LIMIT: usize = super::ATTACHMENT_TRANSFER_LIMIT + 1;
 
+#[cfg(test)]
+pub(crate) async fn startup_hydration_confirm_rejoin_defers_for_test(
+    client: &mut AppClient,
+    welcome_id: &cgka_traits::MessageId,
+    token: &[u8],
+) -> bool {
+    let (events, _) = broadcast::channel(16);
+    let mut deferred = Vec::new();
+    let mut setup = None;
+    let (respond, _rx) = oneshot::channel();
+    handle_startup_hydration_command(
+        client,
+        QueuedCommand::unobserved(AccountWorkerCommand::ConfirmGroupRejoin {
+            welcome_id: welcome_id.clone(),
+            token: token.to_vec(),
+            respond,
+        }),
+        &mut deferred,
+        &events,
+        "",
+        &client.state.label.clone(),
+        &RuntimeSharedServices::default(),
+        &mut setup,
+    )
+    .await;
+    !deferred.is_empty()
+}
+
 /// Maximum host commands buffered in memory while a long unit (startup
 /// hydration, startup sync, catch-up, or `defer_commands_until`) holds the
 /// worker. Once reached, host channel admissions pause so callers experience
@@ -5952,6 +6082,11 @@ impl WorkerTaskScope {
     }
 }
 
+struct PendingConfirmRejoinTask {
+    fetch: crate::client::PreparedConfirmRejoinFetch,
+    respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+}
+
 struct MediaHttpContext {
     product: marmot_observability::ProductRecorder,
     tx: mpsc::UnboundedSender<MediaHttpDone>,
@@ -5962,6 +6097,8 @@ struct MediaHttpContext {
     prepared_group_image_uploads: Arc<Mutex<HashSet<String>>>,
     /// The history upload and fetch running, at most one of each.
     history_blobs: HistoryBlobFlights,
+    /// Foreground external-tree rejoin fetches waiting for a free media permit.
+    pending_confirm_rejoins: Mutex<VecDeque<PendingConfirmRejoinTask>>,
     /// Shared latest platform facts; the worker owns no independent copy.
     backup_background_conditions: watch::Sender<super::BackupBackgroundConditions>,
     /// Tracks every detached async/blocking task for this worker and cancels
@@ -6048,6 +6185,69 @@ fn dispatch_history_blobs(client: &mut AppClient, media_http: &MediaHttpContext)
     }
     dispatch_backup_pass(client, media_http);
     dispatch_backup_restore(client, media_http);
+}
+
+fn dispatch_pending_confirm_rejoins(media_http: &MediaHttpContext) {
+    while !media_http.permits.is_closed() && media_http.permits.available_permits() > 0 {
+        let Some(task) = media_http
+            .pending_confirm_rejoins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+        else {
+            break;
+        };
+        let Ok(permit) = media_http.permits.clone().try_acquire_owned() else {
+            media_http
+                .pending_confirm_rejoins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_front(task);
+            break;
+        };
+        let PendingConfirmRejoinTask { fetch, respond } = task;
+        spawn_media_http(media_http, permit, fetch.run(), move |(state, result)| {
+            MediaHttpCompletion::ConfirmRejoinFetch {
+                state,
+                result,
+                respond,
+            }
+        });
+    }
+}
+
+/// Start up to available background media permits of held external
+/// ratchet-tree fetches off the account worker, reserving one slot for
+/// foreground commands.
+fn dispatch_ratchet_tree_fetches(client: &mut AppClient, media_http: &MediaHttpContext) {
+    for _ in 0..MEDIA_HTTP_IN_FLIGHT_LIMIT {
+        if media_http.permits.available_permits() <= 1 {
+            break;
+        }
+        let Ok(permit) = media_http.permits.clone().try_acquire_owned() else {
+            break;
+        };
+        match client.prepare_ratchet_tree_fetch() {
+            Ok(Some(fetch)) => {
+                spawn_media_http(
+                    media_http,
+                    permit,
+                    fetch.run(),
+                    MediaHttpCompletion::RatchetTreeFetch,
+                );
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::runtime",
+                    method = "dispatch_ratchet_tree_fetches",
+                    error_kind = error.privacy_safe_kind(),
+                    "ratchet-tree fetch preparation deferred"
+                );
+                break;
+            }
+        }
+    }
 }
 
 /// Admit new background backup work only under currently reported host
@@ -6225,6 +6425,12 @@ enum MediaHttpCompletion {
     HistoryFetch(crate::client::HistoryFetchOutcome),
     BackupPass(crate::client::BackupPassOutcome),
     BackupRestore(crate::client::backup_restore::BackupRestoreOutcome),
+    RatchetTreeFetch(crate::client::RatchetTreeFetchOutcome),
+    ConfirmRejoinFetch {
+        state: Box<crate::client::PreparedConfirmRejoinFinish>,
+        result: crate::media::RatchetTreeBlobFetchResult,
+        respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+    },
 }
 
 fn schedule_avatar_acquisition(
@@ -6400,16 +6606,27 @@ fn prepared_group_image_upload_is_in_flight(
         .unwrap_or(false)
 }
 
-/// Settle one media completion on the worker. Returns whether it was a
-/// history upload or fetch that failed without settling: its deferral was not
-/// written, so it is still due now, and the caller retries it later rather
-/// than at once (mdk#2923).
+type ConfirmRejoinReply = (
+    oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+    Result<crate::GroupRecoveryStatus, AppError>,
+);
+
+#[derive(Default)]
+struct MediaHttpSettled {
+    history_unsettled: bool,
+    ratchet_tree_completed: bool,
+    ratchet_tree_joined: bool,
+    confirm_rejoin_reply: Option<ConfirmRejoinReply>,
+}
+
+/// Settle one media completion on the worker. Returns settlement flags and any
+/// deferred `ConfirmGroupRejoin` reply to send after projection publishing.
 async fn complete_media_http(
     client: &mut AppClient,
     done: MediaHttpDone,
     shared: &RuntimeSharedServices,
     media_http: &MediaHttpContext,
-) -> bool {
+) -> MediaHttpSettled {
     let MediaHttpDone {
         permit,
         completion,
@@ -6431,7 +6648,10 @@ async fn complete_media_http(
             if settled {
                 dispatch_history_blobs(client, media_http);
             }
-            return !settled;
+            return MediaHttpSettled {
+                history_unsettled: !settled,
+                ..Default::default()
+            };
         }
         MediaHttpCompletion::HistoryFetch(outcome) => {
             let settled = client.finish_history_fetch(outcome);
@@ -6445,7 +6665,10 @@ async fn complete_media_http(
             if settled {
                 dispatch_history_blobs(client, media_http);
             }
-            return !settled;
+            return MediaHttpSettled {
+                history_unsettled: !settled,
+                ..Default::default()
+            };
         }
         MediaHttpCompletion::BackupRestore(outcome) => {
             client.finish_backup_restore(outcome);
@@ -6455,7 +6678,7 @@ async fn complete_media_http(
                 .restore
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             dispatch_backup_restore(client, media_http);
-            return false;
+            return MediaHttpSettled::default();
         }
         MediaHttpCompletion::BackupPass(outcome) => {
             client.finish_backup_pass(outcome).await;
@@ -6464,7 +6687,34 @@ async fn complete_media_http(
             if let Some(completion) = completion {
                 completion.send_replace(true);
             }
-            return false;
+            return MediaHttpSettled::default();
+        }
+        MediaHttpCompletion::RatchetTreeFetch(outcome) => {
+            let joined = client.finish_ratchet_tree_fetch(outcome).await;
+            drop(permit);
+            dispatch_ratchet_tree_fetches(client, media_http);
+            return MediaHttpSettled {
+                ratchet_tree_completed: true,
+                ratchet_tree_joined: joined,
+                ..Default::default()
+            };
+        }
+        MediaHttpCompletion::ConfirmRejoinFetch {
+            state,
+            result,
+            respond,
+        } => {
+            let result = client
+                .finish_confirm_group_rejoin_step(*state, result)
+                .await;
+            drop(permit);
+            let joined = result.is_ok();
+            return MediaHttpSettled {
+                ratchet_tree_completed: true,
+                ratchet_tree_joined: joined,
+                confirm_rejoin_reply: Some((respond, result)),
+                ..Default::default()
+            };
         }
         MediaHttpCompletion::Attachment {
             job,
@@ -6507,7 +6757,7 @@ async fn complete_media_http(
                         cancellation: None,
                     });
                 });
-                return false;
+                return MediaHttpSettled::default();
             }
             if attachments::complete_acquired(client, &job, result).is_err() {
                 tracing::warn!(target: "marmot_app::runtime", method = "attachment_acquisition",
@@ -6558,7 +6808,7 @@ async fn complete_media_http(
                             cancellation: None,
                         });
                     });
-                    return false;
+                    return MediaHttpSettled::default();
                 }
                 Err(error) => {
                     if let Ok(storage) = client.app.account_storage(&client.state.label) {
@@ -6677,7 +6927,7 @@ async fn complete_media_http(
         }
     }
     drop(permit);
-    false
+    MediaHttpSettled::default()
 }
 
 /// Run `emit`, which only broadcasts what the turn already wrote, behind one
@@ -8481,15 +8731,61 @@ fn account_worker_command_future<'a>(
             token,
             respond,
         } => crate::client::boxed(move || async move {
-            let result = client.confirm_group_rejoin(&welcome_id, &token).await;
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
-            let _ = reply(respond, result, client);
+            match client
+                .prepare_confirm_group_rejoin_step(&welcome_id, &token)
+                .await
+            {
+                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    let _ = reply(respond, result, client);
+                }
+                Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
+                    if let Ok(permit) = media_http.permits.clone().try_acquire_owned() {
+                        spawn_media_http(
+                            media_http,
+                            permit,
+                            fetch.run(),
+                            move |(state, result)| MediaHttpCompletion::ConfirmRejoinFetch {
+                                state,
+                                result,
+                                respond,
+                            },
+                        );
+                    } else {
+                        media_http
+                            .pending_confirm_rejoins
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push_back(PendingConfirmRejoinTask { fetch, respond });
+                    }
+                }
+                Err(err) => {
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    let _ = reply(respond, Err(err), client);
+                }
+            }
             true
         }),
         AccountWorkerCommand::DeclineGroupRejoin {
@@ -12552,6 +12848,160 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inline_confirm_group_rejoin_answers_even_while_media_permits_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let _alice_acc = home.create_account("alice").unwrap();
+        let bob_acc = home.create_account("bob").unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(relay.clone());
+        crate::tests::remember_test_member_inbox(
+            &app,
+            &bob_acc.account_id_hex,
+            "wss://relay.example",
+        );
+
+        let mut alice = app.client("alice").await.unwrap();
+        let mut bob = app.client("bob").await.unwrap();
+        bob.publish_key_package().await.unwrap();
+        let group_id = alice
+            .create_group("inline-rejoin-permits", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+
+        async fn deliver_pending_welcomes(
+            bob_client: &mut AppClient,
+            relay: &ScriptedPushRelayClient,
+            from_idx: usize,
+        ) {
+            let events = relay.published_events.lock().unwrap()[from_idx..].to_vec();
+            for ev in events {
+                if ev.kind == 1059 {
+                    bob_client
+                        .ingest_received_delivery(cgka_traits::TransportDelivery {
+                            account_id: bob_client.runtime.self_id().clone(),
+                            group_id_hint: None,
+                            message: ev.to_transport_message().unwrap(),
+                            received_at: cgka_traits::transport::Timestamp(
+                                crate::unix_now_seconds(),
+                            ),
+                            source: cgka_traits::TransportDeliverySource {
+                                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+                                endpoint: None,
+                                subscription_id: None,
+                                wire: None,
+                            },
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        let c1 = relay.published_events.lock().unwrap().len();
+        alice
+            .invite_members(&group_id, &[bob_acc.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("alice invites bob");
+        deliver_pending_welcomes(&mut bob, &relay, c1).await;
+        assert!(bob.state_group_record(&group_id).is_some());
+
+        // Remove Bob behind his back (never deliver the removal commit) and re-invite inline.
+        alice
+            .remove_members(&group_id, &[bob_acc.account_id_hex.as_str()])
+            .await
+            .unwrap();
+        bob.publish_key_package().await.unwrap();
+        let c2 = relay.published_events.lock().unwrap().len();
+        alice
+            .invite_members(&group_id, &[bob_acc.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("alice re-invites bob inline");
+        deliver_pending_welcomes(&mut bob, &relay, c2).await;
+
+        let offer = bob
+            .group_recovery_status(&group_id)
+            .unwrap()
+            .rejoin_invitations
+            .pop()
+            .expect("inline rejoin offer stored");
+        let welcome_id = cgka_traits::MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
+        let token = hex::decode(&offer.local_state_token).unwrap();
+
+        let (events, _) = broadcast::channel(16);
+        let shared = RuntimeSharedServices::default();
+        let mut scheduled_convergence = ScheduledConvergence::new(Duration::ZERO);
+        let unit = WorkerUnitGauge::default();
+        let (commands_tx, host_rx) = WorkerCommands::host_channel(8, unit.clone());
+        let (mut inbox, _own) = WorkerInbox::new_host(host_rx);
+        let mut pending = VecDeque::new();
+        let (media_http, _media_rx) = media_http_context(MEDIA_HTTP_IN_FLIGHT_LIMIT);
+        let mut held_permits = Vec::new();
+        for _ in 0..MEDIA_HTTP_IN_FLIGHT_LIMIT {
+            held_permits.push(media_http.permits.clone().try_acquire_owned().unwrap());
+        }
+        assert_eq!(media_http.permits.available_permits(), 0);
+
+        let (respond, confirm) = oneshot::channel();
+        commands_tx
+            .try_send(AccountWorkerCommand::ConfirmGroupRejoin {
+                welcome_id,
+                token,
+                respond,
+            })
+            .unwrap();
+        let queued = inbox.try_recv().unwrap();
+
+        handle_account_worker_command(
+            &mut bob,
+            queued,
+            AccountWorkerCommandContext {
+                commands: &mut inbox,
+                pending: &mut pending,
+                app: &app,
+                events: &events,
+                account_id_hex: &bob_acc.account_id_hex,
+                account_label: "bob",
+                shared: &shared,
+                media_http: &media_http,
+                scheduled_convergence: &mut scheduled_convergence,
+                recovery_runner: None,
+                unit: &unit,
+                sign_in_held: false,
+            },
+        )
+        .await;
+
+        assert!(
+            pending.is_empty(),
+            "ConfirmGroupRejoin must not block behind held media permits"
+        );
+        assert!(
+            media_http
+                .pending_confirm_rejoins
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "inline rejoin confirmation must complete immediately without queueing for a media permit"
+        );
+        let status = confirm
+            .await
+            .unwrap()
+            .expect("real inline rejoin offer must confirm while all media permits are held");
+        assert!(status.rejoin_invitations.is_empty());
+        assert!(bob.send(&group_id, b"after-inline-rejoin").await.is_ok());
+        drop(held_permits);
+    }
+
     #[test]
     fn generated_setup_priority_selects_the_exact_durable_initial_key_package() {
         for phase in [
@@ -12631,6 +13081,7 @@ mod tests {
                 permits: Arc::new(Semaphore::new(limit)),
                 prepared_group_image_uploads: Arc::new(Mutex::new(HashSet::new())),
                 history_blobs: HistoryBlobFlights::default(),
+                pending_confirm_rejoins: Mutex::new(VecDeque::new()),
                 backup_background_conditions: watch::channel(
                     crate::runtime::BackupBackgroundConditions::default(),
                 )
