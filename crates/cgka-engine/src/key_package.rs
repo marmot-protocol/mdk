@@ -470,8 +470,20 @@ impl KeyPackageRequirements {
     /// Validate identity, lifetime, profile, ciphersuite, and required capabilities.
     /// Client labels never participate in this admission check.
     pub fn validate(&self, package: &KeyPackage) -> Result<(), EngineError> {
+        self.validate_for_ciphersuite_ids(package, &[u16::from(self.ciphersuite)])
+    }
+
+    /// Validate identity, lifetime, profile, membership in `allowed_ciphersuites`,
+    /// and required capabilities. Client labels never participate in this admission check.
+    pub fn validate_for_ciphersuite_ids(
+        &self,
+        package: &KeyPackage,
+        allowed_ciphersuites: &[u16],
+    ) -> Result<(), EngineError> {
         let parsed = parse_invitation_key_package(package)?;
-        if package.protocol_profile != self.profile || parsed.ciphersuite() != self.ciphersuite {
+        if package.protocol_profile != self.profile
+            || !allowed_ciphersuites.contains(&u16::from(parsed.ciphersuite()))
+        {
             return Err(EngineError::Other(
                 "KeyPackage does not match target group profile or ciphersuite".into(),
             ));
@@ -1387,5 +1399,111 @@ mod tests {
             assert_eq!(hex::decode(&meta.key_package_ref_hex).unwrap().len(), 48);
             assert_eq!(meta.protocol_profile, ProtocolProfile::Current);
         }
+    }
+
+    #[test]
+    fn validate_for_ciphersuite_ids_accepts_allowed_and_reports_incompatible_suite() {
+        use crate::account_identity_proof::{
+            AccountIdentityProofRequest, AccountIdentityProofSigner,
+        };
+        use crate::feature_registry::FeatureRegistry;
+        use crate::identity::Identity;
+        use nostr::prelude::{FinalizeEvent, Keys};
+        use openmls::prelude::Ciphersuite;
+        use openmls_rust_crypto::OpenMlsRustCrypto;
+
+        struct TestProofSigner(Keys);
+        impl AccountIdentityProofSigner for TestProofSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                Ok(request
+                    .proof_event()?
+                    .finalize(&self.0)
+                    .map_err(|e| e.to_string())?
+                    .sig
+                    .to_bytes())
+            }
+        }
+
+        let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let proof_signer = TestProofSigner(Keys::generate());
+        let account_bytes = proof_signer.0.public_key().to_bytes().to_vec();
+        let crypto = OpenMlsRustCrypto::default();
+        let suites = [
+            crate::DEFAULT_CIPHERSUITE,
+            Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
+        ];
+        let identity = Identity::load_or_generate_for_ciphersuites(
+            crate::DEFAULT_CIPHERSUITE,
+            &suites,
+            account_bytes,
+            &store,
+            crypto.crypto(),
+            ProtocolProfile::Current,
+            Timestamp(1_700_000_000),
+            &proof_signer,
+        )
+        .unwrap();
+        let registry = FeatureRegistry::default();
+        let components = cgka_traits::app_components::AppComponentSet::from(
+            cgka_traits::default_group_components(),
+        );
+        let build_kp = |suite| {
+            let caps = leaf_capabilities(&registry, &suites, suite, ProtocolProfile::Current);
+            let leaf_extensions = identity
+                .leaf_extensions_for(suite, &components, None)
+                .unwrap();
+            let signer_pair = identity.signer_for_ciphersuite(suite).unwrap();
+            let cred = identity.credential_with_key_for_ciphersuite(suite).unwrap();
+            let bundle = MlsKeyPackage::builder()
+                .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
+                .leaf_node_capabilities(caps)
+                .leaf_node_extensions(leaf_extensions)
+                .build(suite, &crypto, &signer_pair.signer(crypto.crypto()), cred)
+                .unwrap();
+            let bytes = MlsMessageOut::from(bundle.key_package().clone())
+                .tls_serialize_detached()
+                .unwrap();
+            KeyPackage::new(bytes).with_protocol_profile(ProtocolProfile::Current)
+        };
+
+        let kp_classical = build_kp(crate::DEFAULT_CIPHERSUITE);
+        let kp_pq = build_kp(Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44);
+
+        let req = KeyPackageRequirements {
+            profile: ProtocolProfile::Current,
+            ciphersuite: Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
+            required: crate::capabilities::with_implicit_default_capabilities(
+                cgka_traits::capabilities::GroupCapabilities {
+                    app_components: components,
+                    ..Default::default()
+                },
+            ),
+        };
+        let allowed = [
+            u16::from(Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44),
+            u16::from(crate::DEFAULT_CIPHERSUITE),
+        ];
+        assert!(
+            req.validate_for_ciphersuite_ids(&kp_classical, &allowed)
+                .is_ok()
+        );
+        assert!(req.validate_for_ciphersuite_ids(&kp_pq, &allowed).is_ok());
+
+        let pq_only = [u16::from(
+            Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
+        )];
+        let err = req
+            .validate_for_ciphersuite_ids(&kp_classical, &pq_only)
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                EngineError::Other(msg) if msg == "KeyPackage does not match target group profile or ciphersuite"
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

@@ -700,13 +700,23 @@ struct Candidate<'a> {
 /// requirements. Relay provenance and the selection verdict are not cached.
 pub(crate) struct KeyPackageValidation<'r> {
     requirements: Option<&'r KeyPackageRequirements>,
+    allowed_ciphersuites: Option<&'r [u16]>,
     checked: HashMap<String, MemoEntry>,
 }
 
 impl<'r> KeyPackageValidation<'r> {
+    #[cfg(test)]
     pub(crate) fn new(requirements: Option<&'r KeyPackageRequirements>) -> Self {
+        Self::for_ciphersuites(requirements, None)
+    }
+
+    pub(crate) fn for_ciphersuites(
+        requirements: Option<&'r KeyPackageRequirements>,
+        allowed_ciphersuites: Option<&'r [u16]>,
+    ) -> Self {
         Self {
             requirements,
+            allowed_ciphersuites,
             checked: HashMap::new(),
         }
     }
@@ -714,6 +724,7 @@ impl<'r> KeyPackageValidation<'r> {
 
 pub(crate) enum KeyPackageChecks<'a, 'r> {
     Direct(Option<&'r KeyPackageRequirements>),
+    DirectWithCiphersuites(Option<&'r KeyPackageRequirements>, &'r [u16]),
     Recovery(&'a mut KeyPackageValidation<'r>),
     Final(&'a mut KeyPackageValidation<'r>),
 }
@@ -728,8 +739,9 @@ impl KeyPackageChecks<'_, '_> {
         fence: Option<&KeyPackageJournalFence>,
     ) -> Result<Option<Candidate<'a>>, DirectoryError> {
         let event = &record.event;
-        let requirements = match self {
-            Self::Direct(requirements) => *requirements,
+        let (requirements, allowed_ciphersuites) = match self {
+            Self::Direct(requirements) => (*requirements, None),
+            Self::DirectWithCiphersuites(requirements, allowed) => (*requirements, Some(*allowed)),
             Self::Recovery(memo) | Self::Final(memo) => {
                 if let Some(entry) = memo.checked.get(&event.id)
                     && entry.event == *event
@@ -757,11 +769,18 @@ impl KeyPackageChecks<'_, '_> {
                         owned: None,
                     }));
                 }
-                memo.requirements
+                (memo.requirements, memo.allowed_ciphersuites)
             }
         };
-        let Some(checked) =
-            validate_candidate(account, slot, event, requirements, deletions, fence)?
+        let Some(checked) = validate_candidate(
+            account,
+            slot,
+            event,
+            requirements,
+            allowed_ciphersuites,
+            deletions,
+            fence,
+        )?
         else {
             return Ok(None);
         };
@@ -791,7 +810,9 @@ impl KeyPackageChecks<'_, '_> {
             Self::Recovery(memo) | Self::Final(memo) => {
                 &memo.checked[&candidate.record.event.id].checked
             }
-            Self::Direct(_) => unreachable!("direct candidates own validation"),
+            Self::Direct(_) | Self::DirectWithCiphersuites(_, _) => {
+                unreachable!("direct candidates own validation")
+            }
         }
     }
 
@@ -819,6 +840,7 @@ fn validate_candidate(
     slot: &str,
     event: &NostrTransportEvent,
     requirements: Option<&KeyPackageRequirements>,
+    allowed_ciphersuites: Option<&[u16]>,
     deletions: &[NostrTransportEvent],
     fence: Option<&KeyPackageJournalFence>,
 ) -> Result<Option<CheckedKeyPackage>, DirectoryError> {
@@ -838,9 +860,14 @@ fn validate_candidate(
         return Ok(None);
     }
     if let Some(requirements) = requirements {
-        requirements
-            .validate(&fetched.key_package)
-            .map_err(DirectoryError::KeyPackageRequirements)?;
+        match allowed_ciphersuites {
+            Some(allowed) => requirements
+                .validate_for_ciphersuite_ids(&fetched.key_package, allowed)
+                .map_err(DirectoryError::KeyPackageRequirements)?,
+            None => requirements
+                .validate(&fetched.key_package)
+                .map_err(DirectoryError::KeyPackageRequirements)?,
+        }
     }
     let Ok(key_package_ref) = hex::decode(&metadata.key_package_ref_hex) else {
         return Ok(None);
@@ -1180,6 +1207,241 @@ pub(crate) fn has_recovery_package(
         LogicalDeviceDeduplication::OnePerDevice,
     )
     .is_ok_and(|ranked| !ranked.candidates.is_empty())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FoundingCandidate {
+    pub(crate) fetched: FetchedKeyPackage,
+    pub(crate) ciphersuite: u16,
+    pub(crate) logical_device_key: String,
+    pub(crate) fresh: bool,
+}
+
+pub(crate) struct FoundingCandidateSelection {
+    pub(crate) candidates: Vec<FoundingCandidate>,
+    pub(crate) rejected_future: bool,
+    pub(crate) legacy_slots: bool,
+}
+
+struct FoundingCandidateMeta {
+    ciphersuite: u16,
+    logical_device_key: String,
+    fresh: bool,
+}
+
+struct RankedFoundingSelection<'a> {
+    kept: Vec<(Candidate<'a>, FoundingCandidateMeta)>,
+    rejected_future: bool,
+    legacy_slots: bool,
+}
+
+fn founding_device_key_label(key: LogicalDeviceKey<'_>) -> String {
+    match key {
+        LogicalDeviceKey::Primary(slot) => format!("p:{}", hex::encode(slot)),
+        LogicalDeviceKey::StandaloneSlot(slot) => format!("s:{slot}"),
+        LogicalDeviceKey::EventId(id) => format!("e:{id}"),
+    }
+}
+
+fn rank_founding_candidates<'a>(
+    account_id_hex: &str,
+    records: &'a [RelayEventRecord],
+    freshness: DirectoryFreshness,
+    checks: &mut KeyPackageChecks<'_, '_>,
+    fence: Option<FencedLookup<'_>>,
+) -> Result<RankedFoundingSelection<'a>, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
+    let SlotCandidates {
+        mut candidates,
+        newest_rejection,
+        rejected_future,
+        legacy_slots,
+        unread_publication,
+    } = slot_candidates(account_id_hex, records, freshness, checks, fence);
+    if unread_publication {
+        return Err((
+            DirectoryError::DirectoryLookupIncomplete(account_id_hex.to_owned()),
+            None,
+        ));
+    }
+    if candidates.is_empty()
+        && let Some((rejected, error)) = newest_rejection
+    {
+        return Err((error, Some(rejected)));
+    }
+    candidates.sort_by(|a, b| {
+        let (a_checked, b_checked) = (checks.get(a), checks.get(b));
+        let a_stale = !freshness.is_fresh_key_package(a.record.event.created_at);
+        let b_stale = !freshness.is_fresh_key_package(b.record.event.created_at);
+        a_stale
+            .cmp(&b_stale)
+            .then_with(|| a_checked.last_resort.cmp(&b_checked.last_resort))
+            .then_with(|| b.record.event.created_at.cmp(&a.record.event.created_at))
+            .then_with(|| a_checked.key_package_ref.cmp(&b_checked.key_package_ref))
+    });
+    // Pair derived secondary slots with primary slots BEFORE freshness or suite
+    // filtering so stale `0x0001` primary slots still link fresh secondary slots.
+    let derived_to_primary = derived_primary_map(&candidates, checks);
+    let mut seen_suite_device = BTreeSet::new();
+    let mut seen_suite_sig = BTreeSet::new();
+    let mut kept = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let checked = checks.get(&candidate);
+        let ciphersuite = checked.ciphersuite;
+        let logical_device_key =
+            founding_device_key_label(logical_device_key(&candidate, checked, &derived_to_primary));
+        let sig_key = (ciphersuite, checked.signature_key.clone());
+        let dev_key = (ciphersuite, logical_device_key.clone());
+        if seen_suite_sig.contains(&sig_key) || seen_suite_device.contains(&dev_key) {
+            continue;
+        }
+        seen_suite_sig.insert(sig_key);
+        seen_suite_device.insert(dev_key);
+        let meta = FoundingCandidateMeta {
+            ciphersuite,
+            logical_device_key,
+            fresh: freshness.is_fresh_key_package(candidate.record.event.created_at),
+        };
+        kept.push((candidate, meta));
+    }
+    Ok(RankedFoundingSelection {
+        kept,
+        rejected_future,
+        legacy_slots,
+    })
+}
+
+pub(crate) fn select_fenced_founding_candidates(
+    account_id_hex: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+    requirements: Option<&cgka_engine::key_package::KeyPackageRequirements>,
+    allowed_ciphersuites: &[u16],
+    fence: Option<FencedLookup<'_>>,
+) -> Result<FoundingCandidateSelection, DirectoryError> {
+    select_fenced_founding_candidates_or_reject(
+        account_id_hex,
+        records,
+        freshness,
+        KeyPackageChecks::DirectWithCiphersuites(requirements, allowed_ciphersuites),
+        fence,
+    )
+    .map_err(|(error, _)| error)
+}
+
+pub(crate) fn select_fenced_founding_candidates_or_reject(
+    account_id_hex: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+    mut checks: KeyPackageChecks<'_, '_>,
+    fence: Option<FencedLookup<'_>>,
+) -> Result<FoundingCandidateSelection, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
+    let ranked = rank_founding_candidates(account_id_hex, records, freshness, &mut checks, fence)?;
+    let candidates = ranked
+        .kept
+        .into_iter()
+        .map(|(candidate, meta)| FoundingCandidate {
+            fetched: checks.fetch(candidate),
+            ciphersuite: meta.ciphersuite,
+            logical_device_key: meta.logical_device_key,
+            fresh: meta.fresh,
+        })
+        .collect();
+    Ok(FoundingCandidateSelection {
+        candidates,
+        rejected_future: ranked.rejected_future,
+        legacy_slots: ranked.legacy_slots,
+    })
+}
+
+pub(crate) fn recover_founding_package_targets(
+    account: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+    memo: &mut KeyPackageValidation<'_>,
+    fence: Option<FencedLookup<'_>>,
+    allowed_ciphersuites: &[u16],
+    wanted: usize,
+) -> Result<(Vec<KeyPackageRecoveryTarget>, bool), (DirectoryError, Option<KeyPackageRecoveryTarget>)>
+{
+    let ranked = rank_founding_candidates(
+        account,
+        records,
+        freshness,
+        &mut KeyPackageChecks::Recovery(memo),
+        fence,
+    )?;
+    if ranked.kept.is_empty() {
+        return Ok((Vec::new(), ranked.rejected_future));
+    }
+    let mut seen_event_ids = BTreeSet::new();
+    let mut targets = Vec::new();
+    let mut push_target = |candidate: &Candidate<'_>| {
+        if seen_event_ids.insert(candidate.record.event.id.clone()) {
+            targets.push(lookup_target(candidate.record));
+        }
+    };
+
+    // Cover every suite candidate for the overall top `wanted` logical devices.
+    let overall_has_fresh = ranked.kept.iter().any(|(_, meta)| meta.fresh);
+    let overall_cap = if overall_has_fresh { wanted } else { 1 };
+    let mut overall_devices = BTreeSet::new();
+    for (_, meta) in &ranked.kept {
+        if overall_has_fresh && !meta.fresh {
+            continue;
+        }
+        overall_devices.insert(meta.logical_device_key.clone());
+        if overall_devices.len() >= overall_cap {
+            break;
+        }
+    }
+    for (candidate, meta) in &ranked.kept {
+        if overall_devices.contains(&meta.logical_device_key) && (!overall_has_fresh || meta.fresh)
+        {
+            push_target(candidate);
+        }
+    }
+
+    // Also cover the top `wanted` (or top 1 stale) devices within each allowed
+    // ciphersuite so cross-account fallback preserves every suite option.
+    for &suite_id in allowed_ciphersuites {
+        let suite_has_fresh = ranked
+            .kept
+            .iter()
+            .any(|(_, meta)| meta.ciphersuite == suite_id && meta.fresh);
+        let suite_cap = if suite_has_fresh { wanted } else { 1 };
+        let mut suite_devices = BTreeSet::new();
+        for (candidate, meta) in &ranked.kept {
+            if meta.ciphersuite != suite_id || (suite_has_fresh && !meta.fresh) {
+                continue;
+            }
+            if !suite_devices.contains(&meta.logical_device_key) {
+                if suite_devices.len() >= suite_cap {
+                    continue;
+                }
+                suite_devices.insert(meta.logical_device_key.clone());
+            }
+            push_target(candidate);
+        }
+    }
+
+    Ok((targets, ranked.rejected_future))
+}
+
+pub(crate) fn has_founding_recovery_package(
+    account: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+    memo: &mut KeyPackageValidation<'_>,
+    fence: Option<FencedLookup<'_>>,
+) -> bool {
+    rank_founding_candidates(
+        account,
+        records,
+        freshness,
+        &mut KeyPackageChecks::Recovery(memo),
+        fence,
+    )
+    .is_ok_and(|ranked| !ranked.kept.is_empty())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -2647,5 +2909,134 @@ mod tests {
             }],
         };
         assert!(event_only_and_replacement.allows_derived_secondary(&secondary_hex, pq_suite, 90));
+    }
+
+    #[test]
+    fn select_fenced_founding_candidates_prefers_fresh_last_resort_over_stale_single_use() {
+        use cgka_traits::CgkaEngine as _;
+        use nostr::prelude::Timestamp as NostrTimestamp;
+        use std::sync::Arc;
+        use transport_nostr_adapter::NostrKeyPackagePublication;
+
+        struct TestProofSigner(Keys);
+        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                let event = request
+                    .proof_event()
+                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
+                request.signature_from_signed_event(event)
+            }
+        }
+
+        let keys = Keys::generate();
+        let account = keys.public_key().to_hex();
+        let mut engine = cgka_engine::EngineBuilder::new(
+            storage_sqlite::SqliteAccountStorage::in_memory().unwrap(),
+        )
+        .identity(hex::decode(&account).unwrap())
+        .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
+        .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
+        .build()
+        .unwrap();
+
+        let now = 1_700_000_000u64;
+        let fresh_ts = now - 60;
+        let stale_ts = now - 40 * 24 * 60 * 60;
+
+        // Build a single-use KeyPackage (`last_resort == false`) and a
+        // last-resort KeyPackage (`last_resort == true`) sharing the device's
+        // signature key.
+        engine
+            .issue_private_key_packages(&[0x11; 32], 1, None, now)
+            .unwrap();
+        let stale_single_use = KeyPackage::new(
+            engine
+                .issued_private_key_packages()
+                .unwrap()
+                .into_iter()
+                .next()
+                .expect("single-use private key package")
+                .key_package,
+        )
+        .with_protocol_profile(ProtocolProfile::Current);
+        let fresh_last_resort = engine.fresh_key_package().unwrap();
+
+        let make_signed_kp =
+            |key_package: cgka_traits::engine::KeyPackage, slot: &str, created_at| {
+                let metadata = cgka_engine::key_package_metadata(&key_package).unwrap();
+                let unsigned = NostrKeyPackagePublication {
+                    client_name: None,
+                    account_id: cgka_traits::MemberId::new(hex::decode(&account).unwrap()),
+                    key_package,
+                    key_package_slot_id: slot.to_owned(),
+                    key_package_ref: metadata.key_package_ref_hex,
+                    mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
+                    mls_extensions: metadata
+                        .mls_extensions
+                        .iter()
+                        .map(|id| format!("0x{id:04x}"))
+                        .collect(),
+                    mls_proposals: metadata
+                        .mls_proposals
+                        .iter()
+                        .map(|id| format!("0x{id:04x}"))
+                        .collect(),
+                    app_components: metadata
+                        .app_components
+                        .iter()
+                        .filter(|id| {
+                            **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
+                        })
+                        .map(|id| format!("0x{id:04x}"))
+                        .collect(),
+                    publish_endpoints: vec![cgka_traits::TransportEndpoint(
+                        "wss://relay.example".into(),
+                    )],
+                }
+                .to_event_at(created_at)
+                .unwrap();
+                let tags = unsigned
+                    .tags
+                    .iter()
+                    .map(|tag| Tag::parse(tag.iter().map(String::as_str)).unwrap())
+                    .collect::<Vec<_>>();
+                let signed =
+                    EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
+                        .tags(tags)
+                        .custom_created_at(NostrTimestamp::from_secs(created_at))
+                        .finalize(&keys)
+                        .unwrap();
+                RelayEventRecord {
+                    endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+                    event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+                }
+            };
+
+        let fresh_slot = hex::encode([0x22u8; 32]);
+        let stale_slot = hex::encode([0x33u8; 32]);
+        let records = vec![
+            make_signed_kp(stale_single_use, &stale_slot, stale_ts),
+            make_signed_kp(fresh_last_resort.clone(), &fresh_slot, fresh_ts),
+        ];
+        let freshness = DirectoryFreshness::at(now, std::time::Duration::from_secs(300));
+
+        let selection = select_fenced_founding_candidates(
+            &account,
+            &records,
+            freshness,
+            None,
+            &[DEFAULT_CIPHERSUITE_ID],
+            None,
+        )
+        .unwrap();
+        assert_eq!(selection.candidates.len(), 1);
+        assert!(selection.candidates[0].fresh);
+        assert_eq!(
+            selection.candidates[0].fetched.key_package.bytes.as_slice(),
+            fresh_last_resort.bytes.as_slice()
+        );
     }
 }

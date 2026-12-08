@@ -13,7 +13,8 @@ use crate::error::{DirectoryError, MissingKeyPackageReason};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cgka_engine::key_package::key_package_metadata;
+use cgka_engine::key_package::{KeyPackageRequirements, key_package_metadata};
+use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 use cgka_traits::TransportEndpoint;
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::group::ProtocolProfile;
@@ -25,9 +26,10 @@ use super::Directory;
 use super::observer::{DirectoryObservation, DirectoryObserver, ObservedFamily, ObservedUnit};
 use super::resources::DirectoryResources;
 use crate::published_records::{
-    KeyPackageJournalFence, MAX_KEY_PACKAGES_PER_ACCOUNT, fresh_relay_list_status_from_records,
-    key_package_queries, key_package_read_page_full, merge_relay_list_status,
-    relay_list_state_from_event, select_fenced_key_packages,
+    FoundingCandidate, KeyPackageJournalFence, MAX_KEY_PACKAGES_PER_ACCOUNT,
+    fresh_relay_list_status_from_records, key_package_queries, key_package_read_page_full,
+    merge_relay_list_status, relay_list_state_from_event, select_fenced_founding_candidates,
+    select_fenced_key_packages,
 };
 use crate::{AccountRelayListStatus, FetchedKeyPackage};
 use transport_nostr::{DirectoryEventQuery, DirectoryFetchOutcome};
@@ -172,6 +174,157 @@ mod tests {
                 relays_asked: 1,
                 relays_answered: 1,
             }
+        );
+    }
+
+    fn founding_candidate(
+        ciphersuite: u16,
+        device: &str,
+        fresh: bool,
+        _last_resort: bool,
+        created_at: u64,
+        slot: &str,
+    ) -> FoundingCandidate {
+        let fetched = FetchedKeyPackage {
+            key_package: KeyPackage::new(vec![ciphersuite as u8; 4])
+                .with_protocol_profile(ProtocolProfile::Current),
+            key_package_ref_hex: format!("{slot}-{ciphersuite}"),
+            key_package_event_id: format!("evt-{slot}-{ciphersuite}"),
+            account_id_hex: "aa".repeat(32),
+            key_package_id: slot.to_owned(),
+            created_at,
+            relay_lists: AccountRelayListStatus::empty(),
+            source_relays: vec!["wss://relay.example".to_owned()],
+        };
+        FoundingCandidate {
+            fetched,
+            ciphersuite,
+            logical_device_key: device.to_owned(),
+            fresh,
+        }
+    }
+
+    #[test]
+    fn choose_founding_ciphersuite_prefers_highest_common_suite_and_preserves_devices() {
+        const PQ_128: u16 = 0x0020;
+        const PQ_192: u16 = 0x0021;
+        let preferred = [PQ_192, PQ_128, DEFAULT_CIPHERSUITE_ID];
+
+        // Solo / empty accounts: top creator preference.
+        assert_eq!(choose_founding_ciphersuite(&preferred, &[]), PQ_192);
+
+        // Both Bob and Carol have fresh PQ_128, Bob also has PQ_192: pick PQ_128.
+        let bob = vec![
+            founding_candidate(PQ_192, "p:b1", true, true, 100, "b1-192"),
+            founding_candidate(PQ_128, "p:b1", true, true, 100, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, true, 100, "b1"),
+        ];
+        let carol = vec![
+            founding_candidate(PQ_128, "p:c1", true, true, 100, "c1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:c1", true, true, 100, "c1"),
+        ];
+        assert_eq!(
+            choose_founding_ciphersuite(&preferred, &[&bob, &carol]),
+            PQ_128
+        );
+
+        // Multi-device Bob has PQ_128 on device 1 and 0x0001-only on device 2:
+        // must fall back to 0x0001 rather than dropping device 2.
+        let bob_multi = vec![
+            founding_candidate(PQ_128, "p:b1", true, true, 100, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, true, 100, "b1"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, true, 90, "b2"),
+        ];
+        assert_eq!(
+            choose_founding_ciphersuite(&preferred, &[&bob_multi]),
+            DEFAULT_CIPHERSUITE_ID
+        );
+        let chosen = select_packages_for_chosen_suite(bob_multi, DEFAULT_CIPHERSUITE_ID);
+        assert_eq!(chosen.len(), 2);
+
+        // Fresh 0x0001 + stale PQ_128 on Bob -> selects 0x0001 (freshness parity).
+        let bob_fresh_classical_stale_pq = vec![
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, true, 100, "b1"),
+            founding_candidate(PQ_128, "p:b1", false, true, 10, "b1-128"),
+        ];
+        assert_eq!(
+            choose_founding_ciphersuite(&preferred, &[&bob_fresh_classical_stale_pq]),
+            DEFAULT_CIPHERSUITE_ID
+        );
+
+        // Bob has fresh PQ_128 + stale 0x0001, Carol has fresh 0x0001 only ->
+        // Pass 2 falls back to 0x0001 and keeps Bob's stale 0x0001 candidate.
+        let erin_classical_only = vec![founding_candidate(
+            DEFAULT_CIPHERSUITE_ID,
+            "p:e1",
+            true,
+            true,
+            100,
+            "e1",
+        )];
+        let bob_fresh_pq_stale_classical = vec![
+            founding_candidate(PQ_128, "p:b1", true, true, 100, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", false, true, 10, "b1"),
+        ];
+        assert_eq!(
+            choose_founding_ciphersuite(
+                &preferred,
+                &[&bob_fresh_pq_stale_classical, &erin_classical_only],
+            ),
+            DEFAULT_CIPHERSUITE_ID
+        );
+        let bob_selected =
+            select_packages_for_chosen_suite(bob_fresh_pq_stale_classical, DEFAULT_CIPHERSUITE_ID);
+        assert_eq!(bob_selected.len(), 1);
+        assert_eq!(bob_selected[0].key_package_id, "b1");
+
+        // Stale-only PQ_128 + stale-only 0x0001 -> selects PQ_128.
+        let bob_all_stale = vec![
+            founding_candidate(PQ_128, "p:b1", false, true, 10, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", false, true, 10, "b1"),
+        ];
+        assert_eq!(
+            choose_founding_ciphersuite(&preferred, &[&bob_all_stale]),
+            PQ_128
+        );
+
+        // Mixed-freshness multi-device case (Pass 2):
+        // Bob d1 has stale PQ_128 + fresh 0x0001 and d2 has fresh 0x0001-only,
+        // while Carol c1 has fresh PQ_128 + stale 0x0001. Selects 0x0001 so
+        // Bob d1+d2 and Carol c1 are all preserved rather than dropping Bob d2.
+        let bob_mixed = vec![
+            founding_candidate(PQ_128, "p:b1", false, true, 10, "b1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, true, 100, "b1"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, true, 90, "b2"),
+        ];
+        let carol_fresh_pq_stale_classical = vec![
+            founding_candidate(PQ_128, "p:c1", true, true, 100, "c1-128"),
+            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:c1", false, true, 10, "c1"),
+        ];
+        assert_eq!(
+            choose_founding_ciphersuite(&preferred, &[&bob_mixed, &carol_fresh_pq_stale_classical],),
+            DEFAULT_CIPHERSUITE_ID
+        );
+        assert_eq!(
+            select_packages_for_chosen_suite(bob_mixed, DEFAULT_CIPHERSUITE_ID).len(),
+            2
+        );
+        assert_eq!(
+            select_packages_for_chosen_suite(
+                carol_fresh_pq_stale_classical,
+                DEFAULT_CIPHERSUITE_ID,
+            )
+            .len(),
+            1
+        );
+
+        // Completely disjoint suites (PQ-only vs 0x0001-only) -> Pass 4 picks 0x0001.
+        let dave_pq_only = vec![founding_candidate(
+            PQ_128, "p:d1", true, true, 100, "d1-128",
+        )];
+        assert_eq!(
+            choose_founding_ciphersuite(&preferred, &[&dave_pq_only, &erin_classical_only]),
+            DEFAULT_CIPHERSUITE_ID
         );
     }
 }
@@ -349,6 +502,67 @@ struct MemberSelection {
     coverage: MemberKeyPackageReadCoverage,
 }
 
+#[derive(Clone, Copy)]
+enum LookupMode<'r> {
+    Standard {
+        requirements: Option<&'r KeyPackageRequirements>,
+    },
+    Founding {
+        requirements: &'r KeyPackageRequirements,
+        allowed_ciphersuites: &'r [u16],
+    },
+}
+
+impl<'r> LookupMode<'r> {
+    fn requirements(self) -> Option<&'r KeyPackageRequirements> {
+        match self {
+            Self::Standard { requirements } => requirements,
+            Self::Founding { requirements, .. } => Some(requirements),
+        }
+    }
+
+    fn allowed_ciphersuites(self) -> Option<&'r [u16]> {
+        match self {
+            Self::Standard { .. } => None,
+            Self::Founding {
+                allowed_ciphersuites,
+                ..
+            } => Some(allowed_ciphersuites),
+        }
+    }
+}
+
+enum LookupPayload {
+    Packages(Vec<FetchedKeyPackage>),
+    Founding(Vec<FoundingCandidate>),
+}
+
+impl LookupPayload {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Packages(packages) => packages.is_empty(),
+            Self::Founding(candidates) => candidates.is_empty(),
+        }
+    }
+}
+
+struct LookupSelection {
+    payload: LookupPayload,
+    coverage: MemberKeyPackageReadCoverage,
+}
+
+impl LookupSelection {
+    fn into_standard(self) -> MemberSelection {
+        let LookupPayload::Packages(packages) = self.payload else {
+            unreachable!("standard lookup always returns packages");
+        };
+        MemberSelection {
+            packages,
+            coverage: self.coverage,
+        }
+    }
+}
+
 impl From<MemberKeyPackageResolutionStats> for MemberKeyPackagePrewarmSummary {
     fn from(stats: MemberKeyPackageResolutionStats) -> Self {
         Self {
@@ -456,6 +670,18 @@ pub struct ResolvedMemberKeyPackages {
     pub member_outcomes: Vec<MemberResolutionOutcome>,
 }
 
+pub struct ResolvedFoundingMemberKeyPackages {
+    /// Selected ciphersuite id covering every selected logical device of
+    /// every resolved invitee account (falling back cleanly toward `0x0001`).
+    pub ciphersuite: u16,
+    /// Each account's selected KeyPackages matching `ciphersuite`, best first,
+    /// accounts in input order.
+    pub key_packages: Vec<KeyPackage>,
+    pub stats: MemberKeyPackageResolutionStats,
+    /// One result per canonical account, in first-input order.
+    pub member_outcomes: Vec<MemberResolutionOutcome>,
+}
+
 impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     /// Resolve a roster as one deterministic set.
     ///
@@ -498,6 +724,77 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     ) -> Result<ResolvedMemberKeyPackages, DirectoryError> {
         self.resolve_members_with_policy(member_refs, purpose, Some(requirements), policy)
             .await
+    }
+
+    /// Resolve founding group invitees across `preferred_ciphersuites`
+    /// (`foundation/key-packages.md#selection-and-lifecycle` step 3) in one
+    /// set lookup and select the highest-preference suite covering every
+    /// selected logical device across all resolved accounts.
+    pub async fn resolve_founding_member_key_packages(
+        &self,
+        member_refs: Vec<String>,
+        requirements: &KeyPackageRequirements,
+        preferred_ciphersuites: &[u16],
+        purpose: MemberResolutionPurpose,
+        policy: MemberResolutionPolicy,
+    ) -> Result<ResolvedFoundingMemberKeyPackages, DirectoryError> {
+        let mut preferred = Vec::with_capacity(preferred_ciphersuites.len().max(1));
+        for &suite_id in preferred_ciphersuites {
+            if !preferred.contains(&suite_id) {
+                preferred.push(suite_id);
+            }
+        }
+        if preferred.is_empty() {
+            preferred.push(u16::from(requirements.ciphersuite()));
+        }
+        if member_refs.is_empty() {
+            return Ok(ResolvedFoundingMemberKeyPackages {
+                ciphersuite: preferred[0],
+                key_packages: Vec::new(),
+                stats: MemberKeyPackageResolutionStats::default(),
+                member_outcomes: Vec::new(),
+            });
+        }
+        if preferred.len() == 1 && preferred[0] == u16::from(requirements.ciphersuite()) {
+            let resolved = self
+                .resolve_compatible_member_key_packages(member_refs, requirements, purpose, policy)
+                .await?;
+            return Ok(ResolvedFoundingMemberKeyPackages {
+                ciphersuite: preferred[0],
+                key_packages: resolved.key_packages,
+                stats: resolved.stats,
+                member_outcomes: resolved.member_outcomes,
+            });
+        }
+
+        let observation =
+            self.resources
+                .begin(ObservedFamily::KeyPackage, "lookup", ObservedUnit::Action);
+        let started = tokio::time::Instant::now();
+        let deadline = started + MEMBER_RESOLUTION_DEADLINE;
+        let cut_offs =
+            (policy == MemberResolutionPolicy::Partial).then(|| PartialCutOffs::after(started));
+        let result = self
+            .relay_plane
+            .with_member_lookup(self.resolve_founding_member_key_packages_inner(
+                &member_refs,
+                purpose,
+                requirements,
+                &preferred,
+                deadline,
+                cut_offs,
+                policy,
+            ))
+            .await;
+        if let Some(observation) = observation {
+            observation.finish(match &result {
+                Ok(_) => "usable",
+                Err(DirectoryError::MissingKeyPackage { .. }) => "absent",
+                Err(DirectoryError::InvalidKeyPackageEvent(_)) => "invalid",
+                Err(_) => "unavailable",
+            });
+        }
+        result
     }
 
     /// Prewarm group composition without reserving or consuming any package.
@@ -616,6 +913,237 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 ObservedUnit::Attempt,
             )
             .map(DirectoryObservation::counts_only);
+        let (mut targets, relay_list_unresolved) =
+            self.prepare_member_targets(member_refs, purpose)?;
+        let (lookup_outcomes, relay_lists_unfinished) = self
+            .resolve_network_key_packages(
+                &mut targets,
+                &relay_list_unresolved,
+                LookupMode::Standard { requirements },
+                purpose,
+                deadline,
+                cut_offs,
+            )
+            .await?;
+        let mut outcomes: Vec<Option<Result<MemberSelection, DirectoryError>>> = lookup_outcomes
+            .into_iter()
+            .map(|entry| entry.map(|result| result.map(LookupSelection::into_standard)))
+            .collect();
+
+        for (index, (target, outcome)) in targets.iter().zip(&mut outcomes).enumerate() {
+            if let Some(Ok(selected)) = outcome
+                && let Err(error) = self.validate_member_selection(&mut selected.packages)
+            {
+                *outcome = Some(Err(error));
+            }
+            if purpose == MemberResolutionPurpose::Prewarm {
+                continue;
+            }
+            if let Some(Ok(selected)) = outcome
+                && !selected.packages.is_empty()
+            {
+                // Open cache handles after the network waits. The projection
+                // fence also removes invalidated devices from the result.
+                match self.project_member_key_packages(
+                    &target.account_id_hex,
+                    &target.relay_lists,
+                    &mut selected.packages,
+                ) {
+                    Ok(()) => {
+                        if selected.packages.is_empty() {
+                            *outcome = Some(Err(DirectoryError::DirectoryLookupIncomplete(
+                                target.account_id_hex.clone(),
+                            )));
+                        }
+                        continue;
+                    }
+                    Err(error) => *outcome = Some(Err(error)),
+                }
+            }
+            self.remember_unresolved_target_relays(target, index, relay_lists_unfinished.as_ref())?;
+        }
+
+        record_directory_resolution_samples(directory_observation.as_ref(), &outcomes);
+        for (target, outcome) in targets.iter().zip(&mut outcomes) {
+            let Some(result) = outcome.take() else {
+                continue;
+            };
+            let result = downgrade_unconfirmed_incompatibility(target, result);
+            *outcome = Some(result.and_then(|selected| {
+                if selected.packages.is_empty() {
+                    return Err(DirectoryError::MissingKeyPackage {
+                        account: target.account_id_hex.clone(),
+                        reason: MissingKeyPackageReason::NotFound,
+                    });
+                }
+                self.verify_target_safe_inbox_route(target)?;
+                Ok(selected)
+            }));
+        }
+        if purpose == MemberResolutionPurpose::Prewarm {
+            self.update_prewarm_cache_from_outcomes(&targets, &outcomes);
+        }
+
+        finalize_resolved_outcomes(targets, outcomes, member_refs.len(), policy)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors resolve_member_key_packages_inner network budget and policy inputs"
+    )]
+    async fn resolve_founding_member_key_packages_inner(
+        &self,
+        member_refs: &[String],
+        purpose: MemberResolutionPurpose,
+        requirements: &KeyPackageRequirements,
+        preferred: &[u16],
+        deadline: tokio::time::Instant,
+        cut_offs: Option<PartialCutOffs>,
+        policy: MemberResolutionPolicy,
+    ) -> Result<ResolvedFoundingMemberKeyPackages, DirectoryError> {
+        let directory_observation = self
+            .resources
+            .begin(
+                ObservedFamily::Directory,
+                "key_package",
+                ObservedUnit::Attempt,
+            )
+            .map(DirectoryObservation::counts_only);
+        let (mut targets, relay_list_unresolved) =
+            self.prepare_member_targets(member_refs, purpose)?;
+        let (mut lookup_outcomes, relay_lists_unfinished) = self
+            .resolve_network_key_packages(
+                &mut targets,
+                &relay_list_unresolved,
+                LookupMode::Founding {
+                    requirements,
+                    allowed_ciphersuites: preferred,
+                },
+                purpose,
+                deadline,
+                cut_offs,
+            )
+            .await?;
+
+        for (target, outcome) in targets.iter().zip(&mut lookup_outcomes) {
+            let Some(result) = outcome.take() else {
+                continue;
+            };
+            let result = downgrade_unconfirmed_incompatibility(target, result);
+            *outcome = Some(result.and_then(|mut selection| {
+                let LookupPayload::Founding(ref mut candidates) = selection.payload else {
+                    unreachable!("founding lookup always returns founding candidates");
+                };
+                self.validate_founding_selection(candidates)?;
+                if candidates.is_empty() {
+                    return Err(DirectoryError::MissingKeyPackage {
+                        account: target.account_id_hex.clone(),
+                        reason: MissingKeyPackageReason::NotFound,
+                    });
+                }
+                if purpose != MemberResolutionPurpose::Prewarm {
+                    self.filter_allowed_founding_candidates(&target.account_id_hex, candidates)?;
+                    if candidates.is_empty() {
+                        return Err(DirectoryError::DirectoryLookupIncomplete(
+                            target.account_id_hex.clone(),
+                        ));
+                    }
+                }
+                self.verify_target_safe_inbox_route(target)?;
+                Ok(selection)
+            }));
+        }
+
+        let selected_ciphersuite = {
+            let surviving: Vec<&[FoundingCandidate]> = lookup_outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    Some(Ok(LookupSelection {
+                        payload: LookupPayload::Founding(candidates),
+                        ..
+                    })) if !candidates.is_empty() => Some(candidates.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            choose_founding_ciphersuite(preferred, &surviving)
+        };
+
+        let mut outcomes: Vec<Option<Result<MemberSelection, DirectoryError>>> = lookup_outcomes
+            .into_iter()
+            .zip(targets.iter())
+            .map(|(entry, target)| {
+                entry.map(|result| {
+                    result.and_then(|selection| {
+                        let LookupPayload::Founding(candidates) = selection.payload else {
+                            unreachable!("founding lookup always returns founding candidates");
+                        };
+                        let packages =
+                            select_packages_for_chosen_suite(candidates, selected_ciphersuite);
+                        if packages.is_empty() {
+                            return downgrade_unconfirmed_incompatibility(
+                                target,
+                                Err(DirectoryError::KeyPackageRequirements(
+                                    cgka_traits::error::EngineError::Other(
+                                        "KeyPackage does not match target group profile or ciphersuite"
+                                            .into(),
+                                    ),
+                                )),
+                            );
+                        }
+                        Ok(MemberSelection {
+                            packages,
+                            coverage: selection.coverage,
+                        })
+                    })
+                })
+            })
+            .collect();
+
+        for (index, (target, outcome)) in targets.iter().zip(&mut outcomes).enumerate() {
+            if purpose == MemberResolutionPurpose::Prewarm {
+                continue;
+            }
+            if let Some(Ok(selected)) = outcome
+                && !selected.packages.is_empty()
+            {
+                match self.project_member_key_packages(
+                    &target.account_id_hex,
+                    &target.relay_lists,
+                    &mut selected.packages,
+                ) {
+                    Ok(()) => {
+                        if selected.packages.is_empty() {
+                            *outcome = Some(Err(DirectoryError::DirectoryLookupIncomplete(
+                                target.account_id_hex.clone(),
+                            )));
+                        }
+                        continue;
+                    }
+                    Err(error) => *outcome = Some(Err(error)),
+                }
+            }
+            self.remember_unresolved_target_relays(target, index, relay_lists_unfinished.as_ref())?;
+        }
+
+        record_directory_resolution_samples(directory_observation.as_ref(), &outcomes);
+        if purpose == MemberResolutionPurpose::Prewarm {
+            self.update_prewarm_cache_from_outcomes(&targets, &outcomes);
+        }
+
+        let resolved = finalize_resolved_outcomes(targets, outcomes, member_refs.len(), policy)?;
+        Ok(ResolvedFoundingMemberKeyPackages {
+            ciphersuite: selected_ciphersuite,
+            key_packages: resolved.key_packages,
+            stats: resolved.stats,
+            member_outcomes: resolved.member_outcomes,
+        })
+    }
+
+    fn prepare_member_targets(
+        &self,
+        member_refs: &[String],
+        purpose: MemberResolutionPurpose,
+    ) -> Result<(Vec<MemberTarget>, Vec<usize>), DirectoryError> {
         let mut seen = HashSet::new();
         let mut targets = Vec::new();
         let local_accounts = if member_refs.is_empty() {
@@ -652,16 +1180,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             });
         }
 
-        let mut outcomes = (0..targets.len())
-            .map(|_| None)
-            .collect::<Vec<Option<Result<MemberSelection, DirectoryError>>>>();
-        // Even a valid, unexpired cached package may have been consumed on
-        // another device. Every purpose, including composition prewarm, must
-        // fetch current relay publications. A commit takes prewarmed routes
-        // only as hints and still discovers; only prewarm skips discovery.
         let mut reused_prewarmed_routes = HashSet::new();
         for (index, target) in targets.iter_mut().enumerate() {
-            // Recovery deliberately refreshes routes as well as packages.
             if purpose == MemberResolutionPurpose::CommitFresh {
                 continue;
             }
@@ -696,17 +1216,32 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 }
             }
         }
-
-        // Durable projections have unknown observation age and need a bounded
-        // refresh. Process-local prewarm entries have an enforced TTL and were
-        // already resolved through the outbox path during composition.
         let relay_list_unresolved = (0..targets.len())
             .filter(|index| !reused_prewarmed_routes.contains(index))
             .collect::<Vec<_>>();
-        // Unfinished relay lists cannot support any KeyPackage verdict.
+        Ok((targets, relay_list_unresolved))
+    }
+
+    async fn resolve_network_key_packages(
+        &self,
+        targets: &mut [MemberTarget],
+        relay_list_unresolved: &[usize],
+        mode: LookupMode<'_>,
+        purpose: MemberResolutionPurpose,
+        deadline: tokio::time::Instant,
+        cut_offs: Option<PartialCutOffs>,
+    ) -> Result<
+        (
+            Vec<Option<Result<LookupSelection, DirectoryError>>>,
+            Option<HashSet<usize>>,
+        ),
+        DirectoryError,
+    > {
+        let mut outcomes: Vec<Option<Result<LookupSelection, DirectoryError>>> =
+            (0..targets.len()).map(|_| None).collect();
         let (relay_lists_unfinished, finished) = match tokio::time::timeout_at(
             deadline,
-            self.resolve_missing_relay_lists(&mut targets, &relay_list_unresolved, cut_offs),
+            self.resolve_missing_relay_lists(targets, relay_list_unresolved, cut_offs),
         )
         .await
         {
@@ -721,11 +1256,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 let finished = match tokio::time::timeout_at(
                     deadline,
                     self.resolve_missing_key_packages(
-                        &targets,
+                        targets,
                         &key_package_unresolved,
                         &mut outcomes,
                         purpose,
-                        requirements,
+                        mode,
                         cut_offs.map(|cut_offs| cut_offs.key_package_batches),
                     ),
                 )
@@ -750,178 +1285,71 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 });
             }
         }
+        Ok((outcomes, relay_lists_unfinished))
+    }
 
-        for (index, (target, outcome)) in targets.iter().zip(&mut outcomes).enumerate() {
-            if let Some(Ok(selected)) = outcome
-                && let Err(error) = self.validate_member_selection(&mut selected.packages)
-            {
-                *outcome = Some(Err(error));
-            }
-            if purpose == MemberResolutionPurpose::Prewarm {
-                continue;
-            }
-            if let Some(Ok(selected)) = outcome
-                && !selected.packages.is_empty()
-            {
-                // Open cache handles after the network waits. The projection
-                // fence also removes invalidated devices from the result.
-                match self.project_member_key_packages(
-                    &target.account_id_hex,
-                    &target.relay_lists,
-                    &mut selected.packages,
-                ) {
-                    Ok(()) => {
-                        if selected.packages.is_empty() {
-                            *outcome = Some(Err(DirectoryError::DirectoryLookupIncomplete(
-                                target.account_id_hex.clone(),
-                            )));
-                        }
-                        continue;
-                    }
-                    Err(error) => *outcome = Some(Err(error)),
-                }
-            }
-            // A cancelled relay-list stage can hold a discovery-only snapshot.
-            if relay_lists_unfinished
-                .as_ref()
-                .is_none_or(|unfinished| unfinished.contains(&index))
-            {
-                continue;
-            }
-            if !target.relay_lists.nip65.relays.is_empty()
-                || !target.relay_lists.inbox.relays.is_empty()
-                || target.relay_lists.nip65.created_at > 0
-                || target.relay_lists.inbox.created_at > 0
-            {
-                self.remember_directory_relay_lists(&target.account_id_hex, &target.relay_lists)?;
-            }
+    fn remember_unresolved_target_relays(
+        &self,
+        target: &MemberTarget,
+        index: usize,
+        relay_lists_unfinished: Option<&HashSet<usize>>,
+    ) -> Result<(), DirectoryError> {
+        if relay_lists_unfinished.is_none_or(|unfinished| unfinished.contains(&index)) {
+            return Ok(());
         }
+        if !target.relay_lists.nip65.relays.is_empty()
+            || !target.relay_lists.inbox.relays.is_empty()
+            || target.relay_lists.nip65.created_at > 0
+            || target.relay_lists.inbox.created_at > 0
+        {
+            self.remember_directory_relay_lists(&target.account_id_hex, &target.relay_lists)?;
+        }
+        Ok(())
+    }
 
-        if let Some(observation) = directory_observation {
-            for outcome in &outcomes {
-                let outcome = match outcome {
-                    Some(Ok(_)) => "success",
-                    Some(Err(DirectoryError::MissingKeyPackage { .. })) | None => "empty",
-                    Some(Err(_)) => "failure",
-                };
-                observation.directory_sample(outcome, "network", 1);
-            }
+    fn verify_target_safe_inbox_route(&self, target: &MemberTarget) -> Result<(), DirectoryError> {
+        let safe_inbox = self.relay_plane.retain_safe_discovered_endpoints(
+            target
+                .relay_lists
+                .inbox
+                .relays
+                .iter()
+                .cloned()
+                .map(TransportEndpoint)
+                .collect(),
+            "member invite inbox readiness",
+        );
+        if safe_inbox.is_empty() {
+            return Err(DirectoryError::MissingMemberInboxRoute(
+                target.account_id_hex.clone(),
+            ));
         }
-        for (target, outcome) in targets.iter().zip(&mut outcomes) {
-            let Some(result) = outcome.take() else {
-                continue;
-            };
-            // An incompatibility verdict needs a confirmed relay list as
-            // well as complete KeyPackage reads.
-            let result = match result {
-                Err(DirectoryError::KeyPackageRequirements(error))
-                    if target.relay_list_coverage != RelayListCoverage::Confirmed
-                        && key_package_requirements_are_incompatible(&error) =>
-                {
-                    Err(DirectoryError::DirectoryLookupIncomplete(
-                        target.account_id_hex.clone(),
-                    ))
-                }
-                result => result,
-            };
-            *outcome = Some(result.and_then(|selected| {
-                if selected.packages.is_empty() {
-                    return Err(DirectoryError::MissingKeyPackage {
-                        account: target.account_id_hex.clone(),
-                        reason: MissingKeyPackageReason::NotFound,
-                    });
-                }
-                let safe_inbox = self.relay_plane.retain_safe_discovered_endpoints(
-                    target
-                        .relay_lists
-                        .inbox
-                        .relays
-                        .iter()
-                        .cloned()
-                        .map(TransportEndpoint)
-                        .collect(),
-                    "member invite inbox readiness",
-                );
-                if safe_inbox.is_empty() {
-                    return Err(DirectoryError::MissingMemberInboxRoute(
-                        target.account_id_hex.clone(),
-                    ));
-                }
-                self.relay_plane
-                    .sanitize_relay_endpoints(safe_inbox, "member invite inbox admission")
-                    .map_err(|_| {
-                        DirectoryError::DirectoryLookupIncomplete(target.account_id_hex.clone())
-                    })?;
-                Ok(selected)
-            }));
-        }
-        if purpose == MemberResolutionPurpose::Prewarm {
-            let mut cache = self
-                .state
-                .member_key_package_prewarm_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (index, target) in targets.iter().enumerate() {
-                // Only completed discovery renews the route deadline.
-                // A usable package can arrive after an incomplete metadata
-                // hop retained an older durable inbox/outbox projection.
-                if target.relay_list_coverage == RelayListCoverage::Confirmed
-                    && matches!(outcomes[index], Some(Ok(_)))
-                {
-                    cache.insert(target.account_id_hex.clone(), target.relay_lists.clone());
-                }
-            }
-        }
+        self.relay_plane
+            .sanitize_relay_endpoints(safe_inbox, "member invite inbox admission")
+            .map(|_| ())
+            .map_err(|_| DirectoryError::DirectoryLookupIncomplete(target.account_id_hex.clone()))
+    }
 
-        let unique_members = targets.len();
-        let mut key_packages = Vec::with_capacity(unique_members);
-        let mut member_outcomes = Vec::with_capacity(unique_members);
-        let mut key_package_reads = MemberKeyPackageReadCoverage::default();
-        for (target, outcome) in targets.into_iter().zip(outcomes) {
-            let outcome = outcome.unwrap_or_else(|| {
-                Err(DirectoryError::MissingKeyPackage {
-                    account: target.account_id_hex.clone(),
-                    reason: MissingKeyPackageReason::NotFound,
-                })
-            });
-            let (status, selected_device_count) = match outcome {
-                Ok(selected) => {
-                    let device_count = selected.packages.len() as u32;
-                    key_packages.extend(
-                        selected
-                            .packages
-                            .into_iter()
-                            .map(|fetched| fetched.key_package),
-                    );
-                    key_package_reads.add(selected.coverage);
-                    (MemberResolutionStatus::Selected, device_count)
-                }
-                Err(error) => {
-                    let status = match policy {
-                        MemberResolutionPolicy::Atomic => return Err(error),
-                        MemberResolutionPolicy::Partial => recipient_resolution_status(&error),
-                    };
-                    let Some(status) = status else {
-                        return Err(error);
-                    };
-                    (status, 0)
-                }
-            };
-            member_outcomes.push(MemberResolutionOutcome {
-                account_id_hex: target.account_id_hex,
-                status,
-                selected_device_count,
-            });
+    fn update_prewarm_cache_from_outcomes(
+        &self,
+        targets: &[MemberTarget],
+        outcomes: &[Option<Result<MemberSelection, DirectoryError>>],
+    ) {
+        let mut cache = self
+            .state
+            .member_key_package_prewarm_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (index, target) in targets.iter().enumerate() {
+            // Only completed discovery renews the route deadline.
+            // A usable package can arrive after an incomplete metadata
+            // hop retained an older durable inbox/outbox projection.
+            if target.relay_list_coverage == RelayListCoverage::Confirmed
+                && matches!(outcomes[index], Some(Ok(_)))
+            {
+                cache.insert(target.account_id_hex.clone(), target.relay_lists.clone());
+            }
         }
-        Ok(ResolvedMemberKeyPackages {
-            key_packages,
-            member_outcomes,
-            stats: MemberKeyPackageResolutionStats {
-                requested_members: member_refs.len(),
-                unique_members,
-                key_package_reads,
-            },
-        })
     }
 
     /// A member's listed KeyPackage routes, or `defaults` when the list names
@@ -1003,6 +1431,29 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         });
         match first_error {
             Some(error) if packages.is_empty() => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_founding_selection(
+        &self,
+        candidates: &mut Vec<FoundingCandidate>,
+    ) -> Result<(), DirectoryError> {
+        let mut first_error = None;
+        candidates.retain(|candidate| {
+            match self.check_member_package(
+                &candidate.fetched.account_id_hex,
+                &candidate.fetched.key_package,
+            ) {
+                Ok(()) => true,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    false
+                }
+            }
+        });
+        match first_error {
+            Some(error) if candidates.is_empty() => Err(error),
             _ => Ok(()),
         }
     }
@@ -1405,9 +1856,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         &self,
         targets: &[MemberTarget],
         unresolved: &[usize],
-        outcomes: &mut [Option<Result<MemberSelection, DirectoryError>>],
+        outcomes: &mut [Option<Result<LookupSelection, DirectoryError>>],
         purpose: MemberResolutionPurpose,
-        requirements: Option<&cgka_engine::key_package::KeyPackageRequirements>,
+        mode: LookupMode<'_>,
         batch_cut_off: Option<tokio::time::Instant>,
     ) -> Result<(), DirectoryError> {
         let defaults = self.directory_source_relays(&[]);
@@ -1532,26 +1983,37 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 let fence = self
                     .key_package_journal_fence(account_id, &account_records)
                     .await?;
-                let selected = select_fenced_key_packages(
-                    account_id,
-                    &account_records,
-                    self.directory_freshness(),
-                    requirements,
-                    Some(fence.over(&account_records)),
-                )
-                .map(|selection| selection.value);
+                let selected = match mode {
+                    LookupMode::Standard { requirements } => select_fenced_key_packages(
+                        account_id,
+                        &account_records,
+                        self.directory_freshness(),
+                        requirements,
+                        Some(fence.over(&account_records)),
+                    )
+                    .map(|selection| LookupPayload::Packages(selection.value)),
+                    LookupMode::Founding {
+                        requirements,
+                        allowed_ciphersuites,
+                    } => select_fenced_founding_candidates(
+                        account_id,
+                        &account_records,
+                        self.directory_freshness(),
+                        Some(requirements),
+                        allowed_ciphersuites,
+                        Some(fence.over(&account_records)),
+                    )
+                    .map(|selection| LookupPayload::Founding(selection.candidates)),
+                };
                 // Batch results prove no coverage; every absence or rejection
                 // is decided by the per-member recovery below. A single-author
                 // batch that selects is used as is (D12).
                 match selected {
-                    Ok(selected)
-                        if !selected.is_empty()
+                    Ok(payload)
+                        if !payload.is_empty()
                             && !key_package_read_page_full(account_id, &account_records) =>
                     {
-                        outcomes[index] = Some(Ok(MemberSelection {
-                            packages: selected,
-                            coverage,
-                        }));
+                        outcomes[index] = Some(Ok(LookupSelection { payload, coverage }));
                     }
                     // A miss or full page needs recovery, even for prewarm.
                     // Keep the observed records so a refetch cannot erase them.
@@ -1583,6 +2045,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             })
             .collect::<Vec<_>>();
         let directory = self.clone();
+        let requirements = mode.requirements();
+        let allowed_ciphersuites = mode.allowed_ciphersuites();
         let work =
             fallback_specs
                 .into_iter()
@@ -1615,6 +2079,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                         primary_complete: fetched.complete,
                                         discovery: &directory.directory_source_relays(&[]),
                                         requirements,
+                                        allowed_ciphersuites,
                                         fence: Some(&fence),
                                         cached_target: None,
                                         wanted: MAX_KEY_PACKAGES_PER_ACCOUNT,
@@ -1624,9 +2089,15 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             // Recovery journaled everything it read. Reread the
                             // journal before admitting what it found.
                             let fence = directory.key_package_journal_fence(&account, &[]).await?;
-                            records
-                                .select(&account, Some(&fence))
-                                .map(|selected| (selected, coverage))
+                            let payload = match mode {
+                                LookupMode::Standard { .. } => {
+                                    LookupPayload::Packages(records.select(&account, Some(&fence))?)
+                                }
+                                LookupMode::Founding { .. } => LookupPayload::Founding(
+                                    records.select_founding_candidates(&account, Some(&fence))?,
+                                ),
+                            };
+                            Ok((payload, coverage))
                         }
                         .await;
                         (index, result)
@@ -1639,7 +2110,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             // cancels the remaining members cannot lose it.
             let absent = match &result {
                 Err(DirectoryError::MissingKeyPackage { .. }) => true,
-                Ok((packages, _)) => packages.is_empty(),
+                Ok((payload, _)) => payload.is_empty(),
                 Err(_) => false,
             };
             outcomes[index] = Some(
@@ -1651,12 +2122,255 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         targets[index].account_id_hex.clone(),
                     ))
                 } else {
-                    result.map(|(packages, coverage)| MemberSelection { packages, coverage })
+                    result.map(|(payload, coverage)| LookupSelection { payload, coverage })
                 },
             );
         }
         Ok(())
     }
+}
+
+/// The relays a list names, compared as relays: an optional trailing slash
+/// does not make two lists differ.
+fn downgrade_unconfirmed_incompatibility<T>(
+    target: &MemberTarget,
+    result: Result<T, DirectoryError>,
+) -> Result<T, DirectoryError> {
+    match result {
+        Err(DirectoryError::KeyPackageRequirements(error))
+            if target.relay_list_coverage != RelayListCoverage::Confirmed
+                && key_package_requirements_are_incompatible(&error) =>
+        {
+            Err(DirectoryError::DirectoryLookupIncomplete(
+                target.account_id_hex.clone(),
+            ))
+        }
+        other => other,
+    }
+}
+
+fn record_directory_resolution_samples<O: DirectoryObservation, T>(
+    directory_observation: Option<&O>,
+    outcomes: &[Option<Result<T, DirectoryError>>],
+) {
+    let Some(observation) = directory_observation else {
+        return;
+    };
+    for outcome in outcomes {
+        let outcome = match outcome {
+            Some(Ok(_)) => "success",
+            Some(Err(DirectoryError::MissingKeyPackage { .. })) | None => "empty",
+            Some(Err(_)) => "failure",
+        };
+        observation.directory_sample(outcome, "network", 1);
+    }
+}
+
+fn finalize_resolved_outcomes(
+    targets: Vec<MemberTarget>,
+    outcomes: Vec<Option<Result<MemberSelection, DirectoryError>>>,
+    requested_members: usize,
+    policy: MemberResolutionPolicy,
+) -> Result<ResolvedMemberKeyPackages, DirectoryError> {
+    let unique_members = targets.len();
+    let mut key_packages = Vec::with_capacity(unique_members);
+    let mut member_outcomes = Vec::with_capacity(unique_members);
+    let mut key_package_reads = MemberKeyPackageReadCoverage::default();
+    for (target, outcome) in targets.into_iter().zip(outcomes) {
+        let outcome = outcome.unwrap_or_else(|| {
+            Err(DirectoryError::MissingKeyPackage {
+                account: target.account_id_hex.clone(),
+                reason: MissingKeyPackageReason::NotFound,
+            })
+        });
+        let (status, selected_device_count) = match outcome {
+            Ok(selected) => {
+                let device_count = selected.packages.len() as u32;
+                key_packages.extend(
+                    selected
+                        .packages
+                        .into_iter()
+                        .map(|fetched| fetched.key_package),
+                );
+                key_package_reads.add(selected.coverage);
+                (MemberResolutionStatus::Selected, device_count)
+            }
+            Err(error) => {
+                let status = match policy {
+                    MemberResolutionPolicy::Atomic => return Err(error),
+                    MemberResolutionPolicy::Partial => recipient_resolution_status(&error),
+                };
+                let Some(status) = status else {
+                    return Err(error);
+                };
+                (status, 0)
+            }
+        };
+        member_outcomes.push(MemberResolutionOutcome {
+            account_id_hex: target.account_id_hex,
+            status,
+            selected_device_count,
+        });
+    }
+    Ok(ResolvedMemberKeyPackages {
+        key_packages,
+        member_outcomes,
+        stats: MemberKeyPackageResolutionStats {
+            requested_members,
+            unique_members,
+            key_package_reads,
+        },
+    })
+}
+
+fn founding_account_device_targets(candidates: &[FoundingCandidate]) -> (BTreeSet<&str>, bool) {
+    let has_fresh = candidates.iter().any(|candidate| candidate.fresh);
+    let device_cap = if has_fresh {
+        MAX_KEY_PACKAGES_PER_ACCOUNT
+    } else {
+        1
+    };
+    let mut selected_devices = BTreeSet::new();
+    for candidate in candidates {
+        if has_fresh && !candidate.fresh {
+            continue;
+        }
+        selected_devices.insert(candidate.logical_device_key.as_str());
+        if selected_devices.len() >= device_cap {
+            break;
+        }
+    }
+    (selected_devices, has_fresh)
+}
+
+fn choose_founding_ciphersuite(
+    preferred_ciphersuites: &[u16],
+    accounts: &[&[FoundingCandidate]],
+) -> u16 {
+    if accounts.is_empty() {
+        return preferred_ciphersuites[0];
+    }
+    let account_targets: Vec<(BTreeSet<&str>, bool)> = accounts
+        .iter()
+        .map(|candidates| founding_account_device_targets(candidates))
+        .collect();
+
+    // Pass 1: highest-preference suite covering EVERY selected logical device
+    // with freshness parity (`!*has_fresh || candidate.fresh`) across all accounts.
+    for &suite_id in preferred_ciphersuites {
+        let covers_all_devices =
+            accounts
+                .iter()
+                .zip(&account_targets)
+                .all(|(candidates, (devices, has_fresh))| {
+                    devices.iter().all(|&device| {
+                        candidates.iter().any(|candidate| {
+                            candidate.ciphersuite == suite_id
+                                && candidate.logical_device_key == device
+                                && (!*has_fresh || candidate.fresh)
+                        })
+                    })
+                });
+        if covers_all_devices {
+            return suite_id;
+        }
+    }
+
+    // Pass 2: highest-preference suite covering EVERY selected logical device
+    // across all accounts, allowing valid (stale) packages when an account's
+    // fresh package was in another suite.
+    for &suite_id in preferred_ciphersuites {
+        let covers_all_devices_any_freshness =
+            accounts
+                .iter()
+                .zip(&account_targets)
+                .all(|(candidates, (devices, _))| {
+                    devices.iter().all(|&device| {
+                        candidates.iter().any(|candidate| {
+                            candidate.ciphersuite == suite_id
+                                && candidate.logical_device_key == device
+                        })
+                    })
+                });
+        if covers_all_devices_any_freshness {
+            return suite_id;
+        }
+    }
+
+    // Pass 3: among suites where every account has at least one candidate, pick
+    // the suite covering the maximum total count of selected logical devices
+    // across accounts, breaking ties by creator preference order.
+    let mut best_common: Option<(usize, u16)> = None;
+    for &suite_id in preferred_ciphersuites {
+        if !accounts.iter().all(|candidates| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.ciphersuite == suite_id)
+        }) {
+            continue;
+        }
+        let covered_devices: usize = accounts
+            .iter()
+            .zip(&account_targets)
+            .map(|(candidates, (devices, _))| {
+                devices
+                    .iter()
+                    .filter(|&&device| {
+                        candidates.iter().any(|candidate| {
+                            candidate.ciphersuite == suite_id
+                                && candidate.logical_device_key == device
+                        })
+                    })
+                    .count()
+            })
+            .sum();
+        if best_common
+            .as_ref()
+            .is_none_or(|(best_count, _)| covered_devices > *best_count)
+        {
+            best_common = Some((covered_devices, suite_id));
+        }
+    }
+    if let Some((_, suite_id)) = best_common {
+        return suite_id;
+    }
+
+    // Pass 4: disjoint suites (e.g. non-compliant PQ-only vs 0x0001-only).
+    if preferred_ciphersuites.contains(&DEFAULT_CIPHERSUITE_ID) {
+        DEFAULT_CIPHERSUITE_ID
+    } else {
+        preferred_ciphersuites[0]
+    }
+}
+
+fn select_packages_for_chosen_suite(
+    candidates: Vec<FoundingCandidate>,
+    selected_ciphersuite: u16,
+) -> Vec<FetchedKeyPackage> {
+    let matching: Vec<FoundingCandidate> = candidates
+        .into_iter()
+        .filter(|candidate| candidate.ciphersuite == selected_ciphersuite)
+        .collect();
+    let has_fresh = matching.iter().any(|candidate| candidate.fresh);
+    let device_cap = if has_fresh {
+        MAX_KEY_PACKAGES_PER_ACCOUNT
+    } else {
+        1
+    };
+    let mut devices = BTreeSet::new();
+    let mut selected = Vec::new();
+    for candidate in matching {
+        if has_fresh && !candidate.fresh {
+            continue;
+        }
+        if devices.insert(candidate.logical_device_key) {
+            selected.push(candidate.fetched);
+            if selected.len() >= device_cap {
+                break;
+            }
+        }
+    }
+    selected
 }
 
 /// The relays a list names, compared as relays: an optional trailing slash

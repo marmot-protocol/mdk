@@ -276,6 +276,16 @@ struct PendingFoundingInvitePlan {
     legacy_kps: HashMap<String, Vec<cgka_traits::engine::KeyPackage>>,
 }
 
+struct FoundingCreateSpec {
+    request: cgka_traits::engine::CreateGroupRequest,
+    ciphersuite: u16,
+    optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+    preview_siblings: Vec<(
+        cgka_traits::engine::SiblingKeyPackage,
+        storage_sqlite::ReceivedPrivateKeyPackage,
+    )>,
+}
+
 enum FoundingCreateTreeMode {
     Inline,
     Reference {
@@ -2780,21 +2790,23 @@ impl AppClient {
         {
             return Err(AppError::GroupCreateAdminNotMember);
         }
+        let candidate_ciphersuites = self.founding_candidate_ciphersuites(&nostr_routing.relays);
         let requirements = self
             .runtime
-            .create_key_package_requirements(&request)
+            .create_key_package_requirements_for_ciphersuite(&request, candidate_ciphersuites[0])
             .map_err(marmot_session::SessionError::from)?;
         let key_package_started_at = PerformanceTimer::start();
         let resolution = self.lane_step(crate::RuntimePerformanceOperation::KeyPackageResolution);
         let key_packages = self
             .app
             .directory()
-            .resolve_compatible_member_key_packages(
+            .resolve_founding_member_key_packages(
                 member_refs
                     .iter()
                     .map(|member_ref| (*member_ref).to_owned())
                     .collect(),
                 &requirements,
+                &candidate_ciphersuites,
                 nostr_directory::MemberResolutionPurpose::Commit,
                 member_resolution,
             )
@@ -2808,6 +2820,7 @@ impl AppClient {
             key_packages.is_ok(),
         );
         let resolved = key_packages?;
+        let selected_ciphersuite = resolved.ciphersuite;
         self.record_key_package_read_coverage(resolved.stats.key_package_reads);
         if resolved.stats.unique_members > 0 {
             record_app_performance(
@@ -2984,6 +2997,7 @@ impl AppClient {
         }
         let preview_siblings = self.preview_founding_sibling_key_packages(
             &request,
+            Some(selected_ciphersuite),
             &optional_app_components,
             &constructable,
             &nostr_routing.relays,
@@ -2991,9 +3005,12 @@ impl AppClient {
         let mls_started_at = PerformanceTimer::start();
         let created = self
             .execute_founding_create_with_mode(
-                request,
-                optional_app_components,
-                preview_siblings,
+                FoundingCreateSpec {
+                    request,
+                    ciphersuite: selected_ciphersuite,
+                    optional_app_components,
+                    preview_siblings,
+                },
                 creator_id,
                 audit_context.clone(),
             )
@@ -3134,12 +3151,13 @@ impl AppClient {
     async fn measure_founding_inline_needs_reference(
         &self,
         request: &cgka_traits::engine::CreateGroupRequest,
+        selected_ciphersuite: u16,
         optional_app_components: &[cgka_traits::app_components::AppComponentData],
         siblings: &[cgka_traits::engine::SiblingKeyPackage],
     ) -> Result<(bool, bool), AppError> {
         let measurement = self.runtime.measure_founding_inline_welcomes(
             request.clone(),
-            None,
+            Some(selected_ciphersuite),
             optional_app_components.to_vec(),
             siblings.to_vec(),
         )?;
@@ -3221,12 +3239,7 @@ impl AppClient {
 
     async fn execute_founding_inline_create_commit(
         &mut self,
-        request: cgka_traits::engine::CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        preview_siblings: Vec<(
-            cgka_traits::engine::SiblingKeyPackage,
-            storage_sqlite::ReceivedPrivateKeyPackage,
-        )>,
+        spec: FoundingCreateSpec,
         deferred_founding_plan: Option<&PendingFoundingInvitePlan>,
         audit_context: AuditEventContext,
     ) -> Result<(marmot_session::CreateGroupEffects, bool), AppError> {
@@ -3240,13 +3253,14 @@ impl AppClient {
             }
             None => (None, None),
         };
-        let siblings = self.consume_founding_sibling_key_packages(preview_siblings);
+        let siblings = self.consume_founding_sibling_key_packages(spec.preview_siblings);
         let has_siblings = !siblings.is_empty();
         match self
             .runtime
-            .prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
-                request,
-                optional_app_components,
+            .prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
+                spec.request,
+                Some(spec.ciphersuite),
+                spec.optional_app_components,
                 siblings,
                 chosen_group_id,
                 audit_context,
@@ -3265,12 +3279,7 @@ impl AppClient {
 
     async fn execute_founding_create_commit(
         &mut self,
-        request: cgka_traits::engine::CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        preview_siblings: Vec<(
-            cgka_traits::engine::SiblingKeyPackage,
-            storage_sqlite::ReceivedPrivateKeyPackage,
-        )>,
+        spec: FoundingCreateSpec,
         tree_mode: FoundingCreateTreeMode,
         deferred_founding_plan: Option<&PendingFoundingInvitePlan>,
         audit_context: AuditEventContext,
@@ -3279,9 +3288,7 @@ impl AppClient {
             FoundingCreateTreeMode::Inline => {
                 return self
                     .execute_founding_inline_create_commit(
-                        request,
-                        optional_app_components,
-                        preview_siblings,
+                        spec,
                         deferred_founding_plan,
                         audit_context,
                     )
@@ -3293,13 +3300,16 @@ impl AppClient {
             } => (endpoints, inline_fits_relays),
         };
 
-        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> =
-            preview_siblings.iter().map(|(kp, _)| kp.clone()).collect();
-        let (_, recipients) = unique_key_package_recipients(&request.members)?;
+        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> = spec
+            .preview_siblings
+            .iter()
+            .map(|(kp, _)| kp.clone())
+            .collect();
+        let (_, recipients) = unique_key_package_recipients(&spec.request.members)?;
         let prepared = self.runtime.prepare_founding_create_reference(
-            request.clone(),
-            None,
-            optional_app_components.clone(),
+            spec.request.clone(),
+            Some(spec.ciphersuite),
+            spec.optional_app_components.clone(),
             preview_sibling_kps,
         )?;
         let blob_sha256 = *prepared.blob_sha256();
@@ -3389,7 +3399,8 @@ impl AppClient {
                     },
                     None => None,
                 };
-                if let Err(err) = self.claim_founding_sibling_key_packages_strict(&preview_siblings)
+                if let Err(err) =
+                    self.claim_founding_sibling_key_packages_strict(&spec.preview_siblings)
                 {
                     if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
                         self.delete_pre_commit_founding_invite_plan(plan_id);
@@ -3400,7 +3411,7 @@ impl AppClient {
                     self.note_ratchet_tree_custody_changed();
                     return Err(err);
                 }
-                let has_siblings = !preview_siblings.is_empty();
+                let has_siblings = !spec.preview_siblings.is_empty();
                 let committed = self
                     .runtime
                     .commit_prepared_founding_create_with_audit_context(
@@ -3429,9 +3440,7 @@ impl AppClient {
                 self.note_ratchet_tree_custody_changed();
                 if inline_fits_relays {
                     self.execute_founding_inline_create_commit(
-                        request,
-                        optional_app_components,
-                        preview_siblings,
+                        spec,
                         deferred_founding_plan,
                         audit_context,
                     )
@@ -3452,17 +3461,15 @@ impl AppClient {
 
     async fn execute_founding_create_with_mode(
         &mut self,
-        request: cgka_traits::engine::CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        preview_siblings: Vec<(
-            cgka_traits::engine::SiblingKeyPackage,
-            storage_sqlite::ReceivedPrivateKeyPackage,
-        )>,
+        spec: FoundingCreateSpec,
         creator_id: cgka_traits::MemberId,
         audit_context: AuditEventContext,
     ) -> Result<(marmot_session::CreateGroupEffects, bool, bool), AppError> {
-        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> =
-            preview_siblings.iter().map(|(kp, _)| kp.clone()).collect();
+        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> = spec
+            .preview_siblings
+            .iter()
+            .map(|(kp, _)| kp.clone())
+            .collect();
         let all_siblings_capable = preview_sibling_kps.iter().all(|s| {
             self.runtime
                 .key_package_supports_ratchet_tree_reference(&s.key_package)
@@ -3470,24 +3477,25 @@ impl AppClient {
         });
         let (full_exceeds, full_fits_relays) = self
             .measure_founding_inline_needs_reference(
-                &request,
-                &optional_app_components,
+                &spec.request,
+                spec.ciphersuite,
+                &spec.optional_app_components,
                 &preview_sibling_kps,
             )
             .await?;
 
-        let kps_by_account = self.group_key_packages_by_account(&request.members)?;
+        let kps_by_account = self.group_key_packages_by_account(&spec.request.members)?;
         let mut capable_accounts = HashSet::new();
         for (acct, kps) in &kps_by_account {
             if self.account_supports_ratchet_tree_reference(kps)? {
                 capable_accounts.insert(acct.clone());
             }
         }
-        let mut capable_members = Vec::with_capacity(request.members.len());
+        let mut capable_members = Vec::with_capacity(spec.request.members.len());
         let mut legacy_members = Vec::new();
         let mut legacy_accounts = Vec::new();
         let mut seen_legacy = HashSet::new();
-        for kp in &request.members {
+        for kp in &spec.request.members {
             let meta = marmot_session::key_package_metadata(kp)
                 .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?;
             let acct = meta.credential_identity_hex.to_ascii_lowercase();
@@ -3509,9 +3517,7 @@ impl AppClient {
         {
             let (effects, has_siblings) = self
                 .execute_founding_create_commit(
-                    request,
-                    optional_app_components,
-                    preview_siblings,
+                    spec,
                     FoundingCreateTreeMode::Inline,
                     None,
                     audit_context,
@@ -3521,7 +3527,7 @@ impl AppClient {
         }
 
         if legacy_members.is_empty() {
-            let tree_mode = if full_exceeds && all_siblings_capable {
+            let tree_mode = if (full_exceeds || !full_fits_relays) && all_siblings_capable {
                 FoundingCreateTreeMode::Reference {
                     endpoints: upload_endpoints,
                     inline_fits_relays: full_fits_relays,
@@ -3530,14 +3536,7 @@ impl AppClient {
                 FoundingCreateTreeMode::Inline
             };
             let (effects, has_siblings) = self
-                .execute_founding_create_commit(
-                    request,
-                    optional_app_components,
-                    preview_siblings,
-                    tree_mode,
-                    None,
-                    audit_context,
-                )
+                .execute_founding_create_commit(spec, tree_mode, None, audit_context)
                 .await?;
             return Ok((effects, has_siblings, false));
         }
@@ -3545,16 +3544,16 @@ impl AppClient {
         // Decision 9 Option A: refuse incompatible legacy invitees against the
         // founded group's capabilities BEFORE creating any group or consuming stock.
         self.runtime.validate_legacy_invitees_for_founded_group(
-            &request,
-            None,
-            &optional_app_components,
+            &spec.request,
+            Some(spec.ciphersuite),
+            &spec.optional_app_components,
             &capable_members,
             &legacy_members,
         )?;
 
-        let mut founding_admins = Vec::with_capacity(request.initial_admins.len());
+        let mut founding_admins = Vec::with_capacity(spec.request.initial_admins.len());
         let mut deferred_admins = Vec::new();
-        for admin in &request.initial_admins {
+        for admin in &spec.request.initial_admins {
             let admin_hex = hex::encode(admin.as_slice());
             if *admin == creator_id || capable_accounts.contains(&admin_hex) {
                 founding_admins.push(admin.clone());
@@ -3563,14 +3562,15 @@ impl AppClient {
             }
         }
 
-        let mut founding_request = request;
+        let mut founding_request = spec.request;
         founding_request.members = capable_members;
         founding_request.initial_admins = founding_admins;
 
         let (smaller_exceeds, smaller_fits_relays) = self
             .measure_founding_inline_needs_reference(
                 &founding_request,
-                &optional_app_components,
+                spec.ciphersuite,
+                &spec.optional_app_components,
                 &preview_sibling_kps,
             )
             .await?;
@@ -3587,7 +3587,7 @@ impl AppClient {
             legacy_kps,
         };
 
-        let tree_mode = if smaller_exceeds && all_siblings_capable {
+        let tree_mode = if (smaller_exceeds || !smaller_fits_relays) && all_siblings_capable {
             FoundingCreateTreeMode::Reference {
                 endpoints: upload_endpoints,
                 inline_fits_relays: smaller_fits_relays,
@@ -3597,9 +3597,10 @@ impl AppClient {
         };
         let (effects, has_siblings) = self
             .execute_founding_create_commit(
-                founding_request,
-                optional_app_components,
-                preview_siblings,
+                FoundingCreateSpec {
+                    request: founding_request,
+                    ..spec
+                },
                 tree_mode,
                 Some(&pending_plan),
                 audit_context,

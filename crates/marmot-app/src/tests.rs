@@ -33,6 +33,7 @@ mod nip46_restore;
 #[cfg(feature = "product-analytics-export")]
 mod observed_operations;
 mod offline_queued_sends;
+mod pq_creator_selection;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
 mod push_announce;

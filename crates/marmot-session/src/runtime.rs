@@ -5248,6 +5248,28 @@ where
         chosen_group_id: Option<GroupId>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        self.prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
+            request,
+            None,
+            optional_app_components,
+            siblings,
+            chosen_group_id,
+            context,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::prepare_create_group_with_optional_group_id_and_siblings_and_audit_context`]
+    /// creating the founding group under an explicit supported `ciphersuite`.
+    pub async fn prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
+        &mut self,
+        request: CreateGroupRequest,
+        ciphersuite: Option<u16>,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen_group_id: Option<GroupId>,
+        context: AuditEventContext,
+    ) -> AccountResult<CreateGroupEffects> {
         let mut recipients = key_package_recipients(&request.members);
         if !siblings.is_empty() {
             recipients.push(self.session.self_id().clone());
@@ -5265,8 +5287,9 @@ where
         };
         let created = self
             .session
-            .prepare_create_group_with_optional_group_id_and_siblings_and_pow_and_audit_context(
+            .prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_pow_and_audit_context(
                 request,
+                ciphersuite,
                 optional_app_components,
                 siblings,
                 chosen_group_id,

@@ -333,6 +333,70 @@ impl AppClient {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Creator ciphersuite candidates ordered from highest to lowest preference
+    /// (`foundation/key-packages.md#selection-and-lifecycle` step 3), intersected
+    /// with the suites advertised by every non-excluded linked own-account sibling
+    /// leaf in the trusted device group (`features/device-group.md#creating-a-chat`).
+    pub(super) fn founding_candidate_ciphersuites(&mut self, relays: &[String]) -> Vec<u16> {
+        let preferred =
+            marmot_session::preferred_ciphersuite_ids(&self.runtime.supported_ciphersuite_ids());
+        if preferred.len() <= 1
+            || !self.app.device_groups_enabled()
+            || !cgka_traits::app_components::valid_sibling_welcome_relays(relays)
+            || self.runtime.new_protocol_profile() != cgka_traits::group::ProtocolProfile::Current
+        {
+            return preferred;
+        }
+        let classical_fallback = if preferred.contains(&cgka_traits::DEFAULT_CIPHERSUITE_ID) {
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID]
+        } else {
+            vec![preferred[0]]
+        };
+        if self.sync_device_tag_group().is_err() {
+            return classical_fallback;
+        }
+        let exchange = match self.device_group_exchange() {
+            Ok(Some(exchange)) => exchange,
+            Ok(None) => return preferred,
+            Err(_) => return classical_fallback,
+        };
+        let Ok(excluded) = self.excluded_sibling_slots(&exchange) else {
+            return classical_fallback;
+        };
+        let mut allowed = preferred.clone();
+        for slot in exchange.siblings() {
+            let entry = &exchange.roster.devices[&slot];
+            if excluded.contains(&slot)
+                || !matches!(
+                    entry.status,
+                    DeviceStatusV1::Active | DeviceStatusV1::Inactive
+                )
+            {
+                continue;
+            }
+            match self.runtime.sibling_leaf_advertised_ciphersuites(
+                &exchange.group_id,
+                &exchange.roster,
+                &slot,
+            ) {
+                Ok(advertised) if !advertised.is_empty() => {
+                    allowed.retain(|suite_id| {
+                        *suite_id == cgka_traits::DEFAULT_CIPHERSUITE_ID
+                            || advertised.contains(suite_id)
+                    });
+                }
+                _ => {
+                    allowed.retain(|suite_id| *suite_id == cgka_traits::DEFAULT_CIPHERSUITE_ID);
+                }
+            }
+        }
+        if allowed.is_empty() {
+            classical_fallback
+        } else {
+            allowed
+        }
+    }
+
     /// Private KeyPackages for a new chat's founding Add (3.5d) without
     /// consuming stock yet. Call [`Self::consume_founding_sibling_key_packages`]
     /// once the founding creation is about to proceed or has committed so an
@@ -340,12 +404,14 @@ impl AppClient {
     pub(crate) fn preview_founding_sibling_key_packages(
         &mut self,
         request: &cgka_traits::engine::CreateGroupRequest,
+        selected_ciphersuite: Option<u16>,
         optional_components: &[cgka_traits::app_components::AppComponentData],
         constructable: &cgka_traits::capabilities::GroupCapabilities,
         relays: &[String],
     ) -> Vec<(SiblingKeyPackage, ReceivedPrivateKeyPackage)> {
         match self.select_founding_sibling_key_packages(
             request,
+            selected_ciphersuite,
             optional_components,
             constructable,
             relays,
@@ -458,6 +524,7 @@ impl AppClient {
     fn select_founding_sibling_key_packages(
         &mut self,
         request: &cgka_traits::engine::CreateGroupRequest,
+        selected_ciphersuite: Option<u16>,
         optional_components: &[cgka_traits::app_components::AppComponentData],
         constructable: &cgka_traits::capabilities::GroupCapabilities,
         relays: &[String],
@@ -485,10 +552,13 @@ impl AppClient {
             return Ok(Vec::new());
         }
         let excluded = self.excluded_sibling_slots(&exchange)?;
-        let requirements = self
-            .runtime
-            .create_key_package_requirements(request)
-            .map_err(marmot_session::SessionError::from)?;
+        let requirements = match selected_ciphersuite {
+            Some(ciphersuite) => self
+                .runtime
+                .create_key_package_requirements_for_ciphersuite(request, ciphersuite),
+            None => self.runtime.create_key_package_requirements(request),
+        }
+        .map_err(marmot_session::SessionError::from)?;
         let target_ciphersuite = u16::from(requirements.ciphersuite());
         // This is advisory selection only. The engine fixes its requirements
         // before adding these siblings and checks them again. Default

@@ -12,11 +12,13 @@ use nostr_sdk::prelude::RelayUrl;
 use super::Directory;
 use super::resources::DirectoryResources;
 use crate::published_records::{
-    KeyPackageChecks, KeyPackageJournalFence, KeyPackageRecoveryEvidence, KeyPackageRecoveryTarget,
-    KeyPackageSelection, KeyPackageValidation, event_is_deleted_as_derived_secondary,
+    FoundingCandidate, FoundingCandidateSelection, KeyPackageChecks, KeyPackageJournalFence,
+    KeyPackageRecoveryEvidence, KeyPackageRecoveryTarget, KeyPackageSelection,
+    KeyPackageValidation, event_is_deleted_as_derived_secondary, has_founding_recovery_package,
     has_recovery_package, key_package_queries, key_package_read_page_full,
-    newest_publication_first, package_is_deleted, recover_package_targets,
-    select_availability_or_reject, select_fenced_or_reject, verified_deletions,
+    newest_publication_first, package_is_deleted, recover_founding_package_targets,
+    recover_package_targets, select_availability_or_reject,
+    select_fenced_founding_candidates_or_reject, select_fenced_or_reject, verified_deletions,
     without_revoked_slot_winners,
 };
 use crate::{DirectoryFreshness, FetchedKeyPackage};
@@ -97,6 +99,53 @@ impl RecoveredKeyPackageRecords<'_> {
             selection => selection?.into_value_or_missing(account),
         }
     }
+
+    pub(super) fn select_founding_raw(
+        &mut self,
+        account: &str,
+        fence: Option<&KeyPackageJournalFence>,
+    ) -> Result<FoundingCandidateSelection, DirectoryError> {
+        let seen = self.seen.as_deref().unwrap_or(&self.records);
+        select_fenced_founding_candidates_or_reject(
+            account,
+            &self.records,
+            self.freshness,
+            KeyPackageChecks::Final(&mut self.validation),
+            fence.map(|fence| fence.over(seen)),
+        )
+        .map_err(|(error, _)| error)
+    }
+
+    /// Multi-suite founding selection counterpart to [`Self::select`], returning
+    /// every proven valid candidate across allowed ciphersuites for cross-account
+    /// suite negotiation.
+    pub(super) fn select_founding_candidates(
+        &mut self,
+        account: &str,
+        fence: Option<&KeyPackageJournalFence>,
+    ) -> Result<Vec<FoundingCandidate>, DirectoryError> {
+        match self.select_founding_raw(account, fence) {
+            Ok(selection) if !selection.candidates.is_empty() => Ok(selection.candidates),
+            _ if !self.complete => Err(recovery_incomplete(account)),
+            Err(DirectoryError::KeyPackageRequirements(error))
+                if key_package_requirements_are_incompatible(&error) =>
+            {
+                Err(recovery_incomplete(account))
+            }
+            Ok(selection) => {
+                let reason = if selection.legacy_slots && !selection.rejected_future {
+                    crate::error::MissingKeyPackageReason::ObsoleteOnly
+                } else {
+                    crate::error::MissingKeyPackageReason::NotFound
+                };
+                Err(DirectoryError::MissingKeyPackage {
+                    account: account.to_owned(),
+                    reason,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 pub(super) struct KeyPackageRecoveryRequest<'a, 'r> {
@@ -111,6 +160,7 @@ pub(super) struct KeyPackageRecoveryRequest<'a, 'r> {
     pub(super) primary_complete: bool,
     pub(super) discovery: &'a [TransportEndpoint],
     pub(super) requirements: Option<&'r KeyPackageRequirements>,
+    pub(super) allowed_ciphersuites: Option<&'r [u16]>,
     /// Replacements and deletions the journal already knows.
     pub(super) fence: Option<&'a KeyPackageJournalFence>,
     /// Public metadata only. Membership callers must never nominate a cache.
@@ -134,6 +184,7 @@ impl<R: DirectoryResources> Directory<R> {
             primary_complete,
             discovery,
             requirements,
+            allowed_ciphersuites,
             fence,
             cached_target,
             wanted,
@@ -154,14 +205,27 @@ impl<R: DirectoryResources> Directory<R> {
         let freshness = self.directory_freshness();
         // What the read found is used even when the read was incomplete:
         // every device is sought, not guaranteed (mdk#2628, D12).
-        let mut validation = KeyPackageValidation::new(requirements);
-        if has_recovery_package(
-            account,
-            &observed,
-            freshness,
-            &mut validation,
-            fence.map(|fence| fence.over(&observed)),
-        ) {
+        let mut validation =
+            KeyPackageValidation::for_ciphersuites(requirements, allowed_ciphersuites);
+        let multi_suite_founding = allowed_ciphersuites.filter(|suites| suites.len() > 1);
+        let has_candidate = if multi_suite_founding.is_some() {
+            has_founding_recovery_package(
+                account,
+                &observed,
+                freshness,
+                &mut validation,
+                fence.map(|fence| fence.over(&observed)),
+            )
+        } else {
+            has_recovery_package(
+                account,
+                &observed,
+                freshness,
+                &mut validation,
+                fence.map(|fence| fence.over(&observed)),
+            )
+        };
+        if has_candidate {
             // Losing this package decides nothing if a supplementary read was
             // skipped or an earlier read's package went unserved.
             let complete = primary_complete
@@ -240,14 +304,26 @@ impl<R: DirectoryResources> Directory<R> {
                         freshness,
                     );
                     let journal = refreshed.as_ref().or(fence);
-                    let selected = match recover_package_targets(
-                        account,
-                        &records,
-                        freshness,
-                        &mut validation,
-                        journal.map(|fence| fence.over(&observed)),
-                        wanted,
-                    ) {
+                    let target_result = match multi_suite_founding {
+                        Some(allowed) => recover_founding_package_targets(
+                            account,
+                            &records,
+                            freshness,
+                            &mut validation,
+                            journal.map(|fence| fence.over(&observed)),
+                            allowed,
+                            wanted,
+                        ),
+                        None => recover_package_targets(
+                            account,
+                            &records,
+                            freshness,
+                            &mut validation,
+                            journal.map(|fence| fence.over(&observed)),
+                            wanted,
+                        ),
+                    };
+                    let selected = match target_result {
                         Err((DirectoryError::KeyPackageRequirements(error), Some(refused)))
                             if key_package_requirements_are_incompatible(&error) =>
                         {
