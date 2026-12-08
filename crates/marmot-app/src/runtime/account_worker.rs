@@ -1193,6 +1193,9 @@ fn install_storage_telemetry(
                 storage_sqlite::SqliteTimingOperation::ConnectionWait => {
                     RuntimeOp::StorageConnectionWait
                 }
+                storage_sqlite::SqliteTimingOperation::ReadOnlyConnectionWait => {
+                    RuntimeOp::StorageReadOnlyConnectionWait
+                }
                 storage_sqlite::SqliteTimingOperation::Transaction => RuntimeOp::StorageTransaction,
                 storage_sqlite::SqliteTimingOperation::WriteBegin => RuntimeOp::StorageWriteBegin,
             };

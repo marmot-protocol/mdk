@@ -4487,7 +4487,7 @@ fn group_filter(group_id_hex: Option<&str>) -> &'static str {
     ""
 }
 
-fn load_account_groups(
+pub(crate) fn load_account_groups(
     conn: &Connection,
     group_id_hex: Option<&str>,
 ) -> StorageResult<Vec<StoredAccountGroup>> {

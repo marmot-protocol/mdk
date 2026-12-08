@@ -8,18 +8,36 @@ use crate::app::chat_presentation::{
 use crate::app::emoji_sets::{StoredEmojiSet, StoredEmojiSetEntry, StoredEmojiSetVersion};
 use crate::app::stickers::{StoredSticker, StoredStickerPack, StoredStickerPackVersion};
 use crate::app::timeline::{ConversationWindowQuery, ImportedAppEvent, TimelineMessageQuery};
+use crate::base::test_support::{member_id, mid, sample_group};
 use crate::{
     AccountAttachmentQuery, SqlCipherKey, SqliteAccountStorage, SqliteAppStorage,
-    SqliteJournalMode, SqliteStorageOptions, StoredAppEvent,
+    SqliteJournalMode, SqliteStorageOptions, SqliteTimingOperation, StoredAppEvent,
 };
-use cgka_traits::MARMOT_APP_EVENT_KIND_CHAT;
 use cgka_traits::app_components::DeviceSlotId;
-use cgka_traits::storage::{StorageError, StorageProvider, StorageResult};
-use std::sync::{Arc, mpsc};
+use cgka_traits::storage::{
+    DisbandCandidate, DisbandCandidateStorage, DisbandRequest, DisbandRequestStatus,
+    DisbandRequestStorage, DisbandTombstoneStorage, LeaveRequest, LeaveRequestStorage,
+    StorageError, StorageProvider, StorageResult,
+};
+use cgka_traits::types::{EpochId, GroupId};
+use cgka_traits::{DisbandTombstone, MARMOT_APP_EVENT_KIND_CHAT};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const LOCAL: &str = "aa";
 const GROUP: &str = "00112233445566778899aabbccddeeff";
+
+fn group_id() -> GroupId {
+    GroupId::new(hex::decode(GROUP).unwrap())
+}
+
+fn remote_avatar(cache_key: &str) -> SelectedAvatar {
+    SelectedAvatar::RemoteImage {
+        url: format!("https://cdn.example/{cache_key}.png"),
+        cache_key: cache_key.to_owned(),
+    }
+}
 
 fn key() -> SqlCipherKey {
     SqlCipherKey::raw([0x6b; 32])
@@ -33,6 +51,8 @@ fn seed_rich_account(store: &SqliteAccountStorage) {
     let app = store.app_storage();
     let peer = "bb".repeat(32);
     let local = "aa".repeat(32);
+    let blocked_peer = "dd".repeat(32);
+    store.put_group(&sample_group(group_id(), 1, 2)).unwrap();
     {
         let conn = store.lock().unwrap();
         conn.execute(
@@ -45,6 +65,11 @@ fn seed_rich_account(store: &SqliteAccountStorage) {
             "INSERT INTO conversation_read_state(group_id_hex, initialized_at, updated_at)
              VALUES (?1, 0, 0)",
             [GROUP],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 100)",
+            [&blocked_peer],
         )
         .unwrap();
     }
@@ -243,6 +268,24 @@ fn assert_all_ui_reads_succeed(app: &SqliteAppStorage) {
         app.sticker_packs(false, Some("alpha"), 10).unwrap().len(),
         1
     );
+    let peer = "bb".repeat(32);
+    let blocked_peer = "dd".repeat(32);
+    assert!(app.is_user_blocked(&blocked_peer).unwrap());
+    assert!(!app.is_user_blocked(&peer).unwrap());
+    let avatar = remote_avatar("avatar-alpha");
+    let avatars = app
+        .avatar_target_presentations(GROUP, &[(None, &avatar), (Some(&peer), &avatar)], 1_000)
+        .unwrap();
+    assert_eq!(avatars.len(), 2);
+    assert!(avatars[0].is_some());
+    assert!(avatars[1].is_some());
+    let group_state = app.account_group_state(GROUP).unwrap().unwrap();
+    assert_eq!(group_state.group.group_id_hex, GROUP);
+    assert_eq!(group_state.group.profile_name, "Alpha Room");
+    assert!(group_state.leave_request.is_none());
+    assert!(group_state.disband_request.is_none());
+    assert!(!group_state.has_disband_candidates);
+    assert!(!group_state.disbanded);
 }
 
 #[test]
@@ -375,7 +418,26 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
         "Committed Phone"
     );
 
-    let outcome: Result<(), StorageError> = app.with_transaction(|| {
+    let tx_blocked = "ee".repeat(32);
+    let tx_avatar = remote_avatar("tx-staging-avatar");
+    let initial_avatar = app
+        .avatar_target_presentations(GROUP, &[(None, &tx_avatar)], 1_000)
+        .unwrap()[0]
+        .clone()
+        .unwrap();
+    assert!(initial_avatar.reference.is_none());
+    let row_epoch: Vec<u8> = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT presentation_row_epoch FROM chat_list_rows WHERE group_id_hex = ?1",
+            [GROUP],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let chat_owner = format!("chat:{}", hex::encode(row_epoch));
+
+    let outcome: Result<(), StorageError> = store.with_transaction(|s| {
         app.set_device_labels(&[(slot, "Staging Phone".to_owned())])?;
         app.import_app_events(
             GROUP,
@@ -394,6 +456,57 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
             }],
             200,
         )?;
+        s.lock()?
+            .execute(
+                "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 200)",
+                [&tx_blocked],
+            )
+            .unwrap();
+        let staged_avatar_ref = app
+            .request_avatar_acquisition(&chat_owner, &tx_avatar, true)?
+            .expect("remote avatar acquisition must bind an asset reference");
+        s.lock()?
+            .execute(
+                "UPDATE account_groups SET profile_name = 'Staging Room' WHERE group_id_hex = ?1",
+                [GROUP],
+            )
+            .unwrap();
+        let gid = group_id();
+        s.put_leave_request(&LeaveRequest {
+            group_id: gid.clone(),
+            requested_at_ms: 4242,
+            last_proposed_epoch: Some(EpochId(1)),
+            blocked: None,
+        })?;
+        s.put_disband_request(&DisbandRequest {
+            group_id: gid.clone(),
+            requested_at_ms: 5151,
+            status: DisbandRequestStatus::Pending,
+            last_prepared_epoch: Some(EpochId(1)),
+        })?;
+        s.put_disband_candidate(&DisbandCandidate {
+            group_id: gid.clone(),
+            source_epoch: EpochId(1),
+            commit_id: mid(9),
+            content_commit_id: mid(10),
+            commit_digest: [0xA5; 32],
+            actor: member_id(0),
+            local_was_committer_leaf: false,
+            former_members: Vec::new(),
+        })?;
+        s.put_disband_tombstone(
+            &gid,
+            &DisbandTombstone {
+                epoch: EpochId(2),
+                actor: member_id(0),
+                origin_commit_id: None,
+                commit_digest: [0x5A; 32],
+                local_was_committer_leaf: false,
+                former_members: Vec::new(),
+                announced: false,
+            },
+        )?;
+
         let msg = app
             .timeline_message(GROUP, &imported_id)?
             .expect("same-thread read inside tx must see uncommitted timeline row");
@@ -413,11 +526,41 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
         let imports = app.latest_history_imports()?;
         assert_eq!(imports.len(), 1);
         assert_eq!(imports[0].source.device_label, "Staging Phone");
+        assert!(
+            app.is_user_blocked(&tx_blocked)?,
+            "same-thread read inside tx must see uncommitted user block"
+        );
+        let in_tx_avatar = app
+            .avatar_target_presentations(GROUP, &[(None, &tx_avatar)], 1_000)?
+            .pop()
+            .flatten()
+            .expect("same-thread avatar presentation must exist");
+        assert_eq!(in_tx_avatar.reference, Some(staged_avatar_ref));
+        let in_tx_group = app
+            .account_group_state(GROUP)?
+            .expect("same-thread composite group read must exist");
+        assert_eq!(in_tx_group.group.profile_name, "Staging Room");
+        assert_eq!(
+            in_tx_group
+                .leave_request
+                .as_ref()
+                .map(|req| req.requested_at_ms),
+            Some(4242)
+        );
+        assert_eq!(
+            in_tx_group
+                .disband_request
+                .as_ref()
+                .map(|req| req.requested_at_ms),
+            Some(5151)
+        );
+        assert!(in_tx_group.has_disband_candidates);
+        assert!(in_tx_group.disbanded);
         Err(StorageError::Backend("force rollback".into()))
     });
     assert!(outcome.is_err());
 
-    // After rollback, RO reads see neither the rolled-back row nor the
+    // After rollback, RO reads see neither the rolled-back rows nor the
     // uncommitted device-label publish (`after_commit` discarded it).
     assert!(app.timeline_message(GROUP, &imported_id).unwrap().is_none());
     assert_eq!(
@@ -432,6 +575,20 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
     let imports = app.latest_history_imports().unwrap();
     assert_eq!(imports.len(), 1);
     assert_eq!(imports[0].source.device_label, "Committed Phone");
+    assert!(!app.is_user_blocked(&tx_blocked).unwrap());
+    let after_rollback_avatar = app
+        .avatar_target_presentations(GROUP, &[(None, &tx_avatar)], 1_000)
+        .unwrap()
+        .pop()
+        .flatten()
+        .unwrap();
+    assert!(after_rollback_avatar.reference.is_none());
+    let after_rollback_group = app.account_group_state(GROUP).unwrap().unwrap();
+    assert_eq!(after_rollback_group.group.profile_name, "Alpha Room");
+    assert!(after_rollback_group.leave_request.is_none());
+    assert!(after_rollback_group.disband_request.is_none());
+    assert!(!after_rollback_group.has_disband_candidates);
+    assert!(!after_rollback_group.disbanded);
 }
 
 #[test]
@@ -632,6 +789,18 @@ fn close_and_closer_and_drop_fail_closed_for_ui_reads() {
         app.account_attention_total(),
         Err(StorageError::Closed(_))
     ));
+    assert!(matches!(
+        app.is_user_blocked(&"dd".repeat(32)),
+        Err(StorageError::Closed(_))
+    ));
+    assert!(matches!(
+        app.avatar_target_presentations(GROUP, &[(None, &remote_avatar("avatar-alpha"))], 1_000),
+        Err(StorageError::Closed(_))
+    ));
+    assert!(matches!(
+        app.account_group_state(GROUP),
+        Err(StorageError::Closed(_))
+    ));
 
     // 2. `DatabaseCloser::begin_close()` + `close()` waits out an active RO reader,
     //    truncates WAL, and marks `is_released()` true.
@@ -688,4 +857,197 @@ fn close_and_closer_and_drop_fail_closed_for_ui_reads() {
         store4.app_storage().account_attention_total(),
         Err(StorageError::Closed(_))
     ));
+}
+
+#[test]
+fn account_group_state_reads_group_and_leave_request_from_one_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("group-state-snapshot.sqlite");
+    let store = SqliteAccountStorage::open_encrypted(&path, &key()).unwrap();
+    seed_rich_account(&store);
+
+    let reader_app = store.app_storage();
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_done = done.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut reads = 0usize;
+        loop {
+            let state = reader_app
+                .account_group_state(GROUP)
+                .unwrap()
+                .expect("seeded group must exist");
+            if let Some(rest) = state.group.profile_name.strip_prefix("Leaving ") {
+                let expected_ms: u64 = rest.parse().unwrap();
+                assert_eq!(
+                    state.leave_request.as_ref().map(|r| r.requested_at_ms),
+                    Some(expected_ms),
+                    "group row and leave request must come from the same WAL snapshot"
+                );
+                assert_eq!(
+                    state.disband_request.as_ref().map(|r| r.requested_at_ms),
+                    Some(expected_ms),
+                    "group row and disband request must come from the same WAL snapshot"
+                );
+            } else {
+                assert!(
+                    state.group.profile_name == "Alpha Room"
+                        || state.group.profile_name.starts_with("Active "),
+                    "unexpected group profile_name: {}",
+                    state.group.profile_name
+                );
+                assert!(
+                    state.leave_request.is_none(),
+                    "active group row must not observe a torn leave request: {state:?}"
+                );
+                assert!(
+                    state.disband_request.is_none(),
+                    "active group row must not observe a torn disband request: {state:?}"
+                );
+            }
+            reads += 1;
+            if reads == 1 {
+                let _ = started_tx.send(());
+            }
+            if reader_done.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        reads
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader did not start");
+
+    let gid = group_id();
+    for step in 1u64..=50 {
+        store
+            .with_transaction(|s| -> StorageResult<()> {
+                let leaving = step % 2 == 1;
+                let name = if leaving {
+                    format!("Leaving {step}")
+                } else {
+                    format!("Active {step}")
+                };
+                s.lock()?
+                    .execute(
+                        "UPDATE account_groups SET profile_name = ?1 WHERE group_id_hex = ?2",
+                        rusqlite::params![name, GROUP],
+                    )
+                    .unwrap();
+                if leaving {
+                    s.put_leave_request(&LeaveRequest {
+                        group_id: gid.clone(),
+                        requested_at_ms: step,
+                        last_proposed_epoch: None,
+                        blocked: None,
+                    })?;
+                    s.put_disband_request(&DisbandRequest {
+                        group_id: gid.clone(),
+                        requested_at_ms: step,
+                        status: DisbandRequestStatus::Pending,
+                        last_prepared_epoch: None,
+                    })?;
+                } else {
+                    s.clear_leave_request(&gid)?;
+                    s.clear_disband_request(&gid)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    done.store(true, Ordering::Release);
+    let reads = reader.join().unwrap();
+    assert!(reads >= 2);
+    let final_state = store
+        .app_storage()
+        .account_group_state(GROUP)
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_state.group.profile_name, "Active 50");
+    assert!(final_state.leave_request.is_none());
+    assert!(final_state.disband_request.is_none());
+}
+
+#[test]
+fn read_only_companion_wait_emits_distinct_timing_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ro-timing.sqlite");
+    let store = SqliteAccountStorage::open_encrypted(&path, &key()).unwrap();
+    seed_rich_account(&store);
+    let app = store.app_storage();
+
+    let events: Arc<Mutex<Vec<(SqliteTimingOperation, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    store.set_timing_observer(Some(Arc::new(move |op, _duration, success| {
+        recorded.lock().unwrap().push((op, success));
+    })));
+    let take_counts = || {
+        let mut lock = events.lock().unwrap();
+        let rw = lock
+            .iter()
+            .filter(|(op, _)| *op == SqliteTimingOperation::ConnectionWait)
+            .count();
+        let ro = lock
+            .iter()
+            .filter(|(op, _)| *op == SqliteTimingOperation::ReadOnlyConnectionWait)
+            .count();
+        lock.clear();
+        (rw, ro)
+    };
+
+    // 1. Pure WAL read-only reads emit ReadOnlyConnectionWait, never ConnectionWait.
+    let avatar = remote_avatar("avatar-alpha");
+    assert!(app.is_user_blocked(&"dd".repeat(32)).unwrap());
+    assert_eq!(
+        app.avatar_target_presentations(GROUP, &[(None, &avatar)], 1_000)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(app.account_group_state(GROUP).unwrap().is_some());
+    let (rw, ro) = take_counts();
+    assert_eq!(rw, 0, "WAL RO reads must not emit RW ConnectionWait");
+    assert_eq!(ro, 3, "each WAL RO read must emit ReadOnlyConnectionWait");
+
+    // 2. Same-thread reads inside an active RW transaction fall back to RW ConnectionWait.
+    store
+        .with_transaction(|_| -> StorageResult<()> {
+            assert!(app.is_user_blocked(&"dd".repeat(32))?);
+            assert!(app.account_group_state(GROUP)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let (rw, ro) = take_counts();
+    assert!(
+        rw >= 2,
+        "same-thread tx fallback must emit RW ConnectionWait"
+    );
+    assert_eq!(
+        ro, 0,
+        "same-thread tx fallback must not emit ReadOnlyConnectionWait"
+    );
+
+    // 3. Unilateral RO retirement falls back to RW ConnectionWait.
+    store.connection.close_read_only_for_test().unwrap();
+    assert!(app.is_user_blocked(&"dd".repeat(32)).unwrap());
+    let (rw, ro) = take_counts();
+    assert_eq!(rw, 1, "RO fallback to RW must emit RW ConnectionWait");
+    assert_eq!(
+        ro, 0,
+        "RO fallback to RW must not emit ReadOnlyConnectionWait"
+    );
+
+    // 4. In-memory stores (no RO companion) emit RW ConnectionWait.
+    let mem = SqliteAccountStorage::in_memory().unwrap();
+    let mem_events: Arc<Mutex<Vec<SqliteTimingOperation>>> = Arc::new(Mutex::new(Vec::new()));
+    let mem_recorded = mem_events.clone();
+    mem.set_timing_observer(Some(Arc::new(move |op, _duration, _success| {
+        mem_recorded.lock().unwrap().push(op);
+    })));
+    assert!(!mem.app_storage().is_user_blocked(&"dd".repeat(32)).unwrap());
+    let mem_ops = mem_events.lock().unwrap();
+    assert!(mem_ops.contains(&SqliteTimingOperation::ConnectionWait));
+    assert!(!mem_ops.contains(&SqliteTimingOperation::ReadOnlyConnectionWait));
 }
