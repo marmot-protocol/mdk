@@ -455,6 +455,7 @@ fn capture_conversation_from_session(
 #[derive(Clone)]
 pub struct ConversationWindowHandle {
     commands: mpsc::Sender<Command>,
+    closed: tokio_util::sync::CancellationToken,
 }
 impl ConversationWindowHandle {
     /// Extend context around the retained visible anchor, keeping at most 200 rows.
@@ -500,16 +501,26 @@ impl ConversationWindowHandle {
         revision: &ConversationWindowRevision,
         action: Action,
     ) -> Result<ConversationWindowSnapshot, ConversationWindowError> {
+        if self.closed.is_cancelled() {
+            return Err(ConversationWindowError::Closed);
+        }
         let (reply, rx) = oneshot::channel();
-        self.commands
-            .send(Command {
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => return Err(ConversationWindowError::Closed),
+            sent = self.commands.send(Command {
                 revision: revision.clone(),
                 action,
                 reply,
-            })
-            .await
-            .map_err(|_| ConversationWindowError::Closed)?;
-        rx.await.map_err(|_| ConversationWindowError::Closed)?
+            }) => {
+                sent.map_err(|_| ConversationWindowError::Closed)?;
+            }
+        }
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(ConversationWindowError::Closed),
+            result = rx => result.map_err(|_| ConversationWindowError::Closed)?,
+        }
     }
 }
 
@@ -520,6 +531,7 @@ pub struct RuntimeConversationWindowSubscription {
     handle: ConversationWindowHandle,
     updates: watch::Receiver<Result<ConversationWindowSnapshot, ConversationWindowError>>,
     stopping: watch::Receiver<bool>,
+    _close_on_drop: tokio_util::sync::DropGuard,
 }
 impl RuntimeConversationWindowSubscription {
     pub fn window_handle(&self) -> ConversationWindowHandle {
@@ -966,6 +978,7 @@ impl MarmotAppRuntime {
             let position = retain_anchor(position, &snapshot);
             let (updates, rx) = watch::channel(Ok(snapshot.clone()));
             let (commands, command_rx) = mpsc::channel(8);
+            let closed = tokio_util::sync::CancellationToken::new();
             let snapshot_for_actor = snapshot.clone();
             let accounts = self.accounts.clone();
             let label = reader.label.clone();
@@ -986,9 +999,13 @@ impl MarmotAppRuntime {
             });
             Ok(RuntimeConversationWindowSubscription {
                 snapshot,
-                handle: ConversationWindowHandle { commands },
+                handle: ConversationWindowHandle {
+                    commands,
+                    closed: closed.clone(),
+                },
                 updates: rx,
                 stopping: self.shared.lifecycle().subscribe_shutdown(),
+                _close_on_drop: closed.drop_guard(),
             })
         })
         .await
