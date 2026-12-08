@@ -336,6 +336,11 @@ function packagedConfig(
   };
 }
 
+// Each test materializes an isolated plugin root and loads it through OpenClaw's
+// full plugin loader; under parallel Vitest workers on CI runners, cold loader
+// startup can exceed Vitest's default 5s test timeout.
+const PACKAGED_ENTRYPOINT_TEST_TIMEOUT_MS = 15_000;
+
 describe("packaged OpenClaw sender-policy entrypoint", () => {
   it("loads the plugin and enforces sender ACL through registered gateway.startAccount", async ({ signal }) => {
     const root = await mkdtemp(join(tmpdir(), "marmot-sender-policy-entrypoint-"));
@@ -421,7 +426,7 @@ describe("packaged OpenClaw sender-policy entrypoint", () => {
       await control.close();
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }, PACKAGED_ENTRYPOINT_TEST_TIMEOUT_MS);
 
   it("denies unauthorized senders before profile onboarding side effects", async () => {
     const root = await mkdtemp(join(tmpdir(), "marmot-sender-policy-onboarding-"));
@@ -481,7 +486,7 @@ describe("packaged OpenClaw sender-policy entrypoint", () => {
       await control.close();
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }, PACKAGED_ENTRYPOINT_TEST_TIMEOUT_MS);
 
   it("does not report connected when sender policy is missing or invalid", async () => {
     for (const senderPolicy of [undefined, { allowedUsers: ["nope"] }]) {
@@ -547,5 +552,5 @@ describe("packaged OpenClaw sender-policy entrypoint", () => {
         await rm(root, { recursive: true, force: true });
       }
     }
-  });
+  }, PACKAGED_ENTRYPOINT_TEST_TIMEOUT_MS);
 });
