@@ -9524,6 +9524,16 @@ async fn runtime_group_create_rejects_creator_aliases_before_group_mutation() {
     let creator = &accounts[0];
     fetcher.events.lock().unwrap().clear();
     let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, &creator.label)
+        .await
+        .unwrap();
+    // Device groups are on by default, so the creator worker's opening
+    // maintenance pass runs a detached sign-in slot read over the shared
+    // directory fetcher. Drive (or join) that check and clear the recorded
+    // requests before exercising the refused creator-alias creates (#4112).
+    runtime.check_sign_ins(&creator.label).await.unwrap();
+    fetcher.requests.lock().unwrap().clear();
     for reference in [
         creator.label.clone(),
         creator.account_id_hex.clone(),
