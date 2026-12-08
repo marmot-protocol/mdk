@@ -3254,6 +3254,13 @@ Use a unique token per logical submission; repeating its original request return
 the same identity. Free with `marmot_local_send_acceptance_free`.
 See [local sends](../marmot-uniffi/LOCAL-SENDS.md).
 
+### `marmot_submit_tagged_media`
+
+Admit a kind-9 message with uploaded attachments and application tags. Pass
+borrowed attachment references in display order with their upload epoch
+identities. Free the local receipt with `marmot_local_send_acceptance_free`.
+See [local sends](README.md#local-sends).
+
 ### `marmot_submit_tagged_reply`
 
 Admit a kind-9 inline reply with application tags. MDK supplies its `e` and

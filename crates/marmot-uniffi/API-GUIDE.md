@@ -3018,6 +3018,13 @@ Admit text durably outside the account publication queue. Use one token per logi
 submission and reconcile by the exact token on timeline rows. Acceptance survives
 caller cancellation and restart; delivery uses ordinary subscriptions. See [local sends](LOCAL-SENDS.md).
 
+### `Marmot::submit_tagged_media`
+
+Durably admit a kind-9 message carrying uploaded attachments and application
+tags, such as NIP-30 custom emoji and inline reply references. Preserve upload
+epoch identities and attachment order. Reuse the original token and payload
+to recover the same local send identity. See [retry and delivery status](LOCAL-SENDS.md).
+
 ### `Marmot::submit_tagged_reply`
 
 Durably admit a kind-9 inline reply with application tags. MDK supplies the
