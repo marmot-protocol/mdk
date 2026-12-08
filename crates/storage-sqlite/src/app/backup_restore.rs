@@ -28,7 +28,8 @@ impl SqliteAppStorage {
         archive: &BackupRestoreArchive,
         chats: &[GroupId],
     ) -> StorageResult<()> {
-        if !(1..=8_388_608).contains(&archive.head_size)
+        if !(1..=8192).contains(&archive.source.recovery_public_key.len())
+            || !(1..=8_388_608).contains(&archive.head_size)
             || chats
                 .iter()
                 .any(|chat| !(1..=256).contains(&chat.as_slice().len()))
@@ -65,10 +66,10 @@ impl SqliteAppStorage {
     /// valid pointer. Other old words' catalogs and imported provenance remain.
     pub fn retain_backup_restore_archives(
         &self,
-        key: &[u8; 32],
+        key: &[u8],
         listed: &[[u8; 16]],
     ) -> StorageResult<()> {
-        if listed.len() > 16 {
+        if !(1..=8192).contains(&key.len()) || listed.len() > 16 {
             return Err(StorageError::Backend(
                 "invalid backup catalog pointer".into(),
             ));
@@ -80,7 +81,7 @@ impl SqliteAppStorage {
                     "SELECT backup_id FROM backup_restore_catalog WHERE recovery_key=?1",
                 )
                 .storage()?
-                .query_map([key.as_slice()], |row| row.get::<_, Vec<u8>>(0))
+                .query_map([key], |row| row.get::<_, Vec<u8>>(0))
                 .storage()?
                 .collect::<Result<Vec<_>, _>>()
                 .storage()?;
@@ -91,7 +92,7 @@ impl SqliteAppStorage {
                 {
                     conn.execute_cached(
                         "DELETE FROM backup_restore_catalog WHERE recovery_key=?1 AND backup_id=?2",
-                        params![key.as_slice(), id],
+                        params![key, id],
                     )
                     .storage()?;
                 }
@@ -130,9 +131,12 @@ impl SqliteAppStorage {
         let invalid = || StorageError::Backend("invalid backup catalog identity".into());
         rows.into_iter()
             .map(|(key, id, head, server, size, at)| {
+                if !(1..=8192).contains(&key.len()) {
+                    return Err(invalid());
+                }
                 Ok(BackupRestoreArchive {
                     source: BackupHistorySource {
-                        recovery_public_key: key.try_into().map_err(|_| invalid())?,
+                        recovery_public_key: key,
                         backup_id: id.try_into().map_err(|_| invalid())?,
                         head_sha256: head.try_into().map_err(|_| invalid())?,
                         written_at: i64_to_u64(at)?,
@@ -156,9 +160,9 @@ mod tests {
     fn catalog_updates_are_atomic_and_old_recovery_keys_remain_independent() {
         let storage = SqliteAccountStorage::in_memory().unwrap();
         let s = storage.app_storage();
-        let archive = |key, head| BackupRestoreArchive {
+        let archive = |key: Vec<u8>, head| BackupRestoreArchive {
             source: BackupHistorySource {
-                recovery_public_key: [key; 32],
+                recovery_public_key: key,
                 backup_id: [3; 16],
                 head_sha256: [head; 32],
                 written_at: 50,
@@ -166,12 +170,14 @@ mod tests {
             head_server: "https://blossom.example".into(),
             head_size: 100,
         };
+        let v1_key = vec![1; 32];
+        let v2_key = vec![2; 1223];
         let first = GroupId::new(vec![1]);
         let other = GroupId::new(vec![2; 16]);
         let replacement = GroupId::new(vec![3; 16]);
-        s.put_backup_restore_archive(&archive(1, 4), std::slice::from_ref(&first))
+        s.put_backup_restore_archive(&archive(v1_key.clone(), 4), std::slice::from_ref(&first))
             .unwrap();
-        s.put_backup_restore_archive(&archive(2, 5), std::slice::from_ref(&other))
+        s.put_backup_restore_archive(&archive(v2_key.clone(), 5), std::slice::from_ref(&other))
             .unwrap();
         s.lock()
             .unwrap()
@@ -181,21 +187,24 @@ mod tests {
             )
             .unwrap();
         let error = s
-            .put_backup_restore_archive(&archive(1, 6), std::slice::from_ref(&replacement))
+            .put_backup_restore_archive(
+                &archive(v1_key.clone(), 6),
+                std::slice::from_ref(&replacement),
+            )
             .unwrap_err();
         assert!(
             matches!(error, StorageError::Backend(ref text) if text.contains("catalog_atomic_abort"))
         );
         assert_eq!(
             s.backup_restore_archives_for_chat(&first).unwrap(),
-            vec![archive(1, 4)]
+            vec![archive(v1_key.clone(), 4)]
         );
         assert!(
             s.backup_restore_archives_for_chat(&replacement)
                 .unwrap()
                 .is_empty()
         );
-        s.retain_backup_restore_archives(&[1; 32], &[]).unwrap();
+        s.retain_backup_restore_archives(&v1_key, &[]).unwrap();
         assert!(
             s.backup_restore_archives_for_chat(&first)
                 .unwrap()
@@ -203,7 +212,15 @@ mod tests {
         );
         assert_eq!(
             s.backup_restore_archives_for_chat(&other).unwrap(),
-            vec![archive(2, 5)]
+            vec![archive(v2_key.clone(), 5)]
         );
+        assert!(matches!(
+            s.retain_backup_restore_archives(&[], &[]),
+            Err(StorageError::Backend(_))
+        ));
+        assert!(matches!(
+            s.retain_backup_restore_archives(&vec![1; 8193], &[]),
+            Err(StorageError::Backend(_))
+        ));
     }
 }

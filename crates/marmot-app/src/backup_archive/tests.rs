@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use cgka_engine::recovery_key::{
-    RECOVERY_ENTROPY_LEN, derive_recovery_key_pair, open_with_recovery_key,
+    RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN, RecoveryKeyHpkeSuite,
+    derive_recovery_key_pair_v1, open_with_recovery_key_v1, open_with_recovery_key_v2,
+    recovery_v2_tagged_public_key,
 };
 use cgka_traits::MarmotAppEvent;
 use cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN;
@@ -18,17 +20,28 @@ type Break = fn(&mut BackupIndex);
 /// A listed blob's `(from, expires)`.
 type Stretch = (u64, Option<u64>);
 
-const WORDS: [u8; RECOVERY_ENTROPY_LEN] = [7; RECOVERY_ENTROPY_LEN];
-const OTHER_WORDS: [u8; RECOVERY_ENTROPY_LEN] = [8; RECOVERY_ENTROPY_LEN];
+const V1_WORDS: [u8; RECOVERY_V1_ENTROPY_LEN] = [7; RECOVERY_V1_ENTROPY_LEN];
+const V1_OTHER_WORDS: [u8; RECOVERY_V1_ENTROPY_LEN] = [8; RECOVERY_V1_ENTROPY_LEN];
+const V2_WORDS: [u8; RECOVERY_V2_ENTROPY_LEN] = [7; RECOVERY_V2_ENTROPY_LEN];
+const V2_OTHER_WORDS: [u8; RECOVERY_V2_ENTROPY_LEN] = [8; RECOVERY_V2_ENTROPY_LEN];
 const WRITER: DeviceSlotId = [0x33; 32];
 const SERVER: &str = "https://blossom.example/";
 const BOOK_CLUB: [u8; 16] = [0x5a; 16];
 const FAMILY: [u8; 16] = [0x6b; 16];
 
-fn public_half(entropy: &[u8; RECOVERY_ENTROPY_LEN]) -> Vec<u8> {
-    derive_recovery_key_pair(&RustCrypto::default(), entropy)
+fn public_half_v1(entropy: &[u8; RECOVERY_V1_ENTROPY_LEN]) -> Vec<u8> {
+    derive_recovery_key_pair_v1(&RustCrypto::default(), entropy)
         .unwrap()
         .public
+}
+
+fn public_half_v2(entropy: &[u8; RECOVERY_V2_ENTROPY_LEN]) -> Vec<u8> {
+    recovery_v2_tagged_public_key(
+        &RustCrypto::default(),
+        entropy,
+        RecoveryKeyHpkeSuite::DEFAULT_V2,
+    )
+    .unwrap()
 }
 
 fn bundled(epoch: u64, at: u64, retention: Option<u64>) -> BundledEvent {
@@ -92,14 +105,14 @@ impl Written {
     }
 }
 
-/// A backup of `chats`' bundles and `items`, sealed to `words`, as a writer
-/// builds one.
-fn write(
-    words: &[u8; RECOVERY_ENTROPY_LEN],
+/// A backup of `chats`' bundles and `items`, sealed to `recovery_public_key`.
+fn write_with_public_key(
+    version: RecoveryKeyVersion,
+    recovery_public_key: &[u8],
     chats: &[(&[u8], Vec<HistoryBundle>)],
     items: &[SmallStateItem],
 ) -> Written {
-    let archive_key = ArchiveKey::generate();
+    let archive_key = ArchiveKey::generate(version);
     let mut index = BackupIndex::new(1_700_000_000, &WRITER);
     let mut blobs = BTreeMap::new();
     for (chat, bundles) in chats {
@@ -117,17 +130,52 @@ fn write(
         index.small_state = Some(BlobLocator::new(&sealed, SERVER.into()));
         blobs.insert(hex::encode(sealed.sha256), sealed.ciphertext);
     }
-    let head = BackupHead::seal(new_backup_id(), &archive_key, &public_half(words), &index)
+    let head = BackupHead::seal(new_backup_id(), &archive_key, recovery_public_key, &index)
         .unwrap()
         .encode();
     Written { head, blobs }
 }
 
-fn open_archive_key(head: &BackupHead, words: &[u8; RECOVERY_ENTROPY_LEN]) -> Option<ArchiveKey> {
+fn write_v1(
+    words: &[u8; RECOVERY_V1_ENTROPY_LEN],
+    chats: &[(&[u8], Vec<HistoryBundle>)],
+    items: &[SmallStateItem],
+) -> Written {
+    write_with_public_key(RecoveryKeyVersion::V1, &public_half_v1(words), chats, items)
+}
+
+fn write_v2(
+    words: &[u8; RECOVERY_V2_ENTROPY_LEN],
+    chats: &[(&[u8], Vec<HistoryBundle>)],
+    items: &[SmallStateItem],
+) -> Written {
+    write_with_public_key(RecoveryKeyVersion::V2, &public_half_v2(words), chats, items)
+}
+
+fn open_archive_key_v1(
+    head: &BackupHead,
+    words: &[u8; RECOVERY_V1_ENTROPY_LEN],
+) -> Option<ArchiveKey> {
     let (context, sealed) = head.sealed_archive_key();
-    open_with_recovery_key(&RustCrypto::default(), words, &context, sealed)
+    open_with_recovery_key_v1(&RustCrypto::default(), words, &context, sealed)
         .unwrap()
-        .and_then(|opened| ArchiveKey::from_opened(&opened))
+        .and_then(|opened| ArchiveKey::from_opened(head.version, &opened))
+}
+
+fn open_archive_key_v2(
+    head: &BackupHead,
+    words: &[u8; RECOVERY_V2_ENTROPY_LEN],
+) -> Option<ArchiveKey> {
+    let (context, sealed) = head.sealed_archive_key();
+    open_with_recovery_key_v2(
+        &RustCrypto::default(),
+        words,
+        RecoveryKeyHpkeSuite::DEFAULT_V2,
+        &context,
+        sealed,
+    )
+    .unwrap()
+    .and_then(|opened| ArchiveKey::from_opened(head.version, &opened))
 }
 
 fn refusal<T: fmt::Debug>(result: Result<T, AppError>) -> &'static str {
@@ -144,27 +192,26 @@ fn book_club_history() -> Vec<HistoryBundle> {
     ]
 }
 
-/// C1: what a writer wrote is what the words open, blob for blob.
-#[test]
-fn a_backup_opens_with_its_words_to_exactly_what_was_written() {
-    let book_club = book_club_history();
-    let family = vec![bundle(&FAMILY, vec![bundled(5, 50, Some(0))])];
-    let written = write(
-        &WORDS,
-        &[(&BOOK_CLUB, book_club.clone()), (&FAMILY, family.clone())],
-        &items(),
-    );
-
-    let head = BackupHead::decode(&written.head).unwrap();
-    let index = head.open_index(&public_half(&WORDS)).unwrap();
+fn assert_backup_round_trip(
+    head: &BackupHead,
+    index: &BackupIndex,
+    archive_key: &ArchiveKey,
+    written: &Written,
+    book_club: &[HistoryBundle],
+    family: &[HistoryBundle],
+) {
+    assert_eq!(index.v, 1);
     assert_eq!(index.written_at, 1_700_000_000);
     assert_eq!(index.writer, hex::encode(WRITER));
-    let archive_key = open_archive_key(&head, &WORDS).expect("the words open the archive key");
+    assert_eq!(
+        head.encode().starts_with(br#"{"v":2,"#),
+        head.version == RecoveryKeyVersion::V2
+    );
 
     let mut opened = BTreeMap::<String, Vec<HistoryBundle>>::new();
     for (number, chat, blob) in index.blobs() {
         let bundle = open_backup_bundle(
-            &archive_key,
+            archive_key,
             number,
             chat,
             blob,
@@ -176,25 +223,72 @@ fn a_backup_opens_with_its_words_to_exactly_what_was_written() {
     assert_eq!(
         opened,
         BTreeMap::from([
-            (hex::encode(BOOK_CLUB), book_club),
-            (hex::encode(FAMILY), family),
+            (hex::encode(BOOK_CLUB), book_club.to_vec()),
+            (hex::encode(FAMILY), family.to_vec()),
         ])
     );
     let small_state = index.small_state.as_ref().unwrap();
     assert_eq!(
-        open_backup_small_state(&archive_key, small_state, written.blob(small_state)).unwrap(),
+        open_backup_small_state(archive_key, small_state, written.blob(small_state)).unwrap(),
         items()
     );
 }
 
+/// C1: what a writer wrote is what the words open, blob for blob, in both
+/// Recovery Key v2 (head v=2, index v=1) and legacy v1 (head v=1, index v=1).
+#[test]
+fn a_backup_opens_with_its_words_to_exactly_what_was_written() {
+    let book_club = book_club_history();
+    let family = vec![bundle(&FAMILY, vec![bundled(5, 50, Some(0))])];
+
+    let v2_written = write_v2(
+        &V2_WORDS,
+        &[(&BOOK_CLUB, book_club.clone()), (&FAMILY, family.clone())],
+        &items(),
+    );
+    let v2_head = BackupHead::decode(&v2_written.head).unwrap();
+    assert_eq!(v2_head.version, RecoveryKeyVersion::V2);
+    let v2_index = v2_head.open_index(&public_half_v2(&V2_WORDS)).unwrap();
+    let v2_archive_key =
+        open_archive_key_v2(&v2_head, &V2_WORDS).expect("v2 words open the archive key");
+    assert_backup_round_trip(
+        &v2_head,
+        &v2_index,
+        &v2_archive_key,
+        &v2_written,
+        &book_club,
+        &family,
+    );
+
+    let v1_written = write_v1(
+        &V1_WORDS,
+        &[(&BOOK_CLUB, book_club.clone()), (&FAMILY, family.clone())],
+        &items(),
+    );
+    let v1_head = BackupHead::decode(&v1_written.head).unwrap();
+    assert_eq!(v1_head.version, RecoveryKeyVersion::V1);
+    let v1_index = v1_head.open_index(&public_half_v1(&V1_WORDS)).unwrap();
+    let v1_archive_key =
+        open_archive_key_v1(&v1_head, &V1_WORDS).expect("v1 words open the archive key");
+    assert_backup_round_trip(
+        &v1_head,
+        &v1_index,
+        &v1_archive_key,
+        &v1_written,
+        &book_club,
+        &family,
+    );
+}
+
 /// C1: the account's devices read what a backup holds with the public half
-/// alone; only the words open its content.
+/// alone; only the words open its content, and cross-version public keys are
+/// rejected at version check before decrypt.
 #[test]
 fn the_public_half_reads_the_index_but_only_the_words_open_the_archive_key() {
-    let written = write(&WORDS, &[(&BOOK_CLUB, book_club_history())], &[]);
+    let written = write_v2(&V2_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]);
     let head = BackupHead::decode(&written.head).unwrap();
 
-    let index = head.open_index(&public_half(&WORDS)).unwrap();
+    let index = head.open_index(&public_half_v2(&V2_WORDS)).unwrap();
     let stretches = index
         .blobs()
         .map(|(number, chat, blob)| (number, chat.chat.clone(), blob.from.at, blob.to.at))
@@ -208,11 +302,26 @@ fn the_public_half_reads_the_index_but_only_the_words_open_the_archive_key() {
     );
     assert_eq!(index.small_state, None);
     assert_eq!(
-        refusal(head.open_index(&public_half(&OTHER_WORDS))),
+        refusal(head.open_index(&public_half_v2(&V2_OTHER_WORDS))),
         "backup_decrypt"
     );
-    assert!(open_archive_key(&head, &OTHER_WORDS).is_none());
-    assert!(open_archive_key(&head, &WORDS).is_some());
+    assert_eq!(
+        refusal(head.open_index(&public_half_v1(&V1_WORDS))),
+        "backup_format"
+    );
+    assert!(open_archive_key_v2(&head, &V2_OTHER_WORDS).is_none());
+    assert!(open_archive_key_v2(&head, &V2_WORDS).is_some());
+
+    let v1_written = write_v1(&V1_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]);
+    let v1_head = BackupHead::decode(&v1_written.head).unwrap();
+    assert_eq!(
+        refusal(v1_head.open_index(&public_half_v2(&V2_WORDS))),
+        "backup_format"
+    );
+    assert_eq!(
+        refusal(v1_head.open_index(&public_half_v1(&V1_OTHER_WORDS))),
+        "backup_decrypt"
+    );
 }
 
 /// C2: a holder of the public half can write an index, but not one the
@@ -220,39 +329,45 @@ fn the_public_half_reads_the_index_but_only_the_words_open_the_archive_key() {
 #[test]
 fn an_altered_or_moved_index_leaves_the_archive_key_sealed() {
     let first =
-        BackupHead::decode(&write(&WORDS, &[(&BOOK_CLUB, book_club_history())], &[]).head).unwrap();
-    let mut altered_index = first.open_index(&public_half(&WORDS)).unwrap();
+        BackupHead::decode(&write_v2(&V2_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]).head)
+            .unwrap();
+    let mut altered_index = first.open_index(&public_half_v2(&V2_WORDS)).unwrap();
     altered_index.chats[0].blobs.pop();
     let altered = BackupHead {
-        index: cipher(&index_key(&public_half(&WORDS), &first.id))
-            .encrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: &altered_index.encode().unwrap(),
-                    aad: INDEX_AAD,
-                },
-            )
-            .unwrap(),
+        index: cipher(&index_key(
+            RecoveryKeyVersion::V2,
+            &public_half_v2(&V2_WORDS),
+            &first.id,
+        ))
+        .encrypt(
+            &Nonce::default(),
+            Payload {
+                msg: &altered_index.encode().unwrap(),
+                aad: INDEX_AAD,
+            },
+        )
+        .unwrap(),
         ..first.clone()
     };
     assert_eq!(
-        altered.open_index(&public_half(&WORDS)).unwrap(),
+        altered.open_index(&public_half_v2(&V2_WORDS)).unwrap(),
         altered_index
     );
-    assert!(open_archive_key(&altered, &WORDS).is_none());
+    assert!(open_archive_key_v2(&altered, &V2_WORDS).is_none());
 
     let second =
-        BackupHead::decode(&write(&WORDS, &[(&BOOK_CLUB, book_club_history())], &[]).head).unwrap();
+        BackupHead::decode(&write_v2(&V2_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]).head)
+            .unwrap();
     let moved = BackupHead {
         index: second.index.clone(),
         ..first.clone()
     };
-    assert!(open_archive_key(&moved, &WORDS).is_none());
+    assert!(open_archive_key_v2(&moved, &V2_WORDS).is_none());
     let renamed = BackupHead {
         id: second.id,
         ..first
     };
-    assert!(open_archive_key(&renamed, &WORDS).is_none());
+    assert!(open_archive_key_v2(&renamed, &V2_WORDS).is_none());
 }
 
 /// C2: a blob opens only as the blob its index entry names: another blob,
@@ -260,10 +375,10 @@ fn an_altered_or_moved_index_leaves_the_archive_key_sealed() {
 /// refused, as is a bundle whose chat or stretch is not the entry's.
 #[test]
 fn a_blob_opens_only_as_the_blob_its_index_entry_names() {
-    let written = write(&WORDS, &[(&BOOK_CLUB, book_club_history())], &items());
+    let written = write_v2(&V2_WORDS, &[(&BOOK_CLUB, book_club_history())], &items());
     let head = BackupHead::decode(&written.head).unwrap();
-    let index = head.open_index(&public_half(&WORDS)).unwrap();
-    let archive_key = open_archive_key(&head, &WORDS).unwrap();
+    let index = head.open_index(&public_half_v2(&V2_WORDS)).unwrap();
+    let archive_key = open_archive_key_v2(&head, &V2_WORDS).unwrap();
     let chat = &index.chats[0];
     let (first, second) = (&chat.blobs[0], &chat.blobs[1]);
     let first_blob = written.blob(&first.locator());
@@ -282,9 +397,9 @@ fn a_blob_opens_only_as_the_blob_its_index_entry_names() {
         refusal(open_backup_bundle(&archive_key, 1, chat, first, first_blob)),
         "history_bundle_decrypt"
     );
-    let other = write(&WORDS, &[(&BOOK_CLUB, book_club_history())], &[]);
+    let other = write_v2(&V2_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]);
     let other_head = BackupHead::decode(&other.head).unwrap();
-    let other_index = other_head.open_index(&public_half(&WORDS)).unwrap();
+    let other_index = other_head.open_index(&public_half_v2(&V2_WORDS)).unwrap();
     let other_first = &other_index.chats[0].blobs[0];
     assert_eq!(
         refusal(open_backup_bundle(
@@ -335,7 +450,7 @@ fn a_blob_opens_only_as_the_blob_its_index_entry_names() {
         )),
         "backup_blob_hash"
     );
-    let other_key = ArchiveKey::generate();
+    let other_key = ArchiveKey::generate(RecoveryKeyVersion::V2);
     assert_eq!(
         refusal(open_backup_small_state(
             &other_key,
@@ -346,78 +461,129 @@ fn a_blob_opens_only_as_the_blob_its_index_entry_names() {
     );
 }
 
-/// C3: the derivations, as an independent HKDF-SHA256 computes them, shared
-/// with the spec: archive key `01` × 32, backup id `02` × 16, and the
-/// recovery public key of all-zero entropy.
+/// C3: the derivations for both v2 (`HKDF-SHA384`) and legacy v1 (`HKDF-SHA256`),
+/// shared with the spec (`marmot#545`): archive key `01` × 32, backup id `02` × 16,
+/// nonce `03` × 32, and all-zero entropy.
 #[test]
 fn the_keys_derive_as_the_published_vectors() {
-    let archive_key = ArchiveKey(Zeroizing::new([1; 32]));
-    let public_key =
-        hex::decode("aed5608fc1960f7992decafb36786d19508dce48e02288785cf24e557d58a368").unwrap();
-    assert_eq!(public_key, public_half(&[0; RECOVERY_ENTROPY_LEN]));
+    // Recovery Key v2 vectors (HKDF-SHA384)
+    let v2_archive_key = ArchiveKey {
+        version: RecoveryKeyVersion::V2,
+        bytes: Zeroizing::new([1; 32]),
+    };
+    let v2_tagged = public_half_v2(&[0; RECOVERY_V2_ENTROPY_LEN]);
+    assert_eq!(
+        hex::encode(Sha256::digest(&v2_tagged)),
+        "9f94c4bcdedd802be34a04fe5d2995eb6e370850b868a95a5555d7aaddcc5994"
+    );
     for (key, expected) in [
         (
-            archive_key.blob_key(0),
+            v2_archive_key.blob_key(0),
+            "b09cf74af599bad05cb8929d06443f8cc6e75207e76c30790e6a044887f5dfa9",
+        ),
+        (
+            v2_archive_key.blob_key(1),
+            "a7ccd8df15de74ce86f5c0a40674a84b6e1624ddd4df4b413aefe851d76ba04a",
+        ),
+        (
+            v2_archive_key.small_state_key(),
+            "e82fc16ed215907ffc31a7539f159ee8fd33a122d52cb35dae582512151338c2",
+        ),
+        (
+            index_key(RecoveryKeyVersion::V2, &v2_tagged, &[2; BACKUP_ID_LEN]),
+            "8602d6a2d6010ffb8c847d0379a77f2bd89e946e295fcbcdd33eb85df59a0aea",
+        ),
+        (
+            pointer_key(RecoveryKeyVersion::V2, &v2_tagged, &[3; POINTER_NONCE_LEN]),
+            "b306030d7f5a82d3233e497307eee49e9f8992801819c47fb53d527543aac42f",
+        ),
+    ] {
+        assert_eq!(hex::encode(*key), expected);
+    }
+    assert_eq!(
+        backup_address(&v2_tagged).unwrap(),
+        "4ff30d6dcba5289cbd25164f85e1fdde10eea202c4281b15e264db0dcb15c3b9"
+    );
+
+    // Legacy v1 vectors (HKDF-SHA256)
+    let v1_archive_key = ArchiveKey {
+        version: RecoveryKeyVersion::V1,
+        bytes: Zeroizing::new([1; 32]),
+    };
+    let v1_public_key =
+        hex::decode("aed5608fc1960f7992decafb36786d19508dce48e02288785cf24e557d58a368").unwrap();
+    assert_eq!(v1_public_key, public_half_v1(&[0; RECOVERY_V1_ENTROPY_LEN]));
+    for (key, expected) in [
+        (
+            v1_archive_key.blob_key(0),
             "b3491be68bcd1393f68892cf51e46650f231cd91bf118e0a62a7cfa974e51a73",
         ),
         (
-            archive_key.blob_key(1),
+            v1_archive_key.blob_key(1),
             "7ffee8e8a3c2e1546c3a652dc8244be7410707500f706d808461372c2e51f0f7",
         ),
         (
-            archive_key.small_state_key(),
+            v1_archive_key.small_state_key(),
             "3f775330af21efc398c027d0fbc8775c6a0d521293c1be67bd73e1febb9dfc54",
         ),
         (
-            index_key(&public_key, &[2; BACKUP_ID_LEN]),
+            index_key(RecoveryKeyVersion::V1, &v1_public_key, &[2; BACKUP_ID_LEN]),
             "18da5e74bcd81f43d7e6639dfcc464515f380d6ce016496e07597f2a78ff6ffa",
         ),
         (
-            pointer_key(&public_key, &[3; POINTER_NONCE_LEN]),
+            pointer_key(
+                RecoveryKeyVersion::V1,
+                &v1_public_key,
+                &[3; POINTER_NONCE_LEN],
+            ),
             "6ff7b6daf27f4a3077211f77a649015e7b970dd3a181880df03248fffbb2829b",
         ),
     ] {
         assert_eq!(hex::encode(*key), expected);
     }
     assert_eq!(
-        backup_address(&public_key),
+        backup_address(&v1_public_key).unwrap(),
         "ca91082df78442521072c16b0ac389d309233ec3aaca978e900e0077f06c7c58"
     );
 }
 
 #[test]
 fn a_head_is_written_compact_and_decodes_to_itself() {
-    let head = BackupHead {
-        id: [0xab; BACKUP_ID_LEN],
-        sealed_key: vec![1, 2, 3],
-        index: vec![4, 5],
-    };
-    let encoded = head.encode();
-    assert_eq!(
-        String::from_utf8(encoded.clone()).unwrap(),
-        format!(
-            r#"{{"v":1,"id":"{}","key":"AQID","index":"BAU="}}"#,
-            "ab".repeat(16)
-        )
-    );
-    assert_eq!(BackupHead::decode(&encoded).unwrap(), head);
+    for (version, wire_v) in [(RecoveryKeyVersion::V1, 1), (RecoveryKeyVersion::V2, 2)] {
+        let head = BackupHead {
+            version,
+            id: [0xab; BACKUP_ID_LEN],
+            sealed_key: vec![1, 2, 3],
+            index: vec![4, 5],
+        };
+        let encoded = head.encode();
+        assert_eq!(
+            String::from_utf8(encoded.clone()).unwrap(),
+            format!(
+                r#"{{"v":{wire_v},"id":"{}","key":"AQID","index":"BAU="}}"#,
+                "ab".repeat(16)
+            )
+        );
+        assert_eq!(BackupHead::decode(&encoded).unwrap(), head);
+    }
 }
 
 #[test]
 fn a_head_that_breaks_the_format_is_refused() {
     let id = "ab".repeat(16);
     for head in [
-        format!(r#"{{"v":2,"id":"{id}","key":"AQID","index":"BAU="}}"#),
+        format!(r#"{{"v":0,"id":"{id}","key":"AQID","index":"BAU="}}"#),
+        format!(r#"{{"v":3,"id":"{id}","key":"AQID","index":"BAU="}}"#),
         format!(
             r#"{{"v":1,"id":"{}","key":"AQID","index":"BAU="}}"#,
             "AB".repeat(16)
         ),
         format!(
-            r#"{{"v":1,"id":"{}","key":"AQID","index":"BAU="}}"#,
+            r#"{{"v":2,"id":"{}","key":"AQID","index":"BAU="}}"#,
             "ab".repeat(15)
         ),
         format!(r#"{{"v":1,"id":"{id}","key":"","index":"BAU="}}"#),
-        format!(r#"{{"v":1,"id":"{id}","key":"AQID","index":"not base64"}}"#),
+        format!(r#"{{"v":2,"id":"{id}","key":"AQID","index":"not base64"}}"#),
         format!(r#"{{"v":1,"id":"{id}","key":"AQID"}}"#),
         format!(r#"{{"v":1,"id":"{id}","key":"AQID","index":"BAU=","extra":1}}"#),
         format!(r#"{{"v":1,"id":"{id}","key":"AQID","key":"AQID","index":"BAU="}}"#),
@@ -575,15 +741,20 @@ fn entry(id: u8, written_at: u64, server: &str) -> PointerEntry {
     )
 }
 
-/// A pointer's content holding `plaintext` as a pointer is sealed.
-fn sealed_pointer(plaintext: &[u8], recovery_public_key: &[u8]) -> String {
+/// A pointer's content holding `plaintext` sealed under `version` and `aad`.
+fn sealed_pointer_with(
+    version: RecoveryKeyVersion,
+    aad: &[u8],
+    plaintext: &[u8],
+    recovery_public_key: &[u8],
+) -> String {
     let nonce = [3; POINTER_NONCE_LEN];
-    let ciphertext = cipher(&pointer_key(recovery_public_key, &nonce))
+    let ciphertext = cipher(&pointer_key(version, recovery_public_key, &nonce))
         .encrypt(
             &Nonce::default(),
             Payload {
                 msg: plaintext,
-                aad: POINTER_AAD,
+                aad,
             },
         )
         .unwrap();
@@ -593,54 +764,91 @@ fn sealed_pointer(plaintext: &[u8], recovery_public_key: &[u8]) -> String {
 /// C4: a pointer listing as many backups as it may, each head on a server
 /// with the longest URL a locator takes, opens to itself and stays well
 /// under the 64 KiB a relay with default limits takes. Only the public
-/// half it was sealed to opens it.
+/// half it was sealed to opens it, in both v1 and v2.
 #[test]
 fn a_full_pointer_opens_to_itself_and_fits_a_default_relay() {
-    let public_key = public_half(&WORDS);
     let server = format!(
         "https://blossom.example/{}",
         "p".repeat(ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN - 24)
     );
     assert!(blossom_server_is_valid(&server));
-    let pointer = BackupPointer::new(
-        (0..MAX_POINTER_BACKUPS as u8)
-            .map(|id| entry(id, u64::from(id), &server))
-            .collect(),
-    );
-    assert_eq!(
-        pointer.backups[0].written_at,
-        MAX_POINTER_BACKUPS as u64 - 1
-    );
 
-    let content = pointer.seal(&public_key).unwrap();
-    assert!(content.len() < 64 * 1024 - 1024, "{}", content.len());
-    assert_eq!(BackupPointer::open(&content, &public_key).unwrap(), pointer);
-    assert_eq!(
-        refusal(BackupPointer::open(&content, &public_half(&OTHER_WORDS))),
-        "backup_decrypt"
-    );
-    let mut over = pointer.backups.clone();
-    over.push(entry(0xff, 0, SERVER));
-    assert_eq!(
-        refusal(BackupPointer::new(over).seal(&public_key)),
-        "backup_too_large"
-    );
+    for (version, public_key, other_key) in [
+        (
+            RecoveryKeyVersion::V2,
+            public_half_v2(&V2_WORDS),
+            public_half_v2(&V2_OTHER_WORDS),
+        ),
+        (
+            RecoveryKeyVersion::V1,
+            public_half_v1(&V1_WORDS),
+            public_half_v1(&V1_OTHER_WORDS),
+        ),
+    ] {
+        let pointer = BackupPointer::new(
+            version,
+            (0..MAX_POINTER_BACKUPS as u8)
+                .map(|id| entry(id, u64::from(id), &server))
+                .collect(),
+        );
+        assert_eq!(
+            pointer.backups[0].written_at,
+            MAX_POINTER_BACKUPS as u64 - 1
+        );
+
+        let content = pointer.seal(&public_key).unwrap();
+        assert!(content.len() < 64 * 1024 - 1024, "{}", content.len());
+        assert_eq!(BackupPointer::open(&content, &public_key).unwrap(), pointer);
+        assert_eq!(
+            refusal(BackupPointer::open(&content, &other_key)),
+            "backup_decrypt"
+        );
+        let mut over = pointer.backups.clone();
+        over.push(entry(0xff, 0, SERVER));
+        assert_eq!(
+            refusal(BackupPointer::new(version, over).seal(&public_key)),
+            "backup_too_large"
+        );
+    }
 }
 
 #[test]
 fn a_pointer_that_breaks_the_format_is_refused_whole() {
-    let public_key = public_half(&WORDS);
-    let listing = |entries: Vec<PointerEntry>| {
+    let v2_key = public_half_v2(&V2_WORDS);
+    let listing_v = |v: u64, entries: Vec<PointerEntry>| {
         serde_json::to_string(&BackupPointer {
-            v: 1,
+            v,
             backups: entries,
         })
         .unwrap()
     };
-    let fine = listing(vec![entry(2, 20, SERVER), entry(1, 10, SERVER)]);
+    let fine = listing_v(2, vec![entry(2, 20, SERVER), entry(1, 10, SERVER)]);
     assert!(
-        BackupPointer::open(&sealed_pointer(fine.as_bytes(), &public_key), &public_key).is_ok()
+        BackupPointer::open(
+            &sealed_pointer_with(
+                RecoveryKeyVersion::V2,
+                POINTER_AAD_V2,
+                fine.as_bytes(),
+                &v2_key
+            ),
+            &v2_key
+        )
+        .is_ok()
     );
+    // Pointer sealed with v1 AAD under a v2 key must not open.
+    assert_eq!(
+        refusal(BackupPointer::open(
+            &sealed_pointer_with(
+                RecoveryKeyVersion::V2,
+                POINTER_AAD_V1,
+                fine.as_bytes(),
+                &v2_key
+            ),
+            &v2_key
+        )),
+        "backup_decrypt"
+    );
+
     let mut upper = entry(0xab, 20, SERVER);
     upper.id = upper.id.to_uppercase();
     let mut short = entry(2, 20, SERVER);
@@ -648,17 +856,19 @@ fn a_pointer_that_breaks_the_format_is_refused_whole() {
     let mut oversized = entry(3, 20, SERVER);
     oversized.head.size = MAX_BACKUP_HEAD_BYTES as u64 + 1;
     for broken in [
-        fine.replacen(r#""v":1"#, r#""v":2"#, 1),
-        fine.replacen(r#""v":1,"#, "", 1),
-        fine.replacen(r#""v":1"#, r#""v":1,"more":1"#, 1),
-        listing(vec![entry(1, 10, SERVER), entry(2, 20, SERVER)]),
-        listing(vec![entry(1, 20, SERVER), entry(1, 10, SERVER)]),
-        listing(vec![upper]),
-        listing(vec![short]),
-        listing(vec![oversized]),
-        listing(vec![entry(1, MAX_INTEGER + 1, SERVER)]),
-        listing(vec![entry(1, 10, "https://blossom.example")]),
-        listing(
+        fine.replacen(r#""v":2"#, r#""v":1"#, 1),
+        fine.replacen(r#""v":2"#, r#""v":3"#, 1),
+        fine.replacen(r#""v":2,"#, "", 1),
+        fine.replacen(r#""v":2"#, r#""v":2,"more":1"#, 1),
+        listing_v(2, vec![entry(1, 10, SERVER), entry(2, 20, SERVER)]),
+        listing_v(2, vec![entry(1, 20, SERVER), entry(1, 10, SERVER)]),
+        listing_v(2, vec![upper]),
+        listing_v(2, vec![short]),
+        listing_v(2, vec![oversized]),
+        listing_v(2, vec![entry(1, MAX_INTEGER + 1, SERVER)]),
+        listing_v(2, vec![entry(1, 10, "https://blossom.example")]),
+        listing_v(
+            2,
             (0..=MAX_POINTER_BACKUPS as u8)
                 .map(|id| entry(id, 0, SERVER))
                 .collect(),
@@ -666,17 +876,52 @@ fn a_pointer_that_breaks_the_format_is_refused_whole() {
     ] {
         assert_eq!(
             refusal(BackupPointer::open(
-                &sealed_pointer(broken.as_bytes(), &public_key),
-                &public_key
+                &sealed_pointer_with(
+                    RecoveryKeyVersion::V2,
+                    POINTER_AAD_V2,
+                    broken.as_bytes(),
+                    &v2_key
+                ),
+                &v2_key
             )),
             "backup_format",
             "{broken}"
         );
     }
+
+    // Legacy v1 rejects "v": 2 inside a v1 pointer.
+    let v1_key = public_half_v1(&V1_WORDS);
+    let v1_with_v2 = listing_v(2, vec![entry(1, 10, SERVER)]);
     assert_eq!(
-        refusal(BackupPointer::open("not base64", &public_key)),
+        refusal(BackupPointer::open(
+            &sealed_pointer_with(
+                RecoveryKeyVersion::V1,
+                POINTER_AAD_V1,
+                v1_with_v2.as_bytes(),
+                &v1_key
+            ),
+            &v1_key
+        )),
         "backup_format"
     );
+
+    assert_eq!(
+        refusal(BackupPointer::open("not base64", &v2_key)),
+        "backup_format"
+    );
+    assert_eq!(
+        refusal(BackupPointer::open(
+            &sealed_pointer_with(
+                RecoveryKeyVersion::V2,
+                POINTER_AAD_V2,
+                fine.as_bytes(),
+                &v2_key
+            ),
+            &[0x04; 33]
+        )),
+        "backup_recovery_key"
+    );
+    assert_eq!(refusal(backup_address(&[0x04; 33])), "backup_recovery_key");
 }
 
 fn position(at: u64) -> ChatPosition {

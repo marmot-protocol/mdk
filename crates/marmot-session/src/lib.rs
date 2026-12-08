@@ -28,7 +28,11 @@ pub use key_package::{
     KeyPackagePublishReceipt, KeyPackagePublisher, KeyPackageSlotWithdrawal,
     NoopKeyPackagePublisher,
 };
-pub use recovery_key::seal_to_recovery_key;
+pub use recovery_key::{
+    DecodedRecoveryPublicKey, RECOVERY_KEY_V1_PUBLIC_LEN, RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN,
+    RecoveryKeyHpkeSuite, RecoveryKeyVersion, parse_recovery_public_key, recovery_key_version,
+    seal_to_recovery_key,
+};
 pub use routing::{
     MissingInboxRouteCause, StaticTransportRouting, TransportRoutingError, TransportRoutingPolicy,
 };
@@ -55,7 +59,6 @@ pub use session::{
 pub use session::{AccountDeviceSession, IngestEffects};
 // Engine items the session's API exposes, re-exported so hosts need not name
 // the engine (mdk#2602).
-pub use session::RECOVERY_ENTROPY_LEN;
 pub use session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, CanonicalGroupMembership,
     CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot, KeyPackageMetadata,
@@ -74,6 +77,7 @@ pub use session::{
     private_key_package_stock_for_ciphersuite, validate_received_private_key_package,
     validate_received_private_key_package_for_ciphersuite,
 };
+pub use session::{RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN};
 pub use time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,
 };

@@ -3157,7 +3157,7 @@ Take the initial status exactly once; later calls return `None`. Use `next` for 
 
 ### `Marmot::backup_history_availability`
 
-Read private words-again hints for a currently joined chat, using its variable-length MLS group id. A hint does not prove downloadable content or create membership. Re-read after a restore-watch revision or real join.
+Read private words-again hints for a currently joined chat, using its variable-length MLS group id. A hint does not prove downloadable content or create membership; `recovery_public_key_hex` is variable-length lowercase hex (2,446 hex chars for Recovery Key v2 `tagged_pk`, or 64 hex chars for legacy 32-byte v1 keys). Re-read after a restore-watch revision or real join.
 
 ### `Marmot::backup_restore_status`
 
@@ -3169,11 +3169,11 @@ Read the selected account backup settings, including whether this device writes.
 
 ### `Marmot::begin_backup_restore`
 
-Start one ephemeral manual history-only restore per account from old recovery words. Only current own-leaf member chats can receive history; current keys and archived preferences stay unchanged. Keep the returned opaque operation token for cancellation. Clear host-owned word copies promptly; generated strings are not secure buffers.
+Start one ephemeral manual history-only restore per account from existing recovery words; accepts both 24-word Recovery Key v2 and legacy 12-word v1 phrases and rejects other word counts. Only current own-leaf member chats can receive history; current keys and archived preferences stay unchanged. Keep the returned opaque operation token for cancellation. Clear host-owned word copies promptly; generated strings are not secure buffers.
 
 ### `Marmot::begin_recovery_words`
 
-Generate twelve new words for backup setup and two 1-based confirmation positions. Show once and confirm answers in that order. Never persist or log the words; this is separate from restoring with existing words.
+Generate twenty-four new BIP-39 words (Recovery Key v2: `MLKEM768-X25519`, `HKDF-SHA384`, `ChaCha20Poly1305`) for backup setup and two 1-based confirmation positions. Show once and confirm answers in that order. Never persist or log the words; this is separate from restoring with existing words.
 
 ### `Marmot::cancel_backup_restore`
 

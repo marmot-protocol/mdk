@@ -2102,9 +2102,10 @@ Backup setup and manual restore need device groups, which every constructor turn
 `roster_unsupported`. MDK owns backup selection, due work, download limits, import validation and membership checks;
 the host supplies platform facts, renders status and obtains recovery words from the user.
 
-Use `beginRecoveryWords(accountRef)` to generate 12 new words for backup setup. Display them once, then ask for the
+Use `beginRecoveryWords(accountRef)` to generate 24 new BIP-39 words for Recovery Key v2 backup setup (`MLKEM768-X25519` / `HKDF-SHA384` / `ChaCha20Poly1305`, stored as tagged `0x02 || ...` `recovery_public_key`). Display them once, then ask for the
 words at the two returned **1-based** `confirmPositions`, in order, and pass those answers to `confirmRecoveryWords`.
-`cancelRecoveryWords` forgets the pending setup; `backupSettings` reads selected account settings.
+`cancelRecoveryWords` forgets the pending setup; `backupSettings` reads selected account settings. Existing unreplaced
+32-byte v1 roster keys continue writing v1 backups until replaced with new 24-word v2 words.
 `turnOffBackups` disables future account backups without deleting existing archives. A busy or failed confirmation
 keeps the core setup available for another try. Read settings again rather than treating a submitted choice as settled.
 
@@ -2123,11 +2124,11 @@ bounds its OS execution opportunity, since a queued caller's wait has no additio
 to each new runtime. Disabled device-group support returns
 `NotStarted` without starting a worker; the fact-report method itself is local and available.
 
-`beginBackupRestore(accountRef, words)` starts one manual history-only operation per account and returns its status.
+`beginBackupRestore(accountRef, words)` starts one manual history-only operation per account and returns its status, accepting both 24-word Recovery Key v2 and legacy 12-word v1 phrases.
 Old words remain usable independently of the current backup key; restore never enables backups or changes that key.
 Only chats whose current selected MLS tree contains this device's own leaf can receive history. Unknown chats retain
 private availability metadata, without creating or joining a chat. After a real join, `backupHistoryAvailability`
-returns words-again hints for that current chat. Archived preferences and invitation decisions are not applied.
+returns words-again hints for that current chat (`recoveryPublicKeyHex` is variable-length hex: 2,446 chars for v2 `tagged_pk`, 64 chars for legacy v1). Archived preferences and invitation decisions are not applied.
 
 Use `backupRestoreStatus` or `watchBackupRestore` for aggregate progress. A watch offers its initial snapshot once and
 then `next` updates; closing it does **not** cancel work. `Complete` means eligible work settled, not that all history

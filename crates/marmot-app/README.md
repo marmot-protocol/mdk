@@ -895,8 +895,8 @@ is renamed too, and once each time the account's worker opens or reconnects. Eve
 
 ### Recovery words
 
-An account's backups are sealed to a recovery key that 12 recovery words derive, separate from the nsec (mdk#2628).
-`MarmotAppRuntime::begin_recovery_words(account_ref)` makes new words as `RecoveryWords`: show the 12 `words` once,
+An account's backups are sealed to a Recovery Key v2 derived from 24 BIP-39 English words (`MLKEM768-X25519` / `HKDF-SHA384` / `ChaCha20Poly1305`, stored as tagged `0x02 || ...` `recovery_public_key`), separate from the nsec (mdk#2628, mdk#3975, marmot#545). Existing unreplaced 32-byte v1 roster keys continue writing `"v": 1` backups until replaced with new 24-word v2 words.
+`MarmotAppRuntime::begin_recovery_words(account_ref)` makes new words as `RecoveryWords`: show the 24 `words` once,
 then ask for the words at `confirm_positions` (1-based) and pass them, in order, to `confirm_recovery_words`. MDK holds
 the words in memory only and forgets them once their change went out or after `cancel_recovery_words`; a restart
 starts over with new words. Confirming keeps only the key's public half: in the device group's roster, or on this
@@ -933,7 +933,7 @@ The runtime-wide fact report remains local, and the due-pass wait returns `NotSt
 
 ### Manual backup history restore
 
-The Rust runtime accepts words for one on-demand operation with
+The Rust runtime accepts words (either 24-word v2 or legacy 12-word v1) for one on-demand operation with
 `begin_backup_restore(account_ref, BackupRestoreWords::new(words))`. Move the owned input into MDK and clear any
 copies the caller retains; the Rust input guard has redacted Debug output and zeroizes its owned phrase. This is
 best-effort erasure of owned buffers, not a guarantee about upstream parser/hash scratch or compiler/register copies. Restore
@@ -948,7 +948,8 @@ A known current chat is loaded on demand without loading unrelated chats; an unr
 and leaves a Partial result. An
 unknown chat gets only private availability metadata in the encrypted account database, without a transcript, MLS
 group, routing, membership or KeyPackage. After a real later join, the restore watch wakes and
-`backup_history_availability(account_ref, group_id)` can say that history may be available and identify the public key
+`backup_history_availability(account_ref, group_id)` can say that history may be available and identify the variable-length
+`recovery_public_key: Vec<u8>` (1,223-byte `tagged_pk` for v2, 32-byte raw X25519 for legacy v1)
 of the words needed. No automatic join, re-add, history-absence proof or full account disaster recovery is performed.
 Archived read positions, pins, mutes, archive choices and invitation decisions are not applied.
 

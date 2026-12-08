@@ -1703,13 +1703,23 @@ where
             .open_history_for_ciphersuite(context, sealed, ciphersuite)
     }
 
-    /// The public half of the recovery key `entropy` derives (mdk#2628
-    /// 4.4a); nothing is stored. See [`cgka_engine::recovery_key`].
-    pub fn recovery_public_key(
+    /// The raw 32-byte legacy v1 recovery public key `entropy` derives
+    /// (mdk#2628 4.4a); nothing is stored. See [`cgka_engine::recovery_key`].
+    pub fn recovery_public_key_v1(
         &self,
-        entropy: &[u8; crate::RECOVERY_ENTROPY_LEN],
+        entropy: &[u8; crate::RECOVERY_V1_ENTROPY_LEN],
     ) -> SessionResult<Vec<u8>> {
-        self.session.recovery_public_key(entropy)
+        self.session.recovery_public_key_v1(entropy)
+    }
+
+    /// The tagged Recovery Key v2 public key `entropy` derives under the
+    /// default suite `(0x647a, 0x0002, 0x0003)`; nothing is stored. See
+    /// [`cgka_engine::recovery_key`].
+    pub fn recovery_public_key_v2(
+        &self,
+        entropy: &[u8; crate::RECOVERY_V2_ENTROPY_LEN],
+    ) -> SessionResult<Vec<u8>> {
+        self.session.recovery_public_key_v2(entropy)
     }
 
     /// `plaintext` sealed to a recovery key's public half, as the roster's
@@ -1725,16 +1735,28 @@ where
             .seal_to_recovery_key(recovery_public_key, context, plaintext)
     }
 
-    /// `sealed` opened with the recovery key `entropy` derives, for
+    /// `sealed` opened with the legacy v1 recovery key `entropy` derives, for
     /// `context`; `None` when it does not open.
-    pub fn open_with_recovery_key(
+    pub fn open_with_recovery_key_v1(
         &self,
-        entropy: &[u8; crate::RECOVERY_ENTROPY_LEN],
+        entropy: &[u8; crate::RECOVERY_V1_ENTROPY_LEN],
         context: &[u8],
         sealed: &[u8],
     ) -> SessionResult<Option<cgka_traits::SecretBytes>> {
         self.session
-            .open_with_recovery_key(entropy, context, sealed)
+            .open_with_recovery_key_v1(entropy, context, sealed)
+    }
+
+    /// `sealed` opened with the Recovery Key v2 key `entropy` derives under
+    /// the default suite, for `context`; `None` when it does not open.
+    pub fn open_with_recovery_key_v2(
+        &self,
+        entropy: &[u8; crate::RECOVERY_V2_ENTROPY_LEN],
+        context: &[u8],
+        sealed: &[u8],
+    ) -> SessionResult<Option<cgka_traits::SecretBytes>> {
+        self.session
+            .open_with_recovery_key_v2(entropy, context, sealed)
     }
 
     /// See `CgkaEngine::withdraw_device_group_welcome`.

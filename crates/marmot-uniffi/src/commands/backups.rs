@@ -276,7 +276,7 @@ mod tests {
             Err(MarmotKitError::InvalidHex { ref details }) if details == "invalid backup restore operation token")
         );
         let words = kit.begin_recovery_words("alice".into()).await.unwrap();
-        assert_eq!(words.words.len(), 12);
+        assert_eq!(words.words.len(), 24);
         assert_eq!(words.confirm_positions.len(), 2);
         let redaction_probe = RecoveryWordsFfi {
             words: vec!["<private-probe>".into(); words.words.len()],
