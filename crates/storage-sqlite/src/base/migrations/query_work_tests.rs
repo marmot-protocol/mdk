@@ -1172,3 +1172,135 @@ fn group_member_activity_query_work() {
         "doubling the roster grew the read from {small} to {wide} steps"
     );
 }
+
+/// Give `sender` `count` chat messages in group `aa`, newer than any
+/// `seed_member_activity` row, projected as `projection`: `visible`,
+/// `deleted` or `invalidated`.
+fn add_member_messages(store: &SqliteAccountStorage, sender: &str, count: i64, projection: &str) {
+    let conn = store.lock().unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?2)
+         INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex, direction,
+             sender, plaintext, kind, tags_json, recorded_at, received_at)
+         SELECT 'aa', printf('ee%062x', x), printf('ef%062x', x), 'received', ?1, 'text', 9,
+                '[]', 1000000 + x, 1000000 + x
+         FROM n",
+        rusqlite::params![sender, count],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+             direction, sender, plaintext, kind, tags_json, timeline_at, received_at,
+             reactions_json, deleted, invalidation_status)
+         SELECT group_id_hex, message_id_hex, source_message_id_hex, direction, sender,
+                plaintext, kind, tags_json, recorded_at, received_at,
+                '{\"by_emoji\":{},\"user_reactions\":[]}',
+                ?1 = 'deleted', CASE WHEN ?1 = 'invalidated' THEN 'LosingBranch' END
+         FROM app_events WHERE message_id_hex LIKE 'ee%'",
+        [projection],
+    )
+    .unwrap();
+}
+
+/// The member-activity read's worst cases (mdk#4089). A blocked account
+/// costs no walk of its history, nor does any member of a group whose
+/// invitation is blocked. A member whose newest messages are all rejected
+/// (deleted or invalidated) costs one index step per rejected row before
+/// its counted message: linear in that suffix, which this measures.
+#[test]
+fn group_member_activity_blocked_and_rejected_history_work() {
+    use crate::{GroupMemberActivityOrder, GroupMemberActivityQuery};
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let query = GroupMemberActivityQuery {
+        order: GroupMemberActivityOrder::OldestFirst,
+        limit: Some(1_000),
+        ..Default::default()
+    };
+    let first = format!("{:064x}", 1);
+    let read = |store: &SqliteAccountStorage, roster: &[String]| {
+        let app = store.app_storage();
+        let started = std::time::Instant::now();
+        let (page, steps) = measure(store, || {
+            app.group_member_activity_at("aa", roster, &query, 1)
+                .unwrap()
+        });
+        (page, steps, started.elapsed())
+    };
+    let first_row = |page: &crate::GroupMemberActivityPage| {
+        page.members
+            .iter()
+            .find(|row| row.member_id_hex == first)
+            .unwrap()
+            .last_message_at
+    };
+
+    // One blocked member with no extra history, then with 20,000 messages.
+    let mut blocked = Vec::new();
+    for history in [0i64, 20_000] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let roster = seed_member_activity(&store, 512, 8);
+        add_member_messages(&store, &first, history, "visible");
+        store
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO user_blocks VALUES (?1, 0, 0)", [&first])
+            .unwrap();
+        let (page, steps, elapsed) = read(&store, &roster);
+        assert_eq!(first_row(&page), None);
+        eprintln!(
+            "member activity: 512 members, one blocked with {history} more messages: \
+             {steps} steps in {elapsed:?}"
+        );
+        blocked.push(steps);
+
+        store
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO blocked_pending_invites VALUES ('aa')", [])
+            .unwrap();
+        let (page, group_steps, elapsed) = read(&store, &roster);
+        assert!(page.members.iter().all(|row| row.last_message_at.is_none()));
+        eprintln!(
+            "member activity: 512 members, group invitation blocked: \
+             {group_steps} steps in {elapsed:?}"
+        );
+        assert!(
+            group_steps < steps,
+            "a blocked group read {group_steps} steps, its open read {steps}"
+        );
+    }
+    assert_eq!(
+        blocked[0], blocked[1],
+        "a blocked member's history must not be walked"
+    );
+
+    // One member whose newest messages are all rejected.
+    let mut rejected = Vec::new();
+    for (projection, suffix) in [
+        ("deleted", 0i64),
+        ("deleted", 1_000),
+        ("deleted", 10_000),
+        ("invalidated", 10_000),
+    ] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let roster = seed_member_activity(&store, 512, 8);
+        add_member_messages(&store, &first, suffix, projection);
+        let (page, steps, elapsed) = read(&store, &roster);
+        // The seeded newest message is deleted, so the one before it counts.
+        assert_eq!(first_row(&page).map(|at| at / 10), Some(8));
+        eprintln!(
+            "member activity: 512 members, one with {suffix} newer {projection} messages: \
+             {steps} steps in {elapsed:?}"
+        );
+        rejected.push((suffix, steps));
+    }
+    let base = rejected[0].1;
+    for (suffix, steps) in &rejected[1..] {
+        let per_row = (steps - base) / suffix;
+        assert!(
+            (1..=40).contains(&per_row),
+            "{suffix} rejected rows cost {per_row} steps each"
+        );
+    }
+}

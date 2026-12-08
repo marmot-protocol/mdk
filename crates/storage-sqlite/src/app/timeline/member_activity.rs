@@ -106,7 +106,10 @@ struct Position {
 
 const CURSOR_VERSION: &str = "m1";
 
-fn encode_cursor(order: GroupMemberActivityOrder, position: &Position) -> String {
+fn encode_cursor(query: &GroupMemberActivityQuery, position: &Position) -> String {
+    let cutoff = query
+        .inactive_since
+        .map_or_else(|| "-".to_owned(), |cutoff| cutoff.to_string());
     let at = if position.at < 0 {
         "-".to_owned()
     } else {
@@ -118,14 +121,17 @@ fn encode_cursor(order: GroupMemberActivityOrder, position: &Position) -> String
         position.message_id_hex.as_str()
     };
     format!(
-        "{CURSOR_VERSION}.{}.{at}.{message}.{}",
-        order.tag(),
+        "{CURSOR_VERSION}.{}.{cutoff}.{at}.{message}.{}",
+        query.order.tag(),
         position.member_id_hex
     )
 }
 
+/// The position a cursor names. A cursor from a read with another order or
+/// another `inactive_since`, or one that does not parse, is refused: every
+/// fault is the caller's query, never storage's.
 fn decode_cursor(
-    order: GroupMemberActivityOrder,
+    query: &GroupMemberActivityQuery,
     cursor: &str,
 ) -> Result<Position, GroupMemberActivityError> {
     let invalid = || GroupMemberActivityError::InvalidCursor;
@@ -136,7 +142,8 @@ fn decode_cursor(
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     };
     let mut parts = cursor.split('.');
-    let (Some(version), Some(tag), Some(at), Some(message), Some(member), None) = (
+    let (Some(version), Some(tag), Some(cutoff), Some(at), Some(message), Some(member), None) = (
+        parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
@@ -146,14 +153,26 @@ fn decode_cursor(
     ) else {
         return Err(invalid());
     };
-    if version != CURSOR_VERSION || tag != order.tag() || !is_hex(member) {
+    let cutoff = match cutoff {
+        "-" => None,
+        cutoff => Some(cutoff.parse::<u64>().map_err(|_| invalid())?),
+    };
+    if version != CURSOR_VERSION
+        || tag != query.order.tag()
+        || cutoff != query.inactive_since
+        || !is_hex(member)
+    {
         return Err(invalid());
     }
     let (at, message_id_hex) = match (at, message) {
         ("-", "-") => (-1, String::new()),
         (at, message) if is_hex(message) => {
-            let at = at.parse::<u64>().map_err(|_| invalid())?;
-            (u64_to_i64(at)?, message.to_owned())
+            // Stored times fit in `i64`, so a larger one names no row.
+            let at = at.parse::<i64>().map_err(|_| invalid())?;
+            if at < 0 {
+                return Err(invalid());
+            }
+            (at, message.to_owned())
         }
         _ => return Err(invalid()),
     };
@@ -203,9 +222,27 @@ pub(crate) fn member_activity_sql(
     } else {
         format!("WHERE {}", filters.join(" AND "))
     };
+    // The seek orders by `app_events.recorded_at`, the index's column, and
+    // reports it as the message's time. That is the timeline's `timeline_at`:
+    // every `message_timeline` row is written by
+    // `write_message_timeline_row_tx` from a row built out of its own event
+    // (`timeline_row_from_chat`, `timeline_row_from_app_event`), which copies
+    // `recorded_at`. Receive, local publish, history import and rebuild all
+    // record through `app_events` and project through those, and re-recording
+    // an event rewrites both in one transaction. An edit is its own event and
+    // leaves its target's time alone.
+    //
+    // The `CASE` applies `visible_message_timeline`'s two predicates before
+    // the seek, so a blocked account, or every account in a group whose
+    // invitation is blocked, costs no walk of its history: it reads as no
+    // message, which the view inside the seek would answer only after
+    // rejecting each of its rows.
     format!(
         "WITH latest(member_id_hex, insert_order) AS MATERIALIZED (
              SELECT roster.value,
+                    CASE WHEN roster.value IN (SELECT public_key FROM user_blocks)
+                           OR ?1 IN (SELECT group_id_hex FROM blocked_pending_invites)
+                    THEN NULL ELSE
                     (SELECT source.insert_order
                      FROM app_events AS source INDEXED BY app_events_group_sender_messages
                      CROSS JOIN visible_message_timeline AS message
@@ -222,7 +259,7 @@ pub(crate) fn member_activity_sql(
                        AND NOT (message.direction = 'sent'
                                 AND message.source_message_id_hex IS NULL)
                      ORDER BY source.recorded_at DESC, source.message_id_hex DESC
-                     LIMIT 1)
+                     LIMIT 1) END
              FROM json_each(?2) AS roster
          )
          SELECT latest.member_id_hex, event.recorded_at, event.message_id_hex
@@ -251,8 +288,13 @@ fn read_page(
         Value::Integer(u64_to_i64(now_seconds)?),
         Value::Integer(i64::from(limit) + 1),
     ];
-    if let Some(cutoff) = query.inactive_since {
-        params.push(Value::Integer(u64_to_i64(cutoff)?));
+    // Stored times fit in `i64`, so a later cutoff keeps every member and
+    // needs no filter.
+    let cutoff = query
+        .inactive_since
+        .and_then(|cutoff| i64::try_from(cutoff).ok());
+    if let Some(cutoff) = cutoff {
+        params.push(Value::Integer(cutoff));
     }
     if let Some(position) = cursor {
         params.extend([
@@ -261,11 +303,7 @@ fn read_page(
             Value::Text(position.member_id_hex.clone()),
         ]);
     }
-    let sql = member_activity_sql(
-        query.order,
-        query.inactive_since.is_some(),
-        cursor.is_some(),
-    );
+    let sql = member_activity_sql(query.order, cutoff.is_some(), cursor.is_some());
     let mut statement = conn.prepare_cached(&sql).storage()?;
     let rows = statement
         .query_map(params_from_iter(params), |row| {
@@ -297,7 +335,7 @@ fn read_page(
         members,
         next_cursor: last
             .filter(|_| has_more)
-            .map(|position| encode_cursor(query.order, &position)),
+            .map(|position| encode_cursor(query, &position)),
     })
 }
 
@@ -332,7 +370,7 @@ impl SqliteAppStorage {
         let cursor = query
             .cursor
             .as_deref()
-            .map(|cursor| decode_cursor(query.order, cursor))
+            .map(|cursor| decode_cursor(query, cursor))
             .transpose()?;
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let mut seen = HashSet::with_capacity(member_ids_hex.len());

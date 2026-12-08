@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::timeline::{LOCAL_PUBLISH_FAILED_REASON, StoredAppEvent};
 use crate::{SqliteAccountStorage, SqliteAppStorage};
+use cgka_traits::NIP22_COMMENT_KIND;
 use cgka_traits::app_event::{
     AppMessageRetentionDecision, EVENT_REF_TAG, MARMOT_APP_EVENT_KIND_DELETE,
     MARMOT_APP_EVENT_KIND_EDIT, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM, MARMOT_APP_EVENT_KIND_REACTION,
@@ -357,6 +358,8 @@ fn cursor_pages_concatenate_to_the_full_order() {
     }
 }
 
+/// Every malformed cursor, and one read with another order or another
+/// `inactive_since`, is an invalid query, never a storage fault.
 #[test]
 fn bad_limits_and_cursors_are_refused() {
     let store = SqliteAccountStorage::in_memory().unwrap();
@@ -385,26 +388,24 @@ fn bad_limits_and_cursors_are_refused() {
     )
     .next_cursor
     .unwrap();
-    for (order, cursor) in [
-        (GroupMemberActivityOrder::OldestFirst, cursor.clone()),
-        (GroupMemberActivityOrder::LatestFirst, format!("{cursor}.")),
-        (
-            GroupMemberActivityOrder::LatestFirst,
-            cursor.replace("m1", "m0"),
-        ),
-        (
-            GroupMemberActivityOrder::LatestFirst,
-            "m1.l.5.-.aa".to_owned(),
-        ),
-        (
-            GroupMemberActivityOrder::LatestFirst,
-            "m1.l.-.-.AA".to_owned(),
-        ),
+    let latest = GroupMemberActivityOrder::LatestFirst;
+    for (order, inactive_since, cursor) in [
+        (GroupMemberActivityOrder::OldestFirst, None, cursor.clone()),
+        (latest, Some(5), cursor.clone()),
+        (latest, None, format!("{cursor}.")),
+        (latest, None, cursor.replace("m1", "m0")),
+        (latest, None, "m1.l.-.5.-.aa".to_owned()),
+        (latest, None, "m1.l.-.-.-.AA".to_owned()),
+        (latest, None, "m1.l.-.-5.aa.aa".to_owned()),
+        (latest, None, "m1.l.-.9223372036854775808.aa.aa".to_owned()),
+        (latest, None, "m1.l.x.-.-.aa".to_owned()),
+        (latest, Some(5), "m1.l.6.-.-.aa".to_owned()),
     ] {
         assert!(
             matches!(
                 refused(GroupMemberActivityQuery {
                     order,
+                    inactive_since,
                     cursor: Some(cursor.clone()),
                     ..GroupMemberActivityQuery::default()
                 }),
@@ -413,4 +414,220 @@ fn bad_limits_and_cursors_are_refused() {
             "{cursor}"
         );
     }
+}
+
+/// Pages chained under `inactive_since` return the filtered single-page
+/// order, and a cutoff later than any storable time keeps every member.
+#[test]
+fn inactive_since_pages_concatenate_to_the_filtered_order() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let roster = (0..6u8)
+        .map(|index| format!("{index:02x}").repeat(32))
+        .collect::<Vec<_>>();
+    for (index, sender) in roster.iter().enumerate().take(5) {
+        app.record_app_event(&chat(&format!("{index:02x}"), sender, 10 * index as u64))
+            .unwrap();
+    }
+    for (inactive_since, expected) in [(Some(35), 5), (Some(u64::MAX), 6)] {
+        let query = GroupMemberActivityQuery {
+            order: GroupMemberActivityOrder::OldestFirst,
+            inactive_since,
+            ..GroupMemberActivityQuery::default()
+        };
+        let full = read(&app, &roster, query.clone());
+        assert_eq!(full.members.len(), expected);
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = read(
+                &app,
+                &roster,
+                GroupMemberActivityQuery {
+                    cursor: cursor.take(),
+                    limit: Some(2),
+                    ..query.clone()
+                },
+            );
+            paged.extend(page.members);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(paged, full.members, "{inactive_since:?}");
+    }
+}
+
+/// A cursor marks a position in the order, not a snapshot: each page reads
+/// the messages stored when it runs. A member whose new message moves it
+/// before the cursor is skipped, and one whose message moves it after the
+/// cursor is listed again, so hosts re-read from the first page after a
+/// timeline change.
+#[test]
+fn a_message_between_pages_is_read_live() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (alice, bob, carol, dave) = (member("aa"), member("bb"), member("cc"), member("dd"));
+    for stored in [
+        chat("a1", &alice, 40),
+        chat("b1", &bob, 30),
+        chat("c1", &carol, 20),
+        chat("d1", &dave, 10),
+    ] {
+        app.record_app_event(&stored).unwrap();
+    }
+    let roster = vec![alice.clone(), bob.clone(), carol.clone(), dave.clone()];
+    let page = |order, cursor| {
+        read(
+            &app,
+            &roster,
+            GroupMemberActivityQuery {
+                order,
+                cursor,
+                limit: Some(2),
+                ..GroupMemberActivityQuery::default()
+            },
+        )
+    };
+
+    let first = page(GroupMemberActivityOrder::LatestFirst, None);
+    assert_eq!(
+        latest(&first),
+        [
+            row(&alice, Some(40), Some("a1")),
+            row(&bob, Some(30), Some("b1"))
+        ]
+    );
+    // Carol writes: she now sorts first, before the cursor.
+    app.record_app_event(&chat("c2", &carol, 50)).unwrap();
+    assert_eq!(
+        latest(&page(
+            GroupMemberActivityOrder::LatestFirst,
+            first.next_cursor
+        )),
+        [row(&dave, Some(10), Some("d1"))]
+    );
+
+    let first = page(GroupMemberActivityOrder::OldestFirst, None);
+    assert_eq!(
+        latest(&first),
+        [
+            row(&dave, Some(10), Some("d1")),
+            row(&bob, Some(30), Some("b1"))
+        ]
+    );
+    // Dave writes: he now sorts last, after the cursor.
+    app.record_app_event(&chat("d2", &dave, 60)).unwrap();
+    let second = page(GroupMemberActivityOrder::OldestFirst, first.next_cursor);
+    assert_eq!(
+        latest(&second),
+        [
+            row(&alice, Some(40), Some("a1")),
+            row(&carol, Some(50), Some("c2")),
+        ]
+    );
+    assert_eq!(
+        latest(&page(
+            GroupMemberActivityOrder::OldestFirst,
+            second.next_cursor
+        )),
+        [row(&dave, Some(60), Some("d2"))]
+    );
+}
+
+/// Only the asked group's messages count, and nothing from a blocked
+/// account or from a group whose invitation is blocked: those members keep
+/// their row with no message.
+#[test]
+fn other_groups_and_blocked_accounts_never_count() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (alice, bob) = (member("aa"), member("bb"));
+    let mut elsewhere = chat("a2", &alice, 90);
+    elsewhere.group_id_hex = "22".repeat(32);
+    for stored in [chat("a1", &alice, 10), elsewhere, chat("b1", &bob, 20)] {
+        app.record_app_event(&stored).unwrap();
+    }
+    let roster = vec![alice.clone(), bob.clone()];
+    assert_eq!(
+        latest(&read(&app, &roster, GroupMemberActivityQuery::default())),
+        [
+            row(&bob, Some(20), Some("b1")),
+            row(&alice, Some(10), Some("a1"))
+        ]
+    );
+    store
+        .lock()
+        .unwrap()
+        .execute("INSERT INTO user_blocks VALUES (?1, 0, 0)", [&bob])
+        .unwrap();
+    assert_eq!(
+        latest(&read(&app, &roster, GroupMemberActivityQuery::default())),
+        [row(&alice, Some(10), Some("a1")), row(&bob, None, None)]
+    );
+    store
+        .lock()
+        .unwrap()
+        .execute("INSERT INTO blocked_pending_invites VALUES (?1)", [group()])
+        .unwrap();
+    assert_eq!(
+        latest(&read(&app, &roster, GroupMemberActivityQuery::default())),
+        [row(&bob, None, None), row(&alice, None, None)]
+    );
+}
+
+/// A kind-1111 event counts only as a thread message (one with a parent),
+/// an attachment message counts like any chat message, and a membership
+/// row the chat list promotes to activity does not; a message whose
+/// retention has not run out counts.
+#[test]
+fn threads_and_attachments_count_but_promoted_system_rows_do_not() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (alice, bob, carol, dave) = (member("aa"), member("bb"), member("cc"), member("dd"));
+    let mut attachment = chat("b2", &bob, 25);
+    attachment.tags = vec![vec![
+        "imeta".to_owned(),
+        "url https://example.com/a.png".to_owned(),
+        "m image/png".to_owned(),
+    ]];
+    let mut unparented = event("c2", &carol, NIP22_COMMENT_KIND, 35, None);
+    unparented.tags = vec![vec!["k".to_owned(), "9".to_owned()]];
+    let mut promoted = event("d2", &dave, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM, 45, None);
+    promoted.tags = vec![vec![
+        cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG.to_owned(),
+        cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_ADDED.to_owned(),
+    ]];
+    for stored in [
+        chat("a1", &alice, 10),
+        event("a2", &alice, NIP22_COMMENT_KIND, 15, Some("a1")),
+        chat("b1", &bob, 20),
+        attachment,
+        chat("c1", &carol, 30),
+        unparented,
+        event("c3", &carol, NIP22_COMMENT_KIND, 36, None),
+        chat("d1", &dave, 40),
+        promoted,
+    ] {
+        app.record_app_event(&stored).unwrap();
+    }
+    app.record_app_event_with_retention(
+        &chat("d3", &dave, 50),
+        Some(AppMessageRetentionDecision {
+            retention_seconds: NOW,
+            expires_at: Some(NOW + 1),
+        }),
+    )
+    .unwrap();
+    let roster = vec![alice.clone(), bob.clone(), carol.clone(), dave.clone()];
+    assert_eq!(
+        latest(&read(&app, &roster, GroupMemberActivityQuery::default())),
+        [
+            row(&dave, Some(50), Some("d3")),
+            row(&carol, Some(30), Some("c1")),
+            row(&bob, Some(25), Some("b2")),
+            row(&alice, Some(15), Some("a2")),
+        ]
+    );
 }

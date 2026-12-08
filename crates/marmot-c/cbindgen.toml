@@ -45,6 +45,7 @@ include = [
     "MarmotChatListQueryError",
     "MarmotConversationOpenMode",
     "MarmotConversationPageDirection",
+    "MarmotGroupMemberActivityOrder",
     "MarmotRelayPolicy",
     "MarmotNotificationWakeSource",
     "MarmotCursorPersistence",
