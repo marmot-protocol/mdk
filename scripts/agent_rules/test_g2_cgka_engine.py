@@ -146,9 +146,11 @@ class G2CgkaEngineTest(unittest.TestCase):
         self.assertEqual(self.rule_ids(root), ["openmls-single-rev", "openmls-single-rev"])
 
     def test_crate_pinning_openmls_itself_is_flagged(self):
-        manifest = SESSION_MANIFEST + 'openmls = { git = "https://example.invalid/openmls", rev = "ccc" }\n'
-        root = self.tree({"crates/marmot-session/Cargo.toml": manifest})
-        self.assertEqual(self.rule_ids(root), ["openmls-single-rev"])
+        for header in ("", "[target.'cfg(unix)'.build-dependencies]\n"):
+            with self.subTest(header=header):
+                manifest = SESSION_MANIFEST + header + 'openmls = { git = "https://example.invalid/openmls", rev = "ccc" }\n'
+                root = self.tree({"crates/marmot-session/Cargo.toml": manifest})
+                self.assertEqual(self.rule_ids(root), ["openmls-single-rev"])
 
     def test_hakari_workspace_hack_may_name_openmls_directly(self):
         manifest = '[package]\nname = "workspace-hack"\n[dependencies]\nopenmls = { git = "https://example.invalid/openmls", rev = "aaa" }\n'

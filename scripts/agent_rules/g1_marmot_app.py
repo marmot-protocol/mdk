@@ -54,7 +54,26 @@ LEGACY_ONE_THREAD_BASELINE = {
     ("crates/marmot-app/src/tests/device_group/idle_maintenance.rs", "a_settled_linked_account_runs_no_idle_maintenance"),
     ("crates/marmot-app/src/tests/key_package_selection.rs", "availability_deleted_stays_not_found"),
     ("crates/marmot-app/src/tests/relay_plane_runtime.rs", "late_activation_liveness"),
-    ("crates/marmot-app/src/runtime/onboarding/tests.rs", "*multi_thread_without_worker_threads"),
+}
+
+LEGACY_UNBOUNDED_MULTI_THREAD_BASELINE = {
+    (f"{CRATE}/src/runtime/onboarding/tests.rs", name)
+    for name in (
+        "late_publish_responses_do_not_resurrect_cancelled_repairs",
+        "late_publish_does_not_overwrite_a_newer_attempt",
+        "cancel_during_blocked_publish_releases_begin_without_aborting_caller",
+        "cancel_during_blocked_signer_allows_fresh_external_begin",
+        "cancel_between_liveness_and_activation_keeps_account_signed_out",
+        "cancel_between_liveness_and_publish_admission_does_not_send",
+        "dropped_reconcile_during_worker_reap_still_reaps",
+        "cancel_during_ready_cleanup_hold_retains_setup",
+        "pre_generation_checkpoints_resume_retry_and_cancel_without_replay",
+        "dropped_cancel_after_reaper_finishes_still_cleans_up_and_restarts",
+        "dropped_reconcile_reap_completes_with_zero_receivers_then_restarts",
+        "timed_out_reap_waiter_retains_completion_through_shutdown",
+        "shutdown_reaps_late_onboarding_worker_after_reconcile_is_dropped",
+        "recovery_retires_blocked_external_signer_and_survives_dropped_caller",
+    )
 }
 
 
@@ -91,6 +110,7 @@ def check_tokio_test_flavor(root: Path) -> list[str]:
         lines = [line for _, line in numbered_lines(path)]
         for index, line in enumerate(lines):
             message = None
+            baseline = LEGACY_ONE_THREAD_BASELINE
             match = TOKIO_TEST.match(line)
             if match:
                 args = (match.group("args") or "").replace(" ", "")
@@ -98,19 +118,18 @@ def check_tokio_test_flavor(root: Path) -> list[str]:
                     continue
                 if _has_reason(lines, index):
                     continue
-                name = _next_fn(lines, index)
+                key = (rel.as_posix(), _next_fn(lines, index))
                 if "multi_thread" in args:
-                    key = (rel.as_posix(), "*multi_thread_without_worker_threads")
+                    baseline = LEGACY_UNBOUNDED_MULTI_THREAD_BASELINE
                     message = "multi_thread test without worker_threads; use worker_threads = 2 or say why in a `//` comment"
                 else:
-                    key = (rel.as_posix(), name)
                     message = "one-thread tokio test without a `//` comment above saying why"
             elif ONE_THREAD_CALL.search(line) and _is_test_path(rel) and "fn " not in line:
                 if _has_reason(lines, index):
                     continue
                 key = (rel.as_posix(), _enclosing_fn(lines, index))
                 message = "one-thread test runtime without a `//` comment on the line above saying why"
-            if message is None or key in LEGACY_ONE_THREAD_BASELINE:
+            if message is None or key in baseline:
                 continue
             violations.append(f"{rel.as_posix()}:{index + 1}: {message} [marmot-app-tokio-test-flavor]")
     return violations

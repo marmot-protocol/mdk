@@ -47,6 +47,18 @@ class TokioTestFlavor(TreeTest):
         self.assertIn("a.rs:5:", found[0])
         self.assertIn("[marmot-app-tokio-test-flavor]", found[0])
 
+    def test_onboarding_unbounded_worker_exemption_is_per_test(self):
+        path = "crates/marmot-app/src/runtime/onboarding/tests.rs"
+        write(self.root, path, """\
+            #[tokio::test(flavor = "multi_thread")]
+            async fn late_publish_does_not_overwrite_a_newer_attempt() {}
+            #[tokio::test(flavor = "multi_thread")]
+            async fn another_onboarding_test() {}
+        """)
+        found = rules.check_tokio_test_flavor(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(f"{path}:3: multi_thread test without worker_threads", found[0])
+
     def test_reason_above_a_multiline_attribute_counts(self):
         write(self.root, "crates/marmot-app/src/a.rs", """
             // The waiter must run on the test's own thread.

@@ -167,6 +167,7 @@ def _check_openmls_single_rev(root: Path) -> list[str]:
         tables.append(manifest.get("build-dependencies", {}))
         for target in manifest.get("target", {}).values():
             tables.append(target.get("dev-dependencies", {}))
+            tables.append(target.get("build-dependencies", {}))
         for table in tables:
             for key, spec in table.items():
                 name = spec.get("package", key) if isinstance(spec, dict) else key

@@ -48,7 +48,7 @@ class G3TransportTest(unittest.TestCase):
         for name, body in base.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(body)
+            path.write_bytes(body.encode("utf-8"))
         return root
 
     def violations(self, files: dict[str, str]) -> list[str]:
