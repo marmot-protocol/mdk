@@ -1648,6 +1648,11 @@ where
         self.session.history_public_key()
     }
 
+    /// See [`cgka_engine::engine::Engine::history_public_key_for_ciphersuite`].
+    pub fn history_public_key_for_ciphersuite(&self, ciphersuite: u16) -> SessionResult<Vec<u8>> {
+        self.session.history_public_key_for_ciphersuite(ciphersuite)
+    }
+
     /// `plaintext` sealed to a sibling's history key, as its roster entry
     /// holds it, for `context`; `None` when that key is not one this device
     /// can seal to. See [`cgka_engine::history_key`].
@@ -1661,6 +1666,22 @@ where
             .seal_history(recipient_public_key, context, plaintext)
     }
 
+    /// See [`cgka_engine::engine::Engine::seal_history_for_ciphersuite`].
+    pub fn seal_history_for_ciphersuite(
+        &self,
+        recipient_public_key: &[u8],
+        context: &[u8],
+        plaintext: &[u8],
+        ciphersuite: u16,
+    ) -> SessionResult<Option<Vec<u8>>> {
+        self.session.seal_history_for_ciphersuite(
+            recipient_public_key,
+            context,
+            plaintext,
+            ciphersuite,
+        )
+    }
+
     /// `sealed` opened with this device's history key for `context`;
     /// `None` when it does not open or this device has no history key yet.
     pub fn open_history(
@@ -1669,6 +1690,17 @@ where
         sealed: &[u8],
     ) -> SessionResult<Option<cgka_traits::SecretBytes>> {
         self.session.open_history(context, sealed)
+    }
+
+    /// See [`cgka_engine::engine::Engine::open_history_for_ciphersuite`].
+    pub fn open_history_for_ciphersuite(
+        &self,
+        context: &[u8],
+        sealed: &[u8],
+        ciphersuite: u16,
+    ) -> SessionResult<Option<cgka_traits::SecretBytes>> {
+        self.session
+            .open_history_for_ciphersuite(context, sealed, ciphersuite)
     }
 
     /// The public half of the recovery key `entropy` derives (mdk#2628
@@ -1763,6 +1795,16 @@ where
         request: &CreateGroupRequest,
     ) -> Result<KeyPackageRequirements, EngineError> {
         self.session.create_key_package_requirements(request)
+    }
+
+    /// See [`cgka_engine::Engine::create_key_package_requirements_for_ciphersuite`].
+    pub fn create_key_package_requirements_for_ciphersuite(
+        &self,
+        request: &CreateGroupRequest,
+        ciphersuite: u16,
+    ) -> Result<KeyPackageRequirements, EngineError> {
+        self.session
+            .create_key_package_requirements_for_ciphersuite(request, ciphersuite)
     }
 
     pub fn maintenance_obligations_for_group(

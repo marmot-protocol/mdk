@@ -196,8 +196,8 @@ impl SqliteAppStorage {
         .storage()
     }
 
-    /// Discard everything `issuer_slot_hex` handed over, and this device's
-    /// need from it. Returns how many KeyPackages went.
+    /// Discard everything `issuer_slot_hex` handed over, and all
+    /// ciphersuite-scoped needs from it. Returns how many KeyPackages went.
     pub fn delete_received_private_key_packages_from(
         &self,
         issuer_slot_hex: &str,
@@ -211,7 +211,10 @@ impl SqliteAppStorage {
             )
             .storage()?;
         tx.execute_cached(
-            "DELETE FROM private_key_package_requests WHERE issuer_slot_hex = ?1",
+            "DELETE FROM private_key_package_requests
+             WHERE issuer_slot_hex = ?1
+                OR (length(issuer_slot_hex) > length(?1)
+                    AND substr(issuer_slot_hex, 1, length(?1) + 1) = (?1 || ':'))",
             params![issuer_slot_hex],
         )
         .storage()?;
@@ -223,11 +226,23 @@ impl SqliteAppStorage {
         &self,
         issuer_slot_hex: &str,
     ) -> StorageResult<Option<PrivateKeyPackageNeed>> {
+        self.private_key_package_need_for_ciphersuite(
+            issuer_slot_hex,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+        )
+    }
+
+    pub fn private_key_package_need_for_ciphersuite(
+        &self,
+        issuer_slot_hex: &str,
+        ciphersuite: u16,
+    ) -> StorageResult<Option<PrivateKeyPackageNeed>> {
+        let key = need_storage_key(issuer_slot_hex, ciphersuite);
         self.lock()?
             .query_row_cached(
                 "SELECT issuer_slot_hex, need, requested_at FROM private_key_package_requests
                  WHERE issuer_slot_hex = ?1",
-                params![issuer_slot_hex],
+                params![key],
                 need_row,
             )
             .optional()
@@ -237,30 +252,103 @@ impl SqliteAppStorage {
     }
 
     pub fn put_private_key_package_need(&self, need: &PrivateKeyPackageNeed) -> StorageResult<()> {
+        self.put_private_key_package_need_for_ciphersuite(
+            &need.issuer_slot_hex,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            need.need,
+            need.requested_at,
+        )
+    }
+
+    pub fn put_private_key_package_need_for_ciphersuite(
+        &self,
+        issuer_slot_hex: &str,
+        ciphersuite: u16,
+        need: u32,
+        requested_at: Option<u64>,
+    ) -> StorageResult<()> {
+        let key = need_storage_key(issuer_slot_hex, ciphersuite);
         self.lock()?
             .execute_cached(
                 "INSERT OR REPLACE INTO private_key_package_requests
                      (issuer_slot_hex, need, requested_at)
                  VALUES (?1, ?2, ?3)",
-                params![
-                    need.issuer_slot_hex,
-                    need.need,
-                    need.requested_at.map(u64_to_i64).transpose()?
-                ],
+                params![key, need, requested_at.map(u64_to_i64).transpose()?],
             )
             .storage()?;
         Ok(())
     }
 
     pub fn delete_private_key_package_need(&self, issuer_slot_hex: &str) -> StorageResult<()> {
+        self.delete_private_key_package_need_for_ciphersuite(
+            issuer_slot_hex,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+        )
+    }
+
+    pub fn delete_private_key_package_need_for_ciphersuite(
+        &self,
+        issuer_slot_hex: &str,
+        ciphersuite: u16,
+    ) -> StorageResult<()> {
+        let key = need_storage_key(issuer_slot_hex, ciphersuite);
         self.lock()?
             .execute_cached(
                 "DELETE FROM private_key_package_requests WHERE issuer_slot_hex = ?1",
-                params![issuer_slot_hex],
+                params![key],
             )
             .storage()?;
         Ok(())
     }
+
+    /// List all ciphersuite-scoped needs stored for `issuer_slot_hex`.
+    pub fn list_private_key_package_needs_for_issuer(
+        &self,
+        issuer_slot_hex: &str,
+    ) -> StorageResult<Vec<(u16, PrivateKeyPackageNeed)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT issuer_slot_hex, need, requested_at FROM private_key_package_requests
+                 WHERE issuer_slot_hex = ?1
+                    OR (length(issuer_slot_hex) > length(?1)
+                        AND substr(issuer_slot_hex, 1, length(?1) + 1) = (?1 || ':'))
+                 ORDER BY issuer_slot_hex",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map(params![issuer_slot_hex], need_row)
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.into_iter()
+            .map(|row| {
+                let (_, ciphersuite) = parse_need_storage_key(&row.0);
+                Ok((ciphersuite, need_record(row)?))
+            })
+            .collect()
+    }
+}
+
+fn need_storage_key(issuer_slot_hex: &str, ciphersuite: u16) -> String {
+    if ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        issuer_slot_hex.to_owned()
+    } else {
+        format!("{issuer_slot_hex}:{ciphersuite:04x}")
+    }
+}
+
+fn parse_need_storage_key(key: &str) -> (&str, u16) {
+    if let Some((issuer, suffix)) = key.rsplit_once(':')
+        && suffix.len() == 4
+        && suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && let Ok(ciphersuite) = u16::from_str_radix(suffix, 16)
+    {
+        return (issuer, ciphersuite);
+    }
+    (key, cgka_traits::DEFAULT_CIPHERSUITE_ID)
 }
 
 fn received_from(
@@ -319,11 +407,10 @@ fn need_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NeedRow> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
 }
 
-fn need_record(
-    (issuer_slot_hex, need, requested_at): NeedRow,
-) -> StorageResult<PrivateKeyPackageNeed> {
+fn need_record((stored_key, need, requested_at): NeedRow) -> StorageResult<PrivateKeyPackageNeed> {
+    let (issuer_slot_hex, _) = parse_need_storage_key(&stored_key);
     Ok(PrivateKeyPackageNeed {
-        issuer_slot_hex,
+        issuer_slot_hex: issuer_slot_hex.to_owned(),
         need,
         requested_at: requested_at.map(i64_to_u64).transpose()?,
     })
@@ -636,6 +723,107 @@ mod tests {
         assert_eq!(
             store.received_private_key_packages().unwrap(),
             vec![candidate]
+        );
+    }
+
+    #[test]
+    fn ciphersuite_scoped_needs_are_isolated_survive_reopen_and_clear_on_sibling_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("needs.sqlite");
+        let key = SqlCipherKey::raw([9; 32]);
+        {
+            let store = SqliteAccountStorage::open_encrypted(&path, &key)
+                .unwrap()
+                .app_storage();
+            store
+                .put_private_key_package_need_for_ciphersuite("aa", 0x0001, 10, Some(100))
+                .unwrap();
+            store
+                .put_private_key_package_need_for_ciphersuite("aa", 0x0020, 25, None)
+                .unwrap();
+            store
+                .put_private_key_package_need_for_ciphersuite("aa2", 0x0020, 5, Some(50))
+                .unwrap();
+            assert!(store.device_group_work_owed().unwrap());
+            assert_eq!(
+                store.private_key_package_earliest_request().unwrap(),
+                Some(50)
+            );
+        }
+        let store = SqliteAccountStorage::open_encrypted(&path, &key)
+            .unwrap()
+            .app_storage();
+        assert_eq!(
+            store.private_key_package_need("aa").unwrap(),
+            Some(PrivateKeyPackageNeed {
+                issuer_slot_hex: "aa".into(),
+                need: 10,
+                requested_at: Some(100),
+            })
+        );
+        assert_eq!(
+            store
+                .private_key_package_need_for_ciphersuite("aa", 0x0020)
+                .unwrap(),
+            Some(PrivateKeyPackageNeed {
+                issuer_slot_hex: "aa".into(),
+                need: 25,
+                requested_at: None,
+            })
+        );
+        assert_eq!(
+            store
+                .list_private_key_package_needs_for_issuer("aa")
+                .unwrap(),
+            vec![
+                (
+                    0x0001,
+                    PrivateKeyPackageNeed {
+                        issuer_slot_hex: "aa".into(),
+                        need: 10,
+                        requested_at: Some(100),
+                    }
+                ),
+                (
+                    0x0020,
+                    PrivateKeyPackageNeed {
+                        issuer_slot_hex: "aa".into(),
+                        need: 25,
+                        requested_at: None,
+                    }
+                ),
+            ]
+        );
+        // Deleting only 0x0001 leaves 0x0020 intact.
+        store
+            .delete_private_key_package_need_for_ciphersuite("aa", 0x0001)
+            .unwrap();
+        assert_eq!(store.private_key_package_need("aa").unwrap(), None);
+        assert!(
+            store
+                .private_key_package_need_for_ciphersuite("aa", 0x0020)
+                .unwrap()
+                .is_some()
+        );
+        // Discarding sibling "aa" removes all suites for "aa" without touching "aa2".
+        store
+            .delete_received_private_key_packages_from("aa")
+            .unwrap();
+        assert!(
+            store
+                .list_private_key_package_needs_for_issuer("aa")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .private_key_package_need_for_ciphersuite("aa2", 0x0020)
+                .unwrap(),
+            Some(PrivateKeyPackageNeed {
+                issuer_slot_hex: "aa2".into(),
+                need: 5,
+                requested_at: Some(50),
+            })
         );
     }
 }

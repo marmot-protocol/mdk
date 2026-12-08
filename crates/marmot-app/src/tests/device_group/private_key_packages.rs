@@ -84,6 +84,7 @@ async fn siblings_hand_each_other_private_key_packages() {
         from: laptop_slot,
         to: phone_slot,
         want: 5,
+        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
     };
     devices
         .laptop
@@ -195,6 +196,7 @@ async fn a_device_takes_only_its_siblings_own_key_packages() {
         from: [0x77; 32],
         to: phone_slot,
         want: 5,
+        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
     };
     devices
         .laptop
@@ -300,7 +302,11 @@ async fn a_sibling_takes_asks_for_more_and_discards_private_key_packages() {
     // A burst of 30: the phone answers with 30, in two hand-offs.
     devices
         .laptop
-        .want_private_key_packages(&phone_slot, 30)
+        .want_private_key_packages_for_ciphersuite(
+            &phone_slot,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            30,
+        )
         .unwrap();
     devices.laptop.run_due_maintenance().await.unwrap();
     deliver_all(&mut devices.phone, &devices.relay).await;
@@ -394,7 +400,11 @@ async fn a_request_at_the_cap_hands_over_again_what_was_lost() {
     let ask_for_a_burst = |devices: &mut Devices| {
         devices
             .laptop
-            .want_private_key_packages(&phone_slot, 100)
+            .want_private_key_packages_for_ciphersuite(
+                &phone_slot,
+                cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                100,
+            )
             .unwrap();
     };
 
@@ -435,7 +445,11 @@ async fn a_request_or_hand_off_that_reached_no_one_is_sent_again() {
     };
     devices
         .laptop
-        .want_private_key_packages(&phone_slot, 30)
+        .want_private_key_packages_for_ciphersuite(
+            &phone_slot,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            30,
+        )
         .unwrap();
 
     devices.relay.reject_next_publish();
@@ -3495,4 +3509,599 @@ async fn a_pre_welcome_decline_survives_a_failed_join_projection_checkpoint() {
     );
     devices.phone.run_due_maintenance().await.unwrap();
     assert!(account.leave_request(&chat).unwrap().is_some());
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+async fn pq_tagging_devices() -> (Devices, GroupId) {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let home = AccountHome::open(dirs[0].path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    AccountHome::open(dirs[1].path())
+        .import_account("alice", &secret)
+        .unwrap();
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let cfg = MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_device_groups(true)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
+    let phone_app =
+        MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", cfg.clone())
+            .with_test_relay_client(relay.clone());
+    let laptop_app = MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
+        .with_test_relay_client(relay.clone());
+    for app in [&phone_app, &laptop_app] {
+        remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+    }
+
+    let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
+    let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
+    boxed(|| published_key_package(&mut phone, &relay)).await;
+    boxed(|| published_key_package(&mut laptop, &relay)).await;
+
+    let d_primary = slot(&laptop);
+    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+    let pq_kp = laptop
+        .runtime
+        .session_mut()
+        .fresh_key_package_for_ciphersuite(PQ_SUITE)
+        .unwrap();
+    let (_pq_kp, pq_event_id, pq_kp_ref) = sign_and_publish_key_package_event(
+        &laptop_app,
+        "alice",
+        &relay,
+        pq_kp,
+        d_s,
+        unix_now_seconds(),
+    );
+    let link = ConfirmedDeviceLink {
+        key_package_event_id_hex: hex::encode(pq_event_id),
+        key_package_ref_hex: hex::encode(pq_kp_ref),
+        device_group_id: GroupId::new(vec![0x5c; 16]),
+        welcome_sender_key: phone
+            .runtime
+            .own_signature_key_for_ciphersuite(PQ_SUITE)
+            .unwrap(),
+    };
+    laptop
+        .dev_record_confirmed_device_link(link.clone())
+        .unwrap();
+    let group = boxed(|| phone.dev_create_device_group(link.clone()))
+        .await
+        .unwrap();
+    let mut cursor = 0;
+    boxed(|| deliver_new(&mut laptop, &relay, &mut cursor)).await;
+    boxed(|| laptop.sync()).await.unwrap();
+    for client in [&mut phone, &mut laptop] {
+        boxed(|| client.drive_small_state()).await;
+    }
+    let start = relay.published_events.lock().unwrap().len();
+    let (mut phone_cursor, mut laptop_cursor) = (start, start);
+    boxed(|| laptop.run_due_maintenance()).await.unwrap();
+    boxed(|| deliver_new(&mut phone, &relay, &mut phone_cursor)).await;
+    boxed(|| phone.sync()).await.unwrap();
+    boxed(|| phone.run_due_maintenance()).await.unwrap();
+    boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
+    boxed(|| laptop.sync()).await.unwrap();
+    let mut devices = Devices {
+        _dirs: dirs,
+        relay,
+        phone_app,
+        laptop_app,
+        phone,
+        laptop,
+        link,
+    };
+    for _ in 0..4 {
+        let before = devices.relay.published_events.lock().unwrap().len();
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        deliver_all(&mut devices.phone, &devices.relay).await;
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        deliver_all(&mut devices.laptop, &devices.relay).await;
+        if devices.relay.published_events.lock().unwrap().len() == before {
+            break;
+        }
+    }
+
+    (devices, group)
+}
+
+/// Dual-suite (`[0x0001, 0x0020]`) siblings issue and request `0x0001` (`kind 459` v1)
+/// and `0x0020` (`kind 459` v2) private KeyPackages independently, enforce the `28,672`-byte
+/// single-ciphersuite `kind 460` batching cap across multiple hand-offs for `0x0020`, and
+/// scope chat Add admission by the chat's ciphersuite (never falling back across suites or to
+/// public KeyPackages).
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_chat_add() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+        Box::pin(async {
+            let (mut devices, _group) = pq_tagging_devices().await;
+            let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
+
+            // Initial upkeep exchanged both 0x0001 and 0x0020 stock between dual-suite leaves.
+            assert!(
+                received_from(&devices.phone, &laptop_slot).iter().any(|r| {
+                    marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                        == Some(PQ_SUITE)
+                }),
+                "phone must hold 0x0020 private KeyPackages from dual-suite laptop"
+            );
+            assert!(
+                received_from(&devices.phone, &laptop_slot).iter().any(|r| {
+                    marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                        == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                }),
+                "phone must hold 0x0001 private KeyPackages from dual-suite laptop"
+            );
+
+            // Drop laptop's received stock from phone and burst-request 20 `0x0020` packages.
+            // Laptop keeps its `0x0001` stock need independent from its `0x0020` request.
+            devices_storage(&devices.laptop)
+                .delete_received_private_key_packages_from(&hex::encode(phone_slot))
+                .unwrap();
+            let before_req = devices.relay.published_events.lock().unwrap().len();
+            devices
+                .laptop
+                .want_private_key_packages_for_ciphersuite(&phone_slot, PQ_SUITE, 20)
+                .unwrap();
+            devices.laptop.run_due_maintenance().await.unwrap();
+            assert_eq!(
+                group_messages_since(&devices.relay, before_req),
+                2,
+                "laptop emits one 0x0001 v1 and one 0x0020 v2 kind 459 request"
+            );
+
+            // Phone answers with 10 `0x0001` + 20 `0x0020` KeyPackages.
+            deliver_all(&mut devices.phone, &devices.relay).await;
+            let all_unqueued: Vec<_> = issued(&devices.phone)
+                .into_iter()
+                .filter(|r| r.recipient_slot == laptop_slot && !r.hand_off_queued)
+                .collect();
+            let classical_unqueued: Vec<_> = all_unqueued
+                .iter()
+                .filter(|r| {
+                    marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                        == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                })
+                .cloned()
+                .collect();
+            let pq_counted: Vec<_> = issued(&devices.phone)
+                .into_iter()
+                .filter(|r| {
+                    r.recipient_slot == laptop_slot
+                        && r.counted
+                        && marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                            == Some(PQ_SUITE)
+                })
+                .collect();
+            assert_eq!(pq_counted.len(), 20);
+
+            let batches_0001 =
+                marmot_session::partition_hand_off_batches(&classical_unqueued, |r| {
+                    r.key_package.len()
+                });
+            let batches =
+                marmot_session::partition_hand_off_batches(&pq_counted, |r| r.key_package.len());
+            assert!(batches.len() > 1, "20 real 0x0020 KPs must span >1 batch");
+            for batch in &batches {
+                assert!((1..=MAX_HAND_OFF_KEY_PACKAGES).contains(&batch.len()));
+                let hand_off = PrivateKeyPackageHandOff {
+                    from: phone_slot,
+                    to: laptop_slot,
+                    key_packages: batch
+                        .iter()
+                        .map(|r| KeyPackage::new(r.key_package.clone()))
+                        .collect(),
+                };
+                let raw = hand_off.encode().unwrap();
+                assert!(raw.len() <= marmot_session::MAX_HAND_OFF_RAW_BYTES);
+            }
+
+            // Phone emits `batches_0001.len()` + `batches.len()` hand-offs (`<= 28 KiB`).
+            let before_handoff = devices.relay.published_events.lock().unwrap().len();
+            devices.phone.run_due_maintenance().await.unwrap();
+            let emitted = group_messages_since(&devices.relay, before_handoff);
+            assert_eq!(
+                emitted,
+                batches_0001.len() + batches.len(),
+                "classical_unqueued={} batches_0001={} pq_unqueued={} batches_pq={} kinds={:?}",
+                classical_unqueued.len(),
+                batches_0001.len(),
+                pq_counted.len(),
+                batches.len(),
+                published_kinds(&devices.relay, before_handoff),
+            );
+
+            deliver_all(&mut devices.laptop, &devices.relay).await;
+            let laptop_pq_count = received_from(&devices.laptop, &phone_slot)
+                .iter()
+                .filter(|r| {
+                    marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                        == Some(PQ_SUITE)
+                })
+                .count();
+            assert_eq!(laptop_pq_count, 20);
+
+            // Verify canonical v1 (`0x0001`) vs v2 (`0x0020`) `kind 459` wire encoding.
+            let v1 = PrivateKeyPackageRequest {
+                from: laptop_slot,
+                to: phone_slot,
+                want: 10,
+                ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            };
+            assert!(!v1.encode().contains(r#""ciphersuite""#));
+            let v2 = PrivateKeyPackageRequest {
+                from: laptop_slot,
+                to: phone_slot,
+                want: 15,
+                ciphersuite: PQ_SUITE,
+            };
+            assert!(v2.encode().contains(r#""v":2"#));
+            assert!(v2.encode().contains(r#""ciphersuite":"0x0020""#));
+            assert_eq!(PrivateKeyPackageRequest::decode(&v2.encode()).unwrap(), v2);
+
+            // Create a `0x0020` chat on Laptop and verify `next_private_key_package_for_chat`
+            // admits ONLY `0x0020` stock that Phone just handed over (never falling back to
+            // `0x0001` stock or public KeyPackages), adds Phone, and Phone joins `pq_chat`.
+            let pq_chat = GroupId::new(vec![0x7a; 16]);
+            let routing = cgka_traits::app_components::encode_nostr_routing_v1(
+                &cgka_traits::app_components::NostrRoutingV1::new(
+                    [0x7b; 32],
+                    vec!["wss://relay.example".to_owned()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            devices
+                .laptop
+                .runtime
+                .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                    cgka_traits::engine::CreateGroupRequest {
+                        name: "pq-chat".into(),
+                        description: String::new(),
+                        members: Vec::new(),
+                        required_features: Vec::new(),
+                        app_components: vec![cgka_traits::app_components::AppComponentData {
+                            component_id: cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+                            data: routing,
+                        }],
+                        initial_admins: Vec::new(),
+                    },
+                    pq_chat.clone(),
+                    PQ_SUITE,
+                    None,
+                    cgka_traits::Timestamp(u64::MAX),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            devices.laptop.add_group(&pq_chat).unwrap();
+            let mut selection = Default::default();
+            let chosen_pq = devices
+                .laptop
+                .next_private_key_package_for_chat(&pq_chat, &phone_slot, &mut selection)
+                .unwrap()
+                .expect("0x0020 chat admits 0x0020 private KeyPackage from phone");
+            assert_eq!(
+                marmot_session::private_key_package_ciphersuite_id(&chosen_pq.key_package),
+                Some(PQ_SUITE)
+            );
+            let classical_kp = received_from(&devices.laptop, &phone_slot)
+                .into_iter()
+                .find(|r| {
+                    marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                        == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                })
+                .unwrap();
+            assert_eq!(
+                devices
+                    .laptop
+                    .runtime
+                    .sibling_add_refusal(
+                        &pq_chat,
+                        &SiblingKeyPackage {
+                            slot: phone_slot,
+                            key_package: AppClient::received_private_key_package(&classical_kp),
+                        },
+                    )
+                    .unwrap(),
+                Some(cgka_traits::error::SiblingAddRefusal::KeyPackage)
+            );
+            devices
+                .laptop
+                .add_sibling_to_chat(&pq_chat, &phone_slot, chosen_pq)
+                .await
+                .unwrap();
+            assert!(
+                devices
+                    .laptop
+                    .runtime
+                    .owed_sibling_welcomes(cgka_traits::Timestamp(crate::unix_now_seconds()))
+                    .unwrap()
+                    .is_empty()
+            );
+            deliver_all(&mut devices.phone, &devices.relay).await;
+            devices.phone.run_due_maintenance().await.unwrap();
+            assert_eq!(
+                devices
+                    .phone
+                    .runtime
+                    .group_ciphersuite_id(&pq_chat)
+                    .unwrap(),
+                PQ_SUITE
+            );
+
+            // Consume all remaining 0x0020 stock on laptop while keeping 0x0001 stock intact, and
+            // verify another 0x0020 chat returns `None` rather than falling back to 0x0001 or
+            // public KeyPackages, while a 0x0001 chat still admits 0x0001 stock.
+            let pq_refs: Vec<_> = received_from(&devices.laptop, &phone_slot)
+                .into_iter()
+                .filter(|r| {
+                    marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                        == Some(PQ_SUITE)
+                })
+                .collect();
+            for r in pq_refs {
+                assert!(
+                    devices_storage(&devices.laptop)
+                        .take_received_private_key_package_exact(&r, crate::unix_now_seconds())
+                        .unwrap()
+                );
+            }
+            devices.laptop.received_private_key_package_generation = devices
+                .laptop
+                .received_private_key_package_generation
+                .wrapping_add(1);
+            assert!(
+                received_from(&devices.laptop, &phone_slot).iter().any(|r| {
+                    marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                        == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                }),
+                "0x0001 stock must stay available"
+            );
+            let pq_chat_2 = GroupId::new(vec![0x7c; 16]);
+            let routing_2 = cgka_traits::app_components::encode_nostr_routing_v1(
+                &cgka_traits::app_components::NostrRoutingV1::new(
+                    [0x7d; 32],
+                    vec!["wss://relay.example".to_owned()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            devices
+                .laptop
+                .runtime
+                .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                    cgka_traits::engine::CreateGroupRequest {
+                        name: "pq-chat-2".into(),
+                        description: String::new(),
+                        members: Vec::new(),
+                        required_features: Vec::new(),
+                        app_components: vec![cgka_traits::app_components::AppComponentData {
+                            component_id: cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+                            data: routing_2,
+                        }],
+                        initial_admins: Vec::new(),
+                    },
+                    pq_chat_2.clone(),
+                    PQ_SUITE,
+                    None,
+                    cgka_traits::Timestamp(u64::MAX),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            devices.laptop.add_group(&pq_chat_2).unwrap();
+            assert!(
+                devices
+                    .laptop
+                    .next_private_key_package_for_chat(&pq_chat_2, &phone_slot, &mut selection)
+                    .unwrap()
+                    .is_none(),
+                "0x0020 chat must never fall back to 0x0001 stock or public KeyPackages"
+            );
+            let classical_chat = GroupId::new(vec![0x7e; 16]);
+            let classical_routing = cgka_traits::app_components::encode_nostr_routing_v1(
+                &cgka_traits::app_components::NostrRoutingV1::new(
+                    [0x7f; 32],
+                    vec!["wss://relay.example".to_owned()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            devices
+                .laptop
+                .runtime
+                .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                    cgka_traits::engine::CreateGroupRequest {
+                        name: "classical-check".into(),
+                        description: String::new(),
+                        members: Vec::new(),
+                        required_features: Vec::new(),
+                        app_components: vec![cgka_traits::app_components::AppComponentData {
+                            component_id: cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+                            data: classical_routing,
+                        }],
+                        initial_admins: Vec::new(),
+                    },
+                    classical_chat.clone(),
+                    cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                    None,
+                    cgka_traits::Timestamp(u64::MAX),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            devices.laptop.add_group(&classical_chat).unwrap();
+            let chosen_classical = devices
+                .laptop
+                .next_private_key_package_for_chat(&classical_chat, &phone_slot, &mut selection)
+                .unwrap()
+                .expect("0x0001 chat still admits 0x0001 stock");
+            assert_eq!(
+                marmot_session::private_key_package_ciphersuite_id(&chosen_classical.key_package),
+                Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            );
+        })
+    }
+    scenario().await;
+}
+
+/// Classical-only (`[0x0001]`) siblings refuse/ignore `kind 459` v2 requests for unsupported
+/// suites (`0x0020`) without answering, and atomically drop `kind 460` hand-offs carrying any
+/// unsupported `0x0020` KeyPackage (even alongside valid `0x0001` packages).
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_off() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+        Box::pin(async {
+            let dirs: [tempfile::TempDir; 2] =
+                std::array::from_fn(|_| tempfile::tempdir().unwrap());
+            let home = AccountHome::open(dirs[0].path());
+            let alice_id = home.create_account("alice").unwrap().account_id_hex;
+            let secret = home
+                .load_signing_keys("alice")
+                .unwrap()
+                .secret_key()
+                .to_secret_hex();
+            AccountHome::open(dirs[1].path())
+                .import_account("alice", &secret)
+                .unwrap();
+
+            let relay = Arc::new(ScriptedPushRelayClient::default());
+            let phone_app = MarmotApp::with_relay_and_config(
+                dirs[0].path(),
+                "wss://relay.example",
+                MarmotAppConfig::white_noise()
+                    .with_dev_settlement_quiescence_ms(0)
+                    .with_dev_scheduled_convergence_delay_ms(0)
+                    .with_device_groups(true)
+                    .with_allow_loopback_blob_endpoints(true)
+                    .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+            )
+            .with_test_relay_client(relay.clone());
+            let laptop_app = MarmotApp::with_relay_and_config(
+                dirs[1].path(),
+                "wss://relay.example",
+                MarmotAppConfig::white_noise()
+                    .with_dev_settlement_quiescence_ms(0)
+                    .with_dev_scheduled_convergence_delay_ms(0)
+                    .with_device_groups(true)
+                    .with_allow_loopback_blob_endpoints(true),
+            )
+            .with_test_relay_client(relay.clone());
+            for app in [&phone_app, &laptop_app] {
+                remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+            }
+
+            let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
+            let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
+            boxed(|| published_key_package(&mut phone, &relay)).await;
+            let kp = boxed(|| published_key_package(&mut laptop, &relay)).await;
+            let link = ConfirmedDeviceLink {
+                key_package_event_id_hex: hex::encode(
+                    kp.source.as_ref().unwrap().event_id.as_slice(),
+                ),
+                key_package_ref_hex: marmot_session::key_package_metadata(&kp)
+                    .unwrap()
+                    .key_package_ref_hex,
+                device_group_id: GroupId::new(vec![0x5d; 16]),
+                welcome_sender_key: phone.runtime.own_signature_key(),
+            };
+            laptop
+                .dev_record_confirmed_device_link(link.clone())
+                .unwrap();
+            let group = boxed(|| phone.dev_create_device_group(link.clone()))
+                .await
+                .unwrap();
+            let mut cursor = 0;
+            boxed(|| deliver_new(&mut laptop, &relay, &mut cursor)).await;
+            boxed(|| laptop.sync()).await.unwrap();
+            for client in [&mut phone, &mut laptop] {
+                boxed(|| client.drive_small_state()).await;
+            }
+            let start = relay.published_events.lock().unwrap().len();
+            let (mut phone_cursor, mut laptop_cursor) = (start, start);
+            boxed(|| laptop.run_due_maintenance()).await.unwrap();
+            boxed(|| deliver_new(&mut phone, &relay, &mut phone_cursor)).await;
+            boxed(|| phone.sync()).await.unwrap();
+            boxed(|| phone.run_due_maintenance()).await.unwrap();
+            boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
+            boxed(|| laptop.sync()).await.unwrap();
+
+            let (phone_slot, laptop_slot) = (slot(&phone), slot(&laptop));
+
+            // Dual-suite phone must NOT issue 0x0020 stock to classical-only laptop.
+            assert!(issued(&phone).iter().all(|r| {
+                marmot_session::private_key_package_ciphersuite_id(&r.key_package)
+                    == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            }));
+
+            // Phone sends a `kind 459` v2 request for `0x0020` to classical-only laptop:
+            // laptop drops it without issuing anything.
+            let issued_before = issued(&laptop).len();
+            let v2_pq_req = PrivateKeyPackageRequest {
+                from: phone_slot,
+                to: laptop_slot,
+                want: 5,
+                ciphersuite: PQ_SUITE,
+            };
+            phone
+                .send_device_group_message(
+                    &group,
+                    KIND_PRIVATE_KEY_PACKAGE_REQUEST,
+                    v2_pq_req.encode(),
+                )
+                .await
+                .unwrap();
+            deliver_all(&mut laptop, &relay).await;
+            assert_eq!(issued(&laptop).len(), issued_before);
+
+            // Phone sends a mixed `[0x0001, 0x0020]` `kind 460` hand-off to classical-only
+            // laptop: laptop atomically drops the whole hand-off and stores neither package.
+            let received_before = received_from(&laptop, &phone_slot).len();
+            let classical_kp = phone
+                .runtime
+                .session_mut()
+                .fresh_key_package_for_ciphersuite(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                .unwrap();
+            let pq_kp = phone
+                .runtime
+                .session_mut()
+                .fresh_key_package_for_ciphersuite(PQ_SUITE)
+                .unwrap();
+            let mixed = PrivateKeyPackageHandOff {
+                from: phone_slot,
+                to: laptop_slot,
+                key_packages: vec![classical_kp, pq_kp],
+            };
+            phone
+                .send_device_group_message(
+                    &group,
+                    KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
+                    base64::engine::general_purpose::STANDARD.encode(mixed.encode().unwrap()),
+                )
+                .await
+                .unwrap();
+            deliver_all(&mut laptop, &relay).await;
+            assert_eq!(received_from(&laptop, &phone_slot).len(), received_before);
+        })
+    }
+    scenario().await;
 }

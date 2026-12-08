@@ -183,12 +183,11 @@ impl AppClient {
             }
             let mut owed = Vec::new();
             let mut expected = Vec::new();
-            let mut stock_wanted = 0u32;
+            let mut stock_wanted = std::collections::BTreeMap::<u16, u32>::new();
             let mut complete = scan_complete;
             for chat in &chats {
                 match self.link_chat_membership(&exchange.roster, &device, chat) {
                     Ok(LinkMembership::Missing) => {
-                        stock_wanted = stock_wanted.saturating_add(1);
                         match self.chat_stock_support(
                             chat,
                             &exchange,
@@ -198,6 +197,15 @@ impl AppClient {
                         ) {
                             Ok(ChatStockSupport::Unsupported) => {}
                             Ok(_) => {
+                                match self.runtime.group_ciphersuite_id(chat) {
+                                    Ok(ciphersuite) => {
+                                        let count = stock_wanted.entry(ciphersuite).or_default();
+                                        *count = count.saturating_add(1);
+                                    }
+                                    Err(error) => {
+                                        first_error.get_or_insert(error.into());
+                                    }
+                                }
                                 owed.push(chat.clone());
                                 expected.push(chat);
                             }
@@ -216,10 +224,12 @@ impl AppClient {
                 }
             }
             let mut remaining = owed.len();
-            if stock_wanted > 0
-                && let Err(error) = self.want_private_key_packages(&device.slot, stock_wanted)
-            {
-                first_error.get_or_insert(error);
+            for (ciphersuite, count) in stock_wanted {
+                if let Err(error) =
+                    self.want_private_key_packages_for_ciphersuite(&device.slot, ciphersuite, count)
+                {
+                    first_error.get_or_insert(error);
+                }
             }
             for chat in owed {
                 if *budget == 0 {
@@ -370,15 +380,18 @@ impl AppClient {
                             "new chat omits a sibling whose private stock could not be taken"
                         );
                     }
-                    self.want_founding_private_key_package(&sibling.slot);
+                    let ciphersuite =
+                        marmot_session::private_key_package_ciphersuite_id(&candidate.key_package)
+                            .unwrap_or(cgka_traits::DEFAULT_CIPHERSUITE_ID);
+                    self.want_founding_private_key_package(&sibling.slot, ciphersuite);
                 }
             }
         }
         taken_siblings
     }
 
-    fn want_founding_private_key_package(&mut self, slot: &DeviceSlotId) {
-        if let Err(error) = self.want_private_key_packages(slot, 1) {
+    fn want_founding_private_key_package(&mut self, slot: &DeviceSlotId, ciphersuite: u16) {
+        if let Err(error) = self.want_private_key_packages_for_ciphersuite(slot, ciphersuite, 1) {
             tracing::warn!(
                 target: "marmot_app::client::linked_device_chats",
                 method = "founding_sibling_key_packages",
@@ -422,6 +435,7 @@ impl AppClient {
             .runtime
             .create_key_package_requirements(request)
             .map_err(marmot_session::SessionError::from)?;
+        let target_ciphersuite = u16::from(requirements.ciphersuite());
         // This is advisory selection only. The engine fixes its requirements
         // before adding these siblings and checks them again. Default
         // components negotiate only when all ordinary founders support them;
@@ -467,8 +481,18 @@ impl AppClient {
             }
             if let Some(candidate) = compatible {
                 selected.push(candidate);
-            } else {
-                self.want_founding_private_key_package(&slot);
+            } else if target_ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID
+                || self
+                    .runtime
+                    .sibling_leaf_advertises_ciphersuite_id(
+                        &exchange.group_id,
+                        &exchange.roster,
+                        &slot,
+                        target_ciphersuite,
+                    )
+                    .unwrap_or(false)
+            {
+                self.want_founding_private_key_package(&slot, target_ciphersuite);
             }
         }
         Ok(selected)

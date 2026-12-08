@@ -37,10 +37,48 @@ pub(crate) const KIND_HISTORY_DELIVERY: u64 = 473;
 /// The longest content a delivery carries, in bytes: the device-group
 /// message budget small state uses.
 pub(crate) const MAX_HISTORY_DELIVERY_CONTENT_BYTES: usize = 32_768;
-/// The most plaintext a bundle sent inline holds. Its ciphertext in base64,
-/// beside a 256-byte chat id, both slots and the sealed key, stays within
-/// [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`].
+/// The most plaintext a classical `0x0001` (X25519 history key) bundle sent
+/// inline holds. Its ciphertext in base64, beside a 256-byte chat id, both
+/// slots and the sealed key, stays within [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`].
 pub(crate) const INLINE_BUNDLE_MAX_PLAINTEXT: usize = 23_552;
+/// The most plaintext an `MLKEM768-X25519` (`0x647a`, ciphersuite `0x0020` /
+/// `0x0021`) bundle sent inline holds (22 KiB, `marmot#545`). Its 1,204-byte
+/// `sealed` ciphertext (1,608 base64 chars), beside a 256-byte chat id and
+/// both slots, fits within [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`].
+pub(crate) const INLINE_BUNDLE_MAX_PLAINTEXT_MLKEM768_X25519: usize = 22_528;
+
+/// Standard padded base64 character length for `raw_len` bytes.
+pub(crate) const fn base64_encoded_len(raw_len: usize) -> usize {
+    raw_len.div_ceil(3) * 4
+}
+
+/// Initial inline bundle plaintext ceiling for the active device-group
+/// ciphersuite. Dynamic checks against [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`]
+/// refine this against the actual `sealed` output length before publishing.
+pub(crate) const fn inline_bundle_max_plaintext_for_ciphersuite(ciphersuite: u16) -> usize {
+    match ciphersuite {
+        0x0020 | 0x0021 => INLINE_BUNDLE_MAX_PLAINTEXT_MLKEM768_X25519,
+        _ => INLINE_BUNDLE_MAX_PLAINTEXT,
+    }
+}
+
+/// Largest inline bundle plaintext (assuming ChaCha20-Poly1305 16-byte tag)
+/// whose canonical `kind 473` JSON with `sealed_len` and `chat_len` fits in
+/// [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`].
+pub(crate) const fn inline_bundle_max_plaintext_for_sealed_len(
+    sealed_len: usize,
+    chat_len: usize,
+) -> usize {
+    // `{"v":1,"from":"<64>","to":"<64>","chat":"","sealed":"","bundle":""}`
+    const INLINE_JSON_OVERHEAD_BYTES: usize = 187;
+    const BUNDLE_AEAD_TAG_BYTES: usize = 16;
+    let header_len = INLINE_JSON_OVERHEAD_BYTES
+        .saturating_add(chat_len.saturating_mul(2))
+        .saturating_add(base64_encoded_len(sealed_len));
+    let remaining_b64 = MAX_HISTORY_DELIVERY_CONTENT_BYTES.saturating_sub(header_len);
+    let max_ciphertext_len = (remaining_b64 / 4).saturating_mul(3);
+    max_ciphertext_len.saturating_sub(BUNDLE_AEAD_TAG_BYTES)
+}
 /// The most inline bundles one chat's history is sent in. A longer history
 /// goes through Blossom, so one link never floods the device group.
 pub(crate) const MAX_INLINE_BUNDLES: usize = 8;
@@ -355,6 +393,45 @@ mod tests {
         let mut overlong = largest.encode();
         overlong.push_str(&" ".repeat(MAX_HISTORY_DELIVERY_CONTENT_BYTES));
         assert!(HistoryDelivery::decode(&overlong).is_err());
+    }
+
+    #[test]
+    fn pq_mlkem768_22_kib_inline_bundle_with_1204_byte_sealed_fits_budget() {
+        let pq_ceiling = inline_bundle_max_plaintext_for_ciphersuite(0x0020);
+        assert_eq!(pq_ceiling, 22_528);
+        assert_eq!(
+            inline_bundle_max_plaintext_for_ciphersuite(0x0001),
+            INLINE_BUNDLE_MAX_PLAINTEXT
+        );
+
+        let pq_delivery = HistoryDelivery {
+            from: [1; 32],
+            to: [2; 32],
+            chat: vec![0xaa; MAX_CHAT_ID_BYTES],
+            sealed: vec![7; 1_204],
+            bundle: DeliveredBundle::Inline(vec![8; pq_ceiling + 16]),
+        };
+        let encoded = pq_delivery.encode();
+        assert!(encoded.len() <= MAX_HISTORY_DELIVERY_CONTENT_BYTES);
+        assert_eq!(HistoryDelivery::decode(&encoded).unwrap(), pq_delivery);
+        assert!(inline_bundle_max_plaintext_for_sealed_len(1_204, MAX_CHAT_ID_BYTES) >= pq_ceiling);
+
+        // Oversized KEM sealed length dynamically shrinks below 22 KiB and reaches 0
+        // when sealed alone saturates the 32 KiB envelope.
+        let large_kem_max = inline_bundle_max_plaintext_for_sealed_len(10_000, MAX_CHAT_ID_BYTES);
+        assert!(large_kem_max < pq_ceiling);
+        let probe = HistoryDelivery {
+            from: [1; 32],
+            to: [2; 32],
+            chat: vec![0xaa; MAX_CHAT_ID_BYTES],
+            sealed: vec![7; 10_000],
+            bundle: DeliveredBundle::Inline(vec![8; large_kem_max + 16]),
+        };
+        assert!(probe.encode().len() <= MAX_HISTORY_DELIVERY_CONTENT_BYTES);
+        assert_eq!(
+            inline_bundle_max_plaintext_for_sealed_len(25_000, MAX_CHAT_ID_BYTES),
+            0
+        );
     }
 
     #[test]

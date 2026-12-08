@@ -310,7 +310,9 @@ impl<S: StorageProvider> Engine<S> {
             .devices
             .get(slot)
             .and_then(|entry| entry.tag_signature_key.as_deref());
+        let named_scheme = self.device_tag_group_signature_scheme(group_id);
         self.with_mls_group(group_id, |group| {
+            let scheme = Self::tag_signature_scheme_for_group(group, named_scheme);
             let own_leaf = group.own_leaf_index();
             let mut suites = BTreeSet::new();
             for member in group.members() {
@@ -325,7 +327,10 @@ impl<S: StorageProvider> Engine<S> {
                 let Some(leaf) = group.public_group().leaf(member.index) else {
                     continue;
                 };
-                let claim = crate::device_tag::device_tag_claim(leaf, roster);
+                let claim = scheme.map_or(
+                    cgka_traits::app_components::DeviceTagClaim::Unclaimed,
+                    |scheme| crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme),
+                );
                 let matches_slot = claim
                     == cgka_traits::app_components::DeviceTagClaim::Device(*slot)
                     || (claim == cgka_traits::app_components::DeviceTagClaim::Unclaimed

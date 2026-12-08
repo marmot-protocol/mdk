@@ -1319,6 +1319,7 @@ fn a_hand_off_round_trips_and_takes_no_untagged_key_package() {
         from: SLOT,
         to: OTHER_SLOT,
         want: 10,
+        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
     };
     assert_eq!(
         PrivateKeyPackageRequest::decode(&request.encode()).unwrap(),

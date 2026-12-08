@@ -927,16 +927,34 @@ impl AppClient {
                 first_error.get_or_insert(error);
             }
         }
-        let mut needed = HashMap::<DeviceSlotId, u32>::new();
-        for (_, slot) in &self.sibling_chat_gaps.waiting_for_stock {
+        let mut needed = std::collections::BTreeMap::<(DeviceSlotId, u16), u32>::new();
+        for (chat, slot) in &self.sibling_chat_gaps.waiting_for_stock {
             if !ready.contains(slot) {
                 continue;
             }
-            let count = needed.entry(*slot).or_default();
+            let Ok(ciphersuite) = self.runtime.group_ciphersuite_id(chat) else {
+                continue;
+            };
+            if ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
+                && !self
+                    .runtime
+                    .sibling_leaf_advertises_ciphersuite_id(
+                        &exchange.group_id,
+                        &exchange.roster,
+                        slot,
+                        ciphersuite,
+                    )
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let count = needed.entry((*slot, ciphersuite)).or_default();
             *count = count.saturating_add(1);
         }
-        for (slot, count) in needed {
-            if let Err(error) = self.want_private_key_packages(&slot, count) {
+        for ((slot, ciphersuite), count) in needed {
+            if let Err(error) =
+                self.want_private_key_packages_for_ciphersuite(&slot, ciphersuite, count)
+            {
                 first_error.get_or_insert(error);
             }
         }

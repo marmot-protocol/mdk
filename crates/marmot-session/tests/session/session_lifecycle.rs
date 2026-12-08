@@ -2957,6 +2957,48 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
                 .await
                 .unwrap();
             assert_eq!(pq_session.group_ciphersuite_id(&pq_gid).unwrap(), 0x0020);
+
+            let classical_hk = pq_session
+                .history_public_key_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
+                .unwrap();
+            assert_eq!(classical_hk.len(), 32);
+            let pq_hk = pq_session
+                .history_public_key_for_ciphersuite(0x0020)
+                .unwrap();
+            assert_eq!(pq_hk.len(), 1_216);
+            assert_eq!(
+                pq_session
+                    .history_public_key_for_ciphersuite(0x0020)
+                    .unwrap(),
+                pq_hk
+            );
+
+            let context = b"session history test context";
+            let plaintext = [0x5a; 64];
+            let pq_sealed = pq_session
+                .seal_history_for_ciphersuite(&pq_hk, context, &plaintext, 0x0020)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pq_sealed.len(), 1_204);
+            assert_eq!(
+                pq_session
+                    .open_history_for_ciphersuite(context, &pq_sealed, 0x0020)
+                    .unwrap()
+                    .as_deref(),
+                Some(plaintext.as_slice())
+            );
+            assert_eq!(
+                pq_session
+                    .open_history_for_ciphersuite(b"wrong context", &pq_sealed, 0x0020)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                pq_session
+                    .open_history_for_ciphersuite(context, &pq_sealed, DEFAULT_CIPHERSUITE_ID)
+                    .unwrap(),
+                None
+            );
         }
         Err(err) => {
             assert!(matches!(

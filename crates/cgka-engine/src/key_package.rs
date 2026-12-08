@@ -439,19 +439,22 @@ impl KeyPackageRequirements {
         self.required.missing_from(&had).is_empty()
     }
 
-    /// Whether a member's `leaf`, in a group of `profile` and `ciphersuite`,
-    /// advertises everything this requires of a KeyPackage. A KeyPackage
-    /// built by that member's client now would carry the group's profile and
-    /// ciphersuite and at least the leaf's capabilities, so this tells whether
-    /// asking the member for one could help (mdk#2883). It authorizes nothing.
+    /// Whether a member's `leaf`, in a group of `profile`, advertises the
+    /// target chat's ciphersuite and everything this requires of a KeyPackage.
+    /// A KeyPackage built by that member's client for the target chat's
+    /// ciphersuite would carry at least the leaf's capabilities, so this tells
+    /// whether asking the member for one could help (mdk#2883, marmot#544). It
+    /// authorizes nothing.
     pub(crate) fn supported_by_leaf(
         &self,
         leaf: &openmls::prelude::LeafNode,
         profile: ProtocolProfile,
-        ciphersuite: openmls_traits::types::Ciphersuite,
     ) -> bool {
         profile == self.profile
-            && ciphersuite == self.ciphersuite
+            && crate::capabilities::leaf_node_advertises_ciphersuite_id(
+                leaf,
+                u16::from(self.ciphersuite),
+            )
             && self
                 .required
                 .missing_from(&crate::capabilities::capabilities_of_leaf(leaf))
@@ -581,8 +584,8 @@ impl<S: StorageProvider> Engine<S> {
         slot: &cgka_traits::app_components::DeviceSlotId,
         requirements: &KeyPackageRequirements,
     ) -> Result<bool, EngineError> {
-        self.sibling_leaf_matches(group_id, roster, slot, |group, profile, leaf| {
-            requirements.supported_by_leaf(leaf, profile, group.ciphersuite())
+        self.sibling_leaf_matches(group_id, roster, slot, |_group, profile, leaf| {
+            requirements.supported_by_leaf(leaf, profile)
         })
     }
 }

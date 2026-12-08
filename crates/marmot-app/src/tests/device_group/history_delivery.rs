@@ -2284,3 +2284,225 @@ async fn a_blossom_history_reads_receiving_then_retrying_then_imported() {
         [ChatHistoryImportState::Imported { from, .. }] if *from == phone_named(&devices, "Phone")
     ));
 }
+
+/// A `0x0020` device group stores 1,216-byte `MLKEM768-X25519` (`0x647a`)
+/// history keys in the device roster, seals `kind 473` envelopes with 1,204-byte
+/// ciphertexts (`1,608` base64 chars), delivers bundles up to the `22 KiB`
+/// (`22,528` B) PQ inline budget within `32,768` B, and dynamically falls back
+/// to Blossom when an event pushes inline `kind 473` over budget.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_or_blossom() {
+    use base64::Engine as _;
+
+    const PQ_SUITE: u16 = 0x0020;
+
+    fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+        Box::pin(async {
+            let dirs: [tempfile::TempDir; 2] =
+                std::array::from_fn(|_| tempfile::tempdir().unwrap());
+            let home = AccountHome::open(dirs[0].path());
+            let alice_id = home.create_account("alice").unwrap().account_id_hex;
+            let secret = home
+                .load_signing_keys("alice")
+                .unwrap()
+                .secret_key()
+                .to_secret_hex();
+            AccountHome::open(dirs[1].path())
+                .import_account("alice", &secret)
+                .unwrap();
+
+            let relay = Arc::new(ScriptedPushRelayClient::default());
+            let cfg = MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0)
+                .with_device_groups(true)
+                .with_allow_loopback_blob_endpoints(true)
+                .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
+            let phone_app = MarmotApp::with_relay_and_config(
+                dirs[0].path(),
+                "wss://relay.example",
+                cfg.clone(),
+            )
+            .with_test_relay_client(relay.clone());
+            let laptop_app =
+                MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
+                    .with_test_relay_client(relay.clone());
+            for app in [&phone_app, &laptop_app] {
+                remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+            }
+
+            let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
+            let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
+            boxed(|| published_key_package(&mut phone, &relay)).await;
+            boxed(|| published_key_package(&mut laptop, &relay)).await;
+
+            let d_primary = slot_of(&laptop);
+            let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+            let pq_kp = laptop
+                .runtime
+                .session_mut()
+                .fresh_key_package_for_ciphersuite(PQ_SUITE)
+                .unwrap();
+            let (_pq_kp, pq_event_id, pq_kp_ref) = sign_and_publish_key_package_event(
+                &laptop_app,
+                "alice",
+                &relay,
+                pq_kp,
+                d_s,
+                unix_now_seconds(),
+            );
+            let link = ConfirmedDeviceLink {
+                key_package_event_id_hex: hex::encode(pq_event_id),
+                key_package_ref_hex: hex::encode(pq_kp_ref),
+                device_group_id: GroupId::new(vec![0x5e; 16]),
+                welcome_sender_key: phone
+                    .runtime
+                    .own_signature_key_for_ciphersuite(PQ_SUITE)
+                    .unwrap(),
+            };
+            laptop
+                .dev_record_confirmed_device_link(link.clone())
+                .unwrap();
+            let group = boxed(|| phone.dev_create_device_group(link.clone()))
+                .await
+                .unwrap();
+            let mut cursor = 0;
+            boxed(|| deliver_new(&mut laptop, &relay, &mut cursor)).await;
+            boxed(|| laptop.sync()).await.unwrap();
+            for client in [&mut phone, &mut laptop] {
+                boxed(|| client.drive_small_state()).await;
+            }
+            let start = relay.published_events.lock().unwrap().len();
+            let (mut phone_cursor, mut laptop_cursor) = (start, start);
+            boxed(|| laptop.run_due_maintenance()).await.unwrap();
+            boxed(|| deliver_new(&mut phone, &relay, &mut phone_cursor)).await;
+            boxed(|| phone.sync()).await.unwrap();
+            boxed(|| phone.run_due_maintenance()).await.unwrap();
+            boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
+            boxed(|| laptop.sync()).await.unwrap();
+
+            let mut devices = Devices {
+                _dirs: dirs,
+                relay,
+                phone_app,
+                laptop_app,
+                phone,
+                laptop,
+                link,
+            };
+
+            // Both devices hold 1,216-byte MLKEM768-X25519 history keys in the 0x0020 roster.
+            let current_roster = roster(&devices.phone, &group);
+            assert_eq!(
+                current_roster.devices[&slot_of(&devices.phone)]
+                    .history_key
+                    .as_ref()
+                    .map(Vec::len),
+                Some(1_216)
+            );
+            assert_eq!(
+                current_roster.devices[&slot_of(&devices.laptop)]
+                    .history_key
+                    .as_ref()
+                    .map(Vec::len),
+                Some(1_216)
+            );
+            edit_laptop_entry(&mut devices, &group, |entry| {
+                entry.settings.bring_history = true;
+            })
+            .await;
+
+            // 1. Inline PQ history delivery up to the 22 KiB ceiling.
+            let inline_chat = devices
+                .phone
+                .create_group("pq-inline-history", &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+            let inline_msg = send_text(&mut devices.phone, &inline_chat, &"m".repeat(20_000)).await;
+            add_laptop(&mut devices, &inline_chat).await;
+            let before_inline = published_count(&devices.relay);
+            devices.phone.drive_history_deliveries().await;
+            assert_eq!(published_count(&devices.relay), before_inline + 1);
+            deliver_all(&mut devices.laptop, &devices.relay).await;
+            let laptop_storage = storage(&devices.laptop_app);
+            assert!(
+                laptop_storage
+                    .timeline_message(&hex::encode(inline_chat.as_slice()), &inline_msg)
+                    .unwrap()
+                    .is_some(),
+                "laptop must decrypt MLKEM768-X25519 inline kind 473 and import the 20 KB message"
+            );
+
+            // Check a direct `history_delivery_event` produces a 1,204-byte sealed envelope
+            // (1,608 base64 chars) within the 32,768-byte content cap.
+            let phone_exchange = devices.phone.device_group_exchange().unwrap().unwrap();
+            let direct_event = devices
+                .phone
+                .history_delivery_event(
+                    &phone_exchange,
+                    &slot_of(&devices.laptop),
+                    &inline_chat,
+                    &[1; 32],
+                    &[2; 32],
+                    crate::history_delivery::DeliveredBundle::Inline(vec![3; 22_528 + 16]),
+                )
+                .unwrap();
+            assert!(
+                direct_event.content.len()
+                    <= crate::history_delivery::MAX_HISTORY_DELIVERY_CONTENT_BYTES
+            );
+            let decoded =
+                crate::history_delivery::HistoryDelivery::decode(&direct_event.content).unwrap();
+            assert_eq!(decoded.sealed.len(), 1_204);
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .encode(&decoded.sealed)
+                    .len(),
+                1_608
+            );
+
+            // 2. A message fitting classical 23,552 B inline budget but exceeding PQ 22,528 B
+            // (22 KiB) inline budget must dynamically fall back to Blossom without losing history.
+            let blossom = local_blossom();
+            let blossom_chat = devices
+                .phone
+                .create_group("pq-blossom-history", &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+            use_blossom(
+                &mut devices.phone,
+                &blossom_chat,
+                BLOSSOM_LOCATOR_KIND_V1,
+                &blossom.url,
+            )
+            .await;
+            let oversized_for_pq =
+                send_text(&mut devices.phone, &blossom_chat, &"z".repeat(22_600)).await;
+            add_laptop(&mut devices, &blossom_chat).await;
+            let before_blossom = published_count(&devices.relay);
+            devices.phone.drive_history_deliveries().await;
+            assert_eq!(
+                published_count(&devices.relay),
+                before_blossom,
+                "bundle exceeding 22 KiB PQ inline budget must defer to Blossom instead of failing"
+            );
+            devices.phone.drive_history_blobs().await;
+            assert_eq!(blossom.blobs.lock().unwrap().len(), 1);
+            deliver_all(&mut devices.laptop, &devices.relay).await;
+            devices.laptop.drive_history_blobs().await;
+            assert!(
+                laptop_storage
+                    .timeline_message(&hex::encode(blossom_chat.as_slice()), &oversized_for_pq)
+                    .unwrap()
+                    .is_some(),
+                "laptop must fetch Blossom blob and open 0x0020 sealed kind 473"
+            );
+        })
+    }
+    scenario().await;
+}
