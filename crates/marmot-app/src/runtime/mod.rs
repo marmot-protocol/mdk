@@ -1436,6 +1436,7 @@ pub(crate) fn wipe_failure_reason(err: &AppError) -> String {
         AppError::Publish(_) | AppError::EventTooLarge { .. } | AppError::NoUsableRelay => {
             "relay publish failed"
         }
+        AppError::RatchetTreeBlobUploadFailed => "ratchet tree blob upload failed",
         AppError::Storage(_) | AppError::Sqlite(_) | AppError::SqlcipherKeyDerivation(_) => {
             "local storage error"
         }
@@ -4911,6 +4912,29 @@ impl MarmotAppRuntime {
         account_ref: &str,
     ) -> Result<Vec<PendingWelcomeDelivery>, AppError> {
         self.accounts.pending_welcome_deliveries(account_ref).await
+    }
+
+    /// Durable sender-side expired invitation notices (`R12`, `#3516` PR 5)
+    /// for `group_id` (or across all visible groups when `group_id` is `None`).
+    pub async fn expired_invitations(
+        &self,
+        account_ref: &str,
+        group_id: Option<&GroupId>,
+    ) -> Result<Vec<crate::AppExpiredInvitation>, AppError> {
+        self.accounts
+            .expired_invitations(account_ref, group_id)
+            .await
+    }
+
+    /// Dismiss one durable sender-side expired invitation notice (`R12`).
+    pub async fn dismiss_expired_invitation(
+        &self,
+        account_ref: &str,
+        custody_id: &str,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .dismiss_expired_invitation(account_ref, custody_id)
+            .await
     }
 
     /// Whether each of this account's invites reached the invited account's

@@ -23,12 +23,12 @@ use marmot_uniffi::{
 
 use super::account::MarmotSendSummary;
 use marmot_uniffi::conversions::{
-    AppInvitePlanBatchFfi, AppInvitePlanFfi, AppInvitePlanHoldReasonFfi, AppInvitePlanInFlightFfi,
-    AppInvitePlanInFlightStateFfi, AppInvitePlanMemberFailureFfi, AppInvitePlanMemberFfi,
-    AppInvitePlanMemberStatusFfi, AppInvitePlanSourceFfi, AppInvitePlanStatusFfi,
-    AppInviteTreeModeFfi, DetailedGroupCreationResultFfi, GroupCreationResultFfi,
-    GroupInviteResultFfi, InviteMembersResultFfi, InviteMembersWithPlanResultFfi,
-    MemberResolutionOutcomeFfi, MemberResolutionStatusFfi,
+    AppExpiredInvitationFfi, AppInvitePlanBatchFfi, AppInvitePlanFfi, AppInvitePlanHoldReasonFfi,
+    AppInvitePlanInFlightFfi, AppInvitePlanInFlightStateFfi, AppInvitePlanMemberFailureFfi,
+    AppInvitePlanMemberFfi, AppInvitePlanMemberStatusFfi, AppInvitePlanSourceFfi,
+    AppInvitePlanStatusFfi, AppInviteTreeModeFfi, DetailedGroupCreationResultFfi,
+    GroupCreationResultFfi, GroupInviteResultFfi, InviteMembersResultFfi,
+    InviteMembersWithPlanResultFfi, MemberResolutionOutcomeFfi, MemberResolutionStatusFfi,
 };
 
 c_enum! {
@@ -91,6 +91,7 @@ c_enum! {
     /// Where a durable invite plan originated.
     MarmotAppInvitePlanSource from AppInvitePlanSourceFfi {
         Invite,
+        FoundingCreate,
     }
 }
 
@@ -98,6 +99,7 @@ c_enum! {
     /// How an invite batch or member delivers its ratchet tree.
     MarmotAppInviteTreeMode from AppInviteTreeModeFfi {
         Inline,
+        Reference,
     }
 }
 
@@ -146,6 +148,8 @@ c_enum! {
         NoUsableRelay,
         #[default]
         StageFailed,
+        MissingRequiredCapabilities,
+        BlobUploadFailed,
     }
 }
 
@@ -212,6 +216,14 @@ impl From<AppInvitePlanMemberFailureFfi> for MarmotAppInvitePlanMemberFailure {
             },
             Failure::NoUsableRelay => Self {
                 kind: MarmotAppInvitePlanMemberFailureKind::NoUsableRelay,
+                ..Default::default()
+            },
+            Failure::MissingRequiredCapabilities => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::MissingRequiredCapabilities,
+                ..Default::default()
+            },
+            Failure::BlobUploadFailed => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::BlobUploadFailed,
                 ..Default::default()
             },
             Failure::StageFailed => Self {
@@ -358,6 +370,26 @@ c_mirror! {
     free marmot_invite_members_with_plan_free {
         rec invite: MarmotInviteMembersResult,
         opt_rec plan: MarmotAppInvitePlan,
+    }
+}
+
+c_mirror! {
+    /// Durable R12 expired-invitation observation. Free with
+    /// `marmot_app_expired_invitation_free` (or `marmot_app_expired_invitation_list_free`).
+    MarmotAppExpiredInvitation from AppExpiredInvitationFfi,
+    free marmot_app_expired_invitation_free,
+    list(MarmotAppExpiredInvitationList, marmot_app_expired_invitation_list_free) {
+        str custody_id,
+        str group_id_hex,
+        str invitee_account_id_hex,
+        str key_package_event_id_hex,
+        opt_str commit_id_hex,
+        copy target_epoch: u64,
+        copy leaf_index: u32,
+        copy is_own_device: bool,
+        copy released_at: u64,
+        copy available_until: u64,
+        copy observed_at: u64,
     }
 }
 use crate::MarmotStatus;
@@ -1790,6 +1822,61 @@ mod tests {
             marmot_invite_members_with_plan_free(boxed(outcome));
             marmot_invite_members_with_plan_free(std::ptr::null_mut());
         }
+
+        let expired_ffi = AppExpiredInvitationFfi {
+            custody_id: "custody-1".into(),
+            group_id_hex: "aa".repeat(16),
+            invitee_account_id_hex: "bb".repeat(32),
+            key_package_event_id_hex: "cc".repeat(32),
+            commit_id_hex: Some("dd".repeat(32)),
+            target_epoch: 7,
+            leaf_index: 3,
+            is_own_device: false,
+            released_at: 1_700_000_000,
+            available_until: 1_702_592_000,
+            observed_at: 1_702_592_100,
+        };
+        let expired: MarmotAppExpiredInvitation = expired_ffi.clone().into();
+        unsafe {
+            assert_eq!(text(expired.custody_id), "custody-1");
+            assert_eq!(text(expired.commit_id_hex), "dd".repeat(32));
+            assert_eq!(expired.target_epoch, 7);
+            assert_eq!(expired.leaf_index, 3);
+            assert!(!expired.is_own_device);
+            marmot_app_expired_invitation_free(boxed(expired));
+            marmot_app_expired_invitation_free(std::ptr::null_mut());
+        }
+        let mut expired_none = expired_ffi.clone();
+        expired_none.commit_id_hex = None;
+        let expired_list: MarmotAppExpiredInvitationList = vec![expired_ffi, expired_none].into();
+        unsafe {
+            assert_eq!(expired_list.len, 2);
+            let items = std::slice::from_raw_parts(expired_list.items, expired_list.len);
+            assert!(items[1].commit_id_hex.is_null());
+            marmot_app_expired_invitation_list_free(boxed(expired_list));
+            marmot_app_expired_invitation_list_free(std::ptr::null_mut());
+        }
+
+        assert_eq!(
+            MarmotAppInvitePlanSource::from(AppInvitePlanSourceFfi::FoundingCreate),
+            MarmotAppInvitePlanSource::FoundingCreate
+        );
+        assert_eq!(
+            MarmotAppInviteTreeMode::from(AppInviteTreeModeFfi::Reference),
+            MarmotAppInviteTreeMode::Reference
+        );
+        assert_eq!(
+            MarmotAppInvitePlanMemberFailure::from(
+                AppInvitePlanMemberFailureFfi::MissingRequiredCapabilities
+            )
+            .kind,
+            MarmotAppInvitePlanMemberFailureKind::MissingRequiredCapabilities
+        );
+        assert_eq!(
+            MarmotAppInvitePlanMemberFailure::from(AppInvitePlanMemberFailureFfi::BlobUploadFailed)
+                .kind,
+            MarmotAppInvitePlanMemberFailureKind::BlobUploadFailed
+        );
 
         #[cfg(feature = "alloc-audit")]
         assert_eq!(crate::memory::audit::live_allocations(), start);

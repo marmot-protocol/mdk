@@ -82,6 +82,7 @@ pub mod provider;
 pub mod publish;
 mod queued_intent_refusal;
 pub mod ratchet_tree_blob;
+pub mod ratchet_tree_custody;
 pub mod recovery_key;
 pub mod reinit;
 mod roster_key_binding;

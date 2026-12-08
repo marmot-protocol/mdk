@@ -888,6 +888,14 @@ pub(crate) enum AccountWorkerCommand {
         plan_id: String,
         respond: ReadReply<Result<Option<crate::AppInvitePlan>, AppError>>,
     },
+    ExpiredInvitations {
+        group_id: Option<GroupId>,
+        respond: ReadReply<Result<Vec<crate::AppExpiredInvitation>, AppError>>,
+    },
+    DismissExpiredInvitation {
+        custody_id: String,
+        respond: oneshot::Sender<Result<(), AppError>>,
+    },
     RedeliverWelcome {
         message_id_hex: String,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -1068,6 +1076,7 @@ impl AccountWorkerCommand {
                 | Self::InviteDeliveries { .. }
                 | Self::InvitePlans { .. }
                 | Self::InvitePlan { .. }
+                | Self::ExpiredInvitations { .. }
                 | Self::KeyPackageMaintenanceStatus { .. }
                 | Self::DurablyOwnedKeyPackages { .. }
                 | Self::MaintenanceStatus { .. }
@@ -2119,6 +2128,12 @@ async fn run_app_runtime_account_worker(
         {
             schedule.wake(schedule::Job::RatchetTreeFetch);
         }
+        if client
+            .ratchet_tree_custody_changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            schedule.wake(schedule::Job::RatchetTreeCustody);
+        }
         // Tests turn this wake off to show the watchdog finds owed timing.
         #[cfg(test)]
         let push_turn_wake = client.test_push_turn_wake();
@@ -2625,6 +2640,7 @@ async fn run_app_runtime_account_worker(
                         dispatch_backup_restore(&mut client, &media_http);
                         dispatch_backup_pass(&mut client, &media_http);
                         dispatch_ratchet_tree_fetches(&mut client, &media_http);
+                        dispatch_ratchet_tree_custody(&mut client, &media_http);
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
                         // maintenance pass.
@@ -2671,6 +2687,18 @@ async fn run_app_runtime_account_worker(
                             schedule.arm_wall(
                                 schedule::Job::RatchetTreeFetch,
                                 client.ratchet_tree_fetch_next_at(),
+                                crate::unix_now_seconds(),
+                                TokioInstant::now(),
+                            );
+                        }
+                        if settled.ratchet_tree_custody_completed
+                            || client
+                                .ratchet_tree_custody_changed
+                                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            schedule.arm_wall(
+                                schedule::Job::RatchetTreeCustody,
+                                client.ratchet_tree_custody_next_at(),
                                 crate::unix_now_seconds(),
                                 TokioInstant::now(),
                             );
@@ -4247,6 +4275,17 @@ async fn run_app_runtime_account_worker(
                     TokioInstant::now(),
                 );
             }
+            if schedule.due(schedule::Job::RatchetTreeCustody, now, now_wall) {
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceRatchetTreeCustody);
+                dispatch_ratchet_tree_custody(&mut client, &media_http);
+                step.finish(TelemetryOutcome::Success);
+                schedule.arm_wall(
+                    schedule::Job::RatchetTreeCustody,
+                    client.ratchet_tree_custody_next_at(),
+                    crate::unix_now_seconds(),
+                    TokioInstant::now(),
+                );
+            }
             if schedule.due(schedule::Job::RelayConfig, now, now_wall) {
                 if relay_config_work == RelayConfigWork::Retry {
                     relay_config_work = RelayConfigWork::Ready;
@@ -4593,6 +4632,9 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
         schedule::Job::RatchetTreeFetch => client
             .ratchet_tree_fetch_next_at()
             .is_some_and(|at| at <= crate::unix_now_seconds()),
+        schedule::Job::RatchetTreeCustody => client
+            .ratchet_tree_custody_next_at()
+            .is_some_and(|at| at <= crate::unix_now_seconds()),
         schedule::Job::RelayConfig => flags.relay_config_retry,
         // Its own check compares its plan with its due time (mdk#3265).
         schedule::Job::SessionMaintenance => false,
@@ -4922,6 +4964,7 @@ fn watchdog_missed_wake_op(job: schedule::Job) -> RuntimeOp {
         Job::Push => RuntimeOp::WatchdogMissedWakePush,
         Job::HistoryDispatch => RuntimeOp::WatchdogMissedWakeHistoryDispatch,
         Job::RatchetTreeFetch => RuntimeOp::WatchdogMissedWakeRatchetTreeFetch,
+        Job::RatchetTreeCustody => RuntimeOp::WatchdogMissedWakeRatchetTreeCustody,
         Job::SessionMaintenance => RuntimeOp::WatchdogMissedWakeSessionMaintenance,
         Job::RelayConfig => RuntimeOp::WatchdogMissedWakeRelayConfig,
     }
@@ -6373,6 +6416,39 @@ fn dispatch_ratchet_tree_fetches(client: &mut AppClient, media_http: &MediaHttpC
     }
 }
 
+/// Start up to available background media permits of outbound ratchet-tree
+/// custody maintenance (`HEAD` repair or `DELETE` sweep) off the worker.
+fn dispatch_ratchet_tree_custody(client: &mut AppClient, media_http: &MediaHttpContext) {
+    for _ in 0..MEDIA_HTTP_IN_FLIGHT_LIMIT {
+        if media_http.permits.available_permits() <= 1 {
+            break;
+        }
+        let Ok(permit) = media_http.permits.clone().try_acquire_owned() else {
+            break;
+        };
+        match client.prepare_ratchet_tree_custody_work() {
+            Ok(Some(work)) => {
+                spawn_media_http(
+                    media_http,
+                    permit,
+                    work.run(),
+                    MediaHttpCompletion::RatchetTreeCustody,
+                );
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::runtime",
+                    method = "dispatch_ratchet_tree_custody",
+                    error_kind = error.privacy_safe_kind(),
+                    "ratchet-tree custody preparation deferred"
+                );
+                break;
+            }
+        }
+    }
+}
+
 /// Admit new background backup work only under currently reported host
 /// facts. Once admitted, the whole pass and its settlement finish unchanged.
 fn dispatch_backup_pass(client: &mut AppClient, media_http: &MediaHttpContext) {
@@ -6549,6 +6625,7 @@ enum MediaHttpCompletion {
     BackupPass(crate::client::BackupPassOutcome),
     BackupRestore(crate::client::backup_restore::BackupRestoreOutcome),
     RatchetTreeFetch(crate::client::RatchetTreeFetchOutcome),
+    RatchetTreeCustody(crate::client::RatchetTreeCustodyOutcome),
     ConfirmRejoinFetch {
         state: Box<crate::client::PreparedConfirmRejoinFinish>,
         result: crate::media::RatchetTreeBlobFetchResult,
@@ -6739,6 +6816,7 @@ struct MediaHttpSettled {
     history_unsettled: bool,
     ratchet_tree_completed: bool,
     ratchet_tree_joined: bool,
+    ratchet_tree_custody_completed: bool,
     confirm_rejoin_reply: Option<ConfirmRejoinReply>,
 }
 
@@ -6819,6 +6897,22 @@ async fn complete_media_http(
             return MediaHttpSettled {
                 ratchet_tree_completed: true,
                 ratchet_tree_joined: joined,
+                ..Default::default()
+            };
+        }
+        MediaHttpCompletion::RatchetTreeCustody(outcome) => {
+            if let Err(error) = client.finish_ratchet_tree_custody_work(outcome) {
+                tracing::warn!(
+                    target: "marmot_app::runtime",
+                    method = "complete_media_http",
+                    error_kind = error.privacy_safe_kind(),
+                    "ratchet-tree custody settlement failed; will retry"
+                );
+            }
+            drop(permit);
+            dispatch_ratchet_tree_custody(client, media_http);
+            return MediaHttpSettled {
+                ratchet_tree_custody_completed: true,
                 ..Default::default()
             };
         }
@@ -9501,6 +9595,21 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
+        AccountWorkerCommand::ExpiredInvitations { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.expired_invitations(group_id.as_ref());
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::DismissExpiredInvitation {
+            custody_id,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let result = client.dismiss_expired_invitation(&custody_id);
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
         AccountWorkerCommand::RedeliverWelcome {
             message_id_hex,
             respond,

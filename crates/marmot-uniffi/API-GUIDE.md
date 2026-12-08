@@ -1176,7 +1176,7 @@ Invite available accounts in `member_refs` and grant admin to selected accounts 
 
 **Current.**
 
-Invite available accounts in `member_refs` (and promote `initial_admin_refs` in the same batch that adds them), returning `InviteMembersWithPlanResultFfi` (`invite` + optional `plan: Option<AppInvitePlanFfi>`). When all selected invitees fit within relay event limits and no durable invite plan is active on the group, executes on the single-Commit fast path with `plan = None`. Otherwise persists a SQLite-backed durable invite plan before staging batch 1, splits across sequential inline `Add` Commits when needed, keeps `initial_admins` aligned with the batch that adds them, surfaces `held_reason: Option<AppInvitePlanHoldReasonFfi>` (`GroupCommitUndelivered` / `GroupCatchingUp`) when waiting on delivery or catch-up, records typed per-invitee refusals (`EventTooLarge`, `MissingKeyPackage`, `StageFailed`, etc.) without blocking valid invitees, and resumes queued batches across worker maintenance and restarts.
+Invite available accounts in `member_refs` (and promote `initial_admin_refs` in the same batch that adds them), returning `InviteMembersWithPlanResultFfi` (`invite` + optional `plan: Option<AppInvitePlanFfi>`). When all selected invitees fit within relay event limits and no durable invite plan is active on the group, executes on the single-Commit fast path with `plan = None`. Otherwise persists a SQLite-backed durable invite plan before staging batch 1 (`source` is `Invite` or `FoundingCreate`), splits across sequential inline and/or external-reference (`tree_mode` `Inline` / `Reference`) `Add` Commits when needed, keeps `initial_admins` aligned with the batch that adds them, surfaces `held_reason: Option<AppInvitePlanHoldReasonFfi>` (`GroupCommitUndelivered` / `GroupCatchingUp`) when waiting on delivery or catch-up, records typed per-invitee refusals (`EventTooLarge`, `MissingKeyPackage`, `MissingRequiredCapabilities`, `BlobUploadFailed`, `StageFailed`, etc.) without blocking valid invitees, and resumes queued batches across worker maintenance and restarts.
 
 ### `Marmot::invite_plans`
 
@@ -1189,6 +1189,18 @@ List durable batched invite plans (`Vec<AppInvitePlanFfi>`) for `group_id_hex`, 
 **Current.**
 
 Read one durable batched invite plan (`Option<AppInvitePlanFfi>`) by `plan_id`. Local SQLite read; returns `None` when absent.
+
+### `Marmot::expired_invitations`
+
+**Current.**
+
+List durable unresolved expired-invitation observations (`Vec<AppExpiredInvitationFfi>`) for `group_id_hex`, or across all groups of the account when `group_id_hex` is `None`. Local SQLite read; returns observations recorded after an external-reference invitation's 30-day Blossom availability deadline passes with no sign of that invitee joining. Hosts can offer remove, re-invite, or dismiss actions from these observations.
+
+### `Marmot::dismiss_expired_invitation`
+
+**Current.**
+
+Mark one expired-invitation observation identified by `custody_id` dismissed locally so it is no longer surfaced by `expired_invitations`. Sends nothing on the network.
 
 ### `Marmot::remove_members`
 

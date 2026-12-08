@@ -522,6 +522,7 @@ impl<S: StorageProvider> Engine<S> {
                 false,
                 None,
                 context,
+                true,
             )?,
             AppDataCommitPurpose::MoveStatus(slot) => {
                 // Only this status operation tags from the authenticated old
@@ -580,6 +581,7 @@ impl<S: StorageProvider> Engine<S> {
                     false,
                     Some(parameters),
                     "move_status",
+                    true,
                 )?
             }
         }
@@ -700,9 +702,30 @@ impl<S: StorageProvider> Engine<S> {
         proposals: Vec<Proposal>,
         context: &str,
     ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
-        // A first own destination key must describe exactly its post-roster:
-        // another member's pending proposals cannot change that first tag.
-        let consume_pending = self.first_own_roster_tag(mls_group, &proposals).is_none();
+        self.stage_commit_with_app_data_updates_with_ratchet_tree(
+            mls_group, provider, removals, adds, proposals, context, true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors stage_commit_with_app_data_updates plus explicit ratchet-tree embedding toggle"
+    )]
+    pub(crate) fn stage_commit_with_app_data_updates_with_ratchet_tree(
+        &self,
+        mls_group: &mut MlsGroup,
+        provider: &EngineOpenMlsProvider<'_, S>,
+        removals: Vec<LeafNodeIndex>,
+        adds: Vec<MlsKeyPackage>,
+        proposals: Vec<Proposal>,
+        context: &str,
+        include_ratchet_tree: bool,
+    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
+        // A first own destination key must describe exactly its post-roster, and
+        // an external-reference Commit (`!include_ratchet_tree`) must not pull in
+        // stored proposals whose invitees were not checked for `0xF2E1` (`R7`).
+        let consume_pending =
+            include_ratchet_tree && self.first_own_roster_tag(mls_group, &proposals).is_none();
         self.stage_app_data_commit(
             mls_group,
             provider,
@@ -712,6 +735,7 @@ impl<S: StorageProvider> Engine<S> {
             consume_pending,
             None,
             context,
+            include_ratchet_tree,
         )
     }
 
@@ -729,8 +753,35 @@ impl<S: StorageProvider> Engine<S> {
         proposals: Vec<Proposal>,
         context: &str,
     ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
+        self.stage_exact_commit_with_app_data_updates_with_ratchet_tree(
+            mls_group, provider, removals, adds, proposals, context, true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors stage_exact_commit_with_app_data_updates plus explicit ratchet-tree embedding toggle"
+    )]
+    pub(crate) fn stage_exact_commit_with_app_data_updates_with_ratchet_tree(
+        &self,
+        mls_group: &mut MlsGroup,
+        provider: &EngineOpenMlsProvider<'_, S>,
+        removals: Vec<LeafNodeIndex>,
+        adds: Vec<MlsKeyPackage>,
+        proposals: Vec<Proposal>,
+        context: &str,
+        include_ratchet_tree: bool,
+    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
         self.stage_app_data_commit(
-            mls_group, provider, removals, adds, proposals, false, None, context,
+            mls_group,
+            provider,
+            removals,
+            adds,
+            proposals,
+            false,
+            None,
+            context,
+            include_ratchet_tree,
         )
     }
 
@@ -748,6 +799,7 @@ impl<S: StorageProvider> Engine<S> {
         consume_pending: bool,
         preserve_leaf: Option<openmls::prelude::LeafNodeParameters>,
         context: &str,
+        include_ratchet_tree: bool,
     ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
         // Validate the proposal set as one operation. In particular, removal
         // legality is based on the resulting requirement list so one Commit
@@ -780,7 +832,8 @@ impl<S: StorageProvider> Engine<S> {
                     provider,
                 ),
             )
-            .map_err(|e| EngineError::Backend(format!("{context} load_psks: {e:?}")))?;
+            .map_err(|e| EngineError::Backend(format!("{context} load_psks: {e:?}")))?
+            .use_ratchet_tree_extension(include_ratchet_tree);
         let mut app_data = builder.app_data_dictionary_updater();
         crate::app_components::apply_app_data_updates(
             roster_required,

@@ -481,6 +481,8 @@ mod migration_0244_sign_in_ciphersuite;
 mod migration_0245_ratchet_tree_reference_receive;
 #[path = "migrations/0246_widen_backup_recovery_keys.rs"]
 mod migration_0246_widen_backup_recovery_keys;
+#[path = "migrations/0247_ratchet_tree_reference_send.rs"]
+mod migration_0247_ratchet_tree_reference_send;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1811,6 +1813,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0246_widen_backup_recovery_keys",
         suspend_foreign_keys: migration_0246_widen_backup_recovery_keys::SUSPEND_FOREIGN_KEYS,
         apply: migration_0246_widen_backup_recovery_keys::apply,
+    },
+    Migration {
+        version: 247,
+        name: "0247_ratchet_tree_reference_send",
+        suspend_foreign_keys: &[],
+        apply: migration_0247_ratchet_tree_reference_send::apply,
     },
 ];
 
@@ -5590,6 +5598,25 @@ mod poll_response_edge_tests {
                 )
                 .unwrap();
             assert_eq!(count, 1, "missing table {table} after run_through(245)");
+        }
+    }
+
+    #[test]
+    fn migration_0247_creates_ratchet_tree_custody_tables_at_version_247() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 247).unwrap();
+        for table in [
+            "cgka_outbound_ratchet_tree_blobs",
+            "cgka_ratchet_tree_invite_custody",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing table {table} after run_through(247)");
         }
     }
 }

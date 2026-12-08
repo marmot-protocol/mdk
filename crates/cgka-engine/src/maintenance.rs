@@ -882,6 +882,8 @@ pub(crate) fn rollback_recovery_stage<S: StorageProvider>(
             source_epoch,
             None,
             cgka_traits::message::MessageState::Failed,
+            cgka_traits::transport::Timestamp(0),
+            cgka_traits::ratchet_tree_reference::RATCHET_TREE_CUSTODY_RETENTION_SECS,
         )?;
         if group.pending_commit().is_some() {
             group

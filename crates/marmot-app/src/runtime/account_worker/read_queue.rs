@@ -1320,6 +1320,7 @@ host_reads!(
     InviteDeliveries,
     InvitePlans,
     InvitePlan,
+    ExpiredInvitations,
     GroupMlsState,
     AccountDevicesActivation,
     GroupAppComponent,

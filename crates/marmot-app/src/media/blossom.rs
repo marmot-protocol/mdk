@@ -7,7 +7,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use nostr::prelude::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag, Timestamp as NostrTimestamp};
+use nostr::prelude::{
+    EventBuilder, FinalizeUnsignedEvent, Keys, Kind, SecretKey, Tag, Timestamp as NostrTimestamp,
+};
 use serde::Deserialize;
 use transport_nostr_peeler::MarmotNostrSigner;
 use url::{Host, Url};
@@ -837,6 +839,152 @@ pub(crate) async fn delete_blossom_blob(
         .map_err(reqwest_blob_error)?;
     let status = response.status();
     if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    Err(AppError::BlobStore(format!(
+        "delete returned HTTP {}",
+        status.as_u16()
+    )))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RatchetTreeHeadStatus {
+    Present,
+    Missing,
+    TransientError,
+}
+
+pub(crate) fn ephemeral_blossom_keys(secret: &[u8; 32]) -> Result<Keys, AppError> {
+    let secret_bytes = zeroize::Zeroizing::new(*secret);
+    let secret_key = SecretKey::from_slice(secret_bytes.as_slice())
+        .map_err(|err| AppError::BlobStore(format!("invalid ephemeral Blossom key: {err}")))?;
+    Ok(Keys::new(secret_key))
+}
+
+pub(crate) async fn head_ratchet_tree_blob(
+    locator: &cgka_traits::RatchetTreeLocator,
+    expected_size: u64,
+    transport: &BlossomHttpTransport,
+) -> RatchetTreeHeadStatus {
+    let Ok(url) = Url::parse(&locator.value) else {
+        return RatchetTreeHeadStatus::TransientError;
+    };
+    if validate_ratchet_tree_fetch_url(&url, transport.allow_loopback_http).is_err() {
+        return RatchetTreeHeadStatus::TransientError;
+    }
+    let head_transport = BlossomHttpTransport {
+        kind: MediaHttpKind::Download,
+        ..transport.clone()
+    };
+    let Ok(client) = head_transport.client_for_url(&url).await else {
+        return RatchetTreeHeadStatus::TransientError;
+    };
+    let Ok(response) = client
+        .head(url)
+        .timeout(MEDIA_HTTP_TOTAL_TIMEOUT)
+        .send()
+        .await
+    else {
+        return RatchetTreeHeadStatus::TransientError;
+    };
+    let status = response.status();
+    if status.is_success() {
+        let len_matches = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_none_or(|len| len == expected_size);
+        if len_matches {
+            RatchetTreeHeadStatus::Present
+        } else {
+            RatchetTreeHeadStatus::Missing
+        }
+    } else if matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+    ) {
+        RatchetTreeHeadStatus::Missing
+    } else {
+        RatchetTreeHeadStatus::TransientError
+    }
+}
+
+pub(crate) async fn upload_ratchet_tree_blob(
+    server: &str,
+    ciphertext: Bytes,
+    blob_sha256: &[u8; 32],
+    upload_secret_key: &[u8; 32],
+    transport: &BlossomHttpTransport,
+) -> Result<cgka_traits::RatchetTreeLocator, AppError> {
+    let keys = ephemeral_blossom_keys(upload_secret_key)?;
+    let len = u64::try_from(ciphertext.len()).unwrap_or(u64::MAX);
+    let blob_hash_hex = hex::encode(blob_sha256);
+    let descriptor_url = upload_blossom_body(
+        server,
+        reqwest::Body::from(ciphertext),
+        len,
+        &blob_hash_hex,
+        &keys,
+        transport,
+        BLOSSOM_UPLOAD_CONTENT_TYPE,
+        None,
+        true,
+    )
+    .await?;
+    let locator = cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+        .map_err(|err| AppError::BlobStore(err.to_owned()))?;
+    if descriptor_url != locator.value
+        && !matches!(
+            head_ratchet_tree_blob(&locator, len, transport).await,
+            RatchetTreeHeadStatus::Present
+        )
+    {
+        return Err(AppError::BlobStore(
+            "Blossom server does not serve canonical extensionless ratchet_tree URL".into(),
+        ));
+    }
+    Ok(locator)
+}
+
+pub(crate) async fn delete_ratchet_tree_blob(
+    locator: &cgka_traits::RatchetTreeLocator,
+    blob_sha256: &[u8; 32],
+    upload_secret_key: &[u8; 32],
+    transport: &BlossomHttpTransport,
+) -> Result<(), AppError> {
+    let url = Url::parse(&locator.value)
+        .map_err(|_| AppError::BlobStore("invalid ratchet_tree locator URL".into()))?;
+    validate_ratchet_tree_fetch_url(&url, transport.allow_loopback_http)
+        .map_err(AppError::BlobStore)?;
+    let server_host = url
+        .host_str()
+        .ok_or_else(|| AppError::BlobStore("ratchet_tree locator URL is missing a host".into()))?
+        .to_ascii_lowercase();
+    let delete_transport = BlossomHttpTransport {
+        kind: MediaHttpKind::Upload,
+        ..transport.clone()
+    };
+    let client = delete_transport.client_for_url(&url).await?;
+    let keys = ephemeral_blossom_keys(upload_secret_key)?;
+    let blob_hash_hex = hex::encode(blob_sha256);
+    let authorization =
+        blossom_authorization_header(&keys, &server_host, &blob_hash_hex, "delete", "Delete Blob")
+            .await?;
+    let response = client
+        .delete(url)
+        .timeout(BLOSSOM_DELETE_TIMEOUT)
+        .header(reqwest::header::AUTHORIZATION, authorization)
+        .send()
+        .await
+        .map_err(reqwest_blob_error)?;
+    let status = response.status();
+    if status.is_success()
+        || matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+        )
+    {
         return Ok(());
     }
     Err(AppError::BlobStore(format!(

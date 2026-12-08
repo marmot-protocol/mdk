@@ -2788,6 +2788,7 @@ impl<S: StorageProvider> Engine<S> {
                                 ),
                                 key_package_event_id: None,
                                 expiry: None,
+                                ratchet_tree_pending: None,
                             }
                             .encode()
                             .map_err(|e| {

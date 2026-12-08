@@ -103,6 +103,8 @@ pub(crate) mod linked_device_chats;
 mod private_key_packages;
 mod projection;
 pub(crate) mod push;
+pub(crate) mod ratchet_tree_custody;
+pub(crate) use ratchet_tree_custody::RatchetTreeCustodyOutcome;
 pub(crate) mod ratchet_tree_receive;
 pub(crate) use ratchet_tree_receive::{
     ConfirmRejoinStep, DeferredRatchetTreeWelcomeResult, PreparedConfirmRejoinFetch,
@@ -266,6 +268,20 @@ pub(crate) struct UnpublishedWelcomeDelivery {
     group_id: GroupId,
     audit_context: AuditEventContext,
     kind: UnpublishedWelcomeKind,
+}
+
+struct PendingFoundingInvitePlan {
+    legacy_accounts: Vec<String>,
+    deferred_admins: Vec<cgka_traits::MemberId>,
+    legacy_kps: HashMap<String, Vec<cgka_traits::engine::KeyPackage>>,
+}
+
+enum FoundingCreateTreeMode {
+    Inline,
+    Reference {
+        endpoints: Vec<String>,
+        inline_fits_relays: bool,
+    },
 }
 
 pub(crate) struct EncryptedMediaUploadHttp {
@@ -1297,6 +1313,12 @@ pub struct AppClient {
     /// retry re-armed the pass and before any attempt could park it again.
     #[cfg(test)]
     pub(crate) fail_next_convergence_retry_advance: bool,
+    /// One-shot failure of pre-commit `FoundingCreate` invite plan persistence.
+    #[cfg(test)]
+    pub(crate) fail_next_founding_invite_plan_persist: bool,
+    /// One-shot failure of pre-commit external founding sibling stock claim.
+    #[cfg(test)]
+    pub(crate) fail_next_founding_sibling_claim: bool,
     /// One-shot pre-batch failure hook triggered when `outcome.confirmed_batches`
     /// equals the target count, for testing pre-batch error handling inside
     /// durable batched invite plans.
@@ -1325,6 +1347,9 @@ pub struct AppClient {
     /// last looked (`marmot-protocol/mdk#3516` PR 3).
     pub(crate) ratchet_tree_fetch_changed: std::sync::atomic::AtomicBool,
     pub(crate) ratchet_tree_receive: Box<ratchet_tree_receive::RatchetTreeReceiveState>,
+    /// An outbound ratchet-tree custody blob or deadline changed (`#3516` PR 5).
+    pub(crate) ratchet_tree_custody_changed: std::sync::atomic::AtomicBool,
+    pub(crate) ratchet_tree_custody_in_flight: HashSet<[u8; 32]>,
     /// Whether the backup pass last found backups configured, and what
     /// decided it then. History dispatch counts backup deadlines only while
     /// they may be (mdk#2923).
@@ -1625,6 +1650,26 @@ pub(crate) fn validate_app_component(component_id: u16, data: &[u8]) -> Result<(
         )));
     }
     Ok(())
+}
+
+pub(crate) fn unique_key_package_recipients(
+    key_packages: &[KeyPackage],
+) -> Result<(Vec<String>, Vec<cgka_traits::MemberId>), AppError> {
+    let mut account_hexes = Vec::with_capacity(key_packages.len());
+    let mut member_ids = Vec::with_capacity(key_packages.len());
+    let mut seen = HashSet::new();
+    for kp in key_packages {
+        let meta = marmot_session::key_package_metadata(kp)
+            .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?;
+        let acct = meta.credential_identity_hex.to_ascii_lowercase();
+        if seen.insert(acct.clone())
+            && let Ok(bytes) = hex::decode(&acct)
+        {
+            account_hexes.push(acct);
+            member_ids.push(cgka_traits::MemberId::new(bytes));
+        }
+    }
+    Ok((account_hexes, member_ids))
 }
 
 impl AppClient {
@@ -2509,6 +2554,10 @@ impl AppClient {
         // The chat stands either way: an undelivered Welcome stays owed.
         if created.operation.is_some() {
             let _ = self.drive_unpublished_welcome_delivery(None).await;
+            self.note_ratchet_tree_custody_changed();
+            if self.take_invite_plan_wake_due() {
+                let _ = self.advance_durable_invite_plans().await;
+            }
         }
         Ok(crate::GroupMemberResult {
             operation: created.operation.map(|created| created.group_id),
@@ -2636,7 +2685,7 @@ impl AppClient {
         }
     }
 
-    async fn create_group_with_options_and_optional_telemetry(
+    pub(crate) async fn create_group_with_options_and_optional_telemetry(
         &mut self,
         name: &str,
         member_refs: &[&str],
@@ -2933,20 +2982,19 @@ impl AppClient {
                     &serde_json::to_string(&(PREPARED_MEMBER_REPORT_VERSION, &member_outcomes))?,
                 )?;
         }
-        let siblings = self.founding_sibling_key_packages(
+        let preview_siblings = self.preview_founding_sibling_key_packages(
             &request,
             &optional_app_components,
             &constructable,
             &nostr_routing.relays,
         );
-        let has_founding_siblings = !siblings.is_empty();
         let mls_started_at = PerformanceTimer::start();
-        let prepared = self
-            .runtime
-            .prepare_create_group_with_siblings_and_audit_context(
+        let created = self
+            .execute_founding_create_with_mode(
                 request,
                 optional_app_components,
-                siblings,
+                preview_siblings,
+                creator_id,
                 audit_context.clone(),
             )
             .await;
@@ -2954,9 +3002,9 @@ impl AppClient {
             telemetry,
             AppPerformanceOperation::GroupCreateMlsPreparePersist,
             mls_started_at.elapsed(),
-            prepared.is_ok(),
+            created.is_ok(),
         );
-        let prepared = prepared?;
+        let (prepared, has_founding_siblings, has_deferred_founding_plan) = created?;
         let group_id = prepared.group_id;
         // Bind the idempotency key at the first post-canonical instruction.
         // Projection and Welcome bookkeeping below are repairable and must not
@@ -3062,6 +3110,10 @@ impl AppClient {
                 "canonical group creation needs local projection reconciliation"
             );
         }
+        if has_deferred_founding_plan {
+            self.invite_plan_wake_due = true;
+        }
+        self.note_ratchet_tree_custody_changed();
         // Creation is canonical and its Welcomes are durable. Drive initial
         // sibling delivery now, as for a later Add; any optional device-group
         // read or delivery failure leaves it owed for maintenance.
@@ -3077,6 +3129,484 @@ impl AppClient {
             }),
             member_outcomes,
         })
+    }
+
+    async fn measure_founding_inline_needs_reference(
+        &self,
+        request: &cgka_traits::engine::CreateGroupRequest,
+        optional_app_components: &[cgka_traits::app_components::AppComponentData],
+        siblings: &[cgka_traits::engine::SiblingKeyPackage],
+    ) -> Result<(bool, bool), AppError> {
+        let measurement = self.runtime.measure_founding_inline_welcomes(
+            request.clone(),
+            None,
+            optional_app_components.to_vec(),
+            siblings.to_vec(),
+        )?;
+        let (_, recipients) = unique_key_package_recipients(&request.members)?;
+        self.runtime
+            .warm_size_check_limits_for_group_and_recipients(None, &recipients)
+            .await;
+        let max_sealed_len = measurement
+            .welcomes
+            .iter()
+            .map(|welcome| self.runtime.sealed_welcome_len(welcome))
+            .max()
+            .unwrap_or(0);
+        let relay_oversized = self
+            .runtime
+            .welcome_oversized_for_relays(&recipients, &measurement.welcomes)
+            .await
+            .is_some();
+        let exceeds = max_sealed_len
+            > cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
+        Ok((exceeds, !relay_oversized))
+    }
+
+    fn persist_pre_commit_founding_invite_plan(
+        &mut self,
+        group_id: &GroupId,
+        pending_plan: &PendingFoundingInvitePlan,
+    ) -> Result<storage_sqlite::StoredInvitePlan, AppError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_founding_invite_plan_persist) {
+            return Err(AppError::Storage(cgka_traits::StorageError::Backend(
+                "injected founding invite plan persistence failure".into(),
+            )));
+        }
+        let legacy_outcomes: Vec<crate::MemberResolutionOutcome> = pending_plan
+            .legacy_accounts
+            .iter()
+            .map(|acct| crate::MemberResolutionOutcome {
+                account_id_hex: acct.clone(),
+                status: crate::MemberResolutionStatus::Selected,
+                selected_device_count: u32::try_from(
+                    pending_plan.legacy_kps.get(acct).map_or(0, Vec::len),
+                )
+                .unwrap_or(u32::MAX),
+            })
+            .collect();
+        let batches = vec![storage_sqlite::StoredInvitePlanBatch {
+            members: pending_plan.legacy_accounts.clone(),
+            tree_mode: storage_sqlite::StoredInviteTreeMode::Inline,
+        }];
+        self.persist_invite_plan(
+            group_id,
+            storage_sqlite::StoredInvitePlanSource::FoundingCreate,
+            &pending_plan.deferred_admins,
+            &legacy_outcomes,
+            batches,
+        )
+    }
+
+    fn delete_pre_commit_founding_invite_plan(&self, plan_id: &str) {
+        if let Err(error) = self
+            .app
+            .account_storage(&self.state.label)
+            .and_then(|storage| {
+                storage
+                    .app_storage()
+                    .delete_invite_plan(plan_id)
+                    .map_err(AppError::from)
+            })
+        {
+            tracing::warn!(
+                target: "marmot_app::client",
+                method = "delete_pre_commit_founding_invite_plan",
+                error_kind = error.privacy_safe_kind(),
+                "failed to roll back pre-commit FoundingCreate invite plan"
+            );
+        }
+    }
+
+    async fn execute_founding_inline_create_commit(
+        &mut self,
+        request: cgka_traits::engine::CreateGroupRequest,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        preview_siblings: Vec<(
+            cgka_traits::engine::SiblingKeyPackage,
+            storage_sqlite::ReceivedPrivateKeyPackage,
+        )>,
+        deferred_founding_plan: Option<&PendingFoundingInvitePlan>,
+        audit_context: AuditEventContext,
+    ) -> Result<(marmot_session::CreateGroupEffects, bool), AppError> {
+        let (chosen_group_id, pre_persisted_plan_id) = match deferred_founding_plan {
+            Some(plan) => {
+                let mut group_bytes = [0u8; 16];
+                OsRng.fill_bytes(&mut group_bytes);
+                let group_id = GroupId::new(group_bytes.to_vec());
+                let saved = self.persist_pre_commit_founding_invite_plan(&group_id, plan)?;
+                (Some(group_id), Some(saved.plan_id))
+            }
+            None => (None, None),
+        };
+        let siblings = self.consume_founding_sibling_key_packages(preview_siblings);
+        let has_siblings = !siblings.is_empty();
+        match self
+            .runtime
+            .prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
+                request,
+                optional_app_components,
+                siblings,
+                chosen_group_id,
+                audit_context,
+            )
+            .await
+        {
+            Ok(effects) => Ok((effects, has_siblings)),
+            Err(error) => {
+                if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
+                    self.delete_pre_commit_founding_invite_plan(plan_id);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    async fn execute_founding_create_commit(
+        &mut self,
+        request: cgka_traits::engine::CreateGroupRequest,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        preview_siblings: Vec<(
+            cgka_traits::engine::SiblingKeyPackage,
+            storage_sqlite::ReceivedPrivateKeyPackage,
+        )>,
+        tree_mode: FoundingCreateTreeMode,
+        deferred_founding_plan: Option<&PendingFoundingInvitePlan>,
+        audit_context: AuditEventContext,
+    ) -> Result<(marmot_session::CreateGroupEffects, bool), AppError> {
+        let (endpoints, inline_fits_relays) = match tree_mode {
+            FoundingCreateTreeMode::Inline => {
+                return self
+                    .execute_founding_inline_create_commit(
+                        request,
+                        optional_app_components,
+                        preview_siblings,
+                        deferred_founding_plan,
+                        audit_context,
+                    )
+                    .await;
+            }
+            FoundingCreateTreeMode::Reference {
+                endpoints,
+                inline_fits_relays,
+            } => (endpoints, inline_fits_relays),
+        };
+
+        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> =
+            preview_siblings.iter().map(|(kp, _)| kp.clone()).collect();
+        let (_, recipients) = unique_key_package_recipients(&request.members)?;
+        let prepared = self.runtime.prepare_founding_create_reference(
+            request.clone(),
+            None,
+            optional_app_components.clone(),
+            preview_sibling_kps,
+        )?;
+        let blob_sha256 = *prepared.blob_sha256();
+        let blob = self
+            .runtime
+            .outbound_ratchet_tree_blob(&blob_sha256)?
+            .ok_or_else(|| {
+                AppError::from(marmot_session::SessionError::from(EngineError::Backend(
+                    "prepared founding external create missing outbound ratchet_tree blob".into(),
+                )))
+            })?;
+        let candidate_locators =
+            ratchet_tree_custody::canonical_blossom_locators(&endpoints, &blob_sha256);
+        if !candidate_locators.is_empty() {
+            let probe_until = self
+                .runtime
+                .wall_clock_now()
+                .0
+                .saturating_add(self.runtime.ratchet_tree_custody_policy().retention_secs);
+            let probe_ref = cgka_traits::ratchet_tree_reference::RatchetTreeReference {
+                version: cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_VERSION,
+                blob_sha256: blob.blob_sha256,
+                blob_size: blob.blob_size,
+                available_until: probe_until,
+                locators: candidate_locators,
+            };
+            let probed_welcomes: Vec<cgka_traits::OutboundWelcome> = prepared
+                .welcomes()
+                .iter()
+                .cloned()
+                .map(|mut welcome| {
+                    welcome
+                        .metadata
+                        .get_or_insert_with(|| cgka_traits::WelcomeMetadata {
+                            key_package_event_id: cgka_traits::MessageId::new(Vec::new()),
+                            key_package_ref: None,
+                            relays: Vec::new(),
+                            ratchet_tree_reference: None,
+                        })
+                        .ratchet_tree_reference = Some(probe_ref.clone());
+                    welcome
+                })
+                .collect();
+            if let Some(size_class) = self
+                .runtime
+                .welcome_oversized_for_relays(&recipients, &probed_welcomes)
+                .await
+            {
+                let _ = self
+                    .runtime
+                    .abort_prepared_founding_create(prepared, "welcome_oversized_before_upload");
+                self.note_ratchet_tree_custody_changed();
+                return Err(AppError::EventTooLarge {
+                    artifact: cgka_traits::OversizedArtifact::Welcome,
+                    size_class,
+                });
+            }
+        }
+        match self
+            .upload_ratchet_tree_blob_to_endpoints(&endpoints, &blob)
+            .await
+        {
+            Ok(locators) => {
+                if let Err(err) = self
+                    .runtime
+                    .attach_staged_ratchet_tree_locators(&blob_sha256, &locators)
+                {
+                    let _ = self
+                        .runtime
+                        .abort_prepared_founding_create(prepared, "locator_attach_failed");
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(err.into());
+                }
+                let pre_persisted_plan_id = match deferred_founding_plan {
+                    Some(plan) => match self
+                        .persist_pre_commit_founding_invite_plan(prepared.group_id(), plan)
+                    {
+                        Ok(saved) => Some(saved.plan_id),
+                        Err(err) => {
+                            let _ = self.runtime.abort_prepared_founding_create(
+                                prepared,
+                                "founding_invite_plan_persist_failed",
+                            );
+                            self.note_ratchet_tree_custody_changed();
+                            return Err(err);
+                        }
+                    },
+                    None => None,
+                };
+                if let Err(err) = self.claim_founding_sibling_key_packages_strict(&preview_siblings)
+                {
+                    if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
+                        self.delete_pre_commit_founding_invite_plan(plan_id);
+                    }
+                    let _ = self
+                        .runtime
+                        .abort_prepared_founding_create(prepared, "sibling_stock_claim_failed");
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(err);
+                }
+                let has_siblings = !preview_siblings.is_empty();
+                let committed = self
+                    .runtime
+                    .commit_prepared_founding_create_with_audit_context(
+                        prepared,
+                        &recipients,
+                        audit_context,
+                    )
+                    .await;
+                let effects = match committed {
+                    Ok(effects) => effects,
+                    Err(error) => {
+                        if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
+                            self.delete_pre_commit_founding_invite_plan(plan_id);
+                        }
+                        self.note_ratchet_tree_custody_changed();
+                        return Err(error.into());
+                    }
+                };
+                self.note_ratchet_tree_custody_changed();
+                Ok((effects, has_siblings))
+            }
+            Err(_) => {
+                let _ = self
+                    .runtime
+                    .abort_prepared_founding_create(prepared, "upload_failed");
+                self.note_ratchet_tree_custody_changed();
+                if inline_fits_relays {
+                    self.execute_founding_inline_create_commit(
+                        request,
+                        optional_app_components,
+                        preview_siblings,
+                        deferred_founding_plan,
+                        audit_context,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if matches!(error, AppError::EventTooLarge { .. }) {
+                            AppError::RatchetTreeBlobUploadFailed
+                        } else {
+                            error
+                        }
+                    })
+                } else {
+                    Err(AppError::RatchetTreeBlobUploadFailed)
+                }
+            }
+        }
+    }
+
+    async fn execute_founding_create_with_mode(
+        &mut self,
+        request: cgka_traits::engine::CreateGroupRequest,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        preview_siblings: Vec<(
+            cgka_traits::engine::SiblingKeyPackage,
+            storage_sqlite::ReceivedPrivateKeyPackage,
+        )>,
+        creator_id: cgka_traits::MemberId,
+        audit_context: AuditEventContext,
+    ) -> Result<(marmot_session::CreateGroupEffects, bool, bool), AppError> {
+        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> =
+            preview_siblings.iter().map(|(kp, _)| kp.clone()).collect();
+        let all_siblings_capable = preview_sibling_kps.iter().all(|s| {
+            self.runtime
+                .key_package_supports_ratchet_tree_reference(&s.key_package)
+                .unwrap_or(false)
+        });
+        let (full_exceeds, full_fits_relays) = self
+            .measure_founding_inline_needs_reference(
+                &request,
+                &optional_app_components,
+                &preview_sibling_kps,
+            )
+            .await?;
+
+        let kps_by_account = self.group_key_packages_by_account(&request.members)?;
+        let mut capable_accounts = HashSet::new();
+        for (acct, kps) in &kps_by_account {
+            if self.account_supports_ratchet_tree_reference(kps)? {
+                capable_accounts.insert(acct.clone());
+            }
+        }
+        let mut capable_members = Vec::with_capacity(request.members.len());
+        let mut legacy_members = Vec::new();
+        let mut legacy_accounts = Vec::new();
+        let mut seen_legacy = HashSet::new();
+        for kp in &request.members {
+            let meta = marmot_session::key_package_metadata(kp)
+                .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?;
+            let acct = meta.credential_identity_hex.to_ascii_lowercase();
+            if capable_accounts.contains(&acct) {
+                capable_members.push(kp.clone());
+            } else {
+                if seen_legacy.insert(acct.clone()) {
+                    legacy_accounts.push(acct);
+                }
+                legacy_members.push(kp.clone());
+            }
+        }
+
+        let upload_endpoints = self.ratchet_tree_upload_endpoints(None);
+        if upload_endpoints.is_empty()
+            || (!full_exceeds && full_fits_relays)
+            || capable_members.is_empty()
+            || (!legacy_members.is_empty() && full_fits_relays)
+        {
+            let (effects, has_siblings) = self
+                .execute_founding_create_commit(
+                    request,
+                    optional_app_components,
+                    preview_siblings,
+                    FoundingCreateTreeMode::Inline,
+                    None,
+                    audit_context,
+                )
+                .await?;
+            return Ok((effects, has_siblings, false));
+        }
+
+        if legacy_members.is_empty() {
+            let tree_mode = if full_exceeds && all_siblings_capable {
+                FoundingCreateTreeMode::Reference {
+                    endpoints: upload_endpoints,
+                    inline_fits_relays: full_fits_relays,
+                }
+            } else {
+                FoundingCreateTreeMode::Inline
+            };
+            let (effects, has_siblings) = self
+                .execute_founding_create_commit(
+                    request,
+                    optional_app_components,
+                    preview_siblings,
+                    tree_mode,
+                    None,
+                    audit_context,
+                )
+                .await?;
+            return Ok((effects, has_siblings, false));
+        }
+
+        // Decision 9 Option A: refuse incompatible legacy invitees against the
+        // founded group's capabilities BEFORE creating any group or consuming stock.
+        self.runtime.validate_legacy_invitees_for_founded_group(
+            &request,
+            None,
+            &optional_app_components,
+            &capable_members,
+            &legacy_members,
+        )?;
+
+        let mut founding_admins = Vec::with_capacity(request.initial_admins.len());
+        let mut deferred_admins = Vec::new();
+        for admin in &request.initial_admins {
+            let admin_hex = hex::encode(admin.as_slice());
+            if *admin == creator_id || capable_accounts.contains(&admin_hex) {
+                founding_admins.push(admin.clone());
+            } else {
+                deferred_admins.push(admin.clone());
+            }
+        }
+
+        let mut founding_request = request;
+        founding_request.members = capable_members;
+        founding_request.initial_admins = founding_admins;
+
+        let (smaller_exceeds, smaller_fits_relays) = self
+            .measure_founding_inline_needs_reference(
+                &founding_request,
+                &optional_app_components,
+                &preview_sibling_kps,
+            )
+            .await?;
+
+        let mut legacy_kps = HashMap::new();
+        for acct in &legacy_accounts {
+            if let Some(kps) = kps_by_account.get(acct) {
+                legacy_kps.insert(acct.clone(), kps.clone());
+            }
+        }
+        let pending_plan = PendingFoundingInvitePlan {
+            legacy_accounts,
+            deferred_admins,
+            legacy_kps,
+        };
+
+        let tree_mode = if smaller_exceeds && all_siblings_capable {
+            FoundingCreateTreeMode::Reference {
+                endpoints: upload_endpoints,
+                inline_fits_relays: smaller_fits_relays,
+            }
+        } else {
+            FoundingCreateTreeMode::Inline
+        };
+        let (effects, has_siblings) = self
+            .execute_founding_create_commit(
+                founding_request,
+                optional_app_components,
+                preview_siblings,
+                tree_mode,
+                Some(&pending_plan),
+                audit_context,
+            )
+            .await?;
+
+        Ok((effects, has_siblings, true))
     }
 
     pub fn members(&self, group_id: &GroupId) -> Result<Vec<AppGroupMemberRecord>, AppError> {
@@ -3646,105 +4176,129 @@ impl AppClient {
         );
         self.tolerate_pre_send_sync_failure("invite_members", pre_send_sync)?;
 
-        let result = if allow_durable_plan
-            && let Some((batches, initial_kps)) = self
-                .maybe_plan_durable_inline_invite(
-                    group_id,
-                    &initial_admins,
-                    &key_packages,
-                    &member_outcomes,
-                    has_active_plan,
-                )
-                .await?
-        {
-            self.start_and_run_durable_invite_plan(
+        let result = match if allow_durable_plan {
+            self.maybe_plan_durable_invite(
                 group_id,
-                initial_admins,
-                member_outcomes,
+                &initial_admins,
+                &key_packages,
+                &member_outcomes,
+                has_active_plan,
+            )
+            .await?
+        } else {
+            let all_capable = self.account_supports_ratchet_tree_reference(&key_packages)?;
+            let exceeds = if all_capable {
+                self.inline_invite_needs_reference_mode(group_id, &key_packages, &initial_admins)
+                    .await?
+                    .0
+            } else {
+                false
+            };
+            let mode = if all_capable && exceeds {
+                cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+            } else {
+                cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline
+            };
+            invite_plans::InviteExecutionPlan::SingleCommit(mode)
+        } {
+            invite_plans::InviteExecutionPlan::DurablePlan {
                 batches,
                 initial_kps,
-                has_active_plan,
-                telemetry,
-            )
-            .await
-        } else {
-            // Preserve key packages across the fast path only when durable
-            // planning is enabled and multiple accounts are selected so an
-            // unexpected runtime EventTooLarge can bisect cleanly.
-            let selected_count = member_outcomes
-                .iter()
-                .filter(|outcome| outcome.status == crate::MemberResolutionStatus::Selected)
-                .count();
-            let fallback_inputs = (allow_durable_plan && selected_count > 1)
-                .then(|| (key_packages.clone(), initial_admins.clone()));
-
-            match self
-                .stage_and_publish_invite_commit(
+            } => {
+                self.start_and_run_durable_invite_plan(
                     group_id,
-                    key_packages,
                     initial_admins,
-                    &audit_context,
+                    member_outcomes,
+                    batches,
+                    initial_kps,
+                    has_active_plan,
                     telemetry,
-                    |_| Ok(()),
                 )
-                .await?
-            {
-                invite_plans::StagedInviteCommitOutcome::Queued(summary) => {
-                    Ok(crate::AppInviteMembersOutcome {
-                        result: crate::GroupMemberResult {
-                            operation: Some(summary),
-                            member_outcomes,
-                        },
-                        plan: None,
-                    })
-                }
-                invite_plans::StagedInviteCommitOutcome::Refused(error) => {
-                    self.finish_or_bisect_fast_path_refusal(
+                .await
+            }
+            invite_plans::InviteExecutionPlan::SingleCommit(ratchet_tree_mode) => {
+                // Preserve key packages across the fast path only when durable
+                // planning is enabled and multiple accounts are selected so an
+                // unexpected runtime EventTooLarge can bisect cleanly.
+                let selected_count = member_outcomes
+                    .iter()
+                    .filter(|outcome| outcome.status == crate::MemberResolutionStatus::Selected)
+                    .count();
+                let fallback_inputs = (allow_durable_plan && selected_count > 1)
+                    .then(|| (key_packages.clone(), initial_admins.clone()));
+
+                match self
+                    .stage_and_publish_invite_commit_with_mode(
                         group_id,
-                        error,
-                        fallback_inputs,
-                        member_outcomes,
-                        has_active_plan,
-                        telemetry,
-                    )
-                    .await
-                }
-                invite_plans::StagedInviteCommitOutcome::PublishFailed {
-                    commit_id_hex,
-                    error,
-                } => {
-                    if self.invite_plan_commit_is_still_pending(group_id, &commit_id_hex)? {
-                        return Err(error);
-                    }
-                    self.finish_or_bisect_fast_path_refusal(
-                        group_id,
-                        error,
-                        fallback_inputs,
-                        member_outcomes,
-                        has_active_plan,
-                        telemetry,
-                    )
-                    .await
-                }
-                invite_plans::StagedInviteCommitOutcome::HeldUnresolved { effects, summary }
-                | invite_plans::StagedInviteCommitOutcome::Published {
-                    effects, summary, ..
-                } => {
-                    self.finish_confirmed_invite_local_side_effects(
-                        group_id,
+                        key_packages,
+                        initial_admins,
+                        ratchet_tree_mode,
                         &audit_context,
-                        &effects,
                         telemetry,
-                    );
-                    self.emit_group_invite_notification_with_telemetry(group_id, telemetry)
-                        .await;
-                    Ok(crate::AppInviteMembersOutcome {
-                        result: crate::GroupMemberResult {
-                            operation: Some(summary),
+                        |_| Ok(()),
+                    )
+                    .await?
+                {
+                    invite_plans::StagedInviteCommitOutcome::Queued(summary) => {
+                        Ok(crate::AppInviteMembersOutcome {
+                            result: crate::GroupMemberResult {
+                                operation: Some(summary),
+                                member_outcomes,
+                            },
+                            plan: None,
+                        })
+                    }
+                    invite_plans::StagedInviteCommitOutcome::Refused(error) => {
+                        self.finish_or_bisect_fast_path_refusal(
+                            group_id,
+                            error,
+                            fallback_inputs,
                             member_outcomes,
-                        },
-                        plan: None,
-                    })
+                            has_active_plan,
+                            telemetry,
+                        )
+                        .await
+                    }
+                    invite_plans::StagedInviteCommitOutcome::PublishFailed {
+                        commit_id_hex,
+                        error,
+                    } => {
+                        if self.invite_plan_commit_is_still_pending(group_id, &commit_id_hex)? {
+                            return Err(error);
+                        }
+                        self.finish_or_bisect_fast_path_refusal(
+                            group_id,
+                            error,
+                            fallback_inputs,
+                            member_outcomes,
+                            has_active_plan,
+                            telemetry,
+                        )
+                        .await
+                    }
+                    invite_plans::StagedInviteCommitOutcome::HeldUnresolved {
+                        effects,
+                        summary,
+                    }
+                    | invite_plans::StagedInviteCommitOutcome::Published {
+                        effects, summary, ..
+                    } => {
+                        self.finish_confirmed_invite_local_side_effects(
+                            group_id,
+                            &audit_context,
+                            &effects,
+                            telemetry,
+                        );
+                        self.emit_group_invite_notification_with_telemetry(group_id, telemetry)
+                            .await;
+                        Ok(crate::AppInviteMembersOutcome {
+                            result: crate::GroupMemberResult {
+                                operation: Some(summary),
+                                member_outcomes,
+                            },
+                            plan: None,
+                        })
+                    }
                 }
             }
         }?;

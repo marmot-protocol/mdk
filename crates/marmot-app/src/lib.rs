@@ -329,10 +329,10 @@ pub use invite_deliveries::{
     WelcomeDeliveryState, WelcomeRelayCounts,
 };
 pub use invite_plans::{
-    AppInviteMembersOutcome, AppInvitePlan, AppInvitePlanBatch, AppInvitePlanHoldReason,
-    AppInvitePlanInFlight, AppInvitePlanInFlightState, AppInvitePlanMember,
-    AppInvitePlanMemberFailure, AppInvitePlanMemberStatus, AppInvitePlanSource,
-    AppInvitePlanStatus, AppInviteTreeMode,
+    AppExpiredInvitation, AppInviteMembersOutcome, AppInvitePlan, AppInvitePlanBatch,
+    AppInvitePlanHoldReason, AppInvitePlanInFlight, AppInvitePlanInFlightState,
+    AppInvitePlanMember, AppInvitePlanMemberFailure, AppInvitePlanMemberStatus,
+    AppInvitePlanSource, AppInvitePlanStatus, AppInviteTreeMode,
 };
 pub use marmot_observability::{
     AppPerformanceOperationSnapshot, AppPerformanceSnapshot, AppPerformanceTelemetry,
@@ -2741,6 +2741,10 @@ impl MarmotApp {
             #[cfg(test)]
             fail_next_convergence_retry_advance: false,
             #[cfg(test)]
+            fail_next_founding_invite_plan_persist: false,
+            #[cfg(test)]
+            fail_next_founding_sibling_claim: false,
+            #[cfg(test)]
             test_fail_invite_plan_pre_batch_at_confirmed: None,
             #[cfg(test)]
             test_fail_invite_plan_stage_for_account_hex: None,
@@ -2750,6 +2754,8 @@ impl MarmotApp {
             history_dispatch_changed: Default::default(),
             ratchet_tree_fetch_changed: Default::default(),
             ratchet_tree_receive: Box::default(),
+            ratchet_tree_custody_changed: Default::default(),
+            ratchet_tree_custody_in_flight: HashSet::new(),
             backups_configured: None,
             encrypted_media_not_required_epochs: HashMap::new(),
             checkpoint_route_refresh_recomputes: 0,

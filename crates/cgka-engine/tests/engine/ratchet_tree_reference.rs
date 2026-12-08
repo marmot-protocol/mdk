@@ -34,8 +34,11 @@ use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledContent, 
 use cgka_traits::maintenance::{KeyPackageLifecycleState, OsEntropy, WallClock};
 use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
 use cgka_traits::ratchet_tree_reference::{
-    RATCHET_TREE_AEAD_AAD, RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
-    RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator, RatchetTreeReference,
+    OutboundRatchetTreeBlobState, OutboundRatchetTreeMode, RATCHET_TREE_AEAD_AAD,
+    RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
+    RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RATCHET_TREE_REFERENCE_VERSION,
+    RatchetTreeCustodyPolicy, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+    RatchetTreeReference,
 };
 use cgka_traits::storage::{
     AccountDeviceSignerStorage as _, DeviceGroupWelcomeStorage as _, DisbandTombstoneStorage as _,
@@ -1689,4 +1692,1116 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
             "expected Ready from inspect_rejoin_welcome_for_ratchet_tree_fetch, got {other:?}"
         ),
     }
+}
+
+fn pr5_feature_registry() -> cgka_engine::FeatureRegistry {
+    use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+    use cgka_traits::ratchet_tree_reference::{
+        RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_FEATURE,
+    };
+    let mut reg = cgka_engine::FeatureRegistry::new();
+    reg.register(
+        RATCHET_TREE_REFERENCE_FEATURE,
+        CapabilityRequirement {
+            requires: RATCHET_TREE_REFERENCE_CAPABILITY,
+            level: RequirementLevel::Optional,
+            description: "external ratchet tree reference",
+        },
+    );
+    reg
+}
+
+fn build_client_with_clock(
+    seed: &[u8],
+    clock: FixedClock,
+) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let engine = EngineBuilder::new(storage.clone())
+        .identity(pad32(seed))
+        .account_identity_proof_signer(support::proof_signer(seed))
+        .protocol_profile(ProtocolProfile::Current)
+        .ciphersuite(DEFAULT_CIPHERSUITE)
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE])
+        .feature_registry(pr5_feature_registry())
+        .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
+    (engine, storage)
+}
+
+fn reopen_client_with_clock(
+    seed: &[u8],
+    storage: SqliteAccountStorage,
+    clock: FixedClock,
+) -> Engine<SqliteAccountStorage> {
+    EngineBuilder::new(storage)
+        .identity(pad32(seed))
+        .account_identity_proof_signer(support::proof_signer(seed))
+        .protocol_profile(ProtocolProfile::Current)
+        .ciphersuite(DEFAULT_CIPHERSUITE)
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE])
+        .feature_registry(pr5_feature_registry())
+        .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap()
+}
+
+fn rebuild_kp_without_0xf2e1(
+    client: &mut Engine<SqliteAccountStorage>,
+    storage: &SqliteAccountStorage,
+) -> cgka_traits::engine::KeyPackage {
+    let mut kp = client.fresh_key_package().unwrap();
+    let msg = MlsMessageIn::tls_deserialize_exact(&kp.bytes).unwrap();
+    let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract() else {
+        panic!("expected MLS KeyPackage");
+    };
+    let crypto = new_crypto();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+    let parsed = kp_in
+        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .unwrap();
+    let signer_row = storage
+        .account_device_signer(&client.self_id())
+        .unwrap()
+        .unwrap();
+    let signer = SignatureKeyPair::read(
+        storage.mls_storage(),
+        &signer_row.mls_signature_public_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .unwrap();
+    let mut caps_exts = parsed.leaf_node().capabilities().extensions().to_vec();
+    caps_exts.retain(|ext| *ext != ExtensionType::from(RATCHET_TREE_REFERENCE_EXTENSION_TYPE));
+    let caps = openmls::prelude::Capabilities::new(
+        None,
+        Some(&[DEFAULT_CIPHERSUITE]),
+        Some(&caps_exts),
+        Some(parsed.leaf_node().capabilities().proposals()),
+        Some(parsed.leaf_node().capabilities().credentials()),
+    );
+    let bundle = MlsKeyPackage::builder()
+        .leaf_node_capabilities(caps)
+        .leaf_node_extensions(parsed.leaf_node().extensions().clone())
+        .build(
+            DEFAULT_CIPHERSUITE,
+            &provider,
+            &signer,
+            CredentialWithKey {
+                credential: parsed.leaf_node().credential().clone(),
+                signature_key: parsed.leaf_node().signature_key().clone(),
+            },
+        )
+        .unwrap();
+    let kp_ref = bundle.key_package().hash_ref(provider.crypto()).unwrap();
+    OpenMlsStorageProvider::write_key_package(storage.mls_storage(), &kp_ref, &bundle).unwrap();
+    let out: MlsMessageOut = bundle.key_package().clone().into();
+    kp.bytes = out.tls_serialize_detached().unwrap();
+    kp
+}
+
+fn legacy_kp_without_0xf2e1_or_components(
+    seed: &[u8],
+    include_account_devices: bool,
+) -> (
+    Engine<SqliteAccountStorage>,
+    SqliteAccountStorage,
+    cgka_traits::engine::KeyPackage,
+) {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut engine = if include_account_devices {
+        build_client(seed).0
+    } else {
+        EngineBuilder::new(storage.clone())
+            .identity(pad32(seed))
+            .account_identity_proof_signer(support::proof_signer(seed))
+            .protocol_profile(ProtocolProfile::Current)
+            .ciphersuite(DEFAULT_CIPHERSUITE)
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE])
+            .supported_app_components([])
+            .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
+            .peeler(Box::new(MockPeeler))
+            .build()
+            .unwrap()
+    };
+    let kp = rebuild_kp_without_0xf2e1(&mut engine, &storage);
+    (engine, storage, kp)
+}
+
+#[test]
+fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1() {
+    let clock = FixedClock::at(APP_TIME);
+    let (mut alice, _alice_storage) = build_client_with_clock(b"pr5-r7-alice", clock.clone());
+    let (mut bob, _bob_storage) = build_client_with_clock(b"pr5-r7-bob", clock.clone());
+    let (mut carol, _carol_storage) = build_client_with_clock(b"pr5-r7-carol", clock.clone());
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
+
+    assert!(
+        alice
+            .key_package_supports_ratchet_tree_reference(&bob_kp)
+            .unwrap()
+    );
+
+    let (gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "r7-group".into(),
+            description: String::new(),
+            members: vec![bob_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    let (bob_msg, bob_peeled) = peeled_external_welcome(
+        b"bob-founding",
+        Some(alice.self_id()),
+        bob.self_id(),
+        welcomes[0].payload.ciphertext.clone(),
+        Timestamp(APP_TIME),
+        None,
+        None,
+    );
+    assert_eq!(
+        bob.ingest_unsealed_with_ratchet_tree(bob_msg, Ok(bob_peeled), None)
+            .unwrap(),
+        IngestOutcome::Processed
+    );
+
+    let group_record = alice.group_record(&gid).unwrap();
+    assert!(
+        !group_record
+            .required_capabilities
+            .extensions
+            .contains(&RATCHET_TREE_REFERENCE_EXTENSION_TYPE),
+        "0xF2E1 must NEVER enter group RequiredCapabilities"
+    );
+
+    // Stage Carol's invite using ExternalReference mode.
+    let ext_res = alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![carol_kp],
+                initial_admins: vec![],
+            },
+            OutboundRatchetTreeMode::ExternalReference,
+            None,
+        )
+        .unwrap();
+    let SendResult::GroupEvolution {
+        msg: commit_msg,
+        welcomes: carol_welcomes,
+        pending: commit_pending,
+    } = ext_res
+    else {
+        panic!("expected GroupEvolution");
+    };
+    assert_eq!(carol_welcomes.len(), 1);
+    let staged_blob = alice
+        .outbound_ratchet_tree_blob_for_commit(&gid, &commit_msg.id)
+        .unwrap()
+        .expect("staged blob persisted");
+    assert_eq!(
+        staged_blob.state,
+        OutboundRatchetTreeBlobState::PendingUpload
+    );
+    let custody = alice
+        .list_ratchet_tree_invite_custody(
+            Some(&gid),
+            Some(RatchetTreeInviteCustodyState::Unreleased),
+        )
+        .unwrap();
+    assert_eq!(custody.len(), 1);
+
+    let locator = RatchetTreeLocator::canonical_blossom_v1(
+        "https://blossom.example",
+        &staged_blob.blob_sha256,
+    )
+    .unwrap();
+    alice
+        .attach_staged_ratchet_tree_locators(
+            &staged_blob.blob_sha256,
+            std::slice::from_ref(&locator),
+        )
+        .unwrap();
+    let uploaded_blob = alice
+        .outbound_ratchet_tree_blob(&staged_blob.blob_sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(uploaded_blob.state, OutboundRatchetTreeBlobState::Uploaded);
+    assert!(uploaded_blob.available_until.is_none());
+
+    // Confirm commit: unsealed Welcome promotes to ConfirmedCommit & stays unsealed until bind.
+    alice.confirm_published(commit_pending).unwrap();
+    let (owed_unsealed, unread) = alice.unsealed_owed_welcomes_with_refs().unwrap();
+    assert!(!unread);
+    let owed_unsealed: Vec<_> = owed_unsealed
+        .into_iter()
+        .filter(|(_, pending_ref)| pending_ref.is_some())
+        .collect();
+    assert_eq!(owed_unsealed.len(), 1);
+    let (carol_unsealed, pending_ref) = &owed_unsealed[0];
+    let pending_ref = pending_ref.expect("ConfirmedCommit carries pending ratchet_tree ref");
+    assert_eq!(pending_ref.blob_sha256, staged_blob.blob_sha256);
+
+    // Seal + bind atomically sets released_at and available_until = released_at + retention.
+    let available_until = APP_TIME + alice.ratchet_tree_custody_policy().retention_secs;
+    let reference = uploaded_blob.to_reference(available_until).unwrap();
+    let sealed_carol = cgka_traits::engine::SealedWelcome {
+        local_id: carol_unsealed.local_id.clone(),
+        message: raw_welcome_message(
+            sha256_id(b"carol-sealed-ext"),
+            carol_unsealed.payload.ciphertext.clone(),
+            carol_unsealed.recipient.clone(),
+        ),
+    };
+    alice
+        .bind_sealed_ratchet_tree_welcomes(
+            std::slice::from_ref(&sealed_carol),
+            &[(pending_ref.blob_sha256, APP_TIME, available_until)],
+            None,
+        )
+        .unwrap();
+    let released_blob = alice
+        .outbound_ratchet_tree_blob(&pending_ref.blob_sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(released_blob.state, OutboundRatchetTreeBlobState::Released);
+    assert_eq!(released_blob.available_until, Some(available_until));
+
+    // Verify Carol's MlsGroupInfo has NO inline ratchet_tree extension, and Carol joins via Blossom blob!
+    let welcome_msg_in =
+        MlsMessageIn::tls_deserialize_exact(&carol_unsealed.payload.ciphertext).unwrap();
+    assert!(matches!(
+        welcome_msg_in.extract(),
+        MlsMessageBodyIn::Welcome(_)
+    ));
+    let (carol_msg, carol_peeled) = peeled_external_welcome(
+        b"carol-ext-join",
+        Some(alice.self_id()),
+        carol.self_id(),
+        carol_unsealed.payload.ciphertext.clone(),
+        Timestamp(APP_TIME + 1),
+        None,
+        Some(reference.clone()),
+    );
+    let tree_key = match carol
+        .inspect_welcome_for_ratchet_tree_fetch(&carol_msg, &carol_peeled)
+        .unwrap()
+    {
+        RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
+        other => panic!("expected Ready inspection, got {other:?}"),
+    };
+    let tree_bytes =
+        decrypt_and_verify_ratchet_tree_blob(&released_blob.ciphertext, &reference, &tree_key)
+            .unwrap();
+    assert_eq!(
+        carol
+            .ingest_unsealed_with_ratchet_tree(carol_msg, Ok(carol_peeled), Some(&tree_bytes))
+            .unwrap(),
+        IngestOutcome::Processed
+    );
+    assert_eq!(carol.members(&gid).unwrap().len(), 3);
+
+    // Subsequent inline invite (to Dave WITHOUT 0xF2E1) on the SAME group STILL carries the inline ratchet tree!
+    let _ = bob.ingest(commit_msg).unwrap();
+    let (mut dave, dave_storage) = build_client_with_clock(b"pr5-r7-dave", clock);
+    let dave_kp = rebuild_kp_without_0xf2e1(&mut dave, &dave_storage);
+    assert!(
+        !alice
+            .key_package_supports_ratchet_tree_reference(&dave_kp)
+            .unwrap()
+    );
+    let dave_res = alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![dave_kp],
+                initial_admins: vec![],
+            },
+            OutboundRatchetTreeMode::Inline,
+            None,
+        )
+        .unwrap();
+    let SendResult::GroupEvolution {
+        msg: _,
+        welcomes: dave_welcomes,
+        pending: dave_pending,
+    } = dave_res
+    else {
+        panic!("expected inline GroupEvolution for Dave");
+    };
+    alice.confirm_published(dave_pending).unwrap();
+    let (dave_msg, dave_peeled) = peeled_external_welcome(
+        b"dave-inline-after-ext",
+        Some(alice.self_id()),
+        dave.self_id(),
+        dave_welcomes[0].payload.ciphertext.clone(),
+        Timestamp(APP_TIME + 2),
+        None,
+        None,
+    );
+    assert_eq!(
+        dave.ingest_unsealed_with_ratchet_tree(dave_msg, Ok(dave_peeled), None)
+            .unwrap(),
+        IngestOutcome::Processed,
+        "inline Welcome after an external Commit must still carry its ratchet_tree and join!"
+    );
+    assert_eq!(dave.members(&gid).unwrap().len(), 4);
+}
+
+#[test]
+fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
+    let clock = FixedClock::at(APP_TIME);
+    let (mut alice, alice_storage) = build_client_with_clock(b"pr5-condemn-alice", clock.clone());
+    let (mut bob, _) = build_client_with_clock(b"pr5-condemn-bob", clock.clone());
+    let (mut carol, _) = build_client_with_clock(b"pr5-condemn-carol", clock.clone());
+
+    let (gid, _) = alice
+        .create_group(CreateGroupRequest {
+            name: "condemn-group".into(),
+            description: String::new(),
+            members: vec![bob.fresh_key_package().unwrap()],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+
+    // Case A: publish_failed condemns staged blob immediately while preserving locator + secret key.
+    let res = alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![carol.fresh_key_package().unwrap()],
+                initial_admins: vec![],
+            },
+            OutboundRatchetTreeMode::ExternalReference,
+            None,
+        )
+        .unwrap();
+    let SendResult::GroupEvolution { msg, pending, .. } = res else {
+        panic!("expected GroupEvolution");
+    };
+    let blob_a = alice
+        .outbound_ratchet_tree_blob_for_commit(&gid, &msg.id)
+        .unwrap()
+        .unwrap();
+    let loc_a =
+        RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &blob_a.blob_sha256)
+            .unwrap();
+    alice
+        .attach_staged_ratchet_tree_locators(&blob_a.blob_sha256, &[loc_a])
+        .unwrap();
+    alice.publish_failed(pending).unwrap();
+    let after_a = alice
+        .outbound_ratchet_tree_blob(&blob_a.blob_sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_a.state, OutboundRatchetTreeBlobState::Condemned);
+    assert!(after_a.ciphertext.is_empty());
+    assert_eq!(after_a.locators.len(), 1);
+    assert_eq!(after_a.upload_secret_key, blob_a.upload_secret_key);
+
+    // Case B: Hydration after crash with staged pre-publish commit clears commit and condemns blob.
+    let res_b = alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![carol.fresh_key_package().unwrap()],
+                initial_admins: vec![],
+            },
+            OutboundRatchetTreeMode::ExternalReference,
+            None,
+        )
+        .unwrap();
+    let SendResult::GroupEvolution { msg: msg_b, .. } = res_b else {
+        panic!("expected GroupEvolution");
+    };
+    let blob_b = alice
+        .outbound_ratchet_tree_blob_for_commit(&gid, &msg_b.id)
+        .unwrap()
+        .unwrap();
+    let loc_b =
+        RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &blob_b.blob_sha256)
+            .unwrap();
+    alice
+        .attach_staged_ratchet_tree_locators(&blob_b.blob_sha256, &[loc_b])
+        .unwrap();
+    drop(alice);
+    let mut alice = reopen_client_with_clock(b"pr5-condemn-alice", alice_storage, clock);
+    alice.hydrate_all_stored_groups().unwrap();
+    let after_b = alice
+        .outbound_ratchet_tree_blob(&blob_b.blob_sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_b.state, OutboundRatchetTreeBlobState::Condemned);
+    assert!(after_b.locators.len() == 1);
+
+    // Case C: Refused founding write (`WelcomeSizeCheck` failure) condemns blob and deletes group.
+    struct AlwaysOversized;
+    impl cgka_traits::WelcomeSizeCheck for AlwaysOversized {
+        fn oversized_welcome(
+            &self,
+            _welcomes: &[cgka_traits::engine::OutboundWelcome],
+        ) -> Option<cgka_traits::EventSizeClass> {
+            Some(cgka_traits::EventSizeClass::From64To128Kib)
+        }
+    }
+    let prepared = alice
+        .prepare_founding_create_reference(
+            CreateGroupRequest {
+                name: "ext-founding-refused".into(),
+                description: String::new(),
+                members: vec![bob.fresh_key_package().unwrap()],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            },
+            DEFAULT_CIPHERSUITE,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let ext_gid = prepared.group_id().clone();
+    let ext_sha = *prepared.blob_sha256();
+    alice
+        .attach_staged_ratchet_tree_locators(
+            &ext_sha,
+            &[
+                RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &ext_sha)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+    let err = alice
+        .commit_prepared_founding_create(prepared, Some(&AlwaysOversized), None)
+        .unwrap_err();
+    assert!(matches!(err, EngineError::EventTooLarge { .. }));
+    assert!(alice.group_record(&ext_gid).is_err());
+    let condemned_founding = alice.outbound_ratchet_tree_blob(&ext_sha).unwrap().unwrap();
+    assert_eq!(
+        condemned_founding.state,
+        OutboundRatchetTreeBlobState::Condemned
+    );
+}
+
+#[test]
+fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
+    let clock = FixedClock::at(APP_TIME);
+    let (mut alice, _) = build_client_with_clock(b"pr5-r12-alice", clock.clone());
+    alice.set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
+        retention_secs: 60,
+        repair_check_interval_secs: 10,
+    });
+    let (mut bob, _) = build_client_with_clock(b"pr5-r12-bob", clock.clone());
+    let (mut carol, _) = build_client_with_clock(b"pr5-r12-carol", clock.clone());
+    let (mut dave, _) = build_client_with_clock(b"pr5-r12-dave", clock.clone());
+    let (mut eve, _) = build_client_with_clock(b"pr5-r12-eve", clock.clone());
+
+    let (gid, _) = alice
+        .create_group(CreateGroupRequest {
+            name: "r12-group".into(),
+            description: String::new(),
+            members: vec![bob.fresh_key_package().unwrap()],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+
+    // Invite Carol + Dave with ExternalReference and release at APP_TIME (deadline = APP_TIME + 60).
+    let ext_res = alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![
+                    carol.fresh_key_package().unwrap(),
+                    dave.fresh_key_package().unwrap(),
+                ],
+                initial_admins: vec![],
+            },
+            OutboundRatchetTreeMode::ExternalReference,
+            None,
+        )
+        .unwrap();
+    let SendResult::GroupEvolution {
+        msg: add_msg,
+        pending,
+        ..
+    } = ext_res
+    else {
+        panic!("expected GroupEvolution");
+    };
+    let blob = alice
+        .outbound_ratchet_tree_blob_for_commit(&gid, &add_msg.id)
+        .unwrap()
+        .unwrap();
+    alice
+        .attach_staged_ratchet_tree_locators(
+            &blob.blob_sha256,
+            &[RatchetTreeLocator::canonical_blossom_v1(
+                "https://blossom.example",
+                &blob.blob_sha256,
+            )
+            .unwrap()],
+        )
+        .unwrap();
+    alice.confirm_published(pending).unwrap();
+
+    let (owed, _) = alice.unsealed_owed_welcomes_with_refs().unwrap();
+    let owed: Vec<_> = owed
+        .into_iter()
+        .filter(|(_, pending_ref)| pending_ref.is_some())
+        .collect();
+    assert_eq!(owed.len(), 2);
+    let available_until = APP_TIME + 60;
+    let reference = alice
+        .outbound_ratchet_tree_blob(&blob.blob_sha256)
+        .unwrap()
+        .unwrap()
+        .to_reference(available_until)
+        .unwrap();
+    let mut sealed = Vec::new();
+    let mut carol_welcome = None;
+    let mut dave_welcome_id = None;
+    for (w, _) in &owed {
+        let tid = sha256_id(w.local_id.as_slice());
+        if w.recipient == carol.self_id() {
+            carol_welcome = Some((w.clone(), tid.clone()));
+        } else {
+            dave_welcome_id = Some(tid.clone());
+        }
+        sealed.push(cgka_traits::engine::SealedWelcome {
+            local_id: w.local_id.clone(),
+            message: raw_welcome_message(tid, w.payload.ciphertext.clone(), w.recipient.clone()),
+        });
+    }
+    alice
+        .bind_sealed_ratchet_tree_welcomes(
+            &sealed,
+            &[(blob.blob_sha256, APP_TIME, available_until)],
+            None,
+        )
+        .unwrap();
+    let dave_welcome_id = dave_welcome_id.unwrap();
+
+    // Carol joins and sends an authenticated application message BEFORE deadline -> custody Joined, blob stays Released!
+    let (cw, _) = carol_welcome.unwrap();
+    let (cm, cp) = peeled_external_welcome(
+        b"carol-r12",
+        Some(alice.self_id()),
+        carol.self_id(),
+        cw.payload.ciphertext,
+        Timestamp(APP_TIME + 1),
+        None,
+        Some(reference.clone()),
+    );
+    let tkey = match carol
+        .inspect_welcome_for_ratchet_tree_fetch(&cm, &cp)
+        .unwrap()
+    {
+        RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let tree_bytes =
+        decrypt_and_verify_ratchet_tree_blob(&blob.ciphertext, &reference, &tkey).unwrap();
+    assert_eq!(
+        carol
+            .ingest_unsealed_with_ratchet_tree(cm, Ok(cp), Some(&tree_bytes))
+            .unwrap(),
+        IngestOutcome::Processed
+    );
+    let carol_payload = cgka_traits::app_event::MarmotAppEvent::new(
+        hex::encode(carol.self_id().as_slice()),
+        APP_TIME + 20,
+        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+        vec![],
+        "hello from carol",
+    )
+    .encode()
+    .unwrap();
+    let SendResult::ApplicationMessage { msg: carol_app, .. } = carol
+        .send(cgka_traits::engine::SendIntent::AppMessage {
+            group_id: gid.clone(),
+            payload: carol_payload,
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected AppMessage");
+    };
+    clock.0.store(APP_TIME + 20, Ordering::SeqCst);
+    alice.ingest(carol_app).unwrap();
+
+    let carol_custody = alice
+        .list_ratchet_tree_invite_custody(Some(&gid), Some(RatchetTreeInviteCustodyState::Joined))
+        .unwrap();
+    assert_eq!(carol_custody.len(), 1);
+    assert_eq!(
+        carol_custody[0].invitee_identity,
+        carol.self_id().as_slice()
+    );
+    // R8: NEVER delete released blob early on completion evidence!
+    assert_eq!(
+        alice
+            .outbound_ratchet_tree_blob(&blob.blob_sha256)
+            .unwrap()
+            .unwrap()
+            .state,
+        OutboundRatchetTreeBlobState::Released
+    );
+
+    // Before deadline: Dave's Welcome is still Owed and reconcile creates no expiry.
+    assert!(matches!(
+        alice
+            .outbound_welcome_status(&dave_welcome_id, Timestamp(APP_TIME + 30))
+            .unwrap(),
+        cgka_engine::engine::OutboundWelcomeStatus::Owed { .. }
+    ));
+    let pre_summary = alice.reconcile_ratchet_tree_custody(APP_TIME + 30).unwrap();
+    assert_eq!(pre_summary.blobs_condemned, 0);
+    assert_eq!(pre_summary.invites_expired, 0);
+
+    // Past available_until: delivery is PastDeadline, blob condemns, Dave becomes Expired (Carol stays Joined!).
+    clock.0.store(APP_TIME + 61, Ordering::SeqCst);
+    assert_eq!(
+        alice
+            .outbound_welcome_status(&dave_welcome_id, Timestamp(APP_TIME + 61))
+            .unwrap(),
+        cgka_engine::engine::OutboundWelcomeStatus::PastDeadline
+    );
+    let post_summary = alice.reconcile_ratchet_tree_custody(APP_TIME + 61).unwrap();
+    assert_eq!(post_summary.blobs_condemned, 1);
+    assert_eq!(post_summary.invites_expired, 1);
+    assert_eq!(
+        alice
+            .outbound_ratchet_tree_blob(&blob.blob_sha256)
+            .unwrap()
+            .unwrap()
+            .state,
+        OutboundRatchetTreeBlobState::Condemned
+    );
+    let expired = alice
+        .list_expired_ratchet_tree_invitations(Some(&gid))
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].invitee_identity, dave.self_id().as_slice());
+
+    // Now Alice removes silent Dave and invites Eve into the same tree (possibly reusing Dave's vacated slot):
+    // Dave's custody becomes RemovedOrReplaced (NEVER falsely Joined!).
+    let SendResult::GroupEvolution {
+        pending: rm_pending,
+        ..
+    } = alice
+        .send(cgka_traits::engine::SendIntent::RemoveMembers {
+            group_id: gid.clone(),
+            members: vec![dave.self_id()],
+        })
+        .unwrap()
+    else {
+        panic!("expected remove GroupEvolution");
+    };
+    alice.confirm_published(rm_pending).unwrap();
+    let SendResult::GroupEvolution {
+        pending: eve_pending,
+        ..
+    } = alice
+        .send(cgka_traits::engine::SendIntent::Invite {
+            group_id: gid.clone(),
+            key_packages: vec![eve.fresh_key_package().unwrap()],
+            initial_admins: vec![],
+        })
+        .unwrap()
+    else {
+        panic!("expected invite GroupEvolution");
+    };
+    alice.confirm_published(eve_pending).unwrap();
+    let dave_custody = alice
+        .list_ratchet_tree_invite_custody(
+            Some(&gid),
+            Some(RatchetTreeInviteCustodyState::RemovedOrReplaced),
+        )
+        .unwrap();
+    assert_eq!(dave_custody.len(), 1);
+    assert_eq!(dave_custody[0].invitee_identity, dave.self_id().as_slice());
+
+    assert!(
+        matches!(
+            alice.dismiss_expired_ratchet_tree_invitation(&dave_custody[0].custody_id),
+            Err(EngineError::Storage(cgka_traits::StorageError::NotFound))
+        ),
+        "RemovedOrReplaced custody row must not be dismissible as an expired invitation"
+    );
+}
+
+#[test]
+fn pr5_decision9_legacy_invitee_lacking_0x800d_refused_with_missing_required_capabilities() {
+    let clock = FixedClock::at(APP_TIME);
+    let (alice, _alice_storage) = build_client_with_clock(b"pr5-dec9-alice", clock.clone());
+    let (mut bob, _) = build_client_with_clock(b"pr5-dec9-bob", clock);
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let (_carol, _carol_storage, carol_legacy_kp) =
+        legacy_kp_without_0xf2e1_or_components(b"pr5-dec9-carol", false);
+
+    let req = CreateGroupRequest {
+        name: "dec9-group".into(),
+        description: String::new(),
+        members: vec![bob_kp.clone(), carol_legacy_kp.clone()],
+        required_features: vec![],
+        app_components: vec![],
+        initial_admins: vec![],
+    };
+    let err = alice
+        .validate_legacy_invitees_for_founded_group(
+            &req,
+            DEFAULT_CIPHERSUITE,
+            &[],
+            &[bob_kp],
+            &[carol_legacy_kp],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::MissingRequiredCapabilities { .. }),
+        "expected MissingRequiredCapabilities when legacy invitee lacks 0x800d required by founded group, got {err:?}"
+    );
+}
+
+#[test]
+fn bind_sealed_welcomes_rejects_external_row_without_blob_release() {
+    let clock = FixedClock::at(APP_TIME);
+    let (mut alice, _) = build_client_with_clock(b"bind-no-rel-alice", clock.clone());
+    let (mut bob, _) = build_client_with_clock(b"bind-no-rel-bob", clock);
+
+    let prepared = alice
+        .prepare_founding_create_reference(
+            CreateGroupRequest {
+                name: "ext-bind-guard".into(),
+                description: String::new(),
+                members: vec![bob.fresh_key_package().unwrap()],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            },
+            DEFAULT_CIPHERSUITE,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let group_id = prepared.group_id().clone();
+    let blob_sha256 = *prepared.blob_sha256();
+    alice
+        .attach_staged_ratchet_tree_locators(
+            &blob_sha256,
+            &[
+                RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &blob_sha256)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+    let (committed_gid, SendResult::FoundingGroupCreated { welcomes }) = alice
+        .commit_prepared_founding_create(prepared, None, None)
+        .unwrap()
+    else {
+        panic!("expected FoundingGroupCreated");
+    };
+    assert_eq!(committed_gid, group_id);
+    assert_eq!(welcomes.len(), 1);
+    let w = &welcomes[0];
+    let fake_sealed = cgka_traits::engine::SealedWelcome {
+        local_id: w.local_id.clone(),
+        message: raw_welcome_message(
+            sha256_id(w.local_id.as_slice()),
+            w.payload.ciphertext.clone(),
+            w.recipient.clone(),
+        ),
+    };
+
+    let err = alice
+        .bind_sealed_welcomes(&[fake_sealed], None)
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Backend(_)),
+        "expected EngineError::Backend refusing external Welcome bind without blob release, got {err:?}"
+    );
+
+    let preserved = alice
+        .unsealed_owed_welcomes_with_refs_for_group(&group_id)
+        .unwrap();
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].0.local_id, w.local_id);
+    assert_eq!(
+        preserved[0].1.map(|p| p.blob_sha256),
+        Some(blob_sha256),
+        "failed bind must preserve unsealed row with its pending ratchet_tree reference"
+    );
+}
+
+#[test]
+fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it() {
+    let clock = FixedClock::at(APP_TIME);
+    let (mut alice, alice_storage) = build_client_with_clock(b"pr5-r7-prop-alice", clock.clone());
+    let (mut bob, bob_storage) = build_client_with_clock(b"pr5-r7-prop-bob", clock.clone());
+    let (mut carol, _carol_storage) = build_client_with_clock(b"pr5-r7-prop-carol", clock.clone());
+    let (mut dave, dave_storage) = build_client_with_clock(b"pr5-r7-prop-dave", clock.clone());
+
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let dave_legacy_kp = rebuild_kp_without_0xf2e1(&mut dave, &dave_storage);
+    assert!(
+        !alice
+            .key_package_supports_ratchet_tree_reference(&dave_legacy_kp)
+            .unwrap()
+    );
+
+    let (gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "r7-stored-legacy-add".into(),
+            description: String::new(),
+            members: vec![bob_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![alice.self_id(), bob.self_id()],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    let (bob_msg, bob_peeled) = peeled_external_welcome(
+        b"bob-join-r7-prop",
+        Some(alice.self_id()),
+        bob.self_id(),
+        welcomes[0].payload.ciphertext.clone(),
+        Timestamp(APP_TIME),
+        None,
+        None,
+    );
+    assert_eq!(
+        bob.ingest_unsealed_with_ratchet_tree(bob_msg, Ok(bob_peeled), None)
+            .unwrap(),
+        IngestOutcome::Processed
+    );
+
+    // Store a valid standalone Add proposal from co-admin Bob for legacy Dave (no 0xF2E1)
+    // in Alice's OpenMLS proposal store and reload Alice's engine so the MlsGroup cache
+    // sees the stored proposal.
+    let dave_msg_in = MlsMessageIn::tls_deserialize_exact(dave_legacy_kp.bytes.as_slice()).unwrap();
+    let MlsMessageBodyIn::KeyPackage(dave_kp_in) = dave_msg_in.extract() else {
+        panic!("expected MLS KeyPackage");
+    };
+    let crypto = new_crypto();
+    let bob_provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, bob_storage.mls_storage());
+    let dave_validated = dave_kp_in
+        .validate(bob_provider.crypto(), ProtocolVersion::Mls10)
+        .unwrap();
+    let mls_gid = openmls::group::GroupId::from_slice(gid.as_slice());
+    let mut bob_mls = MlsGroup::load(bob_provider.storage(), &mls_gid)
+        .unwrap()
+        .expect("bob OpenMLS group");
+    let bob_binding = bob_storage
+        .account_device_signer(&bob.self_id())
+        .unwrap()
+        .unwrap();
+    let bob_sig = SignatureKeyPair::read(
+        bob_storage.mls_storage(),
+        &bob_binding.mls_signature_public_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .unwrap();
+    let (add_prop_out, _) = bob_mls
+        .propose_add_member(&bob_provider, &bob_sig, &dave_validated)
+        .unwrap();
+    let add_prop_payload = add_prop_out.tls_serialize_detached().unwrap();
+    let protocol_msg = MlsMessageIn::tls_deserialize_exact(&add_prop_payload)
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap();
+    {
+        let alice_provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+            &crypto,
+            alice_storage.mls_storage(),
+        );
+        let mut alice_mls = MlsGroup::load(alice_provider.storage(), &mls_gid)
+            .unwrap()
+            .expect("alice OpenMLS group");
+        let processed = alice_mls
+            .process_message(&alice_provider, protocol_msg)
+            .unwrap();
+        let openmls::prelude::ProcessedMessageContent::ProposalMessage(queued) =
+            processed.into_content()
+        else {
+            panic!("expected ProposalMessage");
+        };
+        alice_mls
+            .store_pending_proposal(alice_provider.storage(), *queued)
+            .unwrap();
+    }
+    drop(alice);
+    let mut alice = EngineBuilder::new(alice_storage.clone())
+        .identity(pad32(b"pr5-r7-prop-alice"))
+        .account_identity_proof_signer(support::proof_signer(b"pr5-r7-prop-alice"))
+        .protocol_profile(ProtocolProfile::Current)
+        .ciphersuite(DEFAULT_CIPHERSUITE)
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE])
+        .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
+    alice.hydrate_all_stored_groups().unwrap();
+
+    let pending_counts = || {
+        let alice_provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+            &crypto,
+            alice_storage.mls_storage(),
+        );
+        let group = MlsGroup::load(alice_provider.storage(), &mls_gid)
+            .unwrap()
+            .expect("alice OpenMLS group");
+        let pending = group.pending_proposals().count();
+        let staged_adds = group.pending_commit().map(|c| c.add_proposals().count());
+        (pending, staged_adds)
+    };
+    assert_eq!(pending_counts(), (1, None));
+
+    // Subcase (a): admin-grant external-reference invite excludes & preserves stored legacy Add.
+    let admin_ext_res = alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![carol_kp.clone()],
+                initial_admins: vec![carol.self_id()],
+            },
+            OutboundRatchetTreeMode::ExternalReference,
+            None,
+        )
+        .unwrap();
+    let SendResult::GroupEvolution {
+        welcomes: admin_welcomes,
+        pending: admin_pending,
+        ..
+    } = admin_ext_res
+    else {
+        panic!("expected GroupEvolution");
+    };
+    assert_eq!(admin_welcomes.len(), 1);
+    assert_eq!(admin_welcomes[0].recipient, carol.self_id());
+    assert_eq!(pending_counts(), (1, Some(1)));
+    alice.publish_failed(admin_pending).unwrap();
+    assert_eq!(pending_counts(), (1, None));
+
+    // Subcase (b): add-only external-reference invite also excludes & preserves stored legacy Add,
+    // confirms cleanly without Dave, and lets Carol join via the external ratchet tree.
+    let add_ext_res = alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![carol_kp],
+                initial_admins: vec![],
+            },
+            OutboundRatchetTreeMode::ExternalReference,
+            None,
+        )
+        .unwrap();
+    let SendResult::GroupEvolution {
+        msg: commit_msg,
+        welcomes: add_welcomes,
+        pending: add_pending,
+    } = add_ext_res
+    else {
+        panic!("expected GroupEvolution");
+    };
+    assert_eq!(add_welcomes.len(), 1);
+    assert_eq!(add_welcomes[0].recipient, carol.self_id());
+    assert_eq!(pending_counts(), (1, Some(1)));
+
+    let blob = alice
+        .outbound_ratchet_tree_blob_for_commit(&gid, &commit_msg.id)
+        .unwrap()
+        .expect("staged external blob");
+    let locator =
+        RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &blob.blob_sha256)
+            .unwrap();
+    alice
+        .attach_staged_ratchet_tree_locators(&blob.blob_sha256, &[locator])
+        .unwrap();
+    alice.confirm_published(add_pending).unwrap();
+
+    // Advancing the epoch clears unconsumed prior-epoch proposals without committing Dave;
+    // Dave is NOT in the confirmed roster and received no Welcome.
+    assert_eq!(pending_counts(), (0, None));
+    let members = alice.members(&gid).unwrap();
+    assert!(members.iter().any(|m| m.id == carol.self_id()));
+    assert!(!members.iter().any(|m| m.id == dave.self_id()));
+
+    let owed: Vec<_> = alice
+        .unsealed_owed_welcomes_with_refs_for_group(&gid)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, pending_ref)| pending_ref.is_some())
+        .collect();
+    assert_eq!(owed.len(), 1);
+    let (carol_unsealed, pending_ref) = &owed[0];
+    assert_eq!(carol_unsealed.recipient, carol.self_id());
+    let pending_ref = pending_ref.expect("confirmed external invite carries pending ref");
+    let available_until = APP_TIME + alice.ratchet_tree_custody_policy().retention_secs;
+    let uploaded_blob = alice
+        .outbound_ratchet_tree_blob(&pending_ref.blob_sha256)
+        .unwrap()
+        .unwrap();
+    let reference = uploaded_blob.to_reference(available_until).unwrap();
+    let sealed_carol = cgka_traits::engine::SealedWelcome {
+        local_id: carol_unsealed.local_id.clone(),
+        message: raw_welcome_message(
+            sha256_id(b"carol-ext-no-pending-prop"),
+            carol_unsealed.payload.ciphertext.clone(),
+            carol_unsealed.recipient.clone(),
+        ),
+    };
+    alice
+        .bind_sealed_ratchet_tree_welcomes(
+            &[sealed_carol],
+            &[(pending_ref.blob_sha256, APP_TIME, available_until)],
+            None,
+        )
+        .unwrap();
+    let (carol_msg, carol_peeled) = peeled_external_welcome(
+        b"carol-ext-join-no-prop",
+        Some(alice.self_id()),
+        carol.self_id(),
+        carol_unsealed.payload.ciphertext.clone(),
+        Timestamp(APP_TIME + 1),
+        None,
+        Some(reference.clone()),
+    );
+    let tree_key = match carol
+        .inspect_welcome_for_ratchet_tree_fetch(&carol_msg, &carol_peeled)
+        .unwrap()
+    {
+        RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let tree_bytes =
+        decrypt_and_verify_ratchet_tree_blob(&uploaded_blob.ciphertext, &reference, &tree_key)
+            .unwrap();
+    assert_eq!(
+        carol
+            .ingest_unsealed_with_ratchet_tree(carol_msg, Ok(carol_peeled), Some(&tree_bytes))
+            .unwrap(),
+        IngestOutcome::Processed
+    );
+    assert!(
+        carol
+            .members(&gid)
+            .unwrap()
+            .iter()
+            .any(|m| m.id == carol.self_id())
+    );
 }

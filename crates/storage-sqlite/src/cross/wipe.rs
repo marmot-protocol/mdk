@@ -273,6 +273,12 @@ impl SqliteAccountStorage {
                         &cgka_traits::GroupId::new(group_id.clone()),
                     )?;
                     super::routes::delete_group_recovery_state(&tx, &group_id)?;
+                    crate::protocol::storage::ratchet_tree_custody::condemn_group_blobs_tx(
+                        &tx,
+                        &group_id,
+                        "group_wiped",
+                        0,
+                    )?;
                     deleted = deleted.saturating_add(
                         tx.execute_cached(
                             "DELETE FROM app_invite_plans WHERE group_id_hex = ?1",

@@ -1022,7 +1022,11 @@ impl<S: StorageProvider> Engine<S> {
         Ok(outcome)
     }
 
-    pub(crate) fn do_send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
+    pub(crate) fn do_send_with_ratchet_tree_mode(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+    ) -> Result<SendResult, EngineError> {
         let group_id = self.validate_send_acceptance(&intent)?;
         self.resume_unfinished_staging_cleanup(&group_id)?;
         // Disband is an intent-persistence operation, not a Commit-preparation
@@ -1047,6 +1051,17 @@ impl<S: StorageProvider> Engine<S> {
             intent => intent,
         };
         if let Some(reason) = self.outbound_queue_reason(&group_id, &intent)? {
+            if ratchet_tree_mode
+                == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+            {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: crate::audit_helpers::send_intent_kind_str(&intent),
+                        reason: "external ratchet tree commit requires Stable without queueing",
+                    },
+                ));
+            }
             if matches!(&intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::GroupRecoveryUnsettled { group_id });
             }
@@ -1132,7 +1147,7 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         let prepare_started = self.monotonic.elapsed();
-        let result = self.do_send_ready(intent);
+        let result = self.do_send_ready_with_ratchet_tree_mode(intent, ratchet_tree_mode);
         self.engine_metrics
             .note_outbound_wire_prepare_ms(self.elapsed_ms_since(prepare_started));
         result

@@ -1614,6 +1614,9 @@ fn read_marker_error_code(error: &AppError) -> &'static str {
         AppError::MediaUnfetchable(_) => "read_marker_failed:media_unfetchable",
         AppError::MediaDownloadFailed(_) => "read_marker_failed:media_download_failed",
         AppError::BlobStore(_) => "read_marker_failed:blob_store",
+        AppError::RatchetTreeBlobUploadFailed => {
+            "read_marker_failed:ratchet_tree_blob_upload_failed"
+        }
         AppError::MediaUploadTimedOut => "read_marker_failed:media_upload_timed_out",
         AppError::UnsafeMediaFetch(_) => "read_marker_failed:unsafe_media_fetch",
         AppError::InvalidSticker(_) => "read_marker_failed:invalid_sticker",

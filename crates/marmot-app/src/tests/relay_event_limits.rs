@@ -20,6 +20,10 @@ fn app_with_config_and_event_limits(
     config: MarmotAppConfig,
 ) -> MarmotApp {
     let deployment = MarmotDeployment {
+        // Clearing media endpoints keeps > 64 KiB founding creates inline and
+        // offline for the fixture boundary checks instead of uploading
+        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
+        new_group_media_endpoints: Vec::new(),
         relay_event_limits: limits
             .iter()
             .map(|(relay, max_event_bytes)| RelayEventLimit {
@@ -591,6 +595,10 @@ fn queueing_app_with_event_limits(
     quiescence_ms: u64,
 ) -> MarmotApp {
     let deployment = MarmotDeployment {
+        // Clearing media endpoints keeps > 64 KiB founding creates inline and
+        // offline for the fixture boundary checks instead of uploading
+        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
+        new_group_media_endpoints: Vec::new(),
         relay_event_limits: limits
             .iter()
             .map(|(relay, max_event_bytes)| RelayEventLimit {

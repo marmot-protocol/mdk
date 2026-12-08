@@ -50,8 +50,9 @@ pub use runtime::{
     WelcomeRouteLookupPlan,
 };
 pub use session::{
-    CreateGroupEffects, GroupAuthorityView, HydrationProgress, PublishWork, QueuedIntentRef,
-    SessionConfig, SessionEffects, SessionError, SessionOpenTimings, SessionResult,
+    CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,
+    PublishWork, QueuedIntentRef, RatchetTreeCustodyReconcileSummary, SessionConfig,
+    SessionEffects, SessionError, SessionOpenTimings, SessionPreparedFoundingCreate, SessionResult,
 };
 // The session and the types only its own API hands out, for tests that drive
 // it directly. Production reaches the session only through the runtime.

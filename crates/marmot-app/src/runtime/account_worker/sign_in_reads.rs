@@ -246,6 +246,7 @@ impl AccountWorkerCommand {
             Self::InviteDeliveries { group_id, .. } => group_id.is_none(),
             Self::InvitePlans { group_id, .. } => group_id.is_none(),
             Self::InvitePlan { .. } => false,
+            Self::ExpiredInvitations { group_id, .. } => group_id.is_none(),
             // Commands that name an existing group.
             Self::Members { .. }
             | Self::MemberIdsPage { .. }
@@ -357,6 +358,7 @@ impl AccountWorkerCommand {
             | Self::WatchBackupRestore { .. }
             | Self::BackupSettings { .. }
             | Self::DismissHistoryNotice { .. }
+            | Self::DismissExpiredInvitation { .. }
             | Self::ConfirmGroupRejoin { .. }
             | Self::DeclineGroupRejoin { .. }
             | Self::SweepExpiredRetention { .. }

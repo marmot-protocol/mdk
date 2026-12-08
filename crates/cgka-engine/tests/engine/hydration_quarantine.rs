@@ -1295,6 +1295,162 @@ impl cgka_traits::storage::DeferredPeelGenerationStorage for FlakyGroupRecordSto
     }
 }
 
+impl cgka_traits::storage::RatchetTreeCustodyStorage for FlakyGroupRecordStorage {
+    fn put_outbound_ratchet_tree_blob(
+        &self,
+        blob: &cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob,
+    ) -> StorageResult<()> {
+        self.inner.put_outbound_ratchet_tree_blob(blob)
+    }
+    fn get_outbound_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
+        self.inner.get_outbound_ratchet_tree_blob(blob_sha256)
+    }
+    fn find_outbound_ratchet_tree_blob_by_commit(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
+        self.inner
+            .find_outbound_ratchet_tree_blob_by_commit(group_id, commit_id)
+    }
+    fn list_outbound_ratchet_tree_blobs(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
+    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
+        self.inner.list_outbound_ratchet_tree_blobs(group_id, state)
+    }
+    fn list_outbound_ratchet_tree_blob_metadata(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
+    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobMetadata>>
+    {
+        self.inner
+            .list_outbound_ratchet_tree_blob_metadata(group_id, state)
+    }
+    fn record_ratchet_tree_blob_attempted_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        attempted_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
+    ) -> StorageResult<()> {
+        self.inner
+            .record_ratchet_tree_blob_attempted_locators(blob_sha256, attempted_locators)
+    }
+    fn attach_ratchet_tree_blob_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
+        uploaded_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .attach_ratchet_tree_blob_locators(blob_sha256, locators, uploaded_at)
+    }
+    fn release_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+        released_at: u64,
+        available_until: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .release_ratchet_tree_blob(blob_sha256, released_at, available_until)
+    }
+    fn record_ratchet_tree_blob_verification(
+        &self,
+        blob_sha256: &[u8; 32],
+        verified_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)
+    }
+    fn schedule_ratchet_tree_blob_retry(
+        &self,
+        blob_sha256: &[u8; 32],
+        repair_attempts: u32,
+        next_retry_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .schedule_ratchet_tree_blob_retry(blob_sha256, repair_attempts, next_retry_at)
+    }
+    fn condemn_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+        reason: &str,
+        cancel_active_custody: bool,
+        now: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .condemn_ratchet_tree_blob(blob_sha256, reason, cancel_active_custody, now)
+    }
+    fn update_ratchet_tree_blob_delete_progress(
+        &self,
+        blob_sha256: &[u8; 32],
+        remaining_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
+        delete_attempts: u32,
+        next_retry_at: Option<u64>,
+    ) -> StorageResult<()> {
+        self.inner.update_ratchet_tree_blob_delete_progress(
+            blob_sha256,
+            remaining_locators,
+            delete_attempts,
+            next_retry_at,
+        )
+    }
+    fn delete_outbound_ratchet_tree_blob(&self, blob_sha256: &[u8; 32]) -> StorageResult<()> {
+        self.inner.delete_outbound_ratchet_tree_blob(blob_sha256)
+    }
+    fn put_ratchet_tree_invite_custody(
+        &self,
+        records: &[cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord],
+    ) -> StorageResult<()> {
+        self.inner.put_ratchet_tree_invite_custody(records)
+    }
+    fn get_ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
+    {
+        self.inner.get_ratchet_tree_invite_custody(custody_id)
+    }
+    fn list_ratchet_tree_invite_custody(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState>,
+    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
+    {
+        self.inner.list_ratchet_tree_invite_custody(group_id, state)
+    }
+    fn update_ratchet_tree_invite_custody_state(
+        &self,
+        custody_id: &str,
+        state: cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState,
+        observed_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .update_ratchet_tree_invite_custody_state(custody_id, state, observed_at)
+    }
+    fn dismiss_expired_ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+        observed_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .dismiss_expired_ratchet_tree_invite_custody(custody_id, observed_at)
+    }
+    fn condemn_group_ratchet_tree_blobs(
+        &self,
+        group_id: &GroupId,
+        reason: &str,
+        now: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .condemn_group_ratchet_tree_blobs(group_id, reason, now)
+    }
+}
+
 impl StorageProvider for FlakyGroupRecordStorage {
     type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
 

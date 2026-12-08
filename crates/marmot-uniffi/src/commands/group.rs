@@ -11,16 +11,17 @@ use cgka_traits::GroupId;
 
 use crate::Marmot;
 use crate::conversions::{
-    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
-    AppGroupMlsStateFfi, AppGroupRecordFfi, AppInvitePlanFfi, AppQuarantinedGroupFfi,
-    DetailedGroupCreationResultFfi, DisbandRequestFfi, GroupAppComponentFfi,
-    GroupCommitDeliveryFfi, GroupConversationSnapshotFfi, GroupCreationResultFfi, GroupDetailsFfi,
-    GroupInviteDeclineResultFfi, GroupInviteResultFfi, GroupMaintenanceStatusFfi,
-    GroupManagementStateFfi, GroupMemberActionStateFfi, GroupMutationResultFfi, GroupRosterFfi,
-    InviteMembersResultFfi, InviteMembersWithPlanResultFfi, KeyPackageMaintenanceStatusFfi,
-    MaintenanceRunSummaryFfi, MemberRefFfi, PeriodicMaintenancePolicyFfi, SendSummaryFfi,
-    group_conversation_snapshot_ffi, group_details_from_conversation_snapshot_ffi,
-    group_id_from_hex, group_management_state_ffi, group_roster_ffi, normalize_member_ref_ffi,
+    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppExpiredInvitationFfi, AppGroupMemberIdsFfi,
+    AppGroupMemberRecordFfi, AppGroupMlsStateFfi, AppGroupRecordFfi, AppInvitePlanFfi,
+    AppQuarantinedGroupFfi, DetailedGroupCreationResultFfi, DisbandRequestFfi,
+    GroupAppComponentFfi, GroupCommitDeliveryFfi, GroupConversationSnapshotFfi,
+    GroupCreationResultFfi, GroupDetailsFfi, GroupInviteDeclineResultFfi, GroupInviteResultFfi,
+    GroupMaintenanceStatusFfi, GroupManagementStateFfi, GroupMemberActionStateFfi,
+    GroupMutationResultFfi, GroupRosterFfi, InviteMembersResultFfi, InviteMembersWithPlanResultFfi,
+    KeyPackageMaintenanceStatusFfi, MaintenanceRunSummaryFfi, MemberRefFfi,
+    PeriodicMaintenancePolicyFfi, SendSummaryFfi, group_conversation_snapshot_ffi,
+    group_details_from_conversation_snapshot_ffi, group_id_from_hex, group_management_state_ffi,
+    group_roster_ffi, normalize_member_ref_ffi,
 };
 use crate::errors::MarmotKitError;
 
@@ -982,6 +983,35 @@ impl Marmot {
             .invite_plan(&account_ref, &plan_id)
             .await?
             .map(Into::into))
+    }
+
+    /// List durable unresolved expired-invitation observations for `group_id_hex`,
+    /// or across all groups of the account when `group_id_hex` is `None`.
+    pub async fn expired_invitations(
+        &self,
+        account_ref: String,
+        group_id_hex: Option<String>,
+    ) -> Result<Vec<AppExpiredInvitationFfi>, MarmotKitError> {
+        let group_id = group_id_hex.as_deref().map(group_id_from_hex).transpose()?;
+        Ok(self
+            .runtime
+            .expired_invitations(&account_ref, group_id.as_ref())
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Dismiss one durable expired-invitation observation locally by `custody_id`.
+    pub async fn dismiss_expired_invitation(
+        &self,
+        account_ref: String,
+        custody_id: String,
+    ) -> Result<(), MarmotKitError> {
+        Ok(self
+            .runtime
+            .dismiss_expired_invitation(&account_ref, &custody_id)
+            .await?)
     }
 
     pub async fn remove_members(

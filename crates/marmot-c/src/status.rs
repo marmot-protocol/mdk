@@ -250,6 +250,10 @@ pub enum MarmotStatus {
     /// A relay check of the account is running; nothing more was checked.
     /// Ask again once its rows stop saying `checking`.
     RelayCheckRunning = 135,
+    /// Uploading the external ratchet tree blob to configured Blossom media
+    /// endpoints failed before publishing, and an inline Welcome did not fit
+    /// relay limits. Nothing was sent or claimed; retry once endpoints recover.
+    RatchetTreeBlobUploadFailed = 136,
 }
 
 thread_local! {
@@ -382,6 +386,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::FollowListTooLarge => MarmotStatus::FollowListTooLarge,
         MarmotKitError::EventTooLarge { .. } => MarmotStatus::EventTooLarge,
         MarmotKitError::NoUsableRelay => MarmotStatus::NoUsableRelay,
+        MarmotKitError::RatchetTreeBlobUploadFailed => MarmotStatus::RatchetTreeBlobUploadFailed,
         MarmotKitError::InvalidChatListQuery { .. } => MarmotStatus::InvalidChatListQuery,
         MarmotKitError::RuntimeBusy => MarmotStatus::RuntimeBusy,
         MarmotKitError::AccountSessionBusy => MarmotStatus::AccountSessionBusy,
@@ -653,6 +658,7 @@ mod tests {
             MarmotKitError::NoUsableRelay,
             MarmotKitError::IncompatibleKeyPackage,
             MarmotKitError::RelayCheckRunning,
+            MarmotKitError::RatchetTreeBlobUploadFailed,
             MarmotKitError::MemberNotInGroup {
                 group_id_hex: "aa".into(),
                 member_id_hex: "bb".into(),
@@ -854,6 +860,14 @@ mod tests {
         assert_eq!(
             take_last_error().as_deref(),
             Some("a relay check of this account is already running")
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::RatchetTreeBlobUploadFailed) as i32,
+            136
+        );
+        assert_eq!(
+            take_last_error().as_deref(),
+            Some("ratchet tree blob upload failed")
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

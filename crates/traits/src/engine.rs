@@ -24,6 +24,7 @@ use crate::group::{Member, ProtocolProfile};
 use crate::group_context::{GroupContext, SecretBytes};
 use crate::group_recovery::{GroupMemberRecovery, GroupRecoverySource};
 use crate::ingest::{IngestOutcome, PeeledMessage};
+use crate::ratchet_tree_reference::RatchetTreeReference;
 use crate::transport::{EncryptedPayload, Timestamp, TransportMessage};
 use crate::transport_adapter::TransportEndpoint;
 use crate::types::{EpochId, GroupId, MemberId, MessageId};
@@ -51,6 +52,8 @@ pub struct WelcomeMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_package_ref: Option<Vec<u8>>,
     pub relays: Vec<TransportEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratchet_tree_reference: Option<RatchetTreeReference>,
 }
 
 impl WelcomeMetadata {
@@ -60,6 +63,7 @@ impl WelcomeMetadata {
             key_package_event_id,
             key_package_ref: None,
             relays,
+            ratchet_tree_reference: None,
         }
     }
 
@@ -69,6 +73,7 @@ impl WelcomeMetadata {
             key_package_event_id: MessageId::new(Vec::new()),
             key_package_ref: Some(key_package_ref),
             relays,
+            ratchet_tree_reference: None,
         }
     }
 }

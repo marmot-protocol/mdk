@@ -393,6 +393,7 @@ fn fuzz_inbox_sealer(cursor: &mut BoundedCursor<'_>) {
             key_package_event_id: MessageId::new(kp_id.to_vec()),
             key_package_ref: None,
             relays,
+            ratchet_tree_reference: None,
         }),
     };
 
