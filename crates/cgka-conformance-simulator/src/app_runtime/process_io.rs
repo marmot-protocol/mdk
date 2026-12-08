@@ -57,7 +57,7 @@ impl WireError {
 }
 impl From<AppError> for WireError {
     fn from(error: AppError) -> Self {
-        let kind = super::app_error_kind(&error).to_owned();
+        let kind = super::app_error_kind(&error).into_owned();
         let retryable = super::app_error_retryable(&error);
         let error = super::app_error(error);
         Self {
@@ -569,6 +569,13 @@ mod tests {
             AppError::RuntimeBusy,
             AppError::UnknownGroup("synthetic-secret".into()),
             AppError::GroupInviteNotPending,
+            AppError::AccountCatchUp(marmot_app::AccountCatchUpFailure::new(
+                "synthetic-secret".into(),
+                marmot_app::SyncFailureClassification::new(
+                    marmot_app::SyncFailureStage::AccountWorker,
+                    marmot_app::SyncErrorClass::Timeout,
+                ),
+            )),
         ] {
             let original = WireError::from(error);
             let restored = WireError::from(original.clone().app());
@@ -582,5 +589,20 @@ mod tests {
                     .contains("synthetic-secret")
             );
         }
+        let catch_up = WireError::from(AppError::AccountCatchUp(
+            marmot_app::AccountCatchUpFailure::new(
+                "synthetic-secret".into(),
+                marmot_app::SyncFailureClassification::new(
+                    marmot_app::SyncFailureStage::AccountWorker,
+                    marmot_app::SyncErrorClass::Timeout,
+                ),
+            ),
+        ));
+        assert_eq!(catch_up.kind, "account_catch_up(account_worker:timeout)");
+        assert!(
+            catch_up
+                .message
+                .contains("account_catch_up(account_worker:timeout)")
+        );
     }
 }

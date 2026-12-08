@@ -9,7 +9,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use cgka_traits::GroupId;
+use sha2::{Digest, Sha256};
 use storage_sqlite::AccountGroupPushGossipState;
+
+/// Above this member count, join-window push announces add a deterministic
+/// per-member spread so large-group joiners do not fire simultaneously at the
+/// end of the 2-minute base window (mdk#2102).
+const PUSH_JOIN_WINDOW_JITTER_THRESHOLD: usize = 10;
+const PUSH_JOIN_WINDOW_JITTER_PER_MEMBER_MS: u64 = 3_000;
+const PUSH_JOIN_WINDOW_JITTER_CAP_MS: u64 = 15 * 60 * 1_000;
 
 use super::PushGossipGate;
 use crate::AppError;
@@ -214,11 +222,46 @@ enum PushJoinWindow {
 }
 
 impl PushAnnounceTiming {
-    fn join_window(&self, state: Option<&AccountGroupPushGossipState>) -> PushJoinWindow {
+    fn effective_join_window_ms(
+        &self,
+        member_count: usize,
+        group_id: &[u8],
+        self_id: &[u8],
+    ) -> i64 {
+        let base_ms = millis(self.join_window);
+        if self.join_window.is_zero() || member_count <= PUSH_JOIN_WINDOW_JITTER_THRESHOLD {
+            return base_ms;
+        }
+        let max_jitter_ms = (member_count as u64)
+            .saturating_mul(PUSH_JOIN_WINDOW_JITTER_PER_MEMBER_MS)
+            .min(PUSH_JOIN_WINDOW_JITTER_CAP_MS);
+        let mut hasher = Sha256::new();
+        hasher.update(b"marmot-push-join-window-jitter-v1");
+        hasher.update((group_id.len() as u64).to_be_bytes());
+        hasher.update(group_id);
+        hasher.update((self_id.len() as u64).to_be_bytes());
+        hasher.update(self_id);
+        let digest = hasher.finalize();
+        let raw = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let jitter_ms = raw % max_jitter_ms.saturating_add(1);
+        base_ms.saturating_add(i64::try_from(jitter_ms).unwrap_or(i64::MAX))
+    }
+
+    fn join_window(
+        &self,
+        state: Option<&AccountGroupPushGossipState>,
+        member_count: usize,
+        group_id: &[u8],
+        self_id: &[u8],
+    ) -> PushJoinWindow {
         let Some(state) = state.filter(|state| state.joining_since_ms.is_some()) else {
             return PushJoinWindow::Closed;
         };
-        if state.joined_at_ms.is_some() && state.join_window_counted_ms >= millis(self.join_window)
+        if state.joined_at_ms.is_some()
+            && state.join_window_counted_ms
+                >= self.effective_join_window_ms(member_count, group_id, self_id)
         {
             PushJoinWindow::Ended
         } else {
@@ -229,8 +272,13 @@ impl PushAnnounceTiming {
     /// Whether a group message sent now owes the group the periodic announce:
     /// the join window is over and the device has not announced there within
     /// the interval, or ever.
-    fn periodic_due(&self, state: Option<&AccountGroupPushGossipState>, now_ms: i64) -> bool {
-        self.join_window(state) != PushJoinWindow::Open
+    fn periodic_due(
+        &self,
+        join_window: PushJoinWindow,
+        state: Option<&AccountGroupPushGossipState>,
+        now_ms: i64,
+    ) -> bool {
+        join_window != PushJoinWindow::Open
             && state
                 .and_then(|state| state.last_announced_at_ms)
                 .is_none_or(|announced| now_ms.saturating_sub(announced) >= millis(self.interval))
@@ -267,6 +315,37 @@ fn millis(duration: Duration) -> i64 {
 }
 
 impl AppClient {
+    /// Evaluate `group_id`'s push join window, reading the group's live member
+    /// count only while a join window is actually open (`joining_since_ms` is
+    /// set). Join-window announces — including `tokens: []` — carry `have` so
+    /// ranked peers can repair missing push tokens for this joiner.
+    fn push_join_window(
+        &self,
+        group_id: &GroupId,
+        state: Option<&AccountGroupPushGossipState>,
+    ) -> PushJoinWindow {
+        if state.is_none_or(|state| state.joining_since_ms.is_none()) {
+            return PushJoinWindow::Closed;
+        }
+        let member_count = self
+            .runtime
+            .group_record(group_id)
+            .map(|group| group.members.len())
+            .unwrap_or_else(|_| {
+                self.stored_group(group_id)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |group| group.members.len())
+            });
+        let self_id = self.runtime.self_id();
+        self.push_announce_timing.join_window(
+            state,
+            member_count,
+            group_id.as_slice(),
+            self_id.as_slice(),
+        )
+    }
+
     /// How this device shares `record` in `group_id`. A new or changed record
     /// after the join window, or with none opened, owes the group an
     /// announce, recorded before anything is sent. It goes in this share
@@ -297,7 +376,7 @@ impl AppClient {
                 return PushShareForm::Defer;
             }
         };
-        if self.push_announce_timing.join_window(state.as_ref()) == PushJoinWindow::Open {
+        if self.push_join_window(group_id, state.as_ref()) == PushJoinWindow::Open {
             return PushShareForm::Plain;
         }
         match self.is_new_own_push_record(record) {
@@ -501,9 +580,10 @@ impl AppClient {
             }
         };
         let now_ms = notifications::unix_now_ms();
+        let join_window = self.push_join_window(group_id, state.as_ref());
         if self
             .push_announce_timing
-            .periodic_due(state.as_ref(), now_ms)
+            .periodic_due(join_window, state.as_ref(), now_ms)
             && !self.announce_left_in_outbox(group_id, state.as_ref())
             && matches!(
                 self.record_push_announce_owed(group_id, now_ms),
@@ -536,7 +616,7 @@ impl AppClient {
             let Ok(group_id) = hex::decode(&state.group_id_hex).map(GroupId::new) else {
                 continue;
             };
-            if self.push_announce_timing.join_window(Some(&state)) == PushJoinWindow::Ended
+            if self.push_join_window(&group_id, Some(&state)) == PushJoinWindow::Ended
                 && !self.announce_left_in_outbox(&group_id, Some(&state))
             {
                 owed.insert(state.group_id_hex, state.announce_owed_at_ms);
@@ -549,7 +629,7 @@ impl AppClient {
             let Ok(group_id) = hex::decode(&state.group_id_hex).map(GroupId::new) else {
                 continue;
             };
-            if self.push_announce_timing.join_window(Some(&state)) != PushJoinWindow::Open
+            if self.push_join_window(&group_id, Some(&state)) != PushJoinWindow::Open
                 && !self.announce_left_in_outbox(&group_id, Some(&state))
             {
                 owed.insert(state.group_id_hex, state.announce_owed_at_ms);

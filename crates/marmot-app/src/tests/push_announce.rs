@@ -963,3 +963,61 @@ async fn a_change_whose_announce_debt_cannot_be_recorded_waits_for_its_retry() {
     assert_eq!(state.announce_owed_at_ms, None);
     assert!(!fx.alice.client.has_pending_push_registration_work());
 }
+
+/// mdk#2102: in groups larger than 10 members, join-window push announces must
+/// spread deterministically past the 2-minute base window rather than firing in
+/// a synchronized burst across all joiners at `join_window_counted_ms == 120_000`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_group_join_window_spreads_announces_past_base_window() {
+    let mut fx = Fixture::new().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let app = fx.alice.client.app.clone();
+    let home = app.account_home();
+
+    let mut joiners = Vec::new();
+    for index in 0..10 {
+        joiners.push(Device::create(&home, &app, &format!("member-{index:02}")).await);
+    }
+    let invitees: Vec<&str> = joiners
+        .iter()
+        .map(|device| device.account_id_hex.as_str())
+        .collect();
+    fx.alice
+        .client
+        .invite_members(&group, &invitees)
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+
+    // 12-member group (alice + bob + 10 joiners).
+    let base_ms = i64::try_from(PushAnnounceTiming::default().join_window.as_millis()).unwrap();
+    let mut due_at_base = 0usize;
+    for joiner in &mut joiners {
+        joiner.join(&relay, &group).await;
+        finish_post_join_fetch(joiner, &group);
+        joiner.can_fetch().await;
+        app.count_push_join_window_time(&joiner.label, base_ms)
+            .unwrap();
+        if joiner.client.has_due_push_announce() {
+            due_at_base += 1;
+        }
+    }
+    assert!(
+        due_at_base < joiners.len(),
+        "expected deterministic large-group spread to hold back joiners past the 120 s base window, but {due_at_base}/{} were due simultaneously",
+        joiners.len()
+    );
+
+    // Advancing past the maximum spread for 12 members (12 * 3 s = 36 s) makes every joiner due.
+    for joiner in &mut joiners {
+        app.count_push_join_window_time(&joiner.label, 36_000)
+            .unwrap();
+        assert!(
+            joiner.client.has_due_push_announce(),
+            "joiner {} must become due once the group-size spread completes",
+            joiner.label
+        );
+    }
+}

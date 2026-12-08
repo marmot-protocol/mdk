@@ -1099,6 +1099,17 @@ impl IntoAppNodeError for AppError {
             AppError::UnknownGroup(_) => "unknown_group",
             _ => "app_runtime_operation_failed",
         };
+        let message = match &self {
+            AppError::AccountCatchUp(failure) => {
+                let classification = failure.classification();
+                format!(
+                    "application runtime operation failed ({}:{})",
+                    classification.failure_stage.as_str(),
+                    classification.error_class.as_str(),
+                )
+            }
+            _ => "application runtime operation failed".into(),
+        };
         NodeErrorV1 {
             code: code.into(),
             category: if resource_failure {
@@ -1107,7 +1118,7 @@ impl IntoAppNodeError for AppError {
                 SubjectFailureCategory::Environment
             },
             retryable,
-            message: "application runtime operation failed".into(),
+            message,
         }
     }
 }
@@ -1197,5 +1208,23 @@ mod tests {
             response.body,
             NodeResponseBodyV1::Error(NodeErrorV1 { code, .. }) if code == "wrong_protocol"
         ));
+    }
+
+    #[test]
+    fn account_catch_up_node_error_exposes_stage_and_error_class() {
+        let error = AppError::AccountCatchUp(marmot_app::AccountCatchUpFailure::new(
+            "account worker catch-up timed out".into(),
+            marmot_app::SyncFailureClassification::new(
+                marmot_app::SyncFailureStage::AccountWorker,
+                marmot_app::SyncErrorClass::Timeout,
+            ),
+        ));
+        let node_error = error.into_node_error();
+        assert_eq!(node_error.code, "account_catch_up");
+        assert!(
+            node_error.message.contains("account_worker") && node_error.message.contains("timeout"),
+            "expected privacy-safe stage and error class in message, got: {}",
+            node_error.message
+        );
     }
 }

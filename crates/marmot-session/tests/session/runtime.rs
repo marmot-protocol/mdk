@@ -8938,3 +8938,328 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
             .is_err()
     );
 }
+
+/// mdk#2102: a retrying maintenance obligation with no in-flight evolution must
+/// reset back to `Quiet` when a peer's valid state-bearing input arrives, so
+/// held or failed committers do not keep hammering every 15 s behind peer traffic.
+#[tokio::test]
+async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_input() {
+    let dir = relaxed_storage_dir().unwrap();
+    let database = dir.path().join("alice.sqlite");
+    let key = SqlCipherKey::new("marmot retry quiet reset key").unwrap();
+    let mut initial = AccountDeviceRuntime::new(
+        current_session(database.clone(), &key, b"alice"),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![]),
+        RecordingKeyPackages::default(),
+    );
+    let (group_id, created) = initial
+        .create_group(CreateGroupRequest {
+            name: "retry quiet reset".into(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: Vec::new(),
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(created.failures.is_empty());
+    let mut maintenance_state = initial
+        .session()
+        .group_maintenance(&group_id)
+        .unwrap()
+        .unwrap();
+    maintenance_state.periodic_enrolled = false;
+    maintenance_state.next_periodic_rotation_at = None;
+    initial
+        .session()
+        .put_group_maintenance(&maintenance_state)
+        .unwrap();
+    let source_epoch = initial.session().epoch(&group_id).unwrap();
+    drop(initial);
+
+    let wall = Arc::new(TestWallClock::new(100_000));
+    let monotonic = Arc::new(TestMonotonicClock::default());
+    let mut runtime = AccountDeviceRuntime::new(
+        current_session(database, &key, b"alice"),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![])
+            .required_acks(1)
+            .with_group_route(
+                group_id.clone(),
+                group_id.as_slice().to_vec(),
+                vec![TransportEndpoint("wss://group-a.example".into())],
+            ),
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        monotonic.clone(),
+        Arc::new(TestRandom::new(0)),
+    )
+    .with_maintenance_timing(MaintenanceTiming::default());
+
+    let obligation_id = cgka_traits::MessageId::new(vec![0x41; 32]);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: obligation_id.clone(),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Retry,
+            created_at: cgka_traits::Timestamp(99_000),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            sampled_jitter_ms: 15_000,
+            not_before: None,
+            attempt_count: 1,
+            semantic_rearm_count: 0,
+            last_failure_code: Some("epoch_gap_hold".into()),
+        })
+        .unwrap();
+
+    // A valid peer commit/proposal resets the retrying obligation back to Quiet.
+    runtime.note_valid_state_bearing_input(&group_id).unwrap();
+    let after_reset = runtime
+        .session()
+        .maintenance_obligation(&obligation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_reset.phase, cgka_traits::MaintenancePhase::Quiet);
+    assert_eq!(after_reset.quiet_since, Some(wall.now()));
+    assert_eq!(after_reset.not_before, None);
+
+    // Maintenance does not send a SelfUpdate while the fresh 60 s quiet window lasts.
+    wall.set(100_015);
+    monotonic.set_millis(15_000);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(runtime.session().epoch(&group_id).unwrap(), source_epoch);
+    assert_eq!(
+        obligation_phase(&runtime, &obligation_id),
+        cgka_traits::MaintenancePhase::Quiet
+    );
+
+    // A retrying obligation that already owns an in-flight Attempting SelfUpdate
+    // evolution must remain in Retry so it keeps resuming until convergence supersedes it.
+    let in_flight_id = cgka_traits::MessageId::new(vec![0x43; 32]);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: in_flight_id.clone(),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Retry,
+            created_at: cgka_traits::Timestamp(99_000),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            sampled_jitter_ms: 15_000,
+            not_before: None,
+            attempt_count: 1,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+    runtime
+        .session()
+        .put_group_evolution(&cgka_traits::maintenance::DurableGroupEvolution {
+            id: cgka_traits::MessageId::new(vec![0x44; 32]),
+            group_id: group_id.clone(),
+            source_epoch,
+            target_epoch: cgka_traits::EpochId(source_epoch.0 + 1),
+            phase: cgka_traits::GroupEvolutionPhase::Attempting,
+            semantic: cgka_traits::GroupEvolutionSemantic::SelfUpdate {
+                trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+                obligation_id: Some(in_flight_id.clone()),
+            },
+            own_leaf_before_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            removal_members: Vec::new(),
+            signed_message_id: None,
+            pending_ref: None,
+        })
+        .unwrap();
+    runtime.note_valid_state_bearing_input(&group_id).unwrap();
+    assert_eq!(
+        obligation_phase(&runtime, &in_flight_id),
+        cgka_traits::MaintenancePhase::Retry,
+        "in-flight Attempting SelfUpdate must not be reset to Quiet"
+    );
+}
+
+/// mdk#2102: in groups larger than 10 members, post-join contention jitter
+/// scales beyond the 30 s small-group window and stale jitter deadlines from an
+/// offline gap re-arm instead of firing simultaneously on reopen.
+#[tokio::test]
+async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_stale() {
+    let dir = relaxed_storage_dir().unwrap();
+    let database = dir.path().join("founder.sqlite");
+    let key = SqlCipherKey::new("marmot large post join jitter key").unwrap();
+    let mut founder = AccountDeviceRuntime::new(
+        current_session(database.clone(), &key, b"founder"),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())]),
+        RecordingKeyPackages::default(),
+    );
+    let mut peers = Vec::new();
+    let mut peer_kps = Vec::new();
+    for idx in 1..=14u8 {
+        let peer_db = dir.path().join(format!("peer-{idx}.sqlite"));
+        let mut peer = current_session(peer_db, &key, &[idx; 8]);
+        peer_kps.push(peer.fresh_key_package().await.unwrap());
+        peers.push(peer);
+    }
+    let (group_id, _created) = founder
+        .create_group(CreateGroupRequest {
+            name: "fifteen members".into(),
+            description: String::new(),
+            members: peer_kps,
+            required_features: Vec::new(),
+            app_components: Vec::new(),
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let mut maintenance_state = founder
+        .session()
+        .group_maintenance(&group_id)
+        .unwrap()
+        .unwrap();
+    maintenance_state.periodic_enrolled = false;
+    maintenance_state.next_periodic_rotation_at = None;
+    founder
+        .session()
+        .put_group_maintenance(&maintenance_state)
+        .unwrap();
+    let source_epoch = founder.session().epoch(&group_id).unwrap();
+    assert_eq!(founder.group_record(&group_id).unwrap().members.len(), 15);
+    drop(founder);
+
+    let wall = Arc::new(TestWallClock::new(100_000));
+    let monotonic = Arc::new(TestMonotonicClock::default());
+    let mut runtime = AccountDeviceRuntime::new(
+        current_session(database, &key, b"founder"),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![])
+            .required_acks(1)
+            .with_group_route(
+                group_id.clone(),
+                group_id.as_slice().to_vec(),
+                vec![TransportEndpoint("wss://group-a.example".into())],
+            ),
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        monotonic.clone(),
+        Arc::new(TestRandom::new(0)),
+    )
+    .with_maintenance_timing(MaintenanceTiming::default());
+
+    let obligation_id = cgka_traits::MessageId::new(vec![0x42; 32]);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: obligation_id.clone(),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Quiet,
+            created_at: cgka_traits::Timestamp(99_000),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: Some(cgka_traits::Timestamp(99_900)),
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            sampled_jitter_ms: cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS,
+            not_before: None,
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+
+    // Quiet -> Jitter for 15 members scales max jitter to 15 * 3 s = 45 s (> 30 s).
+    runtime.run_due_maintenance().await.unwrap();
+    let jitter = runtime
+        .session()
+        .maintenance_obligation(&obligation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(jitter.phase, cgka_traits::MaintenancePhase::Jitter);
+    let expected_not_before = cgka_traits::Timestamp(100_000 + 45);
+    assert_eq!(jitter.not_before, Some(expected_not_before));
+
+    // Simulate a 2-minute offline/restart gap where `not_before` expired > 30 s ago:
+    // tick 1 must re-arm into the future instead of firing at t = 0.
+    wall.set(expected_not_before.0 + 120);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(runtime.session().epoch(&group_id).unwrap(), source_epoch);
+    let rearmed = runtime
+        .session()
+        .maintenance_obligation(&obligation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rearmed.phase, cgka_traits::MaintenancePhase::Jitter);
+    assert_eq!(
+        rearmed.not_before,
+        Some(cgka_traits::Timestamp(wall.now().0 + 45))
+    );
+
+    // A second stale wake (for example under a coarse 60 s cadence where each
+    // pass lands > 30 s past the re-armed deadline) must NOT re-arm again — it
+    // executes and completes instead of postponing forever.
+    wall.set(rearmed.not_before.unwrap().0 + 60);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        obligation_phase(&runtime, &obligation_id),
+        cgka_traits::MaintenancePhase::Complete
+    );
+    assert_eq!(
+        runtime.session().epoch(&group_id).unwrap().0,
+        source_epoch.0 + 1
+    );
+
+    // An overdue obligation (`operational_target_at <= now`) never re-arms on a
+    // stale wake, even on its very first stale pass in this runtime.
+    let overdue_id = cgka_traits::MessageId::new(vec![0x45; 32]);
+    let overdue_now = wall.now().0 + 1_000;
+    wall.set(overdue_now);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: overdue_id.clone(),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Jitter,
+            created_at: cgka_traits::Timestamp(99_000),
+            operational_target_at: Some(cgka_traits::Timestamp(overdue_now - 1)),
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            sampled_jitter_ms: cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS,
+            not_before: Some(cgka_traits::Timestamp(overdue_now - 120)),
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        obligation_phase(&runtime, &overdue_id),
+        cgka_traits::MaintenancePhase::Complete
+    );
+    assert_eq!(
+        runtime.session().epoch(&group_id).unwrap().0,
+        source_epoch.0 + 2
+    );
+}

@@ -356,6 +356,7 @@ async fn resumed_group_after_strfry_restart() {
     assert_eq!(status.groups.len(), 1);
     let group = GroupId::new(hex::decode(&status.groups[0].group_id_hex).unwrap());
 
+    catch_up_all(&participants).await;
     assert_group_agreement(&participants, &group, count).await;
     for participant in &participants {
         assert!(has_message(participant, &group, "strfry-process-founder-message").await);
