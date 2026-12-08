@@ -1,3 +1,3 @@
 ### Fixed
 
-- Background history recovery could delay sends and attachment downloads in unrelated chats on the same account. The worker now services pending sends and downloads while recovery continues (#4091).
+- Sends and attachment downloads in healthy chats now proceed while other chats recover history. After restart, a send no longer waits for an unrelated chat to retry a secondary relay that missed an already-published message (#4091).

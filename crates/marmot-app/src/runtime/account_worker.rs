@@ -1672,10 +1672,6 @@ async fn run_app_runtime_account_worker(
                 &account_label,
             )
             .await;
-            // A start gets no host connectivity edge, so wake the sends a
-            // previous process left backed off (mdk#2762).
-            wake_retained_sends_after_transport_start(&mut client, "startup_retained_send_wake");
-            schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
             if sync_summary_triggers_audit_tracker_update(&summary) {
                 shared.schedule_audit_log_tracker_update("startup_sync");
             }
@@ -1709,13 +1705,9 @@ async fn run_app_runtime_account_worker(
                 &account_label,
                 message.clone(),
             );
-            // Hydration may already have scheduled durable queued intents from
-            // a prior process. Initial transport activation failed before the
-            // normal sync path could drain those engine effects, so transfer
-            // their scheduling edge into the app client now. Queued intents do
-            // not require transport merely to drain; any incidental fanout
-            // failure remains retryable and is reported separately.
-            match client.drain_pending_session_events().await {
+            // Hydration may have restored queued intents before activation
+            // failed. Project those engine events without waiting for relay ACKs.
+            match client.drain_worker_open_events().await {
                 Ok(summary) => {
                     publish_app_runtime_summary_with_v5(
                         &mut client,
@@ -1759,6 +1751,16 @@ async fn run_app_runtime_account_worker(
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
+    wake_retained_sends_after_transport_start(
+        &mut client,
+        &mut scheduled_convergence,
+        if catch_up_result.is_ok() {
+            RetainedSendWake::BelowQuorum
+        } else {
+            RetainedSendWake::AtDeadline
+        },
+        "startup_retained_send_wake",
+    );
     // Replay commands deferred during the initial catch-up in arrival order, now
     // on live state. Coalesced `CatchUp` waiters are fulfilled at their position
     // with the initial catch-up's result. Replay uses the live command queue so
@@ -3758,7 +3760,7 @@ async fn run_app_runtime_account_worker(
                                         app.finish_client_open_network_maintenance(&mut reopened)
                                     })
                                     .await;
-                                    match crate::client::boxed(|| reopened.drain_pending_session_events()).await {
+                                    match crate::client::boxed(|| reopened.drain_worker_open_events()).await {
                                         Ok(summary) => {
                                             publish_app_runtime_summary_with_v5(&mut reopened,
                                                 &events,
@@ -3790,14 +3792,6 @@ async fn run_app_runtime_account_worker(
                                             );
                                         }
                                     }
-                                    // A reopen while the host's network
-                                    // stayed up gets no connectivity edge to
-                                    // release sends backed off by the outage
-                                    // that closed the old transport (mdk#2762).
-                                    wake_retained_sends_after_transport_start(
-                                        &mut reopened,
-                                        "reopen_retained_send_wake",
-                                    );
                                     let pending = crate::client::boxed(|| {
                                         reopened.retry_pending_push_registration_shares_best_effort()
                                     })
@@ -3837,9 +3831,11 @@ async fn run_app_runtime_account_worker(
                         // the watchdog or counts as a missed wake.
                         schedule = schedule::Schedule::opened();
                         maintenance_paused = client.runtime.maintenance_is_paused();
-                        schedule_pending_convergence_groups(
-                            &mut scheduled_convergence,
+                        wake_retained_sends_after_transport_start(
                             &mut client,
+                            &mut scheduled_convergence,
+                            RetainedSendWake::BelowQuorum,
+                            "reopen_retained_send_wake",
                         );
                         continue 'worker;
                     }
@@ -10725,22 +10721,42 @@ impl ScheduledConvergence {
 /// transport does not prove a relay is reachable, as activation succeeds with every
 /// relay unreachable, so each start or reopen costs one retry of each woken send. A
 /// failed retry keeps its attempt count and resumes its backoff from it. Sends that
-/// met quorum keep their secondary replication schedule. A start whose sync failed
-/// gets no wake here; its sends wait out their backoff unless a reopen or a
-/// connectivity edge wakes them first.
-fn wake_retained_sends_after_transport_start(client: &mut AppClient, method: &'static str) {
+/// met quorum keep their secondary replication schedule. If startup failed, all
+/// sends keep their stored deadlines.
+fn wake_retained_sends_after_transport_start(
+    client: &mut AppClient,
+    scheduled: &mut ScheduledConvergence,
+    scope: RetainedSendWake,
+    method: &'static str,
+) {
     // A Frozen wake-collection runtime (NSE) must neither wake main-app
     // outbound fanouts nor hydrate unrelated groups to inspect them.
     if client.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        schedule_pending_convergence_groups(scheduled, client);
         return;
     }
-    if let Err(error) = client.wake_retained_sends(RetainedSendWake::BelowQuorum) {
-        tracing::warn!(
+    let result = client.wake_retained_sends(scope);
+    schedule_pending_convergence_groups(scheduled, client);
+    match result {
+        Ok((_, cleanup)) => {
+            // A crash can leave a fanout after its last result was saved.
+            // It has no relay deadline, but the group must still project the
+            // result and retire the record, even if its schedule reads Idle.
+            for group_id in cleanup {
+                scheduled.schedule_after_pass(
+                    &group_id,
+                    ConvergenceScheduleState::PendingOutbound {
+                        retry_after_ms: None,
+                    },
+                );
+            }
+        }
+        Err(error) => tracing::warn!(
             target: "marmot_app::account_worker",
             method = method,
             error_kind = error.privacy_safe_kind(),
             "retained sends could not be woken after a transport start",
-        );
+        ),
     }
 }
 
