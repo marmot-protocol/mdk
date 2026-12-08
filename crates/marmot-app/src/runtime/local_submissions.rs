@@ -686,6 +686,39 @@ impl MarmotAppRuntime {
         .await
     }
 
+    /// [`Self::submit_prepared_media_snapshot`] as a reply to `target_message_id`,
+    /// with [`Self::submit_reply`]'s target rule and `e` and `q` tags. The draft is
+    /// consumed only while that revision is current and replies to the same target.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per prepared media reply field"
+    )]
+    pub async fn submit_prepared_media_reply_snapshot(
+        &self,
+        account: &str,
+        group: &GroupId,
+        target_message_id: String,
+        attachments: Vec<MediaAttachmentReference>,
+        caption: Option<String>,
+        client_token: String,
+        consuming_draft: Option<crate::MessageDraftRevision>,
+    ) -> Result<crate::LocalSendAcceptance, AppError> {
+        self.submit_local_message(
+            account,
+            group,
+            client_token,
+            LocalMessageRequest {
+                content: caption.unwrap_or_default(),
+                reply_to: Some(target_message_id),
+                attachments,
+                ..Default::default()
+            },
+            consuming_draft.map(LocalDraftAdmission::ConsumeIfCurrent),
+            None,
+        )
+        .await
+    }
+
     /// Persist local ownership and correlation before returning. Publication is
     /// independent of this future. Reusing a token with the same request returns
     /// the same identity unless its attempt was rejected before engine acceptance.

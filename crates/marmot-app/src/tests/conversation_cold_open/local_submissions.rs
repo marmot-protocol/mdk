@@ -1302,6 +1302,211 @@ async fn prepared_media_snapshot_rollback_preserves_both_draft_and_admission() {
     h.app.close_storage().unwrap();
 }
 
+/// The prepared-media fixture as a reply draft to the fixture's one message:
+/// the reply target, the captured revision and the uploaded payload.
+fn prepared_media_reply_fixture(
+    h: &History,
+) -> (String, crate::MessageDraftRevision, LocalMessageRequest) {
+    let target = format!("{:064x}", 0);
+    let (revision, mut request) = prepared_media_snapshot_fixture(h);
+    let group = hex::encode(h.group.as_slice());
+    let draft = h.app.message_draft("alice", &group).unwrap().unwrap();
+    let saved = h
+        .app
+        .save_message_draft_if_revision(
+            "alice",
+            &revision,
+            &draft.content,
+            Some(&target),
+            draft.media_attachments,
+        )
+        .unwrap();
+    request.reply_to = Some(target.clone());
+    (target, saved.revision, request)
+}
+
+/// A prepared media reply carries a text reply's `e` and `q` tags after its
+/// attachments, its token replays to the same send, and the same token with
+/// another target is refused as a changed request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_media_reply_threads_the_reply_and_replays_by_token() {
+    let h = History::new(1).await;
+    let group = hex::encode(h.group.as_slice());
+    let (target, _, request) = prepared_media_reply_fixture(&h);
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    let send = |target: String| {
+        runtime.submit_prepared_media_reply_snapshot(
+            "alice",
+            &h.group,
+            target,
+            request.attachments.clone(),
+            Some(request.content.clone()),
+            "media-reply".into(),
+            None,
+        )
+    };
+    let accepted = send(target.clone()).await.unwrap();
+    let row = h
+        .app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .timeline_message(&group, &accepted.message_id_hex)
+        .unwrap()
+        .unwrap();
+    let mut expected_tags: Vec<_> = request.attachments.iter().map(|a| a.imeta_tag()).collect();
+    expected_tags.push(vec!["e".into(), target.clone()]);
+    expected_tags.push(vec!["q".into(), target.clone()]);
+    assert_eq!(row.plaintext, "caption");
+    assert_eq!(row.tags, expected_tags);
+    assert_eq!(send(target).await.unwrap(), accepted);
+    match send(format!("{:064x}", 1)).await {
+        Err(AppError::InvalidAppMessagePayload(message)) => assert_eq!(
+            message,
+            "client token is already bound to another submission"
+        ),
+        Err(_) => panic!("a changed target returned the wrong error"),
+        Ok(_) => panic!("a changed target reused the token's send"),
+    }
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// After the composer draft moves on or is cleared, a media reply still
+/// admits whether the host passes no revision or its stale one, leaves the
+/// newer draft alone, and replays by token after a further draft change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_media_reply_admits_after_the_draft_moves_on() {
+    for (cleared, pass_stale_revision) in
+        [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let h = History::new(1).await;
+        let group = hex::encode(h.group.as_slice());
+        let (target, revision, request) = prepared_media_reply_fixture(&h);
+        let moved = if cleared {
+            h.app
+                .clear_message_draft_if_revision("alice", &revision)
+                .unwrap()
+        } else {
+            h.app
+                .save_message_draft_if_revision("alice", &revision, "next message", None, vec![])
+                .unwrap()
+        };
+        let runtime = MarmotAppRuntime::new(h.app.clone());
+        let send = || {
+            runtime.submit_prepared_media_reply_snapshot(
+                "alice",
+                &h.group,
+                target.clone(),
+                request.attachments.clone(),
+                Some(request.content.clone()),
+                "media-reply".into(),
+                pass_stale_revision.then(|| revision.clone()),
+            )
+        };
+        let accepted = send().await.unwrap();
+        let selected = h.app.selected_message_draft("alice", &group).unwrap();
+        assert_eq!(selected.revision, moved.revision);
+        assert_eq!(selected.draft, moved.draft);
+        let newer = h
+            .app
+            .save_message_draft_if_revision("alice", &moved.revision, "later", None, vec![])
+            .unwrap();
+        assert_eq!(send().await.unwrap(), accepted);
+        assert_eq!(
+            h.app
+                .selected_message_draft("alice", &group)
+                .unwrap()
+                .revision,
+            newer.revision
+        );
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+/// A media reply consumes the captured reply draft while it is still current,
+/// in the same admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_media_reply_consumes_its_current_reply_draft() {
+    let h = History::new(1).await;
+    let group = hex::encode(h.group.as_slice());
+    let (target, revision, request) = prepared_media_reply_fixture(&h);
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    runtime
+        .submit_prepared_media_reply_snapshot(
+            "alice",
+            &h.group,
+            target,
+            request.attachments,
+            Some(request.content),
+            "media-reply".into(),
+            Some(revision),
+        )
+        .await
+        .unwrap();
+    assert!(
+        h.app
+            .selected_message_draft("alice", &group)
+            .unwrap()
+            .draft
+            .is_none()
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// A blank reply target is refused with a text reply's error, and neither
+/// send is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_media_reply_refuses_a_blank_target_like_a_text_reply() {
+    let h = History::new(1).await;
+    let group = hex::encode(h.group.as_slice());
+    let (_, _, request) = prepared_media_reply_fixture(&h);
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    for (index, target) in ["", "   "].into_iter().enumerate() {
+        let media = runtime
+            .submit_prepared_media_reply_snapshot(
+                "alice",
+                &h.group,
+                target.into(),
+                request.attachments.clone(),
+                Some(request.content.clone()),
+                format!("media-{index}"),
+                None,
+            )
+            .await;
+        let text = runtime
+            .submit_reply(
+                "alice",
+                &h.group,
+                target.into(),
+                "text".into(),
+                format!("text-{index}"),
+            )
+            .await;
+        for (token, result) in [
+            (format!("media-{index}"), media),
+            (format!("text-{index}"), text),
+        ] {
+            match result {
+                Err(AppError::InvalidAppMessagePayload(message)) => {
+                    assert_eq!(message, "target message id cannot be empty")
+                }
+                Err(_) => panic!("{token}: a blank target returned the wrong error"),
+                Ok(_) => panic!("{token}: admitted a reply to a blank target"),
+            }
+            assert!(
+                h.app
+                    .account_storage("alice")
+                    .unwrap()
+                    .app_storage()
+                    .local_submission(&group, &token)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    runtime.shutdown_and_close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_edit_of_a_deleted_message_is_refused_at_admission() {
     // The prepared event skips the send preflight, so admission applies the

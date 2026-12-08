@@ -3492,6 +3492,10 @@ Read bounded fixed phases and migration progress without database or keystore qu
 
 C binding for [captured ordinary-media admission](../marmot-uniffi/LOCAL-SENDS.md#captured-ordinary-media-drafts). Inputs and the nullable captured revision are borrowed; free the owned result with `marmot_local_send_acceptance_free`. Use the matching generated header and native library.
 
+### `marmot_send_prepared_media_reply_with_client_token`
+
+`marmot_send_prepared_media_with_client_token` as a reply to the required `target_message_id`, under the [captured-media contract](../marmot-uniffi/LOCAL-SENDS.md#captured-ordinary-media-drafts). Inputs and the nullable captured revision are borrowed; free the owned result with `marmot_local_send_acceptance_free`. Use the matching generated header and native library.
+
 </details>
 
 <details>

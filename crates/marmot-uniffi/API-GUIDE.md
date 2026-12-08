@@ -2999,7 +2999,11 @@ acceptance, not delivery; never clear a newer composer on completion. See [local
 
 ### `Marmot::send_prepared_media_with_client_token`
 
-Admit an uploaded ordinary-media snapshot with its stable client token and optional captured draft revision. Conditional consumption is transactional, bound to ordered plaintext SHA-256 hashes, and preserves newer drafts. The method has no reply target. See the [captured-media contract](LOCAL-SENDS.md#captured-ordinary-media-drafts) for token replay, interruption recovery and matching bindings.
+Admit an uploaded ordinary-media snapshot with its stable client token and optional captured draft revision. Conditional consumption is transactional, bound to ordered plaintext SHA-256 hashes, and preserves newer drafts. For a reply, use `send_prepared_media_reply_with_client_token`. See the [captured-media contract](LOCAL-SENDS.md#captured-ordinary-media-drafts) for token replay, interruption recovery and matching bindings.
+
+### `Marmot::send_prepared_media_reply_with_client_token`
+
+`send_prepared_media_with_client_token` as a reply to `target_message_id`: the media event carries the `e` and `q` tags of `reply_to_message_with_client_token`, which refuses only a blank target. A captured draft is consumed only while that revision is current and replies to the same target; a newer or cleared draft never blocks admission. See the [captured-media contract](LOCAL-SENDS.md#captured-ordinary-media-drafts).
 
 ### `Marmot::send_custom_event_with_client_token`
 
