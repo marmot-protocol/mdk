@@ -1088,12 +1088,10 @@ fn group_member_activity_query_work() {
             limit: Some(1_000),
             ..Default::default()
         };
-        let started = std::time::Instant::now();
         let (page, steps) = measure(&store, || {
             app.group_member_activity_at("aa", &roster, &full, 1)
                 .unwrap()
         });
-        let elapsed = started.elapsed();
         let silent = usize::try_from(members / 8).unwrap();
         assert_eq!(page.members.len(), roster.len().min(1_000));
         assert!(
@@ -1109,17 +1107,16 @@ fn group_member_activity_query_work() {
             inactive_since: Some(u64::try_from(history).unwrap() * 10 + 3),
             ..Default::default()
         };
-        let started = std::time::Instant::now();
         let (page, page_steps) = measure(&store, || {
             app.group_member_activity_at("aa", &roster, &latest_page, 1)
                 .unwrap()
         });
-        let page_elapsed = started.elapsed();
         assert_eq!(page.members.len(), 100);
         assert!(page.next_cursor.is_some());
-        eprintln!(
-            "member activity: {members} members x {history} messages: full read {steps} steps \
-             in {elapsed:?}; inactive page of 100 {page_steps} steps in {page_elapsed:?}"
+        assert!(
+            page_steps <= steps,
+            "a filtered page of 100 must not cost more than the full read: \
+             {page_steps} > {steps}"
         );
         work.insert((members, history), steps);
 
@@ -1142,12 +1139,6 @@ fn group_member_activity_query_work() {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            if members == 512 && history == 8 {
-                eprintln!(
-                    "member activity plan ({order:?}, {cutoff}, {cursor}):\n{}",
-                    plan.join("\n")
-                );
-            }
             assert!(
                 plan.iter().any(|line| line
                     .contains("SEARCH source USING INDEX app_events_group_sender_messages")),
@@ -1223,12 +1214,11 @@ fn group_member_activity_blocked_and_rejected_history_work() {
     let first = format!("{:064x}", 1);
     let read = |store: &SqliteAccountStorage, roster: &[String]| {
         let app = store.app_storage();
-        let started = std::time::Instant::now();
         let (page, steps) = measure(store, || {
             app.group_member_activity_at("aa", roster, &query, 1)
                 .unwrap()
         });
-        (page, steps, started.elapsed())
+        (page, steps)
     };
     let first_row = |page: &crate::GroupMemberActivityPage| {
         page.members
@@ -1249,12 +1239,8 @@ fn group_member_activity_blocked_and_rejected_history_work() {
             .unwrap()
             .execute("INSERT INTO user_blocks VALUES (?1, 0, 0)", [&first])
             .unwrap();
-        let (page, steps, elapsed) = read(&store, &roster);
+        let (page, steps) = read(&store, &roster);
         assert_eq!(first_row(&page), None);
-        eprintln!(
-            "member activity: 512 members, one blocked with {history} more messages: \
-             {steps} steps in {elapsed:?}"
-        );
         blocked.push(steps);
 
         store
@@ -1262,12 +1248,8 @@ fn group_member_activity_blocked_and_rejected_history_work() {
             .unwrap()
             .execute("INSERT INTO blocked_pending_invites VALUES ('aa')", [])
             .unwrap();
-        let (page, group_steps, elapsed) = read(&store, &roster);
+        let (page, group_steps) = read(&store, &roster);
         assert!(page.members.iter().all(|row| row.last_message_at.is_none()));
-        eprintln!(
-            "member activity: 512 members, group invitation blocked: \
-             {group_steps} steps in {elapsed:?}"
-        );
         assert!(
             group_steps < steps,
             "a blocked group read {group_steps} steps, its open read {steps}"
@@ -1289,13 +1271,9 @@ fn group_member_activity_blocked_and_rejected_history_work() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let roster = seed_member_activity(&store, 512, 8);
         add_member_messages(&store, &first, suffix, projection);
-        let (page, steps, elapsed) = read(&store, &roster);
+        let (page, steps) = read(&store, &roster);
         // The seeded newest message is deleted, so the one before it counts.
         assert_eq!(first_row(&page).map(|at| at / 10), Some(8));
-        eprintln!(
-            "member activity: 512 members, one with {suffix} newer {projection} messages: \
-             {steps} steps in {elapsed:?}"
-        );
         rejected.push((suffix, steps));
     }
     let base = rejected[0].1;

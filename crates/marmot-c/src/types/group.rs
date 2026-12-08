@@ -1048,6 +1048,7 @@ c_mirror! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macros::CEnum;
     use crate::memory::boxed;
     use marmot_uniffi::conversions::SendAcceptDispositionFfi;
 
