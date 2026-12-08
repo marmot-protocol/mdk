@@ -2516,10 +2516,6 @@ pub fn open_hardened_sqlcipher(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test fixtures create files, directories and sockets under temporary directories"
-)]
 mod tests {
     use super::*;
     use crate::SqliteAccountStorage;
@@ -4262,6 +4258,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "simulates database files a build created at the umask before fs-private"
+    )]
     fn pre_existing_db_and_sidecar_modes_are_tightened_on_open() {
         use std::os::unix::fs::PermissionsExt;
 

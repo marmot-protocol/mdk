@@ -25,7 +25,7 @@
 
 #![expect(
     clippy::disallowed_methods,
-    reason = "test fixtures create files, directories and sockets under temporary directories"
+    reason = "MARMOT_MD_UPDATE_GOLDEN=1 rewrites the checked-in fixtures under tests/golden"
 )]
 
 use std::fs;

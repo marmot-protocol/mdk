@@ -95,6 +95,16 @@ mod tool_bin;
         self.assertEqual(code, 1)
         self.assertIn("crates/app: 0 -> 2", output)
 
+    def test_a_module_production_also_declares_is_counted(self):
+        escape = '#![expect(clippy::disallowed_methods, reason = "r")]\n'
+        self.write("crates/app/src/lib.rs", "mod shared;\n")
+        self.write("crates/app/src/shared.rs", f"{escape}mod nested;\n")
+        self.write("crates/app/src/shared/nested.rs", escape)
+        self.write("crates/app/tests/integration.rs", '#[path = "../src/shared.rs"]\nmod shared;\n')
+        code, output = self.run_gate()
+        self.assertEqual(code, 1)
+        self.assertIn("crates/app: 0 -> 2", output)
+
     def test_a_shadowing_clippy_toml_repeats_the_root_bans(self):
         self.write("clippy.toml", 'disallowed-methods = [\n    { path = "std::fs::write", reason = "r" },\n'
                                   '    "std::fs::create_dir",\n]\n')

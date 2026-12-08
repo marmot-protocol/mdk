@@ -299,26 +299,31 @@ def count_waits(path: str, source: str, test_only: bool = False) -> dict[str, in
     return {kind: count for kind, count in counts.items() if count}
 
 
-def child_modules(path: str, source: str, test_only: bool) -> set[str]:
-    """Candidate files of the out-of-line modules `path` declares as test-only.
+def child_modules(path: str, source: str, test_only: bool, production: bool = False) -> set[str]:
+    """Candidate files of the out-of-line modules `path` declares as test-only,
+    or with `production`, of those it declares outside test code.
 
     A `mod name;` is test-only when its attributes require `cfg(test)`, or it
     sits in a test-only file or inline test module. Its file is
     `<dir>/<name>.rs` or `<dir>/<name>/mod.rs`, or its `#[path]`.
     """
-    if not ((test_only or TEST_PATH.search(path) or MAYBE_TEST_CODE.search(source)) and MOD_DECL.search(source)):
+    whole = test_only or TEST_PATH.search(path) is not None
+    if production and whole:
+        return set()
+    if not ((production or whole or MAYBE_TEST_CODE.search(source)) and MOD_DECL.search(source)):
         return set()
     code = strip_comments_and_strings(source)
     pairs = brace_pairs(code)
     inside, gated = test_items(code, pairs)
-    if test_only or TEST_PATH.search(path):
+    if whole:
         inside = [(0, len(code))]
     parent = Path(path)
     base = parent.parent if parent.name in {"lib.rs", "main.rs", "mod.rs"} else parent.parent / parent.stem
     children = set()
     for declaration in MOD_DECL.finditer(code):
-        if not (declaration.start("name") in gated
-                or any(start <= declaration.start() < end for start, end in inside)):
+        in_test = (declaration.start("name") in gated
+                   or any(start <= declaration.start() < end for start, end in inside))
+        if in_test == production:
             continue
         nested = [module.group(1) for module in INLINE_MOD.finditer(code, 0, declaration.start())
                   if pairs[module.end() - 1] > declaration.start()]

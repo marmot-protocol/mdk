@@ -1054,10 +1054,6 @@ fn trigger_sql() -> String {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test fixtures create files, directories and sockets under temporary directories"
-)]
 mod tests {
     use super::expect_uncounted_writes_for_test;
     use crate::SqliteAccountStorage;
@@ -1327,6 +1323,10 @@ mod tests {
     /// count, or a write through one would leave the other's answers cached.
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a directory under a temporary directory"
+    )]
     fn every_path_to_a_database_file_shares_one_count() {
         let directory = tempfile::tempdir().unwrap();
         let real = directory.path().join("real");

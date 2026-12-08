@@ -26,6 +26,7 @@ Test code is what `check_test_timing_ratchet.py` treats as test code.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import sys
@@ -45,7 +46,7 @@ ENFORCING_LEVELS = {"warn", "deny", "forbid"}
 BAN_ESCAPE = re.compile(r"\b(?:expect|allow)\s*\([^()]*\bclippy\s*::\s*disallowed_(?:methods|types)\b")
 # Members that implement what the root clippy.toml bans, and why.
 SHARED_BAN_EXEMPT = {"crates/fs-private": "implements the owner-only file, directory and socket creation"}
-TARGET_ROOT = re.compile(r"(?:^|/)(?:src/bin/[^/]+|src/main\.rs|build\.rs)$|(?:^|/)src/bin/[^/]+/main\.rs$")
+TARGET_ROOT = re.compile(r"(?:^|/)(?:src/bin/[^/]+|src/main\.rs|src/lib\.rs|build\.rs)$|(?:^|/)src/bin/[^/]+/main\.rs$")
 
 
 def _level(value: object) -> str | None:
@@ -111,21 +112,37 @@ def check_shared_bans(root: Path) -> list[str]:
     return errors
 
 
+def _test_only_modules(files: list[str], sources: dict[str, str]) -> set[str]:
+    """Out-of-line modules only test code declares, followed down to their own children.
+
+    A file that production code also declares stays production code, and so
+    does a crate root (library, binary or build script) that a test includes
+    by `#[path]`: each still builds on its own.
+    """
+    walk = functools.cache(lambda path, whole, production: child_modules(path, sources[path], whole, production))
+    production: set[str] = set()
+    while True:
+        test_only: set[str] = set()
+        pending = [(path, False) for path in files]
+        while pending:
+            path, whole = pending.pop()
+            for child in walk(path, whole, False):
+                if (child in sources and child not in test_only and child not in production
+                        and not TARGET_ROOT.search(child)):
+                    test_only.add(child)
+                    pending.append((child, True))
+        declared = {child for path in files if path not in test_only
+                    for child in walk(path, False, True) if child in sources}
+        if declared <= production:
+            return test_only
+        production |= declared
+
+
 def scan(root: Path) -> dict[str, int]:
     prefixes = sorted(members(root), key=len, reverse=True)
     files = rust_files(root)
     sources = {path: (root / path).read_text(encoding="utf-8", errors="replace") for path in files}
-    # Test-only modules declared out of line, followed down to their own children.
-    # A binary or build script that a test also includes by `#[path]` still
-    # builds on its own, so it stays production code.
-    test_only: set[str] = set()
-    pending = [(path, False) for path in files]
-    while pending:
-        path, whole = pending.pop()
-        for child in child_modules(path, sources[path], whole):
-            if child in sources and child not in test_only and not TARGET_ROOT.search(child):
-                test_only.add(child)
-                pending.append((child, True))
+    test_only = _test_only_modules(files, sources)
     counts: dict[str, int] = {}
     for path in files:
         owner = next((member for member in prefixes if path.startswith(member + "/")), None)

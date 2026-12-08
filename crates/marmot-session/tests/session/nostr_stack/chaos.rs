@@ -1,6 +1,6 @@
 #![expect(
     clippy::disallowed_methods,
-    reason = "test fixtures create files, directories and sockets under temporary directories"
+    reason = "chaos reports are build output under target/session-stack-chaos, not private state"
 )]
 
 use crate::support;
