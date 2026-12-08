@@ -3846,25 +3846,6 @@ async fn run_app_runtime_account_worker(
                     }
                 }
             }
-            // An idle worker waits for the runner's next turn here; the
-            // loop's top serves one per pass while other work is ready.
-            turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
-                #[cfg(any(test, feature = "app-performance-telemetry"))]
-                let _turn_unit = unit.time(UnitKind::RunnerTurn);
-                #[cfg(test)]
-                client.note_read_state_runner_turn();
-                crate::client::boxed(|| {
-                    serve_runner_turn(
-                        turn,
-                        &mut client,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                        &mut maintenance_due_dirty,
-                    )
-                })
-                .await;
-            }
             Ok(()) = recovery_catching_up.changed() => {
                 #[cfg(test)]
                 client.note_read_state_runner_turn();
@@ -4067,6 +4048,28 @@ async fn run_app_runtime_account_worker(
                     }
                 }
                 phase.finish(TelemetryOutcome::Success);
+            }
+            // Last: the runner's lanes send turns back to back for as long as
+            // a sweep lasts, and ahead of the arms above they kept durable
+            // sends and attachment passes waiting for the whole sweep
+            // (mdk#4091). The loop's top serves one per pass while other work
+            // is ready; an idle worker waits for the next one here.
+            turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
+                let _turn_unit = unit.time(UnitKind::RunnerTurn);
+                #[cfg(test)]
+                client.note_read_state_runner_turn();
+                crate::client::boxed(|| {
+                    serve_runner_turn(
+                        turn,
+                        &mut client,
+                        &events,
+                        &account_id_hex,
+                        &account_label,
+                        &mut maintenance_due_dirty,
+                    )
+                })
+                .await;
             }
         }
         if run_scheduled {

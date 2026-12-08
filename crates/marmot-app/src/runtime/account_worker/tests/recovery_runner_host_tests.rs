@@ -2,8 +2,9 @@
 //! worker, serves the account's debt over its own relay pool, answers a pass,
 //! stops with `shutdown_and_close` even while a quantum waits on its relay,
 //! gives a preempted quantum's attempt back across a reconnect, serves an
-//! explicit repair, one queued during startup too, and announces what it
-//! catches up, across a reconnect too.
+//! explicit repair, one queued during startup too, announces what it catches
+//! up, across a reconnect too, and keeps no durable send waiting behind its
+//! sweeps.
 
 use super::*;
 use crate::runtime::account_worker::recovery_credits::{MAX_CONCURRENT_JOBS, available_credits};
@@ -1095,4 +1096,159 @@ async fn a_rejoin_the_survey_does_not_show_is_still_announced() {
         .collect::<Vec<_>>();
     assert_eq!(rejoins, [crate::HistoryNoticeCause::BeforeRejoin]);
     worker.runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Counts the bounded history requests (sweeps) a relay answers; it holds
+/// none, so the runner's relay lanes return as fast as the relay replies.
+#[derive(Clone, Debug, Default)]
+struct CountedSweeps(Arc<AtomicUsize>);
+
+impl QueryPolicy for CountedSweeps {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a RelayFilter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> BoxedFuture<'a, PolicyResult> {
+        if query.until.is_some() && query.ids.is_none() {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async { PolicyResult::Accept })
+    }
+}
+
+/// A durable send in a healthy group completes while the runner sweeps the
+/// owed history of many other groups across its concurrent relay lanes. The
+/// lanes' worker turns arrive back to back for as long as that debt lasts;
+/// the worker took them ahead of the send, which then waited for the whole
+/// sweep to finish (mdk#4091).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_durable_send_completes_while_the_runner_sweeps_many_groups() {
+    const OWING_GROUPS: usize = 64;
+    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+    let sweeps = CountedSweeps::default();
+    let mut relays = Vec::new();
+    let mut urls = Vec::new();
+    for _ in 0..3 {
+        let relay = LocalRelay::new(RelayBuilder::default().query_policy(sweeps.clone()));
+        relay.run().await.unwrap();
+        urls.push(relay.url().await.to_string());
+        relays.push(relay);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let label = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap()
+        .label;
+    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = MarmotApp::with_relay_and_config(dir.path(), urls[0].clone(), config.clone());
+    let mut client = app.client(&label).await.unwrap();
+    let mut create = async |name: String, relay: &String| {
+        let group = client
+            .create_group_with_options(
+                &name,
+                &[],
+                AppCreateGroupOptions {
+                    relays: Some(vec![relay.clone()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let route = app
+            .group(&label, &hex::encode(&group))
+            .unwrap()
+            .unwrap()
+            .nostr_routing
+            .nostr_group_id_hex;
+        let route =
+            TransportReconciliationRoute::Group(hex::decode(route).unwrap().try_into().unwrap());
+        (group, route)
+    };
+    let (healthy, _) = create("healthy".into(), &urls[0]).await;
+    let mut owing = Vec::new();
+    for index in 0..OWING_GROUPS {
+        let relay = &urls[index % urls.len()];
+        owing.push((
+            create(format!("owing {index}"), relay).await.1,
+            relay.clone(),
+        ));
+    }
+    drop(client);
+
+    // Each owing route misses its own hour of history, one at a time back
+    // from now, and has the rest up to now: each is a sweep of its own.
+    let now = crate::unix_now_seconds();
+    let storage = app.account_storage(&label).unwrap();
+    for (index, (route, relay)) in owing.iter().enumerate() {
+        let lost_until = now - 2 * HOUR * (index as u64 + 1);
+        let storage = storage.app_storage();
+        storage
+            .widen_recovery_coverage_goals(
+                std::slice::from_ref(route),
+                lost_until - HOUR,
+                storage_sqlite::CopyFloorReason::Clamp,
+            )
+            .unwrap();
+        storage
+            .record_recovery_coverage(
+                &[storage_sqlite::RecoveryCoverageSlice {
+                    route,
+                    relay: &transport_nostr::canonical_relay(relay),
+                    since_seconds: lost_until,
+                    until_seconds: now,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                }],
+                now,
+            )
+            .unwrap();
+    }
+    drop(storage);
+
+    let app = app.with_unvouched_relay_replies_for_test();
+    let runtime = super::super::super::MarmotAppRuntime::new(app.clone());
+    let _credits = runtime
+        .shared_services()
+        .use_private_recovery_credit_pool_for_test();
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(SETTLE, async {
+        while sweeps.0.load(Ordering::SeqCst) < 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the runner starts sweeping the owing groups");
+
+    let started = Instant::now();
+    runtime
+        .submit_text(
+            &label,
+            &healthy,
+            "while recovery sweeps".into(),
+            "storm".into(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !matches!(
+            runtime
+                .local_send_status(&label, &healthy, "storm")
+                .unwrap(),
+            Some(crate::LocalSendStatus::Completed(_))
+        ) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the send waited {:?} behind the sweep", started.elapsed()));
+    let swept = sweeps.0.load(Ordering::SeqCst);
+    timeout(SETTLE, async {
+        while sweeps.0.load(Ordering::SeqCst) == swept {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the runner was still sweeping when the send completed");
+    runtime.shutdown_and_close().await.unwrap();
 }
