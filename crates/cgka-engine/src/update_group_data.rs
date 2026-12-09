@@ -405,6 +405,7 @@ impl<S: StorageProvider> Engine<S> {
                         .into(),
                 ));
             }
+            crate::app_components::refuse_local_group_context_entry(*component_id)?;
         }
         for update in &updates {
             if !seen.insert(update.component_id) {
@@ -564,6 +565,7 @@ impl<S: StorageProvider> Engine<S> {
                         leaf,
                         &advertised,
                         Some(tag),
+                        None,
                     )?
                     .ok_or_else(|| EngineError::DeviceEntryChanged {
                         group_id: group_id.clone(),

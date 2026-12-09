@@ -173,7 +173,9 @@ pub(crate) fn required_capabilities_extension_for_features(
         let req = registry
             .get(feature)
             .ok_or_else(|| EngineError::Other(format!("unknown feature {feature}")))?;
-        if req.requires == cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY {
+        if req.requires == cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY
+            || req.requires == cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY
+        {
             return Err(EngineError::Other(format!(
                 "feature {feature} is per-leaf only and cannot enter RequiredCapabilities"
             )));
@@ -183,6 +185,12 @@ pub(crate) fn required_capabilities_extension_for_features(
     if caps.contains(&cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY) {
         return Err(EngineError::Other(
             "marmot.feature.ratchet_tree_reference.v1 (0xf2e1) is per-leaf only and cannot enter RequiredCapabilities"
+                .into(),
+        ));
+    }
+    if caps.contains(&cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY) {
+        return Err(EngineError::Other(
+            "marmot.feature.push_notifications.v2 (0xf2e3) is per-leaf only and cannot enter RequiredCapabilities"
                 .into(),
         ));
     }

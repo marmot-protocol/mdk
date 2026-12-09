@@ -755,10 +755,17 @@ impl<S: StorageProvider> Engine<S> {
             .as_ref()
             .map(|own| self.seal_own_device_tag_for_ciphersuite(own, ciphersuite))
             .transpose()?;
-        let leaf_extensions = self.identity.leaf_extensions_for(
+        let leaf_instance = self
+            .supported_app_components
+            .contains(cgka_traits::app_components::LEAF_INSTANCE_COMPONENT_ID)
+            .then(|| crate::push_v2::generate_leaf_instance_id(&self.crypto))
+            .transpose()?;
+        let leaf_extensions = self.identity.leaf_extensions_for_with_options(
             ciphersuite,
             &self.supported_app_components,
             device_tag,
+            None,
+            leaf_instance,
         )?;
 
         crate::identity::validate_credential_identity(self.identity.self_id().as_slice())?;
@@ -2638,6 +2645,14 @@ impl<S: StorageProvider> Engine<S> {
         ciphersuite: Ciphersuite,
         pre_join_unverified_checks: bool,
     ) -> Result<(), EngineError> {
+        crate::app_components::reject_never_required_group_context_capabilities(
+            group_context_exts,
+            "welcome group state",
+        )
+        .map_err(|error| match error {
+            storage_err @ EngineError::Storage(_) => storage_err,
+            _ => EngineError::InvalidWelcome,
+        })?;
         if pre_join_unverified_checks {
             let protocol_profile =
                 crate::account_identity_proof::protocol_profile_of_group_extensions(

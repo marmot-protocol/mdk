@@ -305,6 +305,7 @@ impl<S: StorageProvider> Engine<S> {
                     cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID,
                 )
                 || cap == cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY
+                || cap == cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY
             {
                 continue;
             }

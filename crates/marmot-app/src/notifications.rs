@@ -27,8 +27,10 @@ use serde::{
 };
 use sha2::{Digest, Sha256};
 use transport_nostr_peeler::{MarmotNostrSigner, NostrTransportEvent};
+use zeroize::Zeroizing;
 
 use cgka_traits::MARMOT_APP_EVENT_KIND_POLL;
+use cgka_traits::app_components::LeafInstanceV1;
 use cgka_traits::app_event::{
     EVENT_REF_TAG, GROUP_SYSTEM_TYPE_ADMIN_ADDED, GROUP_SYSTEM_TYPE_ADMIN_REMOVED,
     GROUP_SYSTEM_TYPE_MEMBER_REMOVED, MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_CHAT,
@@ -37,7 +39,14 @@ use cgka_traits::app_event::{
 };
 use cgka_traits::engine::{GroupEvent, GroupStateChange};
 use cgka_traits::group::ProtocolProfile;
+use cgka_traits::push_notifications::{
+    PUSH_RECORD_V2_MAX_OWNER_TS, PUSH_RECORD_V2_MAX_RELAY_HINT_LEN, PUSH_RECORD_V2_MAX_SIG_LEN,
+    PushSignedRecordV2, PushSignedRecordV2Payload, push_v2_have_prefix, record_digest_v2,
+};
 use cgka_traits::{GroupId, MemberId};
+use hpke_rs::{Hpke, HpkePrivateKey as HpkeRsPrivateKey, HpkePublicKey as HpkeRsPublicKey, Mode};
+use hpke_rs_crypto::types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
+use hpke_rs_rust_crypto::HpkeRustCrypto;
 
 use crate::messages::{PUBKEY_REF_TAG, inline_mention_pubkey_hexes, mention_pubkey_hex};
 use crate::{
@@ -1251,8 +1260,12 @@ pub(crate) type PushHave = HashSet<[u8; 8]>;
 /// This reads only `v`, `tokens` and `have`; the 447's entries are applied
 /// by [`parse_push_gossip`] whatever its `have` holds.
 pub(crate) fn parse_push_repair_ask(content: &str) -> Option<PushHave> {
+    parse_push_repair_ask_for_version(content, PUSH_VERSION)
+}
+
+fn parse_push_repair_ask_for_version(content: &str, expected_version: &str) -> Option<PushHave> {
     let shape: PushRepairAskShape = serde_json::from_str(content).ok()?;
-    if shape.v != PUSH_VERSION {
+    if shape.v != expected_version {
         return None;
     }
     match (shape.tokens, shape.have) {
@@ -2808,6 +2821,1371 @@ pub(crate) fn decrypt_push_token_for_test(
     let token_len = u16::from_be_bytes([plaintext[1], plaintext[2]]) as usize;
     validate_provider_token_len(&plaintext[3..3 + token_len])?;
     Ok((platform, plaintext[3..3 + token_len].to_vec()))
+}
+
+// ---------------------------------------------------------------------------
+// `marmot-push-v2` EncryptedTokenV2 & wire codecs (kinds 446 / 447 / 448 / 449)
+// ---------------------------------------------------------------------------
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "marmot-push-v2 codecs are unit-tested in notifications::tests and wired into push runtime in PR 3.3b"
+    )
+)]
+pub(crate) mod push_v2 {
+    use super::*;
+
+    pub use cgka_traits::push_notifications::{PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_V2_KEM_ID};
+
+    pub const PUSH_VERSION_V2: &str = "marmot-push-v2";
+    pub const PUSH_V2_SERVER_KEM_PK_LEN: usize = 1_216;
+    pub const PUSH_V2_SERVER_KEM_SK_LEN: usize = 32;
+    pub const PUSH_V2_SERVER_KEY_ID_LEN: usize = 8;
+    pub const PUSH_V2_ENC_LEN: usize = 1_120;
+    pub const PUSH_ENCRYPTED_TOKEN_V2_B64_LEN: usize = 2_896;
+    pub const PUSH_V2_HPKE_INFO_LEN: usize = 62;
+    pub const PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES: usize =
+        PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS * PUSH_ENCRYPTED_TOKEN_V2_LEN;
+    pub const PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN: usize =
+        PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES.div_ceil(3) * 4;
+    const PUSH_V2_SERVER_KEY_ID_DOMAIN: &[u8] = b"marmot-push-server-key-v2";
+    const PUSH_V2_HPKE_INFO_DOMAIN: &[u8] = b"marmot-push-token-v2";
+    // Under marmot-push-v2 (2,170-byte chunks), 9 chunks (up to 8 real tokens + 1
+    // random padding chunk = 19,530 decoded bytes) fit under the 64 KiB NIP-59
+    // event ceiling; 10 chunks cross it. The protocol's 32-chunk rumor bound remains separate.
+    const PUSH_V2_GIFT_WRAP_TOKEN_LIMIT: usize = 9;
+
+    /// Parse the `have` set from an inbound `marmot-push-v2` kind 447 announce or
+    /// repair request, returning `None` when the event is a self-update without
+    /// `have`, is not a JSON object, or carries a malformed/`> 4,096`-element `have`.
+    pub fn parse_push_repair_ask_v2(content: &str) -> Option<PushHave> {
+        if !content
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .starts_with('{')
+        {
+            return None;
+        }
+        parse_push_repair_ask_for_version(content, PUSH_VERSION_V2)
+    }
+
+    /// `marmot-push-v2` token-entry / list payload (kinds `447` and `448`).
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct PushTokenGossipPayloadV2 {
+        pub v: String,
+        #[serde(default)]
+        pub tokens: Vec<PushTokenGossipEntryV2>,
+    }
+
+    /// `marmot-push-v2` kind `447` announce payload carrying `tokens` and `have`.
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct PushTokenAnnouncePayloadV2 {
+        pub v: String,
+        pub tokens: Vec<PushTokenGossipEntryV2>,
+        pub have: Vec<String>,
+    }
+
+    /// `marmot-push-v2` token-removal payload (kind `449`).
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct PushTokenRemovalPayloadV2 {
+        pub v: String,
+        #[serde(default)]
+        pub removals: Vec<PushTokenRemovalEntryV2>,
+    }
+
+    /// One serialized entry inside `marmot-push-v2` kind `447` / `448` `tokens`.
+    #[derive(Clone, Serialize, PartialEq, Eq, Hash)]
+    pub struct PushTokenGossipEntryV2 {
+        pub member_id_hex: String,
+        pub leaf_index: u32,
+        pub leaf_instance_id_hex: String,
+        pub platform: String,
+        pub token_fingerprint: String,
+        pub server_pubkey_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub relay_hint: Option<String>,
+        pub encrypted_token: String,
+        pub owner_ts: u64,
+        pub owner_sig: String,
+    }
+
+    impl std::fmt::Debug for PushTokenGossipEntryV2 {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let redacted_token = format!("<redacted {} chars>", self.encrypted_token.len());
+            f.debug_struct("PushTokenGossipEntryV2")
+                .field("member_id_hex", &self.member_id_hex)
+                .field("leaf_index", &self.leaf_index)
+                .field("leaf_instance_id_hex", &self.leaf_instance_id_hex)
+                .field("platform", &self.platform)
+                .field("token_fingerprint", &self.token_fingerprint)
+                .field("server_pubkey_hex", &self.server_pubkey_hex)
+                .field("relay_hint", &self.relay_hint)
+                .field("encrypted_token", &redacted_token)
+                .field("owner_ts", &self.owner_ts)
+                .field("owner_sig", &self.owner_sig)
+                .finish()
+        }
+    }
+
+    /// One serialized entry inside `marmot-push-v2` kind `449` `removals`.
+    #[derive(Clone, Debug, Serialize, PartialEq, Eq, Hash)]
+    pub struct PushTokenRemovalEntryV2 {
+        pub member_id_hex: String,
+        pub leaf_index: u32,
+        pub leaf_instance_id_hex: String,
+        pub platform: String,
+        pub token_fingerprint: String,
+        pub server_pubkey_hex: String,
+        pub owner_ts: u64,
+        pub owner_sig: String,
+    }
+
+    /// Decoded, strictly field-validated `marmot-push-v2` token record.
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub struct GroupPushTokenRecordV2 {
+        pub group_id_hex: String,
+        pub member_id_hex: String,
+        pub leaf_index: u32,
+        pub leaf_instance_id_hex: String,
+        pub platform: PushPlatform,
+        pub token_fingerprint: String,
+        pub server_pubkey_hex: String,
+        pub relay_hint: Option<String>,
+        pub encrypted_token: Vec<u8>,
+        pub owner_ts: u64,
+        pub owner_sig: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for GroupPushTokenRecordV2 {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let redacted_token = format!("<redacted {} bytes>", self.encrypted_token.len());
+            f.debug_struct("GroupPushTokenRecordV2")
+                .field("group_id_hex", &self.group_id_hex)
+                .field("member_id_hex", &self.member_id_hex)
+                .field("leaf_index", &self.leaf_index)
+                .field("leaf_instance_id_hex", &self.leaf_instance_id_hex)
+                .field("platform", &self.platform)
+                .field("token_fingerprint", &self.token_fingerprint)
+                .field("server_pubkey_hex", &self.server_pubkey_hex)
+                .field("relay_hint", &self.relay_hint)
+                .field("encrypted_token", &redacted_token)
+                .field("owner_ts", &self.owner_ts)
+                .field("owner_sig", &self.owner_sig)
+                .finish()
+        }
+    }
+
+    /// Decoded, strictly field-validated `marmot-push-v2` removal record.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct PushTokenRemovalRecordV2 {
+        pub member_id_hex: String,
+        pub leaf_index: u32,
+        pub leaf_instance_id_hex: String,
+        pub platform: PushPlatform,
+        pub token_fingerprint: String,
+        pub server_pubkey_hex: String,
+        pub owner_ts: u64,
+        pub owner_sig: Vec<u8>,
+    }
+
+    /// Decoded `marmot-push-v2` gossip action from kind `447`, `448`, or `449`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum PushGossipActionV2 {
+        Upsert(Vec<GroupPushTokenRecordV2>),
+        Remove(Vec<PushTokenRemovalRecordV2>),
+    }
+
+    /// Derive `server_key_id = SHA-256("marmot-push-server-key-v2" || 0x647a_u16_be || server_kem_pk)[..8]`.
+    pub fn push_v2_server_key_id(
+        server_kem_pk: &[u8],
+    ) -> Result<[u8; PUSH_V2_SERVER_KEY_ID_LEN], AppError> {
+        if server_kem_pk.len() != PUSH_V2_SERVER_KEM_PK_LEN {
+            return Err(AppError::InvalidPushServer(
+                "marmot-push-v2 server KEM public key must be 1216 bytes".into(),
+            ));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(PUSH_V2_SERVER_KEY_ID_DOMAIN);
+        hasher.update(PUSH_V2_KEM_ID.to_be_bytes());
+        hasher.update(server_kem_pk);
+        let digest = hasher.finalize();
+        let mut key_id = [0_u8; PUSH_V2_SERVER_KEY_ID_LEN];
+        key_id.copy_from_slice(&digest[..PUSH_V2_SERVER_KEY_ID_LEN]);
+        Ok(key_id)
+    }
+
+    /// Build the fixed 62-byte `marmot-push-v2` HPKE `info` binding context:
+    /// `"marmot-push-token-v2" || u16_be(0x647a) || server_pubkey[32] || server_key_id[8]`.
+    pub fn push_v2_hpke_info(
+        server_pubkey: &[u8; 32],
+        server_key_id: &[u8; PUSH_V2_SERVER_KEY_ID_LEN],
+    ) -> [u8; PUSH_V2_HPKE_INFO_LEN] {
+        let mut info = [0_u8; PUSH_V2_HPKE_INFO_LEN];
+        let domain_len = PUSH_V2_HPKE_INFO_DOMAIN.len();
+        info[..domain_len].copy_from_slice(PUSH_V2_HPKE_INFO_DOMAIN);
+        info[domain_len..domain_len + 2].copy_from_slice(&PUSH_V2_KEM_ID.to_be_bytes());
+        info[domain_len + 2..domain_len + 34].copy_from_slice(server_pubkey);
+        info[domain_len + 34..].copy_from_slice(server_key_id);
+        info
+    }
+
+    /// Parse the leading `(kem_id, server_key_id)` header from an exact `2,170`-byte
+    /// `EncryptedTokenV2`.
+    pub fn parse_encrypted_token_v2_header(
+        blob: &[u8],
+    ) -> Result<(u16, [u8; PUSH_V2_SERVER_KEY_ID_LEN]), AppError> {
+        if blob.len() != PUSH_ENCRYPTED_TOKEN_V2_LEN {
+            return Err(AppError::InvalidPushToken(
+                "invalid encrypted token v2 length".into(),
+            ));
+        }
+        let kem_id = u16::from_be_bytes([blob[0], blob[1]]);
+        let mut server_key_id = [0_u8; PUSH_V2_SERVER_KEY_ID_LEN];
+        server_key_id.copy_from_slice(&blob[2..2 + PUSH_V2_SERVER_KEY_ID_LEN]);
+        Ok((kem_id, server_key_id))
+    }
+
+    /// Encrypt a platform push token as a fixed `2,170`-byte `EncryptedTokenV2`
+    /// under `MLKEM768-X25519` (`0x647a`) / `HKDF-SHA384` / `ChaCha20Poly1305` HPKE Base Mode.
+    pub fn encrypted_push_token_v2(
+        platform: PushPlatform,
+        token_bytes: &[u8],
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<Vec<u8>, AppError> {
+        validate_provider_token_len_v2(token_bytes)?;
+        let server_pubkey =
+            decode_lowercase_hex_32(server_pubkey_hex, "server pubkey").map_err(|_| {
+                AppError::InvalidPushServer("server pubkey must be 32-byte lowercase hex".into())
+            })?;
+        let server_key_id = push_v2_server_key_id(server_kem_pk)?;
+        let info = push_v2_hpke_info(&server_pubkey, &server_key_id);
+
+        let mut plaintext = Zeroizing::new([0_u8; PUSH_TOKEN_PLAINTEXT_LEN]);
+        plaintext[0] = platform.platform_byte();
+        let token_len = u16::try_from(token_bytes.len()).map_err(|_| {
+            AppError::InvalidPushToken("push token is too long for marmot-push-v2".into())
+        })?;
+        plaintext[1..3].copy_from_slice(&token_len.to_be_bytes());
+        plaintext[3..3 + token_bytes.len()].copy_from_slice(token_bytes);
+        OsRng.fill_bytes(&mut plaintext[3 + token_bytes.len()..]);
+
+        let mut hpke = Hpke::<HpkeRustCrypto>::try_new(
+            Mode::Base,
+            KemAlgorithm::XWingDraft06,
+            KdfAlgorithm::HkdfSha384,
+            AeadAlgorithm::ChaCha20Poly1305,
+        )
+        .map_err(|_| AppError::InvalidPushToken("marmot-push-v2 HPKE suite init failed".into()))?;
+        let pk_r = HpkeRsPublicKey::new(server_kem_pk.to_vec());
+        let (enc, ciphertext) = hpke
+            .seal(&pk_r, &info, &[], plaintext.as_slice(), None, None, None)
+            .map_err(|_| {
+                AppError::InvalidPushToken("marmot-push-v2 token encryption failed".into())
+            })?;
+        if enc.len() != PUSH_V2_ENC_LEN || ciphertext.len() != PUSH_CIPHERTEXT_LEN {
+            return Err(AppError::InvalidPushToken(
+                "marmot-push-v2 token encryption produced invalid length".into(),
+            ));
+        }
+
+        let mut out = Vec::with_capacity(PUSH_ENCRYPTED_TOKEN_V2_LEN);
+        out.extend_from_slice(&PUSH_V2_KEM_ID.to_be_bytes());
+        out.extend_from_slice(&server_key_id);
+        out.extend_from_slice(enc.as_slice());
+        out.extend_from_slice(ciphertext.as_slice());
+        debug_assert_eq!(out.len(), PUSH_ENCRYPTED_TOKEN_V2_LEN);
+        Ok(out)
+    }
+
+    /// Fail-closed HPKE Base Mode decryption of one `2,170`-byte `EncryptedTokenV2`.
+    pub fn decrypt_push_token_v2(
+        blob: &[u8],
+        server_pubkey_hex: &str,
+        server_kem_sk: &[u8],
+        server_kem_pk: &[u8],
+    ) -> Result<(PushPlatform, Vec<u8>), AppError> {
+        let (kem_id, blob_key_id) = parse_encrypted_token_v2_header(blob)?;
+        if kem_id != PUSH_V2_KEM_ID {
+            return Err(AppError::InvalidPushToken(
+                "unsupported encrypted token v2 KEM".into(),
+            ));
+        }
+        let expected_key_id = push_v2_server_key_id(server_kem_pk)?;
+        if blob_key_id != expected_key_id {
+            return Err(AppError::InvalidPushToken(
+                "encrypted token v2 server_key_id mismatch".into(),
+            ));
+        }
+        if server_kem_sk.len() != PUSH_V2_SERVER_KEM_SK_LEN {
+            return Err(AppError::InvalidPushServer(
+                "server KEM private key must be 32 bytes".into(),
+            ));
+        }
+        let server_pubkey =
+            decode_lowercase_hex_32(server_pubkey_hex, "server pubkey").map_err(|_| {
+                AppError::InvalidPushServer("server pubkey must be 32-byte lowercase hex".into())
+            })?;
+        let info = push_v2_hpke_info(&server_pubkey, &expected_key_id);
+
+        let enc = &blob[10..10 + PUSH_V2_ENC_LEN];
+        let ciphertext = &blob[10 + PUSH_V2_ENC_LEN..];
+        let hpke = Hpke::<HpkeRustCrypto>::try_new(
+            Mode::Base,
+            KemAlgorithm::XWingDraft06,
+            KdfAlgorithm::HkdfSha384,
+            AeadAlgorithm::ChaCha20Poly1305,
+        )
+        .map_err(|_| AppError::InvalidPushToken("marmot-push-v2 HPKE suite init failed".into()))?;
+        let sk_r = HpkeRsPrivateKey::new(server_kem_sk.to_vec());
+        let plaintext = Zeroizing::new(
+            hpke.open(enc, &sk_r, &info, &[], ciphertext, None, None, None)
+                .map_err(|_| {
+                    AppError::InvalidPushToken("marmot-push-v2 token decrypt failed".into())
+                })?,
+        );
+        if plaintext.len() != PUSH_TOKEN_PLAINTEXT_LEN {
+            return Err(AppError::InvalidPushToken(
+                "invalid encrypted token v2 plaintext length".into(),
+            ));
+        }
+        let platform = PushPlatform::from_platform_byte(plaintext[0])?;
+        let token_len = usize::from(u16::from_be_bytes([plaintext[1], plaintext[2]]));
+        if !(1..=PUSH_MAX_PROVIDER_TOKEN_LEN).contains(&token_len) {
+            return Err(AppError::InvalidPushToken(
+                "invalid decrypted v2 token length".into(),
+            ));
+        }
+        Ok((platform, plaintext[3..3 + token_len].to_vec()))
+    }
+
+    fn validate_provider_token_len_v2(token: &[u8]) -> Result<(), AppError> {
+        if token.is_empty() {
+            return Err(AppError::InvalidPushToken(
+                "push token must not be empty".into(),
+            ));
+        }
+        if token.len() > PUSH_MAX_PROVIDER_TOKEN_LEN {
+            return Err(AppError::InvalidPushToken(
+                "push token is too long for marmot-push-v2".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn decode_lowercase_hex_32(value: &str, name: &str) -> Result<[u8; 32], AppError> {
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(AppError::InvalidPushGossip(format!(
+                "{name} must be 32-byte lowercase hex"
+            )));
+        }
+        let decoded = hex::decode(value).map_err(|_| {
+            AppError::InvalidPushGossip(format!("{name} must be 32-byte lowercase hex"))
+        })?;
+        decoded.try_into().map_err(|_| {
+            AppError::InvalidPushGossip(format!("{name} must be 32-byte lowercase hex"))
+        })
+    }
+
+    fn normalize_v2_relay_hint(relay_hint: Option<String>) -> Result<Option<String>, AppError> {
+        let Some(hint) = relay_hint else {
+            return Ok(None);
+        };
+        if hint.len() > PUSH_RECORD_V2_MAX_RELAY_HINT_LEN {
+            return Err(AppError::InvalidPushGossip(
+                "relay_hint exceeds 2048 bytes".into(),
+            ));
+        }
+        if hint.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(hint))
+        }
+    }
+
+    /// Validate `owner_ts <= 2^53 - 1` and within the +1 hour future wall-clock skew bound.
+    pub fn is_push_v2_owner_ts_within_future_skew(owner_ts: u64, now_ms: u64) -> bool {
+        owner_ts <= PUSH_RECORD_V2_MAX_OWNER_TS
+            && owner_ts <= now_ms.saturating_add(PUSH_OWNER_TS_MAX_FUTURE_MS as u64)
+    }
+
+    /// First 8 bytes of `record_digest_v2` encoded as 12-char padded standard base64
+    /// for `marmot-push-v2` kind `447` `have` arrays.
+    pub fn push_v2_have_element(record_digest: &[u8; 32]) -> String {
+        BASE64_STANDARD.encode(push_v2_have_prefix(record_digest))
+    }
+
+    impl PushTokenGossipEntryV2 {
+        pub fn from_record(record: &GroupPushTokenRecordV2) -> Self {
+            Self {
+                member_id_hex: record.member_id_hex.clone(),
+                leaf_index: record.leaf_index,
+                leaf_instance_id_hex: record.leaf_instance_id_hex.clone(),
+                platform: record.platform.as_str().to_owned(),
+                token_fingerprint: record.token_fingerprint.clone(),
+                server_pubkey_hex: record.server_pubkey_hex.clone(),
+                relay_hint: record.relay_hint.clone(),
+                encrypted_token: BASE64_STANDARD.encode(&record.encrypted_token),
+                owner_ts: record.owner_ts,
+                owner_sig: BASE64_STANDARD.encode(&record.owner_sig),
+            }
+        }
+
+        pub fn into_record(self, group_id_hex: &str) -> Result<GroupPushTokenRecordV2, AppError> {
+            let _ = decode_lowercase_hex_32(&self.member_id_hex, "member_id_hex")?;
+            let _ = LeafInstanceV1::from_hex(&self.leaf_instance_id_hex)
+                .map_err(AppError::InvalidPushGossip)?;
+            let platform = PushPlatform::from_str(&self.platform)?;
+            validate_fingerprint(&self.token_fingerprint)?;
+            let _ = decode_lowercase_hex_32(&self.server_pubkey_hex, "server_pubkey_hex")?;
+            let relay_hint = normalize_v2_relay_hint(self.relay_hint)?;
+            if self.encrypted_token.len() != PUSH_ENCRYPTED_TOKEN_V2_B64_LEN
+                || !self.encrypted_token.ends_with("==")
+            {
+                return Err(AppError::InvalidPushGossip(
+                    "encrypted_token must be 2896-char padded base64".into(),
+                ));
+            }
+            let encrypted_token = BASE64_STANDARD.decode(&self.encrypted_token).map_err(|_| {
+                AppError::InvalidPushGossip("invalid encrypted_token base64".into())
+            })?;
+            let (kem_id, _) = parse_encrypted_token_v2_header(&encrypted_token).map_err(|_| {
+                AppError::InvalidPushGossip("invalid encrypted_token length".into())
+            })?;
+            if kem_id != PUSH_V2_KEM_ID {
+                return Err(AppError::InvalidPushGossip(
+                    "unsupported encrypted_token v2 KEM".into(),
+                ));
+            }
+            if self.owner_ts > PUSH_RECORD_V2_MAX_OWNER_TS {
+                return Err(AppError::InvalidPushGossip(
+                    "owner_ts exceeds 2^53 - 1".into(),
+                ));
+            }
+            if self.owner_sig.is_empty() {
+                return Err(AppError::InvalidPushGossip(
+                    "owner_sig must not be empty".into(),
+                ));
+            }
+            let owner_sig = BASE64_STANDARD
+                .decode(&self.owner_sig)
+                .map_err(|_| AppError::InvalidPushGossip("invalid owner_sig base64".into()))?;
+            if !(1..=PUSH_RECORD_V2_MAX_SIG_LEN).contains(&owner_sig.len()) {
+                return Err(AppError::InvalidPushGossip(
+                    "owner_sig length out of bounds (1..=8192)".into(),
+                ));
+            }
+            Ok(GroupPushTokenRecordV2 {
+                group_id_hex: group_id_hex.to_owned(),
+                member_id_hex: self.member_id_hex,
+                leaf_index: self.leaf_index,
+                leaf_instance_id_hex: self.leaf_instance_id_hex,
+                platform,
+                token_fingerprint: self.token_fingerprint,
+                server_pubkey_hex: self.server_pubkey_hex,
+                relay_hint,
+                encrypted_token,
+                owner_ts: self.owner_ts,
+                owner_sig,
+            })
+        }
+    }
+
+    impl PushTokenRemovalEntryV2 {
+        pub fn from_record(record: &PushTokenRemovalRecordV2) -> Self {
+            Self {
+                member_id_hex: record.member_id_hex.clone(),
+                leaf_index: record.leaf_index,
+                leaf_instance_id_hex: record.leaf_instance_id_hex.clone(),
+                platform: record.platform.as_str().to_owned(),
+                token_fingerprint: record.token_fingerprint.clone(),
+                server_pubkey_hex: record.server_pubkey_hex.clone(),
+                owner_ts: record.owner_ts,
+                owner_sig: BASE64_STANDARD.encode(&record.owner_sig),
+            }
+        }
+
+        pub fn into_record(self) -> Result<PushTokenRemovalRecordV2, AppError> {
+            let _ = decode_lowercase_hex_32(&self.member_id_hex, "member_id_hex")?;
+            let _ = LeafInstanceV1::from_hex(&self.leaf_instance_id_hex)
+                .map_err(AppError::InvalidPushGossip)?;
+            let platform = PushPlatform::from_str(&self.platform)?;
+            validate_fingerprint(&self.token_fingerprint)?;
+            let _ = decode_lowercase_hex_32(&self.server_pubkey_hex, "server_pubkey_hex")?;
+            if self.owner_ts > PUSH_RECORD_V2_MAX_OWNER_TS {
+                return Err(AppError::InvalidPushGossip(
+                    "owner_ts exceeds 2^53 - 1".into(),
+                ));
+            }
+            if self.owner_sig.is_empty() {
+                return Err(AppError::InvalidPushGossip(
+                    "owner_sig must not be empty".into(),
+                ));
+            }
+            let owner_sig = BASE64_STANDARD
+                .decode(&self.owner_sig)
+                .map_err(|_| AppError::InvalidPushGossip("invalid owner_sig base64".into()))?;
+            if !(1..=PUSH_RECORD_V2_MAX_SIG_LEN).contains(&owner_sig.len()) {
+                return Err(AppError::InvalidPushGossip(
+                    "owner_sig length out of bounds (1..=8192)".into(),
+                ));
+            }
+            Ok(PushTokenRemovalRecordV2 {
+                member_id_hex: self.member_id_hex,
+                leaf_index: self.leaf_index,
+                leaf_instance_id_hex: self.leaf_instance_id_hex,
+                platform,
+                token_fingerprint: self.token_fingerprint,
+                server_pubkey_hex: self.server_pubkey_hex,
+                owner_ts: self.owner_ts,
+                owner_sig,
+            })
+        }
+    }
+
+    impl GroupPushTokenRecordV2 {
+        pub fn to_entry(&self) -> PushTokenGossipEntryV2 {
+            PushTokenGossipEntryV2::from_record(self)
+        }
+
+        /// Compute canonical `record_digest_v2` using the active leaf's raw
+        /// `LeafNode.signature_key` and raw MLS `group_id`.
+        pub fn record_digest_v2(
+            &self,
+            group_id: &[u8],
+            leaf_signature_key: &[u8],
+        ) -> Result<[u8; 32], AppError> {
+            let member_id = decode_lowercase_hex_32(&self.member_id_hex, "member_id_hex")?;
+            let leaf_instance_id = LeafInstanceV1::from_hex(&self.leaf_instance_id_hex)
+                .map_err(AppError::InvalidPushGossip)?;
+            let server_pubkey =
+                decode_lowercase_hex_32(&self.server_pubkey_hex, "server_pubkey_hex")?;
+            let token_fingerprint = fingerprint_bytes(&self.token_fingerprint)?;
+            let encrypted_token: &[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN] =
+                self.encrypted_token.as_slice().try_into().map_err(|_| {
+                    AppError::InvalidPushGossip("encrypted_token v2 must be 2170 bytes".into())
+                })?;
+            record_digest_v2(&PushSignedRecordV2 {
+                group_id,
+                member_id,
+                leaf_index: self.leaf_index,
+                leaf_instance_id,
+                leaf_signature_key,
+                platform: self.platform.platform_byte(),
+                server_pubkey,
+                token_fingerprint,
+                owner_ts: self.owner_ts,
+                payload: PushSignedRecordV2Payload::Token {
+                    relay_hint: self.relay_hint.as_deref(),
+                    encrypted_token,
+                },
+            })
+            .map_err(AppError::InvalidPushGossip)
+        }
+    }
+
+    impl PushTokenRemovalRecordV2 {
+        pub fn to_entry(&self) -> PushTokenRemovalEntryV2 {
+            PushTokenRemovalEntryV2::from_record(self)
+        }
+
+        /// Compute canonical `record_digest_v2` using the active leaf's raw
+        /// `LeafNode.signature_key` and raw MLS `group_id`.
+        pub fn record_digest_v2(
+            &self,
+            group_id: &[u8],
+            leaf_signature_key: &[u8],
+        ) -> Result<[u8; 32], AppError> {
+            let member_id = decode_lowercase_hex_32(&self.member_id_hex, "member_id_hex")?;
+            let leaf_instance_id = LeafInstanceV1::from_hex(&self.leaf_instance_id_hex)
+                .map_err(AppError::InvalidPushGossip)?;
+            let server_pubkey =
+                decode_lowercase_hex_32(&self.server_pubkey_hex, "server_pubkey_hex")?;
+            let token_fingerprint = fingerprint_bytes(&self.token_fingerprint)?;
+            record_digest_v2(&PushSignedRecordV2 {
+                group_id,
+                member_id,
+                leaf_index: self.leaf_index,
+                leaf_instance_id,
+                leaf_signature_key,
+                platform: self.platform.platform_byte(),
+                server_pubkey,
+                token_fingerprint,
+                owner_ts: self.owner_ts,
+                payload: PushSignedRecordV2Payload::Removal,
+            })
+            .map_err(AppError::InvalidPushGossip)
+        }
+    }
+
+    /// Reject non-matching scalar types without recursing into nested JSON arrays
+    /// or objects; syntax errors still propagate immediately.
+    struct LenientString;
+
+    impl<'de> Visitor<'de> for LenientString {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for LenientString {
+        type Value = Option<String>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    struct LenientOptionalString;
+
+    impl<'de> Visitor<'de> for LenientOptionalString {
+        type Value = Option<Option<String>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Some(None))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(Some(None))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Some(v.to_owned())))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Some(v)))
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for LenientOptionalString {
+        type Value = Option<Option<String>>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    struct LenientU64;
+
+    impl<'de> Visitor<'de> for LenientU64 {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an unsigned integer")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for LenientU64 {
+        type Value = Option<u64>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    enum ParsedV2Entry {
+        Token(PushTokenGossipEntryV2),
+        Removal(PushTokenRemovalEntryV2),
+    }
+
+    fn parse_v2_entry_map<'de, A: serde::de::MapAccess<'de>>(
+        mut map: A,
+        is_token: bool,
+    ) -> Result<Option<ParsedV2Entry>, A::Error> {
+        let mut member_id_hex: Option<String> = None;
+        let mut leaf_index: Option<u32> = None;
+        let mut leaf_instance_id_hex: Option<String> = None;
+        let mut platform: Option<String> = None;
+        let mut token_fingerprint: Option<String> = None;
+        let mut server_pubkey_hex: Option<String> = None;
+        let mut relay_hint: Option<Option<String>> = None;
+        let mut encrypted_token: Option<String> = None;
+        let mut owner_ts: Option<u64> = None;
+        let mut owner_sig: Option<String> = None;
+        let mut invalid = false;
+
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "member_id_hex" if member_id_hex.is_none() => {
+                    match map.next_value_seed(LenientString)? {
+                        Some(v) => member_id_hex = Some(v),
+                        None => invalid = true,
+                    }
+                }
+                "leaf_index" if leaf_index.is_none() => match map.next_value_seed(LenientU64)? {
+                    Some(v) => match u32::try_from(v) {
+                        Ok(idx) => leaf_index = Some(idx),
+                        Err(_) => invalid = true,
+                    },
+                    None => invalid = true,
+                },
+                "leaf_instance_id_hex" if leaf_instance_id_hex.is_none() => {
+                    match map.next_value_seed(LenientString)? {
+                        Some(v) => leaf_instance_id_hex = Some(v),
+                        None => invalid = true,
+                    }
+                }
+                "platform" if platform.is_none() => match map.next_value_seed(LenientString)? {
+                    Some(v) => platform = Some(v),
+                    None => invalid = true,
+                },
+                "token_fingerprint" if token_fingerprint.is_none() => {
+                    match map.next_value_seed(LenientString)? {
+                        Some(v) => token_fingerprint = Some(v),
+                        None => invalid = true,
+                    }
+                }
+                "server_pubkey_hex" if server_pubkey_hex.is_none() => {
+                    match map.next_value_seed(LenientString)? {
+                        Some(v) => server_pubkey_hex = Some(v),
+                        None => invalid = true,
+                    }
+                }
+                "relay_hint" if is_token && relay_hint.is_none() => {
+                    match map.next_value_seed(LenientOptionalString)? {
+                        Some(v) => relay_hint = Some(v),
+                        None => invalid = true,
+                    }
+                }
+                "encrypted_token" if is_token && encrypted_token.is_none() => {
+                    match map.next_value_seed(LenientString)? {
+                        Some(v) => encrypted_token = Some(v),
+                        None => invalid = true,
+                    }
+                }
+                "owner_ts" if owner_ts.is_none() => match map.next_value_seed(LenientU64)? {
+                    Some(v) => owner_ts = Some(v),
+                    None => invalid = true,
+                },
+                "owner_sig" if owner_sig.is_none() => match map.next_value_seed(LenientString)? {
+                    Some(v) => owner_sig = Some(v),
+                    None => invalid = true,
+                },
+                "member_id_hex"
+                | "leaf_index"
+                | "leaf_instance_id_hex"
+                | "platform"
+                | "token_fingerprint"
+                | "server_pubkey_hex"
+                | "owner_ts"
+                | "owner_sig" => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                    invalid = true;
+                }
+                "relay_hint" | "encrypted_token" if is_token => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                    invalid = true;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        if invalid {
+            return Ok(None);
+        }
+        let (
+            Some(member_id_hex),
+            Some(leaf_index),
+            Some(leaf_instance_id_hex),
+            Some(platform),
+            Some(token_fingerprint),
+            Some(server_pubkey_hex),
+            Some(owner_ts),
+            Some(owner_sig),
+        ) = (
+            member_id_hex,
+            leaf_index,
+            leaf_instance_id_hex,
+            platform,
+            token_fingerprint,
+            server_pubkey_hex,
+            owner_ts,
+            owner_sig,
+        )
+        else {
+            return Ok(None);
+        };
+        if is_token {
+            let Some(encrypted_token) = encrypted_token else {
+                return Ok(None);
+            };
+            Ok(Some(ParsedV2Entry::Token(PushTokenGossipEntryV2 {
+                member_id_hex,
+                leaf_index,
+                leaf_instance_id_hex,
+                platform,
+                token_fingerprint,
+                server_pubkey_hex,
+                relay_hint: relay_hint.flatten(),
+                encrypted_token,
+                owner_ts,
+                owner_sig,
+            })))
+        } else {
+            Ok(Some(ParsedV2Entry::Removal(PushTokenRemovalEntryV2 {
+                member_id_hex,
+                leaf_index,
+                leaf_instance_id_hex,
+                platform,
+                token_fingerprint,
+                server_pubkey_hex,
+                owner_ts,
+                owner_sig,
+            })))
+        }
+    }
+
+    struct StrictV2EntryObjectVisitor {
+        is_token: bool,
+    }
+
+    impl<'de> Visitor<'de> for StrictV2EntryObjectVisitor {
+        type Value = ParsedV2Entry;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object entry")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            parse_v2_entry_map(map, self.is_token)?
+                .ok_or_else(|| A::Error::custom("invalid push v2 entry object"))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for PushTokenGossipEntryV2 {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            match deserializer.deserialize_map(StrictV2EntryObjectVisitor { is_token: true })? {
+                ParsedV2Entry::Token(entry) => Ok(entry),
+                ParsedV2Entry::Removal(_) => unreachable!(),
+            }
+        }
+    }
+
+    impl<'de> Deserialize<'de> for PushTokenRemovalEntryV2 {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            match deserializer.deserialize_map(StrictV2EntryObjectVisitor { is_token: false })? {
+                ParsedV2Entry::Removal(entry) => Ok(entry),
+                ParsedV2Entry::Token(_) => unreachable!(),
+            }
+        }
+    }
+
+    /// Isolates per-entry type/shape/depth errors to a single entry while keeping
+    /// valid JSON object siblings intact. Non-object values (including positional
+    /// arrays and deeply nested arrays) are skipped iteratively and return `None`.
+    struct IsolatedV2EntrySeed {
+        is_token: bool,
+    }
+
+    impl<'de> Visitor<'de> for IsolatedV2EntrySeed {
+        type Value = Option<ParsedV2Entry>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a push v2 JSON object entry")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            parse_v2_entry_map(map, self.is_token)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for IsolatedV2EntrySeed {
+        type Value = Option<ParsedV2Entry>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    struct BoundedV2EntriesSeed {
+        is_token: bool,
+    }
+
+    impl<'de> Visitor<'de> for BoundedV2EntriesSeed {
+        type Value = Vec<ParsedV2Entry>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array of at most 32 push v2 entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            let mut count = 0_usize;
+            while let Some(item) = seq.next_element_seed(IsolatedV2EntrySeed {
+                is_token: self.is_token,
+            })? {
+                count += 1;
+                if count > PUSH_MAX_GOSSIP_ENTRIES {
+                    return Err(A::Error::custom("push gossip array exceeds 32 entries"));
+                }
+                if let Some(entry) = item {
+                    out.push(entry);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for BoundedV2EntriesSeed {
+        type Value = Vec<ParsedV2Entry>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_seq(self)
+        }
+    }
+
+    struct V2EnvelopeVisitor {
+        is_token: bool,
+    }
+
+    impl<'de> Visitor<'de> for V2EnvelopeVisitor {
+        type Value = (String, Vec<ParsedV2Entry>);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a push v2 JSON object envelope")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let entries_key = if self.is_token { "tokens" } else { "removals" };
+            let mut version: Option<String> = None;
+            let mut entries: Option<Vec<ParsedV2Entry>> = None;
+
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "v" => {
+                        if version.is_some() {
+                            return Err(A::Error::duplicate_field("v"));
+                        }
+                        version = Some(map.next_value()?);
+                    }
+                    k if k == entries_key => {
+                        if entries.is_some() {
+                            return Err(A::Error::custom("duplicate push v2 entry array"));
+                        }
+                        entries = Some(map.next_value_seed(BoundedV2EntriesSeed {
+                            is_token: self.is_token,
+                        })?);
+                    }
+                    _ => {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+
+            let Some(version) = version else {
+                return Err(A::Error::missing_field("v"));
+            };
+            Ok((version, entries.unwrap_or_default()))
+        }
+    }
+
+    fn parse_v2_gossip_envelope(
+        content: &str,
+        is_token: bool,
+        malformed: &'static str,
+        unsupported_version: &'static str,
+    ) -> Result<Vec<ParsedV2Entry>, AppError> {
+        let mut de = serde_json::Deserializer::from_str(content);
+        let (version, entries) = de
+            .deserialize_map(V2EnvelopeVisitor { is_token })
+            .map_err(|_| AppError::InvalidPushGossip(malformed.into()))?;
+        de.end()
+            .map_err(|_| AppError::InvalidPushGossip(malformed.into()))?;
+        if version != PUSH_VERSION_V2 {
+            return Err(AppError::InvalidPushGossip(unsupported_version.into()));
+        }
+        Ok(entries)
+    }
+
+    /// Strictly decode an inbound `marmot-push-v2` kind `447`, `448`, or `449` payload.
+    ///
+    /// Rejects non-object envelopes, oversized (`> 32` entries) or non-array
+    /// collections before decoding entries, drops non-object / positional-array /
+    /// malformed individual entries without poisoning valid siblings, and
+    /// deduplicates identical canonical entries. Does not perform BLS/MLS
+    /// signature verification (that stays in `cgka-engine`).
+    pub fn parse_push_gossip_v2(
+        kind: u64,
+        group_id_hex: &str,
+        content: &str,
+    ) -> Result<PushGossipActionV2, AppError> {
+        match kind {
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE | MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST => {
+                let entries = parse_v2_gossip_envelope(
+                    content,
+                    true,
+                    "malformed push token v2 gossip",
+                    "unsupported push token v2 gossip version",
+                )?;
+                let mut seen = HashSet::new();
+                let records = entries
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        ParsedV2Entry::Token(e) => e.into_record(group_id_hex).ok(),
+                        ParsedV2Entry::Removal(_) => None,
+                    })
+                    .filter(|record| seen.insert(record.clone()))
+                    .collect();
+                Ok(PushGossipActionV2::Upsert(records))
+            }
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL => {
+                let entries = parse_v2_gossip_envelope(
+                    content,
+                    false,
+                    "malformed push token v2 removal",
+                    "unsupported push token v2 removal version",
+                )?;
+                let mut seen = HashSet::new();
+                let removals = entries
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        ParsedV2Entry::Removal(e) => e.into_record().ok(),
+                        ParsedV2Entry::Token(_) => None,
+                    })
+                    .filter(|record| seen.insert(record.clone()))
+                    .collect();
+                Ok(PushGossipActionV2::Remove(removals))
+            }
+            _ => Err(AppError::InvalidPushGossip(
+                "unsupported push token v2 gossip kind".into(),
+            )),
+        }
+    }
+
+    /// Encode 1..=32 exact `2,170`-byte chunks as the `marmot-push-v2` kind `446` rumor content.
+    pub fn build_notification_rumor_content_v2(tokens: &[Vec<u8>]) -> Result<String, AppError> {
+        if tokens.is_empty()
+            || tokens.len() > PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS
+            || tokens
+                .iter()
+                .any(|token| token.len() != PUSH_ENCRYPTED_TOKEN_V2_LEN)
+        {
+            return Err(AppError::InvalidPushToken(
+                "notification rumor requires 1..=32 2170-byte marmot-push-v2 chunks".into(),
+            ));
+        }
+        let mut joined = Vec::with_capacity(tokens.len() * PUSH_ENCRYPTED_TOKEN_V2_LEN);
+        for token in tokens {
+            joined.extend_from_slice(token);
+        }
+        Ok(BASE64_STANDARD.encode(joined))
+    }
+
+    /// Split `tokens` into NIP-59 batches of at most `8` real `EncryptedTokenV2`
+    /// chunks plus `1` fresh CSPRNG `2,170`-byte padding chunk per batch (9 chunks max).
+    pub fn padded_notification_trigger_chunks_v2(
+        tokens: &[Vec<u8>],
+    ) -> impl Iterator<Item = Vec<Vec<u8>>> + '_ {
+        tokens
+            .chunks(PUSH_V2_GIFT_WRAP_TOKEN_LIMIT - 1)
+            .map(|chunk| {
+                let mut padding = vec![0_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
+                OsRng.fill_bytes(&mut padding);
+                let mut padded = Vec::with_capacity(chunk.len() + 1);
+                padded.extend_from_slice(chunk);
+                padded.push(padding);
+                padded
+            })
+    }
+
+    /// Construct an unsigned `marmot-push-v2` kind `446` rumor carrying only `["v", "marmot-push-v2"]`.
+    pub fn build_notification_rumor_v2(
+        seal_pubkey: PublicKey,
+        tokens: &[Vec<u8>],
+    ) -> Result<UnsignedEvent, AppError> {
+        let content = build_notification_rumor_content_v2(tokens)?;
+        Ok(
+            EventBuilder::new(Kind::Custom(KIND_MARMOT_NOTIFICATION_RUMOR as u16), content)
+                .tags([Tag::custom(NOTIFICATION_VERSION_TAG, [PUSH_VERSION_V2])])
+                .finalize_unsigned(seal_pubkey),
+        )
+    }
+
+    /// Build a NIP-59 gift wrap carrying a `marmot-push-v2` kind `446` rumor addressed to `server_pubkey_hex`.
+    pub async fn build_notification_gift_wrap_v2(
+        server_pubkey_hex: &str,
+        tokens: &[Vec<u8>],
+    ) -> Result<NostrTransportEvent, AppError> {
+        let server_pubkey = PublicKey::parse(server_pubkey_hex).map_err(|_| {
+            AppError::InvalidPushServer("server pubkey must be a valid Nostr public key".into())
+        })?;
+        let seal_keys = Keys::generate();
+        let rumor = build_notification_rumor_v2(seal_keys.public_key(), tokens)?;
+        let gift_wrap = GiftWrapBuilder::new(server_pubkey, rumor)
+            .finalize_async(&seal_keys)
+            .await
+            .map_err(|err| AppError::Publish(format!("notification v2 gift wrap: {err}")))?;
+        NostrTransportEvent::from_nostr_event(&gift_wrap)
+            .map_err(|err| AppError::Publish(format!("notification v2 event: {err}")))
+    }
+
+    /// Strictly validate and slice a `marmot-push-v2` kind `446` notification trigger
+    /// before any HPKE work runs.
+    pub fn parse_notification_trigger_parts_v2(
+        kind: u64,
+        tags: &[Vec<String>],
+        content: &str,
+    ) -> Result<Vec<[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]>, AppError> {
+        if kind != KIND_MARMOT_NOTIFICATION_RUMOR {
+            return Err(AppError::InvalidPushToken(
+                "notification trigger must be kind 446".into(),
+            ));
+        }
+        let valid_v_tag = tags.len() == 1
+            && tags[0].len() == 2
+            && tags[0][0] == NOTIFICATION_VERSION_TAG
+            && tags[0][1] == PUSH_VERSION_V2;
+        if !valid_v_tag {
+            return Err(AppError::InvalidPushToken(
+                "marmot-push-v2 trigger must carry only [\"v\", \"marmot-push-v2\"]".into(),
+            ));
+        }
+        if content.is_empty() || content.len() > PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN {
+            return Err(AppError::InvalidPushToken(
+                "marmot-push-v2 trigger content length must be 1..=32 * 2170 bytes".into(),
+            ));
+        }
+        let decoded = BASE64_STANDARD.decode(content).map_err(|_| {
+            AppError::InvalidPushToken("invalid notification trigger base64".into())
+        })?;
+        if decoded.is_empty()
+            || decoded.len() > PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES
+            || !decoded.len().is_multiple_of(PUSH_ENCRYPTED_TOKEN_V2_LEN)
+        {
+            return Err(AppError::InvalidPushToken(
+                "marmot-push-v2 trigger content length must be 1..=32 * 2170 bytes".into(),
+            ));
+        }
+        Ok(decoded
+            .chunks_exact(PUSH_ENCRYPTED_TOKEN_V2_LEN)
+            .map(|chunk| {
+                let mut buf = [0_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
+                buf.copy_from_slice(chunk);
+                buf
+            })
+            .collect())
+    }
+
+    /// Parse and validate an unwrapped `marmot-push-v2` kind `446` rumor into `2,170`-byte chunks.
+    pub fn parse_notification_trigger_rumor_v2(
+        rumor: &UnsignedEvent,
+    ) -> Result<Vec<[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]>, AppError> {
+        let tags: Vec<Vec<String>> = rumor
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice().to_vec())
+            .collect();
+        parse_notification_trigger_parts_v2(u64::from(rumor.kind.as_u16()), &tags, &rumor.content)
+    }
+
+    /// Decrypt all valid token chunks inside a structurally valid `marmot-push-v2`
+    /// kind `446` trigger against `(server_kem_sk, server_kem_pk)` keypairs
+    /// (supporting active + grace-retained rotated server KEM keys). Invalid chunks,
+    /// unknown `server_key_id`s, wrong KEM IDs, failed HPKE opens, and random
+    /// padding chunks are skipped independently.
+    pub fn decrypt_notification_trigger_chunks_v2(
+        chunks: &[[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]],
+        server_pubkey_hex: &str,
+        keypairs: &[(&[u8], &[u8])],
+    ) -> Vec<(PushPlatform, Vec<u8>)> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            let Ok((kem_id, key_id)) = parse_encrypted_token_v2_header(chunk) else {
+                continue;
+            };
+            if kem_id != PUSH_V2_KEM_ID {
+                continue;
+            }
+            for &(sk, pk) in keypairs {
+                if push_v2_server_key_id(pk).is_ok_and(|expected| expected == key_id)
+                    && let Ok(decrypted) = decrypt_push_token_v2(chunk, server_pubkey_hex, sk, pk)
+                {
+                    out.push(decrypted);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Content-hash deduplication key (`SHA-256` over concatenated decoded chunks).
+    pub fn notification_trigger_dedup_hash(
+        chunks: &[[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]],
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for chunk in chunks {
+            hasher.update(chunk);
+        }
+        hasher.finalize().into()
+    }
 }
 
 mod lists;

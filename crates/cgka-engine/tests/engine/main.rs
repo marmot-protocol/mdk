@@ -19,6 +19,7 @@ mod multi_suite;
 mod pending_commit_recovery;
 mod pq_provider_kats;
 mod publish_lifecycle;
+mod push_v2;
 mod ratchet_tree_reference;
 mod record_write_atomicity;
 mod scaffold;

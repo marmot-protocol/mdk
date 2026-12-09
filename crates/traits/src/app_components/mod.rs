@@ -29,6 +29,7 @@ mod encrypted_media;
 mod encrypted_media_v2;
 mod group_reinit;
 mod host_safety;
+mod leaf_instance;
 mod lifecycle;
 mod profile;
 mod routing;
@@ -44,6 +45,7 @@ pub use blossom_image::{
     GroupBlossomImageV1, canonicalize_marmot_media_type, decode_group_blossom_image_v1,
     encode_group_blossom_image_v1,
 };
+pub(crate) use codec::encode_var_bytes;
 pub use codec::{
     MAX_QUIC_VARINT, decode_components_list, decode_quic_varint, encode_component_vectors,
     encode_components_list, encode_quic_varint,
@@ -84,6 +86,9 @@ pub use group_reinit::{
 pub use host_safety::{
     is_loopback_host, is_loopback_ip, is_public_ip, is_public_ipv4, is_public_ipv6,
     reject_non_public_ip, reject_non_public_socket_addr,
+};
+pub use leaf_instance::{
+    LEAF_INSTANCE_ID_LEN, LeafInstanceV1, decode_leaf_instance_v1, encode_leaf_instance_v1,
 };
 pub use lifecycle::{GroupLifecycleV1, decode_group_lifecycle_v1, encode_group_lifecycle_v1};
 pub use profile::{
@@ -167,9 +172,14 @@ pub const DEVICE_TAG_COMPONENT_ID: AppComponentId = 0x800f;
 /// (`leaf_proof`) in non-creator `ReInit` `KeyPackage`s and Epoch-1 leaves.
 pub const GROUP_REINIT_COMPONENT_ID: AppComponentId = 0x8010;
 
+/// `marmot.member.leaf-instance.v1`: fixed 32-byte non-zero random per-membership
+/// instance identifier in an active group member's `LeafNode`. Never required in
+/// `GroupContext` and never placed in `KeyPackage`s.
+pub const LEAF_INSTANCE_COMPONENT_ID: AppComponentId = 0x8013;
+
 /// First component id applications may allocate for themselves.
 ///
-/// The protocol registry allocates upward from `0x8001` and is at `0x8010`
+/// The protocol registry allocates upward from `0x8001` and is at `0x8013`
 /// today, so "any private-use id the registry has not taken yet" is not a
 /// safe rule for applications: an id chosen that way can be assigned by a
 /// later registry entry, stranding state already committed in live groups.
@@ -213,6 +223,7 @@ pub const PROTOCOL_OWNED_APP_COMPONENT_IDS: &[AppComponentId] = &[
     DEVICE_ROSTER_COMPONENT_ID,
     DEVICE_TAG_COMPONENT_ID,
     GROUP_REINIT_COMPONENT_ID,
+    LEAF_INSTANCE_COMPONENT_ID,
 ];
 
 /// Lookup key for the encrypted-media secret in the
@@ -239,6 +250,7 @@ pub const GROUP_LIFECYCLE_COMPONENT: &str = "marmot.group.lifecycle.v1";
 pub const ACCOUNT_DEVICES_COMPONENT: &str = "marmot.group.account-devices.v1";
 pub const DEVICE_ROSTER_COMPONENT: &str = "marmot.account.device-roster.v1";
 pub const GROUP_REINIT_COMPONENT: &str = "marmot.group.reinit.v1";
+pub const LEAF_INSTANCE_COMPONENT: &str = "marmot.member.leaf-instance.v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V1: &str = "encrypted-media-v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V2: &str = "encrypted-media-v2";
 pub const BLOSSOM_LOCATOR_KIND_V1: &str = "blossom-v1";

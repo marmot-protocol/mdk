@@ -1,3 +1,4 @@
+use super::push_v2::*;
 use super::*;
 use secp256k1::{Keypair, Secp256k1, ecdh::SharedSecret};
 
@@ -3859,5 +3860,1101 @@ fn lag_recovery_announces_an_agent_item_at_the_version_live_delivery_does() {
     assert_eq!(
         recovered[0].preview_text.as_deref(),
         Some("Which branch, main or dev?")
+    );
+}
+
+const PUSH_V2_VECTOR_ZERO_KEM_PK_HEX: &str = concat!(
+    "7788969e13549e3a4d03bcc0a3010600f6b36b7041023506dc359c95640cae33",
+    "0cc3d9b94b374402fc87cc71259800c6ce3244f1d104d22cc187042755998c74",
+    "a0bc66895fc6483e64934834618bb09354b85c54a9603fb49a9e8be67c30565c",
+    "96983cbee870c08c27a6890d2d3a9243b59f7339a4e6c03045828045e730bd52",
+    "a72558112bd8258ea772f0917f62b753c634bb5c4245cf26259cb44ef42abc66",
+    "b28f52ecce249a5a95907f3696b86b38b663044492d75575a41947c5348db832",
+    "86c687cf55289e8c59bc503e319b0a7ce1be7eb4bde1224a54907db090c918e9",
+    "0bbcca81ed660d9a760588605bee2b631a27c5a1c8b8baf17088864d6bf4b02b",
+    "3c03f99999426cb2d7a57c49c0132d16a89c0b49c9e33ec50a1d65db5a5c5c90",
+    "86031be245b5e44a06dbdabb0f651a91ba57605a73ef8c4414d0048693b6cc07",
+    "8e935c6e5975abf71a34c5841706cb23835821950a2d2560628e043b4c01adb5",
+    "53abe6a7382428bc40a5af159a12829811df0243450980b5894e142451566c99",
+    "f22b6b5b21423214597f3a8666ca367a21632a822b4bc34ad3d1acbd994d105a",
+    "0b9d8ace2633cab8036f07f52062e00563e65e3d4c8daf38178947a3ddf4bc7f",
+    "b8c3578c915036c4993532da49ce08c323b93184e4c8a0b6949b3d27a6274557",
+    "8d87a565e6909a624c678ab413d378975b21e29411bbb7c0fe6aba7ef74a7116",
+    "41012044e301851c4a5a7ecc15d1a08730a439461792708403d8b6b563f14fcc",
+    "9cb937b642335029617b3236708aba3224c5496fb8dc9a214a90c267c96926c7",
+    "0d6c834cd5825f078d212c16584bc16754bad6e81aae80abe5540807e1618734",
+    "6e649acf349126ff4a9ae1843a973280bc1ca442a4285709bc1ae95171c50e96",
+    "40388a6828963b64b1a5664d006721cc16e1d0302aa99c43e469f2158fcb90b0",
+    "8d6536f9f79c84e07502d93f1d237af605a85f65c15fb464c1596561c451b438",
+    "4493c156db763b372732af8042e828a735f0ae0bab53608469de9ccf95c68b22",
+    "2802ed0b9e84a96816516bd05b456d7296aae630d1582ae29b1153415d9c301c",
+    "f7e49c880bac97db273bca108c850e6007b31c47c029499285f80cdcc57c8deb",
+    "15484411fd57a013a4742bc6446458c293a515c7034833c6b23ff0be08a72c0e",
+    "e7ba71603131f0a6df6b95caf7692037bb1e62b7cbe1a902cb9860b6b4d7c406",
+    "ee2a9112d4423d9aa685f411c3a9a2957a1dc1ec35344cb124c703974563f82c",
+    "b2cd32a9c064aae41ba413a3c841903d0d7206d84b8dc6804084f59f96631dc7",
+    "2a84d0940b105c0657c5b499e1913898941bb553c3f1b54b162c98eb5d56051b",
+    "20e5810b03268dc1bb1014cf5542af4bcb394a78a9ab9969c62cc0373836e5c7",
+    "84e0746782423d8268ad2ae4b51ebc982fb2959b285acd6c1af71a745ac268ac",
+    "01cf502c7f837329023c233ea640b393c9dce47a50bba39c320384db3ac84b36",
+    "d9e3ac968c6435bbb3f3b61a364044f8ca67d0c20dc6810881f3bed61542309a",
+    "114cf26e8eec3a69e59c1eb4bfaecabfdc5780a730a8a6c63d9739480a944c3e",
+    "42bb73e713a25282c4f4447b41c4dac3b139faba978395b9347c8ec01ebb51b2",
+    "08c445d52d8a8ce0ebaf6a826afb19e0995c1ff46fcfdff93434ad9bcd6eb435",
+    "5757ecb5c26d56d2bf1df7efdda55999541708b6b1677a9cb0028566e7ba376d",
+);
+
+fn derive_test_xwing_keypair(seed_byte: u8) -> (Vec<u8>, Vec<u8>) {
+    let hpke = Hpke::<HpkeRustCrypto>::try_new(
+        Mode::Base,
+        KemAlgorithm::XWingDraft06,
+        KdfAlgorithm::HkdfSha384,
+        AeadAlgorithm::ChaCha20Poly1305,
+    )
+    .unwrap();
+    let ikm = [seed_byte; 32];
+    let (sk, pk) = hpke.derive_key_pair(&ikm).unwrap().into_keys();
+    (sk.as_slice().to_vec(), pk.as_slice().to_vec())
+}
+
+#[test]
+fn push_v2_derivation_vector_matches_spec() {
+    let server_kem_pk = hex::decode(PUSH_V2_VECTOR_ZERO_KEM_PK_HEX).unwrap();
+    assert_eq!(server_kem_pk.len(), PUSH_V2_SERVER_KEM_PK_LEN);
+    assert_eq!(
+        hex::encode(Sha256::digest(&server_kem_pk)),
+        "ee20511931146eba686eda55417051ab6b4fc46ba9cdb64e76d85059065fcb67"
+    );
+
+    let server_pubkey: [u8; 32] =
+        hex::decode("2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let key_id = push_v2_server_key_id(&server_kem_pk).unwrap();
+    assert_eq!(hex::encode(key_id), "619b2acaaac3e4d4");
+
+    let info = push_v2_hpke_info(&server_pubkey, &key_id);
+    assert_eq!(info.len(), PUSH_V2_HPKE_INFO_LEN);
+    assert_eq!(
+        hex::encode(info),
+        "6d61726d6f742d707573682d746f6b656e2d7632647a2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4619b2acaaac3e4d4"
+    );
+}
+
+#[test]
+fn push_v2_encrypted_token_round_trip_and_fail_closed_matrix() {
+    let server_secret_key = server_secret();
+    let server_pk_hex = server_pubkey_hex(&server_secret_key);
+    let (sk, pk) = derive_test_xwing_keypair(0x21);
+    let (_, other_pk) = derive_test_xwing_keypair(0x22);
+
+    // Round-trip both platforms at min (1B) and max (1021B) lengths.
+    for (platform, raw_token) in [
+        (PushPlatform::Apns, vec![0xaa_u8; 1]),
+        (PushPlatform::Apns, vec![0xbb_u8; 32]),
+        (PushPlatform::Fcm, vec![b'f'; PUSH_MAX_PROVIDER_TOKEN_LEN]),
+    ] {
+        let blob1 = encrypted_push_token_v2(platform, &raw_token, &server_pk_hex, &pk).unwrap();
+        let blob2 = encrypted_push_token_v2(platform, &raw_token, &server_pk_hex, &pk).unwrap();
+        assert_eq!(blob1.len(), PUSH_ENCRYPTED_TOKEN_V2_LEN);
+        assert_ne!(blob1, blob2, "fresh HPKE randomness must randomize blobs");
+
+        let b64 = BASE64_STANDARD.encode(&blob1);
+        assert_eq!(b64.len(), PUSH_ENCRYPTED_TOKEN_V2_B64_LEN);
+        assert!(b64.ends_with("=="));
+
+        let (kem_id, key_id) = parse_encrypted_token_v2_header(&blob1).unwrap();
+        assert_eq!(kem_id, PUSH_V2_KEM_ID);
+        assert_eq!(key_id, push_v2_server_key_id(&pk).unwrap());
+
+        let (dec_platform, dec_token) =
+            decrypt_push_token_v2(&blob1, &server_pk_hex, &sk, &pk).unwrap();
+        assert_eq!(dec_platform, platform);
+        assert_eq!(dec_token, raw_token);
+    }
+
+    // Encrypt-side rejections.
+    assert!(encrypted_push_token_v2(PushPlatform::Apns, &[], &server_pk_hex, &pk).is_err());
+    assert!(
+        encrypted_push_token_v2(
+            PushPlatform::Fcm,
+            &vec![b'x'; PUSH_MAX_PROVIDER_TOKEN_LEN + 1],
+            &server_pk_hex,
+            &pk,
+        )
+        .is_err()
+    );
+    assert!(
+        encrypted_push_token_v2(
+            PushPlatform::Apns,
+            b"tok",
+            &server_pk_hex.to_ascii_uppercase(),
+            &pk,
+        )
+        .is_err()
+    );
+    assert!(
+        encrypted_push_token_v2(PushPlatform::Apns, b"tok", &server_pk_hex, &pk[..1215]).is_err()
+    );
+
+    // Decrypt-side fail-closed matrix.
+    let valid_blob =
+        encrypted_push_token_v2(PushPlatform::Apns, b"device-tok", &server_pk_hex, &pk).unwrap();
+    assert!(decrypt_push_token_v2(&valid_blob[..2169], &server_pk_hex, &sk, &pk).is_err());
+    let mut extended = valid_blob.clone();
+    extended.push(0);
+    assert!(decrypt_push_token_v2(&extended, &server_pk_hex, &sk, &pk).is_err());
+
+    let mut wrong_kem = valid_blob.clone();
+    wrong_kem[0..2].copy_from_slice(&0x0001_u16.to_be_bytes());
+    assert!(decrypt_push_token_v2(&wrong_kem, &server_pk_hex, &sk, &pk).is_err());
+
+    let mut wrong_key_id = valid_blob.clone();
+    wrong_key_id[2] ^= 0xff;
+    assert!(decrypt_push_token_v2(&wrong_key_id, &server_pk_hex, &sk, &pk).is_err());
+    assert!(decrypt_push_token_v2(&valid_blob, &server_pk_hex, &sk, &other_pk).is_err());
+
+    let other_server = "11".repeat(32);
+    assert!(decrypt_push_token_v2(&valid_blob, &other_server, &sk, &pk).is_err());
+    assert!(matches!(
+        decrypt_push_token_v2(&valid_blob, &server_pk_hex, &[], &pk),
+        Err(AppError::InvalidPushServer(_))
+    ));
+    assert!(matches!(
+        decrypt_push_token_v2(&valid_blob, &server_pk_hex, &[0_u8; 5], &pk),
+        Err(AppError::InvalidPushServer(_))
+    ));
+
+    let mut tampered_enc = valid_blob.clone();
+    tampered_enc[15] ^= 0x01;
+    assert!(decrypt_push_token_v2(&tampered_enc, &server_pk_hex, &sk, &pk).is_err());
+
+    let mut tampered_tag = valid_blob.clone();
+    let last = tampered_tag.len() - 1;
+    tampered_tag[last] ^= 0x80;
+    assert!(decrypt_push_token_v2(&tampered_tag, &server_pk_hex, &sk, &pk).is_err());
+
+    // Forge ciphertext with invalid platform byte and over-long token_length (1022) encrypted under the real HPKE suite:
+    // decrypt must fail cleanly without out-of-bounds panic.
+    let key_id = push_v2_server_key_id(&pk).unwrap();
+    let server_pubkey_bytes: [u8; 32] = hex::decode(&server_pk_hex).unwrap().try_into().unwrap();
+    let info = push_v2_hpke_info(&server_pubkey_bytes, &key_id);
+    for (bad_platform, bad_len) in [(0x03_u8, 10_u16), (0x01_u8, 0_u16), (0x01_u8, 1022_u16)] {
+        let mut bad_pt = [0_u8; PUSH_TOKEN_PLAINTEXT_LEN];
+        bad_pt[0] = bad_platform;
+        bad_pt[1..3].copy_from_slice(&bad_len.to_be_bytes());
+        let mut hpke = Hpke::<HpkeRustCrypto>::try_new(
+            Mode::Base,
+            KemAlgorithm::XWingDraft06,
+            KdfAlgorithm::HkdfSha384,
+            AeadAlgorithm::ChaCha20Poly1305,
+        )
+        .unwrap();
+        let (enc, ct) = hpke
+            .seal(
+                &HpkeRsPublicKey::new(pk.clone()),
+                &info,
+                &[],
+                &bad_pt,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut crafted = Vec::with_capacity(PUSH_ENCRYPTED_TOKEN_V2_LEN);
+        crafted.extend_from_slice(&PUSH_V2_KEM_ID.to_be_bytes());
+        crafted.extend_from_slice(&key_id);
+        crafted.extend_from_slice(enc.as_slice());
+        crafted.extend_from_slice(ct.as_slice());
+        assert!(decrypt_push_token_v2(&crafted, &server_pk_hex, &sk, &pk).is_err());
+    }
+}
+
+fn valid_v2_encrypted_token_b64() -> String {
+    let mut raw = vec![0x11_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
+    raw[0..2].copy_from_slice(&PUSH_V2_KEM_ID.to_be_bytes());
+    BASE64_STANDARD.encode(raw)
+}
+
+fn valid_push_v2_entry_json() -> serde_json::Value {
+    // Intentionally NOT a valid secp256k1 x-only point.
+    serde_json::json!({
+        "member_id_hex": "ff".repeat(32),
+        "leaf_index": 3,
+        "leaf_instance_id_hex": "aa".repeat(32),
+        "platform": "apns",
+        "token_fingerprint": "sha256:0123456789abcdef01234567",
+        "server_pubkey_hex": "2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4",
+        "relay_hint": "  wss://relay.example  ",
+        "encrypted_token": valid_v2_encrypted_token_b64(),
+        "owner_ts": 1_735_680_000_000_u64,
+        "owner_sig": BASE64_STANDARD.encode([0x5a_u8; 64]),
+        "unknown_future_field": true,
+    })
+}
+
+fn valid_push_v2_removal_json() -> serde_json::Value {
+    let mut v = valid_push_v2_entry_json();
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("relay_hint");
+    obj.remove("encrypted_token");
+    v
+}
+
+#[test]
+fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_id() {
+    // Confirm the member_id fixture is rejected by secp256k1 x-only parsing yet accepted by push v2.
+    let non_secp = [0xff_u8; 32];
+    assert!(XOnlyPublicKey::from_slice(&non_secp).is_err());
+
+    let group_id_hex = "00112233445566778899aabbccddeeff";
+    let add_json = serde_json::json!({
+        "v": PUSH_VERSION_V2,
+        "tokens": [valid_push_v2_entry_json()],
+        "extra_root": "ignored",
+    })
+    .to_string();
+    let PushGossipActionV2::Upsert(records) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+        group_id_hex,
+        &add_json,
+    )
+    .unwrap() else {
+        panic!("expected Upsert");
+    };
+    assert_eq!(records.len(), 1);
+    let rec = &records[0];
+    assert_eq!(rec.member_id_hex, "ff".repeat(32));
+    // Non-whitespace relay_hint keeps exact leading/trailing spaces without trimming.
+    assert_eq!(rec.relay_hint.as_deref(), Some("  wss://relay.example  "));
+    assert_eq!(rec.encrypted_token.len(), PUSH_ENCRYPTED_TOKEN_V2_LEN);
+    assert_eq!(rec.owner_sig, vec![0x5a_u8; 64]);
+
+    // Kind 448 round-trip and record_digest_v2 alignment with cgka_traits.
+    let list_json = serde_json::to_string(&PushTokenGossipPayloadV2 {
+        v: PUSH_VERSION_V2.to_owned(),
+        tokens: vec![rec.to_entry()],
+    })
+    .unwrap();
+    let PushGossipActionV2::Upsert(list_records) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+        group_id_hex,
+        &list_json,
+    )
+    .unwrap() else {
+        panic!("expected Upsert from kind 448");
+    };
+    assert_eq!(list_records, records);
+
+    // Kind 449 removal round-trip.
+    let rem_json = serde_json::json!({
+        "v": PUSH_VERSION_V2,
+        "removals": [valid_push_v2_removal_json()],
+    })
+    .to_string();
+    let PushGossipActionV2::Remove(removals) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+        group_id_hex,
+        &rem_json,
+    )
+    .unwrap() else {
+        panic!("expected Remove");
+    };
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].member_id_hex, "ff".repeat(32));
+
+    // Missing tokens/removals read as empty.
+    assert_eq!(
+        parse_push_gossip_v2(
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+            group_id_hex,
+            r#"{"v":"marmot-push-v2"}"#,
+        )
+        .unwrap(),
+        PushGossipActionV2::Upsert(vec![])
+    );
+    assert_eq!(
+        parse_push_gossip_v2(
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+            group_id_hex,
+            r#"{"v":"marmot-push-v2"}"#,
+        )
+        .unwrap(),
+        PushGossipActionV2::Remove(vec![])
+    );
+
+    // Wrong version and non-array / > 32 array rejected pre-parse.
+    assert!(
+        parse_push_gossip_v2(
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+            group_id_hex,
+            &serde_json::json!({"v": PUSH_VERSION, "tokens": []}).to_string(),
+        )
+        .is_err()
+    );
+    assert!(
+        parse_push_gossip_v2(
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+            group_id_hex,
+            r#"{"v":"marmot-push-v2","tokens":"not-an-array"}"#,
+        )
+        .is_err()
+    );
+    let oversized_tokens = serde_json::json!({
+        "v": PUSH_VERSION_V2,
+        "tokens": vec![valid_push_v2_entry_json(); PUSH_MAX_GOSSIP_ENTRIES + 1],
+    })
+    .to_string();
+    assert!(
+        parse_push_gossip_v2(
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+            group_id_hex,
+            &oversized_tokens
+        )
+        .is_err()
+    );
+
+    // Whitespace-only relay_hint becomes None and deduplicates against omitted relay_hint.
+    let mut no_hint = valid_push_v2_entry_json();
+    no_hint.as_object_mut().unwrap().remove("relay_hint");
+    let mut ws_hint = valid_push_v2_entry_json();
+    ws_hint["relay_hint"] = serde_json::json!(" \t\n ");
+    let dedup_json = serde_json::json!({
+        "v": PUSH_VERSION_V2,
+        "tokens": [no_hint, ws_hint],
+    })
+    .to_string();
+    let PushGossipActionV2::Upsert(deduped) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+        group_id_hex,
+        &dedup_json,
+    )
+    .unwrap() else {
+        panic!("expected Upsert");
+    };
+    assert_eq!(deduped.len(), 1);
+    assert_eq!(deduped[0].relay_hint, None);
+
+    // Every malformed field drops ONLY the offending entry without poisoning valid siblings.
+    let bad_tokens: Vec<serde_json::Value> = vec![
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["member_id_hex"] = serde_json::json!("FF".repeat(32));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["leaf_instance_id_hex"] = serde_json::json!("00".repeat(32));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["leaf_instance_id_hex"] = serde_json::json!("AA".repeat(32));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["platform"] = serde_json::json!("APNS");
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["token_fingerprint"] = serde_json::json!("sha256:0123456789ABCDEF01234567");
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["server_pubkey_hex"] = serde_json::json!("AA".repeat(31));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["relay_hint"] = serde_json::json!("a".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["relay_hint"] = serde_json::json!(" ".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            // Wrong length (v1 1084 bytes)
+            e["encrypted_token"] = serde_json::json!(BASE64_STANDARD.encode([0x64_u8; 1084]));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            // 2170 bytes with wrong kem_id (0x0001 != 0x647a)
+            let mut bad_kem = vec![0_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
+            bad_kem[0..2].copy_from_slice(&0x0001_u16.to_be_bytes());
+            e["encrypted_token"] = serde_json::json!(BASE64_STANDARD.encode(bad_kem));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            // Unpadded base64 even with extra chars stripped
+            e["encrypted_token"] =
+                serde_json::json!(valid_v2_encrypted_token_b64().trim_end_matches('='));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["owner_ts"] = serde_json::json!(-1);
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["owner_ts"] = serde_json::json!(PUSH_RECORD_V2_MAX_OWNER_TS + 1);
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["owner_sig"] = serde_json::json!("");
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["owner_sig"] =
+                serde_json::json!(BASE64_STANDARD.encode([0x5a_u8; 64]).trim_end_matches('='));
+            e
+        },
+        {
+            let mut e = valid_push_v2_entry_json();
+            e["owner_sig"] =
+                serde_json::json!(
+                    BASE64_STANDARD.encode(vec![0x11_u8; PUSH_RECORD_V2_MAX_SIG_LEN + 1])
+                );
+            e
+        },
+    ];
+    let mut mixed = vec![valid_push_v2_entry_json()];
+    mixed.extend(bad_tokens);
+    let mixed_json = serde_json::json!({
+        "v": PUSH_VERSION_V2,
+        "tokens": mixed,
+    })
+    .to_string();
+    let PushGossipActionV2::Upsert(survived) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+        group_id_hex,
+        &mixed_json,
+    )
+    .unwrap() else {
+        panic!("expected Upsert");
+    };
+    assert_eq!(survived.len(), 1);
+
+    // Reject positional array envelopes, positional array entries, and 130-level deep bad entries
+    // while keeping valid object siblings intact.
+    assert!(
+        parse_push_gossip_v2(
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+            group_id_hex,
+            r#"["marmot-push-v2",[]]"#,
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PushTokenGossipEntryV2>(
+            r#"["a",0,"b","apns","sha256:00","c","tok",1,"sig"]"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PushTokenRemovalEntryV2>(
+            r#"["a",0,"b","apns","sha256:00","c",1,"sig"]"#
+        )
+        .is_err()
+    );
+
+    let deep_array = format!("{}0{}", "[".repeat(140), "]".repeat(140));
+    let deep_obj = format!("{}0{}", "{\"k\":".repeat(140), "}".repeat(140));
+    let valid_tok_str = valid_push_v2_entry_json().to_string();
+    let valid_rem_str = valid_push_v2_removal_json().to_string();
+    let pos_tok_arr = serde_json::json!([
+        "ff".repeat(32),
+        3,
+        "aa".repeat(32),
+        "apns",
+        "sha256:0123456789abcdef01234567",
+        "2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4",
+        valid_v2_encrypted_token_b64(),
+        1_735_680_000_000_u64,
+        BASE64_STANDARD.encode([0x5a_u8; 64]),
+    ])
+    .to_string();
+    let pos_rem_arr = serde_json::json!([
+        "ff".repeat(32),
+        3,
+        "aa".repeat(32),
+        "apns",
+        "sha256:0123456789abcdef01234567",
+        "2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4",
+        1_735_680_000_000_u64,
+        BASE64_STANDARD.encode([0x5a_u8; 64]),
+    ])
+    .to_string();
+    let mut stripped_entry = valid_push_v2_entry_json();
+    stripped_entry
+        .as_object_mut()
+        .unwrap()
+        .remove("member_id_hex");
+    let stripped_body = stripped_entry.to_string();
+    let deep_bad_entry_obj = format!("{{\"member_id_hex\":{deep_array},{}", &stripped_body[1..]);
+    let deep_unknown_valid_entry = format!("{{\"extra_nested\":{deep_obj},{}", &valid_tok_str[1..]);
+    let mixed_raw = format!(
+        "{{\"v\":\"{PUSH_VERSION_V2}\",\"extra_top\":{deep_array},\"tokens\":[{pos_tok_arr},{deep_array},{deep_bad_entry_obj},{deep_unknown_valid_entry}]}}"
+    );
+    let PushGossipActionV2::Upsert(isolated) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+        group_id_hex,
+        &mixed_raw,
+    )
+    .unwrap() else {
+        panic!("expected Upsert");
+    };
+    assert_eq!(isolated.len(), 1);
+    let mixed_rem_raw = format!(
+        "{{\"v\":\"{PUSH_VERSION_V2}\",\"removals\":[{pos_rem_arr},{deep_array},{valid_rem_str}]}}"
+    );
+    let PushGossipActionV2::Remove(isolated_rem) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+        group_id_hex,
+        &mixed_rem_raw,
+    )
+    .unwrap() else {
+        panic!("expected Remove");
+    };
+    assert_eq!(isolated_rem.len(), 1);
+
+    // Debug output on wire entries and decoded records redacts encrypted_token payloads.
+    let wire_entry = isolated[0].to_entry();
+    let wire_dbg = format!("{wire_entry:?}");
+    let rec_dbg = format!("{:?}", isolated[0]);
+    assert!(wire_dbg.contains("<redacted "), "{wire_dbg}");
+    assert!(rec_dbg.contains("<redacted "), "{rec_dbg}");
+    assert!(!wire_dbg.contains(&wire_entry.encrypted_token));
+    assert!(
+        !rec_dbg.contains(&hex::encode(&isolated[0].encrypted_token)),
+        "decoded Debug output must not leak raw ciphertext hex"
+    );
+
+    // Future skew helper boundary check (+1 hour).
+    let now = 1_700_000_000_000_u64;
+    assert!(is_push_v2_owner_ts_within_future_skew(
+        now + PUSH_OWNER_TS_MAX_FUTURE_MS as u64,
+        now
+    ));
+    assert!(!is_push_v2_owner_ts_within_future_skew(
+        now + PUSH_OWNER_TS_MAX_FUTURE_MS as u64 + 1,
+        now
+    ));
+    assert!(!is_push_v2_owner_ts_within_future_skew(
+        PUSH_RECORD_V2_MAX_OWNER_TS + 1,
+        PUSH_RECORD_V2_MAX_OWNER_TS
+    ));
+
+    // Kind 447 `have` & request handling.
+    let spec_have = push_v2_have_element(&[
+        0x59, 0x3c, 0xdb, 0x99, 0x19, 0xed, 0x13, 0x6f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    assert_eq!(spec_have, "WTzbmRntE28=");
+    assert_eq!(
+        parse_push_repair_ask_v2(r#"{"v":"marmot-push-v2","tokens":[]}"#),
+        Some(HashSet::new())
+    );
+    assert_eq!(
+        parse_push_repair_ask_v2(r#"["marmot-push-v2",[]]"#),
+        None,
+        "positional JSON arrays must be rejected on v2 repair path"
+    );
+    assert_eq!(
+        parse_push_repair_ask_v2(
+            &serde_json::json!({
+                "v": PUSH_VERSION_V2,
+                "tokens": [valid_push_v2_entry_json()],
+            })
+            .to_string()
+        ),
+        None,
+        "self-update without `have` draws no repair reply"
+    );
+    let ask = parse_push_repair_ask_v2(
+        &serde_json::to_string(&PushTokenAnnouncePayloadV2 {
+            v: PUSH_VERSION_V2.to_owned(),
+            tokens: vec![],
+            have: vec![spec_have.clone()],
+        })
+        .unwrap(),
+    )
+    .expect("announce payload struct parsed");
+    assert_eq!(
+        ask,
+        HashSet::from([[0x59, 0x3c, 0xdb, 0x99, 0x19, 0xed, 0x13, 0x6f]])
+    );
+    let ask = parse_push_repair_ask_v2(
+        &serde_json::json!({
+            "v": PUSH_VERSION_V2,
+            "tokens": [],
+            "have": [spec_have, "short", 123, "WTzbmRntE28"],
+        })
+        .to_string(),
+    )
+    .expect("announce have parsed");
+    assert_eq!(
+        ask,
+        HashSet::from([[0x59, 0x3c, 0xdb, 0x99, 0x19, 0xed, 0x13, 0x6f]])
+    );
+    // > 4,096 or non-array `have` is ignored while `tokens` still apply.
+    let too_many_have = serde_json::json!({
+        "v": PUSH_VERSION_V2,
+        "tokens": [valid_push_v2_entry_json()],
+        "have": vec![spec_have; PUSH_MAX_HAVE_ENTRIES + 1],
+    })
+    .to_string();
+    assert_eq!(parse_push_repair_ask_v2(&too_many_have), None);
+    assert!(matches!(
+        parse_push_gossip_v2(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE, group_id_hex, &too_many_have),
+        Ok(PushGossipActionV2::Upsert(ref recs)) if recs.len() == 1
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_v2_kind_446_trigger_codec_padding_batching_and_server_decrypt() {
+    let server_sec = server_secret();
+    let server_pk_hex = server_pubkey_hex(&server_sec);
+    let (sk1, pk1) = derive_test_xwing_keypair(0x31);
+    let (sk2, pk2) = derive_test_xwing_keypair(0x32);
+
+    // Batch splitting: 17 real tokens -> 3 gift wraps of (8+1), (8+1), (1+1) chunks.
+    let tokens_17: Vec<Vec<u8>> = (0..17_u8)
+        .map(|i| {
+            encrypted_push_token_v2(PushPlatform::Apns, &[i; 8], &server_pk_hex, &pk1).unwrap()
+        })
+        .collect();
+    let batches_a: Vec<_> = padded_notification_trigger_chunks_v2(&tokens_17).collect();
+    let batches_b: Vec<_> = padded_notification_trigger_chunks_v2(&tokens_17).collect();
+    assert_eq!(
+        batches_a.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![9, 9, 2]
+    );
+    for (batch_a, batch_b) in batches_a.iter().zip(batches_b.iter()) {
+        assert_eq!(batch_a.last().unwrap().len(), PUSH_ENCRYPTED_TOKEN_V2_LEN);
+        assert_ne!(
+            batch_a.last(),
+            batch_b.last(),
+            "padding must be fresh CSPRNG"
+        );
+        let wrap = build_notification_gift_wrap_v2(&server_pk_hex, batch_a)
+            .await
+            .unwrap()
+            .to_verified_nostr_event()
+            .unwrap();
+        let wrap_bytes = serde_json::to_vec(&wrap).unwrap();
+        assert!(
+            wrap_bytes.len() <= 65_536,
+            "9 v2 chunks (8 real + 1 padding) must fit under 64 KiB NIP-59 ceiling, got {}",
+            wrap_bytes.len()
+        );
+        let server_keys = Keys::new(nostr::prelude::SecretKey::from(server_sec));
+        let nostr::nips::nip59::UnwrappedGift { rumor, .. } =
+            nostr::nips::nip59::UnwrappedGift::from_gift_wrap(&server_keys, &wrap).unwrap();
+        let parsed_chunks = parse_notification_trigger_rumor_v2(&rumor).unwrap();
+        assert_eq!(parsed_chunks.len(), batch_a.len());
+        assert_ne!(
+            notification_trigger_dedup_hash(&parsed_chunks),
+            notification_trigger_dedup_hash(
+                &parse_notification_trigger_rumor_v2(
+                    &build_notification_rumor_v2(Keys::generate().public_key(), batch_b).unwrap()
+                )
+                .unwrap()
+            )
+        );
+    }
+
+    // 10 chunks exceed the 64 KiB NIP-59 limit (validating PUSH_V2_GIFT_WRAP_TOKEN_LIMIT = 9).
+    let oversized_wrap = build_notification_gift_wrap_v2(&server_pk_hex, &tokens_17[..10])
+        .await
+        .unwrap()
+        .to_verified_nostr_event()
+        .unwrap();
+    assert!(serde_json::to_vec(&oversized_wrap).unwrap().len() > 65_536);
+
+    // Structural kind 446 trigger rejections BEFORE any HPKE work.
+    let valid_b64 = build_notification_rumor_content_v2(&tokens_17[..1]).unwrap();
+    let v_tag = vec![vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()]];
+    assert!(parse_notification_trigger_parts_v2(445, &v_tag, &valid_b64).is_err());
+    assert!(parse_notification_trigger_parts_v2(446, &[], &valid_b64).is_err());
+    assert!(
+        parse_notification_trigger_parts_v2(
+            446,
+            &[
+                vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()],
+                vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()],
+            ],
+            &valid_b64,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_notification_trigger_parts_v2(
+            446,
+            &[vec!["v".to_owned(), PUSH_VERSION.to_owned()]],
+            &valid_b64,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_notification_trigger_parts_v2(
+            446,
+            &[
+                vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()],
+                vec!["encoding".to_owned(), "base64".to_owned()],
+            ],
+            &valid_b64,
+        )
+        .is_err()
+    );
+    assert!(parse_notification_trigger_parts_v2(446, &v_tag, "not!base64!").is_err());
+    assert!(parse_notification_trigger_parts_v2(446, &v_tag, "").is_err());
+    assert!(
+        parse_notification_trigger_parts_v2(446, &v_tag, &BASE64_STANDARD.encode([0_u8; 2169]))
+            .is_err()
+    );
+    let max_32: Vec<Vec<u8>> = std::iter::repeat_n(tokens_17[0].clone(), 32).collect();
+    assert_eq!(
+        parse_notification_trigger_parts_v2(
+            446,
+            &v_tag,
+            &build_notification_rumor_content_v2(&max_32).unwrap(),
+        )
+        .unwrap()
+        .len(),
+        32
+    );
+    let over_33 = vec![0xaa_u8; 33 * PUSH_ENCRYPTED_TOKEN_V2_LEN];
+    assert!(
+        parse_notification_trigger_parts_v2(446, &v_tag, &BASE64_STANDARD.encode(over_33)).is_err()
+    );
+    assert_eq!(PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN, 92_588);
+    assert!(
+        parse_notification_trigger_parts_v2(
+            446,
+            &v_tag,
+            &"A".repeat(PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN + 1),
+        )
+        .is_err()
+    );
+
+    // Server per-chunk decrypt: handles rotated/grace keypair + skips wrong kem_id,
+    // unknown server_key_id, tampered chunk, and random padding independently.
+    let tok_k1 =
+        encrypted_push_token_v2(PushPlatform::Apns, b"tok-active", &server_pk_hex, &pk1).unwrap();
+    let tok_k2 =
+        encrypted_push_token_v2(PushPlatform::Fcm, b"tok-grace", &server_pk_hex, &pk2).unwrap();
+    let (_, pk3) = derive_test_xwing_keypair(0x33);
+    let tok_unknown =
+        encrypted_push_token_v2(PushPlatform::Fcm, b"tok-unknown", &server_pk_hex, &pk3).unwrap();
+    let mut tok_wrong_kem = tok_k1.clone();
+    tok_wrong_kem[0..2].copy_from_slice(&0x0001_u16.to_be_bytes());
+    let mut tok_tampered = tok_k2.clone();
+    *tok_tampered.last_mut().unwrap() ^= 0xff;
+    let padding = vec![0x55_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
+
+    let chunks: Vec<[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]> = vec![
+        tok_k1.try_into().unwrap(),
+        tok_wrong_kem.try_into().unwrap(),
+        tok_unknown.try_into().unwrap(),
+        tok_tampered.try_into().unwrap(),
+        tok_k2.try_into().unwrap(),
+        padding.try_into().unwrap(),
+    ];
+    let decrypted = decrypt_notification_trigger_chunks_v2(
+        &chunks,
+        &server_pk_hex,
+        &[(&sk1, &pk1), (&sk2, &pk2)],
+    );
+    assert_eq!(
+        decrypted,
+        vec![
+            (PushPlatform::Apns, b"tok-active".to_vec()),
+            (PushPlatform::Fcm, b"tok-grace".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn push_v2_end_to_end_engine_sign_wire_round_trip_and_verify() {
+    use cgka_engine::EngineBuilder;
+    use cgka_traits::app_components::{LEAF_INSTANCE_COMPONENT_ID, default_group_components};
+    use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+    use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest, SendResult};
+    use cgka_traits::error::PeelerError;
+    use cgka_traits::group_context::GroupContextSnapshot;
+    use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
+    use cgka_traits::push_notifications::{
+        PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_FEATURE,
+    };
+    use cgka_traits::storage::StorageProvider as _;
+    use cgka_traits::transport::{
+        EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
+    };
+    use cgka_traits::types::MessageId;
+    use storage_sqlite::SqliteAccountStorage;
+
+    struct DummyPeeler;
+    impl TransportPeeler for DummyPeeler {
+        fn peel_group_message(
+            &self,
+            msg: &PreparedGroupMessage<'_>,
+            _ctx: &GroupContextSnapshot,
+        ) -> Result<cgka_traits::ingest::PeeledMessage, PeelerError> {
+            Ok(cgka_traits::ingest::PeeledMessage {
+                id: msg.message.id.clone(),
+                group_id: None,
+                sender: None,
+                content: cgka_traits::ingest::PeeledContent::MlsMessage {
+                    bytes: msg.message.payload.clone(),
+                },
+                origin: msg.message.clone(),
+            })
+        }
+
+        fn wrap_group_message(
+            &self,
+            payload: &EncryptedPayload,
+            ctx: &GroupContextSnapshot,
+        ) -> Result<TransportMessage, PeelerError> {
+            Ok(TransportMessage {
+                id: MessageId::new(Sha256::digest(&payload.ciphertext).to_vec()),
+                payload: payload.ciphertext.clone(),
+                timestamp: Timestamp(0),
+                causal_deps: Vec::new(),
+                source: TransportSource("dummy".into()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
+                },
+            })
+        }
+    }
+
+    let alice_keys = Keys::generate();
+    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut reg = cgka_engine::feature_registry::FeatureRegistry::new();
+    reg.register(
+        PUSH_NOTIFICATIONS_V2_FEATURE,
+        CapabilityRequirement {
+            requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+            level: RequirementLevel::Optional,
+            description: "marmot-push-v2",
+        },
+    );
+    let mut comps: Vec<u16> = default_group_components().into_iter().collect();
+    comps.push(LEAF_INSTANCE_COMPONENT_ID);
+    let mut alice = EngineBuilder::new(alice_storage.clone())
+        .identity(alice_keys.public_key().to_bytes().to_vec())
+        .account_identity_proof_signer(
+            crate::external_signer::AccountSigner::Local(alice_keys.clone()).as_proof_signer(),
+        )
+        .protocol_profile(ProtocolProfile::Current)
+        .feature_registry(reg)
+        .supported_app_components(comps)
+        .peeler(Box::new(DummyPeeler))
+        .build()
+        .unwrap();
+
+    let (gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "e2e push v2".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    if let SendResult::FoundingGroupCreated { .. } = created {}
+
+    let group_id_hex = hex::encode(gid.as_slice());
+    let server_sec = server_secret();
+    let server_pk_hex = server_pubkey_hex(&server_sec);
+    let server_pk_bytes: [u8; 32] = hex::decode(&server_pk_hex).unwrap().try_into().unwrap();
+    let (sk, pk) = derive_test_xwing_keypair(0x77);
+    let enc_token =
+        encrypted_push_token_v2(PushPlatform::Fcm, b"e2e-fcm-token", &server_pk_hex, &pk).unwrap();
+    let enc_token_arr: [u8; PUSH_ENCRYPTED_TOKEN_V2_LEN] = enc_token.clone().try_into().unwrap();
+    let fp_str = push_token_fingerprint(PushPlatform::Fcm, b"e2e-fcm-token");
+    let fp_bytes = fingerprint_bytes(&fp_str).unwrap();
+
+    // Sign a Token record in cgka-engine with raw non-trimmed relay_hint.
+    let signed = alice
+        .sign_push_record_v2(
+            &gid,
+            PushPlatform::Fcm.platform_byte(),
+            server_pk_bytes,
+            fp_bytes,
+            1_735_680_000_123,
+            PushSignedRecordV2Payload::Token {
+                relay_hint: Some("  wss://relay.example  "),
+                encrypted_token: &enc_token_arr,
+            },
+        )
+        .unwrap();
+
+    let alice_mls = openmls::group::MlsGroup::load(
+        alice_storage.mls_storage(),
+        &openmls::group::GroupId::from_slice(gid.as_slice()),
+    )
+    .unwrap()
+    .unwrap();
+    let alice_leaf_sig_key = alice_mls
+        .own_leaf_node()
+        .unwrap()
+        .signature_key()
+        .as_slice()
+        .to_vec();
+
+    // Build wire kind 447/448 JSON and parse strictly back in marmot-app.
+    let rec_v2 = GroupPushTokenRecordV2 {
+        group_id_hex: group_id_hex.clone(),
+        member_id_hex: hex::encode(alice.self_id().as_slice()),
+        leaf_index: signed.leaf_index,
+        leaf_instance_id_hex: signed.leaf_instance_id.to_hex(),
+        platform: PushPlatform::Fcm,
+        token_fingerprint: fp_str.clone(),
+        server_pubkey_hex: server_pk_hex.clone(),
+        relay_hint: Some("  wss://relay.example  ".to_owned()),
+        encrypted_token: enc_token,
+        owner_ts: 1_735_680_000_123,
+        owner_sig: signed.owner_sig.clone(),
+    };
+    assert_eq!(
+        rec_v2
+            .record_digest_v2(gid.as_slice(), &alice_leaf_sig_key)
+            .unwrap(),
+        signed.record_digest_v2
+    );
+
+    let wire_json = serde_json::to_string(&PushTokenGossipPayloadV2 {
+        v: PUSH_VERSION_V2.to_owned(),
+        tokens: vec![rec_v2.to_entry()],
+    })
+    .unwrap();
+    let PushGossipActionV2::Upsert(parsed) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+        &group_id_hex,
+        &wire_json,
+    )
+    .unwrap() else {
+        panic!("expected Upsert");
+    };
+    assert_eq!(parsed.len(), 1);
+    let parsed_rec = &parsed[0];
+    let verified = alice
+        .verify_push_record_v2(
+            &gid,
+            &cgka_engine::PushRecordV2VerificationInput {
+                member_id: alice.self_id().as_slice().try_into().unwrap(),
+                leaf_index: parsed_rec.leaf_index,
+                leaf_instance_id: LeafInstanceV1::from_hex(&parsed_rec.leaf_instance_id_hex)
+                    .unwrap(),
+                platform: parsed_rec.platform.platform_byte(),
+                server_pubkey: hex::decode(&parsed_rec.server_pubkey_hex)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                token_fingerprint: fingerprint_bytes(&parsed_rec.token_fingerprint).unwrap(),
+                owner_ts: parsed_rec.owner_ts,
+                payload: PushSignedRecordV2Payload::Token {
+                    relay_hint: parsed_rec.relay_hint.as_deref(),
+                    encrypted_token: parsed_rec.encrypted_token.as_slice().try_into().unwrap(),
+                },
+            },
+            &parsed_rec.owner_sig,
+        )
+        .unwrap()
+        .expect("wire-decoded record verifies in engine");
+    assert_eq!(verified.record_digest_v2, signed.record_digest_v2);
+
+    // Server decrypts the encrypted token carried by the verified record.
+    let (dec_platform, dec_tok) = decrypt_push_token_v2(
+        &parsed_rec.encrypted_token,
+        &parsed_rec.server_pubkey_hex,
+        &sk,
+        &pk,
+    )
+    .unwrap();
+    assert_eq!(dec_platform, PushPlatform::Fcm);
+    assert_eq!(dec_tok, b"e2e-fcm-token");
+
+    // Verify kind 449 removal sign -> JSON -> parse -> engine verify round-trip too.
+    let signed_rem = alice
+        .sign_push_record_v2(
+            &gid,
+            PushPlatform::Fcm.platform_byte(),
+            server_pk_bytes,
+            fp_bytes,
+            1_735_680_000_999,
+            PushSignedRecordV2Payload::Removal,
+        )
+        .unwrap();
+    let rem_v2 = PushTokenRemovalRecordV2 {
+        member_id_hex: hex::encode(alice.self_id().as_slice()),
+        leaf_index: signed_rem.leaf_index,
+        leaf_instance_id_hex: signed_rem.leaf_instance_id.to_hex(),
+        platform: PushPlatform::Fcm,
+        token_fingerprint: fp_str,
+        server_pubkey_hex: server_pk_hex,
+        owner_ts: 1_735_680_000_999,
+        owner_sig: signed_rem.owner_sig.clone(),
+    };
+    let rem_json = serde_json::to_string(&PushTokenRemovalPayloadV2 {
+        v: PUSH_VERSION_V2.to_owned(),
+        removals: vec![rem_v2.to_entry()],
+    })
+    .unwrap();
+    let PushGossipActionV2::Remove(parsed_rems) = parse_push_gossip_v2(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+        &group_id_hex,
+        &rem_json,
+    )
+    .unwrap() else {
+        panic!("expected Remove");
+    };
+    assert_eq!(parsed_rems.len(), 1);
+    assert_eq!(
+        parsed_rems[0]
+            .record_digest_v2(gid.as_slice(), &alice_leaf_sig_key)
+            .unwrap(),
+        signed_rem.record_digest_v2
+    );
+    assert!(
+        alice
+            .verify_push_record_v2(
+                &gid,
+                &cgka_engine::PushRecordV2VerificationInput {
+                    member_id: alice.self_id().as_slice().try_into().unwrap(),
+                    leaf_index: parsed_rems[0].leaf_index,
+                    leaf_instance_id: LeafInstanceV1::from_hex(
+                        &parsed_rems[0].leaf_instance_id_hex
+                    )
+                    .unwrap(),
+                    platform: parsed_rems[0].platform.platform_byte(),
+                    server_pubkey: hex::decode(&parsed_rems[0].server_pubkey_hex)
+                        .unwrap()
+                        .try_into()
+                        .unwrap(),
+                    token_fingerprint: fingerprint_bytes(&parsed_rems[0].token_fingerprint)
+                        .unwrap(),
+                    owner_ts: parsed_rems[0].owner_ts,
+                    payload: PushSignedRecordV2Payload::Removal,
+                },
+                &parsed_rems[0].owner_sig,
+            )
+            .unwrap()
+            .is_some()
     );
 }

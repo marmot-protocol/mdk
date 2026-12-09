@@ -24,37 +24,45 @@ use std::collections::BTreeSet;
 
 use crate::device_tag::OwnDeviceTag;
 use crate::engine::Engine;
+use crate::feature_registry::FeatureRegistry;
 use cgka_traits::app_components::{
     APP_COMPONENTS_COMPONENT_ID, AppComponentId, AppComponentSet, DEVICE_TAG_COMPONENT_ID,
-    DeviceRosterV1, DeviceSlotId, encode_components_list,
+    DeviceRosterV1, DeviceSlotId, LEAF_INSTANCE_COMPONENT_ID, LeafInstanceV1,
+    encode_components_list, encode_leaf_instance_v1,
 };
+use cgka_traits::capabilities::Capability as CTCapability;
 use cgka_traits::error::EngineError;
 use cgka_traits::storage::StorageProvider;
 use cgka_traits::types::GroupId;
-use openmls::extensions::{AppDataDictionaryExtension, Extension, Extensions};
+use openmls::extensions::{AppDataDictionaryExtension, Extension, ExtensionType, Extensions};
 use openmls::group::MlsGroup;
 use openmls::messages::proposals::Proposal;
 use openmls::prelude::{Capabilities, LeafNode, LeafNodeParameters};
 use openmls_traits::types::Ciphersuite;
 
 /// Replacement extensions for this device's own leaf when it advertises fewer
-/// component ids than the device supports or `device_tag` is a tag it needs,
-/// or `None` when neither holds.
+/// component ids than the device supports, needs a fresh `device_tag`, carries
+/// an Epoch-1 `0x8010` ReInit proof, or needs a fresh `leaf_instance`
+/// (`0x8013`), or `None` when none holds.
 ///
 /// Every extension and every other dictionary entry, including the account
-/// identity proof, is copied unchanged; only the `app_components` support list
-/// grows, and the `0x800f` entry becomes `device_tag`. The list is the union
-/// of what the leaf already advertises and the supported set, plus `0x800f`
-/// for a tagged leaf, so a refresh never withdraws support the group may
-/// require.
+/// identity proof and any existing valid `0x8013` instance id when
+/// `leaf_instance` is `None`, is copied unchanged; only the `app_components`
+/// support list grows, `0x800f` becomes `device_tag` when given, and `0x8013`
+/// becomes `leaf_instance` when given.
 pub(crate) fn own_leaf_refresh_extensions(
     leaf: &LeafNode,
     supported: &AppComponentSet,
     device_tag: Option<Vec<u8>>,
+    leaf_instance: Option<LeafInstanceV1>,
 ) -> Result<Option<Extensions<LeafNode>>, EngineError> {
     let advertised = crate::app_components::app_components_of_leaf(leaf)?;
     let has_reinit_proof = crate::app_components::leaf_has_reinit_proof(leaf);
-    if supported.missing_from(&advertised).is_empty() && device_tag.is_none() && !has_reinit_proof {
+    if supported.missing_from(&advertised).is_empty()
+        && device_tag.is_none()
+        && !has_reinit_proof
+        && leaf_instance.is_none()
+    {
         return Ok(None);
     }
     let mut merged: BTreeSet<AppComponentId> = advertised.ids;
@@ -62,6 +70,9 @@ pub(crate) fn own_leaf_refresh_extensions(
     merged.insert(APP_COMPONENTS_COMPONENT_ID);
     if device_tag.is_some() {
         merged.insert(DEVICE_TAG_COMPONENT_ID);
+    }
+    if leaf_instance.is_some() {
+        merged.insert(LEAF_INSTANCE_COMPONENT_ID);
     }
 
     let mut saw_dictionary = false;
@@ -78,6 +89,12 @@ pub(crate) fn own_leaf_refresh_extensions(
                 dictionary.insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&merged));
                 if let Some(tag) = &device_tag {
                     dictionary.insert(DEVICE_TAG_COMPONENT_ID, tag.clone());
+                }
+                if let Some(instance) = &leaf_instance {
+                    dictionary.insert(
+                        LEAF_INSTANCE_COMPONENT_ID,
+                        encode_leaf_instance_v1(instance),
+                    );
                 }
                 extensions.push(Extension::AppDataDictionary(
                     AppDataDictionaryExtension::new(dictionary),
@@ -96,29 +113,59 @@ pub(crate) fn own_leaf_refresh_extensions(
         .map_err(|error| EngineError::Backend(format!("refreshed leaf extensions: {error:?}")))
 }
 
-/// Replacement `Capabilities` for this device's own leaf when its
-/// `ciphersuites` list differs from the client's locally supported ciphersuites
-/// (plus `group_ciphersuite`), or `None` when it already matches. All other
-/// capability fields (`versions`, `extensions`, `proposals`, `credentials`) are
-/// preserved unchanged so existing group requirements stay intact.
-pub(crate) fn own_leaf_refresh_capabilities(
+/// Whether `leaf`'s `capabilities.ciphersuites` differs from the client's
+/// locally supported ciphersuites (plus `group_ciphersuite`).
+pub(crate) fn own_leaf_ciphersuites_need_refresh(
     leaf: &LeafNode,
     supported_ciphersuites: &[Ciphersuite],
     group_ciphersuite: Ciphersuite,
-) -> Option<Capabilities> {
+) -> bool {
     let target =
         crate::capabilities::effective_leaf_ciphersuites(supported_ciphersuites, group_ciphersuite);
     let mut target_ids: Vec<u16> = target.iter().copied().map(u16::from).collect();
     target_ids.sort_unstable();
     target_ids.dedup();
+    crate::capabilities::advertised_ciphersuites_from_caps(leaf.capabilities()) != target_ids
+}
+
+/// Replacement `Capabilities` for this device's own leaf when its
+/// `ciphersuites` list differs from the client's locally supported ciphersuites
+/// (plus `group_ciphersuite`), or when `registry` advertises non-default
+/// `ExtensionType`s not yet present in `leaf.capabilities().extensions()`.
+/// Existing extensions (e.g. legacy capabilities) as well as `versions`,
+/// `proposals`, and `credentials` are preserved intact.
+pub(crate) fn own_leaf_refresh_capabilities(
+    leaf: &LeafNode,
+    supported_ciphersuites: &[Ciphersuite],
+    group_ciphersuite: Ciphersuite,
+    registry: &FeatureRegistry,
+) -> Option<Capabilities> {
+    let ciphersuites_changed =
+        own_leaf_ciphersuites_need_refresh(leaf, supported_ciphersuites, group_ciphersuite);
     let caps = leaf.capabilities();
-    if crate::capabilities::advertised_ciphersuites_from_caps(caps) == target_ids {
+    let missing_ext_ids: BTreeSet<u16> = registry
+        .iter()
+        .filter_map(|(_feat, req)| match req.requires {
+            CTCapability::Extension(t)
+                if !crate::capabilities::DEFAULT_MLS_EXTENSION_TYPES.contains(&t)
+                    && !caps.extensions().contains(&ExtensionType::from(t)) =>
+            {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    if !ciphersuites_changed && missing_ext_ids.is_empty() {
         return None;
     }
+    let target =
+        crate::capabilities::effective_leaf_ciphersuites(supported_ciphersuites, group_ciphersuite);
+    let mut target_extensions = caps.extensions().to_vec();
+    target_extensions.extend(missing_ext_ids.into_iter().map(ExtensionType::from));
     Some(Capabilities::new(
         Some(caps.versions()),
         Some(&target),
-        Some(caps.extensions()),
+        Some(&target_extensions),
         Some(caps.proposals()),
         Some(caps.credentials()),
     ))
@@ -153,6 +200,11 @@ impl<S: StorageProvider> Engine<S> {
     /// leaf: a leaf [`own_leaf_refresh_extensions`] cannot refresh (no
     /// `app_data_dictionary`) reports nothing missing, so maintenance never
     /// schedules a refresh that would leave it stale again.
+    ///
+    /// Hosts enabling `marmot-push-v2` MUST enable `0x8013` and `0xf2e3`
+    /// together in a single configuration update so the missing `0x8013` report
+    /// schedules the `SelfUpdate` that installs both `0x8013` and `0xf2e3`
+    /// without needing a separate extension-only refresh scheduler.
     pub fn own_leaf_missing_app_components(
         &self,
         group_id: &GroupId,
@@ -161,12 +213,18 @@ impl<S: StorageProvider> Engine<S> {
         let leaf = mls_group
             .own_leaf_node()
             .ok_or_else(|| EngineError::Backend("group has no local leaf".into()))?;
-        // An empty stand-in tag is enough to ask whether the leaf can take one.
+        // Empty/sentinel stand-ins are enough to ask whether the leaf can take them.
         let tag_due = self.device_tag_due(&mls_group, &[]).is_some();
+        let instance_due = self.leaf_instance_due(&mls_group);
+        let sentinel_instance = instance_due.then(|| {
+            LeafInstanceV1::new([1_u8; cgka_traits::app_components::LEAF_INSTANCE_ID_LEN])
+                .expect("non-zero sentinel")
+        });
         if own_leaf_refresh_extensions(
             leaf,
             &self.supported_app_components,
             tag_due.then(Vec::new),
+            sentinel_instance,
         )?
         .is_none()
         {
@@ -176,6 +234,9 @@ impl<S: StorageProvider> Engine<S> {
         let mut missing = self.supported_app_components.missing_from(&advertised);
         if tag_due {
             missing.insert(DEVICE_TAG_COMPONENT_ID);
+        }
+        if instance_due {
+            missing.insert(LEAF_INSTANCE_COMPONENT_ID);
         }
         Ok(missing)
     }
@@ -191,14 +252,19 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Replacement `Capabilities` for this device's own leaf in `mls_group`,
-    /// or `None` when its `ciphersuites` already match locally supported
-    /// ciphersuites.
+    /// or `None` when its `ciphersuites` and registered non-default extension
+    /// capabilities already match.
     fn own_leaf_refresh_capabilities_for_group(
         &self,
         mls_group: &MlsGroup,
     ) -> Option<Capabilities> {
         let leaf = mls_group.own_leaf_node()?;
-        own_leaf_refresh_capabilities(leaf, &self.supported_ciphersuites, mls_group.ciphersuite())
+        own_leaf_refresh_capabilities(
+            leaf,
+            &self.supported_ciphersuites,
+            mls_group.ciphersuite(),
+            &self.registry,
+        )
     }
 
     /// Complete `LeafNodeParameters` for an own `SelfUpdate`, combining missing
@@ -232,9 +298,10 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<LeafNodeParameters, EngineError> {
         let extensions = match self.device_tag_due(mls_group, proposals) {
             Some(due) => self.replace_own_leaf(mls_group, Some(due))?,
-            None if mls_group
-                .own_leaf_node()
-                .is_some_and(crate::app_components::leaf_has_reinit_proof) =>
+            None if self.leaf_instance_due(mls_group)
+                || mls_group
+                    .own_leaf_node()
+                    .is_some_and(crate::app_components::leaf_has_reinit_proof) =>
             {
                 self.replace_own_leaf(mls_group, None)?
             }
@@ -249,9 +316,13 @@ impl<S: StorageProvider> Engine<S> {
     /// `supported_ciphersuites` (plus the group's ciphersuite).
     pub fn own_leaf_ciphersuites_stale(&self, group_id: &GroupId) -> Result<bool, EngineError> {
         let mls_group = self.load_live_mls_group(group_id)?;
-        Ok(self
-            .own_leaf_refresh_capabilities_for_group(&mls_group)
-            .is_some())
+        Ok(mls_group.own_leaf_node().is_some_and(|leaf| {
+            own_leaf_ciphersuites_need_refresh(
+                leaf,
+                &self.supported_ciphersuites,
+                mls_group.ciphersuite(),
+            )
+        }))
     }
 
     /// Whether this device's own leaf in `group_id` lists `ciphersuite` in
@@ -356,6 +427,14 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
+    fn leaf_instance_due(&self, mls_group: &MlsGroup) -> bool {
+        self.supported_app_components
+            .contains(LEAF_INSTANCE_COMPONENT_ID)
+            && mls_group
+                .own_leaf_node()
+                .is_some_and(|leaf| crate::push_v2::leaf_instance_id_of_leaf(leaf).is_none())
+    }
+
     fn replace_own_leaf(
         &self,
         mls_group: &MlsGroup,
@@ -368,7 +447,16 @@ impl<S: StorageProvider> Engine<S> {
         let device_tag = due
             .map(|own| self.seal_own_device_tag_for_ciphersuite(&own, leaf_ciphersuite))
             .transpose()?;
-        own_leaf_refresh_extensions(leaf, &self.supported_app_components, device_tag)
+        let leaf_instance = self
+            .leaf_instance_due(mls_group)
+            .then(|| crate::push_v2::generate_leaf_instance_id(&self.crypto))
+            .transpose()?;
+        own_leaf_refresh_extensions(
+            leaf,
+            &self.supported_app_components,
+            device_tag,
+            leaf_instance,
+        )
     }
 
     /// Account identifiers whose leaves do not advertise `component_id` yet.
@@ -453,10 +541,14 @@ mod tests {
         )
         .unwrap();
         let tag = vec![4, 0, 0xfe];
-        let refreshed =
-            own_leaf_refresh_extensions(&leaf, &AppComponentSet::new([new]), Some(tag.clone()))
-                .unwrap()
-                .unwrap();
+        let refreshed = own_leaf_refresh_extensions(
+            &leaf,
+            &AppComponentSet::new([new]),
+            Some(tag.clone()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(refreshed.unknown(0xf123), leaf.extensions().unknown(0xf123));
         assert_eq!(refreshed.unknown(0xf2f1), leaf.extensions().unknown(0xf2f1));
         assert_eq!(refreshed.iter().count(), leaf.extensions().iter().count());
@@ -483,19 +575,34 @@ mod tests {
         )
         .unwrap();
         assert!(
-            own_leaf_refresh_extensions(&no_dictionary, &AppComponentSet::new([new]), Some(tag))
-                .unwrap()
-                .is_none()
+            own_leaf_refresh_extensions(
+                &no_dictionary,
+                &AppComponentSet::new([new]),
+                Some(tag),
+                None,
+            )
+            .unwrap()
+            .is_none()
         );
 
+        let empty_registry = FeatureRegistry::new();
         assert_eq!(
-            own_leaf_refresh_capabilities(&leaf, &[DEFAULT_CIPHERSUITE], DEFAULT_CIPHERSUITE),
+            own_leaf_refresh_capabilities(
+                &leaf,
+                &[DEFAULT_CIPHERSUITE],
+                DEFAULT_CIPHERSUITE,
+                &empty_registry,
+            ),
             None
         );
         let pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
-        let expanded =
-            own_leaf_refresh_capabilities(&leaf, &[DEFAULT_CIPHERSUITE, pq], DEFAULT_CIPHERSUITE)
-                .expect("adding pq suite must refresh capabilities");
+        let expanded = own_leaf_refresh_capabilities(
+            &leaf,
+            &[DEFAULT_CIPHERSUITE, pq],
+            DEFAULT_CIPHERSUITE,
+            &empty_registry,
+        )
+        .expect("adding pq suite must refresh capabilities");
         assert_eq!(
             crate::capabilities::advertised_ciphersuites_from_caps(&expanded),
             vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(pq)]
@@ -504,5 +611,45 @@ mod tests {
         assert_eq!(expanded.extensions(), leaf.capabilities().extensions());
         assert_eq!(expanded.proposals(), leaf.capabilities().proposals());
         assert_eq!(expanded.credentials(), leaf.capabilities().credentials());
+
+        let mut push_registry = FeatureRegistry::new();
+        push_registry.register(
+            cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_FEATURE,
+            cgka_traits::capabilities::CapabilityRequirement {
+                requires: cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY,
+                level: cgka_traits::capabilities::RequirementLevel::Optional,
+                description: "marmot-push-v2",
+            },
+        );
+        assert!(
+            !own_leaf_ciphersuites_need_refresh(&leaf, &[DEFAULT_CIPHERSUITE], DEFAULT_CIPHERSUITE),
+            "missing extension capability alone must not mark ciphersuites stale"
+        );
+        let with_push_ext = own_leaf_refresh_capabilities(
+            &leaf,
+            &[DEFAULT_CIPHERSUITE],
+            DEFAULT_CIPHERSUITE,
+            &push_registry,
+        )
+        .expect("newly registered 0xf2e3 extension must refresh capabilities");
+        assert_eq!(with_push_ext.versions(), leaf.capabilities().versions());
+        assert_eq!(
+            with_push_ext.ciphersuites(),
+            leaf.capabilities().ciphersuites()
+        );
+        assert_eq!(with_push_ext.proposals(), leaf.capabilities().proposals());
+        assert_eq!(
+            with_push_ext.credentials(),
+            leaf.capabilities().credentials()
+        );
+        for existing in leaf.capabilities().extensions() {
+            assert!(
+                with_push_ext.extensions().contains(existing),
+                "existing extension {existing:?} must be preserved"
+            );
+        }
+        assert!(with_push_ext.extensions().contains(&ExtensionType::Unknown(
+            cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE
+        )));
     }
 }
