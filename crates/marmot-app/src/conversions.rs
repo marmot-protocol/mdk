@@ -79,6 +79,7 @@ pub(crate) fn stored_group_from_app_group(group: &AppGroupRecord) -> StoredAccou
         // Ignored by the projection save (owned by `set_group_self_membership`);
         // carried for struct completeness and round-trip symmetry.
         self_membership: group.self_membership,
+        reinitialized: group.reinitialized,
         welcomer_account_id_hex: group.welcomer_account_id_hex.clone(),
         via_welcome_message_id_hex: group.via_welcome_message_id_hex.clone(),
         nostr_routing_last_epoch: group.nostr_routing_last_epoch,
@@ -231,6 +232,7 @@ pub(crate) fn app_group_from_stored_group(
     group.archived = stored.archived;
     group.pending_confirmation = stored.pending_confirmation;
     group.self_membership = stored.self_membership;
+    group.reinitialized = stored.reinitialized;
     group.member_count = stored.member_count;
     group.direct_member_ids_hex = stored.direct_member_ids_hex;
     group.presentation_member_ids_hex = stored.presentation_member_ids_hex;

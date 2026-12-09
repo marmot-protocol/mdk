@@ -2164,6 +2164,12 @@ impl AppClient {
                     }
                     _ => {}
                 }
+                let reinit_origin = self.reinit_origin_for_event(event)?;
+                self.apply_reinit_auto_accept_if_eligible(
+                    event,
+                    previous_group.as_ref(),
+                    reinit_origin.as_ref(),
+                )?;
                 let updated_group = event_group_id(event)
                     .filter(|_| !plain_message)
                     .and_then(|group_id| self.state_group_record(group_id));
@@ -2191,6 +2197,7 @@ impl AppClient {
                     event,
                     &mut event_summary,
                     &mut event_progress.terminal_cleanup,
+                    reinit_origin.as_ref(),
                 );
                 match projected {
                     Ok(dirty) => progress.routes_dirty |= dirty,
@@ -5862,7 +5869,13 @@ impl AppClient {
         event: &cgka_traits::engine::GroupEvent,
         summary: &mut SyncSummary,
     ) -> Result<bool, AppError> {
-        self.observe_event_projection_effects_with_cleanup(event, summary, &mut None)
+        let reinit_origin = self.reinit_origin_for_event(event)?;
+        self.observe_event_projection_effects_with_cleanup(
+            event,
+            summary,
+            &mut None,
+            reinit_origin.as_ref(),
+        )
     }
 
     fn observe_event_projection_effects_with_cleanup(
@@ -5870,6 +5883,7 @@ impl AppClient {
         event: &cgka_traits::engine::GroupEvent,
         summary: &mut SyncSummary,
         cleanup: &mut Option<Option<storage_sqlite::TimelineProjectionUpdate>>,
+        reinit_origin: Option<&super::projection::VerifiedReInitOrigin>,
     ) -> Result<bool, AppError> {
         let mut routes_dirty = false;
         // Timeline invalidation dispatch: `AppMessageInvalidated` withdraws
@@ -5947,23 +5961,44 @@ impl AppClient {
             _ => {}
         }
         if let cgka_traits::engine::GroupEvent::GroupStateChanged {
-            group_id,
-            change:
-                cgka_traits::engine::GroupStateChange::GroupDisbanded
-                | cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
-            ..
+            group_id, change, ..
         } = event
         {
-            routes_dirty = true;
-            let group_id_hex = hex::encode(group_id.as_slice());
-            // Terminal groups never advertise notification destinations
-            // again. Queue the current registration's removal and discard
-            // every cached peer token immediately; publishing the removal
-            // rumor remains restart-safe in the normal outbox.
-            let _ = self.queue_current_push_registration_removal_for_group(group_id);
-            let _ = self
-                .app
-                .remove_stale_group_push_tokens(&self.state.label, &group_id_hex, &[]);
+            match change {
+                cgka_traits::engine::GroupStateChange::GroupDisbanded => {
+                    routes_dirty = true;
+                    let group_id_hex = hex::encode(group_id.as_slice());
+                    // Terminal groups never advertise notification destinations
+                    // again. Queue the current registration's removal and discard
+                    // every cached peer token immediately; publishing the removal
+                    // rumor remains restart-safe in the normal outbox.
+                    let _ = self.queue_current_push_registration_removal_for_group(group_id);
+                    let _ = self.app.remove_stale_group_push_tokens(
+                        &self.state.label,
+                        &group_id_hex,
+                        &[],
+                    );
+                }
+                cgka_traits::engine::GroupStateChange::GroupReinitialized { .. } => {
+                    routes_dirty = true;
+                    self.retire_reinitialized_group_push_and_state(group_id)?;
+                }
+                _ => {}
+            }
+        }
+        if let Some(origin) = reinit_origin {
+            let retire = match event {
+                cgka_traits::engine::GroupEvent::GroupCreated { group_id } => {
+                    *group_id == origin.edge.successor_group_id
+                }
+                cgka_traits::engine::GroupEvent::GroupJoined { group_id, .. } => {
+                    *group_id == origin.edge.successor_group_id && origin.welcome_verified
+                }
+                _ => false,
+            };
+            if retire {
+                self.retire_reinitialized_group_push_and_state(&origin.edge.predecessor_group_id)?;
+            }
         }
         if let Some(group_id) = super::push::member_add_group(event) {
             self.queue_push_registration_share_after_member_added(group_id)?;
@@ -6175,7 +6210,7 @@ impl AppClient {
     /// Fence fresh observations behind retained batches and transfer their
     /// committed notifications into the caller's summary before newer deltas.
     #[cfg(test)]
-    async fn observe_account_device_effects(
+    pub(crate) async fn observe_account_device_effects(
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
         summary: &mut SyncSummary,
@@ -6282,10 +6317,9 @@ impl AppClient {
                 // A Welcome and terminal commit can be released together before
                 // this app has ever projected the group. There are no retained
                 // display components to load, and terminal MLS state is gone.
-                let terminal_without_projection = group_metadata
-                    .as_ref()
-                    .is_some_and(|group| group.disbanded.is_some())
-                    && previous_group.is_none()
+                let terminal_without_projection = group_metadata.as_ref().is_some_and(|group| {
+                    group.disbanded.is_some() || group.reinitialized.is_some()
+                }) && previous_group.is_none()
                     && match event_group_id(event) {
                         Some(group_id) => self
                             .app
@@ -6359,6 +6393,12 @@ impl AppClient {
                     }
                     _ => {}
                 }
+                let reinit_origin = self.reinit_origin_for_event(event)?;
+                self.apply_reinit_auto_accept_if_eligible(
+                    event,
+                    previous_group.as_ref(),
+                    reinit_origin.as_ref(),
+                )?;
                 let updated_group = event_group_id(event)
                     .filter(|_| !plain_message)
                     .and_then(|group_id| self.state_group_record(group_id));
@@ -6383,6 +6423,7 @@ impl AppClient {
                     event,
                     &mut event_summary,
                     &mut event_progress.terminal_cleanup,
+                    reinit_origin.as_ref(),
                 )?;
                 if self.state.groups.len() != before {
                     progress.routes_dirty = true;

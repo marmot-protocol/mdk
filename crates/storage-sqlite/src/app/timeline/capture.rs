@@ -18,6 +18,7 @@ pub struct ConversationAccountSnapshot {
     pub draft: SelectedMessageDraft,
     pub archived: bool,
     pub disbanded: bool,
+    pub reinitialized: bool,
     pub leave_request_pending: bool,
     /// The outstanding leave is blocked (see `ChatListRow::leave_blocked`).
     pub leave_blocked: bool,
@@ -65,7 +66,7 @@ fn capture_tx(
     let presentation_input = crate::app::chat_presentation::presentation_input_tx(conn, group)?
         .ok_or(StorageError::NotFound)?;
     let draft = crate::app::message_drafts::revisioned::selected_tx(conn, group)?;
-    let (archived, admin_keys_hex, leave_record, disbanded) = conn
+    let (archived, admin_keys_hex, leave_record, disbanded, reinitialized) = conn
         .query_row_cached(
             crate::cross::views::CONVERSATION_GROUP_STATE_SQL,
             params![group, group_bytes],
@@ -75,6 +76,7 @@ fn capture_tx(
                     r.get(1)?,
                     r.get::<_, Option<Vec<u8>>>(2)?,
                     r.get(3)?,
+                    r.get(4)?,
                 ))
             },
         )
@@ -92,6 +94,7 @@ fn capture_tx(
         draft,
         archived,
         disbanded,
+        reinitialized,
         leave_request_pending: leave_request.is_some(),
         leave_blocked: leave_request.is_some_and(|request| request.blocked.is_some()),
         admin_keys_hex,

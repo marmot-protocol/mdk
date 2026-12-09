@@ -47,6 +47,7 @@ fn group() -> StoredAccountGroup {
         nostr_routing_last_epoch: 0,
         prior_nostr_routes: Vec::new(),
         self_membership: SelfMembership::Member,
+        reinitialized: false,
         components: Vec::new(),
     }
 }

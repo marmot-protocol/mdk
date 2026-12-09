@@ -34,7 +34,9 @@ impl SqliteAccountStorage {
     /// removes the full `cgka_groups` row and retains only
     /// `cgka_disband_tombstones` or `cgka_group_reinit_lineage` as the
     /// permanent anti-resurrection / anti-rollback guard (explicit
-    /// `forget_group_local_data` clears both). The
+    /// `forget_group_local_data` clears this group's own disband tombstone and
+    /// outgoing lineage edge; incoming edges from a wiped predecessor are
+    /// retained). The
     /// logical wipe and a durable WAL checkpoint intent commit together under
     /// `secure_delete = ON`. If `wal_checkpoint(TRUNCATE)` is blocked by a reader,
     /// the committed result is returned with `erasure_pending`; a retry recovers

@@ -63,6 +63,7 @@ fn group() -> StoredAccountGroup {
         nostr_routing_last_epoch: 0,
         prior_nostr_routes: vec![],
         self_membership: Default::default(),
+        reinitialized: false,
         components: vec![],
     }
 }

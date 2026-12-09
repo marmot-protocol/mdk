@@ -437,6 +437,12 @@ pub struct GroupReInitLineage {
     /// `primary_creator` created `G_new` with `inline_ratchet_tree == false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch1_external_ratchet_tree: Option<Vec<u8>>,
+    /// True only when this local copy was installed via an authenticated Epoch-1
+    /// `ReInit` Welcome (`resumption_psk`) or verified `kind 461` sibling `ReInit`
+    /// Welcome matching `G_old.reinitialized`; false for locally created copies and
+    /// for later ordinary `Delivery` re-invites into Epoch >= 2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reinit_welcome_verified: bool,
 }
 
 /// Persisted protocol-side `G_old -> G_new` ReInit lineage edge (`cgka_group_reinit_lineage`).

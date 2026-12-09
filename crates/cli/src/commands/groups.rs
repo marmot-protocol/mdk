@@ -1748,9 +1748,10 @@ async fn group_record_and_mls(
 /// One word for scripts: `not_enabled`, `enabled`, `pending` (durable local
 /// request awaiting its terminal commit), `converging` (an authenticated
 /// inbound disband is settling), `failed` (acknowledge to clear), the
-/// terminal `disbanded`, or `unknown` when nothing positive was observed and
-/// the MLS state could not be read (a quarantined, terminal, or removed copy).
-/// `not_enabled` is only ever asserted from a successful MLS read.
+/// terminal `disbanded` or `reinitialized`, or `unknown` when nothing positive
+/// was observed and the MLS state could not be read (a quarantined, terminal,
+/// or removed copy). `not_enabled` is only ever asserted from a successful MLS
+/// read.
 fn disband_state(
     group: &AppGroupRecord,
     mls: Option<&AppGroupMlsState>,
@@ -1760,6 +1761,11 @@ fn disband_state(
         mls.is_some_and(|mls| matches!(mls.lifecycle_state, AppGroupLifecycleState::Disbanded));
     if group.disbanded || lifecycle_disbanded {
         return "disbanded";
+    }
+    let lifecycle_reinitialized =
+        mls.is_some_and(|mls| matches!(mls.lifecycle_state, AppGroupLifecycleState::Reinitialized));
+    if group.reinitialized || lifecycle_reinitialized {
+        return "reinitialized";
     }
     let request = request
         .or(group.disband_request.as_ref())
@@ -1791,6 +1797,8 @@ fn disband_status_json(group: &AppGroupRecord, mls: Option<&AppGroupMlsState>) -
         "disband_request": request,
         "disbanded": group.disbanded
             || mls.is_some_and(|mls| matches!(mls.lifecycle_state, AppGroupLifecycleState::Disbanded)),
+        "reinitialized": group.reinitialized
+            || mls.is_some_and(|mls| matches!(mls.lifecycle_state, AppGroupLifecycleState::Reinitialized)),
         "unrecoverable": group.unrecoverable || mls.is_some_and(|mls| mls.unrecoverable),
         "self_membership": crate::self_membership_json(group),
     })
@@ -1819,7 +1827,10 @@ fn group_management_json(
         .filter(|_| group.self_membership == marmot_app::SelfMembership::Member);
     let is_self_admin = self_member.is_some_and(|member| is_admin(&member.member_id_hex));
     let is_last_admin = is_self_admin && admin_count == 1;
-    let lifecycle_terminal = matches!(mls.lifecycle_state, AppGroupLifecycleState::Disbanded);
+    let lifecycle_terminal = matches!(
+        mls.lifecycle_state,
+        AppGroupLifecycleState::Disbanded | AppGroupLifecycleState::Reinitialized
+    );
     let ordinary_actions_enabled = !mls.disbanding && !lifecycle_terminal;
     let leave_request_pending = group.leave_requested_at_ms.is_some();
     let leave = marmot_app::conversation_presentation::ConversationAuthority {
@@ -2354,6 +2365,14 @@ mod tests {
         let terminal = disband_status_json(&group, Some(&mls));
         assert_eq!(terminal["state"], "disbanded");
         assert_eq!(terminal["disbanded"], true);
+        assert_eq!(terminal["reinitialized"], false);
+        group.reinitialized = true;
+        mls.lifecycle_state = AppGroupLifecycleState::Reinitialized;
+        group.disbanded = false;
+        let reinit_terminal = disband_status_json(&group, Some(&mls));
+        assert_eq!(reinit_terminal["state"], "reinitialized");
+        assert_eq!(reinit_terminal["disbanded"], false);
+        assert_eq!(reinit_terminal["reinitialized"], true);
     }
 
     #[test]
@@ -2417,13 +2436,13 @@ mod tests {
             group_management_json(&me, &group, &members, &mls, false)["can_disband"],
             true
         );
-        for terminal in [false, true] {
-            mls.disbanding = !terminal;
-            mls.lifecycle_state = if terminal {
-                AppGroupLifecycleState::Disbanded
-            } else {
-                AppGroupLifecycleState::Stable
-            };
+        for lifecycle in [
+            None,
+            Some(AppGroupLifecycleState::Disbanded),
+            Some(AppGroupLifecycleState::Reinitialized),
+        ] {
+            mls.disbanding = lifecycle.is_none();
+            mls.lifecycle_state = lifecycle.unwrap_or(AppGroupLifecycleState::Stable);
             let state = group_management_json(&me, &group, &members, &mls, false);
             for flag in [
                 "can_invite",

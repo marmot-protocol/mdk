@@ -1381,6 +1381,13 @@ where
         Ok(self.session.disband_request(group_id)?)
     }
 
+    pub fn reinit_successor(
+        &self,
+        predecessor_group_id: &GroupId,
+    ) -> AccountResult<Option<cgka_traits::GroupReInitLineageEdge>> {
+        Ok(self.session.reinit_successor(predecessor_group_id)?)
+    }
+
     pub fn disbanding_in_progress(&self, group_id: &GroupId) -> AccountResult<bool> {
         Ok(self.session.disbanding_in_progress(group_id)?)
     }

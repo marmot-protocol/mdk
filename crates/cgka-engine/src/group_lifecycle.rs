@@ -3586,6 +3586,7 @@ impl<S: StorageProvider> Engine<S> {
                             old_group_epoch: tombstone.old_group_epoch,
                             welcome_digest: Some(welcome_digest),
                             epoch1_external_ratchet_tree: None,
+                            reinit_welcome_verified: true,
                         }),
                         predecessors_to_settle: vec![psk_old_group_id],
                         is_reinit_epoch1: true,
@@ -3865,6 +3866,7 @@ impl<S: StorageProvider> Engine<S> {
                         old_group_epoch: EpochId(o.old_group_epoch),
                         welcome_digest: Some(welcome_digest),
                         epoch1_external_ratchet_tree: None,
+                        reinit_welcome_verified: verified_sibling_reinit_edge.is_some(),
                     });
 
                     PreparedWelcomeJoin {

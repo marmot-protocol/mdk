@@ -3345,6 +3345,14 @@ impl AccountDeviceSession {
         self.engine.disband_request(group_id)
     }
 
+    pub fn reinit_successor(
+        &self,
+        predecessor_group_id: &GroupId,
+    ) -> Result<Option<cgka_traits::GroupReInitLineageEdge>, SessionError> {
+        use cgka_traits::storage::GroupStorage;
+        Ok(self.storage.reinit_successor(predecessor_group_id)?)
+    }
+
     pub fn disbanding_in_progress(&self, group_id: &GroupId) -> Result<bool, EngineError> {
         self.engine.disbanding_in_progress(group_id)
     }

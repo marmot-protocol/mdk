@@ -3602,6 +3602,7 @@ fn seed_persisted_group_routes_for_dev_guard_test(
                     nostr_routing_last_epoch: 1,
                     prior_nostr_routes: prior_routes,
                     self_membership: Default::default(),
+                    reinitialized: false,
                     components: vec![storage_sqlite::StoredAccountGroupComponent {
                         component_id: cgka_traits::NOSTR_ROUTING_COMPONENT_ID,
                         component_name: cgka_traits::NOSTR_ROUTING_COMPONENT.to_owned(),

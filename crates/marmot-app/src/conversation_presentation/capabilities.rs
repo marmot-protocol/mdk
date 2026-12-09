@@ -73,6 +73,8 @@ impl ConversationAuthority {
         use ConversationParticipation as P;
         let participation = if self.lifecycle == AppGroupLifecycleState::Disbanded {
             P::Disbanded
+        } else if self.lifecycle == AppGroupLifecycleState::Reinitialized {
+            P::Unavailable
         } else if self.self_membership == SelfMembership::Removed {
             P::Removed
         } else if self.self_membership == SelfMembership::DeviceRemoved {
@@ -91,7 +93,10 @@ impl ConversationAuthority {
         let ordinary = participation == P::Active
             && !self.disbanding
             && !self.unrecoverable
-            && self.lifecycle != AppGroupLifecycleState::Unrecoverable;
+            && !matches!(
+                self.lifecycle,
+                AppGroupLifecycleState::Unrecoverable | AppGroupLifecycleState::Reinitialized
+            );
         // Pending confirmation and lifecycle gates affect display actions, not
         // the observed MLS role. A retained departed roster is no active role.
         let admin =
@@ -103,7 +108,10 @@ impl ConversationAuthority {
             && matches!(participation, P::Active | P::PendingInvitation)
             && !self.disbanding
             && !self.unrecoverable
-            && self.lifecycle != AppGroupLifecycleState::Unrecoverable;
+            && !matches!(
+                self.lifecycle,
+                AppGroupLifecycleState::Unrecoverable | AppGroupLifecycleState::Reinitialized
+            );
         ConversationCapabilities {
             participation,
             is_self_admin: admin,

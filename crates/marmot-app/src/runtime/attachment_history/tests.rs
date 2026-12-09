@@ -707,6 +707,7 @@ async fn reaction_artwork_lookup_keeps_source_identity_and_safe_fallbacks() {
                     nostr_routing_last_epoch: 0,
                     prior_nostr_routes: vec![],
                     self_membership: Default::default(),
+                    reinitialized: false,
                     components: vec![],
                 }],
                 ..Default::default()

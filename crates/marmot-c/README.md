@@ -32,6 +32,7 @@ per feature.
   [KeyPackage inventory](#keypackage-inventory), [invitation lookup outcomes](#invitation-lookup-outcomes), [selected chat-list presentation](#selected-chat-list-presentation),
   [chat screens and avatars](#chat-screens-and-avatars), [advanced timeline search](#advanced-timeline-search),
   [history may be incomplete notices](#history-may-be-incomplete-notices), [blocked leaves](#blocked-leaves),
+  [ReInit lifecycle](#reinit-lifecycle),
   [group reporting](#group-reporting),
   [turning on account devices](#turning-on-account-devices),
   [undelivered Welcomes](#undelivered-welcomes), [invite delivery](#invite-delivery),
@@ -929,6 +930,10 @@ availability-list outputs with their matching generated free functions.
 embedded allocations released by the timeline record's deep-free; do not free them separately. Preserve the legacy
 sibling-only `imported_from` field when supporting older rendering paths. The additional timeline field changes its
 layout, including records that embed it.
+
+## ReInit lifecycle
+
+`MarmotAppGroupRecord` includes `reinitialized: bool` and `MarmotGroupLifecycleState` includes `MARMOT_GROUP_LIFECYCLE_STATE_REINITIALIZED` (changing the C struct layout of `MarmotAppGroupRecord` and embedding types such as `MarmotGroupDetails` and `MarmotGroupInviteDeclineResult`). Hosts treat either flag as terminally unavailable alongside `disbanded`, hiding the composer and disabling group management actions. See the [shared ReInit lifecycle contract](../marmot-uniffi/README.md#reinit-lifecycle-and-sibling-auto-accept).
 
 ## Smoke test and example
 
