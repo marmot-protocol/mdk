@@ -48,6 +48,13 @@ const EARLIEST_RETENTION_EXPIRY_AFTER_SQL: &str = "SELECT MIN(retention_expires_
      FROM app_events
      WHERE retention_expires_at IS NOT NULL
        AND retention_expires_at > ?1";
+
+/// The expired-row probe behind [`SqliteAppStorage::has_retention_expiry_at_or_before`],
+/// named so a test can pin its query plan to `idx_app_events_retention_expiry`.
+const RETENTION_EXPIRY_AT_OR_BEFORE_SQL: &str = "SELECT EXISTS(SELECT 1
+     FROM app_events
+     WHERE retention_expires_at IS NOT NULL
+       AND retention_expires_at <= ?1)";
 pub use window::{ChatListWindowQuery, ChatListWindowRead};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -647,6 +654,21 @@ impl SqliteAppStorage {
             .storage()?
             .collect::<Result<Vec<String>, _>>()
             .storage()
+    }
+
+    /// Whether any `app_events` row has a pinned retention expiry at or before
+    /// `seconds`, in any group. One seek of `idx_app_events_retention_expiry`
+    /// (migration 0249), where [`Self::groups_with_expiring_app_events`] walks
+    /// the group-leading index, so a caller can skip group discovery when
+    /// nothing has expired yet (mdk#3986).
+    pub fn has_retention_expiry_at_or_before(&self, seconds: u64) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        conn.query_row_cached(
+            RETENTION_EXPIRY_AT_OR_BEFORE_SQL,
+            [u64_to_i64(seconds)?],
+            |row| row.get::<_, bool>(0),
+        )
+        .storage()
     }
 
     /// The earliest pinned source-epoch retention expiry in `app_events`

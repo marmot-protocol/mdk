@@ -97,22 +97,23 @@ impl AppClient {
         let skew_now_seconds =
             now_ms.saturating_sub(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS) / 1_000;
         let label = &self.state.label;
-        let mut prunable_now = false;
-        for group_id_hex in self
-            .app
-            .groups_with_expiring_app_events(label, skew_now_seconds)?
-        {
-            let scan = self.app.retention_expiry_scan(
-                label,
-                &group_id_hex,
-                raw_now_seconds,
-                skew_now_seconds,
-            )?;
-            if decide_expired_group_action(&scan) == ExpiredGroupDecision::Prune {
-                prunable_now = true;
-                break;
-            }
-        }
+        let prunable_now = any_group_prunable(
+            self.app
+                .has_retention_expiry_at_or_before(label, skew_now_seconds)?,
+            || {
+                self.app
+                    .groups_with_expiring_app_events(label, skew_now_seconds)
+            },
+            |group_id_hex| {
+                let scan = self.app.retention_expiry_scan(
+                    label,
+                    group_id_hex,
+                    raw_now_seconds,
+                    skew_now_seconds,
+                )?;
+                Ok(decide_expired_group_action(&scan) == ExpiredGroupDecision::Prune)
+            },
+        )?;
         let next_expiry = self
             .app
             .earliest_retention_expiry_after(label, skew_now_seconds)?;
@@ -163,6 +164,27 @@ impl AppClient {
             }
         }
     }
+}
+
+/// Whether some group would prune now. Only an account holding a row expired
+/// by the skew-adjusted now has groups to ask, and the expiry-leading index
+/// answers that with one seek, so an account with nothing expired never walks
+/// group discovery's group-leading index (mdk#3986). Groups are asked in turn
+/// until one would prune.
+fn any_group_prunable(
+    has_expired_rows: bool,
+    groups: impl FnOnce() -> Result<Vec<String>, AppError>,
+    mut prunes: impl FnMut(&str) -> Result<bool, AppError>,
+) -> Result<bool, AppError> {
+    if !has_expired_rows {
+        return Ok(false);
+    }
+    for group_id_hex in groups()? {
+        if prunes(&group_id_hex)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `now_ms` when a group would prune now; otherwise the first moment a sweep
@@ -307,6 +329,33 @@ mod tests {
             retention_sweep_due(NOW_MS, false, Some(u64::MAX)),
             Some(u64::MAX)
         );
+    }
+
+    /// An account with nothing expired never runs group discovery; one with
+    /// expired rows asks its groups in turn and stops at the first that would
+    /// prune (mdk#3986).
+    #[test]
+    fn only_an_account_with_expired_rows_runs_group_discovery() {
+        let nothing_expired = any_group_prunable(
+            false,
+            || panic!("group discovery ran with nothing expired"),
+            |_| panic!("a group was scanned with nothing expired"),
+        )
+        .unwrap();
+        assert!(!nothing_expired);
+
+        let mut asked = Vec::new();
+        let found = any_group_prunable(
+            true,
+            || Ok(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]),
+            |group| {
+                asked.push(group.to_owned());
+                Ok(group == "b")
+            },
+        )
+        .unwrap();
+        assert!(found);
+        assert_eq!(asked, ["a", "b"]);
     }
 
     #[test]
