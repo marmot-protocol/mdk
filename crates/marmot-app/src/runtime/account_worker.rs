@@ -1837,7 +1837,8 @@ async fn run_app_runtime_account_worker(
     let mut active_catch_up: Option<ActiveCatchUp> = None;
     let mut deferred_worker_stopped: Option<Result<(), oneshot::error::RecvError>> = None;
     // Skip only media waiting for capacity; retain FIFO order among the rest.
-    while let Some(index) = ready_command_index(&pending, &media_http, sign_in_reads.holds_place())
+    while let Some(index) =
+        ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), false)
     {
         let (command, wait) = pending
             .remove(index)
@@ -2034,7 +2035,6 @@ async fn run_app_runtime_account_worker(
 
     let mut yield_to_convergence = false;
     let mut scheduled_starvation_turns: usize = 0;
-    let mut local_submission_service_owed = false;
     let mut replay_changes = client.adapter.replay_changes().await;
     let mut admission_retry = ReplayAdmissionRetry::default();
     'worker: loop {
@@ -2354,7 +2354,19 @@ async fn run_app_runtime_account_worker(
         // A changes with no write when a time-bound answer in it expires: wake
         // then, and the loop top publishes it (mdk#3273).
         let read_state_deadline = client.read_state_deadline();
-        let ready_command = ready_command_index(&pending, &media_http, sign_in_reads.holds_place());
+        let local_submission_service_owed = commands.submission_owed();
+        let local_submission_ready =
+            local_submission_due && TokioInstant::now() >= local_submission_retry_at;
+        // A yielded slice or convergence pass gives the durable send a place
+        // after its existing command prefix, not after every future window read.
+        // During contention backoff keep admitting commands as usual.
+        let predecessors_only = local_submission_ready && local_submission_service_owed;
+        let ready_command = ready_command_index(
+            &pending,
+            &media_http,
+            sign_in_reads.holds_place(),
+            predecessors_only,
+        );
         // Commands parked behind a waiting host check are not waiting
         // commands: group commands and the worker's own work go ahead of them.
         // At the parked bound the worker pauses only account-wide host
@@ -2369,11 +2381,10 @@ async fn run_app_runtime_account_worker(
             0
         };
         let admit_account_commands = parked < sign_in_reads::PARKED_LIMIT;
-        let local_submission_can_run_now = local_submission_due
-            && TokioInstant::now() >= local_submission_retry_at
+        let buffered_predecessor = commands.has_buffered_predecessor(admit_account_commands);
+        let local_submission_can_run_now = local_submission_ready
             && (!local_submission_service_owed
-                || (ready_command.is_none()
-                    && commands.is_empty_admitting(true, admit_account_commands)));
+                || (ready_command.is_none() && !buffered_predecessor));
         // Spaced, so a burst of deliveries reads it once, not once each.
         let due_read_ready =
             maintenance_due_read_at.is_none_or(|at| at.elapsed() >= MAINTENANCE_DUE_READ_SPACING);
@@ -2794,9 +2805,11 @@ async fn run_app_runtime_account_worker(
             command = async {
                 match ready_command.and_then(|index| pending.remove(index)) {
                     Some(command) => Some(command),
+                    None if predecessors_only => commands.try_recv_predecessor(admit_account_commands),
                     None => commands.recv_admitting(true, admit_account_commands).await,
                 }
-            }, if !yield_to_convergence || !scheduled_convergence.has_ready() || scheduled_convergence_held_for_test(&account_id_hex) => {
+            }, if (!predecessors_only || ready_command.is_some() || buffered_predecessor)
+                && (!yield_to_convergence || !scheduled_convergence.has_ready() || scheduled_convergence_held_for_test(&account_id_hex)) => {
                 yield_to_convergence = true;
                 let command = command.map(QueuedCommand::into_parts);
                 client.open_read_state_unit();
@@ -2901,7 +2914,7 @@ async fn run_app_runtime_account_worker(
                                     .await;
                                     active_catch_up = outcome.active;
                                     if outcome.local_submission_woke {
-                                        local_submission_service_owed = true;
+                                        commands.owe_submission_turn(&mut pending);
                                         if !local_submission_due {
                                             local_submission_due = true;
                                             local_submission_retry_at = TokioInstant::now();
@@ -2983,13 +2996,12 @@ async fn run_app_runtime_account_worker(
             _ = tokio::time::sleep_until(local_submission_retry_at),
                 if local_submission_service_owed && local_submission_due
                     && ready_command.is_none()
-                    && commands.is_empty_admitting(true, admit_account_commands)
+                    && !buffered_predecessor
                     && !lifecycle.is_stopping() => {
                 client.open_read_state_unit();
-                // Recheck after polling the deadline: a buffered command may
-                // have arrived while the normal command arm was fairness-gated.
-                if ready_command_index(&pending, &media_http, sign_in_reads.holds_place()).is_some()
-                    || !commands.is_empty_admitting(true, admit_account_commands)
+                // A media permit can become available while the timer is polled.
+                // No newly enqueued command can join the captured prefix.
+                if ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true).is_some()
                 {
                     continue 'worker;
                 }
@@ -3000,7 +3012,7 @@ async fn run_app_runtime_account_worker(
                     )
                 })
                 .await;
-                local_submission_service_owed = false;
+                commands.took_submission_turn();
                 local_submission_due = retry.is_some();
                 if let Some(delay) = retry {
                     local_submission_retry_at = TokioInstant::now() + delay;
@@ -3171,10 +3183,12 @@ async fn run_app_runtime_account_worker(
                     sign_in_reads.holds_place(),
                 ))
                 .await;
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::pass_tail(&account_id_hex).await;
                 // Durable work can arrive after a direct send ended the relay
                 // wait. Poll again before deciding whether it is owed a turn.
                 if yield_observation.now_or_never().is_some() {
-                    local_submission_service_owed = true;
+                    commands.owe_submission_turn(&mut pending);
                     // Never erase the ordinary drain's contention/completion
                     // backoff merely because another optional pass yielded.
                     if !local_submission_due {
@@ -3182,8 +3196,6 @@ async fn run_app_runtime_account_worker(
                         local_submission_retry_at = TokioInstant::now();
                     }
                 }
-                #[cfg(test)]
-                tests::secondary_retry_scheduler_tests::pass_tail(&account_id_hex).await;
 
                 phase.finish(TelemetryOutcome::Success);
             }
@@ -3254,7 +3266,7 @@ async fn run_app_runtime_account_worker(
                 .await;
                 active_catch_up = outcome.active;
                 if outcome.local_submission_woke {
-                    local_submission_service_owed = true;
+                    commands.owe_submission_turn(&mut pending);
                     if !local_submission_due {
                         local_submission_due = true;
                         local_submission_retry_at = TokioInstant::now();
@@ -3906,9 +3918,7 @@ async fn run_app_runtime_account_worker(
             }
             _ = local_submission_wakeups.changed() => { local_submission_due = true; }
             _ = tokio::time::sleep_until(local_submission_retry_at),
-                if local_submission_due && (!local_submission_service_owed
-                    || (ready_command.is_none()
-                        && commands.is_empty_admitting(true, admit_account_commands))) => {
+                if local_submission_due && !local_submission_service_owed => {
                 client.open_read_state_unit();
                 let retry = crate::client::boxed(|| {
                     publish_next_local_submission(
@@ -3917,7 +3927,6 @@ async fn run_app_runtime_account_worker(
                     )
                 })
                 .await;
-                local_submission_service_owed = false;
                 local_submission_due = retry.is_some();
                 if let Some(delay) = retry {
                     local_submission_retry_at = TokioInstant::now() + delay;
@@ -6833,10 +6842,12 @@ fn ready_command_index(
     pending: &VecDeque<QueuedCommand>,
     media_http: &MediaHttpContext,
     sign_in_held: bool,
+    predecessors_only: bool,
 ) -> Option<usize> {
-    pending
-        .iter()
-        .position(|queued| command_is_ready(queued.command(), media_http, sign_in_held))
+    pending.iter().position(|queued| {
+        (!predecessors_only || queued.precedes_submission())
+            && command_is_ready(queued.command(), media_http, sign_in_held)
+    })
 }
 
 fn reserve_media_http(media_http: &MediaHttpContext) -> OwnedSemaphorePermit {

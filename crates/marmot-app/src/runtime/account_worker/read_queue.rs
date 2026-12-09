@@ -383,10 +383,12 @@ impl WorkerUnitGauge {
         if command.is_host_read() || matches!(command, AccountWorkerCommand::CatchUp { .. }) {
             return QueueWait::default();
         }
-        QueueWait(
-            self.current()
+        QueueWait {
+            observation: self
+                .current()
                 .map(|unit| Box::new(telemetry.observe(unit.mutation_operation()))),
-        )
+            ..Default::default()
+        }
     }
 }
 
@@ -425,15 +427,18 @@ pub(crate) struct QueuedCommand {
 /// The wait half of a [`QueuedCommand`], apart from its command while the
 /// worker decides whether to serve it or keep it.
 #[derive(Default)]
-pub(crate) struct QueueWait(
-    #[cfg(any(test, feature = "app-performance-telemetry"))] Option<Box<Observation>>,
-);
+pub(crate) struct QueueWait {
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
+    observation: Option<Box<Observation>>,
+    // Keep the command's place if a long-running unit defers or parks it.
+    before_submission: bool,
+}
 
 impl QueueWait {
     /// The worker takes the command up: its wait ends here.
     pub(crate) fn take_up(self) {
         #[cfg(any(test, feature = "app-performance-telemetry"))]
-        if let Some(wait) = self.0 {
+        if let Some(wait) = self.observation {
             (*wait).finish(TelemetryOutcome::Success);
         }
     }
@@ -451,6 +456,18 @@ impl QueuedCommand {
 
     pub(crate) fn command(&self) -> &AccountWorkerCommand {
         &self.command
+    }
+
+    pub(super) fn precedes_submission(&self) -> bool {
+        self.wait.before_submission
+    }
+
+    fn take_from_prefix(mut self, remaining: &mut usize) -> Self {
+        if *remaining != 0 {
+            *remaining -= 1;
+            self.wait.before_submission = true;
+        }
+        self
     }
 
     pub(crate) fn into_parts(self) -> (AccountWorkerCommand, QueueWait) {
@@ -602,21 +619,12 @@ impl SharedHostQueue {
         Ok(command)
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    fn lane_lengths(&self) -> (usize, usize) {
         let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.group.len() + state.account.len()
-    }
-
-    fn is_empty_admitting(&self, admit_group: bool, admit_account: bool) -> bool {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (!admit_group || state.group.is_empty()) && (!admit_account || state.account.is_empty())
+        (state.group.len(), state.account.len())
     }
 }
 
@@ -695,6 +703,16 @@ enum HostInbox {
 pub(crate) struct WorkerInbox {
     host: HostInbox,
     own: mpsc::Receiver<QueuedCommand>,
+    submission_prefix: Option<SubmissionPrefix>,
+}
+
+/// The part of each FIFO already buffered when a yielded worker unit owed a
+/// durable send. Only a dequeue from that lane consumes one place.
+#[derive(Default)]
+struct SubmissionPrefix {
+    group: usize,
+    account: usize,
+    own: usize,
 }
 
 impl WorkerInbox {
@@ -706,6 +724,7 @@ impl WorkerInbox {
             Self {
                 host: HostInbox::Split(host),
                 own,
+                submission_prefix: None,
             },
             WorkerCommands::unobserved(sender),
         )
@@ -720,9 +739,43 @@ impl WorkerInbox {
             Self {
                 host: HostInbox::Single(host),
                 own,
+                submission_prefix: None,
             },
             WorkerCommands::unobserved(sender),
         )
+    }
+
+    pub(super) fn owe_submission_turn(&mut self, pending: &mut VecDeque<QueuedCommand>) {
+        if self.submission_prefix.is_some() {
+            return; // A second yielding unit cannot move the same send's cutoff.
+        }
+        let (group, account) = match &self.host {
+            HostInbox::Split(host) => host.queue.lane_lengths(),
+            #[cfg(test)]
+            HostInbox::Single(host) => (host.len(), 0),
+        };
+        for queued in pending {
+            queued.wait.before_submission = true;
+        }
+        self.submission_prefix = Some(SubmissionPrefix {
+            group,
+            account,
+            own: self.own.len(),
+        });
+    }
+
+    pub(super) fn submission_owed(&self) -> bool {
+        self.submission_prefix.is_some()
+    }
+
+    pub(super) fn took_submission_turn(&mut self) {
+        self.submission_prefix = None;
+    }
+
+    pub(super) fn has_buffered_predecessor(&self, admit_account: bool) -> bool {
+        self.submission_prefix
+            .as_ref()
+            .is_some_and(|p| p.own != 0 || p.group != 0 || (admit_account && p.account != 0))
     }
 
     /// The next command, the worker's own first. `None` once the host's
@@ -739,28 +792,28 @@ impl WorkerInbox {
         admit_group: bool,
         admit_account: bool,
     ) -> Option<QueuedCommand> {
-        match &mut self.host {
+        let (command, lane) = match &mut self.host {
             HostInbox::Split(receivers) => loop {
                 if let Ok(command) = self.own.try_recv() {
-                    return Some(command);
+                    break (command, InboxLane::Own);
                 }
                 if admit_group || admit_account {
                     let notified = receivers.queue.notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     match receivers.queue.try_pop(admit_group, admit_account) {
-                        Ok(command) => return Some(command),
+                        Ok(command) => break (command, InboxLane::SplitHost),
                         Err(mpsc::error::TryRecvError::Disconnected) => return None,
                         Err(mpsc::error::TryRecvError::Empty) => {}
                     }
                     tokio::select! {
                         biased;
-                        Some(command) = self.own.recv() => return Some(command),
+                        Some(command) = self.own.recv() => break (command, InboxLane::Own),
                         () = notified => {}
                     }
                 } else {
                     match self.own.recv().await {
-                        Some(command) => return Some(command),
+                        Some(command) => break (command, InboxLane::Own),
                         None => std::future::pending().await,
                     }
                 }
@@ -769,46 +822,82 @@ impl WorkerInbox {
             HostInbox::Single(host) => {
                 tokio::select! {
                     biased;
-                    Some(command) = self.own.recv() => Some(command),
-                    command = host.recv(), if admit_group => command,
+                    Some(command) = self.own.recv() => (command, InboxLane::Own),
+                    command = host.recv(), if admit_group => (command?, InboxLane::SingleHost),
                     else => std::future::pending().await,
                 }
             }
-        }
+        };
+        Some(self.mark_dequeued(command, lane))
     }
 
     pub(crate) fn try_recv(&mut self) -> Result<QueuedCommand, mpsc::error::TryRecvError> {
-        if let Ok(command) = self.own.try_recv() {
-            return Ok(command);
+        self.try_recv_admitting(true, true, true)
+    }
+
+    pub(super) fn try_recv_predecessor(&mut self, admit_account: bool) -> Option<QueuedCommand> {
+        let prefix = self.submission_prefix.as_ref()?;
+        self.try_recv_admitting(
+            prefix.own != 0,
+            prefix.group != 0,
+            admit_account && prefix.account != 0,
+        )
+        .ok()
+    }
+
+    fn try_recv_admitting(
+        &mut self,
+        own: bool,
+        group: bool,
+        account: bool,
+    ) -> Result<QueuedCommand, mpsc::error::TryRecvError> {
+        if own && let Ok(command) = self.own.try_recv() {
+            return Ok(self.mark_dequeued(command, InboxLane::Own));
         }
-        match &mut self.host {
-            HostInbox::Split(receivers) => receivers.queue.try_pop(true, true),
+        let (command, lane) = match &mut self.host {
+            HostInbox::Split(host) => (host.queue.try_pop(group, account)?, InboxLane::SplitHost),
             #[cfg(test)]
-            HostInbox::Single(host) => host.try_recv(),
-        }
+            HostInbox::Single(host) if group => (host.try_recv()?, InboxLane::SingleHost),
+            #[cfg(test)]
+            HostInbox::Single(_) => return Err(mpsc::error::TryRecvError::Empty),
+        };
+        Ok(self.mark_dequeued(command, lane))
+    }
+
+    fn mark_dequeued(&mut self, command: QueuedCommand, lane: InboxLane) -> QueuedCommand {
+        let Some(prefix) = self.submission_prefix.as_mut() else {
+            return command;
+        };
+        let remaining = match lane {
+            InboxLane::Own => &mut prefix.own,
+            InboxLane::SplitHost if command.command().waits_behind_sign_in_check() => {
+                &mut prefix.account
+            }
+            InboxLane::SplitHost => &mut prefix.group,
+            #[cfg(test)]
+            InboxLane::SingleHost => &mut prefix.group,
+        };
+        command.take_from_prefix(remaining)
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.own.len()
             + match &self.host {
-                HostInbox::Split(receivers) => receivers.queue.len(),
+                HostInbox::Split(receivers) => {
+                    let (group, account) = receivers.queue.lane_lengths();
+                    group + account
+                }
                 HostInbox::Single(host) => host.len(),
             }
     }
+}
 
-    /// Whether no command the worker would take now is waiting: its own, and
-    /// each host lane it currently admits.
-    pub(crate) fn is_empty_admitting(&self, admit_group: bool, admit_account: bool) -> bool {
-        self.own.is_empty()
-            && match &self.host {
-                HostInbox::Split(receivers) => receivers
-                    .queue
-                    .is_empty_admitting(admit_group, admit_account),
-                #[cfg(test)]
-                HostInbox::Single(host) => !admit_group || host.is_empty(),
-            }
-    }
+enum InboxLane {
+    Own,
+    SplitHost,
+    #[cfg(test)]
+    SingleHost,
 }
 
 /// A test's receiver as an inbox whose worker sends itself nothing.
@@ -1556,6 +1645,61 @@ mod tests {
         }
         let after = sample(&telemetry, RuntimeOp::MutationQueueBehindSend);
         assert_eq!((after.started, after.in_flight), (1, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owed_send_keeps_predecessors_in_each_lane_while_account_admission_is_paused() {
+        let (host, receivers) = WorkerCommands::host_channel(4, WorkerUnitGauge::default());
+        let (mut inbox, own) = WorkerInbox::new_host(receivers);
+        let archive = |archived| AccountWorkerCommand::SetGroupArchived {
+            group_id: cgka_traits::GroupId::new(vec![1; 16]),
+            archived,
+            respond: oneshot::channel().0,
+        };
+        host.try_send(AccountWorkerCommand::CatchUp {
+            respond: oneshot::channel().0,
+        })
+        .unwrap();
+        host.try_send(archive(true)).unwrap();
+        let mut pending = VecDeque::new();
+        inbox.owe_submission_turn(&mut pending);
+        host.try_send(archive(false)).unwrap();
+        own.try_send(AccountWorkerCommand::RetryRuntimeGroupSubscriptions {
+            respond: oneshot::channel().0,
+        })
+        .unwrap();
+
+        // A held unit can still take later work. Its own retry consumes no
+        // host place, and the group mutation keeps its place through deferral.
+        assert!(matches!(
+            inbox.try_recv().unwrap().take_up(),
+            AccountWorkerCommand::RetryRuntimeGroupSubscriptions { .. }
+        ));
+        let (command, wait) = inbox
+            .recv_admitting(true, false)
+            .await
+            .unwrap()
+            .into_parts();
+        let deferred = QueuedCommand::from_parts(command, wait);
+        assert!(deferred.precedes_submission());
+        assert!(matches!(
+            deferred.take_up(),
+            AccountWorkerCommand::SetGroupArchived { archived: true, .. }
+        ));
+        inbox.owe_submission_turn(&mut pending);
+        assert!(inbox.try_recv_predecessor(false).is_none());
+        assert!(matches!(
+            inbox.try_recv_predecessor(true).unwrap().take_up(),
+            AccountWorkerCommand::CatchUp { .. }
+        ));
+        assert!(inbox.try_recv_predecessor(true).is_none());
+        assert!(matches!(
+            inbox.try_recv().unwrap().take_up(),
+            AccountWorkerCommand::SetGroupArchived {
+                archived: false,
+                ..
+            }
+        ));
     }
 
     /// Enqueueing a group-scoped command (`InviteMembers`) followed by an
