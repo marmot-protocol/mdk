@@ -38,7 +38,7 @@ def anchors(path: Path) -> frozenset[str]:
             continue
         if in_fence:
             continue
-        found.update(EXPLICIT_ANCHOR.findall(line))
+        found.update(anchor.lower() for anchor in EXPLICIT_ANCHOR.findall(line))
         match = HEADING.match(line)
         if not match:
             continue

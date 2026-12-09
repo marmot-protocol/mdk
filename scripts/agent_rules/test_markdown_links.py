@@ -52,6 +52,13 @@ class MarkdownLinksTest(unittest.TestCase):
         root = self.tree({"a.md": "[two](#notes-1)\n## Notes\n## Notes\n"})
         self.assertEqual(markdown_links.check(root), [])
 
+    def test_angle_brackets_inside_code_spans_stay_in_the_slug(self):
+        root = self.tree({
+            "a.md": "[holds](#1-what-engines-holds) [tag](#a-b) [id](#MyAnchor)\n## 1. What `Engine<S>` holds\n"
+            "## a <em>b</em>\n<a id=\"MyAnchor\"></a>\n",
+        })
+        self.assertEqual(markdown_links.check(root), [])
+
 
 if __name__ == "__main__":
     unittest.main()

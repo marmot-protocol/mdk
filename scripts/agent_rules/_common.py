@@ -143,10 +143,14 @@ def attributes_above(lines: list[str], index: int) -> str:
 
 
 def github_slug(heading: str) -> str:
-    """The anchor GitHub gives a Markdown heading."""
-    text = re.sub(r"`([^`]*)`", r"\1", heading)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"<[^>]+>", "", text)
+    """The anchor GitHub gives a Markdown heading. Code spans keep their text
+    (`Engine<S>` stays `engines`); outside them links keep their text and HTML
+    tags drop."""
+    parts = re.split(r"`([^`]*)`", heading)
+    text = "".join(
+        part if index % 2 else re.sub(r"<[^>]+>", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", part))
+        for index, part in enumerate(parts)
+    )
     text = text.strip().lower()
     text = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE)
     return text.replace(" ", "-")

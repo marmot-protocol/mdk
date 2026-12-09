@@ -106,19 +106,22 @@ class G9DocsCoreTest(unittest.TestCase):
         self.assertIn("orphan.md", violations[0])
         self.assertIn("[g9-index-coverage]", violations[0])
 
-    def test_page_listed_by_a_linked_section_readme_is_covered(self):
+    def test_page_listed_by_a_linked_section_readme_or_its_map_is_covered(self):
         root = self.tree(
             self.base(
                 **{
                     "docs/marmot-architecture/index.md": "- [Page](./overview/page.md)\n- [Review](review/README.md)\n",
-                    "docs/marmot-architecture/review/README.md": "- [Map](map.md)\n",
-                    "docs/marmot-architecture/review/map.md": "# Map\n",
+                    "docs/marmot-architecture/review/README.md": "- [Map](00-map.md) and the pages it links\n",
+                    "docs/marmot-architecture/review/00-map.md": "- [Part](part.md) [Other](../further-context/x.md)\n",
+                    "docs/marmot-architecture/review/part.md": "# Part\n",
                     "docs/marmot-architecture/review/orphan.md": "# Orphan\n",
+                    "docs/marmot-architecture/further-context/x.md": "# Linked only from a section map\n",
                 }
             )
         )
-        [violation] = g9_docs_core.check(root)
-        self.assertIn("review/orphan.md", violation)
+        self.assertEqual(sorted(v.split(":")[0] for v in g9_docs_core.check(root)),
+                         ["docs/marmot-architecture/further-context/x.md",
+                          "docs/marmot-architecture/review/orphan.md"])
 
     def release_tree(self, **overrides: str) -> Path:
         files = self.base(

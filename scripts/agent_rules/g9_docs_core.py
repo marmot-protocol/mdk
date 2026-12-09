@@ -6,7 +6,7 @@ Rules:
   placeholder.
 - g9-plan-doc: plans live in GitHub issues; no new `docs/**/*-plan.md` beyond the pages that predate that rule.
 - g9-index-coverage: `index.md` is the complete catalogue of docs/marmot-architecture/: every page is linked from it,
-  or from a section's own README.md that it links.
+  or from a section's own README.md that it links, or from a page of that section the README links.
 - g9-release-pairing: from 0.10.2 on, each docs/release/<v>.md has docs/integration/<v>.md, the two link each
   other, and docs/integration/README.md lists the guide.
 - g9-transport-boundary: `cgka-traits` and `storage-sqlite` depend on no Nostr crate, and
@@ -133,7 +133,12 @@ def _index_coverage(root: Path) -> list[str]:
         return []
     linked = _links(index)
     for section in [page for page in linked if page.name == "README.md" and page.is_file()]:
-        linked |= _links(section)
+        listed = _links(section)
+        # A section README may hand part of its list to a page of its own ("00-system-map.md plus the map-*.md
+        # pages it links").
+        for page in [p for p in listed if p.parent == section.parent and p.suffix == ".md" and p.is_file()]:
+            listed |= {p for p in _links(page) if p.parent == section.parent}
+        linked |= listed
     return [
         f"{rel}:1: not linked from {ARCH_DIR}/index.md [g9-index-coverage]"
         for rel in repo_files(root, f":(glob){ARCH_DIR}/**/*.md")
