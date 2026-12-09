@@ -50,15 +50,27 @@ const EARLIEST_RETENTION_EXPIRY_AFTER_SQL: &str = "SELECT MIN(retention_expires_
        AND retention_expires_at > ?1";
 
 /// The expiring-group discovery behind
-/// [`SqliteAppStorage::groups_with_expiring_app_events`], named so a test can pin
-/// its query plan to `idx_app_events_retention_expiry`. It has neither
-/// `DISTINCT` nor `ORDER BY`: either one makes SQLite walk the group-leading
-/// index across every expiring row instead, so the caller deduplicates and
-/// sorts the groups.
-const GROUPS_WITH_EXPIRING_APP_EVENTS_SQL: &str = "SELECT group_id_hex
-     FROM app_events
-     WHERE retention_expires_at IS NOT NULL
-       AND retention_expires_at <= ?1";
+/// [`SqliteAppStorage::groups_with_expiring_app_events`]. It steps through the
+/// groups holding any pinned expiry, one `MIN` seek of
+/// `idx_app_events_group_retention_expiry` each, and keeps a group when one more
+/// seek finds a row expired by `?1`. Its work grows with the number of such
+/// groups, not with their rows, so a group whose unread backlog the sweep keeps
+/// deferring costs the same as any other. Groups come out in ascending order.
+const GROUPS_WITH_EXPIRING_APP_EVENTS_SQL: &str = "WITH RECURSIVE expiring(group_id_hex) AS (
+         SELECT MIN(group_id_hex) FROM app_events WHERE retention_expires_at IS NOT NULL
+         UNION ALL
+         SELECT (SELECT MIN(next.group_id_hex) FROM app_events AS next
+                 WHERE next.retention_expires_at IS NOT NULL
+                   AND next.group_id_hex > expiring.group_id_hex)
+         FROM expiring
+         WHERE expiring.group_id_hex IS NOT NULL
+     )
+     SELECT group_id_hex FROM expiring
+     WHERE group_id_hex IS NOT NULL
+       AND EXISTS (SELECT 1 FROM app_events AS expired
+                   WHERE expired.group_id_hex = expiring.group_id_hex
+                     AND expired.retention_expires_at IS NOT NULL
+                     AND expired.retention_expires_at <= ?1)";
 pub use window::{ChatListWindowQuery, ChatListWindowRead};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -638,25 +650,21 @@ impl SqliteAppStorage {
 
     /// Distinct groups in `app_events` holding at least one row whose pinned
     /// source-epoch retention expiry has reached `now_seconds`, sorted by
-    /// group id. Seeks the expiry-leading partial index
-    /// `idx_app_events_retention_expiry` (migration 0249, keyed by
-    /// `(retention_expires_at, group_id_hex)`) over expired rows only, then
-    /// deduplicates and sorts here, so its cost does not grow with rows that
-    /// expire later. Groups whose current policy is `0` or that are absent
-    /// from `chat_list_rows` are still discovered.
+    /// group id. Seeks the partial index `idx_app_events_group_retention_expiry`
+    /// (only rows with `retention_expires_at IS NOT NULL`, keyed by
+    /// `(group_id_hex, retention_expires_at)`) a few times per group, so its
+    /// cost grows with the number of groups holding an expiry, not with their
+    /// rows. Groups whose current policy is `0` or that are absent from
+    /// `chat_list_rows` are still discovered.
     pub fn groups_with_expiring_app_events(&self, now_seconds: u64) -> StorageResult<Vec<String>> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare_cached(GROUPS_WITH_EXPIRING_APP_EVENTS_SQL)
             .storage()?;
-        let mut groups = stmt
-            .query_map([u64_to_i64(now_seconds)?], |row| row.get(0))
+        stmt.query_map([u64_to_i64(now_seconds)?], |row| row.get(0))
             .storage()?
             .collect::<Result<Vec<String>, _>>()
-            .storage()?;
-        groups.sort();
-        groups.dedup();
-        Ok(groups)
+            .storage()
     }
 
     /// The earliest pinned source-epoch retention expiry in `app_events`
@@ -2400,8 +2408,9 @@ fn retention_expiry_scan_tx(
         // No read cursor yet: stay conservative, as the replaced page scan
         // did, and treat every expired received row as unread rather than
         // guessing what the account has seen. An imported row is never
-        // unread, nor is an agent's own words in its subagent thread, so
-        // both expire on time.
+        // unread, nor is an agent's own words in its subagent thread, nor a
+        // blocked sender's row, which the projection never counts either, so
+        // all three expire on time (mdk#3986).
         _ => timeline_exists_tx(
             tx,
             &format!(
@@ -2409,6 +2418,7 @@ fn retention_expiry_scan_tx(
                       WHERE group_id_hex = ?1
                         AND direction = 'received'
                         AND retention_expires_at <= ?2
+                        AND sender NOT IN (SELECT public_key FROM user_blocks)
                         AND {NOT_AGENT_THREAD_WORDS_SQL}
                         AND NOT EXISTS (SELECT 1 FROM app_event_imports AS imported
                             WHERE imported.group_id_hex = app_events.group_id_hex

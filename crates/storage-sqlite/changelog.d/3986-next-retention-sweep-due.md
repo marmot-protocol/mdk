@@ -8,4 +8,8 @@
 
 ### Changed
 
-- `SqliteAppStorage::groups_with_expiring_app_events` reads only expired rows from the new index and deduplicates and sorts the groups itself, rather than walking the group-leading index across every expiring row. A retention sweep, or a next-sweep read while an unread row keeps a group deferred, no longer costs the account's whole expiring history (`#3986`).
+- `SqliteAppStorage::groups_with_expiring_app_events` steps through the groups holding an expiry with a few index seeks each, rather than walking every expiring row. A retention sweep, or a next-sweep read while an unread backlog keeps a group deferred, costs the number of such groups, not their rows (`#3986`).
+
+### Fixed
+
+- In a chat with no read marker, the retention scan no longer counts a blocked sender's expired row as unread. The projection never counted it, so blocking the sender now lets the sweep prune it instead of deferring it until the chat is read (`#3986`).

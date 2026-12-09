@@ -5589,12 +5589,11 @@ fn earliest_retention_expiry_after_finds_the_next_pinned_expiry_in_any_group() {
     assert_eq!(app.earliest_retention_expiry_after(400).unwrap(), None);
 }
 
-/// Expiring-group discovery seeks the expiry-leading index over expired rows
-/// only, rather than walking the group-leading index across every expiring
-/// row, so a group whose unread row keeps it deferred does not make each call
-/// cost its whole retained history (mdk#3986).
+/// Expiring-group discovery seeks the group-leading index group by group and
+/// never scans `app_events`, so a group whose unread backlog keeps it deferred
+/// does not make each call cost that backlog (mdk#3986).
 #[test]
-fn groups_with_expiring_app_events_seeks_the_expiry_leading_index() {
+fn groups_with_expiring_app_events_seeks_group_by_group() {
     let store = setup_store();
     let plan = store
         .lock()
@@ -5609,9 +5608,47 @@ fn groups_with_expiring_app_events_seeks_the_expiry_leading_index() {
         .unwrap()
         .join("\n");
     assert!(
-        plan.contains("SEARCH app_events USING COVERING INDEX idx_app_events_retention_expiry"),
-        "expiring-group discovery must seek the expiry-leading index: {plan}"
+        plan.contains("USING COVERING INDEX idx_app_events_group_retention_expiry"),
+        "expiring-group discovery must seek the group-leading index: {plan}"
     );
+    assert!(
+        !plan.contains("SCAN app_events")
+            && !plan.contains("SCAN next")
+            && !plan.contains("SCAN expired"),
+        "expiring-group discovery must never scan app_events: {plan}"
+    );
+}
+
+/// In a chat with no read marker, an expired row from a blocked sender is not
+/// unread, as the projection never counts it, so blocking the sender lets the
+/// sweep prune it; before, it stayed deferred until the chat was read
+/// (mdk#3986).
+#[test]
+fn retention_scan_without_a_read_marker_lets_a_blocked_senders_rows_expire() {
+    let store = setup_store();
+    let app = store.app_storage();
+    record_expiring(
+        &app,
+        &chat("blocked", REMOTE, 100, "from a sender blocked later"),
+    )
+    .unwrap();
+    let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(
+        scan.expired_unread,
+        "with no read marker, an expired received row is unread"
+    );
+
+    store
+        .lock()
+        .unwrap()
+        .execute("INSERT INTO user_blocks VALUES (?1, 0, 0)", [REMOTE])
+        .unwrap();
+    let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(
+        !scan.expired_unread,
+        "a blocked sender's row is never unread"
+    );
+    assert!(scan.expired_rows);
 }
 
 /// The next-expiry read is one seek of the expiry-leading partial index, not a

@@ -1024,3 +1024,44 @@ fn recovery_hot_path_queries_stay_bounded_and_read_only() {
         }
     }
 }
+
+/// Expiring-group discovery costs the number of groups holding an expiry, not
+/// their rows: a group whose unread backlog the sweep keeps deferring, with
+/// 64 times more expired rows, takes the same bounded work, and the read still
+/// finds every group with an expired row (mdk#3986).
+#[test]
+fn expiring_group_discovery_query_work() {
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    for count in [256, 16_384] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
+                 INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                     direction, sender, plaintext, kind, tags_json, recorded_at, received_at,
+                     retention_seconds, retention_expires_at)
+                 SELECT 'bb', printf('%064x', x), printf('%064x', x),
+                     'received', 'sender', 'text', 9, '[]', x, x, 1, x + 1 FROM n
+                 UNION ALL SELECT 'aa', printf('a%063x', 1), printf('a%063x', 1),
+                     'received', 'sender', 'text', 9, '[]', 1, 1, 1, 2
+                 UNION ALL SELECT 'cc', printf('c%063x', 1), printf('c%063x', 1),
+                     'received', 'sender', 'text', 9, '[]', 1, 1, 1000000, 1000001",
+                [count],
+            )
+            .unwrap();
+        let groups = measured(
+            &store,
+            &format!("expiring groups rows={count}"),
+            400,
+            || {
+                store
+                    .app_storage()
+                    .groups_with_expiring_app_events(1_000_000)
+                    .unwrap()
+            },
+        );
+        assert_eq!(groups, ["aa", "bb"]);
+    }
+}
