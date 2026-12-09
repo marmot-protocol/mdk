@@ -1,7 +1,7 @@
 ---
 title: "Chat screen contracts: C1 working draft"
 created: 2026-09-07
-updated: 2026-09-15
+updated: 2026-12-09
 tags: [marmot, architecture, projections, chat]
 ---
 
@@ -136,7 +136,7 @@ and keeps accepted fanouts recoverable when finalization fails. Reuse these boun
 transaction observation applies to its pinned commit, not these newer paths. This was a focused diff read, not a complete
 review of the merged PR or newly executed runtime tests:
 
-- [Stored list query, rows, attention and direct reuse](../../../crates/storage-sqlite/src/chat_list.rs).
+- [Stored list query, rows, attention and direct reuse](../../../crates/storage-sqlite/src/app/chat_list.rs).
 - [Archive mutation preserving worker state](../../../crates/marmot-app/src/client/mod.rs) and
   [confirmation transitions](../../../crates/marmot-app/src/groups.rs).
 - [Runtime archive/attention operations](../../../crates/marmot-app/src/runtime/mod.rs).

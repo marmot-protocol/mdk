@@ -1,14 +1,14 @@
 ---
 title: "Avatar cache storage foundation"
 created: 2026-09-16
-updated: 2026-09-16
+updated: 2026-12-09
 status: implementation
 ---
 
 # Avatar cache storage foundation
 
 C7-A/B of [#1554](https://github.com/marmot-protocol/mdk/issues/1554) adds protected local bytes to the existing
-account SQLCipher store. [The Rust API](../../../crates/storage-sqlite/src/avatar_cache.rs) documents source
+account SQLCipher store. [The Rust API](../../../crates/storage-sqlite/src/app/avatar_cache.rs) documents source
 references, publication preconditions, status and removal. C7-B connects selected sources to validated downloads,
 durable retry intent and background maintenance; C7-C still owns screen/native integration. Keep existing client caches until
 that replacement is integrated and verified.
