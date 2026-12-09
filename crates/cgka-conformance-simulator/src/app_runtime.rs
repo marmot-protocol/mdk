@@ -3114,6 +3114,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::MediaDownloadFailed(_)
         | AppError::AuditLogUpload(_)
         | AppError::ExternalSignerUnavailable(_)
+        | AppError::ExternalSignerUnanswered(_)
         | AppError::StickerRelay(_)
         | AppError::EmojiSetNetwork(_)
         | AppError::BlockingTask(_) => SubjectFailureCategory::Resource,

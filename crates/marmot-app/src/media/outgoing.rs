@@ -594,9 +594,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                     uploaded = Some(url);
                     break;
                 }
-                Err(AppError::ExternalSignerRejected) => {
-                    return Err(AppError::ExternalSignerRejected);
-                }
+                Err(error) if error.stops_server_fallback() => return Err(error),
                 Err(error) => {
                     control.check()?;
                     timed_out |= matches!(error, AppError::MediaUploadTimedOut);
@@ -1132,4 +1130,4 @@ pub(crate) fn promote_uploads(
 
 #[cfg(test)]
 #[path = "outgoing/tests.rs"]
-mod tests;
+pub(crate) mod tests;

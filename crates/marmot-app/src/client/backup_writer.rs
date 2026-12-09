@@ -419,7 +419,12 @@ impl BackupPass {
 
     /// Delete each condemned blob whose delete is due, unless `listed` names
     /// its backup: then it is the pointer's again, and forgotten. A failed
-    /// delete waits longer each time and is given up after a week.
+    /// delete waits longer each time and is given up after a week. Once the
+    /// signer refused or did not answer a delete, the rest of the due deletes
+    /// back off like failed ones without asking it again, and are kept for a
+    /// later try even past their week, since they were not tried. Cleanup
+    /// never stops the pass: a signer that declines deletes may still sign
+    /// backups.
     async fn delete_condemned(&self, listed: &[PointerEntry]) {
         let (key, started_at) = (self.key.clone(), self.started_at);
         let Ok(due) = self
@@ -437,21 +442,33 @@ impl BackupPass {
             .map(|entry| entry.id.as_str())
             .collect::<BTreeSet<_>>();
         let mut failed = 0_usize;
+        let mut signer_stopped = false;
         for blob in due {
-            let deleted = if listed.contains(hex::encode(blob.backup_id).as_str()) {
+            let listed_again = listed.contains(hex::encode(blob.backup_id).as_str());
+            let tried = !listed_again && !signer_stopped;
+            let deleted = if listed_again {
                 true
+            } else if signer_stopped {
+                false
             } else {
-                delete_blossom_blob(
+                match delete_blossom_blob(
                     &blob.server,
                     &blob.sha256,
                     self.signer.as_ref(),
                     &self.transport,
                 )
                 .await
-                .is_ok()
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        signer_stopped = error.stops_server_fallback();
+                        false
+                    }
+                }
             };
             let now = unix_now_seconds();
-            let forget = deleted || now >= blob.condemned_at.saturating_add(DELETE_FOR_SECS);
+            let forget =
+                deleted || (tried && now >= blob.condemned_at.saturating_add(DELETE_FOR_SECS));
             if !forget {
                 failed += 1;
             }
@@ -597,9 +614,7 @@ impl BackupPass {
             .await
             {
                 Ok(_) => return Ok(server.clone()),
-                Err(AppError::ExternalSignerRejected) => {
-                    return Err(AppError::ExternalSignerRejected);
-                }
+                Err(error) if error.stops_server_fallback() => return Err(error),
                 Err(error) => last = error,
             }
         }
@@ -1207,6 +1222,21 @@ impl AppClient {
         let Ok(Some(pass)) = self.prepare_backup_pass() else {
             return None;
         };
+        let outcome = pass.run().await;
+        self.finish_backup_pass(outcome).await
+    }
+
+    /// [`Self::drive_backup_pass`] with the pass's Blossom and pointer requests
+    /// signed by what `signer` makes of the account's signer. Test support only.
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) async fn drive_backup_pass_signed_by(
+        &mut self,
+        signer: impl FnOnce(Arc<dyn MarmotNostrSigner>) -> Arc<dyn MarmotNostrSigner>,
+    ) -> Option<&'static str> {
+        let Ok(Some(mut pass)) = self.prepare_backup_pass() else {
+            return None;
+        };
+        pass.signer = signer(pass.signer.clone());
         let outcome = pass.run().await;
         self.finish_backup_pass(outcome).await
     }

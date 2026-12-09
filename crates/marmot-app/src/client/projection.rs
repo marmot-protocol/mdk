@@ -1875,6 +1875,7 @@ fn read_marker_error_code(error: &AppError) -> &'static str {
         AppError::UnexpectedPrivateKey => "read_marker_failed:unexpected_private_key",
         AppError::IdentityKeyMismatch => "read_marker_failed:identity_key_mismatch",
         AppError::ExternalSignerUnavailable(_) => "read_marker_failed:external_signer_unavailable",
+        AppError::ExternalSignerUnanswered(_) => "read_marker_failed:external_signer_unanswered",
         AppError::ExternalSignerMismatch => "read_marker_failed:external_signer_mismatch",
         AppError::ExternalSignerRejected => "read_marker_failed:external_signer_rejected",
         AppError::InvalidKeyPackageEvent(_) => "read_marker_failed:invalid_key_package_event",

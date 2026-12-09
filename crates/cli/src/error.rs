@@ -902,6 +902,14 @@ fn app_error_json(err: &AppError) -> Value {
                 "action": "edit only an available chat message this account sent; nothing was published",
             },
         }),
+        AppError::ExternalSignerUnanswered(account_id) => json!({
+            "code": "external_signer_unanswered",
+            "message": err.to_string(),
+            "account_id": account_id,
+            "repair": {
+                "action": "the registered signer did not answer; check that it is running and can approve requests, then retry the command",
+            },
+        }),
         AppError::ExternalSignerUnavailable(account_id) => json!({
             "code": "external_signer_unavailable",
             "message": err.to_string(),
@@ -1303,6 +1311,12 @@ mod tests {
                 "aa".repeat(32)
             )))["code"],
             "external_signer_unavailable"
+        );
+        assert_eq!(
+            wn_error_json(&WnError::App(AppError::ExternalSignerUnanswered(
+                "aa".repeat(32)
+            )))["code"],
+            "external_signer_unanswered"
         );
     }
 
