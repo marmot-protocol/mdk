@@ -2416,6 +2416,10 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 Free a value of this type returned by this library. NULL is a no-op.
 
+### `marmot_retention_sweep_due_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
+
 ### `marmot_relay_health_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
