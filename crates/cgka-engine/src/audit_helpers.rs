@@ -711,6 +711,7 @@ pub(crate) fn engine_error_detail(err: &EngineError) -> Option<String> {
         | EngineError::WelcomeRatchetTreeUnavailable
         | EngineError::MissingWelcomeKeyPackage
         | EngineError::WelcomeNotAddressedToThisDevice
+        | EngineError::WelcomeAuthorBlocked
         | EngineError::WelcomeAlreadyProcessed
         | EngineError::SiblingWelcomeHeld { .. }
         | EngineError::SiblingWelcomePredatesForget
@@ -730,10 +731,13 @@ pub(crate) fn peeler_error_kind(err: &PeelerError) -> &'static str {
         PeelerError::Malformed(_) => "malformed",
         PeelerError::InvalidSignature => "invalid_signature",
         PeelerError::WrongRecipient => "wrong_recipient",
+        PeelerError::NotAddressedToThisDevice => "not_addressed_to_this_device",
+        PeelerError::LegacyWelcomeRejected => "legacy_welcome_rejected",
         PeelerError::DecryptFailed => "decrypt_failed",
         PeelerError::StaleEpoch { .. } => "stale_epoch",
         PeelerError::MissingContext { .. } => "missing_context",
         PeelerError::WrapFailed(_) => "wrap_failed",
+        PeelerError::Storage(_) => "storage",
         PeelerError::Backend(_) => "backend",
     }
 }

@@ -394,6 +394,7 @@ fn fuzz_inbox_sealer(cursor: &mut BoundedCursor<'_>) {
             key_package_ref: None,
             relays,
             ratchet_tree_reference: None,
+            pq_wrap: None,
         }),
     };
 
@@ -415,6 +416,7 @@ fn fuzz_inbox_sealer(cursor: &mut BoundedCursor<'_>) {
                             key_package_event_id: Some(MessageId::new(kp_id.to_vec())),
                             ratchet_tree_reference: None,
                             key_package_ref: None,
+                            pq_welcome: None,
                         }
                     );
                     assert!(prov.is_some());

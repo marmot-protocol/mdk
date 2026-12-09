@@ -41,6 +41,7 @@ pub use cgka_engine::feature_registry::FeatureRegistry;
 pub use cgka_engine::group_authority::{CanonicalGroupMembership, GroupAuthoritySnapshot};
 pub use cgka_engine::key_package::{
     KeyPackageRequirements, durably_owned_key_packages, key_package_metadata,
+    private_key_package_metadata,
 };
 pub use cgka_engine::private_key_packages::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
@@ -200,6 +201,7 @@ pub struct SessionConfig {
     recorder: Option<Box<dyn ForensicRecorder>>,
     maintenance_sources: Option<(Arc<dyn WallClock>, Arc<dyn EntropySource>)>,
     defer_group_hydration: bool,
+    welcome_author_block_checker: Option<Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>>,
 }
 
 /// Where [`AccountDeviceSession::open`] gets its database connection.
@@ -281,6 +283,7 @@ impl SessionConfig {
             recorder: None,
             maintenance_sources: None,
             defer_group_hydration: false,
+            welcome_author_block_checker: None,
         }
     }
 
@@ -384,6 +387,14 @@ impl SessionConfig {
         entropy: Arc<dyn EntropySource>,
     ) -> Self {
         self.maintenance_sources = Some((wall_clock, entropy));
+        self
+    }
+
+    pub fn welcome_author_block_checker(
+        mut self,
+        checker: Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>,
+    ) -> Self {
+        self.welcome_author_block_checker = Some(checker);
         self
     }
 }
@@ -644,6 +655,9 @@ impl AccountDeviceSession {
             .protocol_profile(config.protocol_profile);
         if !config.supported_ciphersuites.is_empty() {
             builder = builder.supported_ciphersuite_ids(config.supported_ciphersuites);
+        }
+        if let Some(checker) = config.welcome_author_block_checker {
+            builder = builder.welcome_author_block_checker(checker);
         }
         #[cfg(debug_assertions)]
         let builder = if config.allow_legacy_compatibility_profile {
@@ -3935,6 +3949,16 @@ impl AccountDeviceSession {
             .key_package_supports_ratchet_tree_reference(kp)?)
     }
 
+    /// See `Engine::private_key_package_supports_ratchet_tree_reference`.
+    pub fn private_key_package_supports_ratchet_tree_reference(
+        &self,
+        kp: &KeyPackage,
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .private_key_package_supports_ratchet_tree_reference(kp)?)
+    }
+
     pub fn measure_inline_invite_welcomes(
         &self,
         group_id: &GroupId,
@@ -4306,6 +4330,7 @@ impl AccountDeviceSession {
                         key_package_ref: None,
                         relays: Vec::new(),
                         ratchet_tree_reference: None,
+                        pq_wrap: None,
                     })
                     .ratchet_tree_reference = Some(reference);
                 release_entry = Some((pending.blob_sha256, now_secs, available_until));

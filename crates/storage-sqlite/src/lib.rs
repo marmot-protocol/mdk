@@ -140,8 +140,10 @@ pub use app::message_drafts::{
 pub use app::pending_welcome_delivery::PendingWelcomeDeliveryRecord;
 pub use app::private_key_packages::{PrivateKeyPackageNeed, ReceivedPrivateKeyPackage};
 pub use app::ratchet_tree_welcomes::{
+    DEFAULT_MAX_HELD_IDENTITY_FREE_PER_ACCOUNT, DEFAULT_MAX_HELD_IDENTITY_FREE_PER_KEY_PACKAGE,
     ExpiredRatchetTreeInvite, HeldRatchetTreeUpsertOutcome, HeldRatchetTreeWelcome,
-    HeldRatchetTreeWelcomeKind,
+    HeldRatchetTreeWelcomeKind, IDENTITY_FREE_HELD_SENDER_PREFIX, identity_free_held_partition_key,
+    is_identity_free_held_partition,
 };
 pub use app::recovery_copies::{
     CopyFloorReason, RecoveryCopy, RecoveryRejoin, RecoveryRejoinNotice,

@@ -6131,8 +6131,11 @@ impl AppClient {
 
     /// The kind-1210 row for `welcomer` adding this account at the epoch the
     /// joined copy starts at, the epoch the adder's row names, shown at the
-    /// Welcome's creation time when the engine kept it. None when the engine
-    /// holds no record of that epoch.
+    /// Welcome's authenticated creation time when known (or the local observation
+    /// time for `kind 442` PQ Welcomes, whose outer rumor timestamp is
+    /// randomized and whose `local_copy_welcome_created_at` holds only a lower
+    /// bound from KeyPackage wrap-key creation). None when the engine holds no
+    /// record of that epoch.
     fn record_readded_system_row(
         &self,
         storage: &storage_sqlite::SqliteAccountStorage,
@@ -6148,7 +6151,7 @@ impl AppClient {
         let epoch = group.local_copy_install_epoch;
         let received_at = unix_now_seconds();
         let recorded_at = group
-            .local_copy_welcome_created_at
+            .exact_welcome_created_at()
             .map_or(received_at, |created_at| created_at.0);
         let Ok(projection) = super::projection::build_group_system_projection(
             group_id,

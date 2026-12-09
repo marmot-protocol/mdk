@@ -49,6 +49,10 @@ pub struct DeferredReInitWelcome {
     pub key_package_ref: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratchet_tree: Option<Vec<u8>>,
+    /// Cryptographic provenance when a `kind 442` (`MarmotPqWelcomeV1`) outer
+    /// envelope was deferred across a `ReInit` settlement boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_welcome: Option<crate::ingest::PqWelcomeProvenance>,
 }
 
 /// Authenticated replacement identity plus a revision of the local branch the

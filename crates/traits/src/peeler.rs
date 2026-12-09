@@ -15,10 +15,91 @@ use crate::error::PeelerError;
 use crate::group_context::GroupContextSnapshot;
 use crate::group_recovery::GroupRecoveryMessage;
 use crate::ingest::PeeledMessage;
-use crate::transport::{EncryptedPayload, TransportMessage};
+use crate::storage::StorageResult;
+use crate::transport::{EncryptedPayload, Timestamp, TransportMessage};
 use crate::types::MemberId;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::fmt;
+use zeroize::Zeroizing;
+
+/// `MarmotPqWelcomeV1` `delivery_kind` for published `kind 30443` KeyPackages.
+pub const PQ_WELCOME_DELIVERY_KIND_PUBLISHED: u8 = 1;
+/// `MarmotPqWelcomeV1` `delivery_kind` for unpublished `kind 463` `ReInit` offers.
+pub const PQ_WELCOME_DELIVERY_KIND_REINIT: u8 = 2;
+
+/// `0x8014` HPKE wrap target metadata carried by an outbound Welcome whose
+/// target KeyPackage carries `marmot.transport.nostr.welcome-wrap-key.v1`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PqWelcomeWrapTarget {
+    pub kem_id: u16,
+    pub wrap_pk: Vec<u8>,
+    pub key_package_ref: Vec<u8>,
+    pub delivery_kind: u8,
+}
+
+/// Strictly local `0x8014` HPKE private wrap key bound to one local KeyPackage,
+/// retained alongside `KeyPackage.init_key` for `kind 442` trial decapsulation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalWelcomeWrapKey {
+    pub key_package_ref: Vec<u8>,
+    pub kem_id: u16,
+    pub wrap_pk: Vec<u8>,
+    pub wrap_sk: Zeroizing<Vec<u8>>,
+    pub created_at: Timestamp,
+    pub not_after: Option<Timestamp>,
+    pub delivery_kind: u8,
+}
+
+impl fmt::Debug for LocalWelcomeWrapKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalWelcomeWrapKey")
+            .field("key_package_ref_len", &self.key_package_ref.len())
+            .field("kem_id", &self.kem_id)
+            .field("wrap_pk_len", &self.wrap_pk.len())
+            .field("wrap_sk", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("not_after", &self.not_after)
+            .field("delivery_kind", &self.delivery_kind)
+            .finish()
+    }
+}
+
+/// Read-only source of locally retained `0x8014` HPKE wrap keys for `kind 442`
+/// trial decapsulation in the inbox sealer.
+pub trait WelcomeWrapKeySource: Send + Sync {
+    fn local_welcome_wrap_keys(&self) -> Result<Vec<LocalWelcomeWrapKey>, PeelerError>;
+}
+
+/// Receiver policy for Welcome rumor kinds during the post-quantum transition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WelcomeReceivePolicy {
+    /// Default: accept both `kind 442` (`MarmotPqWelcomeV1`) and legacy `kind 444`.
+    #[default]
+    Transitional,
+    /// Opt-in strict policy: accept `kind 442` Welcomes and reject legacy `kind 444`
+    /// Welcome deliveries while leaving device pairing (`452..456`), recovery (`1159`),
+    /// and local KeyPackages untouched.
+    StrictPqOnly,
+}
+
+/// Host blocklist check consulted post-MLS when joining an identity-free
+/// (`kind 442`) Welcome whose authenticated `GroupInfo.signer` is only revealed
+/// inside the encrypted MLS layer.
+pub trait WelcomeAuthorBlockChecker: Send + Sync {
+    fn is_welcome_author_blocked(&self, author: &MemberId) -> StorageResult<bool>;
+
+    /// Persist app-layer dismissal when a post-MLS blocked Welcome is refused.
+    fn record_blocked_welcome_dismissed(
+        &self,
+        _welcome_message_id: &crate::types::MessageId,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
+}
 
 /// One transport envelope after context-independent validation and decoding.
 /// Keep this value within one ingest operation and reuse it for every candidate

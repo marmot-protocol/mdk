@@ -23,7 +23,7 @@ use marmot_session::{
 };
 use nostr::prelude::FinalizeEvent;
 use sha2::{Digest, Sha256};
-use storage_sqlite::SqlCipherKey;
+use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 use tempfile::TempDir;
 use transport_nostr_adapter::{
     NostrPublishOutcome, NostrRelayClient, NostrRelayEvent, NostrTransportAdapter,
@@ -171,16 +171,24 @@ impl NostrStackHarness {
         let keys = deterministic_nostr_keys(label.as_bytes());
         let account_id = member_id(&keys);
         let inbox_endpoint = TransportEndpoint(format!("wss://{label}-inbox.example"));
+        let storage = SqliteAccountStorage::open_encrypted(
+            self._dir.path().join(format!("{label}.sqlite")),
+            &SqlCipherKey::new(self.database_key_material).unwrap(),
+        )
+        .unwrap();
         let session = AccountDeviceSession::open(
-            SessionConfig::new(
-                self._dir.path().join(format!("{label}.sqlite")),
-                SqlCipherKey::new(self.database_key_material).unwrap(),
+            SessionConfig::with_storage(
+                storage.clone(),
+                std::time::Duration::ZERO,
                 keys.public_key().to_bytes().to_vec(),
                 Box::new(NostrMlsPeeler::default()),
-                Arc::new(NostrInboxSealer::new(
-                    Arc::new(keys.clone()),
-                    Arc::new(marmot_session::SystemWallClock),
-                )),
+                Arc::new(
+                    NostrInboxSealer::new(
+                        Arc::new(keys.clone()),
+                        Arc::new(marmot_session::SystemWallClock),
+                    )
+                    .with_welcome_wrap_key_source(Arc::new(storage)),
+                ),
             )
             .legacy_compatibility_profile()
             .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {

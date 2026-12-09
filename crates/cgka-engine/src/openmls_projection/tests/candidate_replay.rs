@@ -3169,3 +3169,226 @@ fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
         );
     }
 }
+
+#[test]
+fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_commit() {
+    use openmls::component::ComponentData;
+    use openmls::framing::SafeAadItem;
+    use openmls::messages::proposals::AppDataUpdateOperation;
+    use openmls::prelude::LeafNodeParameters;
+    use std::collections::BTreeSet;
+
+    let (mut alice, alice_storage) = build_client(b"safe-aad-replay-alice");
+    let (mut bob, bob_storage) = build_client(b"safe-aad-replay-bob");
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
+
+    let alice_crypto = new_crypto();
+    let alice_provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+        &alice_crypto,
+        alice_storage.mls_storage(),
+    );
+    let alice_binding = alice_storage
+        .account_device_signer(&alice.self_id())
+        .unwrap()
+        .unwrap();
+    let alice_signer = SignatureKeyPair::read(
+        alice_storage.mls_storage(),
+        &alice_binding.mls_signature_public_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .unwrap();
+    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
+    let mut alice_mls = MlsGroup::load(alice_provider.storage(), &mls_gid)
+        .unwrap()
+        .unwrap();
+
+    // Advance both parties one epoch with SAFE_AAD_COMPONENT_ID active in GroupContext
+    // so OpenMLS attaches parsed Safe AAD items to processed messages.
+    let (_prop, _) = alice_mls
+        .propose_app_data_update(
+            &alice_provider,
+            &alice_signer,
+            cgka_traits::app_components::SAFE_AAD_COMPONENT_ID,
+            AppDataUpdateOperation::Update(
+                cgka_traits::app_components::encode_components_list(&BTreeSet::new()).into(),
+            ),
+        )
+        .unwrap();
+    let mut builder = alice_mls
+        .commit_builder()
+        .consume_proposal_store(true)
+        .load_psks(
+            <EngineOpenMlsProvider<'_, SqliteAccountStorage> as openmls_traits::OpenMlsProvider>::storage(
+                &alice_provider,
+            ),
+        )
+        .unwrap();
+    let mut updater = builder.app_data_dictionary_updater();
+    updater.set(ComponentData::from_parts(
+        cgka_traits::app_components::SAFE_AAD_COMPONENT_ID,
+        cgka_traits::app_components::encode_components_list(&BTreeSet::new()).into(),
+    ));
+    let app_data_changes = updater.changes();
+    builder.with_app_data_dictionary_updates(app_data_changes);
+    let (enable_commit, _, _) = builder
+        .build(
+            <EngineOpenMlsProvider<'_, SqliteAccountStorage> as openmls_traits::OpenMlsProvider>::crypto(
+                &alice_provider,
+            ),
+            &alice_signer,
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&alice_provider)
+        .unwrap()
+        .into_messages();
+    alice_mls.merge_pending_commit(&alice_provider).unwrap();
+    assert!(alice_mls.extensions().iter().any(|ext| matches!(
+        ext,
+        openmls::extensions::Extension::AppDataDictionary(dict)
+            if dict.dictionary().get(&cgka_traits::app_components::SAFE_AAD_COMPONENT_ID).is_some()
+    )));
+
+    let bob_crypto = new_crypto();
+    let bob_provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&bob_crypto, bob_storage.mls_storage());
+    let mut bob_mls = MlsGroup::load(bob_provider.storage(), &mls_gid)
+        .unwrap()
+        .unwrap();
+    let commit_in =
+        MlsMessageIn::tls_deserialize_exact(enable_commit.tls_serialize_detached().unwrap())
+            .unwrap()
+            .try_into_protocol_message()
+            .unwrap();
+    let processed = bob_mls.process_message(&bob_provider, commit_in).unwrap();
+    let resolved = match processed.content() {
+        ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) => {
+            let updates: Vec<_> = unresolved.app_data_update_proposals().cloned().collect();
+            let mut updater = bob_mls.app_data_dictionary_updater();
+            for proposal in updates {
+                match proposal.operation() {
+                    openmls::messages::proposals::AppDataUpdateOperation::Update(data) => {
+                        updater.set(openmls::component::ComponentData::from_parts(
+                            proposal.component_id(),
+                            data.clone(),
+                        ));
+                    }
+                    openmls::messages::proposals::AppDataUpdateOperation::Remove => {
+                        updater.remove(&proposal.component_id());
+                    }
+                }
+            }
+            bob_mls
+                .resolve_app_data_commit(&bob_provider, processed, updater.changes())
+                .unwrap()
+        }
+        _ => processed,
+    };
+    let ProcessedMessageContent::StagedCommitMessage(staged) = resolved.into_content() else {
+        panic!("expected staged commit enabling Safe AAD");
+    };
+    bob_mls.merge_staged_commit(&bob_provider, *staged).unwrap();
+    let base_epoch = bob_mls.epoch().as_u64();
+    drop(bob_mls);
+
+    // 1. Author a proposal carrying forbidden NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID in Safe AAD.
+    alice_mls
+        .set_safe_aad(vec![SafeAadItem::new(
+            cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            vec![0x01],
+        )])
+        .unwrap();
+    let (forbidden_prop, _) = alice_mls
+        .propose_self_update(
+            &alice_provider,
+            &alice_signer,
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    alice_mls
+        .clear_pending_proposals(alice_provider.storage())
+        .unwrap();
+    let forbidden_bytes = forbidden_prop.tls_serialize_detached().unwrap();
+    let forbidden_msg = transport_message(
+        &forbidden_bytes,
+        TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+    );
+    let forbidden_hex = hex::encode(forbidden_msg.id.as_slice());
+
+    // 2. Author an honest same-epoch commit that does not reference the forbidden proposal.
+    let honest_commit = alice_mls
+        .self_update(
+            &alice_provider,
+            &alice_signer,
+            LeafNodeParameters::default(),
+        )
+        .unwrap()
+        .into_messages()
+        .0;
+    let honest_bytes = honest_commit.tls_serialize_detached().unwrap();
+    let honest_msg = transport_message(
+        &honest_bytes,
+        TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+    );
+    let honest_digest = super::project_mls_message(&honest_msg.payload)
+        .unwrap()
+        .message_digest;
+
+    // Candidate probe drops the forbidden-AAD proposal individually while still materializing the commit.
+    let mut budget = super::ReplayBudget::for_pass(1, V1_MAX_REWIND_COMMITS);
+    let mut rejected_proposals = Vec::new();
+    let probe = super::probe_candidate_path(
+        &bob_storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        &group_id,
+        vec![honest_msg.clone()],
+        &[honest_digest],
+        &super::PendingReplayMessages::new(std::slice::from_ref(&forbidden_msg)).unwrap(),
+        &super::PrevalidatedOwnCommits::default(),
+        &mut budget,
+        ReplayProfilePolicy::default(),
+        &mut rejected_proposals,
+    )
+    .unwrap();
+    let super::CandidatePathProbeResult::Materialized(Some(candidate)) = probe else {
+        panic!(
+            "honest commit must still materialize alongside forbidden Safe AAD proposal: {probe:?}"
+        );
+    };
+    assert_eq!(candidate.tip_epoch, base_epoch + 1);
+    assert!(
+        candidate
+            .observations
+            .contains(&super::OpenMlsReplayObservation::Ignored {
+                message_id: forbidden_hex.clone(),
+                kind: super::OpenMlsContentKind::Proposal,
+            })
+    );
+    assert!(rejected_proposals.iter().any(|drop| {
+        drop.message_id == forbidden_hex
+            && drop.kind == super::MessageKind::Proposal
+            && drop.rejection_category
+                == Some(cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding)
+    }));
+
+    // Direct replay without a candidate drop sink still fails closed.
+    let direct = super::replay_openmls_messages_prevalidated_output(
+        &bob_storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        &group_id,
+        std::slice::from_ref(&forbidden_msg),
+        &super::PrevalidatedOwnCommits::default(),
+        ReplayProfilePolicy::default(),
+    );
+    assert!(matches!(
+        direct,
+        Err(super::OpenMlsProjectionError::RejectedProposal {
+            ref message_id,
+            category: cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
+        }) if message_id == &forbidden_hex
+    ));
+}

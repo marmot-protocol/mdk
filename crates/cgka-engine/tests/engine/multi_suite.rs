@@ -3370,6 +3370,7 @@ mod pq {
                 key_package_event_id: None,
                 key_package_ref: Some(kp_ref),
                 ratchet_tree_reference: None,
+                pq_welcome: None,
             },
             origin: sealed.clone(),
         };

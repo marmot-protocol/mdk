@@ -584,7 +584,19 @@ impl<S: StorageProvider> Engine<S> {
                     category: InputRejectionCategory::WrongRecipient,
                 })
             }
-            Err(EngineError::WelcomeNotAddressedToThisDevice) => {
+            Err(EngineError::WelcomeAuthorBlocked) => {
+                if let Some(checker) = &self.welcome_author_block_checker {
+                    checker.record_blocked_welcome_dismissed(&msg.id)?;
+                }
+                self.storage.put_ingress_dedup_marker(&msg.id)?;
+                Ok(IngestOutcome::Ignored {
+                    category: InputRejectionCategory::WrongRecipient,
+                })
+            }
+            Err(
+                EngineError::WelcomeNotAddressedToThisDevice
+                | EngineError::Peeler(PeelerError::NotAddressedToThisDevice),
+            ) => {
                 // Another device's delivery, not a failed join. Only this
                 // wrapper is remembered: this device's own delivery can
                 // carry the same Welcome content and must still open.
@@ -635,7 +647,8 @@ impl<S: StorageProvider> Engine<S> {
                     | EngineError::UnexpectedDeviceGroupWelcome
                     | EngineError::ReInitPredecessorMismatch
                     | EngineError::ReInitLeafMismatch
-                    | EngineError::ReInitAuthorizationFailed(_) => {
+                    | EngineError::ReInitAuthorizationFailed(_)
+                    | EngineError::Peeler(PeelerError::LegacyWelcomeRejected) => {
                         InputRejectionCategory::AuthorizationFailed
                     }
                     _ => InputRejectionCategory::InvalidEncoding,
@@ -1976,9 +1989,8 @@ impl<S: StorageProvider> Engine<S> {
         processed: ProcessedMessage,
         context: DirectApplicationContext<'_>,
     ) -> Result<DirectMessageContent, EngineError> {
-        let carries_reinit_safe_aad = processed
-            .safe_aad_item(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID)
-            .is_some();
+        let carries_forbidden_safe_aad =
+            crate::app_components::forbidden_safe_aad_component(&processed).is_some();
         let sender_id = member_id_of_processed_message(&processed, mls_group);
         let sender_leaf_index = match processed.sender() {
             Sender::Member(leaf) => Some(leaf.u32()),
@@ -1986,7 +1998,7 @@ impl<S: StorageProvider> Engine<S> {
         };
         let bytes = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(bytes) => {
-                if carries_reinit_safe_aad {
+                if carries_forbidden_safe_aad {
                     return Ok(DirectMessageContent::RejectedApplication(
                         InputRejectionCategory::InvalidEncoding,
                     ));
@@ -1994,7 +2006,7 @@ impl<S: StorageProvider> Engine<S> {
                 bytes
             }
             ProcessedMessageContent::ProposalMessage(queued) => {
-                if carries_reinit_safe_aad {
+                if carries_forbidden_safe_aad {
                     return Ok(DirectMessageContent::RejectedProposal(
                         ProposalRejectionCategory::InvalidEncoding,
                     ));
@@ -3752,6 +3764,7 @@ mod tests {
                     key_package_event_id: None,
                     ratchet_tree_reference: None,
                     key_package_ref: None,
+                    pq_welcome: None,
                 },
                 origin: TransportMessage {
                     id: delivery_id.clone(),

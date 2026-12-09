@@ -500,6 +500,8 @@ pub struct Engine<S: StorageProvider> {
     /// convergence passes. A mismatch on hydration forces deadline rebasing
     /// from the required millisecond wall clock.
     pub(crate) convergence_clock_instance_id: u64,
+    pub(crate) welcome_author_block_checker:
+        Option<Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>>,
 
     /// Diagnostic post-settle reorg telemetry. Recorded at the convergence
     /// apply site and exposed via [`Engine::engine_metrics`]. Never an input to
@@ -660,6 +662,7 @@ pub struct EngineBuilder<S: StorageProvider> {
     #[cfg(feature = "test-policy-overrides")]
     deferred_peel_limits_override: Option<(usize, usize, usize)>,
     recorder: Option<Box<dyn ForensicRecorder>>,
+    welcome_author_block_checker: Option<Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>>,
 }
 
 impl<S: StorageProvider> EngineBuilder<S> {
@@ -688,6 +691,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             #[cfg(feature = "test-policy-overrides")]
             deferred_peel_limits_override: None,
             recorder: None,
+            welcome_author_block_checker: None,
         }
     }
 
@@ -854,6 +858,14 @@ impl<S: StorageProvider> EngineBuilder<S> {
     /// uses [`NoopRecorder`] and emits no audit events.
     pub fn recorder(mut self, recorder: Box<dyn ForensicRecorder>) -> Self {
         self.recorder = Some(recorder);
+        self
+    }
+
+    pub fn welcome_author_block_checker(
+        mut self,
+        checker: Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>,
+    ) -> Self {
+        self.welcome_author_block_checker = Some(checker);
         self
     }
 
@@ -1039,6 +1051,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             conformance_replay_probe_count: 0,
             convergence_clock: self.convergence_clock,
             convergence_clock_instance_id,
+            welcome_author_block_checker: self.welcome_author_block_checker,
             engine_metrics: crate::engine_metrics::EngineMetrics::default(),
             recorder: Arc::from(self.recorder.unwrap_or_else(|| Box::new(NoopRecorder))),
             audit_operation_counter: 0,
@@ -5599,9 +5612,20 @@ impl<S: StorageProvider> Engine<S> {
             .filter(|(_, mapped)| *mapped == group_id)
             .map(|(route, _)| route.clone())
             .collect::<HashSet<_>>();
-        let changed = self
+        // Raise `reset_at` to at least the newest retained `0x8014` wrap key
+        // timestamp so every existing wrap key is invalidated for the forgotten
+        // group. A subsequent fresh KP clamps its wrap key to `cutoff + 1`, so
+        // rapid back-to-back forgets can advance `reset_at` up to 1s ahead of
+        // wall time (rejecting same-second legacy Welcomes for that group).
+        let max_existing_wrap = self
             .storage
-            .forget_group_local(group_id, self.wall_clock.now())?;
+            .list_welcome_wrap_keys()?
+            .into_iter()
+            .map(|k| k.created_at.0)
+            .max()
+            .unwrap_or(0);
+        let reset_at = cgka_traits::Timestamp(self.wall_clock.now().0.max(max_existing_wrap));
+        let changed = self.storage.forget_group_local(group_id, reset_at)?;
         self.epoch_manager.forget_group(group_id);
         self.unhydrated_groups.remove(group_id);
         self.quarantined_groups.remove(group_id);

@@ -3349,6 +3349,7 @@ impl AppClient {
                             key_package_ref: None,
                             relays: Vec::new(),
                             ratchet_tree_reference: None,
+                            pq_wrap: None,
                         })
                         .ratchet_tree_reference = Some(probe_ref.clone());
                     welcome
@@ -3473,7 +3474,7 @@ impl AppClient {
             .collect();
         let all_siblings_capable = preview_sibling_kps.iter().all(|s| {
             self.runtime
-                .key_package_supports_ratchet_tree_reference(&s.key_package)
+                .private_key_package_supports_ratchet_tree_reference(&s.key_package)
                 .unwrap_or(false)
         });
         let (full_exceeds, full_fits_relays) = self
@@ -4714,6 +4715,9 @@ impl AppClient {
         if self.sync_runtime_groups().await.is_err() {
             tracing::warn!(target: "marmot_app::client", method = "forget_group_local",
                 "forgotten group subscription cleanup remains pending");
+        }
+        if changed {
+            self.key_package_lifecycle_changed = true;
         }
         Ok(changed)
     }

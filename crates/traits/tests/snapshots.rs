@@ -1043,6 +1043,7 @@ fn snapshot_group_and_member() {
             local_copy_install_epoch: EpochId(2),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: vec![
                 cgka_traits::group::DeviceRosterDeparture {
                     label: "Moving laptop".into(),

@@ -3155,4 +3155,200 @@ mod tests {
             top_device_targets.into_iter().map(|t| t.slot).collect();
         assert_eq!(top_device_slots, vec![slot_d1_pq, slot_d1_hex]);
     }
+
+    #[test]
+    fn select_key_packages_enforces_0x8014_newest_slot_and_fail_closed_anti_downgrade() {
+        use cgka_traits::CgkaEngine as _;
+        use nostr::prelude::Timestamp as NostrTimestamp;
+        use std::sync::Arc;
+        use transport_nostr_adapter::NostrKeyPackagePublication;
+
+        struct TestProofSigner(Keys);
+        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                let event = request
+                    .proof_event()
+                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
+                request.signature_from_signed_event(event)
+            }
+        }
+
+        let keys = Keys::generate();
+        let account = keys.public_key().to_hex();
+        let slot = hex::encode([0x71_u8; 32]);
+        let now = 1_700_000_000_u64;
+        let freshness = DirectoryFreshness::at(now, std::time::Duration::from_secs(300));
+
+        let build_kp = |with_0x8014: bool| {
+            let store = storage_sqlite::SqliteAccountStorage::in_memory().unwrap();
+            let mut supported: Vec<u16> = cgka_traits::app_components::default_group_components()
+                .into_iter()
+                .collect();
+            if with_0x8014 {
+                supported.push(cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+            }
+            let mut engine = cgka_engine::EngineBuilder::new(store)
+                .identity(keys.public_key().to_bytes().to_vec())
+                .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
+                .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
+                .supported_app_components(supported)
+                .build()
+                .unwrap();
+            engine.fresh_key_package().unwrap()
+        };
+
+        let sign_kp = |kp: KeyPackage, created_at: u64, strip_0x8014_tag: bool| {
+            let metadata = key_package_metadata(&kp).unwrap();
+            let mut app_components: Vec<String> = metadata
+                .app_components
+                .iter()
+                .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
+                .map(|id| format!("0x{id:04x}"))
+                .collect();
+            if strip_0x8014_tag {
+                app_components.retain(|tag| tag != "0x8014");
+            }
+            let unsigned = NostrKeyPackagePublication {
+                client_name: None,
+                account_id: cgka_traits::MemberId::new(hex::decode(&account).unwrap()),
+                key_package: kp,
+                key_package_slot_id: slot.clone(),
+                key_package_ref: metadata.key_package_ref_hex,
+                mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
+                mls_extensions: metadata
+                    .mls_extensions
+                    .iter()
+                    .map(|id| format!("0x{id:04x}"))
+                    .collect(),
+                mls_proposals: metadata
+                    .mls_proposals
+                    .iter()
+                    .map(|id| format!("0x{id:04x}"))
+                    .collect(),
+                app_components,
+                publish_endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+            }
+            .to_event_at(created_at)
+            .unwrap();
+            let signed = EventBuilder::new(
+                Kind::from(KIND_MARMOT_KEY_PACKAGE as u16),
+                unsigned.content.clone(),
+            )
+            .tags(
+                unsigned
+                    .tags
+                    .into_iter()
+                    .map(Tag::parse)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            )
+            .custom_created_at(NostrTimestamp::from_secs(created_at))
+            .finalize(&keys)
+            .unwrap();
+            RelayEventRecord {
+                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+            }
+        };
+
+        let kp_legacy = build_kp(false);
+        let kp_pq = build_kp(true);
+        assert!(
+            key_package_metadata(&kp_legacy)
+                .unwrap()
+                .welcome_wrap_key
+                .is_none()
+        );
+        assert!(
+            key_package_metadata(&kp_pq)
+                .unwrap()
+                .welcome_wrap_key
+                .is_some()
+        );
+
+        // 1. Newer valid 0x8014 candidate in the slot supersedes an older non-0x8014 candidate.
+        let old_record = sign_kp(kp_legacy.clone(), now - 120, false);
+        let new_pq_record = sign_kp(kp_pq.clone(), now - 30, false);
+        let selected = select_key_packages_from_records(
+            &account,
+            &[old_record.clone(), new_pq_record.clone()],
+            freshness,
+            None,
+        )
+        .unwrap();
+        assert_eq!(selected.value.len(), 1);
+        assert_eq!(selected.value[0].key_package.bytes, kp_pq.bytes);
+        assert!(
+            key_package_metadata(&selected.value[0].key_package)
+                .unwrap()
+                .welcome_wrap_key
+                .is_some()
+        );
+
+        // 2. Downgraded tag (0x8014 stripped from app_components tag) or malformed 0x8014
+        //    newer candidate fails closed and NEVER falls back to the older non-0x8014 candidate.
+        let downgraded_tag_record = sign_kp(kp_pq.clone(), now - 10, true);
+        assert!(
+            select_key_packages_from_records(
+                &account,
+                &[old_record.clone(), downgraded_tag_record],
+                freshness,
+                None,
+            )
+            .is_err()
+        );
+
+        let mut app_components_with_0x8014: Vec<String> = key_package_metadata(&kp_legacy)
+            .unwrap()
+            .app_components
+            .iter()
+            .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
+            .map(|id| format!("0x{id:04x}"))
+            .collect();
+        app_components_with_0x8014.push("0x8014".to_owned());
+        let missing_ext_0x8014_record = {
+            // Reuse a single event's content and matching `i` KeyPackageRef tag,
+            // changing only `app_components` to claim `0x8014` without carrying the ext.
+            let legacy_event = sign_kp(kp_legacy, now - 8, false).event;
+            let mut tags: Vec<Vec<String>> = legacy_event
+                .tags
+                .into_iter()
+                .filter(|tag| tag.first().map(String::as_str) != Some("app_components"))
+                .collect();
+            let mut ac_tag = vec!["app_components".to_owned()];
+            ac_tag.extend(app_components_with_0x8014);
+            tags.push(ac_tag);
+            let signed = EventBuilder::new(
+                Kind::from(KIND_MARMOT_KEY_PACKAGE as u16),
+                legacy_event.content,
+            )
+            .tags(
+                tags.into_iter()
+                    .map(Tag::parse)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            )
+            .custom_created_at(NostrTimestamp::from_secs(now - 8))
+            .finalize(&keys)
+            .unwrap();
+            RelayEventRecord {
+                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+            }
+        };
+        assert!(
+            select_key_packages_from_records(
+                &account,
+                &[old_record, missing_ext_0x8014_record],
+                freshness,
+                None,
+            )
+            .is_err()
+        );
+        // Validly MLS-signed 0x8014 ML-KEM-768 modulus-violation anti-downgrade coverage
+        // lives in `crates/marmot-app/src/tests/pq_welcome.rs`.
+    }
 }

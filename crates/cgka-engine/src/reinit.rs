@@ -1646,6 +1646,11 @@ impl<S: StorageProvider> Engine<S> {
 
         let mut supported = self.supported_app_components.clone();
         supported.insert(GROUP_REINIT_COMPONENT_ID);
+        // PR 3.2a scope: `kind 463` `ReInit` offers keep their pre-`0x8014`
+        // capabilities until Epoch-1 `ReInit` `delivery_kind = 2` lands in PR 3.2b.
+        supported
+            .ids
+            .remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         supported
             .ids
             .extend(required_app_components_of_group(&mls_group)?.ids);
@@ -2716,6 +2721,7 @@ impl<S: StorageProvider> Engine<S> {
                         local_copy_install_epoch: EpochId(1),
                         self_removed_sibling_slots: Default::default(),
                         local_copy_welcome_created_at: None,
+                        local_copy_welcome_created_at_is_lower_bound: false,
                         device_roster_departures: Vec::new(),
                         leaf_incarnations: init_group_leaf_incarnations(&new_mls_group, EpochId(1)),
                         reinit_offers: Vec::new(),
@@ -2980,6 +2986,7 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id: deferred.key_package_event_id.clone(),
                 key_package_ref: deferred.key_package_ref.clone(),
                 ratchet_tree_reference: None,
+                pq_welcome: deferred.pq_welcome.clone(),
             },
             origin: welcome_msg.clone(),
         };

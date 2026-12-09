@@ -538,6 +538,7 @@ impl<S: StorageProvider> Engine<S> {
                     .map_err(|error| {
                         EngineError::Backend(format!("key_package delete: {error:?}"))
                     })?;
+                storage.delete_welcome_wrap_key(reference.as_slice())?;
             }
             storage
                 .maintenance_storage()

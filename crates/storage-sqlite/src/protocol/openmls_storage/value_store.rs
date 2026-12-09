@@ -55,7 +55,9 @@ fn encode_secret<T: Serialize + ?Sized>(
     Ok(out)
 }
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, SqliteOpenMlsStorageError> {
+pub(in crate::protocol::openmls_storage) fn decode<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, SqliteOpenMlsStorageError> {
     match bytes.strip_prefix(&VALUE_ENCODING_V2_PREFIX) {
         Some(body) => Ok(rmp_serde::from_slice(body)?),
         None => Ok(serde_json::from_slice(bytes)?),

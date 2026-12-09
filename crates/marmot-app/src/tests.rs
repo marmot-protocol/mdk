@@ -34,6 +34,7 @@ mod nip46_restore;
 mod observed_operations;
 mod offline_queued_sends;
 mod pq_creator_selection;
+mod pq_welcome;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
 mod push_announce;
@@ -28593,9 +28594,9 @@ async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitati
             .remove_members(&group, &[bob.account_id_hex.as_str()])
             .await
             .unwrap();
-        reopened.rotate_key_package().await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(unix_now_seconds() > cutoff.0);
+        reopened.rotate_key_package().await.unwrap();
         alice
             .invite_members(&group, &[bob.account_id_hex.as_str()])
             .await

@@ -11,14 +11,15 @@ use cgka_traits::app_components::{
     GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GROUP_LIFECYCLE_COMPONENT_ID,
     GROUP_MESSAGE_RETENTION_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
     GroupLifecycleV1, GroupProfileV1, GroupReInitOriginV1, LEAF_INSTANCE_COMPONENT_ID,
-    LeafInstanceV1, MAX_LEAVES_PER_ACCOUNT, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-    PROTOCOL_OWNED_APP_COMPONENT_IDS, SAFE_AAD_COMPONENT_ID, apply_device_roster_update_v1,
-    decode_components_list, decode_device_roster_v1, decode_encrypted_media_policy_v1,
-    decode_encrypted_media_policy_v2, decode_group_avatar_url_v1, decode_group_blossom_image_v1,
-    decode_group_lifecycle_v1, decode_group_profile_v1, decode_group_reinit_origin_v1,
-    decode_nostr_routing_v1, decode_quic_varint, decode_reinit_leaf_proof_v1,
-    encode_component_vectors, encode_components_list, encode_group_lifecycle_v1,
-    encode_group_profile_v1, encode_leaf_instance_v1,
+    LeafInstanceV1, MAX_LEAVES_PER_ACCOUNT, NOSTR_ROUTING_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, PROTOCOL_OWNED_APP_COMPONENT_IDS,
+    SAFE_AAD_COMPONENT_ID, apply_device_roster_update_v1, decode_components_list,
+    decode_device_roster_v1, decode_encrypted_media_policy_v1, decode_encrypted_media_policy_v2,
+    decode_group_avatar_url_v1, decode_group_blossom_image_v1, decode_group_lifecycle_v1,
+    decode_group_profile_v1, decode_group_reinit_origin_v1, decode_nostr_routing_v1,
+    decode_quic_varint, decode_reinit_leaf_proof_v1, encode_component_vectors,
+    encode_components_list, encode_group_lifecycle_v1, encode_group_profile_v1,
+    encode_leaf_instance_v1,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
@@ -69,8 +70,11 @@ const NO_DATA_APP_COMPONENTS: [AppComponentId; 1] = [ACCOUNT_DEVICES_COMPONENT_I
 /// proof, a GroupContext entry under one of these ids is unknown data, not an
 /// error. Requiring one fails as an unsupported requirement, which is also how a
 /// client that does not know the id rejects it, so both kinds of client agree.
-const NEVER_REQUIRED_APP_COMPONENTS: [AppComponentId; 2] =
-    [DEVICE_TAG_COMPONENT_ID, LEAF_INSTANCE_COMPONENT_ID];
+const NEVER_REQUIRED_APP_COMPONENTS: [AppComponentId; 3] = [
+    DEVICE_TAG_COMPONENT_ID,
+    LEAF_INSTANCE_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+];
 
 /// MLS custom extension types that act solely as per-leaf capability markers
 /// and MUST NOT appear in `GroupContext.required_capabilities`
@@ -81,7 +85,7 @@ const NEVER_REQUIRED_GROUP_CONTEXT_EXTENSIONS: [u16; 1] = [PUSH_NOTIFICATIONS_V2
 /// its KeyPackages and leaves. A protocol id outside this list is refused by
 /// [`validate_supported_app_components`]: advertising a component tells other
 /// clients this one enforces its rules, and a group may then require it.
-const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 16] = [
+const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 17] = [
     APP_COMPONENTS_COMPONENT_ID,
     GROUP_PROFILE_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
@@ -98,6 +102,7 @@ const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 16] = [
     DEVICE_ROSTER_COMPONENT_ID,
     GROUP_REINIT_COMPONENT_ID,
     LEAF_INSTANCE_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
 ];
 
 /// Refuse to advertise a protocol-owned component this engine does not
@@ -1016,6 +1021,11 @@ fn authorize_proposal(
                     "group_reinit_component_immutable",
                 ));
             }
+            if update.component_id() == NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID {
+                return Err(StandaloneProposalRejection::invalid(
+                    "nostr_welcome_wrap_key_forbidden_in_group_context",
+                ));
+            }
             if update.component_id() == GROUP_LIFECYCLE_COMPONENT_ID
                 && proposal.proposal_or_ref_type() == ProposalOrRefType::Reference
             {
@@ -1329,6 +1339,11 @@ fn authorize_proposal(
                 }
                 return Err(StandaloneProposalRejection::invalid(
                     "app_ephemeral_carries_reinit_component",
+                ));
+            }
+            if ephemeral.component_id() == NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID {
+                return Err(StandaloneProposalRejection::invalid(
+                    "app_ephemeral_carries_welcome_wrap_key",
                 ));
             }
             return Err(StandaloneProposalRejection::unsupported(
@@ -1739,6 +1754,14 @@ pub(crate) fn validate_joined_group_invariants(
     {
         return Err(EngineError::Serialize(
             "invalid reinit state: GroupInfo app_data_dictionary carries 0x8010".into(),
+        ));
+    }
+    if group_info_app_data.is_some_and(|ext| {
+        ext.dictionary()
+            .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+    }) {
+        return Err(EngineError::Serialize(
+            "invalid welcome wrap key state: GroupInfo app_data_dictionary carries 0x8014".into(),
         ));
     }
     validate_current_profile_group_invariants(joined)?;
@@ -3035,6 +3058,12 @@ fn validate_app_data_update_batch_against<'a>(
                 "group_reinit_component_immutable",
             ));
         }
+        if update.component_id() == NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID {
+            return Err(EngineError::Other(
+                "nostr welcome wrap key (0x8014) is KeyPackage-only and forbidden in AppDataUpdate"
+                    .into(),
+            ));
+        }
         if update.component_id() == APP_COMPONENTS_COMPONENT_ID {
             match update.operation() {
                 AppDataUpdateOperation::Update(data) => {
@@ -3085,6 +3114,12 @@ fn validate_app_data_update_batch_against<'a>(
         if update.component_id() == GROUP_REINIT_COMPONENT_ID {
             return Err(EngineError::ReInitAuthorizationFailed(
                 "group_reinit_component_immutable",
+            ));
+        }
+        if update.component_id() == NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID {
+            return Err(EngineError::Other(
+                "nostr welcome wrap key (0x8014) is KeyPackage-only and forbidden in AppDataUpdate"
+                    .into(),
             ));
         }
         match update.operation() {
@@ -3149,6 +3184,21 @@ fn validate_group_image(bytes: &[u8]) -> Result<(), EngineError> {
     decode_group_blossom_image_v1(bytes)
         .map(|_| ())
         .map_err(|e| EngineError::Serialize(format!("invalid group image component: {e}")))
+}
+
+pub(crate) fn forbidden_safe_aad_component(
+    processed: &openmls::prelude::ProcessedMessage,
+) -> Option<&'static str> {
+    if processed.safe_aad_item(GROUP_REINIT_COMPONENT_ID).is_some() {
+        return Some("safe_aad_carries_group_reinit");
+    }
+    if processed
+        .safe_aad_item(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        .is_some()
+    {
+        return Some("safe_aad_carries_welcome_wrap_key");
+    }
+    None
 }
 
 /// Whether avatar/image component bytes encode a *present* avatar. An empty
@@ -5013,6 +5063,15 @@ mod tests {
         alice_advertised: &[AppComponentId],
         bob_advertised: &[AppComponentId],
     ) -> (RawMember, RawMember) {
+        raw_two_member_group_with_caps(dict, alice_advertised, bob_advertised, raw_caps())
+    }
+
+    fn raw_two_member_group_with_caps(
+        dict: AppDataDictionary,
+        alice_advertised: &[AppComponentId],
+        bob_advertised: &[AppComponentId],
+        caps: openmls::prelude::Capabilities,
+    ) -> (RawMember, RawMember) {
         use crate::engine::DEFAULT_CIPHERSUITE;
         use openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY;
         use openmls::prelude::{
@@ -5021,7 +5080,6 @@ mod tests {
 
         let (alice_pk, alice_provider, alice_signer, alice_cred) = raw_keypair(0x11);
         let (bob_pk, bob_provider, bob_signer, bob_cred) = raw_keypair(0x22);
-        let caps = raw_caps();
         let bob_kp = KeyPackage::builder()
             .leaf_node_capabilities(caps.clone())
             .leaf_node_extensions(raw_leaf_extensions(bob_advertised))
@@ -5683,5 +5741,142 @@ mod tests {
             ),
             Err(EngineError::Other(msg)) if msg == "commit is invalid: lifecycle enablement contains unrelated proposals"
         ));
+    }
+
+    #[test]
+    fn nostr_welcome_wrap_key_0x8014_forbidden_placements_and_consensus_safety() {
+        let mut supported = AppComponentSet::default();
+        supported.insert(GROUP_ADMIN_POLICY_COMPONENT_ID);
+        supported.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        supported.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+        validate_supported_app_components(&supported).unwrap();
+
+        let bad_component = AppComponentData {
+            component_id: NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            data: vec![0x64, 0x7a],
+        };
+        assert!(refuse_local_group_context_entry(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID).is_err());
+        assert!(validate_initial_app_component(&bad_component).is_err());
+
+        let mandatory = [
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+        ];
+        let required_ctx = current_profile_extensions(
+            mandatory,
+            true,
+            false,
+            &[ExtensionType::AppDataDictionary],
+            &[ProposalType::AppDataUpdate],
+        );
+        let err =
+            validate_current_profile_group_context(&required_ctx, "required 0x8014").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported required component 0x8014"),
+            "{err}"
+        );
+
+        let mut base_dict = AppDataDictionary::new();
+        base_dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
+        );
+        base_dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        let (mut r_alice, mut r_bob) = raw_two_member_group(base_dict, &[], &[]);
+        let staged_update = build_and_process_commit(
+            &mut r_alice,
+            &mut r_bob,
+            vec![],
+            vec![Proposal::AppDataUpdate(Box::new(
+                AppDataUpdateProposal::update(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, vec![0x01; 16]),
+            ))],
+        );
+        let proposal_err = authorize_staged_commit_proposals(
+            &r_bob.group,
+            &staged_update,
+            crate::commit_class::CommitClass::AdminRequired,
+        )
+        .expect_err("AppDataUpdate targeting 0x8014 must be rejected");
+        assert_eq!(
+            proposal_err.category,
+            cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding
+        );
+
+        let batch_err = validate_app_data_update_batch_against(
+            AppComponentSet::new([
+                GROUP_ADMIN_POLICY_COMPONENT_ID,
+                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            ]),
+            ProtocolProfile::Current,
+            &[AppDataUpdateProposal::update(
+                NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+                vec![0x01; 16],
+            )],
+        )
+        .expect_err("commit AppDataUpdate for 0x8014 must be rejected");
+        assert!(batch_err.to_string().contains("0x8014"));
+
+        let mut eph_dict = AppDataDictionary::new();
+        eph_dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
+        );
+        eph_dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        let eph_caps = openmls::prelude::Capabilities::new(
+            None,
+            Some(&[crate::engine::DEFAULT_CIPHERSUITE]),
+            Some(&[
+                ExtensionType::RequiredCapabilities,
+                ExtensionType::AppDataDictionary,
+                ExtensionType::Unknown(
+                    crate::account_identity_proof::ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE,
+                ),
+            ]),
+            Some(&[
+                ProposalType::GroupContextExtensions,
+                ProposalType::AppDataUpdate,
+                ProposalType::SelfRemove,
+                ProposalType::AppEphemeral,
+            ]),
+            Some(&[openmls::prelude::CredentialType::Basic]),
+        );
+        let (mut eph_alice, mut eph_bob) =
+            raw_two_member_group_with_caps(eph_dict, &[], &[], eph_caps);
+        let staged_ephemeral = build_and_process_commit(
+            &mut eph_alice,
+            &mut eph_bob,
+            vec![],
+            vec![Proposal::AppEphemeral(Box::new(
+                openmls::prelude::AppEphemeralProposal::new(
+                    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+                    vec![0x01; 16],
+                ),
+            ))],
+        );
+        let eph_err = authorize_staged_commit_proposals(
+            &eph_bob.group,
+            &staged_ephemeral,
+            crate::commit_class::CommitClass::AdminRequired,
+        )
+        .expect_err("AppEphemeral carrying 0x8014 must be rejected");
+        assert_eq!(
+            eph_err.category,
+            cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding
+        );
+
+        let mut gi_dict = AppDataDictionary::new();
+        gi_dict.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, vec![0x01; 8]);
+        let gi_ext = AppDataDictionaryExtension::new(gi_dict);
+        let gi_err = validate_joined_group_invariants(&r_bob.group, Some(&gi_ext))
+            .expect_err("GroupInfo carrying 0x8014 must be rejected");
+        assert!(gi_err.to_string().contains("0x8014"));
     }
 }

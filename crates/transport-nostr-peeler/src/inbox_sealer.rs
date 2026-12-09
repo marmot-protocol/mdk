@@ -1,14 +1,14 @@
 //! NIP-59 sealing and unsealing of account-inbox messages: Welcomes (rumor
-//! kind 444) and MDK-private recovery control (rumor kind 1159).
+//! kinds 442 and 444) and MDK-private recovery control (rumor kind 1159).
 
 use crate::error::to_peeler_error;
 use crate::event::decode_hex_exact;
 use crate::peeler::ensure_event_identity_matches;
-use crate::signer::{MarmotNostrSigner, SdkSigner};
+use crate::signer::MarmotNostrSigner;
 use crate::{
-    GROUP_RECOVERY_PROTOCOL_TAG, GROUP_RECOVERY_PROTOCOL_VERSION, KIND_MARMOT_WELCOME_RUMOR,
-    KIND_MDK_GROUP_RECOVERY_RUMOR, KIND_NIP59_GIFT_WRAP, MAX_GROUP_RECOVERY_EVENT_BYTES,
-    NostrTransportEvent, RECIPIENT_TAG,
+    GROUP_RECOVERY_PROTOCOL_TAG, GROUP_RECOVERY_PROTOCOL_VERSION, KIND_MARMOT_PQ_WELCOME_RUMOR,
+    KIND_MARMOT_WELCOME_RUMOR, KIND_MDK_GROUP_RECOVERY_RUMOR, KIND_NIP59_GIFT_WRAP,
+    MAX_GROUP_RECOVERY_EVENT_BYTES, NostrTransportEvent, RECIPIENT_TAG,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -17,8 +17,8 @@ use cgka_traits::WallClock;
 use cgka_traits::engine::{OutboundWelcome, WelcomeMetadata};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_recovery::{AuthenticatedGroupRecovery, GroupRecoveryMessage};
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::peeler::InboxSealer;
+use cgka_traits::ingest::{PeeledContent, PeeledMessage, PqWelcomeProvenance};
+use cgka_traits::peeler::{InboxSealer, WelcomeReceivePolicy, WelcomeWrapKeySource};
 use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_MAX_LOCATORS, RATCHET_TREE_MIN_BLOB_SIZE, RATCHET_TREE_REFERENCE_VERSION,
     RatchetTreeLocator, RatchetTreeReference,
@@ -30,10 +30,19 @@ use nostr::prelude::{
     Event, EventBuilder, FinalizeUnsignedEvent, Kind, PublicKey, RelayUrl, Tag,
     Timestamp as NostrTimestamp, UnsignedEvent,
 };
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
 
 const KEY_PACKAGE_EVENT_TAG: &str = "e";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PqWelcomeRewrapMaterial {
+    pq_welcome_rewrap_v1: u8,
+    target: cgka_traits::peeler::PqWelcomeWrapTarget,
+    mls_welcome: Vec<u8>,
+    ratchet_tree_reference: Option<RatchetTreeReference>,
+}
 const KEY_PACKAGE_REF_TAG: &str = "i";
 const MAX_KEY_PACKAGE_REF_LEN: usize = 64;
 const WELCOME_RELAYS_TAG: &str = "relays";
@@ -88,7 +97,7 @@ impl AccountGiftWrap {
             Self::Welcome(peeled, provenance) => Ok((*peeled, Some(provenance))),
             Self::GroupRecovery(peeled) => Ok((*peeled, None)),
             Self::Other(unwrapped) => Err(PeelerError::Malformed(format!(
-                "expected Marmot welcome rumor kind {KIND_MARMOT_WELCOME_RUMOR}, got {}",
+                "expected Marmot welcome rumor kind {KIND_MARMOT_PQ_WELCOME_RUMOR} or {KIND_MARMOT_WELCOME_RUMOR}, got {}",
                 u16::from(unwrapped.rumor.kind)
             ))),
         }
@@ -101,6 +110,8 @@ impl AccountGiftWrap {
 pub struct NostrInboxSealer {
     signer: Arc<dyn MarmotNostrSigner>,
     clock: Arc<dyn WallClock>,
+    wrap_key_source: Option<Arc<dyn WelcomeWrapKeySource>>,
+    welcome_receive_policy: WelcomeReceivePolicy,
 }
 
 impl fmt::Debug for NostrInboxSealer {
@@ -112,7 +123,34 @@ impl fmt::Debug for NostrInboxSealer {
 impl NostrInboxSealer {
     /// Seal and unseal with `signer`; stamp rumors with `clock`.
     pub fn new(signer: Arc<dyn MarmotNostrSigner>, clock: Arc<dyn WallClock>) -> Self {
-        Self { signer, clock }
+        Self {
+            signer,
+            clock,
+            wrap_key_source: None,
+            welcome_receive_policy: WelcomeReceivePolicy::Transitional,
+        }
+    }
+
+    /// Configure the local `0x8014` wrap-key source used to open `kind 442`
+    /// (`MarmotPqWelcomeV1`) Welcome deliveries.
+    #[must_use]
+    pub fn with_welcome_wrap_key_source(
+        mut self,
+        wrap_key_source: Arc<dyn WelcomeWrapKeySource>,
+    ) -> Self {
+        self.wrap_key_source = Some(wrap_key_source);
+        self
+    }
+
+    /// Configure whether legacy classical `kind 444` Welcomes are accepted
+    /// alongside `kind 442` (`Transitional`, default) or rejected (`StrictPqOnly`).
+    #[must_use]
+    pub fn with_welcome_receive_policy(
+        mut self,
+        welcome_receive_policy: WelcomeReceivePolicy,
+    ) -> Self {
+        self.welcome_receive_policy = welcome_receive_policy;
+        self
     }
 
     /// Unseal once and return public Welcome IDs only for authenticated Welcomes.
@@ -156,9 +194,7 @@ impl NostrInboxSealer {
         let gift_wrap =
             Event::from_json(&msg.payload).map_err(|_| PeelerError::InvalidSignature)?;
         let unwrapped =
-            nostr::nips::nip59::extract_rumor_async(&SdkSigner(signer.clone()), &gift_wrap)
-                .await
-                .map_err(map_nip59_error)?;
+            crate::nip59::extract_verified_rumor_async(signer.clone(), &gift_wrap).await?;
 
         // The outer carrier carries no recovery discriminator. Only the verified
         // seal author's authenticated inner kind and singleton version dispatch.
@@ -203,8 +239,66 @@ impl NostrInboxSealer {
                 origin: msg.clone(),
             })));
         }
+        if unwrapped.rumor.kind == Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR) {
+            let local = signer
+                .get_public_key()
+                .await
+                .map_err(|_| PeelerError::DecryptFailed)?;
+            if recipient.as_slice() != local.as_bytes() {
+                return Err(PeelerError::WrongRecipient);
+            }
+            if !unwrapped.rumor.tags.is_empty() {
+                return Err(PeelerError::Malformed(
+                    "PQ welcome rumor must carry empty tags".into(),
+                ));
+            }
+            let envelope = BASE64_STANDARD
+                .decode(unwrapped.rumor.content.as_bytes())
+                .map_err(|e| {
+                    PeelerError::Malformed(format!("PQ welcome rumor content is not base64: {e}"))
+                })?;
+            let parsed = crate::pq_welcome::parse_pq_welcome_v1_envelope(&envelope)?;
+            let wrap_keys = match &self.wrap_key_source {
+                Some(source) => source.local_welcome_wrap_keys()?,
+                None => Vec::new(),
+            };
+            let opened = crate::pq_welcome::try_open_parsed_pq_welcome_v1(
+                &local,
+                parsed,
+                &wrap_keys,
+                self.clock.now(),
+            )?;
+            let rumor_event_id = unwrapped.rumor.compute_id().to_bytes();
+            return Ok(AccountGiftWrap::Welcome(
+                Box::new(PeeledMessage {
+                    id: msg.id.clone(),
+                    group_id: None,
+                    sender: None,
+                    content: PeeledContent::Welcome {
+                        created_at: None,
+                        bytes: opened.bytes,
+                        key_package_event_id: None,
+                        key_package_ref: None,
+                        ratchet_tree_reference: opened.ratchet_tree_reference,
+                        pq_welcome: Some(PqWelcomeProvenance {
+                            delivery_kind: opened.delivery_kind,
+                            key_package_ref: opened.key_package_ref.clone(),
+                        }),
+                    },
+                    origin: msg.clone(),
+                }),
+                WelcomePeelProvenance {
+                    rumor_event_id,
+                    key_package_event_id: None,
+                    key_package_ref: Some(opened.key_package_ref),
+                },
+            ));
+        }
         if unwrapped.rumor.kind != Kind::Custom(KIND_MARMOT_WELCOME_RUMOR) {
             return Ok(AccountGiftWrap::Other(Box::new(unwrapped)));
+        }
+        if self.welcome_receive_policy == WelcomeReceivePolicy::StrictPqOnly {
+            return Err(PeelerError::LegacyWelcomeRejected);
         }
 
         // NIP-59 verifies the signed gift wrap and seal and matches the rumor
@@ -273,6 +367,7 @@ impl NostrInboxSealer {
                         .map(|id| MessageId::new(id.to_vec())),
                     key_package_ref: key_package_ref.clone(),
                     ratchet_tree_reference,
+                    pq_welcome: None,
                 },
                 origin: msg.clone(),
             }),
@@ -332,12 +427,39 @@ impl InboxSealer for NostrInboxSealer {
                 "welcome payload cannot be empty".into(),
             ));
         }
+        let recipient_pubkey = recipient_pubkey(&welcome.recipient)?;
+        if let Some(pq_wrap) = &metadata.pq_wrap {
+            let envelope = crate::pq_welcome::seal_pq_welcome_v1(
+                &recipient_pubkey,
+                pq_wrap,
+                &payload.ciphertext,
+                metadata.ratchet_tree_reference.as_ref(),
+            )?;
+            let content = BASE64_STANDARD.encode(&envelope);
+            let (gift_wrap, _) = crate::nip59::gift_wrap_rumor_ephemeral_with_pow(
+                Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+                content,
+                recipient_pubkey,
+                pow_difficulty,
+            )
+            .await?;
+            let event =
+                NostrTransportEvent::from_nostr_event(&gift_wrap).map_err(to_peeler_error)?;
+            let message = event.to_transport_message().map_err(to_peeler_error)?;
+            let rewrap = serde_json::to_vec(&PqWelcomeRewrapMaterial {
+                pq_welcome_rewrap_v1: 1,
+                target: pq_wrap.clone(),
+                mls_welcome: payload.ciphertext.clone(),
+                ratchet_tree_reference: metadata.ratchet_tree_reference.clone(),
+            })
+            .map_err(|e| PeelerError::WrapFailed(format!("PQ welcome rewrap serialize: {e}")))?;
+            return Ok((message, Some(rewrap)));
+        }
         let sender_pubkey = self
             .signer
             .get_public_key()
             .await
             .map_err(|e| PeelerError::WrapFailed(format!("signer public key: {e}")))?;
-        let recipient_pubkey = recipient_pubkey(&welcome.recipient)?;
         // Outbound parity with `unseal`: never emit a relays tag this sealer
         // would reject on ingest (#392).
         let relay_strs: Vec<&str> = metadata.relays.iter().map(|relay| relay.as_str()).collect();
@@ -370,6 +492,32 @@ impl InboxSealer for NostrInboxSealer {
             ));
         };
         let recipient_pubkey = recipient_pubkey(recipient)?;
+        if let Ok(pq_rewrap) = serde_json::from_slice::<PqWelcomeRewrapMaterial>(material) {
+            if pq_rewrap.pq_welcome_rewrap_v1 != 1 {
+                return Err(PeelerError::WrapFailed(format!(
+                    "unsupported PQ welcome rewrap version {}",
+                    pq_rewrap.pq_welcome_rewrap_v1
+                )));
+            }
+            let envelope = crate::pq_welcome::seal_pq_welcome_v1(
+                &recipient_pubkey,
+                &pq_rewrap.target,
+                &pq_rewrap.mls_welcome,
+                pq_rewrap.ratchet_tree_reference.as_ref(),
+            )?;
+            let content = BASE64_STANDARD.encode(&envelope);
+            let (gift_wrap, _) = crate::nip59::gift_wrap_rumor_ephemeral_with_pow(
+                Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+                content,
+                recipient_pubkey,
+                pow_difficulty,
+            )
+            .await?;
+            let event =
+                NostrTransportEvent::from_nostr_event(&gift_wrap).map_err(to_peeler_error)?;
+            let rewrapped = event.to_transport_message().map_err(to_peeler_error)?;
+            return Ok(Some(rewrapped));
+        }
         let seal = Event::from_json(material)
             .map_err(|e| PeelerError::WrapFailed(format!("NIP-59 stored seal decode: {e}")))?;
         let gift_wrap =
@@ -438,6 +586,31 @@ pub fn sealed_welcome_event_len(welcome: &OutboundWelcome) -> usize {
     let Some(metadata) = &welcome.metadata else {
         return 0;
     };
+    if let Some(pq_wrap) = &metadata.pq_wrap {
+        if !welcome.payload.aad.is_empty() || welcome.payload.ciphertext.is_empty() {
+            return 0;
+        }
+        if crate::pq_welcome::validate_wrap_target(pq_wrap).is_err() {
+            return 0;
+        }
+        let Ok(bin_len) = crate::pq_welcome::pq_welcome_v1_encoded_len(
+            welcome.payload.ciphertext.len(),
+            metadata.ratchet_tree_reference.as_ref(),
+        ) else {
+            return 0;
+        };
+        let author = PublicKey::from_slice(&WIDTH_PROBE_KEY).expect("the generator is a valid key");
+        let mut rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+            "A".repeat(bin_len.div_ceil(3) * 4),
+        )
+        .custom_created_at(NostrTimestamp::from_secs(1_000_000_000))
+        .finalize_unsigned(author);
+        rumor.ensure_id();
+        let rumor_len = rumor.as_json().len();
+        let seal_len = SEAL_JSON_OVERHEAD + nip44_payload_len(rumor_len);
+        return WRAP_JSON_OVERHEAD + nip44_payload_len(seal_len);
+    }
     // Any valid x-only key and a ten-digit time serialize to the same width
     // as the real ones. Building the real rumor gets JSON escaping right.
     let author = PublicKey::from_slice(&WIDTH_PROBE_KEY).expect("the generator is a valid key");
@@ -783,12 +956,6 @@ fn ensure_welcome_routing_matches(
     }
 }
 
-fn map_nip59_error(_err: nostr::error::Error) -> PeelerError {
-    // The outer kind is checked before unwrap. Remaining errors are failed
-    // verification/decryption; never disclose SDK error text to the caller.
-    PeelerError::DecryptFailed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,6 +1092,7 @@ mod tests {
                 key_package_event_id: Some(sample_welcome_metadata().key_package_event_id),
                 ratchet_tree_reference: None,
                 key_package_ref: None,
+                pq_welcome: None,
             }
         );
     }
@@ -1642,6 +1810,7 @@ mod tests {
                     key_package_event_id: None,
                     key_package_ref: Some(kp_ref.clone()),
                     ratchet_tree_reference: None,
+                    pq_welcome: None,
                 }
             );
             let provenance = provenance.expect("provenance present");
@@ -1718,12 +1887,14 @@ mod tests {
                 key_package_ref: Some(vec![0x33; 32]),
                 relays: vec![TransportEndpoint("wss://group-a.example".into())],
                 ratchet_tree_reference: None,
+                pq_wrap: None,
             },
             WelcomeMetadata {
                 key_package_event_id: MessageId::new(Vec::new()),
                 key_package_ref: None,
                 relays: vec![TransportEndpoint("wss://group-a.example".into())],
                 ratchet_tree_reference: None,
+                pq_wrap: None,
             },
             WelcomeMetadata::reinit_offer(
                 Vec::new(),
@@ -1780,6 +1951,7 @@ mod tests {
                 key_package_event_id: Some(sample_welcome_metadata().key_package_event_id),
                 key_package_ref: None,
                 ratchet_tree_reference: Some(reference),
+                pq_welcome: None,
             }
         );
 
@@ -1900,6 +2072,7 @@ mod tests {
                 key_package_ref: None,
                 relays: vec![TransportEndpoint("wss://group-a.example".into())],
                 ratchet_tree_reference: None,
+                pq_wrap: None,
             },
         );
 
@@ -1997,6 +2170,534 @@ mod tests {
                 )
                 .await,
             Err(PeelerError::WrapFailed(_))
+        ));
+    }
+
+    struct InMemoryWrapKeySource(Vec<cgka_traits::peeler::LocalWelcomeWrapKey>);
+
+    impl cgka_traits::peeler::WelcomeWrapKeySource for InMemoryWrapKeySource {
+        fn local_welcome_wrap_keys(
+            &self,
+        ) -> Result<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>, PeelerError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn test_wrap_keypair(
+        seed: [u8; 32],
+        key_package_ref: Vec<u8>,
+        delivery_kind: u8,
+    ) -> (
+        cgka_traits::peeler::PqWelcomeWrapTarget,
+        cgka_traits::peeler::LocalWelcomeWrapKey,
+    ) {
+        use hpke_rs::{Hpke, Mode};
+        use hpke_rs_crypto::types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
+        use hpke_rs_rust_crypto::HpkeRustCrypto;
+        use zeroize::Zeroizing;
+
+        let hpke = Hpke::<HpkeRustCrypto>::try_new(
+            Mode::Base,
+            KemAlgorithm::XWingDraft06,
+            KdfAlgorithm::HkdfSha384,
+            AeadAlgorithm::ChaCha20Poly1305,
+        )
+        .unwrap();
+        let (sk, pk) = hpke.derive_key_pair(&seed).unwrap().into_keys();
+        let wrap_pk = pk.as_slice().to_vec();
+        (
+            cgka_traits::peeler::PqWelcomeWrapTarget {
+                kem_id: cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+                wrap_pk: wrap_pk.clone(),
+                key_package_ref: key_package_ref.clone(),
+                delivery_kind,
+            },
+            cgka_traits::peeler::LocalWelcomeWrapKey {
+                key_package_ref,
+                kem_id: cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+                wrap_pk,
+                wrap_sk: Zeroizing::new(sk.as_slice().to_vec()),
+                created_at: FIXED_CREATED_AT,
+                not_after: None,
+                delivery_kind,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn pq_welcome_442_round_trip_zero_signer_calls_ephemeral_seal_and_exact_sealed_len() {
+        #[derive(Debug)]
+        struct UnreachableSenderSigner;
+
+        impl crate::MarmotNostrSigner for UnreachableSenderSigner {
+            fn get_public_key(
+                &self,
+            ) -> crate::SignerFuture<'_, Result<PublicKey, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn sign_event(
+                &self,
+                _unsigned: UnsignedEvent,
+            ) -> crate::SignerFuture<'_, Result<Event, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn nip04_encrypt<'a>(
+                &'a self,
+                _public_key: &'a PublicKey,
+                _content: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn nip04_decrypt<'a>(
+                &'a self,
+                _public_key: &'a PublicKey,
+                _payload: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn nip44_encrypt<'a>(
+                &'a self,
+                _recipient: &'a PublicKey,
+                _plaintext: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn nip44_decrypt<'a>(
+                &'a self,
+                _sender: &'a PublicKey,
+                _ciphertext: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+        }
+
+        let receiver = Keys::generate();
+        let receiver_member = MemberId::new(receiver.public_key().to_bytes().to_vec());
+        let (target_a, local_a) = test_wrap_keypair(
+            [0x10; 32],
+            vec![0xaa; 48],
+            cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+        );
+        let (_, unrelated_local) = test_wrap_keypair(
+            [0x20; 32],
+            vec![0xbb; 48],
+            cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+        );
+
+        let sender_sealer = NostrInboxSealer::new(
+            Arc::new(UnreachableSenderSigner),
+            Arc::new(FixedClock(FIXED_CREATED_AT)),
+        );
+        let receiver_sealer =
+            sealer(&receiver).with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![
+                unrelated_local,
+                local_a.clone(),
+            ])));
+
+        let sha = [0x42; 32];
+        let reference = RatchetTreeReference {
+            version: 1,
+            blob_sha256: sha,
+            blob_size: 256,
+            available_until: 1_900_000_000,
+            locators: vec![
+                RatchetTreeLocator::canonical_blossom_v1("https://b1.example", &sha).unwrap(),
+            ],
+        };
+
+        for rt_ref in [None, Some(reference)] {
+            let metadata = WelcomeMetadata {
+                key_package_event_id: MessageId::new(vec![0x44; 32]),
+                key_package_ref: Some(local_a.key_package_ref.clone()),
+                relays: vec![TransportEndpoint("wss://ignored-on-442.example".into())],
+                ratchet_tree_reference: rt_ref.clone(),
+                pq_wrap: Some(target_a.clone()),
+            };
+            let mls_bytes = b"pq-mls-welcome-payload".to_vec();
+            let welcome = outbound(&receiver_member, mls_bytes.clone(), metadata);
+
+            let (sealed, rewrap_material) = sender_sealer
+                .seal_welcome_for_pow(&welcome, 0)
+                .await
+                .expect("442 seal must succeed with zero signer calls");
+            assert_eq!(sealed.payload.len(), sealed_welcome_event_len(&welcome));
+
+            // Inspect outer kind 1059, kind 13 seal (E2 != E1, tags == []), and kind 442 rumor.
+            let gift_wrap = Event::from_json(&sealed.payload).unwrap();
+            assert_eq!(gift_wrap.kind, Kind::GiftWrap);
+            let seal_json = nostr::nips::nip44::decrypt(
+                receiver.secret_key(),
+                &gift_wrap.pubkey,
+                &gift_wrap.content,
+            )
+            .unwrap();
+            let seal = Event::from_json(&seal_json).unwrap();
+            assert_eq!(seal.kind, Kind::Seal);
+            assert!(seal.tags.is_empty());
+            seal.verify().unwrap();
+            assert_ne!(seal.pubkey, gift_wrap.pubkey);
+
+            let rumor_json =
+                nostr::nips::nip44::decrypt(receiver.secret_key(), &seal.pubkey, &seal.content)
+                    .unwrap();
+            let rumor_val: serde_json::Value = serde_json::from_str(&rumor_json).unwrap();
+            assert!(
+                rumor_val
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id.len() == 64),
+                "kind 442 rumor must carry its computed NIP-01 id"
+            );
+            assert!(rumor_val.get("sig").is_none());
+            assert_eq!(
+                rumor_val.get("kind").and_then(serde_json::Value::as_u64),
+                Some(u64::from(KIND_MARMOT_PQ_WELCOME_RUMOR))
+            );
+            assert_eq!(
+                rumor_val
+                    .get("tags")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len),
+                Some(0)
+            );
+            assert_ne!(
+                rumor_val
+                    .get("created_at")
+                    .and_then(serde_json::Value::as_u64),
+                Some(FIXED_CREATED_AT.0)
+            );
+
+            let base_content_b64 = rumor_val
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap()
+                .to_owned();
+            let decoded_base = BASE64_STANDARD.decode(&base_content_b64).unwrap();
+
+            let (peeled, provenance) = receiver_sealer
+                .unseal_with_provenance(&sealed)
+                .await
+                .expect("442 unseals cleanly");
+            assert_eq!(peeled.sender, None);
+            assert_eq!(
+                peeled.content,
+                PeeledContent::Welcome {
+                    created_at: None,
+                    bytes: mls_bytes.clone(),
+                    key_package_event_id: None,
+                    key_package_ref: None,
+                    ratchet_tree_reference: rt_ref.clone(),
+                    pq_welcome: Some(PqWelcomeProvenance {
+                        delivery_kind: cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                        key_package_ref: local_a.key_package_ref.clone(),
+                    }),
+                }
+            );
+            let provenance = provenance.expect("provenance present");
+            assert_eq!(provenance.key_package_event_id, None);
+            assert_eq!(
+                provenance.key_package_ref,
+                Some(local_a.key_package_ref.clone())
+            );
+
+            // Rewrap with PoW also makes zero signer calls, rotates E1/E2/HPKE enc, and preserves payload.
+            let rewrapped = sender_sealer
+                .rewrap_welcome_with_pow(&sealed, rewrap_material.as_deref(), 8)
+                .await
+                .unwrap()
+                .expect("rewrap produces fresh wrap");
+            assert!(sender_sealer.message_pow_difficulty(&rewrapped) >= 8);
+            assert!(
+                rewrapped.payload.len() <= sender_sealer.sealed_welcome_len_with_pow(&welcome, 8)
+            );
+            let rewrapped_wrap = Event::from_json(&rewrapped.payload).unwrap();
+            assert_ne!(rewrapped_wrap.pubkey, gift_wrap.pubkey);
+            let rewrapped_seal_json = nostr::nips::nip44::decrypt(
+                receiver.secret_key(),
+                &rewrapped_wrap.pubkey,
+                &rewrapped_wrap.content,
+            )
+            .unwrap();
+            let rewrapped_seal = Event::from_json(&rewrapped_seal_json).unwrap();
+            assert_ne!(rewrapped_seal.pubkey, seal.pubkey);
+            assert_ne!(rewrapped_seal.pubkey, rewrapped_wrap.pubkey);
+            let rewrapped_rumor_json = nostr::nips::nip44::decrypt(
+                receiver.secret_key(),
+                &rewrapped_seal.pubkey,
+                &rewrapped_seal.content,
+            )
+            .unwrap();
+            let rewrapped_rumor: serde_json::Value =
+                serde_json::from_str(&rewrapped_rumor_json).unwrap();
+            let decoded_rewrap = BASE64_STANDARD
+                .decode(rewrapped_rumor["content"].as_str().unwrap())
+                .unwrap();
+            let enc_end =
+                3 + cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_MLKEM768_X25519_ENC_LEN;
+            assert_ne!(decoded_rewrap[3..enc_end], decoded_base[3..enc_end]);
+            let (rewrap_peeled, _) = receiver_sealer
+                .unseal_with_provenance(&rewrapped)
+                .await
+                .expect("rewrapped 442 unseals cleanly");
+            assert_eq!(rewrap_peeled.content, peeled.content);
+
+            // Non-target device (empty wrap keys) returns NotAddressedToThisDevice.
+            let no_key_sealer = sealer(&receiver);
+            assert!(matches!(
+                no_key_sealer.unseal(&sealed).await,
+                Err(PeelerError::NotAddressedToThisDevice)
+            ));
+        }
+
+        // Prepare a genuinely valid MarmotPqWelcomeV1 payload for `local_a` so each
+        // malformed-shape case below passes base64 and PQ envelope framing and is
+        // rejected at its intended NIP-59 guard.
+        let valid_pq_bytes = crate::pq_welcome::seal_pq_welcome_v1(
+            &receiver.public_key(),
+            &target_a,
+            b"pq-mls-welcome-shape-test",
+            None,
+        )
+        .unwrap();
+        let valid_b64 = BASE64_STANDARD.encode(&valid_pq_bytes);
+
+        let control_e2 = Keys::generate();
+        let control_rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+            valid_b64.clone(),
+        )
+        .finalize_unsigned(control_e2.public_key());
+        let control_wrap =
+            crate::gift_wrap_rumor(Arc::new(control_e2), receiver.public_key(), control_rumor)
+                .await
+                .unwrap();
+        let control_msg = NostrTransportEvent::from_nostr_event(&control_wrap)
+            .unwrap()
+            .to_transport_message()
+            .unwrap();
+        assert!(
+            receiver_sealer.unseal(&control_msg).await.is_ok(),
+            "control PQ welcome must open cleanly before testing shape rejections"
+        );
+
+        // Tagged kind 442 rumor must be rejected as Malformed by rumor-tags guard.
+        let e2 = Keys::generate();
+        let tagged_rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+            valid_b64.clone(),
+        )
+        .tag(Tag::custom(KEY_PACKAGE_REF_TAG, [hex::encode([0xaa; 48])]))
+        .finalize_unsigned(e2.public_key());
+        let wrapped_bad = crate::gift_wrap_rumor(Arc::new(e2), receiver.public_key(), tagged_rumor)
+            .await
+            .unwrap();
+        let bad_msg = NostrTransportEvent::from_nostr_event(&wrapped_bad)
+            .unwrap()
+            .to_transport_message()
+            .unwrap();
+        assert!(matches!(
+            receiver_sealer.unseal(&bad_msg).await,
+            Err(PeelerError::Malformed(ref msg)) if msg.contains("empty tags")
+        ));
+
+        // Kind 13 seal carrying any tag must be rejected as Malformed by seal-tags guard.
+        let seal_tag_e2 = Keys::generate();
+        let clean_rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+            valid_b64.clone(),
+        )
+        .finalize_unsigned(seal_tag_e2.public_key());
+        let seal_ct = nostr::nips::nip44::encrypt(
+            seal_tag_e2.secret_key(),
+            &receiver.public_key(),
+            clean_rumor.as_json(),
+            nostr::nips::nip44::Version::default(),
+        )
+        .unwrap();
+        let tagged_seal = EventBuilder::new(Kind::Seal, seal_ct)
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize(&seal_tag_e2)
+            .unwrap();
+        let wrapped_tagged_seal =
+            crate::nip59::wrap_seal_with_pow(tagged_seal, receiver.public_key(), 0)
+                .await
+                .unwrap();
+        let tagged_seal_msg = NostrTransportEvent::from_nostr_event(&wrapped_tagged_seal)
+            .unwrap()
+            .to_transport_message()
+            .unwrap();
+        assert!(matches!(
+            receiver_sealer.unseal(&tagged_seal_msg).await,
+            Err(PeelerError::Malformed(ref msg)) if msg.contains("kind 13 seal")
+        ));
+
+        // Signed rumor (rumor JSON carrying a `sig` field) must be rejected as Malformed by sig guard.
+        let signed_rumor_e2 = Keys::generate();
+        let signed_rumor = EventBuilder::new(Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR), valid_b64)
+            .finalize(&signed_rumor_e2)
+            .unwrap();
+        let wrapped_signed_rumor = crate::nip59::wrap_seal_with_pow(
+            EventBuilder::new(
+                Kind::Seal,
+                nostr::nips::nip44::encrypt(
+                    signed_rumor_e2.secret_key(),
+                    &receiver.public_key(),
+                    signed_rumor.as_json(),
+                    nostr::nips::nip44::Version::default(),
+                )
+                .unwrap(),
+            )
+            .finalize(&signed_rumor_e2)
+            .unwrap(),
+            receiver.public_key(),
+            0,
+        )
+        .await
+        .unwrap();
+        let signed_rumor_msg = NostrTransportEvent::from_nostr_event(&wrapped_signed_rumor)
+            .unwrap()
+            .to_transport_message()
+            .unwrap();
+        assert!(matches!(
+            receiver_sealer.unseal(&signed_rumor_msg).await,
+            Err(PeelerError::Malformed(ref msg)) if msg.contains("sig")
+        ));
+
+        // Truncated 2-byte kind 442 envelope must fail header validation BEFORE querying wrap_key_source,
+        // while a validly framed kind 442 envelope preserves transient Storage errors from the source.
+        struct BusyCountingWrapKeySource(Arc<std::sync::atomic::AtomicUsize>);
+        impl cgka_traits::peeler::WelcomeWrapKeySource for BusyCountingWrapKeySource {
+            fn local_welcome_wrap_keys(
+                &self,
+            ) -> Result<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>, PeelerError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(PeelerError::Storage(cgka_traits::StorageError::Busy(
+                    "busy".into(),
+                )))
+            }
+        }
+        let wrap_source_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let busy_sealer = sealer(&receiver).with_welcome_wrap_key_source(Arc::new(
+            BusyCountingWrapKeySource(Arc::clone(&wrap_source_calls)),
+        ));
+        let trunc_e2 = Keys::generate();
+        let trunc_rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+            BASE64_STANDARD.encode([0x01_u8, 0x64]),
+        )
+        .finalize_unsigned(trunc_e2.public_key());
+        let trunc_wrap =
+            crate::gift_wrap_rumor(Arc::new(trunc_e2), receiver.public_key(), trunc_rumor)
+                .await
+                .unwrap();
+        let trunc_msg = NostrTransportEvent::from_nostr_event(&trunc_wrap)
+            .unwrap()
+            .to_transport_message()
+            .unwrap();
+        assert!(matches!(
+            busy_sealer.unseal(&trunc_msg).await,
+            Err(PeelerError::Malformed(_))
+        ));
+        assert_eq!(
+            wrap_source_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "malformed PQ header must reject before loading wrap keys"
+        );
+        assert!(matches!(
+            busy_sealer.unseal(&control_msg).await,
+            Err(PeelerError::Storage(cgka_traits::StorageError::Busy(_)))
+        ));
+        assert_eq!(
+            wrap_source_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "validly framed PQ envelope queries wrap keys and preserves transient storage errors"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_pq_only_policy_rejects_kind_444_but_preserves_442_recovery_and_pairing() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let receiver_member = MemberId::new(receiver.public_key().to_bytes().to_vec());
+        let (target, local) = test_wrap_keypair(
+            [0x55; 32],
+            vec![0xcc; 48],
+            cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+        );
+        let sender_sealer = sealer(&sender);
+        let strict_receiver = sealer(&receiver)
+            .with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![local])))
+            .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly);
+
+        // Legacy kind 444 is rejected with LegacyWelcomeRejected.
+        let legacy_msg = sender_sealer
+            .seal_welcome(&outbound(
+                &receiver_member,
+                b"legacy-mls-welcome".to_vec(),
+                sample_welcome_metadata(),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            strict_receiver.unseal(&legacy_msg).await,
+            Err(PeelerError::LegacyWelcomeRejected)
+        ));
+
+        // PQ kind 442 is accepted cleanly.
+        let pq_msg = sender_sealer
+            .seal_welcome(&outbound(
+                &receiver_member,
+                b"pq-mls-welcome".to_vec(),
+                WelcomeMetadata {
+                    pq_wrap: Some(target),
+                    ..sample_welcome_metadata()
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(strict_receiver.unseal(&pq_msg).await.is_ok());
+
+        // Group recovery (1159) and device pairing (452) are NOT rejected by StrictPqOnly.
+        let recovery_msg = sender_sealer
+            .seal_group_recovery(
+                &GroupRecoveryMessage {
+                    group_id: cgka_traits::GroupId::new(vec![0x11; 16]),
+                    request_id: [0x08; 32],
+                    expires_at: 2_000_000_000,
+                    body: cgka_traits::group_recovery::GroupRecoveryBody::Request {
+                        device_key_hash: [0x09; 32],
+                    },
+                },
+                &receiver_member,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            strict_receiver.open_account_gift_wrap(&recovery_msg).await,
+            Ok(AccountGiftWrap::GroupRecovery(_))
+        ));
+
+        let pairing_rumor = EventBuilder::new(Kind::Custom(452), "pairing-payload")
+            .finalize_unsigned(sender.public_key());
+        let pairing_wrap = crate::gift_wrap_rumor(
+            Arc::new(sender.clone()),
+            receiver.public_key(),
+            pairing_rumor,
+        )
+        .await
+        .unwrap();
+        let pairing_msg = NostrTransportEvent::from_nostr_event(&pairing_wrap)
+            .unwrap()
+            .to_transport_message()
+            .unwrap();
+        assert!(matches!(
+            strict_receiver.open_account_gift_wrap(&pairing_msg).await,
+            Ok(AccountGiftWrap::Other(_))
         ));
     }
 }

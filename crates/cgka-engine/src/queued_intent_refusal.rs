@@ -134,6 +134,7 @@ fn reports_the_device(error: &EngineError) -> bool {
         | EngineError::InvalidWelcome
         | EngineError::MissingWelcomeKeyPackage
         | EngineError::WelcomeNotAddressedToThisDevice
+        | EngineError::WelcomeAuthorBlocked
         | EngineError::WelcomeAlreadyProcessed
         | EngineError::SiblingWelcomeHeld { .. }
         | EngineError::SiblingWelcomePredatesForget
@@ -152,16 +153,18 @@ impl<S: StorageProvider> Engine<S> {
     /// Run before it is queued, so the sender is answered at once rather than
     /// by a later [`GroupEvent::QueuedIntentRefused`].
     pub(crate) fn check_queued_key_packages(&self, intent: &SendIntent) -> Result<(), EngineError> {
-        let key_packages: Vec<_> = match intent {
-            SendIntent::Invite { key_packages, .. } => key_packages.iter().collect(),
-            SendIntent::AddOwnAccountDevices { siblings, .. } => siblings
-                .iter()
-                .map(|sibling| &sibling.key_package)
-                .collect(),
-            _ => return Ok(()),
-        };
-        for key_package in key_packages {
-            self.parse_key_package(key_package)?;
+        match intent {
+            SendIntent::Invite { key_packages, .. } => {
+                for key_package in key_packages {
+                    self.parse_key_package(key_package)?;
+                }
+            }
+            SendIntent::AddOwnAccountDevices { siblings, .. } => {
+                for sibling in siblings {
+                    self.parse_sibling_key_package(&sibling.key_package)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

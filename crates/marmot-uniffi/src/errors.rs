@@ -998,19 +998,30 @@ impl MarmotKitError {
             // app-distinguishable variant rather than flattening it into the
             // untyped `Runtime` bucket. `StorageError::is_transient()` is the
             // single source of truth for which storage errors are transient.
-            EngineError::Storage(storage_err) if storage_err.is_transient() => Self::StorageBusy {
-                details: storage_err.to_string(),
-            },
-            // Engine work racing a close for suspension: an orderly end state,
-            // reported as such rather than as a runtime fault.
-            EngineError::Storage(storage_err) if storage_err.is_closed() => Self::StorageClosed {
-                details: storage_err.to_string(),
-            },
-            EngineError::Storage(storage_err @ cgka_traits::StorageError::Capacity(_)) => {
-                Self::StorageFull {
+            EngineError::Storage(storage_err)
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(storage_err))
+                if storage_err.is_transient() =>
+            {
+                Self::StorageBusy {
                     details: storage_err.to_string(),
                 }
             }
+            // Engine work racing a close for suspension: an orderly end state,
+            // reported as such rather than as a runtime fault.
+            EngineError::Storage(storage_err)
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(storage_err))
+                if storage_err.is_closed() =>
+            {
+                Self::StorageClosed {
+                    details: storage_err.to_string(),
+                }
+            }
+            EngineError::Storage(storage_err @ cgka_traits::StorageError::Capacity(_))
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(
+                storage_err @ cgka_traits::StorageError::Capacity(_),
+            )) => Self::StorageFull {
+                details: storage_err.to_string(),
+            },
             other => Self::Runtime {
                 details: other.to_string(),
             },

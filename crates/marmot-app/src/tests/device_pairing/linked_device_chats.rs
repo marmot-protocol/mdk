@@ -4464,7 +4464,7 @@ fn private_package_with_lifetime(
     let message: MlsMessageOut = bundle.key_package().clone().into();
     let package = KeyPackage::new(message.tls_serialize_detached().unwrap())
         .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
-    let metadata = marmot_session::key_package_metadata(&package).unwrap();
+    let metadata = marmot_session::private_key_package_metadata(&package).unwrap();
     storage
         .private_key_package_storage()
         .unwrap()
@@ -4592,13 +4592,13 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
         .find(|record| hex::encode(record.recipient_slot) == receiver)
         .unwrap();
     let older = older_private_package_without_retention(&laptop, &phone, &group, &newer);
-    let older_metadata = marmot_session::key_package_metadata(&older).unwrap();
+    let older_metadata = marmot_session::private_key_package_metadata(&older).unwrap();
     let mut older_refs = vec![older_metadata.key_package_ref_hex.clone()];
     let mut older_stock = vec![older];
     if plain.is_some() {
         let second = older_private_package_without_retention(&laptop, &phone, &group, &newer);
         older_refs.push(
-            marmot_session::key_package_metadata(&second)
+            marmot_session::private_key_package_metadata(&second)
                 .unwrap()
                 .key_package_ref_hex,
         );
@@ -4606,7 +4606,7 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
     }
     let newer_package = KeyPackage::new(newer.key_package)
         .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
-    let newer_metadata = marmot_session::key_package_metadata(&newer_package).unwrap();
+    let newer_metadata = marmot_session::private_key_package_metadata(&newer_package).unwrap();
     assert!(older_metadata.not_after < newer_metadata.not_after);
     assert!(
         !older_metadata
@@ -4752,7 +4752,7 @@ async fn hold_only_stock_lacking_retention(
         .find(|record| hex::encode(record.recipient_slot) == phone.slot_hex())
         .unwrap();
     let older = older_private_package_without_retention(laptop, phone, &group, &template);
-    let older_ref = marmot_session::key_package_metadata(&older)
+    let older_ref = marmot_session::private_key_package_metadata(&older)
         .unwrap()
         .key_package_ref_hex;
     let storage = phone.app.account_storage("alice").unwrap().app_storage();
@@ -5070,7 +5070,7 @@ async fn compatible_private_stock_keeps_usable_order_and_longest_fallback() {
     let references = packages
         .iter()
         .map(|package| {
-            marmot_session::key_package_metadata(package)
+            marmot_session::private_key_package_metadata(package)
                 .unwrap()
                 .key_package_ref_hex
         })
@@ -5153,7 +5153,7 @@ async fn compatible_private_stock_keeps_usable_order_and_longest_fallback() {
     // A new arrival must invalidate both, before E registers another waiter.
     let fresh = KeyPackage::new(template.key_package.clone())
         .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
-    let fresh_ref = marmot_session::key_package_metadata(&fresh)
+    let fresh_ref = marmot_session::private_key_package_metadata(&fresh)
         .unwrap()
         .key_package_ref_hex;
     hand_over_stock(&relay, &mut phone, &mut laptop, &group, vec![fresh.clone()]).await;

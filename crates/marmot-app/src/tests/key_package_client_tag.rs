@@ -374,7 +374,7 @@ async fn only_key_package_events_carry_the_client_tag() {
     for kind in [
         KIND_MARMOT_KEY_PACKAGE,
         1059,
-        444,
+        u64::from(transport_nostr_peeler::KIND_MARMOT_PQ_WELCOME_RUMOR),
         transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
         5,
         KIND_NIP65_RELAY_LIST,

@@ -54,6 +54,11 @@ pub struct WelcomeMetadata {
     pub relays: Vec<TransportEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratchet_tree_reference: Option<RatchetTreeReference>,
+    /// When the target KeyPackage carries valid `0x8014` (`NostrWelcomeWrapKeyV1`),
+    /// directs the inbox sealer to emit a standard NIP-59 `kind 442`
+    /// (`MarmotPqWelcomeV1`) outer envelope bound to this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_wrap: Option<crate::peeler::PqWelcomeWrapTarget>,
 }
 
 impl WelcomeMetadata {
@@ -64,6 +69,7 @@ impl WelcomeMetadata {
             key_package_ref: None,
             relays,
             ratchet_tree_reference: None,
+            pq_wrap: None,
         }
     }
 
@@ -74,6 +80,7 @@ impl WelcomeMetadata {
             key_package_ref: Some(key_package_ref),
             relays,
             ratchet_tree_reference: None,
+            pq_wrap: None,
         }
     }
 }

@@ -1318,7 +1318,7 @@ impl<S: StorageProvider> Engine<S> {
         );
         let mut parsed_kps = Vec::with_capacity(key_packages.len());
         for kp in key_packages {
-            let parsed = self.parse_key_package(kp)?;
+            let parsed = self.parse_sibling_key_package(kp)?;
             if parsed.ciphersuite() != mls_group.ciphersuite() {
                 return Err(EngineError::UnsupportedCiphersuite {
                     got: u16::from(parsed.ciphersuite()),

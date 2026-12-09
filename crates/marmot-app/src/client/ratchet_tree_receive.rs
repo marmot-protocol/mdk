@@ -22,8 +22,10 @@ use marmot_session::{
 };
 use serde::{Deserialize, Serialize};
 use storage_sqlite::{
-    ExpiredRatchetTreeInvite, HeldRatchetTreeWelcome, HeldRatchetTreeWelcomeKind, SqliteAppStorage,
-    StashedSiblingWelcome,
+    DEFAULT_MAX_HELD_IDENTITY_FREE_PER_ACCOUNT, DEFAULT_MAX_HELD_IDENTITY_FREE_PER_KEY_PACKAGE,
+    ExpiredRatchetTreeInvite, HeldRatchetTreeUpsertOutcome, HeldRatchetTreeWelcome,
+    HeldRatchetTreeWelcomeKind, SqliteAppStorage, StashedSiblingWelcome,
+    identity_free_held_partition_key, is_identity_free_held_partition,
 };
 use url::Url;
 
@@ -55,6 +57,10 @@ pub(crate) struct RatchetTreeFetchBudgets {
     pub(crate) max_hold_from_receipt_secs: u64,
     pub(crate) initial_retry_backoff_secs: u64,
     pub(crate) max_retry_backoff_secs: u64,
+    pub(crate) max_held_identity_free_per_key_package: usize,
+    pub(crate) max_held_identity_free_per_account: usize,
+    pub(crate) max_identity_free_download_bytes_window: u64,
+    pub(crate) max_identity_free_key_package_download_bytes_window: u64,
 }
 
 impl Default for RatchetTreeFetchBudgets {
@@ -73,6 +79,10 @@ impl Default for RatchetTreeFetchBudgets {
             max_hold_from_receipt_secs: 30 * 86_400,
             initial_retry_backoff_secs: 30,
             max_retry_backoff_secs: 3600,
+            max_held_identity_free_per_key_package: DEFAULT_MAX_HELD_IDENTITY_FREE_PER_KEY_PACKAGE,
+            max_held_identity_free_per_account: DEFAULT_MAX_HELD_IDENTITY_FREE_PER_ACCOUNT,
+            max_identity_free_download_bytes_window: 32 * 1024 * 1024,
+            max_identity_free_key_package_download_bytes_window: 16 * 1024 * 1024,
         }
     }
 }
@@ -83,6 +93,7 @@ impl Default for RatchetTreeFetchBudgets {
 pub(crate) struct RatchetTreeReceiveState {
     pub(crate) budgets: RatchetTreeFetchBudgets,
     account_downloads: VecDeque<(u64, u64)>,
+    identity_free_account_downloads: VecDeque<(u64, u64)>,
     sender_downloads: HashMap<String, VecDeque<(u64, u64)>>,
     in_flight_reservations: HashMap<String, (String, u64)>,
     next_rejoin_reservation_id: u64,
@@ -99,6 +110,13 @@ impl RatchetTreeReceiveState {
         {
             self.account_downloads.pop_front();
         }
+        while self
+            .identity_free_account_downloads
+            .front()
+            .is_some_and(|(ts, _)| *ts <= cutoff)
+        {
+            self.identity_free_account_downloads.pop_front();
+        }
         self.sender_downloads.retain(|_, entries| {
             while entries.front().is_some_and(|(ts, _)| *ts <= cutoff) {
                 entries.pop_front();
@@ -109,20 +127,37 @@ impl RatchetTreeReceiveState {
 
     fn available_download_budget(&mut self, sender_hex: &str, now: u64) -> u64 {
         self.prune_windows(now);
-        let account_spent: u64 = self
-            .account_downloads
+        let identity_free = is_identity_free_held_partition(sender_hex);
+        let account_downloads = if identity_free {
+            &self.identity_free_account_downloads
+        } else {
+            &self.account_downloads
+        };
+        let account_cap = if identity_free {
+            self.budgets.max_identity_free_download_bytes_window
+        } else {
+            self.budgets.max_download_bytes_window
+        };
+        let bucket_cap = if identity_free {
+            self.budgets
+                .max_identity_free_key_package_download_bytes_window
+        } else {
+            self.budgets.max_sender_download_bytes_window
+        };
+        let account_spent: u64 = account_downloads
             .iter()
             .map(|(_, bytes)| *bytes)
             .fold(0u64, u64::saturating_add);
         let account_reserved: u64 = self
             .in_flight_reservations
             .values()
+            .filter(|(reserved_sender, _)| {
+                is_identity_free_held_partition(reserved_sender) == identity_free
+            })
             .map(|(_, bytes)| *bytes)
             .fold(0u64, u64::saturating_add);
-        let account_remaining = self
-            .budgets
-            .max_download_bytes_window
-            .saturating_sub(account_spent.saturating_add(account_reserved));
+        let account_remaining =
+            account_cap.saturating_sub(account_spent.saturating_add(account_reserved));
 
         let sender_spent: u64 = self
             .sender_downloads
@@ -140,10 +175,8 @@ impl RatchetTreeReceiveState {
             .filter(|(reserved_sender, _)| reserved_sender == sender_hex)
             .map(|(_, bytes)| *bytes)
             .fold(0u64, u64::saturating_add);
-        let sender_remaining = self
-            .budgets
-            .max_sender_download_bytes_window
-            .saturating_sub(sender_spent.saturating_add(sender_reserved));
+        let sender_remaining =
+            bucket_cap.saturating_sub(sender_spent.saturating_add(sender_reserved));
 
         account_remaining.min(sender_remaining)
     }
@@ -183,7 +216,11 @@ impl RatchetTreeReceiveState {
             return;
         }
         self.prune_windows(now);
-        self.account_downloads.push_back((now, bytes));
+        if is_identity_free_held_partition(sender_hex) {
+            self.identity_free_account_downloads.push_back((now, bytes));
+        } else {
+            self.account_downloads.push_back((now, bytes));
+        }
         self.sender_downloads
             .entry(sender_hex.to_owned())
             .or_default()
@@ -361,11 +398,36 @@ pub(crate) fn is_deadline_expired(available_until: u64, now: u64, clock_skew_sec
 }
 
 fn external_sender_hex(peeled: &PeeledMessage) -> String {
-    peeled
-        .sender
-        .as_ref()
-        .map(|member| hex::encode(member.as_slice()))
-        .unwrap_or_default()
+    match &peeled.content {
+        PeeledContent::Welcome {
+            pq_welcome: Some(pq),
+            ..
+        } => identity_free_held_partition_key(&pq.key_package_ref),
+        _ => peeled
+            .sender
+            .as_ref()
+            .map(|member| hex::encode(member.as_slice()))
+            .unwrap_or_default(),
+    }
+}
+
+fn upsert_held_welcome_partitioned(
+    storage: &SqliteAppStorage,
+    budgets: &RatchetTreeFetchBudgets,
+    row: &HeldRatchetTreeWelcome,
+) -> Result<HeldRatchetTreeUpsertOutcome, AppError> {
+    let (max_per_bucket, max_per_account) =
+        if is_identity_free_held_partition(&row.transport_sender_hex) {
+            (
+                budgets.max_held_identity_free_per_key_package,
+                budgets.max_held_identity_free_per_account,
+            )
+        } else {
+            (budgets.max_held_per_sender, budgets.max_held_per_account)
+        };
+    storage
+        .upsert_held_ratchet_tree_welcome(row, max_per_bucket, max_per_account)
+        .map_err(Into::into)
 }
 
 fn reference_from_peeled(peeled: &PeeledMessage) -> Result<&RatchetTreeReference, EngineError> {
@@ -482,6 +544,11 @@ impl AppClient {
         available_until: u64,
         now: u64,
     ) -> Result<(), AppError> {
+        let transport_sender_hex = if is_identity_free_held_partition(transport_sender_hex) {
+            ""
+        } else {
+            transport_sender_hex
+        };
         storage.record_expired_ratchet_tree_invite(
             &ExpiredRatchetTreeInvite {
                 delivery_id_hex: delivery_id_hex.to_owned(),
@@ -512,7 +579,10 @@ impl AppClient {
         if storage.is_blocked_welcome_dismissed(delivery_id_hex)? {
             return Ok(true);
         }
-        if !sender_hex.is_empty() && storage.is_user_blocked(sender_hex)? {
+        if !sender_hex.is_empty()
+            && !is_identity_free_held_partition(sender_hex)
+            && storage.is_user_blocked(sender_hex)?
+        {
             storage.dismiss_blocked_welcome(delivery_id_hex)?;
             return Ok(true);
         }
@@ -661,7 +731,9 @@ impl AppClient {
         })
         .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
 
-        let upsert = storage.upsert_held_ratchet_tree_welcome(
+        let upsert = upsert_held_welcome_partitioned(
+            &storage,
+            &self.ratchet_tree_receive.budgets,
             &HeldRatchetTreeWelcome {
                 delivery_id_hex,
                 kind: HeldRatchetTreeWelcomeKind::External,
@@ -674,8 +746,6 @@ impl AppClient {
                 attempts: 0,
                 payload_json,
             },
-            self.ratchet_tree_receive.budgets.max_held_per_sender,
-            self.ratchet_tree_receive.budgets.max_held_per_account,
         )?;
         if upsert.inserted_or_updated {
             self.note_ratchet_tree_fetch_changed();
@@ -1700,12 +1770,7 @@ impl AppClient {
         }
         let mut added_hold = false;
         for row in to_hold {
-            if storage
-                .upsert_held_ratchet_tree_welcome(
-                    &row,
-                    self.ratchet_tree_receive.budgets.max_held_per_sender,
-                    self.ratchet_tree_receive.budgets.max_held_per_account,
-                )?
+            if upsert_held_welcome_partitioned(&storage, &self.ratchet_tree_receive.budgets, &row)?
                 .inserted_or_updated
             {
                 added_hold = true;

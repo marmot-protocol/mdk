@@ -112,6 +112,7 @@ pub use feature_registry::FeatureRegistry;
 pub use group_lifecycle::RatchetTreeFetchInspection;
 pub use key_package::{
     KeyPackageMetadata, KeyPackageRetirementReport, key_package_member_id, key_package_metadata,
+    private_key_package_metadata,
 };
 pub use publish::RollbackPass;
 pub use push_v2::{

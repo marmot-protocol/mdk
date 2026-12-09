@@ -227,8 +227,10 @@ pub(crate) fn terminal_welcome_error(error: &EngineError) -> bool {
             | EngineError::Peeler(cgka_traits::error::PeelerError::Malformed(_))
             | EngineError::Peeler(cgka_traits::error::PeelerError::InvalidSignature)
             | EngineError::Peeler(cgka_traits::error::PeelerError::WrongRecipient)
+            | EngineError::Peeler(cgka_traits::error::PeelerError::LegacyWelcomeRejected)
             | EngineError::Serialize(_)
             | EngineError::InvalidWelcome
+            | EngineError::WelcomeAuthorBlocked
             | EngineError::UnexpectedDeviceGroupWelcome
             | EngineError::MissingWelcomeKeyPackage
             | EngineError::InvalidCredentialIdentity(_)
@@ -398,6 +400,7 @@ struct WelcomeRouteAuthInput<'a> {
     welcome_ciphersuite: Ciphersuite,
     key_package_claim: Option<&'a MessageId>,
     key_package_ref_claim: Option<&'a [u8]>,
+    pq_welcome: Option<&'a cgka_traits::ingest::PqWelcomeProvenance>,
     welcome_digest: [u8; 32],
     matched_key_package_ref: Option<Vec<u8>>,
     route: &'a WelcomeRoute,
@@ -704,7 +707,7 @@ impl<S: StorageProvider> Engine<S> {
         {
             let mut candidates = Vec::new();
             for sibling in siblings {
-                let Ok(parsed) = self.parse_key_package(&sibling.key_package) else {
+                let Ok(parsed) = self.parse_sibling_key_package(&sibling.key_package) else {
                     continue;
                 };
                 let had = capabilities_of_key_package(&parsed);
@@ -1218,6 +1221,7 @@ impl<S: StorageProvider> Engine<S> {
             local_copy_install_epoch: EpochId(mls_group.epoch().as_u64()),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
             leaf_incarnations: crate::reinit::init_group_leaf_incarnations(
                 mls_group,
@@ -1254,6 +1258,8 @@ impl<S: StorageProvider> Engine<S> {
                     },
                     metadata: welcome_metadata_for_key_package(
                         source_kp,
+                        parsed_kp,
+                        key_package_ref.as_slice(),
                         welcome_relays.as_deref(),
                     )?,
                 });
@@ -1935,6 +1941,7 @@ impl<S: StorageProvider> Engine<S> {
                             key_package_event_id: MessageId::new(Vec::new()),
                             key_package_ref: None,
                             ratchet_tree_reference: Some(preview_ref.clone()),
+                            pq_wrap: None,
                         });
                     }
                     welcome
@@ -2461,6 +2468,7 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id: None,
                 key_package_ref: None,
                 ratchet_tree_reference: welcome.ratchet_tree.clone(),
+                pq_welcome: None,
             },
             origin: msg.clone(),
         };
@@ -2492,6 +2500,7 @@ impl<S: StorageProvider> Engine<S> {
             welcome_ciphersuite,
             key_package_claim,
             key_package_ref_claim,
+            pq_welcome,
             welcome_digest,
             matched_key_package_ref,
             route,
@@ -2499,7 +2508,45 @@ impl<S: StorageProvider> Engine<S> {
         if key_package_claim.is_some() && key_package_ref_claim.is_some() {
             return Err(EngineError::InvalidWelcome);
         }
-        let consumed_key_package_ref = if let Some(claimed_ref) = key_package_ref_claim {
+        if pq_welcome.is_some() && (key_package_claim.is_some() || key_package_ref_claim.is_some())
+        {
+            return Err(EngineError::InvalidWelcome);
+        }
+        if pq_welcome.is_some() && !matches!(route, WelcomeRoute::Delivery) {
+            return Err(EngineError::InvalidWelcome);
+        }
+        let consumed_key_package_ref = if let Some(pq) = pq_welcome {
+            if !matches!(
+                pq.delivery_kind,
+                cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED
+                    | cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT
+            ) {
+                return Err(EngineError::InvalidWelcome);
+            }
+            match matched_key_package_ref {
+                Some(matched_ref) if matched_ref == pq.key_package_ref => matched_ref,
+                Some(_) => return Err(EngineError::InvalidWelcome),
+                None => {
+                    if self.has_accepted_reinit_digest_in(storage, &welcome_digest)? {
+                        return Err(EngineError::WelcomeAlreadyProcessed);
+                    }
+                    let has_local_key = pq.delivery_kind
+                        == cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT
+                        && crate::private_key_packages::issued_record(
+                            storage,
+                            &pq.key_package_ref,
+                        )?
+                        .is_some();
+                    let has_local_wrap = pq.delivery_kind
+                        == cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED
+                        && storage.welcome_wrap_key(&pq.key_package_ref)?.is_some();
+                    if has_local_key || has_local_wrap {
+                        return Err(EngineError::MissingWelcomeKeyPackage);
+                    }
+                    return Err(EngineError::WelcomeNotAddressedToThisDevice);
+                }
+            }
+        } else if let Some(claimed_ref) = key_package_ref_claim {
             match matched_key_package_ref {
                 Some(matched_ref) if matched_ref.as_slice() == claimed_ref => matched_ref,
                 _ => {
@@ -2562,7 +2609,11 @@ impl<S: StorageProvider> Engine<S> {
             crate::private_key_packages::issued_record(storage, &consumed_key_package_ref)?;
         let (sibling_record, reinit_offer_record) = match (route, issued) {
             (WelcomeRoute::Delivery, None) => {
-                if key_package_ref_claim.is_some() {
+                if key_package_ref_claim.is_some()
+                    || pq_welcome.is_some_and(|pq| {
+                        pq.delivery_kind != cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED
+                    })
+                {
                     return Err(EngineError::ReInitPredecessorMismatch);
                 }
                 (None, None)
@@ -2570,7 +2621,11 @@ impl<S: StorageProvider> Engine<S> {
             (WelcomeRoute::Delivery, Some(record))
                 if matches!(record.kind, PrivateKeyPackageKind::ReInitOffer { .. }) =>
             {
-                if key_package_claim.is_some() {
+                if key_package_claim.is_some()
+                    || pq_welcome.is_some_and(|pq| {
+                        pq.delivery_kind != cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT
+                    })
+                {
                     return Err(EngineError::ReInitPredecessorMismatch);
                 }
                 (None, Some(record))
@@ -2924,6 +2979,7 @@ impl<S: StorageProvider> Engine<S> {
             key_package_claim,
             key_package_ref_claim,
             ratchet_tree_reference,
+            pq_welcome,
         ) = match &peeled.content {
             cgka_traits::ingest::PeeledContent::Welcome {
                 bytes,
@@ -2931,12 +2987,14 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id,
                 key_package_ref,
                 ratchet_tree_reference,
+                pq_welcome,
             } => (
                 bytes.as_slice(),
                 *created_at,
                 key_package_event_id.as_ref(),
                 key_package_ref.as_deref(),
                 ratchet_tree_reference.as_ref(),
+                pq_welcome.as_ref(),
             ),
             _ => {
                 return Ok(RatchetTreeFetchInspection::Rejected(EngineError::Peeler(
@@ -2946,7 +3004,10 @@ impl<S: StorageProvider> Engine<S> {
                 )));
             }
         };
-        if key_package_claim.is_some() && key_package_ref_claim.is_some() {
+        if (key_package_claim.is_some() && key_package_ref_claim.is_some())
+            || (pq_welcome.is_some()
+                && (key_package_claim.is_some() || key_package_ref_claim.is_some()))
+        {
             return Ok(RatchetTreeFetchInspection::Rejected(
                 EngineError::InvalidWelcome,
             ));
@@ -3019,6 +3080,7 @@ impl<S: StorageProvider> Engine<S> {
                     welcome_ciphersuite,
                     key_package_claim,
                     key_package_ref_claim,
+                    pq_welcome,
                     welcome_digest,
                     matched_key_package_ref: first_held,
                     route: &route,
@@ -3032,6 +3094,16 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 Err(storage_err @ EngineError::Storage(_)) => return Err(storage_err),
                 Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
+            };
+            // For PQ Welcomes, `reset_cutoff` is checked against the local
+            // wrap key's creation time rather than the randomized NIP-59 rumor
+            // timestamp; transport-level UI/reinit timestamps stay distinct.
+            let reset_cutoff_welcome_time = if pq_welcome.is_some() {
+                storage
+                    .welcome_wrap_key(&consumed_key_package_ref)?
+                    .map(|wrap_key| wrap_key.created_at)
+            } else {
+                welcome_created_at
             };
             let Some((matched_ref, matched_bundle)) = matched else {
                 return Ok(RatchetTreeFetchInspection::Rejected(
@@ -3171,7 +3243,7 @@ impl<S: StorageProvider> Engine<S> {
                         join_builder.processed_welcome(),
                         welcome_ciphersuite,
                         consumed_key_package_ref,
-                        welcome_created_at,
+                        reset_cutoff_welcome_time,
                         None,
                         Some(&tombstone.new_group_id),
                         inspect_at,
@@ -3196,7 +3268,7 @@ impl<S: StorageProvider> Engine<S> {
                         &processed,
                         welcome_ciphersuite,
                         consumed_key_package_ref,
-                        welcome_created_at,
+                        reset_cutoff_welcome_time,
                         sibling_record.as_ref(),
                         None,
                         inspect_at,
@@ -3236,6 +3308,7 @@ impl<S: StorageProvider> Engine<S> {
             key_package_claim,
             key_package_ref_claim,
             ratchet_tree_reference,
+            pq_welcome,
         ) = match &peeled.content {
             cgka_traits::ingest::PeeledContent::Welcome {
                 bytes,
@@ -3243,12 +3316,14 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id,
                 key_package_ref,
                 ratchet_tree_reference,
+                pq_welcome,
             } => (
                 bytes.as_slice(),
                 *created_at,
                 key_package_event_id.as_ref(),
                 key_package_ref.as_deref(),
                 ratchet_tree_reference.as_ref(),
+                pq_welcome.as_ref(),
             ),
             _ => {
                 return Err(EngineError::Peeler(
@@ -3258,7 +3333,10 @@ impl<S: StorageProvider> Engine<S> {
                 ));
             }
         };
-        if key_package_claim.is_some() && key_package_ref_claim.is_some() {
+        if (key_package_claim.is_some() && key_package_ref_claim.is_some())
+            || (pq_welcome.is_some()
+                && (key_package_claim.is_some() || key_package_ref_claim.is_some()))
+        {
             return Err(EngineError::InvalidWelcome);
         }
         let welcome_digest: [u8; 32] = Sha256::digest(welcome_bytes).into();
@@ -3335,11 +3413,23 @@ impl<S: StorageProvider> Engine<S> {
                     welcome_ciphersuite,
                     key_package_claim,
                     key_package_ref_claim,
+                    pq_welcome,
                     welcome_digest,
                     matched_key_package_ref: first_held,
                     route: &route,
                 },
             )?;
+            // `reset_cutoff_welcome_time` anchors the local reset cutoff check
+            // (and conservative lower-bound history floor) to the `wrap_sk`
+            // creation time on `kind 442` Welcomes, while keeping exact
+            // transport timestamps separate for deferred ReInit & UI rows.
+            let reset_cutoff_welcome_time = if pq_welcome.is_some() {
+                storage
+                    .welcome_wrap_key(&consumed_key_package_ref)?
+                    .map(|wrap_key| wrap_key.created_at)
+            } else {
+                welcome_created_at
+            };
 
             let pending = StagedWelcome::process_resuming_welcome(&provider, &join_config, welcome)
                 .map_err(classify_openmls_reinit_welcome_error)?;
@@ -3436,6 +3526,7 @@ impl<S: StorageProvider> Engine<S> {
                                     key_package_event_id: key_package_claim.cloned(),
                                     key_package_ref: key_package_ref_claim.map(|r| r.to_vec()),
                                     ratchet_tree: ratchet_tree.map(|b| b.to_vec()),
+                                    pq_welcome: pq_welcome.cloned(),
                                 }),
                             });
                             return Err(EngineError::ReInitDeferred);
@@ -3506,7 +3597,8 @@ impl<S: StorageProvider> Engine<S> {
                     }
                     let reset_cutoff = storage.group_local_reset_cutoff(&group_id)?;
                     if let Some(cutoff) = reset_cutoff
-                        && welcome_created_at.is_none_or(|created_at| created_at <= cutoff)
+                        && reset_cutoff_welcome_time
+                            .is_none_or(|created_at| created_at <= cutoff)
                     {
                         return Err(EngineError::InvalidWelcome);
                     }
@@ -3638,7 +3730,7 @@ impl<S: StorageProvider> Engine<S> {
                         storage,
                         &group_id,
                         &consumed_key_package_ref,
-                        welcome_created_at,
+                        reset_cutoff_welcome_time,
                         sibling_record.is_some(),
                     )?;
 
@@ -3727,8 +3819,16 @@ impl<S: StorageProvider> Engine<S> {
                         .map_err(|_| EngineError::InvalidWelcome)?;
                     let welcome_sender_id =
                         crate::identity::validated_member_id_of_leaf(welcome_sender)?;
+                    if pq_welcome.is_some()
+                        && let Some(checker) = &self.welcome_author_block_checker
+                        && checker.is_welcome_author_blocked(&welcome_sender_id)?
+                    {
+                        return Err(EngineError::WelcomeAuthorBlocked);
+                    }
                     let welcome_sender_key = welcome_sender.signature_key().as_slice().to_vec();
-                    if dated_reset.is_some() && peeled.sender.as_ref() != Some(&welcome_sender_id)
+                    if dated_reset.is_some()
+                        && pq_welcome.is_none()
+                        && peeled.sender.as_ref() != Some(&welcome_sender_id)
                     {
                         return Err(EngineError::InvalidWelcome);
                     }
@@ -3815,6 +3915,7 @@ impl<S: StorageProvider> Engine<S> {
                                                 key_package_ref: key_package_ref_claim
                                                     .map(|r| r.to_vec()),
                                                 ratchet_tree: ratchet_tree.map(|b| b.to_vec()),
+                                                pq_welcome: pq_welcome.cloned(),
                                             }),
                                         });
                                         return Err(EngineError::ReInitDeferred);
@@ -4043,8 +4144,14 @@ impl<S: StorageProvider> Engine<S> {
                 },
                 local_copy_install_epoch: EpochId(mls_group.epoch().as_u64()),
                 self_removed_sibling_slots: Default::default(),
-                local_copy_welcome_created_at: welcome_created_at
+                // For `kind 442` PQ Welcomes, store the local wrap key's
+                // creation time clamped to `joined_at` as a safe lower bound
+                // for offline catch-up floors and rejoin debt retirement, while
+                // flagging `local_copy_welcome_created_at_is_lower_bound = true`
+                // so UI timestamps do not display the KeyPackage's age.
+                local_copy_welcome_created_at: reset_cutoff_welcome_time
                     .map(|created_at| created_at.min(joined_at)),
+                local_copy_welcome_created_at_is_lower_bound: pq_welcome.is_some(),
                 device_roster_departures: Vec::new(),
                 leaf_incarnations: crate::reinit::init_group_leaf_incarnations(
                     &mls_group,
@@ -4589,8 +4696,29 @@ pub(crate) fn welcome_relays_for_group(
 
 pub(crate) fn welcome_metadata_for_key_package(
     key_package: &KeyPackage,
+    parsed_key_package: &openmls::prelude::KeyPackage,
+    key_package_ref: &[u8],
     relays: Option<&[TransportEndpoint]>,
 ) -> Result<Option<WelcomeMetadata>, EngineError> {
+    let pq_wrap = crate::key_package::welcome_wrap_target_for_published_key_package(
+        parsed_key_package,
+        key_package_ref,
+    )?;
+    if let Some(pq_wrap) = pq_wrap {
+        return Ok(Some(WelcomeMetadata {
+            key_package_event_id: key_package
+                .source
+                .as_ref()
+                .map(|source| source.event_id.clone())
+                .unwrap_or_else(|| MessageId::new(Vec::new())),
+            key_package_ref: Some(key_package_ref.to_vec()),
+            relays: relays
+                .map(<[TransportEndpoint]>::to_vec)
+                .unwrap_or_default(),
+            ratchet_tree_reference: None,
+            pq_wrap: Some(pq_wrap),
+        }));
+    }
     let Some(relays) = relays else {
         return Ok(None);
     };
@@ -4602,6 +4730,7 @@ pub(crate) fn welcome_metadata_for_key_package(
         key_package_ref: None,
         relays: relays.to_vec(),
         ratchet_tree_reference: None,
+        pq_wrap: None,
     }))
 }
 

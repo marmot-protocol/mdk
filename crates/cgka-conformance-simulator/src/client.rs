@@ -2489,6 +2489,7 @@ impl HarnessClient {
             Arc::new(self.signer.clone()),
             Arc::new(cgka_traits::SystemWallClock),
         )
+        .with_welcome_wrap_key_source(Arc::new(self.storage().clone()))
     }
 
     pub(crate) async fn try_confirm(

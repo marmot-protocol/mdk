@@ -803,6 +803,7 @@ fn removal_and_readd_at_same_leaf_index_reusing_last_resort_kp_isolates_records(
             key_package_event_id: None,
             ratchet_tree_reference: None,
             key_package_ref: None,
+            pq_welcome: None,
         },
         origin: readd_welcome.clone(),
     };
