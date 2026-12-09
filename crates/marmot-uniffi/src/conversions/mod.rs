@@ -589,6 +589,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -698,6 +699,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: Some(item),
             timeline_order_seq: 9,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -769,6 +771,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -827,6 +830,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 

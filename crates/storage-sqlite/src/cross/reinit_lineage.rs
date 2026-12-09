@@ -272,6 +272,7 @@ impl SqliteAccountStorage {
                     pred_existed,
                 )?;
                 prune_superseded_chain_read_items_tx(&conn, &head_hex)?;
+                reproject_stitched_chain_if_needed_tx(&conn, &succ_hex, &head_hex)?;
                 reanchor_head_read_order_class_tx(&conn, &head_hex, &source_chain_before)?;
                 conn.execute_cached(
                     "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
@@ -627,6 +628,7 @@ fn stitch_single_edge_tx(
     }
     carry_over_versioned_settings_and_small_state_tx(conn, &pred_hex, &head_hex, pred_projected)?;
     prune_superseded_chain_read_items_tx(conn, &head_hex)?;
+    reproject_stitched_chain_if_needed_tx(conn, &succ_hex, &head_hex)?;
 
     reanchor_head_read_order_class_tx(conn, &head_hex, &source_chain_before)?;
     conn.execute_cached(
@@ -642,6 +644,44 @@ fn stitch_single_edge_tx(
         new_ciphersuite: edge.new_ciphersuite,
         stitched_at,
     }))
+}
+
+fn reproject_stitched_chain_if_needed_tx(
+    conn: &Connection,
+    succ_hex: &str,
+    head_hex: &str,
+) -> StorageResult<()> {
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, head_hex)?;
+    let Some(split) = chain.iter().position(|hop| hop == succ_hex) else {
+        return Ok(());
+    };
+    if split == 0 || split >= chain.len() {
+        return Ok(());
+    }
+    let side_has_app_events = |hops: &[String]| -> StorageResult<bool> {
+        if hops.is_empty() {
+            return Ok(false);
+        }
+        let placeholders = crate::in_placeholders(hops.len());
+        let values: Vec<rusqlite::types::Value> = hops
+            .iter()
+            .cloned()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        conn.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM app_events WHERE group_id_hex IN ({placeholders}))"
+        ))
+        .storage()?
+        .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
+        .storage()
+    };
+    if side_has_app_events(&chain[..split])? && side_has_app_events(&chain[split..])? {
+        crate::app::timeline::rebuild_message_timeline_preserving_recovered_tags_tx(
+            conn, head_hex,
+        )?;
+        crate::app::chat_list::refresh_existing_chat_list_row_tx(conn, head_hex)?;
+    }
+    Ok(())
 }
 
 fn insert_app_continuity_edge_tx(
@@ -2326,5 +2366,256 @@ mod tests {
             .ensure_hidden_reinit_predecessor_for_import(&g0_hex, &g1_hex, 1, 0x0020, 801)
             .unwrap();
         assert_eq!(read_class(&g3_hex), 9);
+    }
+
+    #[test]
+    fn stitch_and_recovery_reproject_preexisting_cross_hop_modifiers_immediately() {
+        use cgka_traits::app_event::{
+            MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_EDIT, MARMOT_APP_EVENT_KIND_REACTION,
+        };
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+
+        let make_event = |group_hex: &str,
+                          msg_hex: &str,
+                          kind: u64,
+                          sender: &str,
+                          plaintext: &str,
+                          tags: Vec<Vec<String>>,
+                          recorded_at: u64,
+                          moderation_grant: bool| crate::StoredAppEvent {
+            group_id_hex: group_hex.to_owned(),
+            message_id_hex: msg_hex.to_owned(),
+            source_message_id_hex: Some(format!("src-{msg_hex}")),
+            source_epoch: Some(1),
+            direction: "received".to_owned(),
+            sender: sender.to_owned(),
+            plaintext: plaintext.to_owned(),
+            kind,
+            tags,
+            recorded_at,
+            received_at: recorded_at,
+            origin_commit_id: None,
+            moderation_grant,
+        };
+
+        // Part A: Ordinary continuity stitch reprojects pre-existing G2 modifiers over G1 targets.
+        let g1 = gid(101);
+        let g2 = gid(102);
+        let g1_hex = hex::encode(g1.as_slice());
+        let g2_hex = hex::encode(g2.as_slice());
+        let author = "aa".repeat(32);
+        let reactor = "bb".repeat(32);
+        let moderator = "cc".repeat(32);
+        let m_edit = "11".repeat(32);
+        let m_react = "22".repeat(32);
+        let m_del = "33".repeat(32);
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES ('{g1_hex}', '', 'member', 100), ('{g2_hex}', '', 'member', 200);"
+            ))
+            .unwrap();
+        }
+        app.record_app_event(&make_event(
+            &g1_hex,
+            &m_edit,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            &author,
+            "before edit",
+            Vec::new(),
+            10,
+            false,
+        ))
+        .unwrap();
+        app.record_app_event(&make_event(
+            &g1_hex,
+            &m_react,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            &author,
+            "react target",
+            Vec::new(),
+            11,
+            false,
+        ))
+        .unwrap();
+        app.record_app_event(&make_event(
+            &g1_hex,
+            &m_del,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            &author,
+            "delete target",
+            Vec::new(),
+            12,
+            false,
+        ))
+        .unwrap();
+
+        // Store cross-hop edit, reaction, and moderator removal on G2 BEFORE continuity exists.
+        app.record_app_event(&make_event(
+            &g2_hex,
+            &"e1".repeat(32),
+            MARMOT_APP_EVENT_KIND_EDIT,
+            &author,
+            "after edit",
+            vec![vec!["e".into(), m_edit.clone()]],
+            20,
+            false,
+        ))
+        .unwrap();
+        app.record_app_event(&make_event(
+            &g2_hex,
+            &"r1".repeat(32),
+            MARMOT_APP_EVENT_KIND_REACTION,
+            &reactor,
+            "🔥",
+            vec![vec!["e".into(), m_react.clone()]],
+            21,
+            false,
+        ))
+        .unwrap();
+        app.record_app_event_with_source(
+            &make_event(
+                &g2_hex,
+                &"d1".repeat(32),
+                4891,
+                &moderator,
+                r#"{"v":1,"action":"remove"}"#,
+                vec![vec!["e".into(), m_del.clone()]],
+                22,
+                true,
+            ),
+            None,
+            Some(cgka_traits::app_event::AppMessageAuthority {
+                source_context: [42; 32],
+                moderation_grant: true,
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            app.timeline_message(&g1_hex, &m_edit)
+                .unwrap()
+                .unwrap()
+                .plaintext,
+            "before edit"
+        );
+        assert!(
+            app.timeline_message(&g1_hex, &m_react)
+                .unwrap()
+                .unwrap()
+                .reactions
+                .by_emoji
+                .is_empty()
+        );
+        assert!(
+            !app.timeline_message(&g1_hex, &m_del)
+                .unwrap()
+                .unwrap()
+                .deleted
+        );
+
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: g1,
+                successor_group_id: g2,
+                old_group_epoch: EpochId(2),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .stitch_all_pending_reinit_continuity(300)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // First read after stitch must reflect all cross-hop modifiers immediately without another event write.
+        let edited_row = app.timeline_message(&g2_hex, &m_edit).unwrap().unwrap();
+        assert_eq!(edited_row.plaintext, "after edit");
+        assert!(edited_row.edit.is_some());
+        let reacted_row = app.timeline_message(&g2_hex, &m_react).unwrap().unwrap();
+        assert!(reacted_row.reactions.by_emoji.contains_key("🔥"));
+        let deleted_row = app.timeline_message(&g2_hex, &m_del).unwrap().unwrap();
+        assert!(deleted_row.deleted);
+
+        // Part B: Recovery continuity admission (`ensure_hidden_reinit_predecessor_for_import`)
+        // also reprojects pre-existing modifiers and refreshes any existing head chat_list_rows row immediately.
+        let g3 = gid(103);
+        let g4 = gid(104);
+        let g3_hex = hex::encode(g3.as_slice());
+        let g4_hex = hex::encode(g4.as_slice());
+        let m3 = "44".repeat(32);
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES ('{g3_hex}', '', 'member', 100), ('{g4_hex}', '', 'member', 200);
+                 INSERT INTO chat_list_rows(group_id_hex, updated_at)
+                 VALUES ('{g4_hex}', 200);"
+            ))
+            .unwrap();
+        }
+        app.record_app_event(&make_event(
+            &g3_hex,
+            &m3,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            &author,
+            "recovery before edit",
+            Vec::new(),
+            10,
+            false,
+        ))
+        .unwrap();
+        app.record_app_event(&make_event(
+            &g4_hex,
+            &"e3".repeat(32),
+            MARMOT_APP_EVENT_KIND_EDIT,
+            &author,
+            "recovery after edit",
+            vec![vec!["e".into(), m3.clone()]],
+            20,
+            false,
+        ))
+        .unwrap();
+        app.record_app_event(&make_event(
+            &g4_hex,
+            &"r3".repeat(32),
+            MARMOT_APP_EVENT_KIND_REACTION,
+            &reactor,
+            "✅",
+            vec![vec!["e".into(), m3.clone()]],
+            21,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            app.chat_list_row(&g4_hex)
+                .unwrap()
+                .unwrap()
+                .last_message
+                .is_none()
+        );
+
+        store
+            .ensure_hidden_reinit_predecessor_for_import(&g3_hex, &g4_hex, 1, 0x0020, 400)
+            .unwrap();
+        let rec_row = app.timeline_message(&g4_hex, &m3).unwrap().unwrap();
+        assert_eq!(rec_row.plaintext, "recovery after edit");
+        assert!(rec_row.edit.is_some());
+        assert!(rec_row.reactions.by_emoji.contains_key("✅"));
+        assert_eq!(
+            app.chat_list_row(&g4_hex)
+                .unwrap()
+                .unwrap()
+                .last_message
+                .expect("chat list preview refreshed on stitch")
+                .plaintext,
+            "recovery after edit"
+        );
     }
 }

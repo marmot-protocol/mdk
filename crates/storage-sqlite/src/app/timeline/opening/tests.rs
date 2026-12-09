@@ -1075,3 +1075,185 @@ fn user_blocks_recompute_counts_clear_preview_and_restore_retained_messages() {
     policy("d", 4, vec![]);
     assert!(app.chat_list_row(GROUP).unwrap().is_some());
 }
+
+#[test]
+fn reinit_stitched_conversation_window_anchors_and_read_state_across_hops() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = GROUP;
+    let g2 = "112233445566778899aabbccddeeff00";
+    for g in [g1, g2] {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', 100)",
+                [g],
+            )
+            .unwrap();
+    }
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(g2).unwrap()),
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(150),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(200).unwrap();
+
+    for (g, id, at) in [
+        (g1, "m1", 10),
+        (g1, "m2", 20),
+        (g2, "m3", 30),
+        (g2, "m4", 40),
+    ] {
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: g.to_owned(),
+            ..event(id, 1, at)
+        })
+        .unwrap();
+    }
+    app.mark_timeline_message_read(LOCAL, g1, "m2", &no_mentions)
+        .unwrap();
+    app.refresh_chat_list_row(LOCAL, g2, &no_mentions).unwrap();
+
+    let snapshot = app
+        .conversation_window(
+            g2,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Automatic,
+                    limit: 2,
+                },
+                before_anchor: Some(0),
+            },
+        )
+        .unwrap();
+    assert_eq!(ids(&snapshot), ["m3", "m4"]);
+    assert_eq!(
+        snapshot.anchor,
+        ConversationOpenAnchorOutcome::FirstUnread { index: 0 }
+    );
+    assert!(snapshot.page.has_more_before);
+    assert!(!snapshot.page.has_more_after);
+    assert_eq!(snapshot.read_state.unread_count, 2);
+
+    // Querying via predecessor hex resolves transparently to head g2.
+    let via_legacy = app
+        .conversation_window(
+            g1,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Automatic,
+                    limit: 2,
+                },
+                before_anchor: Some(0),
+            },
+        )
+        .unwrap();
+    assert_eq!(ids(&via_legacy), ["m3", "m4"]);
+}
+
+#[test]
+fn reinit_anchor_recovers_after_retroactive_predecessor_prepend_across_epoch_reset() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = GROUP;
+    let g2 = "fedcba9876543210fedcba9876543210";
+    for g in [g1, g2] {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', 100)",
+                [g],
+            )
+            .unwrap();
+    }
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(g2).unwrap()),
+            old_group_epoch: EpochId(5),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(150),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(200).unwrap();
+
+    // Seed m1 on G1 (epoch 5) and m2 on G2 (epoch 0 after reset).
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g1.to_owned(),
+        ..event("m1", 5, 10)
+    })
+    .unwrap();
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g2.to_owned(),
+        ..event("m2", 0, 20)
+    })
+    .unwrap();
+    app.initialize_chat_read_state(LOCAL, g2, &no_mentions)
+        .unwrap();
+    app.refresh_chat_list_row(LOCAL, g2, &no_mentions).unwrap();
+
+    // Open anchored on m2 in G2 with limit 1; before retroactive G1 prepend m1 is the only earlier row.
+    let initial = app
+        .conversation_window(
+            g2,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Message("m2".to_owned()),
+                    limit: 1,
+                },
+                before_anchor: Some(0),
+            },
+        )
+        .unwrap();
+    assert_eq!(ids(&initial), ["m2"]);
+    assert!(initial.page.has_more_before);
+
+    // Retroactively prepend m_late into G1 at higher epoch 6, chronologically before G2's epoch 0.
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g1.to_owned(),
+        ..event("m_late", 6, 15)
+    })
+    .unwrap();
+    app.refresh_chat_list_row(LOCAL, g2, &no_mentions).unwrap();
+
+    // Re-open anchored at m2 with limit 2 and before_anchor 1 so the window spans [m_late, m2].
+    let recovered = app
+        .conversation_window(
+            g2,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Message("m2".to_owned()),
+                    limit: 2,
+                },
+                before_anchor: Some(1),
+            },
+        )
+        .unwrap();
+    assert_eq!(ids(&recovered), ["m_late", "m2"]);
+    assert_eq!(recovered.page.messages[0].lineage_hop_index, 0);
+    assert_eq!(recovered.page.messages[1].lineage_hop_index, 1);
+    assert!(
+        recovered.page.messages[0].canonical_order_key()
+            < recovered.page.messages[1].canonical_order_key()
+    );
+    assert!(recovered.page.has_more_before);
+    assert!(!recovered.page.has_more_after);
+}

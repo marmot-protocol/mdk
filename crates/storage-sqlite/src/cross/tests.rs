@@ -1693,9 +1693,9 @@ fn stitched_reinit_predecessor_wipe_detaches_prefix_and_reanchors_surviving_head
                 ('{g1_hex}', 100),
                 ('{g2_hex}', 200),
                 ('{g3_hex}', 300);
-             INSERT INTO app_events(group_id_hex, message_id_hex, direction, kind, sender, plaintext, tags_json, recorded_at, received_at) VALUES
-                ('{g2_hex}', '{msg_g2}', 'received', 9, 'peer', 'm2', '[]', 200, 200),
-                ('{g3_hex}', '{msg_g3}', 'received', 9, 'peer', 'm3', '[]', 300, 300);
+             INSERT INTO app_events(group_id_hex, message_id_hex, direction, kind, sender, plaintext, tags_json, source_epoch, recorded_at, received_at) VALUES
+                ('{g2_hex}', '{msg_g2}', 'received', 9, 'peer', 'm2', '[]', 1, 200, 200),
+                ('{g3_hex}', '{msg_g3}', 'received', 9, 'peer', 'm3', '[]', 1, 300, 300);
              INSERT INTO conversation_read_state(group_id_hex, last_read_message_id_hex, last_read_timeline_at, initialized_at, updated_at, manually_marked_unread, last_read_order_class, last_read_order_primary, last_read_order_phase, last_read_order_at) VALUES
                 ('{g3_hex}', '{msg_g3}', 300, 10, 300, 0, 9, 1, 1, 300);
              INSERT INTO chat_list_unread_ready_groups(group_id_hex) VALUES ('{g3_hex}');"

@@ -88,45 +88,101 @@ pub(super) fn presentation_page_tx(
         .map(|(index, m)| Ok((index, m, optional_u64_to_i64(m.source_epoch)?)))
         .collect::<StorageResult<Vec<_>>>()?;
     if let Some((_, first, _)) = eligible.first() {
-        // 1 fixed parameter + 3 per eligible row <= 601, below the shared
-        // SQLite parameter budget. All interpolated values are local indices.
-        let values = eligible
-            .iter()
-            .enumerate()
-            .map(|(slot, (index, _, _))| {
-                format!(
-                    "({index}, ?{}, ?{}, ?{})",
-                    2 + slot * 3,
-                    3 + slot * 3,
-                    4 + slot * 3
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let authenticated_source = crate::app::group_system::authenticated_system_source_sql!("a");
-        let sql = format!(
-            "WITH requested(idx, message_id, plaintext, epoch) AS (VALUES {values})
-            SELECT requested.idx FROM requested JOIN app_events a
-              ON a.group_id_hex = ?1 AND a.message_id_hex = requested.message_id
-            WHERE {authenticated_source}
-              AND a.plaintext = requested.plaintext AND a.source_epoch IS requested.epoch"
-        );
         let canonical_group = canonical_group_id_hex(&first.group_id_hex);
-        let canonical_group = canonical_group.as_ref();
-        let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&canonical_group];
-        for (_, message, epoch) in &eligible {
-            parameters.extend([
-                &message.message_id_hex as &dyn rusqlite::ToSql,
-                &message.plaintext,
-                epoch,
-            ]);
-        }
-        let mut statement = conn.prepare(&sql).storage()?;
-        for index in statement
-            .query_map(params_from_iter(parameters), |r| r.get::<_, u32>(0))
-            .storage()?
-        {
-            system_rows[index.storage()? as usize] = true;
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(
+            conn,
+            canonical_group.as_ref(),
+        )?;
+        let authenticated_source = crate::app::group_system::authenticated_system_source_sql!("a");
+        if chain.len() <= 1 {
+            // 1 fixed parameter + 3 per eligible row <= 601, below the shared
+            // SQLite parameter budget. All interpolated values are local indices.
+            let values = eligible
+                .iter()
+                .enumerate()
+                .map(|(slot, (index, _, _))| {
+                    format!(
+                        "({index}, ?{}, ?{}, ?{})",
+                        2 + slot * 3,
+                        3 + slot * 3,
+                        4 + slot * 3
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "WITH requested(idx, message_id, plaintext, epoch) AS (VALUES {values})
+                SELECT requested.idx FROM requested JOIN app_events a
+                  ON a.group_id_hex = ?1 AND a.message_id_hex = requested.message_id
+                WHERE {authenticated_source}
+                  AND a.plaintext = requested.plaintext AND a.source_epoch IS requested.epoch"
+            );
+            let canonical_group = canonical_group.as_ref();
+            let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&canonical_group];
+            for (_, message, epoch) in &eligible {
+                parameters.extend([
+                    &message.message_id_hex as &dyn rusqlite::ToSql,
+                    &message.plaintext,
+                    epoch,
+                ]);
+            }
+            let mut statement = conn.prepare(&sql).storage()?;
+            for index in statement
+                .query_map(params_from_iter(parameters), |r| r.get::<_, u32>(0))
+                .storage()?
+            {
+                system_rows[index.storage()? as usize] = true;
+            }
+        } else {
+            let group_placeholders = (1..=chain.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let base_slot = chain.len() + 1;
+            let row_budget =
+                (super::SQLITE_BIND_PARAMETER_CHUNK.saturating_sub(chain.len()) / 3).max(1);
+            for chunk in eligible.chunks(row_budget) {
+                let values = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, (index, _, _))| {
+                        format!(
+                            "({index}, ?{}, ?{}, ?{})",
+                            base_slot + slot * 3,
+                            base_slot + 1 + slot * 3,
+                            base_slot + 2 + slot * 3
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "WITH requested(idx, message_id, plaintext, epoch) AS (VALUES {values})
+                    SELECT DISTINCT requested.idx FROM requested JOIN app_events a
+                      ON a.group_id_hex IN ({group_placeholders}) AND a.message_id_hex = requested.message_id
+                    WHERE {authenticated_source}
+                      AND a.plaintext = requested.plaintext AND a.source_epoch IS requested.epoch"
+                );
+                let mut parameters: Vec<rusqlite::types::Value> = chain
+                    .iter()
+                    .cloned()
+                    .map(rusqlite::types::Value::Text)
+                    .collect();
+                for (_, message, epoch) in chunk {
+                    parameters.push(rusqlite::types::Value::Text(message.message_id_hex.clone()));
+                    parameters.push(rusqlite::types::Value::Text(message.plaintext.clone()));
+                    parameters.push(match epoch {
+                        Some(v) => rusqlite::types::Value::Integer(*v),
+                        None => rusqlite::types::Value::Null,
+                    });
+                }
+                let mut statement = conn.prepare(&sql).storage()?;
+                for index in statement
+                    .query_map(params_from_iter(parameters), |r| r.get::<_, u32>(0))
+                    .storage()?
+                {
+                    system_rows[index.storage()? as usize] = true;
+                }
+            }
         }
     }
     drop(eligible);

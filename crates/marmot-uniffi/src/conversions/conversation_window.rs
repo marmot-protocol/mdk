@@ -637,6 +637,7 @@ impl ConversationConversionCache {
             agent_item: row.agent_item.clone(),
             agent_item_first_event_missing: row.agent_item_first_event_missing,
             timeline_order_seq: row.timeline_order_seq,
+            lineage_hop_index: row.lineage_hop_index,
         };
         let tokens = match cached.filter(|cached| {
             cached.source.kind == row.kind && cached.source.plaintext == row.plaintext
@@ -706,6 +707,7 @@ fn visible_row_key(row: &app::TimelineMessageRecord, trusted: bool) -> impl Part
         agent_item,
         agent_item_first_event_missing,
         timeline_order_seq: _,
+        lineage_hop_index: _,
     } = row;
     (
         (
@@ -897,6 +899,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 

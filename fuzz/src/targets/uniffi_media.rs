@@ -532,6 +532,7 @@ fn fuzz_timeline_media_projection_boundary(cursor: &mut BoundedCursor<'_>) {
         agent_item: None,
         agent_item_first_event_missing: false,
         timeline_order_seq: 0,
+        lineage_hop_index: 0,
     };
 
     let ffi_record = TimelineMessageRecordFfi::from(record);

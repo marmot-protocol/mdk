@@ -24,11 +24,65 @@ pub(crate) fn hop_class_offset(hop_idx: usize) -> u8 {
         .min(252)
 }
 
+pub(crate) fn hop_order_class_expr(
+    chain: &[String],
+    table_alias: &str,
+    column_name: &str,
+    params: &mut Vec<rusqlite::types::Value>,
+) -> String {
+    if chain.len() <= 1 {
+        return format!("{table_alias}.{column_name}");
+    }
+    let mut expr = format!("(CASE {table_alias}.group_id_hex");
+    for (hop_idx, group_id) in chain.iter().enumerate() {
+        let offset = i64::from(hop_class_offset(hop_idx));
+        expr.push_str(&format!(" WHEN ? THEN {offset}"));
+        params.push(rusqlite::types::Value::Text(group_id.clone()));
+    }
+    expr.push_str(&format!(" ELSE 0 END + {table_alias}.{column_name})"));
+    expr
+}
+
+pub(crate) fn hop_order_desc_clause(
+    chain: &[String],
+    column: &str,
+    params: &mut Vec<rusqlite::types::Value>,
+) -> String {
+    if chain.len() <= 1 {
+        return String::new();
+    }
+    let mut clause = format!("ORDER BY (CASE {column}");
+    for (hop_idx, group_id) in chain.iter().enumerate() {
+        clause.push_str(&format!(" WHEN ? THEN {hop_idx}"));
+        params.push(rusqlite::types::Value::Text(group_id.clone()));
+    }
+    clause.push_str(" ELSE 0 END) DESC");
+    clause
+}
+
+pub(crate) fn group_in_clause(column: &str, count: usize) -> String {
+    if count <= 1 {
+        format!("{column} = ?")
+    } else {
+        let placeholders = crate::in_placeholders(count);
+        format!("{column} IN ({placeholders})")
+    }
+}
+
 /// One persisted app-side `G_old -> G_new` continuity edge (`app_group_reinit_continuity`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AppReInitContinuityEdge {
     pub(crate) predecessor_group_id_hex: String,
     pub(crate) successor_group_id_hex: String,
+}
+
+pub(crate) fn has_any_continuity_tx(conn: &Connection) -> StorageResult<bool> {
+    conn.query_row_cached(
+        "SELECT EXISTS(SELECT 1 FROM app_group_reinit_continuity)",
+        [],
+        |row| row.get(0),
+    )
+    .storage()
 }
 
 pub(crate) fn all_reinit_continuity_edges_tx(
@@ -148,10 +202,13 @@ pub(crate) fn resolve_reinit_head_hex_tx(
     conn: &Connection,
     group_id_hex: &str,
 ) -> StorageResult<String> {
+    let canonical = canonical_group_id_hex(group_id_hex).into_owned();
+    if !has_any_continuity_tx(conn)? {
+        return Ok(canonical);
+    }
     let mut visited = HashSet::new();
-    let mut cursor = canonical_group_id_hex(group_id_hex).into_owned();
+    let mut cursor = canonical;
     visited.insert(cursor.clone());
-    let mut advanced = false;
     while let Some(next) = continuity_successor_hex_tx(conn, &cursor)? {
         if !visited.insert(next.clone()) {
             return Err(StorageError::Corruption(
@@ -159,23 +216,21 @@ pub(crate) fn resolve_reinit_head_hex_tx(
             ));
         }
         cursor = next;
-        advanced = true;
     }
-    if advanced {
-        Ok(cursor)
-    } else {
-        Ok(group_id_hex.to_owned())
-    }
+    Ok(cursor)
 }
 
 /// Return `[G1, G2, ..., Gk]` ordered oldest -> newest for any group in an
-/// authenticated `ReInit` continuity chain. Returns `[group_id_hex]` unchanged
+/// authenticated `ReInit` continuity chain. Returns `[canonical_group_id_hex]`
 /// when no continuity edge references `group_id_hex`.
 pub(crate) fn reinit_lineage_chain_hex_tx(
     conn: &Connection,
     group_id_hex: &str,
 ) -> StorageResult<Vec<String>> {
     let canonical = canonical_group_id_hex(group_id_hex).into_owned();
+    if !has_any_continuity_tx(conn)? {
+        return Ok(vec![canonical]);
+    }
     let mut prefix = Vec::new();
     let mut visited = HashSet::new();
     visited.insert(canonical.clone());
@@ -204,7 +259,7 @@ pub(crate) fn reinit_lineage_chain_hex_tx(
     }
 
     if prefix.is_empty() && suffix.is_empty() {
-        return Ok(vec![group_id_hex.to_owned()]);
+        return Ok(vec![canonical]);
     }
 
     prefix.reverse();
@@ -219,6 +274,9 @@ pub(crate) fn reinit_predecessors_up_to_hex_tx(
     group_id_hex: &str,
 ) -> StorageResult<Vec<String>> {
     let canonical = canonical_group_id_hex(group_id_hex).into_owned();
+    if !has_any_continuity_tx(conn)? {
+        return Ok(vec![canonical]);
+    }
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
     visited.insert(canonical.clone());
@@ -234,7 +292,7 @@ pub(crate) fn reinit_predecessors_up_to_hex_tx(
         cursor = prev;
     }
     if chain.is_empty() {
-        return Ok(vec![group_id_hex.to_owned()]);
+        return Ok(vec![canonical]);
     }
     chain.reverse();
     chain.push(canonical);
@@ -245,6 +303,9 @@ pub(crate) fn is_superseded_reinit_predecessor_tx(
     conn: &Connection,
     group_id_hex: &str,
 ) -> StorageResult<bool> {
+    if !has_any_continuity_tx(conn)? {
+        return Ok(false);
+    }
     conn.query_row_cached(
         "SELECT EXISTS(
             SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = ?1
@@ -263,10 +324,30 @@ mod tests {
     #[test]
     fn app_reinit_lineage_resolves_multihop_chain_and_head() {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        let g1 = "01".repeat(16);
-        let g2 = "02".repeat(16);
-        let g3 = "03".repeat(16);
-        let other = "09".repeat(16);
+        let g1 = "a1".repeat(16);
+        let g2 = "b2".repeat(16);
+        let g3 = "c3".repeat(16);
+        let other = "a9".repeat(16);
+        let other_upper = other.to_ascii_uppercase();
+        assert_ne!(other_upper, other);
+        assert_ne!(g1.to_ascii_uppercase(), g1);
+        assert_ne!(g2.to_ascii_uppercase(), g2);
+
+        {
+            let conn = store.lock().unwrap();
+            assert_eq!(
+                resolve_reinit_head_hex_tx(&conn, &other_upper).unwrap(),
+                other
+            );
+            assert_eq!(
+                reinit_lineage_chain_hex_tx(&conn, &other_upper).unwrap(),
+                vec![other.clone()]
+            );
+            assert_eq!(
+                reinit_predecessors_up_to_hex_tx(&conn, &other_upper).unwrap(),
+                vec![other.clone()]
+            );
+        }
 
         store
             .lock()
@@ -287,18 +368,29 @@ mod tests {
         );
         assert_eq!(resolve_reinit_head_hex_tx(&conn, &g2).unwrap(), g3);
         assert_eq!(resolve_reinit_head_hex_tx(&conn, &g3).unwrap(), g3);
-        assert_eq!(resolve_reinit_head_hex_tx(&conn, &other).unwrap(), other);
         assert_eq!(
-            reinit_lineage_chain_hex_tx(&conn, &g2).unwrap(),
+            resolve_reinit_head_hex_tx(&conn, &other_upper).unwrap(),
+            other
+        );
+        assert_eq!(
+            reinit_lineage_chain_hex_tx(&conn, &g2.to_ascii_uppercase()).unwrap(),
             vec![g1.clone(), g2.clone(), g3.clone()]
         );
         assert_eq!(
-            reinit_lineage_chain_hex_tx(&conn, &other).unwrap(),
+            reinit_lineage_chain_hex_tx(&conn, &other_upper).unwrap(),
             vec![other.clone()]
+        );
+        assert_eq!(
+            reinit_predecessors_up_to_hex_tx(&conn, &other_upper).unwrap(),
+            vec![other.clone()]
+        );
+        assert_eq!(
+            reinit_predecessors_up_to_hex_tx(&conn, &g2.to_ascii_uppercase()).unwrap(),
+            vec![g1.clone(), g2.clone()]
         );
         assert!(is_superseded_reinit_predecessor_tx(&conn, &g1).unwrap());
         assert!(is_superseded_reinit_predecessor_tx(&conn, &g2).unwrap());
         assert!(!is_superseded_reinit_predecessor_tx(&conn, &g3).unwrap());
-        assert!(!is_superseded_reinit_predecessor_tx(&conn, &other).unwrap());
+        assert!(!is_superseded_reinit_predecessor_tx(&conn, &other_upper).unwrap());
     }
 }

@@ -1444,6 +1444,9 @@ mod tests {
         assert!(standing().unwrap().pending_confirmation);
         moved(&mut seen, "a pending confirmation change");
 
+        execute("UPDATE account_groups SET reinitialized = 1 WHERE group_id_hex = ?1");
+        moved(&mut seen, "a reinitialized transition");
+
         execute(
             "UPDATE account_groups SET profile_name = 'renamed', archived = 1, updated_at = 1
              WHERE group_id_hex = ?1",

@@ -194,23 +194,55 @@ fn stored_row(
     group_id_hex: &str,
     message_id_hex: &str,
 ) -> StorageResult<Option<StoredRow>> {
+    let map_row = |row: &rusqlite::Row<'_>| {
+        let kind = u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default();
+        // Scrubbed or damaged tags read as none: the walk then follows
+        // the stored parent column alone.
+        let tags = row
+            .get::<_, String>(1)
+            .ok()
+            .and_then(|json| crate::tags_from_json(json).ok())
+            .unwrap_or_default();
+        Ok((kind, tags, row.get(2)?))
+    };
     let group_id_hex = canonical_group_id_hex(group_id_hex);
-    conn.query_row_cached(
+    if let Some(found) = conn
+        .query_row_cached(
+            "SELECT kind, tags_json, reply_to_message_id_hex FROM message_timeline
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            params![group_id_hex.as_ref(), message_id_hex],
+            map_row,
+        )
+        .optional()
+        .storage()?
+    {
+        return Ok(Some(found));
+    }
+    let chain =
+        crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group_id_hex.as_ref())?;
+    if chain.len() <= 1 {
+        return Ok(None);
+    }
+    let placeholders = crate::in_placeholders(chain.len());
+    let mut query_params: Vec<rusqlite::types::Value> = chain
+        .iter()
+        .cloned()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    query_params.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
+    let hop_order = crate::app::reinit_lineage::hop_order_desc_clause(
+        &chain,
+        "group_id_hex",
+        &mut query_params,
+    );
+    conn.prepare_cached(&format!(
         "SELECT kind, tags_json, reply_to_message_id_hex FROM message_timeline
-         WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-        params![group_id_hex.as_ref(), message_id_hex],
-        |row| {
-            let kind = u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default();
-            // Scrubbed or damaged tags read as none: the walk then follows
-            // the stored parent column alone.
-            let tags = row
-                .get::<_, String>(1)
-                .ok()
-                .and_then(|json| crate::tags_from_json(json).ok())
-                .unwrap_or_default();
-            Ok((kind, tags, row.get(2)?))
-        },
-    )
+         WHERE group_id_hex IN ({placeholders}) AND message_id_hex = ?
+         {hop_order}
+         LIMIT 1"
+    ))
+    .storage()?
+    .query_row(rusqlite::params_from_iter(query_params), map_row)
     .optional()
     .storage()
 }

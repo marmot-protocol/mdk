@@ -5927,14 +5927,10 @@ fn reinit_stitched_chat_list_aggregates_unread_mentions_projection_completeness_
     let app = store.app_storage();
     let g1 = "01".repeat(32);
     let g2 = "02".repeat(32);
-    let mut ag1 = group();
-    ag1.group_id_hex = g1.clone();
-    let mut ag2 = group();
-    ag2.group_id_hex = g2.clone();
     app.save_account_projection_state(
         &StoredAccountState {
             label: "alice".to_owned(),
-            groups: vec![ag1, ag2],
+            groups: vec![group_with_id(&g1), group_with_id(&g2)],
             ..StoredAccountState::default()
         },
         256,
@@ -6167,14 +6163,10 @@ fn reinit_retention_expiry_scan_uses_hop_cursor_on_predecessor_and_head() {
     let app = store.app_storage();
     let g1 = "01".repeat(32);
     let g2 = "02".repeat(32);
-    let mut ag1 = group();
-    ag1.group_id_hex = g1.clone();
-    let mut ag2 = group();
-    ag2.group_id_hex = g2.clone();
     app.save_account_projection_state(
         &StoredAccountState {
             label: "alice".to_owned(),
-            groups: vec![ag1, ag2],
+            groups: vec![group_with_id(&g1), group_with_id(&g2)],
             ..StoredAccountState::default()
         },
         256,
@@ -6249,14 +6241,10 @@ fn reinit_reconciling_head_local_send_preserves_shifted_read_marker_and_zero_unr
     let app = store.app_storage();
     let g1 = "11".repeat(32);
     let g2 = "12".repeat(32);
-    let mut ag1 = group();
-    ag1.group_id_hex = g1.clone();
-    let mut ag2 = group();
-    ag2.group_id_hex = g2.clone();
     app.save_account_projection_state(
         &StoredAccountState {
             label: "alice".to_owned(),
-            groups: vec![ag1, ag2],
+            groups: vec![group_with_id(&g1), group_with_id(&g2)],
             ..StoredAccountState::default()
         },
         256,
@@ -6367,6 +6355,15 @@ fn reinit_reconciling_head_local_send_preserves_shifted_read_marker_and_zero_unr
         )
         .unwrap();
     app.mark_timeline_message_read(LOCAL, &g2, "g1-msg", &no_mentions)
+        .unwrap();
+    // Corrupt G2's class first so rebuilding predecessor G1 actively proves it restores 1.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE conversation_read_state SET last_read_order_class = 9 WHERE group_id_hex = ?1",
+            rusqlite::params![&g2],
+        )
         .unwrap();
     app.rebuild_message_timeline_for_group(&g1).unwrap();
     let g1_synced_class: i64 = store
