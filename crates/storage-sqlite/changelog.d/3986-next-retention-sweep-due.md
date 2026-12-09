@@ -9,6 +9,7 @@
 ### Changed
 
 - `SqliteAppStorage::groups_with_expiring_app_events` steps through the groups holding an expiry with a few index seeks each, rather than walking every expiring row. A retention sweep, or a next-sweep read while an unread backlog keeps a group deferred, costs the number of such groups, not their rows (`#3986`).
+- The retention scan's unread check, which the sweep and the next-sweep read share, looks up each unread row's expiry instead of listing every expired message in the chat. A chat that one unread row holds back no longer costs its whole read history on each check (`#3986`).
 
 ### Fixed
 

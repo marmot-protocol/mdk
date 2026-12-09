@@ -97,9 +97,9 @@ impl AppClient {
         let skew_now_seconds =
             now_ms.saturating_sub(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS) / 1_000;
         let label = &self.state.label;
-        // Groups holding a row expired by the skew-adjusted now, found with one
-        // seek of the expiry-leading index; one that would prune makes a sweep
-        // due now, with no need to read the next expiry.
+        // Groups holding a row expired by the skew-adjusted now, found a few
+        // index seeks per group; one that would prune makes a sweep due now,
+        // with no need to read the next expiry.
         for group_id_hex in self
             .app
             .groups_with_expiring_app_events(label, skew_now_seconds)?

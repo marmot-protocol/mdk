@@ -2379,6 +2379,11 @@ fn retention_expiry_scan_tx(
     )?;
 
     let expired_unread = match read_state_tx(tx, group_id_hex)? {
+        // Each unread row looks up its own expiry through the unique
+        // `(group_id_hex, message_id_hex)` key, so the check walks the unread
+        // rows only. Listing the group's expired message ids instead cost its
+        // whole read history, which one unread row keeps from being pruned
+        // (mdk#3986).
         Some(read_state) if read_state.has_read_marker() => {
             let (cursor_sql, cursor_params) = unread_cursor_clause(&read_state, 4)?;
             let activity_filter = chat_list_activity_filter_sql("");
@@ -2392,9 +2397,10 @@ fn retention_expiry_scan_tx(
                     AND sender != ?2
                     AND {NOT_IMPORTED_SQL}
                     AND {NOT_AGENT_THREAD_WORDS_SQL}
-                    AND message_id_hex IN (
-                        SELECT message_id_hex FROM app_events
-                        WHERE group_id_hex = ?1 AND retention_expires_at <= ?3)
+                    AND EXISTS (SELECT 1 FROM app_events AS expiring
+                        WHERE expiring.group_id_hex = message_timeline.group_id_hex
+                          AND expiring.message_id_hex = message_timeline.message_id_hex
+                          AND expiring.retention_expires_at <= ?3)
                     AND {cursor_sql})"
             );
             let mut params = vec![

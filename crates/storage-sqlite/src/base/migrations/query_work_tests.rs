@@ -1065,3 +1065,74 @@ fn expiring_group_discovery_query_work() {
         assert_eq!(groups, ["aa", "bb"]);
     }
 }
+
+/// The retention scan's unread check costs the chat's unread rows, not its
+/// read history: with a read marker and one unread expired row holding the
+/// group back, 64 times more expired read rows take the same bounded work, and
+/// the scan still reports the group as held back by an unread row (mdk#3986).
+#[test]
+fn retention_scan_unread_check_query_work() {
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let seed = |store: &SqliteAccountStorage, first: i64, last: i64| {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(x) AS (VALUES(?1) UNION ALL SELECT x+1 FROM n WHERE x < ?2)
+                 INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                     direction, sender, plaintext, kind, tags_json, recorded_at, received_at,
+                     retention_seconds, retention_expires_at)
+                 SELECT 'aa', printf('%064x', x), printf('%064x', x),
+                     'received', 'sender', 'text', 9, '[]', x, x, 1, x + 1 FROM n",
+                [first, last],
+            )
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                     direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json)
+                 SELECT group_id_hex, message_id_hex, source_message_id_hex, direction, sender,
+                     plaintext, kind, tags_json, recorded_at, received_at,
+                     '{\"by_emoji\":{},\"user_reactions\":[]}' FROM app_events
+                 WHERE recorded_at BETWEEN ?1 AND ?2",
+                [first, last],
+            )
+            .unwrap();
+    };
+    let no_mentions = |_: &str, _: &[Vec<String>]| false;
+    for count in [256, 16_384] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at)
+                                VALUES ('aa', 'fixture', 0);",
+            )
+            .unwrap();
+        // Every row before the marker is read, then one more arrives unread.
+        seed(&store, 1, count);
+        app.initialize_chat_read_state("local", "aa", &no_mentions)
+            .unwrap();
+        app.mark_timeline_message_read("local", "aa", &format!("{count:064x}"), &no_mentions)
+            .unwrap();
+        seed(&store, count + 1, count + 1);
+        let scan = measured(
+            &store,
+            &format!("retention unread check rows={count}"),
+            400,
+            || {
+                app.retention_expiry_scan("local", "aa", 1_000_000, 999_995)
+                    .unwrap()
+            },
+        );
+        assert!(
+            scan.expired_unread,
+            "the one unread expired row holds the group back"
+        );
+        assert!(scan.expired_rows);
+    }
+}
