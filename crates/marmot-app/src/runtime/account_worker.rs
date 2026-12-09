@@ -869,6 +869,10 @@ pub(crate) enum AccountWorkerCommand {
         now_ms: u64,
         respond: oneshot::Sender<Result<RetentionSweepReport, AppError>>,
     },
+    NextRetentionSweepDue {
+        now_ms: u64,
+        respond: oneshot::Sender<Result<Option<u64>, AppError>>,
+    },
     RetryGroupConvergence {
         group_id: GroupId,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -9540,6 +9544,13 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::SweepExpiredRetention { now_ms, respond } => {
             crate::client::boxed(move || async move {
                 let result = client.sweep_expired_retention(now_ms);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::NextRetentionSweepDue { now_ms, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.next_retention_sweep_due(now_ms);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })

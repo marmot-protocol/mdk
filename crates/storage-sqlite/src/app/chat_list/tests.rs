@@ -5558,6 +5558,37 @@ fn groups_with_expiring_app_events_discovers_hidden_and_expired_groups_only() {
     );
 }
 
+/// The next expiry after a time is the earliest pinned one strictly after it,
+/// in any group, including one absent from the chat list; rows without an
+/// expiry never count, and none after the time means `None` (mdk#3986).
+#[test]
+fn earliest_retention_expiry_after_finds_the_next_pinned_expiry_in_any_group() {
+    let store = setup_store();
+    let app = store.app_storage();
+    assert_eq!(app.earliest_retention_expiry_after(0).unwrap(), None);
+
+    // Chat-list group expiring at 100 + 50 = 150.
+    app.record_app_event_with_retention(
+        &live("visible", 0, 100),
+        Some(AppMessageRetentionDecision::new(100, 50)),
+    )
+    .unwrap();
+    // Group absent from the chat list expiring at 100 + 300 = 400.
+    let mut hidden = live("hidden", 0, 100);
+    hidden.group_id_hex = "01".repeat(16);
+    app.record_app_event_with_retention(&hidden, Some(AppMessageRetentionDecision::new(100, 300)))
+        .unwrap();
+    // A row with no expiry.
+    let mut non_expiring = live("non-expiring", 0, 100);
+    non_expiring.group_id_hex = "02".repeat(16);
+    app.record_app_event(&non_expiring).unwrap();
+
+    assert_eq!(app.earliest_retention_expiry_after(0).unwrap(), Some(150));
+    assert_eq!(app.earliest_retention_expiry_after(149).unwrap(), Some(150));
+    assert_eq!(app.earliest_retention_expiry_after(150).unwrap(), Some(400));
+    assert_eq!(app.earliest_retention_expiry_after(400).unwrap(), None);
+}
+
 /// mdk#3580: a device that stores a chat after it began (a sibling's copy,
 /// a restore) anchors its creation at that moment, after all the history it
 /// then imports. Creation orders only a chat with no activity; one with

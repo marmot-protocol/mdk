@@ -4186,6 +4186,19 @@ impl MarmotApp {
             .groups_with_expiring_app_events(now_seconds)?)
     }
 
+    pub(crate) fn earliest_retention_expiry_after(
+        &self,
+        label: &str,
+        after_seconds: u64,
+    ) -> Result<Option<u64>, AppError> {
+        let account = self.account_home().account(label)?;
+        self.ensure_account_state(&account.label)?;
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .earliest_retention_expiry_after(after_seconds)?)
+    }
+
     pub fn message_edit_history(
         &self,
         label: &str,

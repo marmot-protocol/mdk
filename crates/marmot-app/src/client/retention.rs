@@ -68,6 +68,50 @@ impl AppClient {
         Ok(RetentionSweepReport { groups })
     }
 
+    /// When [`Self::sweep_expired_retention`] next has work to do, as Unix
+    /// milliseconds, so a host can schedule its background sweep instead of
+    /// waking on a fixed timer (mdk#3986). `None` means nothing will expire:
+    /// the host can stop waking until a message, a sync or a policy change
+    /// could add an expiring row, when it should ask again. A value at or
+    /// before `now_ms` means a sweep run now would prune.
+    ///
+    /// Otherwise it is the earliest pinned expiry plus the sweep's clock-skew
+    /// tolerance, the first moment a sweep could prune it, whatever the
+    /// group's policy is today and whether or not the group is visible. The
+    /// sweep may still defer that group then, for a newer row inside the
+    /// tolerance or an unread one.
+    ///
+    /// Rows that have expired but that the sweep defers because they are
+    /// still unread have no deadline of their own and are left out: they wait
+    /// for the account to read them, not for a time. After marking messages
+    /// read, sweep again, or ask again to learn whether a sweep is now due.
+    pub fn next_retention_sweep_due(&self, now_ms: u64) -> Result<Option<u64>, AppError> {
+        let raw_now_seconds = now_ms / 1_000;
+        let skew_now_seconds =
+            now_ms.saturating_sub(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS) / 1_000;
+        let label = &self.state.label;
+        let mut prunable_now = false;
+        for group_id_hex in self
+            .app
+            .groups_with_expiring_app_events(label, skew_now_seconds)?
+        {
+            let scan = self.app.retention_expiry_scan(
+                label,
+                &group_id_hex,
+                raw_now_seconds,
+                skew_now_seconds,
+            )?;
+            if decide_expired_group_action(&scan) == ExpiredGroupDecision::Prune {
+                prunable_now = true;
+                break;
+            }
+        }
+        let next_expiry = self
+            .app
+            .earliest_retention_expiry_after(label, skew_now_seconds)?;
+        Ok(retention_sweep_due(now_ms, prunable_now, next_expiry))
+    }
+
     fn sweep_expired_retention_for_group(
         &self,
         group_id_hex: &str,
@@ -112,6 +156,24 @@ impl AppClient {
             }
         }
     }
+}
+
+/// `now_ms` when a group would prune now; otherwise the first moment a sweep
+/// prunes a row expiring at `next_expiry_seconds`: once that expiry is at or
+/// before the sweep's skew-adjusted now.
+fn retention_sweep_due(
+    now_ms: u64,
+    prunable_now: bool,
+    next_expiry_seconds: Option<u64>,
+) -> Option<u64> {
+    if prunable_now {
+        return Some(now_ms);
+    }
+    next_expiry_seconds.map(|seconds| {
+        seconds
+            .saturating_mul(1_000)
+            .saturating_add(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS)
+    })
 }
 
 fn run_retention_group_sweeps(
@@ -215,6 +277,29 @@ mod tests {
     #[test]
     fn skew_tolerance_pins_android_background_policy() {
         assert_eq!(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS, 5_000);
+    }
+
+    /// A prunable group makes a sweep due now; otherwise the next expiry is
+    /// due once the skew-adjusted now reaches it, which a sweep at that
+    /// instant confirms; and nothing pending is `None` (mdk#3986).
+    #[test]
+    fn next_sweep_is_due_now_or_once_the_skew_adjusted_clock_reaches_the_next_expiry() {
+        const NOW_MS: u64 = 1_000_500;
+        const TOLERANCE_MS: u64 = 5_000;
+        assert_eq!(retention_sweep_due(NOW_MS, true, Some(2_000)), Some(NOW_MS));
+        assert_eq!(retention_sweep_due(NOW_MS, false, None), None);
+
+        let due = retention_sweep_due(NOW_MS, false, Some(2_000)).unwrap();
+        assert_eq!(due, 2_000 * 1_000 + TOLERANCE_MS);
+        // The sweep's own skew-adjusted second reaches the expiry exactly then,
+        // and not a millisecond before.
+        assert_eq!(due.saturating_sub(TOLERANCE_MS) / 1_000, 2_000);
+        assert!((due - 1).saturating_sub(TOLERANCE_MS) / 1_000 < 2_000);
+
+        assert_eq!(
+            retention_sweep_due(NOW_MS, false, Some(u64::MAX)),
+            Some(u64::MAX)
+        );
     }
 
     #[test]

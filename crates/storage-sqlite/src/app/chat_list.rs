@@ -642,6 +642,35 @@ impl SqliteAppStorage {
             .storage()
     }
 
+    /// The earliest pinned source-epoch retention expiry in `app_events`
+    /// strictly after `after_seconds`, or `None` when no row has one after it.
+    /// Reads the partial index [`Self::groups_with_expiring_app_events`] scans,
+    /// so, like it, it covers groups whose current policy is `0` and groups
+    /// absent from `chat_list_rows` (mdk#3986).
+    pub fn earliest_retention_expiry_after(
+        &self,
+        after_seconds: u64,
+    ) -> StorageResult<Option<u64>> {
+        let conn = self.lock()?;
+        conn.query_row_cached(
+            "SELECT MIN(retention_expires_at)
+             FROM app_events
+             WHERE retention_expires_at IS NOT NULL
+               AND retention_expires_at > ?1",
+            [u64_to_i64(after_seconds)?],
+            |row| {
+                let earliest: Option<i64> = row.get(0)?;
+                earliest
+                    .map(|seconds| {
+                        u64::try_from(seconds)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, seconds))
+                    })
+                    .transpose()
+            },
+        )
+        .storage()
+    }
+
     /// Direct-conversation candidates for a peer-keyed reuse lookup.
     ///
     /// Returns only rows whose durable projection is currently classified as

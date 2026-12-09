@@ -4892,6 +4892,22 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// When the account's disappearing-message sweep next has work to do, in
+    /// Unix milliseconds, so the host can schedule the sweep rather than poll
+    /// it: `None` when nothing will expire, at or before `now_ms` when a sweep
+    /// would prune now. Expired rows the sweep defers as unread wait for a
+    /// read and are left out (mdk#3986). See
+    /// [`crate::AppClient::next_retention_sweep_due`].
+    pub async fn next_retention_sweep_due(
+        &self,
+        account_ref: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, AppError> {
+        self.accounts
+            .next_retention_sweep_due(account_ref, now_ms)
+            .await
+    }
+
     pub async fn retry_group_convergence(
         &self,
         account_ref: &str,
