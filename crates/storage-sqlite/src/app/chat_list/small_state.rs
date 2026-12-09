@@ -518,11 +518,12 @@ fn small_state_pass_tx(
     apply_winners_tx(pass, &chats, rule, &mut outcome)?;
     for (group_id_hex, names) in &outcome.applied {
         if names.contains(&SmallStateItemName::Read) {
+            let group_id_hex = group_id_hex.clone();
             pass.write(|conn| {
                 refresh_chat_list_row_tx(
                     conn,
                     local_account_id_hex,
-                    group_id_hex,
+                    &group_id_hex,
                     mention_classifier,
                 )
                 .map(drop)
@@ -548,11 +549,13 @@ struct HeldChat {
     /// `muted_until_ms` as stored: `None` without a row, `Some(None)` muted
     /// until unmuted.
     mute: Option<Option<i64>>,
-    /// The furthest delivered message, other than an edit, at or before the
-    /// read marker.
-    read: Option<ReadPosition>,
+    /// The furthest delivered message across the stitched chain, other than an
+    /// edit, at or before the read marker: `(hop_idx, origin_group_id_hex, pos)`.
+    read: Option<(usize, String, ReadPosition)>,
     /// The read marker's canonical order key, to compare a position with.
     read_key: Option<ReadKey>,
+    /// Authenticated `ReInit` continuity chain `[G1, ..., Gk]` ordered oldest -> head.
+    chain: Vec<String>,
 }
 
 /// A canonical timeline order key: class, epoch, phase, time and message id.
@@ -582,7 +585,10 @@ impl HeldChat {
                         .min(MAX_SMALL_STATE_NUMBER),
                 ),
             })),
-            SmallStateItemName::Read => self.read.clone().map(SmallStateValue::Read),
+            SmallStateItemName::Read => self
+                .read
+                .as_ref()
+                .map(|(_, _, position)| SmallStateValue::Read(position.clone())),
         }
     }
 
@@ -601,43 +607,10 @@ impl HeldChat {
 /// names when this device's read marker is on a row no position may name,
 /// such as a synthesized group system row (first in its epoch), a send not
 /// delivered yet (after every delivered message) or a message out of range.
-fn furthest_delivered_message_tx(
-    conn: &Connection,
-    group_id_hex: &str,
-    (class, primary, phase, at, id): &ReadKey,
+fn decode_read_position_row(
+    row: Option<(i64, i64, String)>,
 ) -> StorageResult<Option<ReadPosition>> {
-    conn.query_row_cached(
-        "SELECT timeline_order_primary, timeline_order_at, message_id_hex
-         FROM message_timeline
-         WHERE group_id_hex = ?1
-           AND timeline_order_class = 1 AND timeline_order_phase = 1
-           AND kind != ?7
-           AND timeline_order_primary <= ?8 AND timeline_order_at <= ?8
-           AND (timeline_order_class, timeline_order_primary, timeline_order_phase,
-                timeline_order_at, message_id_hex) <= (?2, ?3, ?4, ?5, ?6)
-         ORDER BY timeline_order_primary DESC, timeline_order_at DESC, message_id_hex DESC
-         LIMIT 1",
-        params![
-            group_id_hex,
-            i64::from(*class),
-            u64_to_i64(*primary)?,
-            i64::from(*phase),
-            u64_to_i64(*at)?,
-            id,
-            u64_to_i64(MARMOT_APP_EVENT_KIND_EDIT)?,
-            u64_to_i64(MAX_SMALL_STATE_NUMBER)?,
-        ],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        },
-    )
-    .optional()
-    .storage()?
-    .map(|(epoch, at, message_id_hex)| {
+    row.map(|(epoch, at, message_id_hex)| {
         Ok(ReadPosition {
             epoch: i64_to_u64(epoch)?,
             at: i64_to_u64(at)?,
@@ -645,6 +618,126 @@ fn furthest_delivered_message_tx(
         })
     })
     .transpose()
+}
+
+fn furthest_delivered_message_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+    (class, primary, phase, at, id): &ReadKey,
+) -> StorageResult<Option<ReadPosition>> {
+    let row = conn
+        .query_row_cached(
+            "SELECT timeline_order_primary, timeline_order_at, message_id_hex
+             FROM message_timeline
+             WHERE group_id_hex = ?1
+               AND timeline_order_class = 1 AND timeline_order_phase = 1
+               AND kind != ?7
+               AND timeline_order_primary <= ?8 AND timeline_order_at <= ?8
+               AND (timeline_order_class, timeline_order_primary, timeline_order_phase,
+                    timeline_order_at, message_id_hex) <= (?2, ?3, ?4, ?5, ?6)
+             ORDER BY timeline_order_primary DESC, timeline_order_at DESC, message_id_hex DESC
+             LIMIT 1",
+            params![
+                group_id_hex,
+                i64::from(*class),
+                u64_to_i64(*primary)?,
+                i64::from(*phase),
+                u64_to_i64(*at)?,
+                id,
+                u64_to_i64(MARMOT_APP_EVENT_KIND_EDIT)?,
+                u64_to_i64(MAX_SMALL_STATE_NUMBER)?,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .storage()?;
+    decode_read_position_row(row)
+}
+
+fn latest_delivered_message_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+) -> StorageResult<Option<ReadPosition>> {
+    let row = conn
+        .query_row_cached(
+            "SELECT timeline_order_primary, timeline_order_at, message_id_hex
+             FROM message_timeline
+             WHERE group_id_hex = ?1
+               AND timeline_order_class = 1 AND timeline_order_phase = 1
+               AND kind != ?2
+               AND timeline_order_primary <= ?3 AND timeline_order_at <= ?3
+             ORDER BY timeline_order_primary DESC, timeline_order_at DESC, message_id_hex DESC
+             LIMIT 1",
+            params![
+                group_id_hex,
+                u64_to_i64(MARMOT_APP_EVENT_KIND_EDIT)?,
+                u64_to_i64(MAX_SMALL_STATE_NUMBER)?,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .storage()?;
+    decode_read_position_row(row)
+}
+
+fn resolve_held_read_in_chain_tx(
+    conn: &Connection,
+    chain: &[String],
+    read_key: Option<&ReadKey>,
+) -> StorageResult<Option<(usize, String, ReadPosition)>> {
+    let Some((class, primary, phase, at, id)) = read_key else {
+        return Ok(None);
+    };
+    let hop_idx = usize::from(*class / crate::app::reinit_lineage::REINIT_HOP_ORDER_CLASS_STRIDE);
+    if hop_idx >= chain.len() {
+        return Ok(None);
+    }
+    let hop_offset = crate::app::reinit_lineage::hop_class_offset(hop_idx);
+    let local_class = class.saturating_sub(hop_offset);
+    if local_class == 1
+        && *phase == 1
+        && *primary <= MAX_SMALL_STATE_NUMBER
+        && *at <= MAX_SMALL_STATE_NUMBER
+        && chain[hop_idx].len() <= 2 * MAX_SMALL_STATE_CHAT_BYTES
+    {
+        return Ok(Some((
+            hop_idx,
+            chain[hop_idx].clone(),
+            ReadPosition {
+                epoch: *primary,
+                at: *at,
+                message_id_hex: id.clone(),
+            },
+        )));
+    }
+    for k in (0..=hop_idx).rev() {
+        let hop_hex = &chain[k];
+        if hop_hex.len() > 2 * MAX_SMALL_STATE_CHAT_BYTES {
+            continue;
+        }
+        let pos = if k == hop_idx {
+            let local_key = (local_class, *primary, *phase, *at, id.clone());
+            furthest_delivered_message_tx(conn, hop_hex, &local_key)?
+        } else {
+            latest_delivered_message_tx(conn, hop_hex)?
+        };
+        if let Some(pos) = pos {
+            return Ok(Some((k, hop_hex.clone(), pos)));
+        }
+    }
+    Ok(None)
 }
 
 fn flag_text(flag: bool) -> String {
@@ -668,7 +761,11 @@ fn held_chats_tx(conn: &Connection) -> StorageResult<BTreeMap<String, HeldChat>>
                     mute.group_id_hex IS NOT NULL, mute.muted_until_ms
              FROM account_groups AS ag
              LEFT JOIN chat_notification_settings AS mute
-                ON mute.group_id_hex = ag.group_id_hex",
+                ON mute.group_id_hex = ag.group_id_hex
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM app_group_reinit_continuity AS c
+                 WHERE c.predecessor_group_id_hex = ag.group_id_hex
+             )",
         )
         .storage()?;
     let rows = statement
@@ -689,24 +786,13 @@ fn held_chats_tx(conn: &Connection) -> StorageResult<BTreeMap<String, HeldChat>>
         if group_id_hex.len() > 2 * MAX_SMALL_STATE_CHAT_BYTES {
             continue;
         }
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, &group_id_hex)?;
         let read_key = read_state_tx(conn, &group_id_hex)?.and_then(|state| {
             state
                 .canonical_order_key()
                 .map(|(class, primary, phase, at, id)| (class, primary, phase, at, id.to_owned()))
         });
-        let read = match &read_key {
-            Some((1, epoch, 1, at, id))
-                if *epoch <= MAX_SMALL_STATE_NUMBER && *at <= MAX_SMALL_STATE_NUMBER =>
-            {
-                Some(ReadPosition {
-                    epoch: *epoch,
-                    at: *at,
-                    message_id_hex: id.clone(),
-                })
-            }
-            Some(key) => furthest_delivered_message_tx(conn, &group_id_hex, key)?,
-            None => None,
-        };
+        let read = resolve_held_read_in_chain_tx(conn, &chain, read_key.as_ref())?;
         chats.insert(
             group_id_hex,
             HeldChat {
@@ -715,6 +801,7 @@ fn held_chats_tx(conn: &Connection) -> StorageResult<BTreeMap<String, HeldChat>>
                 mute: muted_row.then_some(muted_until_ms),
                 read,
                 read_key,
+                chain,
             },
         );
     }
@@ -850,11 +937,42 @@ fn decode_item(
     })
 }
 
+fn has_later_hop_read_item_tx(conn: &Connection, group_id_hex: &str) -> StorageResult<bool> {
+    let mut visited = BTreeSet::new();
+    visited.insert(group_id_hex.to_owned());
+    let mut cursor = group_id_hex.to_owned();
+    while let Some(next_hex) =
+        crate::app::reinit_lineage::continuity_successor_hex_tx(conn, &cursor)?
+    {
+        if !visited.insert(next_hex.clone()) {
+            return Err(StorageError::Corruption(
+                "cycle detected in app_group_reinit_continuity".into(),
+            ));
+        }
+        let has_read: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM small_state_items WHERE group_id_hex = ?1 AND item = 'read')",
+                params![&next_hex],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if has_read {
+            return Ok(true);
+        }
+        cursor = next_hex;
+    }
+    Ok(false)
+}
+
 fn items_tx(conn: &Connection, unsent_only: bool) -> StorageResult<Vec<SmallStateItem>> {
     let mut statement = conn
         .prepare_cached(
             "SELECT group_id_hex, item FROM small_state_items
-             WHERE ?1 = 0 OR unsent = 1
+             WHERE (?1 = 0 OR unsent = 1)
+               AND (item = 'read' OR NOT EXISTS (
+                   SELECT 1 FROM app_group_reinit_continuity AS c
+                   WHERE c.predecessor_group_id_hex = small_state_items.group_id_hex
+               ))
              ORDER BY group_id_hex, item",
         )
         .storage()?;
@@ -869,6 +987,9 @@ fn items_tx(conn: &Connection, unsent_only: bool) -> StorageResult<Vec<SmallStat
     for (group_id_hex, name) in keys {
         let name = SmallStateItemName::parse(&name)
             .ok_or_else(|| StorageError::Backend("corrupt small-state item".into()))?;
+        if name == SmallStateItemName::Read && has_later_hop_read_item_tx(conn, &group_id_hex)? {
+            continue;
+        }
         if let Some(item) = held_item_tx(conn, &group_id_hex, name)? {
             items.push(item);
         }
@@ -964,6 +1085,80 @@ fn set_observed_tx(
     Ok(())
 }
 
+struct ChainReadItem {
+    hop_idx: usize,
+    origin_group_id_hex: String,
+    position: ReadPosition,
+    order_class: u8,
+    key: ReadKey,
+}
+
+impl ChainReadItem {
+    fn as_item(&self) -> SmallStateItem {
+        SmallStateItem {
+            group_id_hex: self.origin_group_id_hex.clone(),
+            value: SmallStateValue::Read(self.position.clone()),
+            version: None,
+        }
+    }
+}
+
+fn best_held_read_in_chain_tx(
+    conn: &Connection,
+    chain: &[String],
+) -> StorageResult<Option<ChainReadItem>> {
+    let mut best: Option<ChainReadItem> = None;
+    for (hop_idx, hop_hex) in chain.iter().enumerate() {
+        let Some(SmallStateValue::Read(position)) =
+            held_item_tx(conn, hop_hex, SmallStateItemName::Read)?.map(|item| item.value)
+        else {
+            continue;
+        };
+        let order_class = crate::app::reinit_lineage::hop_class_offset(hop_idx).saturating_add(1);
+        let key = (
+            order_class,
+            position.epoch,
+            1,
+            position.at,
+            position.message_id_hex.clone(),
+        );
+        let replaces = best.as_ref().is_none_or(|current| {
+            hop_idx > current.hop_idx || (hop_idx == current.hop_idx && key > current.key)
+        });
+        if replaces {
+            best = Some(ChainReadItem {
+                hop_idx,
+                origin_group_id_hex: hop_hex.clone(),
+                position,
+                order_class,
+                key,
+            });
+        }
+    }
+    Ok(best)
+}
+
+fn delete_other_chain_read_items_tx(
+    conn: &Connection,
+    chain: &[String],
+    keep_hop_hex: &str,
+) -> StorageResult<()> {
+    if chain.len() <= 1 {
+        return Ok(());
+    }
+    for hop_hex in chain {
+        if hop_hex == keep_hop_hex {
+            continue;
+        }
+        conn.execute_cached(
+            "DELETE FROM small_state_items WHERE group_id_hex = ?1 AND item = 'read'",
+            params![hop_hex],
+        )
+        .storage()?;
+    }
+    Ok(())
+}
+
 /// Turn every local state that differs from what this device last observed
 /// into a new value, owed to the siblings. A read position counts only when
 /// it moved past the held one.
@@ -975,20 +1170,24 @@ fn record_local_changes_tx(
 ) -> StorageResult<usize> {
     let mut recorded = 0;
     for (group_id_hex, chat) in chats {
-        if let Some(local) = chat.read.clone() {
-            let held = held_item_tx(pass.conn(), group_id_hex, SmallStateItemName::Read)?;
-            let further = match held.map(|item| item.value) {
-                Some(SmallStateValue::Read(held)) => local > held,
-                _ => true,
-            };
+        if let Some((local_hop_idx, origin_hex, local_pos)) = &chat.read {
             let item = SmallStateItem {
-                group_id_hex: group_id_hex.clone(),
-                value: SmallStateValue::Read(local),
+                group_id_hex: origin_hex.clone(),
+                value: SmallStateValue::Read(local_pos.clone()),
                 version: None,
             };
-            if further && item.is_valid() {
-                pass.write(|conn| write_item_tx(conn, &item, None, true, now))?;
-                recorded += 1;
+            if item.is_valid() {
+                let held = best_held_read_in_chain_tx(pass.conn(), &chat.chain)?;
+                let further = held.as_ref().is_none_or(|best| {
+                    (*local_hop_idx, local_pos) > (best.hop_idx, &best.position)
+                });
+                if further {
+                    pass.write(|conn| {
+                        write_item_tx(conn, &item, None, true, now)?;
+                        delete_other_chain_read_items_tx(conn, &chat.chain, origin_hex)
+                    })?;
+                    recorded += 1;
+                }
             }
         }
         for name in SmallStateItemName::VERSIONED {
@@ -1040,6 +1239,47 @@ fn merge_item_tx(
     rule: &dyn SmallStateRule,
     now: u64,
 ) -> StorageResult<()> {
+    if let SmallStateValue::Read(position) = &incoming.value {
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(
+            pass.conn(),
+            &incoming.group_id_hex,
+        )?;
+        let Some(incoming_hop_idx) = chain.iter().position(|hop| hop == &incoming.group_id_hex)
+        else {
+            return Ok(());
+        };
+        let best = best_held_read_in_chain_tx(pass.conn(), &chain)?;
+        let wins = match best {
+            None => true,
+            Some(ref current) if current.origin_group_id_hex == incoming.group_id_hex => {
+                current.position != *position && rule.wins(incoming, &current.as_item())
+            }
+            Some(ref current) => incoming_hop_idx > current.hop_idx,
+        };
+        if wins {
+            pass.write(|conn| {
+                write_item_tx(conn, incoming, None, false, now)?;
+                delete_other_chain_read_items_tx(conn, &chain, &incoming.group_id_hex)
+            })?;
+        }
+        return Ok(());
+    }
+    let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
+        pass.conn(),
+        &incoming.group_id_hex,
+    )?;
+    if head_hex != incoming.group_id_hex {
+        let mut remapped = incoming.clone();
+        remapped.group_id_hex = head_hex;
+        let held = held_item_tx(pass.conn(), &remapped.group_id_hex, remapped.name())?;
+        if held
+            .as_ref()
+            .is_none_or(|held| held != &remapped && rule.wins(&remapped, held))
+        {
+            pass.write(|conn| write_item_tx(conn, &remapped, None, false, now))?;
+        }
+        return Ok(());
+    }
     let held = held_item_tx(pass.conn(), &incoming.group_id_hex, incoming.name())?;
     if held
         .as_ref()
@@ -1060,21 +1300,21 @@ fn apply_winners_tx(
     outcome: &mut SmallStateSync,
 ) -> StorageResult<()> {
     for (group_id_hex, chat) in chats {
-        if let Some(SmallStateValue::Read(position)) =
-            held_item_tx(pass.conn(), group_id_hex, SmallStateItemName::Read)?
-                .map(|item| item.value)
+        if let Some(best) = best_held_read_in_chain_tx(pass.conn(), &chat.chain)?
+            && chat
+                .read_key
+                .as_ref()
+                .is_none_or(|current| best.key > *current)
         {
-            let key = (
-                1,
-                position.epoch,
-                1,
-                position.at,
-                position.message_id_hex.clone(),
-            );
-            if chat.read_key.as_ref().is_none_or(|current| key > *current) {
-                pass.write(|conn| advance_read_marker_tx(conn, group_id_hex, &position))?;
-                note_applied(outcome, group_id_hex, SmallStateItemName::Read);
-            }
+            pass.write(|conn| {
+                advance_read_marker_with_class_tx(
+                    conn,
+                    group_id_hex,
+                    &best.position,
+                    best.order_class,
+                )
+            })?;
+            note_applied(outcome, group_id_hex, SmallStateItemName::Read);
         }
         let mut pinned = chat.pinned;
         for name in SmallStateItemName::VERSIONED {
@@ -1138,10 +1378,11 @@ fn note_applied(outcome: &mut SmallStateSync, group_id_hex: &str, name: SmallSta
         .insert(name);
 }
 
-fn advance_read_marker_tx(
+fn advance_read_marker_with_class_tx(
     conn: &Connection,
     group_id_hex: &str,
     position: &ReadPosition,
+    order_class: u8,
 ) -> StorageResult<()> {
     let now = u64_to_i64(unix_now_seconds())?;
     // A sibling's read never clears this device's manual-unread reminder.
@@ -1152,7 +1393,7 @@ fn advance_read_marker_tx(
             last_read_order_phase, last_read_order_at,
             initialized_at, updated_at, manually_marked_unread
          )
-         VALUES (?1, ?2, ?3, 1, ?4, 1, ?3, ?5, ?5, 0)
+         VALUES (?1, ?2, ?3, ?6, ?4, 1, ?3, ?5, ?5, 0)
          ON CONFLICT(group_id_hex) DO UPDATE SET
             last_read_message_id_hex = excluded.last_read_message_id_hex,
             last_read_timeline_at = excluded.last_read_timeline_at,
@@ -1167,6 +1408,7 @@ fn advance_read_marker_tx(
             u64_to_i64(position.at)?,
             u64_to_i64(position.epoch)?,
             now,
+            i64::from(order_class),
         ],
     )
     .storage()?;

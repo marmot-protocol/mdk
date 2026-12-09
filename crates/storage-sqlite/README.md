@@ -337,6 +337,14 @@ manual-unread reminder. It may name a message this device does not hold yet: unr
 keys, not ids. The position this device sends is the furthest delivered message, other than an edit, at or before its
 read marker, so a marker on a synthesized group system row or an undelivered send still has one.
 
+When non-device chats stitch across authenticated `ReInit` lineage edges (`app_group_reinit_continuity`, `[G1, ..., Gk]`
+oldest to head), `conversation_read_state` and `chat_list_unread_messages` live on the head conversation `Gk` and encode
+per-hop chronology in `last_read_order_class` and `timeline_order_class` as `hop_idx * 4 + base_class` (where
+`base_class` is `0..=3`, capped in `u8` at stride `REINIT_HOP_ORDER_CLASS_STRIDE = 4`). Timeline reconciliation
+(`synchronize_read_marker_tx`), timeline rebuilds, small-state read-position sync, lineage stitching, and prefix
+wipe/forget detachment preserve this shifted order-class invariant so pre-upgrade and post-upgrade reads stay strictly
+ordered.
+
 Selected composer reads and revision-checked mutations share the encrypted draft tables; migration 0073 tracks legacy
 writes too, and queued/fanout acceptance clears only its submitted revision atomically. See the
 [draft contract](../../docs/marmot-architecture/further-context/conversation-drafts.md).

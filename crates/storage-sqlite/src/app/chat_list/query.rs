@@ -545,7 +545,19 @@ impl FilterWriter<'_> {
                 // (`<=`, seconds).
                 self.sql.push_str(&format!(
                     "EXISTS(SELECT 1 FROM visible_message_timeline AS message
-                        WHERE message.group_id_hex = chat_list_rows.group_id_hex
+                        WHERE (message.group_id_hex = chat_list_rows.group_id_hex
+                               OR message.group_id_hex IN (
+                                   WITH RECURSIVE lineage(g) AS (
+                                       SELECT predecessor_group_id_hex
+                                       FROM app_group_reinit_continuity
+                                       WHERE successor_group_id_hex = chat_list_rows.group_id_hex
+                                       UNION ALL
+                                       SELECT c.predecessor_group_id_hex
+                                       FROM app_group_reinit_continuity AS c
+                                       JOIN lineage ON c.successor_group_id_hex = lineage.g
+                                   )
+                                   SELECT g FROM lineage
+                               ))
                           AND message.kind IN ({chat}, {poll}, {thread})
                           AND (message.kind != {thread}
                                OR message.reply_to_message_id_hex IS NOT NULL)
@@ -575,9 +587,9 @@ impl FilterWriter<'_> {
 
     fn condition(&mut self, condition: ChatListCondition) {
         // Badges are hidden for invitations (`list_unread` already excludes them) and
-        // in the Left scope, so attention leaves never match there.
+        // in the Left / superseded-predecessor scopes, so attention leaves never match there.
         const SHOWS_UNREAD: &str =
-            "chat_list_rows.list_unread = 1 AND chat_list_rows.list_scope != 2";
+            "chat_list_rows.list_unread = 1 AND chat_list_rows.list_scope NOT IN (2, 3)";
         let text = match condition {
             ChatListCondition::Active => "chat_list_rows.list_scope = 0".to_owned(),
             ChatListCondition::Archived => "chat_list_rows.list_scope = 1".to_owned(),

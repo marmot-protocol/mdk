@@ -1872,3 +1872,53 @@ fn message_text_selection_cost_on_a_large_history() {
         eprintln!("{label}: {:?}", started.elapsed());
     }
 }
+
+#[test]
+fn message_text_filter_matches_reinit_predecessor_events_under_head() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = "01".repeat(32);
+    let g2 = "02".repeat(32);
+    seed(&store, &g1, &[]);
+    seed(&store, &g2, &[]);
+
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(100),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(200).unwrap();
+
+    event(
+        &app,
+        &g1,
+        "legacy-hit",
+        "peer",
+        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+        "hello before pq upgrade",
+        Vec::new(),
+    );
+    ready(&store);
+
+    let search_ids = |needle: &str| {
+        app.chat_list_ids(
+            crate::app::chat_list::query::ChatListViewQuery {
+                view: ChatListView::Chats,
+                filter: Some(message_text(needle)),
+            },
+            NOW,
+        )
+        .unwrap()
+    };
+    assert_eq!(search_ids("pq upgrade"), vec![g2]);
+    assert!(search_ids("absent").is_empty());
+}

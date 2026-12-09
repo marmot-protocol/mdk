@@ -743,6 +743,13 @@ fn covered_tables() -> Vec<Covered> {
                 scope: STATE,
                 rows: every_row,
             },
+            Covered {
+                table: "app_group_reinit_continuity",
+                column: "predecessor_group_id_hex",
+                kind: HEX_ID,
+                scope: STATE,
+                rows: every_row,
+            },
         ])
         .collect()
 }
@@ -1060,41 +1067,55 @@ fn trigger_sql() -> String {
 
     // Lineage edges bind two groups (predecessor + successor), so every insert,
     // update, delete, or PK/UNIQUE conflict REPLACE counts both endpoints.
-    let table = "cgka_group_reinit_lineage";
-    let pred_col = "predecessor_group_id";
-    let succ_col = "successor_group_id";
-    let new_pred = call(STATE, RAW_ID, &format!("NEW.{pred_col}"));
-    let new_succ = call(STATE, RAW_ID, &format!("NEW.{succ_col}"));
-    let old_pred = call(STATE, RAW_ID, &format!("OLD.{pred_col}"));
-    let old_succ = call(STATE, RAW_ID, &format!("OLD.{succ_col}"));
-    trigger(
-        &format!("{table}_insert"),
-        "INSERT",
-        table,
-        "",
-        &[new_pred.clone(), new_succ.clone()],
-    );
-    trigger(
-        &format!("{table}_update"),
-        "UPDATE",
-        table,
-        "",
-        &[old_pred.clone(), old_succ.clone(), new_pred, new_succ],
-    );
-    trigger(
-        &format!("{table}_delete"),
-        "DELETE",
-        table,
-        "",
-        &[old_pred, old_succ],
-    );
-    let existing_succ = format!(
-        "SELECT {FUNCTION}({STATE}, {RAW_ID}, existing.{succ_col}) FROM main.{table} AS existing WHERE existing.{pred_col} = NEW.{pred_col} COLLATE BINARY;"
-    );
-    sql.push_str(&format!(
-        "CREATE TEMP TRIGGER mdk_group_writes_{table}_replace_pred_insert BEFORE INSERT ON main.{table} BEGIN {existing_succ} END;\n\
-         CREATE TEMP TRIGGER mdk_group_writes_{table}_replace_pred_update BEFORE UPDATE ON main.{table} WHEN NEW.{pred_col} IS NOT OLD.{pred_col} BEGIN {existing_succ} END;\n"
-    ));
+    let mut before_triggers = String::new();
+    for (table, pred_col, succ_col, kind) in [
+        (
+            "cgka_group_reinit_lineage",
+            "predecessor_group_id",
+            "successor_group_id",
+            RAW_ID,
+        ),
+        (
+            "app_group_reinit_continuity",
+            "predecessor_group_id_hex",
+            "successor_group_id_hex",
+            HEX_ID,
+        ),
+    ] {
+        let new_pred = call(STATE, kind, &format!("NEW.{pred_col}"));
+        let new_succ = call(STATE, kind, &format!("NEW.{succ_col}"));
+        let old_pred = call(STATE, kind, &format!("OLD.{pred_col}"));
+        let old_succ = call(STATE, kind, &format!("OLD.{succ_col}"));
+        trigger(
+            &format!("{table}_insert"),
+            "INSERT",
+            table,
+            "",
+            &[new_pred.clone(), new_succ.clone()],
+        );
+        trigger(
+            &format!("{table}_update"),
+            "UPDATE",
+            table,
+            "",
+            &[old_pred.clone(), old_succ.clone(), new_pred, new_succ],
+        );
+        trigger(
+            &format!("{table}_delete"),
+            "DELETE",
+            table,
+            "",
+            &[old_pred, old_succ],
+        );
+        let existing_succ = format!(
+            "SELECT {FUNCTION}({STATE}, {kind}, existing.{succ_col}) FROM main.{table} AS existing WHERE existing.{pred_col} = NEW.{pred_col} COLLATE BINARY;"
+        );
+        before_triggers.push_str(&format!(
+            "CREATE TEMP TRIGGER mdk_group_writes_{table}_replace_pred_insert BEFORE INSERT ON main.{table} BEGIN {existing_succ} END;\n\
+             CREATE TEMP TRIGGER mdk_group_writes_{table}_replace_pred_update BEFORE UPDATE ON main.{table} WHEN NEW.{pred_col} IS NOT OLD.{pred_col} BEGIN {existing_succ} END;\n"
+        ));
+    }
+    sql.push_str(&before_triggers);
 
     sql
 }
@@ -1220,6 +1241,62 @@ mod tests {
             .unwrap();
         assert!(generation(&storage, &g1).state > before_g1);
         assert!(generation(&storage, &g4).state > before_g4);
+
+        // Repeat for app_group_reinit_continuity (HEX_ID two-endpoint table).
+        let app_before = (
+            generation(&storage, &g1).state,
+            generation(&storage, &g2).state,
+            generation(&storage, &untouched).state,
+        );
+        let (h1, h2, h3, h4) = (
+            hex::encode(g1.as_slice()),
+            hex::encode(g2.as_slice()),
+            hex::encode(g3.as_slice()),
+            hex::encode(g4.as_slice()),
+        );
+        storage
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO app_group_reinit_continuity
+                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                 VALUES (?1, ?2, 4, 33, 100)",
+                rusqlite::params![&h1, &h2],
+            )
+            .unwrap();
+        assert!(generation(&storage, &g1).state > app_before.0);
+        assert!(generation(&storage, &g2).state > app_before.1);
+        assert_eq!(generation(&storage, &untouched).state, app_before.2);
+
+        let before_app_g2 = generation(&storage, &g2).state;
+        let before_app_g3 = generation(&storage, &g3).state;
+        storage
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO app_group_reinit_continuity
+                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                 VALUES (?1, ?2, 5, 33, 200)",
+                rusqlite::params![&h1, &h3],
+            )
+            .unwrap();
+        assert!(generation(&storage, &g2).state > before_app_g2);
+        assert!(generation(&storage, &g3).state > before_app_g3);
+
+        let before_app_g1 = generation(&storage, &g1).state;
+        let before_app_g4 = generation(&storage, &g4).state;
+        storage
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO app_group_reinit_continuity
+                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                 VALUES (?1, ?2, 6, 33, 300)",
+                rusqlite::params![&h4, &h3],
+            )
+            .unwrap();
+        assert!(generation(&storage, &g1).state > before_app_g1);
+        assert!(generation(&storage, &g4).state > before_app_g4);
     }
 
     fn write_device_group(storage: &SqliteAccountStorage, group: &GroupId) {

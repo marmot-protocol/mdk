@@ -5914,3 +5914,485 @@ fn pruning_a_reaction_that_was_not_evidence_keeps_no_receipt() {
         );
     }
 }
+
+#[test]
+fn reinit_stitched_chat_list_aggregates_unread_mentions_projection_completeness_and_terminal_direct_exclusion()
+ {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = "01".repeat(32);
+    let g2 = "02".repeat(32);
+    let mut ag1 = group();
+    ag1.group_id_hex = g1.clone();
+    let mut ag2 = group();
+    ag2.group_id_hex = g2.clone();
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![ag1, ag2],
+            ..StoredAccountState::default()
+        },
+        256,
+        300,
+    )
+    .unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO conversation_read_state(group_id_hex, initialized_at, updated_at)
+             VALUES (?1, 0, 0)",
+            [&g1],
+        )
+        .unwrap();
+
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(3),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(100),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(120).unwrap();
+
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g1.clone(),
+        ..chat_with_tags(
+            "g1-mention",
+            REMOTE,
+            10,
+            "ping in g1",
+            vec![vec!["p".to_owned(), LOCAL.to_owned()]],
+        )
+    })
+    .unwrap();
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g2.clone(),
+        ..chat("g2-plain", REMOTE, 20, "after reinit")
+    })
+    .unwrap();
+
+    // Prime unread cache with mention classifier via refresh_chat_list_row,
+    // then verify folder_unread_mentions finds G2 via G1's mention tags.
+    let refreshed = app
+        .refresh_chat_list_row(LOCAL, &g2, &mentions_local)
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed.unread_count, 2);
+    assert_eq!(refreshed.unread_mention_count, 1);
+
+    let mention_groups = app
+        .folder_unread_mentions(|tags| tags.iter().any(|t| t.get(1).is_some_and(|v| v == LOCAL)))
+        .unwrap();
+    assert_eq!(mention_groups, vec![g2.clone()]);
+
+    let row = app.chat_list_row(&g2).unwrap().unwrap();
+    assert_eq!(row.unread_count, 2);
+    assert_eq!(row.unread_mention_count, 1);
+    assert_eq!(
+        row.first_unread_message_id_hex.as_deref(),
+        Some("g1-mention")
+    );
+    assert!(
+        app.chat_list_rows(ChatListQuery::default())
+            .unwrap()
+            .iter()
+            .all(|r| r.group_id_hex != g1)
+    );
+
+    app.mark_timeline_message_read(LOCAL, &g2, "g1-mention", &mentions_local)
+        .unwrap();
+    let after_read = app.chat_list_row(&g2).unwrap().unwrap();
+    assert_eq!(after_read.unread_count, 1);
+    assert_eq!(after_read.unread_mention_count, 0);
+    assert_eq!(
+        after_read.first_unread_message_id_hex.as_deref(),
+        Some("g2-plain")
+    );
+
+    // Continuity projection completeness check passes when consistent, fails when stale.
+    {
+        let conn = store.lock().unwrap();
+        assert!(continuity_chat_list_projection_complete_tx(&conn).unwrap());
+        conn.execute(
+            "UPDATE chat_list_rows SET last_message_id_hex = NULL WHERE group_id_hex = ?1",
+            rusqlite::params![&g2],
+        )
+        .unwrap();
+        assert!(!continuity_chat_list_projection_complete_tx(&conn).unwrap());
+    }
+
+    // Terminal non-superseded Reinitialized direct row is excluded from reuse.
+    let peer = "bb".repeat(32);
+    let local = "aa".repeat(32);
+    let mut terminal_reinit = direct_row("reinit-terminal", 900);
+    terminal_reinit.lifecycle_state = cgka_traits::GroupLifecycleState::Reinitialized;
+    let memberships =
+        std::collections::HashMap::from([("reinit-terminal".to_owned(), roster(&local, &peer))]);
+    let picked =
+        select_reusable_direct_conversation(&[terminal_reinit], &local, &peer, &memberships);
+    assert!(picked.is_none());
+}
+
+#[test]
+fn reinit_chat_list_ignores_stale_pending_send_and_hydrates_group_system_preview() {
+    use cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_ADDED;
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = "01".repeat(32);
+    let g2 = "02".repeat(32);
+    let mut ag1 = group();
+    ag1.group_id_hex = g1.clone();
+    ag1.direct_member_ids_hex = None;
+    let mut ag2 = group();
+    ag2.group_id_hex = g2.clone();
+    ag2.direct_member_ids_hex = None;
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![ag1, ag2],
+            ..StoredAccountState::default()
+        },
+        256,
+        300,
+    )
+    .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(100),
+        })
+        .unwrap();
+    app.initialize_chat_read_state(LOCAL, &g1, &no_mentions)
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(120).unwrap();
+
+    // Record an authenticated group-system event in G1, plus an unconfirmed pending send older than high water.
+    let payload = serde_json::json!({
+        "v": 1,
+        "system_type": GROUP_SYSTEM_TYPE_MEMBER_ADDED,
+        "text": "",
+        "data": { "actor": LOCAL, "subject": REMOTE }
+    })
+    .to_string();
+    let mut sys = group_system(
+        "g1-sys",
+        REMOTE,
+        10,
+        GROUP_SYSTEM_TYPE_MEMBER_ADDED,
+        &payload,
+    );
+    sys.group_id_hex = g1.clone();
+    app.record_app_event(&sys).unwrap();
+
+    // Advance accepted activity high water via a newer G2 message, then add a stale pending send on G1
+    // at an older timeline timestamp with invalidated = 0, local_send = 1, and low insert_order.
+    let mut stale_pending = chat("g1-stale-pending", LOCAL, 15, "stale pending");
+    stale_pending.direction = "sent".to_owned();
+    stale_pending.source_message_id_hex = None;
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g1.clone(),
+        ..stale_pending
+    })
+    .unwrap();
+    let g2_msg = StoredAppEvent {
+        group_id_hex: g2.clone(),
+        ..chat("g2-real", REMOTE, 20, "real newest")
+    };
+    app.record_app_event(&g2_msg).unwrap();
+    // Duplicate message_id across hops is counted once in unread_count.
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g1,
+        source_message_id_hex: Some("source-g2-real-dup-g1".to_owned()),
+        ..chat("g2-real", REMOTE, 19, "dup in g1")
+    })
+    .unwrap();
+    let refreshed = app
+        .refresh_chat_list_row(LOCAL, &g2, &no_mentions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        refreshed
+            .last_message
+            .as_ref()
+            .map(|p| p.message_id_hex.as_str()),
+        Some("g2-real")
+    );
+    assert_eq!(refreshed.unread_count, 2);
+
+    // Invalidating G2's real message falls back to G1's group-system preview, skipping the stale pending send
+    // whose high-water precedes G2's accepted activity.
+    app.invalidate_app_event_by_message_id(&g2, "g2-real", "withdrawn")
+        .unwrap();
+    let row = app
+        .refresh_chat_list_row(LOCAL, &g2, &no_mentions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.last_message.as_ref().map(|p| p.message_id_hex.as_str()),
+        Some("g1-sys")
+    );
+    assert!(
+        row.last_message
+            .as_ref()
+            .and_then(|p| p.group_system.as_ref())
+            .is_some(),
+        "stitched group-system preview from G1 must preserve provenance when hydrated on G2"
+    );
+}
+
+#[test]
+fn reinit_retention_expiry_scan_uses_hop_cursor_on_predecessor_and_head() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = "01".repeat(32);
+    let g2 = "02".repeat(32);
+    let mut ag1 = group();
+    ag1.group_id_hex = g1.clone();
+    let mut ag2 = group();
+    ag2.group_id_hex = g2.clone();
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![ag1, ag2],
+            ..StoredAccountState::default()
+        },
+        256,
+        300,
+    )
+    .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(100),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(120).unwrap();
+
+    app.record_app_event_with_retention(
+        &StoredAppEvent {
+            group_id_hex: g1.clone(),
+            ..chat("g1-expiring", REMOTE, 100, "old hop unread")
+        },
+        Some(AppMessageRetentionDecision::new(100, 50)),
+    )
+    .unwrap();
+    app.record_app_event_with_retention(
+        &StoredAppEvent {
+            group_id_hex: g2.clone(),
+            ..chat("g2-expiring-1", REMOTE, 100, "new hop read")
+        },
+        Some(AppMessageRetentionDecision::new(100, 50)),
+    )
+    .unwrap();
+    app.record_app_event_with_retention(
+        &StoredAppEvent {
+            group_id_hex: g2.clone(),
+            ..chat("g2-expiring-2", REMOTE, 110, "new hop unread")
+        },
+        Some(AppMessageRetentionDecision::new(110, 50)),
+    )
+    .unwrap();
+
+    // Mark g2-expiring-1 read via head g2:
+    // - g1 is now strictly before the head's read cursor (`HopReadCursor::BeforeMarker`), so g1's
+    //   expired message is no longer considered unread and can be pruned cleanly.
+    // - g2 still has g2-expiring-2 unread (`HopReadCursor::Shifted`), so g2 reports expired_unread = true.
+    app.mark_timeline_message_read(LOCAL, &g2, "g2-expiring-1", &no_mentions)
+        .unwrap();
+    let scan_g1 = app.retention_expiry_scan(LOCAL, &g1, 200, 195).unwrap();
+    assert!(scan_g1.expired_rows);
+    assert!(!scan_g1.expired_unread);
+
+    let scan_g2 = app.retention_expiry_scan(LOCAL, &g2, 200, 195).unwrap();
+    assert!(scan_g2.expired_rows);
+    assert!(scan_g2.expired_unread);
+
+    // Reading g2-expiring-2 clears expired_unread on g2 as well.
+    app.mark_timeline_message_read(LOCAL, &g2, "g2-expiring-2", &no_mentions)
+        .unwrap();
+    let scan_g2_after = app.retention_expiry_scan(LOCAL, &g2, 200, 195).unwrap();
+    assert!(!scan_g2_after.expired_unread);
+}
+
+#[test]
+fn reinit_reconciling_head_local_send_preserves_shifted_read_marker_and_zero_unread() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = "11".repeat(32);
+    let g2 = "12".repeat(32);
+    let mut ag1 = group();
+    ag1.group_id_hex = g1.clone();
+    let mut ag2 = group();
+    ag2.group_id_hex = g2.clone();
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![ag1, ag2],
+            ..StoredAccountState::default()
+        },
+        256,
+        300,
+    )
+    .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(5),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(100),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(120).unwrap();
+
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g1.clone(),
+        source_epoch: Some(5),
+        ..chat("g1-msg", REMOTE, 100, "before upgrade")
+    })
+    .unwrap();
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g2.clone(),
+        source_epoch: Some(1),
+        ..chat("g2-peer", REMOTE, 200, "after upgrade")
+    })
+    .unwrap();
+
+    // Record an optimistic local send in head G2 and mark it read.
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g2.clone(),
+        message_id_hex: "g2-local-send".to_owned(),
+        source_message_id_hex: None,
+        source_epoch: None,
+        direction: "sent".to_owned(),
+        sender: LOCAL.to_owned(),
+        plaintext: "optimistic send".to_owned(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        recorded_at: 210,
+        received_at: 210,
+        origin_commit_id: None,
+        moderation_grant: false,
+    })
+    .unwrap();
+    let row_before = app
+        .mark_timeline_message_read(LOCAL, &g2, "g2-local-send", &no_mentions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_before.unread_count, 0);
+
+    // Reconcile that optimistic send to delivered MLS history (triggers synchronize_read_marker_tx).
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g2.clone(),
+        message_id_hex: "g2-local-send".to_owned(),
+        source_message_id_hex: Some("g2-local-send-wrapper".to_owned()),
+        source_epoch: Some(1),
+        direction: "sent".to_owned(),
+        sender: LOCAL.to_owned(),
+        plaintext: "optimistic send".to_owned(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        recorded_at: 210,
+        received_at: 215,
+        origin_commit_id: Some("commit-local-send".to_owned()),
+        moderation_grant: false,
+    })
+    .unwrap();
+
+    let synced_class: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = ?1",
+            rusqlite::params![&g2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        synced_class, 5,
+        "reconciling a stitched head local send must keep hop_idx * 4 + 1 = 5"
+    );
+    let row_after = app
+        .refresh_chat_list_row(LOCAL, &g2, &no_mentions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_after.unread_count, 0);
+
+    // Also verify rebuilding predecessor G1 preserves a G1-anchored read marker stored on head G2.
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![group_with_id(&g1), group_with_id(&g2)],
+            ..StoredAccountState::default()
+        },
+        256,
+        300,
+    )
+    .unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM conversation_read_state WHERE group_id_hex = ?1",
+            rusqlite::params![&g2],
+        )
+        .unwrap();
+    app.mark_timeline_message_read(LOCAL, &g2, "g1-msg", &no_mentions)
+        .unwrap();
+    app.rebuild_message_timeline_for_group(&g1).unwrap();
+    let g1_synced_class: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = ?1",
+            rusqlite::params![&g2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(g1_synced_class, 1);
+    let rebuilt_row = app
+        .refresh_chat_list_row(LOCAL, &g2, &no_mentions)
+        .unwrap()
+        .unwrap();
+    // g1-msg is read, g2-local-send is our own sent message, so only g2-peer remains unread.
+    assert_eq!(rebuilt_row.unread_count, 1);
+    assert_eq!(
+        rebuilt_row.first_unread_message_id_hex.as_deref(),
+        Some("g2-peer")
+    );
+}
+
+fn group_with_id(group_id_hex: &str) -> StoredAccountGroup {
+    let mut g = group();
+    g.group_id_hex = group_id_hex.to_owned();
+    g
+}

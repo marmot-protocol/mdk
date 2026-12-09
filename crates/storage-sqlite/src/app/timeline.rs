@@ -1983,10 +1983,12 @@ pub(crate) fn rebuild_message_timeline_for_group_tx(
         params![group_id_hex],
     )
     .storage()?;
+    let read_state_group_hex =
+        crate::app::reinit_lineage::resolve_reinit_head_hex_tx(tx, group_id_hex)?;
     let read_marker: Option<String> = tx
         .query_row_cached(
             "SELECT last_read_message_id_hex FROM conversation_read_state WHERE group_id_hex = ?1",
-            [group_id_hex],
+            [read_state_group_hex.as_str()],
             |row| row.get(0),
         )
         .optional()
@@ -3108,7 +3110,8 @@ fn synchronize_read_marker_tx(tx: &Connection, row: &TimelineRow) -> StorageResu
     // changes when the send is reconciled to authenticated MLS history. Keep
     // the durable anchor synchronized with that row while it exists; if
     // retention later removes the row, the last synchronized key remains.
-    // The read state keeps the five-part key (see TIMELINE_GROUP_ORDER_BY_ASC).
+    // On a stitched `ReInit` lineage chain, read state lives on the head
+    // conversation and encodes hop offset (`hop_idx * 4 + base_class`).
     let (order_class, order_primary, order_phase, order_at, _seq, _id) =
         canonical_timeline_order_key(
             row.source_message_id_hex.as_deref(),
@@ -3119,6 +3122,23 @@ fn synchronize_read_marker_tx(tx: &Connection, row: &TimelineRow) -> StorageResu
             row.order_seq,
             &row.message_id_hex,
         );
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, &row.group_id_hex)?;
+    let (target_group_hex, effective_order_class) = if chain.len() <= 1 {
+        (row.group_id_hex.as_str(), order_class)
+    } else {
+        let row_group_hex = crate::base::connection::canonical_group_id_hex(&row.group_id_hex);
+        let head_hex = chain
+            .last()
+            .map(String::as_str)
+            .unwrap_or(row.group_id_hex.as_str());
+        let hop_idx = chain
+            .iter()
+            .position(|hop| hop == row_group_hex.as_ref())
+            .unwrap_or(0);
+        let shifted_class =
+            crate::app::reinit_lineage::hop_class_offset(hop_idx).saturating_add(order_class);
+        (head_hex, shifted_class)
+    };
     tx.execute_cached(
         "UPDATE conversation_read_state
          SET last_read_timeline_at = ?3,
@@ -3129,10 +3149,10 @@ fn synchronize_read_marker_tx(tx: &Connection, row: &TimelineRow) -> StorageResu
              updated_at = ?8
          WHERE group_id_hex = ?1 AND last_read_message_id_hex = ?2",
         params![
-            &row.group_id_hex,
+            target_group_hex,
             &row.message_id_hex,
             u64_to_i64(row.timeline_at)?,
-            i64::from(order_class),
+            i64::from(effective_order_class),
             u64_to_i64(order_primary)?,
             i64::from(order_phase),
             u64_to_i64(order_at)?,
