@@ -3019,115 +3019,117 @@ mod tests {
 
     #[test]
     fn recover_founding_package_targets_preserves_all_suite_candidates_for_selected_devices() {
-        use cgka_traits::CgkaEngine as _;
         use nostr::prelude::Timestamp as NostrTimestamp;
-        use std::sync::Arc;
-        use transport_nostr_adapter::NostrKeyPackagePublication;
-
-        struct TestProofSigner(Keys);
-        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                let event = request
-                    .proof_event()
-                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
-                request.signature_from_signed_event(event)
-            }
-        }
 
         let keys = Keys::generate();
         let account = keys.public_key().to_hex();
-        let new_kp = || {
-            let mut engine = cgka_engine::EngineBuilder::new(
-                storage_sqlite::SqliteAccountStorage::in_memory().unwrap(),
-            )
-            .identity(hex::decode(&account).unwrap())
-            .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
-            .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
-            .build()
-            .unwrap();
-            engine.fresh_key_package().unwrap()
+        let pq_suite: u16 = 0x0020;
+
+        let make_signed_kp_record = |slot: &str, created_at: u64| {
+            let signed = EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), "")
+                .tags([Tag::parse(["d", slot]).unwrap()])
+                .custom_created_at(NostrTimestamp::from_secs(created_at))
+                .finalize(&keys)
+                .unwrap();
+            RelayEventRecord {
+                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+            }
         };
 
-        let make_signed_kp =
-            |key_package: cgka_traits::engine::KeyPackage, slot: &str, created_at| {
-                let metadata = cgka_engine::key_package_metadata(&key_package).unwrap();
-                let unsigned = NostrKeyPackagePublication {
-                    client_name: None,
-                    account_id: cgka_traits::MemberId::new(hex::decode(&account).unwrap()),
-                    key_package,
-                    key_package_slot_id: slot.to_owned(),
-                    key_package_ref: metadata.key_package_ref_hex,
-                    mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-                    mls_extensions: metadata
-                        .mls_extensions
-                        .iter()
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    mls_proposals: metadata
-                        .mls_proposals
-                        .iter()
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    app_components: metadata
-                        .app_components
-                        .iter()
-                        .filter(|id| {
-                            **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
-                        })
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    publish_endpoints: vec![cgka_traits::TransportEndpoint(
-                        "wss://relay.example".into(),
-                    )],
-                }
-                .to_event_at(created_at)
-                .unwrap();
-                let tags = unsigned
-                    .tags
-                    .iter()
-                    .map(|tag| Tag::parse(tag.iter().map(String::as_str)).unwrap())
-                    .collect::<Vec<_>>();
-                let signed =
-                    EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
-                        .tags(tags)
-                        .custom_created_at(NostrTimestamp::from_secs(created_at))
-                        .finalize(&keys)
-                        .unwrap();
-                RelayEventRecord {
-                    endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-                    event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-                }
-            };
-
-        let now = 1_700_000_000u64;
+        let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
         let fresh_ts_a = now - 60;
         let fresh_ts_b = now - 120;
         let stale_ts = now - 40 * 24 * 60 * 60;
 
-        let kp_d1 = new_kp();
-        let kp_d2 = new_kp();
-        let kp_d3_stale = new_kp();
+        let slot_d1: DeviceSlotId = [0x41u8; 32];
+        let slot_d1_hex = hex::encode(slot_d1);
+        let slot_d1_pq = cgka_traits::derive_suite_slot_hex(&slot_d1, pq_suite);
+        let slot_d2: DeviceSlotId = [0x42u8; 32];
+        let slot_d2_hex = hex::encode(slot_d2);
+        let slot_d3: DeviceSlotId = [0x43u8; 32];
+        let slot_d3_hex = hex::encode(slot_d3);
 
-        let slot_d1 = hex::encode([0x41u8; 32]);
-        let slot_d2 = hex::encode([0x42u8; 32]);
-        let slot_d3 = hex::encode([0x43u8; 32]);
+        let allowed = [pq_suite, DEFAULT_CIPHERSUITE_ID];
+        let mut memo = KeyPackageValidation::for_ciphersuites(None, Some(&allowed));
+        let mut insert_memo = |slot: &str,
+                               created_at: u64,
+                               ciphersuite: u16,
+                               advertised_ciphersuites: Vec<u16>,
+                               tag: u8| {
+            let record = make_signed_kp_record(slot, created_at);
+            let key_package_ref = vec![tag; 32];
+            memo.checked.insert(
+                record.event.id.clone(),
+                MemoEntry {
+                    event: record.event.clone(),
+                    checked: CheckedKeyPackage {
+                        fetched: FetchedKeyPackage {
+                            account_id_hex: account.clone(),
+                            key_package: KeyPackage {
+                                bytes: vec![tag; 32],
+                                source: None,
+                                protocol_profile: ProtocolProfile::Current,
+                            },
+                            key_package_id: slot.to_owned(),
+                            key_package_ref_hex: hex::encode(&key_package_ref),
+                            key_package_event_id: record.event.id.clone(),
+                            created_at,
+                            source_relays: vec!["wss://relay.example".to_owned()],
+                            relay_lists: AccountRelayListStatus::empty(),
+                        },
+                        last_resort: false,
+                        ciphersuite,
+                        advertised_ciphersuites,
+                        signature_key: vec![tag + 0x10; 32],
+                        key_package_ref,
+                        lifetime: 0..u64::MAX,
+                    },
+                },
+            );
+            record
+        };
 
+        // Feed stale records first to exercise ranking + cross-suite device linking:
+        // - d1 has fresh 0x0020 on derived secondary slot + stale 0x0001 on primary slot
+        // - d2 has fresh 0x0001 only
+        // - d3 has stale 0x0001 only (must be omitted once fresh devices exist)
         let records = vec![
-            make_signed_kp(kp_d3_stale, &slot_d3, stale_ts),
-            make_signed_kp(kp_d2, &slot_d2, fresh_ts_b),
-            make_signed_kp(kp_d1, &slot_d1, fresh_ts_a),
+            insert_memo(
+                &slot_d3_hex,
+                stale_ts,
+                DEFAULT_CIPHERSUITE_ID,
+                vec![DEFAULT_CIPHERSUITE_ID],
+                0x31,
+            ),
+            insert_memo(
+                &slot_d1_hex,
+                stale_ts,
+                DEFAULT_CIPHERSUITE_ID,
+                vec![DEFAULT_CIPHERSUITE_ID, pq_suite],
+                0x13,
+            ),
+            insert_memo(
+                &slot_d2_hex,
+                fresh_ts_b,
+                DEFAULT_CIPHERSUITE_ID,
+                vec![DEFAULT_CIPHERSUITE_ID],
+                0x21,
+            ),
+            insert_memo(
+                &slot_d1_pq,
+                fresh_ts_a,
+                pq_suite,
+                vec![DEFAULT_CIPHERSUITE_ID, pq_suite],
+                0x11,
+            ),
         ];
         let freshness = DirectoryFreshness::at(now, std::time::Duration::from_secs(300));
-        let allowed = [DEFAULT_CIPHERSUITE_ID];
-        let mut memo = KeyPackageValidation::for_ciphersuites(None, Some(&allowed));
 
         assert!(has_founding_recovery_package(
             &account, &records, freshness, &mut memo, None,
         ));
-        let Ok((targets, rejected_future)) = recover_founding_package_targets(
+        let Ok((all_targets, rejected_future)) = recover_founding_package_targets(
             &account,
             &records,
             freshness,
@@ -3138,7 +3140,19 @@ mod tests {
             panic!("recover_founding_package_targets failed");
         };
         assert!(!rejected_future);
-        let recovered_slots: Vec<String> = targets.into_iter().map(|t| t.slot).collect();
-        assert_eq!(recovered_slots, vec![slot_d1, slot_d2]);
+        let recovered_slots: Vec<String> = all_targets.into_iter().map(|t| t.slot).collect();
+        assert_eq!(
+            recovered_slots,
+            vec![slot_d1_pq.clone(), slot_d2_hex, slot_d1_hex.clone(),]
+        );
+
+        let Ok((top_device_targets, _)) =
+            recover_founding_package_targets(&account, &records, freshness, &mut memo, None, 1)
+        else {
+            panic!("recover_founding_package_targets(wanted=1) failed");
+        };
+        let top_device_slots: Vec<String> =
+            top_device_targets.into_iter().map(|t| t.slot).collect();
+        assert_eq!(top_device_slots, vec![slot_d1_pq, slot_d1_hex]);
     }
 }

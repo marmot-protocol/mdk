@@ -437,15 +437,14 @@ mod pq_suite_selection {
             .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current)
     }
 
-    fn sign_and_publish_kp(
+    fn sign_kp_event(
         keys: &Keys,
         account_id_hex: &str,
-        relay: &ScriptedPushRelayClient,
         kp: &KeyPackage,
         slot: DeviceSlotId,
         created_at: u64,
         publish_relay: &str,
-    ) {
+    ) -> NostrTransportEvent {
         use cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START;
         use nostr_sdk::prelude::Timestamp as NostrTimestamp;
 
@@ -488,16 +487,23 @@ mod pq_suite_selection {
             .custom_created_at(NostrTimestamp::from_secs(created_at))
             .finalize(keys)
             .unwrap();
-        let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
-        relay.published_events.lock().unwrap().push(event);
+        NostrTransportEvent::from_nostr_event(&signed).unwrap()
     }
 
-    fn publish_signed_inbox_lists(
+    fn sign_and_publish_kp(
         keys: &Keys,
         account_id_hex: &str,
         relay: &ScriptedPushRelayClient,
-        inbox_relay: &str,
+        kp: &KeyPackage,
+        slot: DeviceSlotId,
+        created_at: u64,
+        publish_relay: &str,
     ) {
+        let event = sign_kp_event(keys, account_id_hex, kp, slot, created_at, publish_relay);
+        relay.published_events.lock().unwrap().push(event);
+    }
+
+    fn signed_inbox_list_events(keys: &Keys, inbox_relay: &str) -> [NostrTransportEvent; 2] {
         let nip65 = EventBuilder::new(Kind::from(KIND_NIP65_RELAY_LIST as u16), String::new())
             .tags([Tag::parse(["r", inbox_relay]).unwrap()])
             .finalize(keys)
@@ -509,9 +515,22 @@ mod pq_suite_selection {
         .tags([Tag::parse(["relay", inbox_relay]).unwrap()])
         .finalize(keys)
         .unwrap();
+        [
+            NostrTransportEvent::from_nostr_event(&nip65).unwrap(),
+            NostrTransportEvent::from_nostr_event(&inbox).unwrap(),
+        ]
+    }
+
+    fn publish_signed_inbox_lists(
+        keys: &Keys,
+        account_id_hex: &str,
+        relay: &ScriptedPushRelayClient,
+        inbox_relay: &str,
+    ) {
+        let [nip65, inbox] = signed_inbox_list_events(keys, inbox_relay);
         let mut events = relay.published_events.lock().unwrap();
-        events.push(NostrTransportEvent::from_nostr_event(&nip65).unwrap());
-        events.push(NostrTransportEvent::from_nostr_event(&inbox).unwrap());
+        events.push(nip65);
+        events.push(inbox);
         let _ = account_id_hex;
     }
 
@@ -1427,6 +1446,11 @@ mod pq_suite_selection {
             .session_mut()
             .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
             .unwrap();
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .retain(|ev| ev.pubkey != leg_pq_acc.account_id_hex);
         sign_and_publish_kp(
             &leg_keys,
             &leg_pq_acc.account_id_hex,
@@ -1656,7 +1680,10 @@ mod pq_suite_selection {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pq_founding_recovery_full_page_preserves_mixed_suite_devices() {
+    async fn pq_founding_supplementary_recovery_preserves_mixed_suite_devices() {
+        const PRIMARY_RELAY: &str = "wss://shared.example";
+        const DIRECTORY_RELAY: &str = "wss://directory.example";
+
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
         let carol_dir = tempfile::tempdir().unwrap();
@@ -1671,27 +1698,33 @@ mod pq_suite_selection {
         let carol_keys = carol_home.load_signing_keys("carol").unwrap();
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let pq_cfg = MarmotAppConfig::white_noise()
+        let pq_cfg = MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
 
-        let alice_app = MarmotApp::with_relay_and_config(
+        let mut alice_app = MarmotApp::with_relay_and_config(
             alice_dir.path(),
-            "wss://relay.example",
-            pq_cfg.clone(),
+            PRIMARY_RELAY,
+            pq_cfg
+                .clone()
+                .with_directory_relay_urls(vec![DIRECTORY_RELAY.into()]),
         )
         .with_test_relay_client(relay.clone());
-        let bob_app =
-            MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", pq_cfg)
-                .with_test_relay_client(relay.clone());
+        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+        alice_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            Some(Duration::from_secs(120)),
+            relay.clone(),
+            fetcher.clone(),
+            false,
+        );
+        let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), PRIMARY_RELAY, pq_cfg)
+            .with_test_relay_client(relay.clone());
         let carol_app = MarmotApp::with_relay_and_config(
             carol_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+            PRIMARY_RELAY,
+            MarmotAppConfig::default().with_dev_settlement_quiescence_ms(0),
         )
         .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
-        remember_test_member_inbox(&alice_app, &carol.account_id_hex, "wss://relay.example");
 
         let mut bob_c = bob_app.client("bob").await.unwrap();
         let bob_primary = bob_c
@@ -1704,10 +1737,8 @@ mod pq_suite_selection {
             .session_mut()
             .fresh_key_package_for_ciphersuite(PQ_128_ID)
             .unwrap();
-        let carol_primary = carol_app
-            .client("carol")
-            .await
-            .unwrap()
+        let mut carol_c = carol_app.client("carol").await.unwrap();
+        let carol_primary = carol_c
             .runtime
             .session_mut()
             .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
@@ -1719,92 +1750,114 @@ mod pq_suite_selection {
         let slot_b1_pq = derive_suite_slot(&slot_b1, PQ_128_ID);
         let slot_c1 = [0x62u8; 32];
 
-        relay
-            .published_events
-            .lock()
-            .unwrap()
-            .retain(|ev| ev.pubkey != bob.account_id_hex && ev.pubkey != carol.account_id_hex);
-        // Bob publishes fresh 0x0020 + valid stale 0x0001 on one logical device.
-        sign_and_publish_kp(
+        let bob_pq_event = sign_kp_event(
             &bob_keys,
             &bob.account_id_hex,
-            &relay,
             &bob_pq,
             slot_b1_pq,
             now,
-            "wss://relay.example",
+            DIRECTORY_RELAY,
         );
-        sign_and_publish_kp(
+        let bob_primary_event = sign_kp_event(
             &bob_keys,
             &bob.account_id_hex,
-            &relay,
             &bob_primary,
             slot_b1,
             stale_at,
-            "wss://relay.example",
+            DIRECTORY_RELAY,
         );
-        // Add a full page of signed NIP-09 deletions on unrelated retired slots
-        // for Bob so `key_package_read_page_full` forces multi-suite recovery.
-        {
-            let mut events = relay.published_events.lock().unwrap();
-            for i in 0..transport_nostr_adapter::RELAY_REPLAY_PAGE_LIMIT {
-                let signed = EventBuilder::new(Kind::from(5u16), "")
-                    .tags([
-                        Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
-                        Tag::parse([
-                            "a",
-                            &format!(
-                                "{KIND_MARMOT_KEY_PACKAGE}:{}:retired-{i}",
-                                bob.account_id_hex
-                            ),
-                        ])
-                        .unwrap(),
-                    ])
-                    .custom_created_at(NostrTimestamp::from_secs(
-                        stale_at.saturating_sub(i as u64 + 1),
-                    ))
-                    .finalize(&bob_keys)
-                    .unwrap();
-                events.push(NostrTransportEvent::from_nostr_event(&signed).unwrap());
-            }
-        }
-        publish_signed_inbox_lists(
-            &bob_keys,
-            &bob.account_id_hex,
-            &relay,
-            "wss://relay.example",
-        );
-
-        sign_and_publish_kp(
+        let carol_primary_event = sign_kp_event(
             &carol_keys,
             &carol.account_id_hex,
-            &relay,
             &carol_primary,
             slot_c1,
             now,
-            "wss://relay.example",
+            PRIMARY_RELAY,
         );
-        publish_signed_inbox_lists(
-            &carol_keys,
-            &carol.account_id_hex,
-            &relay,
-            "wss://relay.example",
-        );
+        let bob_lists = signed_inbox_list_events(&bob_keys, PRIMARY_RELAY);
+        let carol_lists = signed_inbox_list_events(&carol_keys, PRIMARY_RELAY);
+
+        // Primary relay holds relay lists + Carol's package but no KeyPackages for Bob,
+        // forcing Bob's lookup through supplementary discovery on DIRECTORY_RELAY and
+        // `recover_founding_package_targets` across Bob's mixed-suite candidates.
+        let mut primary_events = bob_lists.to_vec();
+        primary_events.extend(carol_lists.iter().cloned());
+        primary_events.push(carol_primary_event);
+
+        let mut directory_events = bob_lists.to_vec();
+        directory_events.extend(carol_lists);
+        directory_events.push(bob_pq_event.clone());
+        directory_events.push(bob_primary_event.clone());
+
+        {
+            let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
+            by_endpoint.insert(PRIMARY_RELAY.into(), primary_events);
+            by_endpoint.insert(DIRECTORY_RELAY.into(), directory_events);
+        }
+        relay.published_events.lock().unwrap().clear();
 
         let mut alice_c = alice_app.client("alice").await.unwrap();
-        let gid = alice_c
-            .create_group(
-                "full page mixed recovery",
+        let created = alice_c
+            .create_group_with_options(
+                "supplementary mixed recovery",
                 &[&bob.account_id_hex, &carol.account_id_hex],
+                crate::AppCreateGroupOptions {
+                    member_resolution: MemberResolutionPolicy::Atomic,
+                    ..Default::default()
+                },
             )
             .await
-            .unwrap()
+            .unwrap();
+        let gid = created
             .operation
-            .expect("full-page multi-suite recovery must preserve Bob's stale 0x0001 fallback");
+            .expect("atomic group creation must succeed via supplementary recovery");
+        for account_id in [&bob.account_id_hex, &carol.account_id_hex] {
+            let outcome = created
+                .member_outcomes
+                .iter()
+                .find(|entry| &entry.account_id_hex == account_id)
+                .unwrap_or_else(|| panic!("missing outcome for {account_id}"));
+            assert_eq!(outcome.status, MemberResolutionStatus::Selected);
+        }
         assert_eq!(
             alice_c.runtime.group_ciphersuite_id(&gid).unwrap(),
             DEFAULT_CIPHERSUITE_ID
         );
+
+        deliver_to(&mut bob_c, &relay).await;
+        deliver_to(&mut carol_c, &relay).await;
+        assert_eq!(
+            bob_c.runtime.group_ciphersuite_id(&gid).unwrap(),
+            DEFAULT_CIPHERSUITE_ID
+        );
+        assert_eq!(
+            carol_c.runtime.group_ciphersuite_id(&gid).unwrap(),
+            DEFAULT_CIPHERSUITE_ID
+        );
+
+        let requests = fetcher.requests.lock().unwrap();
+        let dir_endpoint = TransportEndpoint(DIRECTORY_RELAY.into());
+        assert!(
+            requests.iter().any(|req| {
+                req.endpoints.contains(&dir_endpoint)
+                    && req.queries.iter().any(|q| {
+                        q.kind == KIND_MARMOT_KEY_PACKAGE && q.authors.contains(&bob.account_id_hex)
+                    })
+            }),
+            "Bob's lookup must query supplementary directory relay"
+        );
+        for candidate_id in [&bob_pq_event.id, &bob_primary_event.id] {
+            assert!(
+                requests.iter().any(|req| {
+                    req.queries.iter().any(|q| {
+                        q.kind == 5
+                            && q.authors == vec![bob.account_id_hex.clone()]
+                            && q.reference.as_ref() == Some(&('e', candidate_id.clone()))
+                    })
+                }),
+                "recovery deletion proof must cover both 0x0020 and stale 0x0001 candidate {candidate_id}"
+            );
+        }
     }
 }
 
