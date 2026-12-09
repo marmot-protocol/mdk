@@ -210,6 +210,13 @@ fn conversation_capabilities_follow_membership_and_lifecycle_without_profiles() 
             AppGroupLifecycleState::Disbanded,
             ConversationParticipation::Disbanded,
         ),
+        (
+            SelfMembership::Member,
+            false,
+            false,
+            AppGroupLifecycleState::Reinitialized,
+            ConversationParticipation::Unavailable,
+        ),
     ] {
         let a = ConversationAuthority {
             self_membership: membership,

@@ -909,6 +909,8 @@ pub struct AppGroupRecordFfi {
     pub disband_request: Option<DisbandRequestFfi>,
     /// Hide the composer permanently for this group id when terminal.
     pub disbanded: bool,
+    /// Hide the composer permanently when this group has been upgraded via ReInit.
+    pub reinitialized: bool,
     pub welcomer_account_id_hex: Option<String>,
     pub via_welcome_message_id_hex: Option<String>,
 }
@@ -955,6 +957,7 @@ impl From<AppGroupRecord> for AppGroupRecordFfi {
             disbanding: value.disbanding,
             disband_request: value.disband_request.map(Into::into),
             disbanded: value.disbanded,
+            reinitialized: value.reinitialized,
             welcomer_account_id_hex: value.welcomer_account_id_hex,
             via_welcome_message_id_hex: value.via_welcome_message_id_hex,
         }
@@ -1473,6 +1476,7 @@ pub(crate) fn group_management_state_ffi(
             GroupLifecycleStateFfi::Recovering => AppGroupLifecycleState::Recovering,
             GroupLifecycleStateFfi::Unrecoverable => AppGroupLifecycleState::Unrecoverable,
             GroupLifecycleStateFfi::Disbanded => AppGroupLifecycleState::Disbanded,
+            GroupLifecycleStateFfi::Reinitialized => AppGroupLifecycleState::Reinitialized,
         },
         unrecoverable: details.group.unrecoverable || details.mls_state.unrecoverable,
         disbanding: details.mls_state.disbanding,
@@ -1541,6 +1545,7 @@ pub enum GroupLifecycleStateFfi {
     Recovering,
     Unrecoverable,
     Disbanded,
+    Reinitialized,
 }
 
 impl From<AppGroupLifecycleState> for GroupLifecycleStateFfi {
@@ -1552,6 +1557,7 @@ impl From<AppGroupLifecycleState> for GroupLifecycleStateFfi {
             AppGroupLifecycleState::Recovering => Self::Recovering,
             AppGroupLifecycleState::Unrecoverable => Self::Unrecoverable,
             AppGroupLifecycleState::Disbanded => Self::Disbanded,
+            AppGroupLifecycleState::Reinitialized => Self::Reinitialized,
         }
     }
 }
@@ -1842,6 +1848,10 @@ mod group_state_tests {
             (
                 AppGroupLifecycleState::Disbanded,
                 GroupLifecycleStateFfi::Disbanded,
+            ),
+            (
+                AppGroupLifecycleState::Reinitialized,
+                GroupLifecycleStateFfi::Reinitialized,
             ),
         ] {
             assert_eq!(GroupLifecycleStateFfi::from(native), expected);

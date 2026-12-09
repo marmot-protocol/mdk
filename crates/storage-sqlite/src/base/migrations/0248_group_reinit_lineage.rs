@@ -351,3 +351,61 @@ CREATE TABLE cgka_group_reinit_lineage (
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ciphersuite_id_from_name_matches_openmls_serde_names() {
+        let suites = [
+            Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+            Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256,
+            Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519,
+            Ciphersuite::MLS_256_DHKEMX448_AES256GCM_SHA512_Ed448,
+            Ciphersuite::MLS_256_DHKEMP521_AES256GCM_SHA512_P521,
+            Ciphersuite::MLS_256_DHKEMX448_CHACHA20POLY1305_SHA512_Ed448,
+            Ciphersuite::MLS_256_DHKEMP384_AES256GCM_SHA384_P384,
+            Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
+            Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65,
+            Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87,
+        ];
+        for suite in suites {
+            let serialized = serde_json::to_value(suite).expect("serialize Ciphersuite");
+            let name = serialized
+                .as_str()
+                .expect("Ciphersuite serializes as JSON string");
+            assert_eq!(
+                ciphersuite_id_from_name(name),
+                Some(u16::from(suite)),
+                "mismatch for {name}"
+            );
+        }
+        // Also cross-check every codepoint listed in `ciphersuite_id_from_name`
+        // that `Ciphersuite::try_from` recognizes in this build.
+        for (name, id) in [
+            ("MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519", 0x004D_u16),
+            ("MLS_256_MLKEM1024_AES256GCM_SHA512_MLDSA87", 0x0906_u16),
+            (
+                "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
+                0x0010_u16,
+            ),
+            (
+                "MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519",
+                0x0011_u16,
+            ),
+            ("MLS_128_MLKEM768P256_AES128GCM_SHA256_P256", 0x0012_u16),
+            ("MLS_128_MLKEM768P256_AES256GCM_SHA384_P256", 0x0013_u16),
+            ("MLS_192_MLKEM1024P384_AES256GCM_SHA384_P384", 0x0014_u16),
+            ("MLS_128_MLKEM768_AES256GCM_SHA384_Ed25519", 0x0015_u16),
+            ("MLS_128_MLKEM768_AES256GCM_SHA384_P256", 0x0016_u16),
+            ("MLS_192_MLKEM1024_AES256GCM_SHA384_P384", 0x0017_u16),
+        ] {
+            if let Ok(suite) = Ciphersuite::try_from(id) {
+                let serialized = serde_json::to_value(suite).expect("serialize Ciphersuite");
+                assert_eq!(serialized.as_str(), Some(name));
+            }
+            assert_eq!(ciphersuite_id_from_name(name), Some(id));
+        }
+    }
+}

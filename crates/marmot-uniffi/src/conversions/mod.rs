@@ -245,6 +245,7 @@ mod tests {
             disbanding: false,
             disband_request: None,
             disbanded: false,
+            reinitialized: false,
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
         }

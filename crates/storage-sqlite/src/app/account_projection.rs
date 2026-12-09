@@ -227,6 +227,7 @@ pub struct StoredAccountGroup {
     /// save deliberately ignores it (a routine resave must not clobber a
     /// membership change). New rows take the schema default `Member`.
     pub self_membership: SelfMembership,
+    pub reinitialized: bool,
     pub components: Vec<StoredAccountGroupComponent>,
 }
 
@@ -255,6 +256,7 @@ impl fmt::Debug for StoredAccountGroup {
             .field("nostr_routing_last_epoch", &self.nostr_routing_last_epoch)
             .field("prior_nostr_routes", &self.prior_nostr_routes)
             .field("self_membership", &self.self_membership)
+            .field("reinitialized", &self.reinitialized)
             .field("components", &self.components)
             .finish_non_exhaustive()
     }
@@ -566,6 +568,7 @@ struct RawStoredAccountGroup {
     nostr_routing_last_epoch: i64,
     prior_nostr_routes_json: String,
     self_membership: SelfMembership,
+    reinitialized: bool,
 }
 
 impl SqliteAppStorage {
@@ -1159,9 +1162,9 @@ impl SqliteAppStorage {
                         image_upload_key_hex, image_media_type, admin_keys_hex, archived,
                         pending_confirmation, welcomer_account_id_hex, via_welcome_message_id_hex,
                         nostr_routing_last_epoch, prior_nostr_routes_json,
-                        conversation_created_at, updated_at, member_count
+                        conversation_created_at, updated_at, member_count, reinitialized
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                      ON CONFLICT(group_id_hex) DO UPDATE SET
                         endpoint = excluded.endpoint,
                         profile_name = excluded.profile_name,
@@ -1179,6 +1182,7 @@ impl SqliteAppStorage {
                         nostr_routing_last_epoch = excluded.nostr_routing_last_epoch,
                         prior_nostr_routes_json = excluded.prior_nostr_routes_json,
                         member_count = excluded.member_count,
+                        reinitialized = MAX(account_groups.reinitialized, excluded.reinitialized),
                         updated_at = excluded.updated_at
                      WHERE account_groups.endpoint IS NOT excluded.endpoint
                         OR account_groups.profile_name IS NOT excluded.profile_name
@@ -1195,7 +1199,8 @@ impl SqliteAppStorage {
                         OR account_groups.via_welcome_message_id_hex IS NOT excluded.via_welcome_message_id_hex
                         OR account_groups.nostr_routing_last_epoch IS NOT excluded.nostr_routing_last_epoch
                         OR account_groups.prior_nostr_routes_json IS NOT excluded.prior_nostr_routes_json
-                        OR account_groups.member_count IS NOT excluded.member_count",
+                        OR account_groups.member_count IS NOT excluded.member_count
+                        OR account_groups.reinitialized < excluded.reinitialized",
                     params![
                         group_id_hex,
                         &group.endpoint,
@@ -1215,12 +1220,13 @@ impl SqliteAppStorage {
                         prior_nostr_routes_json,
                         now_i64,
                         now_i64,
-                        group.member_count.and_then(|count| i64::try_from(count).ok())
+                        group.member_count.and_then(|count| i64::try_from(count).ok()),
+                        bool_i64(group.reinitialized),
                     ],
                 )
                 .storage()?;
 
-                if group_was_new {
+                if group_was_new && !group.reinitialized {
                     let queued = conn
                         .execute_cached(
                             "INSERT INTO pending_push_registration_shares (
@@ -1248,12 +1254,13 @@ impl SqliteAppStorage {
                 // its push join window in the group, with the group's row. A
                 // group this device created has no window.
                 if group.via_welcome_message_id_hex.is_some()
+                    && !group.reinitialized
                     && stored_welcome.as_ref() != Some(&group.via_welcome_message_id_hex)
                 {
                     conn.execute_cached(
                         "INSERT INTO group_push_gossip_state (group_id_hex, joining_since_ms)
                          SELECT group_id_hex, ?2 FROM account_groups
-                         WHERE group_id_hex = ?1 AND self_membership = 'member'
+                         WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
                          ON CONFLICT(group_id_hex) DO UPDATE SET
                             joining_since_ms = excluded.joining_since_ms,
                             joined_at_ms = NULL,
@@ -1716,8 +1723,13 @@ impl SqliteAppStorage {
                                 registration_updated_at_ms, queued_at_ms,
                                 last_attempted_at_ms
                              )
-                             SELECT ?1, token_fingerprint, updated_at_ms, ?2, NULL
-                             FROM push_registration
+                             SELECT account_groups.group_id_hex,
+                                    push_registration.token_fingerprint,
+                                    push_registration.updated_at_ms, ?2, NULL
+                             FROM account_groups
+                             CROSS JOIN push_registration
+                             WHERE account_groups.group_id_hex = ?1
+                               AND account_groups.reinitialized = 0
                              LIMIT 1
                              ON CONFLICT(group_id_hex) DO UPDATE SET
                                 token_fingerprint = excluded.token_fingerprint,
@@ -1751,6 +1763,42 @@ impl SqliteAppStorage {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// Atomically mark `group_id_hex` as `reinitialized = 1` and purge any
+    /// queued push shares, removals, gossip state, and per-group token rows.
+    ///
+    /// Returns whether `account_groups.reinitialized` transitioned from `0` to `1`.
+    pub fn mark_group_reinitialized_and_retire_push(
+        &self,
+        group_id_hex: &str,
+    ) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let updated = conn
+                .execute_cached(
+                    "UPDATE account_groups
+                     SET reinitialized = 1
+                     WHERE group_id_hex = ?1 AND reinitialized = 0",
+                    params![group_id_hex.as_ref()],
+                )
+                .storage()?
+                > 0;
+            for table in [
+                "pending_push_registration_shares",
+                "pending_push_registration_removals",
+                "group_push_gossip_state",
+                "group_push_tokens",
+            ] {
+                conn.execute_cached(
+                    &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+                    params![group_id_hex.as_ref()],
+                )
+                .storage()?;
+            }
+            Ok(updated)
         })
     }
 
@@ -2266,6 +2314,7 @@ impl SqliteAppStorage {
                          FROM account_groups
                          CROSS JOIN push_registration
                          WHERE account_groups.self_membership = 'member'
+                           AND account_groups.reinitialized = 0
                          ON CONFLICT(group_id_hex) DO UPDATE SET
                             token_fingerprint = excluded.token_fingerprint,
                             registration_updated_at_ms = excluded.registration_updated_at_ms,
@@ -2508,7 +2557,7 @@ impl SqliteAppStorage {
             conn.execute_cached(
                 "DELETE FROM pending_push_registration_shares
                  WHERE group_id_hex NOT IN (
-                    SELECT group_id_hex FROM account_groups WHERE self_membership = 'member'
+                    SELECT group_id_hex FROM account_groups WHERE self_membership = 'member' AND reinitialized = 0
                  )",
                 [],
             )
@@ -2520,7 +2569,7 @@ impl SqliteAppStorage {
                  )
                  SELECT group_id_hex, ?1, ?2, ?3, NULL
                  FROM account_groups
-                 WHERE self_membership = 'member'
+                 WHERE self_membership = 'member' AND reinitialized = 0
                  ON CONFLICT(group_id_hex) DO UPDATE SET
                     token_fingerprint = excluded.token_fingerprint,
                     registration_updated_at_ms = excluded.registration_updated_at_ms,
@@ -2732,7 +2781,7 @@ impl SqliteAppStorage {
                  )
                  SELECT group_id_hex, ?2, ?3, ?4, NULL
                  FROM account_groups
-                 WHERE group_id_hex = ?1 AND self_membership = 'member'
+                 WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
                  ON CONFLICT(group_id_hex) DO UPDATE SET
                     token_fingerprint = excluded.token_fingerprint,
                     registration_updated_at_ms = excluded.registration_updated_at_ms,
@@ -2788,6 +2837,7 @@ impl SqliteAppStorage {
                        ON notification_settings.account_label = push_registration.account_label
                      WHERE account_groups.group_id_hex = ?2
                        AND account_groups.self_membership = 'member'
+                       AND account_groups.reinitialized = 0
                        AND push_registration.account_label = ?1
                        AND notification_settings.native_push_enabled = 1
                      ON CONFLICT(group_id_hex) DO UPDATE SET
@@ -3247,7 +3297,7 @@ impl SqliteAppStorage {
             .query_row_cached(
                 "INSERT INTO group_push_gossip_state (group_id_hex, announce_owed_at_ms)
                  SELECT group_id_hex, ?2 FROM account_groups
-                 WHERE group_id_hex = ?1 AND self_membership = 'member'
+                 WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
                  ON CONFLICT(group_id_hex) DO UPDATE SET
                     announce_owed_at_ms = CASE
                         WHEN group_push_gossip_state.announce_owed_at_ms IS NULL
@@ -3280,7 +3330,7 @@ impl SqliteAppStorage {
         self.upsert_group_push_gossip_state(
             "INSERT INTO group_push_gossip_state (group_id_hex, snapshot_owed_after_epoch)
              SELECT group_id_hex, ?2 FROM account_groups
-             WHERE group_id_hex = ?1 AND self_membership = 'member'
+             WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
              ON CONFLICT(group_id_hex) DO UPDATE SET
                 snapshot_owed_after_epoch = MAX(
                     COALESCE(group_push_gossip_state.snapshot_owed_after_epoch, excluded.snapshot_owed_after_epoch),
@@ -3326,7 +3376,7 @@ impl SqliteAppStorage {
         self.upsert_group_push_gossip_state(
             "INSERT INTO group_push_gossip_state (group_id_hex, joined_at_ms)
              SELECT group_id_hex, ?2 FROM account_groups
-             WHERE group_id_hex = ?1 AND self_membership = 'member'
+             WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
              ON CONFLICT(group_id_hex) DO UPDATE SET
                 joined_at_ms = COALESCE(group_push_gossip_state.joined_at_ms, excluded.joined_at_ms)",
             group_id_hex,
@@ -3384,7 +3434,7 @@ impl SqliteAppStorage {
             .execute_cached(
                 "INSERT INTO group_push_gossip_state (group_id_hex, last_announced_at_ms)
                  SELECT group_id_hex, ?2 FROM account_groups
-                 WHERE group_id_hex = ?1 AND self_membership = 'member'
+                 WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
                  ON CONFLICT(group_id_hex) DO UPDATE SET
                     last_announced_at_ms = MAX(
                         COALESCE(group_push_gossip_state.last_announced_at_ms, excluded.last_announced_at_ms),
@@ -3605,7 +3655,7 @@ fn queue_push_registration_removals_with_conn(
          )
          SELECT group_id_hex, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL
          FROM account_groups
-         WHERE self_membership = 'member'
+         WHERE self_membership = 'member' AND reinitialized = 0
          ON CONFLICT(
             group_id_hex, platform, server_pubkey_hex,
             token_fingerprint, registration_updated_at_ms
@@ -4500,7 +4550,7 @@ pub(crate) fn load_account_groups(
                     image_upload_key_hex, image_media_type, admin_keys_hex,
                     archived, pending_confirmation, welcomer_account_id_hex,
                     via_welcome_message_id_hex, nostr_routing_last_epoch,
-                    prior_nostr_routes_json, self_membership, member_count
+                    prior_nostr_routes_json, self_membership, member_count, reinitialized
              FROM account_groups
              {}
              ORDER BY updated_at, group_id_hex",
@@ -4528,6 +4578,7 @@ pub(crate) fn load_account_groups(
                 prior_nostr_routes_json: row.get(15)?,
                 self_membership: SelfMembership::from_storage(&row.get::<_, String>(16)?),
                 member_count: row.get(17)?,
+                reinitialized: row.get::<_, i64>(18)? != 0,
             })
         })
         .storage()?
@@ -4568,6 +4619,7 @@ pub(crate) fn load_account_groups(
             nostr_routing_last_epoch: raw.nostr_routing_last_epoch.try_into().unwrap_or_default(),
             prior_nostr_routes,
             self_membership: raw.self_membership,
+            reinitialized: raw.reinitialized,
             components,
         });
     }

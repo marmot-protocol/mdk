@@ -47,6 +47,7 @@ mod quarantine_receive;
 mod ratchet_tree_reference;
 mod ratchet_tree_send;
 mod read_state;
+mod reinit_lifecycle;
 mod relay_event_limits;
 mod relay_health_checks;
 mod relay_plane_runtime;
@@ -25248,6 +25249,7 @@ fn pending_group_invites_skips_malformed_rows() {
             nostr_routing_last_epoch: 0,
             prior_nostr_routes: Vec::new(),
             self_membership: storage_sqlite::SelfMembership::Member,
+            reinitialized: false,
             components: Vec::new(),
         };
     let state = storage_sqlite::StoredAccountState {
@@ -25325,6 +25327,7 @@ fn account_unread_summary_includes_badge_attention_without_session_load() {
             nostr_routing_last_epoch: 0,
             prior_nostr_routes: Vec::new(),
             self_membership: storage_sqlite::SelfMembership::Member,
+            reinitialized: false,
             components: Vec::new(),
         };
     let storage = app.account_storage("alice").unwrap().app_storage();

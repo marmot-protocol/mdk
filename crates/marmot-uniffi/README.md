@@ -41,7 +41,8 @@ Read the documentation at the tag matching your binaries; `master` can describe 
   [group reporting](#group-reporting),
   [moderation reports to the operator](#moderation-reports-to-the-operator),
   [stickers](#stickers), [emoji sets](#emoji-sets),
-  [history may be incomplete notices](#history-may-be-incomplete-notices)
+  [history may be incomplete notices](#history-may-be-incomplete-notices),
+  [ReInit lifecycle and sibling auto-accept](#reinit-lifecycle-and-sibling-auto-accept)
 - Media: [file-backed media upload](#file-backed-media-upload),
   [account attachment history](#account-attachment-history),
   [bounded attachment history](#bounded-attachment-history), [local attachment access](#local-attachment-access)
@@ -2582,3 +2583,11 @@ integration changes, and unresolved release questions.
 ## Account attachment history
 
 `account_attachment_history_page` reads bounded indexed attachment candidates across one local account. Original album slots retain source identity and shared-parser metadata; group/sender selections and inclusive dates bind the cursor. Empty filtered pages may still continue, and destructive source changes require replacing loaded rows; additions offer a separate head refresh. Reads perform no acquisition or decryption. See [Account attachment history](ACCOUNT-ATTACHMENT-HISTORY.md) for integration and bounds.
+
+## ReInit lifecycle and sibling auto-accept
+
+When a non-device group settles into MLS `ReInit`, terminal projection and push gossip follow dedicated lifecycle rules:
+
+- `AppGroupRecordFfi::reinitialized` and `GroupLifecycleStateFfi::Reinitialized` mark a superseded group terminally unavailable: hosts hide the message composer and disable ordinary and admin group actions permanently (matching `disbanded`).
+- Push registration queues, per-group push gossip state, and cached tokens for a reinitialized predecessor are retired atomically on transition and excluded from subsequent push registration sharing; joining a verified `ReInit` successor schedules a fresh `SignedRecord` share for the new group's rotated `nostr_group_id`.
+- When an already accepted non-device group is followed by a cryptographically verified `ReInit` Welcome (`0x8010` matching the stored `cgka_group_reinit_lineage` transition) that has not been declined or locally deleted, the successor clears `pending_confirmation` automatically while preserving explicit `archived` standing; pending, declined, or locally deleted predecessors and ordinary non-`ReInit` invites remain `pending_confirmation = true`.

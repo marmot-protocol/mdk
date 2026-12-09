@@ -1217,7 +1217,7 @@ impl AppClient {
     /// into an empty roster or apply a roster captured before a later join.
     fn reconcile_push_token_leaves(&self, group_id: &GroupId) -> Result<(), AppError> {
         let record = self.runtime.group_record(group_id)?;
-        if record.removed || record.disbanded.is_some() {
+        if record.removed || record.is_terminal() {
             return Ok(());
         }
         let membership = self.runtime.canonical_group_membership(group_id)?;

@@ -2406,6 +2406,7 @@ impl AppClient {
                 .ok_or_else(|| AppError::UnknownGroup(group_id_hex))?;
             if group.removed
                 || group.disbanded.is_some()
+                || group.reinitialized.is_some()
                 || group
                     .required_capabilities
                     .app_components
@@ -3759,8 +3760,10 @@ impl AppClient {
             .map(cgka_traits::GroupLifecycleState::from)
             .map(Into::into)
             .unwrap_or_else(|| {
-                if group.disbanded.is_some() || group.reinitialized.is_some() {
+                if group.disbanded.is_some() {
                     crate::AppGroupLifecycleState::Disbanded
+                } else if group.reinitialized.is_some() {
+                    crate::AppGroupLifecycleState::Reinitialized
                 } else if group.unrecoverable {
                     crate::AppGroupLifecycleState::Unrecoverable
                 } else {

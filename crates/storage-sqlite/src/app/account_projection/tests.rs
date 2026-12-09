@@ -386,6 +386,7 @@ fn group(id: &str, name: &str) -> StoredAccountGroup {
         nostr_routing_last_epoch: 0,
         prior_nostr_routes: Vec::new(),
         self_membership: SelfMembership::Member,
+        reinitialized: false,
         components: vec![
             StoredAccountGroupComponent {
                 component_id: 0x8001,
@@ -6529,4 +6530,165 @@ fn idle_maintenance_checks_take_no_writer() {
             .unwrap()
     );
     assert_eq!(*writers.lock().unwrap(), 0);
+}
+
+#[test]
+fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let account_id = hex_id(0xaa, 32);
+    let g_active = hex_id(0x11, 16);
+    let g_old = hex_id(0x22, 16);
+    let g_new_reinit = hex_id(0x33, 16);
+
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![group(&g_active, "Active"), group(&g_old, "Old")],
+            ..Default::default()
+        },
+        16,
+        MAX_FUTURE_SKEW_SECS,
+    )
+    .unwrap();
+    app.set_native_push_enabled("alice", &account_id, true)
+        .unwrap();
+    let registration = AccountPushRegistration {
+        account_label: "alice".to_owned(),
+        account_id_hex: account_id.clone(),
+        platform: 1,
+        token_fingerprint: "fp-1".to_owned(),
+        server_pubkey_hex: "bb".repeat(32),
+        relay_hint: None,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        last_shared_at_ms: None,
+    };
+    app.upsert_push_registration(registration.clone(), vec![1, 2, 3])
+        .unwrap();
+
+    // Seed all four push tables for both G_active and G_old.
+    for g_hex in [&g_active, &g_old] {
+        app.record_group_push_gossip_join(g_hex, 20).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO group_push_tokens (
+                    group_id_hex, member_id_hex, leaf_index, platform,
+                    token_fingerprint, server_pubkey_hex, relay_hint, encrypted_token,
+                    owner_ts, owner_sig, record_digest, updated_at_ms
+                 ) VALUES (?1, 'cc', 0, 1, 'fp-1', 'bb', NULL, x'01', 1, 'sig', 'dig', 1)",
+                params![g_hex],
+            )
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO pending_push_registration_removals (
+                    group_id_hex, account_label, account_id_hex, platform,
+                    token_fingerprint, server_pubkey_hex, registration_created_at_ms,
+                    registration_updated_at_ms, queued_at_ms
+                 ) VALUES (?1, 'alice', ?2, 1, 'fp-1', 'bb', 1, 1, 1)",
+                params![g_hex, &account_id],
+            )
+            .unwrap();
+    }
+
+    assert!(
+        app.mark_group_reinitialized_and_retire_push(&g_old)
+            .unwrap()
+    );
+    assert!(
+        !app.mark_group_reinitialized_and_retire_push(&g_old)
+            .unwrap()
+    );
+
+    for table in [
+        "pending_push_registration_shares",
+        "pending_push_registration_removals",
+        "group_push_gossip_state",
+        "group_push_tokens",
+    ] {
+        let rows: Vec<String> = store
+            .lock()
+            .unwrap()
+            .prepare(&format!(
+                "SELECT group_id_hex FROM {table} ORDER BY group_id_hex"
+            ))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![g_active.clone()], "table {table}");
+    }
+
+    // Saving a stale `reinitialized: false` snapshot preserves `reinitialized = true`.
+    let mut g_reinit_already = group(&g_new_reinit, "AlreadyReinit");
+    g_reinit_already.reinitialized = true;
+    g_reinit_already.via_welcome_message_id_hex = Some("ee".repeat(32));
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![
+                group(&g_active, "Active"),
+                group(&g_old, "Old"),
+                g_reinit_already,
+            ],
+            ..Default::default()
+        },
+        16,
+        MAX_FUTURE_SKEW_SECS,
+    )
+    .unwrap();
+    let stored_old = app.account_groups(Some(&g_old)).unwrap().pop().unwrap();
+    assert!(stored_old.reinitialized);
+
+    // Every push-share/gossip/removal path excludes reinitialized groups.
+    let updated_reg = AccountPushRegistration {
+        token_fingerprint: "fp-2".to_owned(),
+        updated_at_ms: 30,
+        ..registration
+    };
+    app.upsert_push_registration(updated_reg, vec![4, 5, 6])
+        .unwrap();
+    assert!(
+        !app.queue_push_registration_share_for_group(&g_old, "fp-2", 30, 31)
+            .unwrap()
+    );
+    assert!(
+        !app.queue_current_push_registration_share_for_group("alice", &g_old, 32)
+            .unwrap()
+    );
+    assert!(
+        app.record_group_push_announce_owed(&g_old, 33)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!app.record_group_push_snapshot_owed(&g_old, 1).unwrap());
+    assert!(!app.record_group_push_gossip_join(&g_old, 34).unwrap());
+    assert!(
+        !app.record_group_push_gossip_announce(&g_old, 35, None)
+            .unwrap()
+    );
+    app.set_group_self_membership(&g_old, SelfMembership::Left)
+        .unwrap();
+    app.set_group_self_membership(&g_old, SelfMembership::Member)
+        .unwrap();
+    assert_eq!(
+        app.pending_push_registration_shares("fp-2", 30).unwrap(),
+        vec![g_active.clone()]
+    );
+    app.set_native_push_enabled("alice", &account_id, false)
+        .unwrap();
+    let removals = app.pending_push_registration_removals().unwrap();
+    assert_eq!(
+        removals
+            .iter()
+            .map(|r| r.group_id_hex.as_str())
+            .collect::<Vec<_>>(),
+        vec![g_active.as_str(), g_active.as_str()]
+    );
 }

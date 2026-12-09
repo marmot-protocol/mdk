@@ -348,7 +348,9 @@ fn stale_member_departure(authority: &GroupAuthoritySnapshot) -> Option<crate::S
     let facts = authority.facts;
     if facts.removed && facts.account_listed {
         Some(crate::SelfMembership::DeviceRemoved)
-    } else if facts.removed || (!facts.is_member && !facts.disbanded && !facts.unrecoverable) {
+    } else if facts.removed
+        || (!facts.is_member && !facts.disbanded && !facts.reinitialized && !facts.unrecoverable)
+    {
         Some(crate::SelfMembership::Removed)
     } else {
         None
@@ -852,6 +854,8 @@ impl Reader {
                             leave_blocked: account.leave_blocked,
                             lifecycle: if account.disbanded {
                                 crate::AppGroupLifecycleState::Disbanded
+                            } else if account.reinitialized {
+                                crate::AppGroupLifecycleState::Reinitialized
                             } else {
                                 crate::AppGroupLifecycleState::Recovering
                             },

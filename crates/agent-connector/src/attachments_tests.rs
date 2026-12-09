@@ -100,6 +100,7 @@ fn seed_with_epoch(
                     nostr_routing_last_epoch: 0,
                     prior_nostr_routes: vec![],
                     self_membership: Default::default(),
+                    reinitialized: false,
                     components: vec![],
                 }],
                 ..Default::default()

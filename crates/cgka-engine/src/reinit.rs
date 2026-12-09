@@ -2725,6 +2725,7 @@ impl<S: StorageProvider> Engine<S> {
                             old_group_epoch: tombstone.old_group_epoch,
                             welcome_digest: None,
                             epoch1_external_ratchet_tree: external_ratchet_tree.clone(),
+                            reinit_welcome_verified: false,
                         }),
                     };
                     crate::group_lifecycle::mirror_app_components_into_record(

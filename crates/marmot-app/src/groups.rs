@@ -233,6 +233,10 @@ pub struct AppGroupRecord {
     /// request row has been cleared.
     #[serde(default)]
     pub disbanded: bool,
+    /// Durable terminal projection for a predecessor group settled into MLS
+    /// `ReInit` (`Reinitialized`).
+    #[serde(default)]
+    pub reinitialized: bool,
     /// The engine has frozen this local group copy because it cannot safely
     /// select canonical state from retained material. Sending and applying
     /// group traffic remain blocked until a verified repair replaces it.
@@ -589,6 +593,7 @@ pub enum AppGroupLifecycleState {
     Recovering,
     Unrecoverable,
     Disbanded,
+    Reinitialized,
 }
 
 impl From<cgka_traits::GroupLifecycleState> for AppGroupLifecycleState {
@@ -600,8 +605,7 @@ impl From<cgka_traits::GroupLifecycleState> for AppGroupLifecycleState {
             cgka_traits::GroupLifecycleState::Recovering => Self::Recovering,
             cgka_traits::GroupLifecycleState::Unrecoverable => Self::Unrecoverable,
             cgka_traits::GroupLifecycleState::Disbanded => Self::Disbanded,
-            // PR 2.3b will expose dedicated Reinitialized lineage/continuity state.
-            cgka_traits::GroupLifecycleState::Reinitialized => Self::Disbanded,
+            cgka_traits::GroupLifecycleState::Reinitialized => Self::Reinitialized,
         }
     }
 }
@@ -953,6 +957,7 @@ impl AppGroupRecord {
             disbanding: false,
             disband_request: None,
             disbanded: false,
+            reinitialized: false,
             unrecoverable: false,
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
@@ -995,6 +1000,7 @@ impl AppGroupRecord {
             record.member_count = u64::try_from(member_account_count(&group.members)).ok();
             record.unrecoverable = group.unrecoverable;
             record.disbanded = group.disbanded.is_some();
+            record.reinitialized = group.reinitialized.is_some();
             record.set_direct_member_ids_from_roster(&group.members);
         }
         record
@@ -1043,6 +1049,7 @@ impl AppGroupRecord {
             self.member_count = u64::try_from(member_account_count(&group.members)).ok();
             self.unrecoverable = group.unrecoverable;
             self.disbanded = group.disbanded.is_some();
+            self.reinitialized |= group.reinitialized.is_some();
             self.set_direct_member_ids_from_roster(&group.members);
         }
     }
@@ -1185,9 +1192,24 @@ impl AppGroupRecord {
     pub(crate) fn apply_confirmation_state(&mut self, state: GroupConfirmationProjection) {
         match state {
             GroupConfirmationProjection::Preserve => {}
+            GroupConfirmationProjection::PendingWithoutWelcome => {
+                self.pending_confirmation = true;
+            }
             GroupConfirmationProjection::Accepted => {
                 self.pending_confirmation = false;
                 // Acceptance preserves explicit archive intent. Restore is a separate command.
+            }
+            GroupConfirmationProjection::ReInitAutoAccepted {
+                via_welcome_message_id_hex,
+                welcomer_account_id_hex,
+            } => {
+                // Linked-sibling `kind 444` `i`-tag auto-accept clears pending confirmation
+                // while preserving explicit archive standing and any prior welcomer attribution.
+                self.pending_confirmation = false;
+                self.via_welcome_message_id_hex = Some(via_welcome_message_id_hex);
+                if let Some(welcomer) = welcomer_account_id_hex {
+                    self.welcomer_account_id_hex = Some(welcomer);
+                }
             }
             GroupConfirmationProjection::Welcome {
                 explicitly_confirmed,
@@ -2208,7 +2230,15 @@ pub(crate) struct EventGroupProjection<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum GroupConfirmationProjection {
     Preserve,
+    PendingWithoutWelcome,
     Accepted,
+    /// Authenticated `ReInit` Welcome addressed to an own-account sibling when the
+    /// predecessor chat was already accepted: clears `pending_confirmation`
+    /// while preserving explicit `archived` standing.
+    ReInitAutoAccepted {
+        via_welcome_message_id_hex: String,
+        welcomer_account_id_hex: Option<String>,
+    },
     Welcome {
         explicitly_confirmed: bool,
         via_welcome_message_id_hex: String,

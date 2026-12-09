@@ -1420,7 +1420,7 @@ Demote the current account and return detailed operation outcome.
 
 **Current.**
 
-Current MLS state (epoch, member count, required components) for the conversation developer/debug view.
+Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components) for the conversation developer/debug view. `GroupLifecycleStateFfi::Reinitialized` denotes a group whose MLS state settled into terminal `ReInit`; hide the message composer permanently whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
 
 ### `Marmot::quarantined_groups`
 
