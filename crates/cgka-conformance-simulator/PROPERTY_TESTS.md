@@ -362,6 +362,12 @@ with loss, duplicate, profile, roster, admin and epoch mutation checks; registra
 - Under `prop_convergence_under_varied_delivery`, exact app-payload conservation is checked only on commit-free
   schedules (`commits_authored == 0`) because losing-branch application output is legitimately invalidated when
   competing commits race under reordered delivery.
+- Under `prop_convergence_under_varied_delivery`, non-continuous members targeted by a competing `Invite`, `Remove`, or
+  `Leave` may remain stranded on a losing branch outside the canonical roster (a losing-branch invitee lacks key
+  material for the winning branch, and symmetrically a member evicted on the winning branch cannot derive post-removal
+  epoch keys to observe follow-up commits or app witnesses that made the removal branch win); the property asserts that
+  no continuous founder is ever stranded and that displaced clients cannot decrypt any post-convergence canonical
+  probes (`regression_removed_member_stranded_on_losing_branch_converges_live_roster`).
 - `HarnessClient::tick` does not re-drive `LeaveRequest` maintenance, so a leaver whose `SelfRemove` loses a commit
   race can stay on the canonical roster with `leave_in_progress == true` and is excluded from post-convergence
   bidirectional decryptability probes; generated admin-leave sequences also exercise explicit admin step-down followed
