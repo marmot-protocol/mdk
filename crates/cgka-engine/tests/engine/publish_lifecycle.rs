@@ -1936,6 +1936,23 @@ impl GroupStorage for FaultStorage {
     fn list_group_records(&self) -> StorageResult<Vec<Group>> {
         self.inner.list_group_records()
     }
+    fn record_group_reinit_lineage(
+        &self,
+        edge: &cgka_traits::group::GroupReInitLineageEdge,
+    ) -> StorageResult<()> {
+        self.inner.record_group_reinit_lineage(edge)
+    }
+    fn reinit_successor(
+        &self,
+        predecessor_group_id: &GroupId,
+    ) -> StorageResult<Option<cgka_traits::group::GroupReInitLineageEdge>> {
+        self.inner.reinit_successor(predecessor_group_id)
+    }
+    fn list_group_reinit_lineage(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
+        self.inner.list_group_reinit_lineage()
+    }
 }
 
 impl MessageStorage for FaultStorage {

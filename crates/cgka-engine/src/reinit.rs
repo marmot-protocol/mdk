@@ -46,8 +46,9 @@ use cgka_traits::engine::{
 use cgka_traits::engine_state::{EpochState, InvalidTransition, StagedCommitHandle};
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{
-    AcceptedReInitWelcome, Group, GroupReInitLineage, ProtocolProfile, ReInitOldLeafKey,
-    ReInitTombstone, ReceivedReInitOffer, RedactedSecretBlob, StagedReInitCreatorOffer,
+    AcceptedReInitWelcome, Group, GroupReInitLineage, GroupReInitLineageEdge, ProtocolProfile,
+    ReInitOldLeafKey, ReInitTombstone, ReceivedReInitOffer, RedactedSecretBlob,
+    StagedReInitCreatorOffer,
 };
 use cgka_traits::maintenance::{GroupMaintenanceState, ReInitCandidate, ReInitRequest};
 use cgka_traits::message::{
@@ -1303,6 +1304,9 @@ impl<S: StorageProvider> Engine<S> {
         }
         if let Some(reinitialized) = self.reinitialized_group_ids.as_ref() {
             return Ok(reinitialized.contains(group_id));
+        }
+        if self.storage.reinit_successor(group_id)?.is_some() {
+            return Ok(true);
         }
         Ok(self
             .stored_group_record(group_id)?
@@ -2724,6 +2728,17 @@ impl<S: StorageProvider> Engine<S> {
                         &new_group,
                         &crate::group_lifecycle::committed_members(&new_mls_group),
                     )?;
+                    if !crate::app_components::group_requires_device_roster_extensions(
+                        new_mls_group.extensions(),
+                    )? {
+                        storage.record_group_reinit_lineage(&GroupReInitLineageEdge {
+                            predecessor_group_id: old_group_id.clone(),
+                            successor_group_id: new_group_id.clone(),
+                            old_group_epoch: tombstone.old_group_epoch,
+                            new_ciphersuite: u16::from(new_ciphersuite),
+                            authenticated_at: enrolled_at,
+                        })?;
+                    }
                     storage.put_invitation_admission(
                         &new_group_id,
                         Some(&cgka_traits::group::InvitationAdmission {
@@ -2825,6 +2840,9 @@ impl<S: StorageProvider> Engine<S> {
         );
         if let Some(guards) = self.reinit_guard_groups.as_mut() {
             guards.remove(old_group_id);
+        }
+        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+            reinitialized.insert(old_group_id.clone());
         }
         self.reindex_transport_group_id(&new_group_id);
 

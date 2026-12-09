@@ -31,7 +31,9 @@ use cgka_traits::engine::{
     CreateGroupRequest, KeyPackage, OutboundWelcome, SendResult, WelcomeMetadata,
 };
 use cgka_traits::error::EngineError;
-use cgka_traits::group::{Group, GroupReInitLineage, Member, ProtocolProfile};
+use cgka_traits::group::{
+    Group, GroupReInitLineage, GroupReInitLineageEdge, Member, ProtocolProfile,
+};
 use cgka_traits::maintenance::{
     GroupMaintenanceState, KeyPackageLifecycleState, MaintenanceObligation, MaintenancePhase,
     MaintenanceTrigger, PeriodicMaintenancePolicy, PostJoinHistoryFetch,
@@ -443,7 +445,9 @@ impl<S: StorageProvider> Engine<S> {
             Err(cgka_traits::storage::StorageError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        if storage.disband_tombstone(group_id)?.is_some() {
+        if storage.disband_tombstone(group_id)?.is_some()
+            || storage.reinit_successor(group_id)?.is_some()
+        {
             return Err(EngineError::Other(
                 "a group with the chosen id already exists".into(),
             ));
@@ -2594,7 +2598,9 @@ impl<S: StorageProvider> Engine<S> {
         welcome_created_at: Option<Timestamp>,
         is_sibling_route: bool,
     ) -> Result<(Option<Timestamp>, Option<Timestamp>), EngineError> {
-        if storage.disband_tombstone(group_id)?.is_some() {
+        if storage.disband_tombstone(group_id)?.is_some()
+            || storage.reinit_successor(group_id)?.is_some()
+        {
             return Err(EngineError::InvalidWelcome);
         }
         let reset_cutoff = storage.group_local_reset_cutoff(group_id)?;
@@ -3340,6 +3346,7 @@ impl<S: StorageProvider> Engine<S> {
                 reinit_origin: Option<GroupReInitLineage>,
                 predecessors_to_settle: Vec<GroupId>,
                 is_reinit_epoch1: bool,
+                verified_sibling_reinit_edge: Option<GroupReInitLineageEdge>,
             }
 
             let prepared_join = match resumption_psk {
@@ -3477,6 +3484,7 @@ impl<S: StorageProvider> Engine<S> {
                         };
                     if target_exists
                         || storage.disband_tombstone(&group_id)?.is_some()
+                        || storage.reinit_successor(&group_id)?.is_some()
                         || storage.is_group_forgotten(&group_id)?
                     {
                         return Err(EngineError::InvalidWelcome);
@@ -3566,6 +3574,7 @@ impl<S: StorageProvider> Engine<S> {
                         }),
                         predecessors_to_settle: vec![psk_old_group_id],
                         is_reinit_epoch1: true,
+                        verified_sibling_reinit_edge: None,
                     }
                 }
                 _ => {
@@ -3597,14 +3606,15 @@ impl<S: StorageProvider> Engine<S> {
                         .extensions()
                         .app_data_dictionary()
                         .cloned();
-                    let target_reinitialized = match self.live_group_record_in(storage, &group_id) {
-                        Ok(g) => g.reinitialized.is_some(),
-                        Err(
-                            EngineError::Storage(StorageError::NotFound)
-                            | EngineError::UnknownGroup(_),
-                        ) => false,
-                        Err(err) => return Err(err),
-                    };
+                    let target_reinitialized = storage.reinit_successor(&group_id)?.is_some()
+                        || match self.live_group_record_in(storage, &group_id) {
+                            Ok(g) => g.reinitialized.is_some(),
+                            Err(
+                                EngineError::Storage(StorageError::NotFound)
+                                | EngineError::UnknownGroup(_),
+                            ) => false,
+                            Err(err) => return Err(err),
+                        };
                     if target_reinitialized {
                         return Err(EngineError::InvalidWelcome);
                     }
@@ -3737,6 +3747,11 @@ impl<S: StorageProvider> Engine<S> {
                         &recovering_groups,
                     )?;
                     let mut predecessors_to_settle = Vec::new();
+                    let mut verified_sibling_reinit_edge = None;
+                    let is_device_group =
+                        crate::app_components::group_requires_device_roster_extensions(
+                            mls_group.extensions(),
+                        )?;
                     match &route {
                         WelcomeRoute::Delivery => {
                             for old in &existing_groups {
@@ -3805,6 +3820,27 @@ impl<S: StorageProvider> Engine<S> {
                                 {
                                     predecessors_to_settle.push(old.id.clone());
                                 }
+                                if verified_sibling_reinit_edge.is_none()
+                                    && !is_device_group
+                                    && !old
+                                        .required_capabilities
+                                        .app_components
+                                        .contains(DEVICE_ROSTER_COMPONENT_ID)
+                                    && let (Some(origin), Some(tomb)) =
+                                        (&origin_opt, &old.reinitialized)
+                                    && origin.old_group_id == old.id.as_slice()
+                                    && tomb.new_group_id == group_id
+                                    && origin.old_group_epoch == tomb.old_group_epoch.0
+                                    && u16::from(mls_group.ciphersuite()) == tomb.new_ciphersuite
+                                {
+                                    verified_sibling_reinit_edge = Some(GroupReInitLineageEdge {
+                                        predecessor_group_id: old.id.clone(),
+                                        successor_group_id: group_id.clone(),
+                                        old_group_epoch: tomb.old_group_epoch,
+                                        new_ciphersuite: tomb.new_ciphersuite,
+                                        authenticated_at: joined_at,
+                                    });
+                                }
                             }
                         }
                     }
@@ -3832,6 +3868,7 @@ impl<S: StorageProvider> Engine<S> {
                         reinit_origin,
                         predecessors_to_settle,
                         is_reinit_epoch1: false,
+                        verified_sibling_reinit_edge,
                     }
                 }
             };
@@ -3852,6 +3889,7 @@ impl<S: StorageProvider> Engine<S> {
                 reinit_origin,
                 predecessors_to_settle,
                 is_reinit_epoch1,
+                verified_sibling_reinit_edge,
             } = prepared_join;
 
             // 5b. Reject the Welcome if any member leaf carries an invalid
@@ -4024,6 +4062,25 @@ impl<S: StorageProvider> Engine<S> {
                 storage.complete_group_local_reset(&group_id)?;
             }
             storage.put_group_with_roster(&group_record, &committed_members(&mls_group))?;
+            let mut recorded_reinit_predecessor = None;
+            if is_reinit_epoch1
+                && !crate::app_components::group_requires_device_roster_extensions(
+                    mls_group.extensions(),
+                )?
+                && let Some(origin) = &group_record.reinit_origin
+            {
+                storage.record_group_reinit_lineage(&GroupReInitLineageEdge {
+                    predecessor_group_id: origin.old_group_id.clone(),
+                    successor_group_id: group_id.clone(),
+                    old_group_epoch: origin.old_group_epoch,
+                    new_ciphersuite: u16::from(mls_group.ciphersuite()),
+                    authenticated_at: joined_at,
+                })?;
+                recorded_reinit_predecessor = Some(origin.old_group_id.clone());
+            } else if let Some(edge) = &verified_sibling_reinit_edge {
+                storage.record_group_reinit_lineage(edge)?;
+                recorded_reinit_predecessor = Some(edge.predecessor_group_id.clone());
+            }
             storage.put_invitation_admission(&group_id, admission.as_ref())?;
             crate::roster_tag_keys::record_roster_tag_keys(
                 storage, &group_id, &mls_group, joined_at,
@@ -4127,6 +4184,7 @@ impl<S: StorageProvider> Engine<S> {
                 superseded,
                 reopen_refused_rows_at_or_above,
                 settled_predecessors,
+                recorded_reinit_predecessor,
             ))
         });
         if let Some(deferred) = pending_reinit_deferred {
@@ -4253,11 +4311,20 @@ impl<S: StorageProvider> Engine<S> {
             superseded,
             reopen_refused_rows_at_or_above,
             settled_predecessors,
+            recorded_reinit_predecessor,
         ) = result?;
-        if let Some(guards) = self.reinit_guard_groups.as_mut() {
-            for old_gid in settled_predecessors {
-                guards.remove(&old_gid);
+        for old_gid in &settled_predecessors {
+            if let Some(guards) = self.reinit_guard_groups.as_mut() {
+                guards.remove(old_gid);
             }
+            if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+                reinitialized.insert(old_gid.clone());
+            }
+        }
+        if let Some(old_gid) = recorded_reinit_predecessor
+            && let Some(reinitialized) = self.reinitialized_group_ids.as_mut()
+        {
+            reinitialized.insert(old_gid);
         }
 
         // #740: index this joined group's transport routing id for O(1) inbound

@@ -1479,3 +1479,97 @@ fn forget_and_terminal_delete_wipe_durable_invite_plans() {
         0
     );
 }
+
+#[test]
+fn reinit_lineage_terminal_wipe_retains_guard_and_forget_clears_edges() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let g1 = GroupId::new(vec![0x11; 16]);
+    let g2 = GroupId::new(vec![0x22; 16]);
+    let g3 = GroupId::new(vec![0x33; 16]);
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES
+                (x'11111111111111111111111111111111', 4, x'00'),
+                (x'22222222222222222222222222222222', 1, x'00'),
+                (x'33333333333333333333333333333333', 1, x'00');",
+        )
+        .unwrap();
+    let e12 = GroupReInitLineageEdge {
+        predecessor_group_id: g1.clone(),
+        successor_group_id: g2.clone(),
+        old_group_epoch: EpochId(4),
+        new_ciphersuite: 0x0021,
+        authenticated_at: Timestamp(100),
+    };
+    let e23 = GroupReInitLineageEdge {
+        predecessor_group_id: g2.clone(),
+        successor_group_id: g3.clone(),
+        old_group_epoch: EpochId(1),
+        new_ciphersuite: 0x0021,
+        authenticated_at: Timestamp(200),
+    };
+    store.record_group_reinit_lineage(&e12).unwrap();
+    store.record_group_reinit_lineage(&e23).unwrap();
+
+    // Terminal local wipe of G1 removes cgka_groups(G1) without writing a deletion
+    // frontier, while retaining G1 -> G2 as the durable ReInit anti-rollback guard.
+    assert!(
+        store
+            .delete_local_group_data(&hex::encode(g1.as_slice()))
+            .unwrap()
+            .did_delete()
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM cgka_groups WHERE id = x'11111111111111111111111111111111'"
+        ),
+        0
+    );
+    assert_eq!(
+        store.list_group_reinit_lineage().unwrap(),
+        vec![e12.clone(), e23]
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM local_group_deletion_frontiers WHERE group_id_hex = '11111111111111111111111111111111'"
+        ),
+        0
+    );
+
+    // Forgetting successor G2 removes only G2 -> G3 and preserves wiped G1 -> G2.
+    assert!(
+        store
+            .forget_group_local_data(&hex::encode(g2.as_slice()), Timestamp(250))
+            .unwrap()
+    );
+    assert_eq!(
+        store.list_group_reinit_lineage().unwrap(),
+        vec![e12.clone()]
+    );
+
+    // Forgetting terminal successor G3 likewise leaves G1 -> G2 intact.
+    assert!(
+        store
+            .forget_group_local_data(&hex::encode(g3.as_slice()), Timestamp(275))
+            .unwrap()
+    );
+    assert_eq!(store.list_group_reinit_lineage().unwrap(), vec![e12]);
+
+    // Explicit forget of G1 itself removes G1 -> G2.
+    assert!(
+        store
+            .forget_group_local_data(&hex::encode(g1.as_slice()), Timestamp(300))
+            .unwrap()
+    );
+    assert!(store.list_group_reinit_lineage().unwrap().is_empty());
+}

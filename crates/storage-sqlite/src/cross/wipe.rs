@@ -32,7 +32,9 @@ impl SqliteAccountStorage {
     /// causally newer chat message to re-create it. A terminal group is
     /// different: its live MLS state is already erased, so this transaction also
     /// removes the full `cgka_groups` row and retains only
-    /// `cgka_disband_tombstones` as the permanent anti-resurrection guard. The
+    /// `cgka_disband_tombstones` or `cgka_group_reinit_lineage` as the
+    /// permanent anti-resurrection / anti-rollback guard (explicit
+    /// `forget_group_local_data` clears both). The
     /// logical wipe and a durable WAL checkpoint intent commit together under
     /// `secure_delete = ON`. If `wal_checkpoint(TRUNCATE)` is blocked by a reader,
     /// the committed result is returned with `erasure_pending`; a retry recovers
@@ -207,7 +209,8 @@ impl SqliteAccountStorage {
                 let (terminal, active, message_insert_order) = tx
                     .query_row_cached(
                         "SELECT
-                            EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE group_id = ?1),
+                            EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE group_id = ?1)
+                                OR EXISTS(SELECT 1 FROM cgka_group_reinit_lineage WHERE predecessor_group_id = ?1),
                             EXISTS(SELECT 1 FROM cgka_groups WHERE id = ?1),
                             COALESCE(
                                 (SELECT MAX(insert_order) FROM cgka_messages WHERE group_id = ?1),
@@ -319,6 +322,15 @@ impl SqliteAccountStorage {
                         )
                         .storage()?;
                     }
+                    // Only delete outgoing lineage edges where this group is the
+                    // predecessor: forgetting a successor `G_new` must preserve
+                    // any wiped predecessor's `G_old -> G_new` anti-rollback guard.
+                    tx.execute_cached(
+                        "DELETE FROM cgka_group_reinit_lineage
+                         WHERE predecessor_group_id = ?1",
+                        params![&group_id],
+                    )
+                    .storage()?;
                     for table in [
                         "local_group_deletion_frontiers",
                         "device_groups",

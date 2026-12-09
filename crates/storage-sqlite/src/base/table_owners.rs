@@ -72,6 +72,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("cgka_features", Side::Protocol, TableClass::Truth),
     ("cgka_group_evolutions", Side::Protocol, TableClass::Truth),
     ("cgka_group_maintenance", Side::Protocol, TableClass::Truth),
+    ("cgka_group_reinit_lineage", Side::Protocol, TableClass::Truth),
     ("cgka_group_rejoin", Side::Protocol, TableClass::Truth),
     ("cgka_group_snapshots", Side::Protocol, TableClass::Truth),
     ("cgka_group_state_checkpoints", Side::Protocol, TableClass::Truth),

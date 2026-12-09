@@ -1225,4 +1225,15 @@ fn pre_reinit_json_records_deserialize_with_defaults() {
         }))
         .unwrap();
     assert!(legacy_meta.key_package_ref.is_none());
+
+    let edge = cgka_traits::GroupReInitLineageEdge {
+        predecessor_group_id: GroupId::new(vec![0x01; 16]),
+        successor_group_id: GroupId::new(vec![0x02; 16]),
+        old_group_epoch: EpochId(9),
+        new_ciphersuite: 0x0021,
+        authenticated_at: Timestamp(1_750_000_000),
+    };
+    let round_tripped: cgka_traits::GroupReInitLineageEdge =
+        serde_json::from_slice(&serde_json::to_vec(&edge).unwrap()).unwrap();
+    assert_eq!(round_tripped, edge);
 }

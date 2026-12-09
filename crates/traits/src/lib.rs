@@ -83,7 +83,9 @@ pub use engine_state::{
     WelcomeState,
 };
 pub use error::{EngineError, PeelerError};
-pub use group::{DisbandTombstone, Group, GroupReInitLineage, Member, ReInitTombstone};
+pub use group::{
+    DisbandTombstone, Group, GroupReInitLineage, GroupReInitLineageEdge, Member, ReInitTombstone,
+};
 pub use group_context::{GroupContext, GroupContextSnapshot, SecretBytes};
 pub use group_recovery::{
     AuthenticatedGroupRecovery, GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage,
