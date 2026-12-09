@@ -443,8 +443,25 @@ fn ciphertext_digest<C: MediaCatalog>(
 /// The second pass, once per server attempt: the wire ciphertext streamed
 /// from the staged file by a blocking task, through a small bounded channel.
 /// A ciphertext that differs from the first pass ends the stream with an
-/// error before its last chunk.
+/// error before its last chunk. The task starts on the body's first read,
+/// once Blossom has resolved the host and signed: a producer that filled its
+/// channel holds a blocking thread, and a host signer behind the UniFFI
+/// adapter signs on the same pool.
 fn stream_staged<C: MediaCatalog + 'static>(
+    media: MediaStore<C>,
+    file: FileId,
+    len: u64,
+    wire: WireKey,
+    digest: [u8; 32],
+    tasks: crate::runtime::account_worker::WorkerTaskScope,
+) -> FileUploadStream {
+    Box::pin(futures::StreamExt::flatten(futures::stream::once(
+        async move { produce_staged(media, file, len, wire, digest, tasks) },
+    )))
+}
+
+/// Start [`stream_staged`]'s blocking producer and return its receiving end.
+fn produce_staged<C: MediaCatalog + 'static>(
     media: MediaStore<C>,
     file: FileId,
     len: u64,
@@ -510,8 +527,9 @@ fn stream_staged<C: MediaCatalog + 'static>(
 }
 
 /// Uploads every staged body with ordered server fallback, streaming each
-/// wire ciphertext from its staged file in two passes. The descriptors carry
-/// the staged digests; nothing is written to disk.
+/// wire ciphertext from its staged file in two passes, under the `rules` of
+/// the payload the host handed over. The descriptors carry the staged
+/// digests; nothing is written to disk.
 #[expect(
     clippy::too_many_arguments,
     reason = "store, sources, servers and upload controls are separate inputs"
@@ -526,6 +544,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
     control: Arc<MediaFileTransferControl>,
+    rules: super::UploadRules,
     tasks: &crate::runtime::account_worker::WorkerTaskScope,
 ) -> Result<MediaUploadResult, AppError> {
     use rand::RngCore;
@@ -587,6 +606,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 signer,
                 transport,
                 control.clone(),
+                rules,
             )
             .await
             {
@@ -914,23 +934,29 @@ impl SendStaging {
         tokens: &[Vec<u8>],
         result: &MediaUploadResult,
     ) -> Result<(), AppError> {
-        let slots = result
-            .attachments
-            .iter()
-            .map(|attachment| {
-                Ok((
-                    serde_json::to_value(attachment.reference.imeta_tag()).map_err(|_| {
-                        AppError::InvalidEncryptedMedia("invalid upload descriptor".into())
-                    })?,
-                    super::media_hash_from_reference(&attachment.reference)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, AppError>>()?;
         self.storage
             .app_storage()
-            .bind_attachment_uploads(tokens, &slots)?;
+            .bind_attachment_uploads(tokens, &upload_slots(result)?)?;
         Ok(())
     }
+}
+
+/// Each uploaded attachment's staging slot: its imeta descriptor and plaintext digest.
+pub(crate) fn upload_slots(
+    result: &MediaUploadResult,
+) -> Result<Vec<(serde_json::Value, [u8; 32])>, AppError> {
+    result
+        .attachments
+        .iter()
+        .map(|attachment| {
+            Ok((
+                serde_json::to_value(attachment.reference.imeta_tag()).map_err(|_| {
+                    AppError::InvalidEncryptedMedia("invalid upload descriptor".into())
+                })?,
+                super::media_hash_from_reference(&attachment.reference)?,
+            ))
+        })
+        .collect()
 }
 
 /// The disk reserve a local copy of an outgoing body must leave. Blocking.

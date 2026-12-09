@@ -1076,3 +1076,73 @@ fn a_legacy_upload_keeps_legacy_attachment_work_owed() {
     assert!(app.has_legacy_attachment_work().unwrap());
     assert!(!app.has_file_backed_uploads().unwrap());
 }
+
+/// A rebind moves staged uploads to a newer epoch together with their
+/// descriptors, so the message sent at that epoch finds its upload. A plain
+/// bind keeps the staged epoch, and a batch with a body that does not match
+/// moves no row at all.
+#[test]
+fn outgoing_rebind_moves_the_epoch_with_the_descriptor() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    sent(&store, "rebound");
+    let app = store.app_storage();
+    let slot = selected("rebound").slot;
+    // Staged at epoch 2, the upload a commit overtook: the message sent at
+    // epoch 3 does not match it.
+    let tokens = app
+        .stage_attachment_uploads(GROUP, 2, &[BODY, BODY], 11, 10000)
+        .unwrap();
+    let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
+    app.bind_attachment_uploads(&tokens, &slots).unwrap();
+    assert!(
+        !app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+    assert!(
+        app.rebind_attachment_uploads(&tokens, 3, &[(slot.clone(), digest()), (slot, [0; 32])])
+            .is_err()
+    );
+    assert!(
+        !app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+    app.rebind_attachment_uploads(&tokens, 3, &slots).unwrap();
+    assert!(
+        app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+}
+
+/// A rebind that fails on its second row inside a caller's transaction leaves
+/// the first row as it was, even when the caller goes on and commits: the
+/// batch moves together or not at all.
+#[test]
+fn a_failed_rebind_inside_a_committed_transaction_moves_no_row() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    sent(&store, "rebound");
+    let app = store.app_storage();
+    let slot = selected("rebound").slot;
+    let tokens = app
+        .stage_attachment_uploads(GROUP, 2, &[BODY, BODY], 11, 10000)
+        .unwrap();
+    let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
+    app.bind_attachment_uploads(&tokens, &slots).unwrap();
+    let committed: StorageResult<()> = app.connection.with_transaction(|| {
+        assert!(
+            app.rebind_attachment_uploads(&tokens, 3, &[(slot.clone(), digest()), (slot, [0; 32])])
+                .is_err()
+        );
+        Ok(())
+    });
+    committed.unwrap();
+    assert!(
+        !app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap(),
+        "the first row kept its staged epoch"
+    );
+    app.rebind_attachment_uploads(&tokens, 3, &slots).unwrap();
+    assert!(
+        app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+}

@@ -7308,11 +7308,45 @@ async fn complete_media_http(
                 .send(client.state.label.clone());
         }
         MediaHttpCompletion::Upload {
-            finish,
+            mut finish,
             result,
             respond,
             started_at,
         } => {
+            // A commit that landed while the bodies were on the network leaves
+            // references the group would refuse: encrypt the staged bodies
+            // again at the current epoch off the worker, under the same media
+            // permit, and come back here (mdk#2158).
+            let caller_waiting = !respond.is_closed();
+            let result = match result {
+                Ok((uploaded, uploads)) => match client.prepare_reupload_after_epoch_change(
+                    &mut finish,
+                    &uploaded,
+                    caller_waiting,
+                ) {
+                    Ok(Some(reupload)) => {
+                        let tasks = media_http.tasks.clone();
+                        spawn_media_http(
+                            media_http,
+                            permit,
+                            reupload.run(uploaded, *uploads, tasks),
+                            move |result| MediaHttpCompletion::Upload {
+                                finish,
+                                result: result.map(|(result, uploads)| (result, Box::new(uploads))),
+                                respond,
+                                started_at,
+                            },
+                        );
+                        return MediaHttpSettled::default();
+                    }
+                    Ok(None) => Ok((uploaded, uploads)),
+                    Err(error) => {
+                        (*uploads).release().await;
+                        Err(error)
+                    }
+                },
+                Err(error) => Err(error),
+            };
             let (result, handoff) = match result {
                 Ok((result, uploads)) => match client
                     .finish_encrypted_media_upload(finish, result, *uploads)
