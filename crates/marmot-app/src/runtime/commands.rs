@@ -3133,8 +3133,7 @@ impl AccountManager {
         account_ref: &str,
         now_ms: u64,
     ) -> Result<Option<u64>, AppError> {
-        let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
         command
             .send(AccountWorkerCommand::NextRetentionSweepDue { now_ms, respond })
             .await

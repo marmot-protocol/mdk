@@ -871,7 +871,7 @@ pub(crate) enum AccountWorkerCommand {
     },
     NextRetentionSweepDue {
         now_ms: u64,
-        respond: oneshot::Sender<Result<Option<u64>, AppError>>,
+        respond: ReadReply<Result<Option<u64>, AppError>>,
     },
     RetryGroupConvergence {
         group_id: GroupId,
@@ -1085,6 +1085,7 @@ impl AccountWorkerCommand {
                 | Self::DurablyOwnedKeyPackages { .. }
                 | Self::MaintenanceStatus { .. }
                 | Self::PeriodicMaintenancePolicy { .. }
+                | Self::NextRetentionSweepDue { .. }
                 | Self::RetryRuntimeGroupSubscriptions { .. }
         )
     }
@@ -4810,6 +4811,13 @@ mod maintenance_change_tests {
             respond: ReadReply::unobserved().0,
         };
         assert!(!quarantined.may_change_maintenance());
+        // Nor does the next-sweep read a host may make after every sync
+        // (mdk#3986).
+        let next_sweep_due = AccountWorkerCommand::NextRetentionSweepDue {
+            now_ms: 0,
+            respond: ReadReply::unobserved().0,
+        };
+        assert!(!next_sweep_due.may_change_maintenance());
     }
 }
 
