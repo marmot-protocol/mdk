@@ -269,6 +269,7 @@ pub(crate) fn self_supported_capabilities(
     registry: &FeatureRegistry,
     ciphersuite: Ciphersuite,
     supported_app_components: &AppComponentSet,
+    account_proofs: crate::account_identity_proof::AccountProofSet,
 ) -> GroupCapabilities {
     // Runtime support is deliberately broader than the profile emitted by a
     // fresh KeyPackage: one upgraded engine must continue operating existing
@@ -280,7 +281,6 @@ pub(crate) fn self_supported_capabilities(
         ProtocolProfile::Legacy,
     ));
     out.app_components = supported_app_components.clone();
-    out.app_components
-        .insert(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+    account_proofs.apply_to(&mut out.app_components);
     with_implicit_default_capabilities(out)
 }

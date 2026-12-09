@@ -1169,6 +1169,10 @@ pub struct AccountDeviceSignerBinding {
     /// canonically in `account_identity_proof` for backward compatibility.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub account_identity_proofs: BTreeMap<u16, Vec<u8>>,
+    /// Durable hybrid PQ (`0x8011`) account identity proofs keyed by MLS
+    /// `Ciphersuite` wire value (`u16`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_identity_proofs_v3: BTreeMap<u16, Vec<u8>>,
 }
 
 impl AccountDeviceSignerBinding {
@@ -1181,6 +1185,7 @@ impl AccountDeviceSignerBinding {
             account_identity_proof: None,
             signature_public_keys: BTreeMap::new(),
             account_identity_proofs: BTreeMap::new(),
+            account_identity_proofs_v3: BTreeMap::new(),
         }
     }
 
@@ -1255,6 +1260,25 @@ impl AccountDeviceSignerBinding {
         } else {
             self.account_identity_proofs.remove(&ciphersuite);
         }
+    }
+
+    /// Return the persisted hybrid PQ (`0x8011`) account identity proof
+    /// component for `ciphersuite` (`Ciphersuite` wire value), if present.
+    #[must_use]
+    pub fn account_identity_proof_v3(&self, ciphersuite: u16) -> Option<&[u8]> {
+        self.account_identity_proofs_v3
+            .get(&ciphersuite)
+            .map(Vec::as_slice)
+    }
+
+    /// Record a validated hybrid PQ (`0x8011`) proof component for `ciphersuite`.
+    pub fn set_account_identity_proof_v3(&mut self, ciphersuite: u16, proof: Vec<u8>) {
+        self.account_identity_proofs_v3.insert(ciphersuite, proof);
+    }
+
+    /// Remove any stored hybrid PQ (`0x8011`) proof component for `ciphersuite`.
+    pub fn remove_account_identity_proof_v3(&mut self, ciphersuite: u16) {
+        self.account_identity_proofs_v3.remove(&ciphersuite);
     }
 }
 
@@ -2466,6 +2490,7 @@ mod tests {
         let json = serde_json::to_string(&legacy_with_proof).unwrap();
         assert!(!json.contains("signature_public_keys"));
         assert!(!json.contains("account_identity_proofs"));
+        assert!(!json.contains("account_identity_proofs_v3"));
     }
 
     #[test]
@@ -2492,10 +2517,20 @@ mod tests {
         binding.set_account_identity_proof(0x0020, vec![0x20; 64]);
         binding.set_account_identity_proof(0x0021, vec![0x21; 64]);
         binding.set_account_identity_proof(0x0022, vec![0x22; 64]);
+        binding.set_account_identity_proof_v3(DEFAULT_CIPHERSUITE_ID, vec![0x31; 16]);
+        binding.set_account_identity_proof_v3(0x0020, vec![0x32; 16]);
 
         let encoded = serde_json::to_vec(&binding).unwrap();
         let decoded: AccountDeviceSignerBinding = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, binding);
+        assert_eq!(
+            decoded.account_identity_proof_v3(DEFAULT_CIPHERSUITE_ID),
+            Some(&[0x31; 16][..])
+        );
+        assert_eq!(
+            decoded.account_identity_proof_v3(0x0020),
+            Some(&[0x32; 16][..])
+        );
         assert_eq!(decoded.mls_signature_public_key, vec![0x01; 32]);
         assert!(
             !decoded

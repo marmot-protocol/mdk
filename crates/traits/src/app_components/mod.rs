@@ -20,6 +20,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+mod account_identity_proof_v3;
 mod avatar_url;
 mod blossom_image;
 mod codec;
@@ -38,6 +39,17 @@ mod routing;
 #[cfg(test)]
 mod tests;
 
+pub use account_identity_proof_v3::{
+    ACCOUNT_IDENTITY_PROOF_V3_CONTENT, ACCOUNT_IDENTITY_PROOF_V3_DOMAIN,
+    ACCOUNT_IDENTITY_PROOF_V3_EVENT_KIND, ACCOUNT_IDENTITY_PROOF_V3_LEN,
+    ACCOUNT_IDENTITY_PROOF_V3_MAX_MLS_SIGNATURE_KEY_LEN, ACCOUNT_IDENTITY_PROOF_V3_MAX_TIMESTAMP,
+    ACCOUNT_IDENTITY_PROOF_V3_ML_DSA_CONTEXT, AccountIdentityProofV3, AccountIdentityProofV3TBS,
+    MARMOT_AUTHORIZATION_PROOF_LEN, ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN,
+    MarmotAuthorizationProof, decode_account_identity_proof_v3,
+    decode_account_identity_proof_v3_tbs, decode_marmot_authorization_proof,
+    encode_account_identity_proof_v3, encode_account_identity_proof_v3_tbs,
+    encode_marmot_authorization_proof, pq_pubkey_hash,
+};
 pub use avatar_url::{
     GroupAvatarUrlV1, decode_group_avatar_url_v1, encode_group_avatar_url_v1,
     reject_unsafe_group_avatar_contact_url, validate_and_normalize_group_avatar_url,
@@ -180,6 +192,12 @@ pub const DEVICE_TAG_COMPONENT_ID: AppComponentId = 0x800f;
 /// (`leaf_proof`) in non-creator `ReInit` `KeyPackage`s and Epoch-1 leaves.
 pub const GROUP_REINIT_COMPONENT_ID: AppComponentId = 0x8010;
 
+/// `marmot.member.account-identity-proof.v3` (`0x8011`): LeafNode-only hybrid
+/// post-quantum account identity proof binding the Marmot account key and
+/// `ML-DSA-44` verifying key to the MLS leaf signature key. Its 3,836-byte
+/// payload lives solely in `LeafNode` `app_data_dictionary`.
+pub const ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID: AppComponentId = 0x8011;
+
 /// `marmot.member.leaf-instance.v1`: fixed 32-byte non-zero random per-membership
 /// instance identifier in an active group member's `LeafNode`. Never required in
 /// `GroupContext` and never placed in `KeyPackage`s.
@@ -238,6 +256,7 @@ pub const PROTOCOL_OWNED_APP_COMPONENT_IDS: &[AppComponentId] = &[
     DEVICE_ROSTER_COMPONENT_ID,
     DEVICE_TAG_COMPONENT_ID,
     GROUP_REINIT_COMPONENT_ID,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
     LEAF_INSTANCE_COMPONENT_ID,
     NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
 ];
@@ -266,6 +285,7 @@ pub const GROUP_LIFECYCLE_COMPONENT: &str = "marmot.group.lifecycle.v1";
 pub const ACCOUNT_DEVICES_COMPONENT: &str = "marmot.group.account-devices.v1";
 pub const DEVICE_ROSTER_COMPONENT: &str = "marmot.account.device-roster.v1";
 pub const GROUP_REINIT_COMPONENT: &str = "marmot.group.reinit.v1";
+pub const ACCOUNT_IDENTITY_PROOF_V3_COMPONENT: &str = "marmot.member.account-identity-proof.v3";
 pub const LEAF_INSTANCE_COMPONENT: &str = "marmot.member.leaf-instance.v1";
 pub const NOSTR_WELCOME_WRAP_KEY_COMPONENT: &str = "marmot.transport.nostr.welcome-wrap-key.v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V1: &str = "encrypted-media-v1";

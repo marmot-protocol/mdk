@@ -2,6 +2,7 @@
 mod support;
 
 mod account_devices;
+mod account_identity_proof_v3;
 mod apply_history_cost;
 mod audit_log;
 mod capabilities;

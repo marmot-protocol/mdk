@@ -26,9 +26,10 @@ use crate::device_tag::OwnDeviceTag;
 use crate::engine::Engine;
 use crate::feature_registry::FeatureRegistry;
 use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
     APP_COMPONENTS_COMPONENT_ID, AppComponentId, AppComponentSet, DEVICE_TAG_COMPONENT_ID,
     DeviceRosterV1, DeviceSlotId, LEAF_INSTANCE_COMPONENT_ID, LeafInstanceV1,
-    encode_components_list, encode_leaf_instance_v1,
+    decode_components_list, encode_components_list, encode_leaf_instance_v1,
 };
 use cgka_traits::capabilities::Capability as CTCapability;
 use cgka_traits::error::EngineError;
@@ -56,23 +57,73 @@ pub(crate) fn own_leaf_refresh_extensions(
     device_tag: Option<Vec<u8>>,
     leaf_instance: Option<LeafInstanceV1>,
 ) -> Result<Option<Extensions<LeafNode>>, EngineError> {
+    own_leaf_refresh_extensions_with_proofs(leaf, supported, device_tag, leaf_instance, None, false)
+}
+
+/// Replacement extensions for `leaf`, adding supported components, optional
+/// `device_tag`, optional `0x8013` (`leaf_instance`), and optional `0x8011`
+/// (`account_identity_proof_v3`) data when missing or changed, or removing
+/// `0x8009` data when `omit_v2_proof_data` is requested in a `{0x8011}`-only
+/// group.
+pub(crate) fn own_leaf_refresh_extensions_with_proofs(
+    leaf: &LeafNode,
+    supported: &AppComponentSet,
+    device_tag: Option<Vec<u8>>,
+    leaf_instance: Option<LeafInstanceV1>,
+    account_identity_proof_v3: Option<&[u8]>,
+    omit_v2_proof_data: bool,
+) -> Result<Option<Extensions<LeafNode>>, EngineError> {
+    let mut effective_supported = supported.clone();
+    effective_supported
+        .ids
+        .remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+    effective_supported
+        .ids
+        .remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     let advertised = crate::app_components::app_components_of_leaf(leaf)?;
     let has_reinit_proof = crate::app_components::leaf_has_reinit_proof(leaf);
-    if supported.missing_from(&advertised).is_empty()
+    let is_legacy_leaf = leaf
+        .extensions()
+        .unknown(crate::account_identity_proof::ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE)
+        .is_some();
+    let effective_v3 = if is_legacy_leaf {
+        None
+    } else {
+        account_identity_proof_v3
+    };
+    let effective_omit_v2 = !is_legacy_leaf && omit_v2_proof_data;
+    let existing_dict = leaf
+        .extensions()
+        .app_data_dictionary()
+        .map(|ext| ext.dictionary());
+    let needs_v3_data = effective_v3.is_some_and(|proof| {
+        existing_dict.and_then(|d| d.get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)) != Some(proof)
+    });
+    let resulting_has_v3 = effective_v3.is_some()
+        || existing_dict.is_some_and(|d| d.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+    let drops_v2_data = effective_omit_v2
+        && resulting_has_v3
+        && existing_dict.is_some_and(|d| d.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
+    if effective_supported.missing_from(&advertised).is_empty()
         && device_tag.is_none()
         && !has_reinit_proof
         && leaf_instance.is_none()
+        && !needs_v3_data
+        && !drops_v2_data
     {
         return Ok(None);
     }
     let mut merged: BTreeSet<AppComponentId> = advertised.ids;
-    merged.extend(supported.ids.iter().copied());
+    merged.extend(effective_supported.ids.iter().copied());
     merged.insert(APP_COMPONENTS_COMPONENT_ID);
     if device_tag.is_some() {
         merged.insert(DEVICE_TAG_COMPONENT_ID);
     }
     if leaf_instance.is_some() {
         merged.insert(LEAF_INSTANCE_COMPONENT_ID);
+    }
+    if effective_v3.is_some() {
+        merged.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     }
 
     let mut saw_dictionary = false;
@@ -86,6 +137,11 @@ pub(crate) fn own_leaf_refresh_extensions(
                 // on every Epoch >= 2 replacement LeafNode while preserving
                 // `0x8010` inside `0x0001` advertised support.
                 dictionary.remove(&cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID);
+                // Preserve `0x8009` in `merged` (`app_components` advertisement)
+                // while omitting its payload in `{0x8011}`-only groups.
+                if effective_omit_v2 && resulting_has_v3 {
+                    dictionary.remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+                }
                 dictionary.insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&merged));
                 if let Some(tag) = &device_tag {
                     dictionary.insert(DEVICE_TAG_COMPONENT_ID, tag.clone());
@@ -95,6 +151,9 @@ pub(crate) fn own_leaf_refresh_extensions(
                         LEAF_INSTANCE_COMPONENT_ID,
                         encode_leaf_instance_v1(instance),
                     );
+                }
+                if let Some(proof_v3) = effective_v3 {
+                    dictionary.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, proof_v3.to_vec());
                 }
                 extensions.push(Extension::AppDataDictionary(
                     AppDataDictionaryExtension::new(dictionary),
@@ -205,6 +264,13 @@ impl<S: StorageProvider> Engine<S> {
     /// together in a single configuration update so the missing `0x8013` report
     /// schedules the `SelfUpdate` that installs both `0x8013` and `0xf2e3`
     /// without needing a separate extension-only refresh scheduler.
+    ///
+    /// Intentional exception to "Non-empty exactly when a self-update would
+    /// change the leaf": omitting an obsolete `0x8009` payload in a
+    /// `{0x8011}`-only group is opportunistic on replacement leaves
+    /// ([`Self::own_leaf_refresh_parameters`] / [`Self::own_commit_leaf_parameters`])
+    /// rather than reported as missing here, so sunsetting `0x8009` never
+    /// forces an immediate cluster-wide maintenance `SelfUpdate`.
     pub fn own_leaf_missing_app_components(
         &self,
         group_id: &GroupId,
@@ -213,6 +279,13 @@ impl<S: StorageProvider> Engine<S> {
         let leaf = mls_group
             .own_leaf_node()
             .ok_or_else(|| EngineError::Backend("group has no local leaf".into()))?;
+        let mut effective_supported = self.supported_app_components.clone();
+        effective_supported
+            .ids
+            .remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        effective_supported
+            .ids
+            .remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
         // Empty/sentinel stand-ins are enough to ask whether the leaf can take them.
         let tag_due = self.device_tag_due(&mls_group, &[]).is_some();
         let instance_due = self.leaf_instance_due(&mls_group);
@@ -220,23 +293,44 @@ impl<S: StorageProvider> Engine<S> {
             LeafInstanceV1::new([1_u8; cgka_traits::app_components::LEAF_INSTANCE_ID_LEN])
                 .expect("non-zero sentinel")
         });
-        if own_leaf_refresh_extensions(
+        let is_current = crate::account_identity_proof::protocol_profile_of_group(&mls_group).ok()
+            == Some(cgka_traits::group::ProtocolProfile::Current);
+        let v3_proof = if is_current {
+            self.identity
+                .account_identity_proof_v3_for_ciphersuite(mls_group.ciphersuite())
+        } else {
+            None
+        };
+        // Intentionally omit `0x8009` stripping here: obsolete `0x8009` payload
+        // removal in `{0x8011}`-only groups is opportunistic during the next
+        // replacement leaf rather than scheduled as a maintenance `SelfUpdate`.
+        if own_leaf_refresh_extensions_with_proofs(
             leaf,
-            &self.supported_app_components,
+            &effective_supported,
             tag_due.then(Vec::new),
             sentinel_instance,
+            v3_proof,
+            false,
         )?
         .is_none()
         {
             return Ok(AppComponentSet::default());
         }
         let advertised = crate::app_components::app_components_of_leaf(leaf)?;
-        let mut missing = self.supported_app_components.missing_from(&advertised);
+        let mut missing = effective_supported.missing_from(&advertised);
         if tag_due {
             missing.insert(DEVICE_TAG_COMPONENT_ID);
         }
         if instance_due {
             missing.insert(LEAF_INSTANCE_COMPONENT_ID);
+        }
+        if let Some(expected_v3) = v3_proof
+            && leaf.extensions().app_data_dictionary().and_then(|ext| {
+                ext.dictionary()
+                    .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            }) != Some(expected_v3)
+        {
+            missing.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
         }
         Ok(missing)
     }
@@ -248,7 +342,7 @@ impl<S: StorageProvider> Engine<S> {
         mls_group: &MlsGroup,
     ) -> Result<Option<Extensions<LeafNode>>, EngineError> {
         let due = self.device_tag_due(mls_group, &[]);
-        self.replace_own_leaf(mls_group, due)
+        self.replace_own_leaf(mls_group, due, &[])
     }
 
     /// Replacement `Capabilities` for this device's own leaf in `mls_group`,
@@ -297,13 +391,13 @@ impl<S: StorageProvider> Engine<S> {
         proposals: &[Proposal],
     ) -> Result<LeafNodeParameters, EngineError> {
         let extensions = match self.device_tag_due(mls_group, proposals) {
-            Some(due) => self.replace_own_leaf(mls_group, Some(due))?,
+            Some(due) => self.replace_own_leaf(mls_group, Some(due), proposals)?,
             None if self.leaf_instance_due(mls_group)
                 || mls_group
                     .own_leaf_node()
                     .is_some_and(crate::app_components::leaf_has_reinit_proof) =>
             {
-                self.replace_own_leaf(mls_group, None)?
+                self.replace_own_leaf(mls_group, None, proposals)?
             }
             None => None,
         };
@@ -435,10 +529,45 @@ impl<S: StorageProvider> Engine<S> {
                 .is_some_and(|leaf| crate::push_v2::leaf_instance_id_of_leaf(leaf).is_none())
     }
 
+    fn resulting_required_account_proofs(
+        mls_group: &MlsGroup,
+        proposals: &[Proposal],
+    ) -> Result<
+        (
+            cgka_traits::group::ProtocolProfile,
+            crate::account_identity_proof::AccountProofSet,
+        ),
+        EngineError,
+    > {
+        let (profile, mut required_proofs) =
+            crate::account_identity_proof::required_account_proofs_of_group_extensions(
+                mls_group.extensions(),
+            )?;
+        if profile == cgka_traits::group::ProtocolProfile::Current {
+            for proposal in proposals {
+                if let Proposal::AppDataUpdate(update) = proposal
+                    && update.component_id() == APP_COMPONENTS_COMPONENT_ID
+                    && let openmls::messages::proposals::AppDataUpdateOperation::Update(data) =
+                        update.operation()
+                {
+                    let ids = decode_components_list(data.as_slice()).map_err(|e| {
+                        EngineError::Serialize(format!("staged app_components decode failed: {e}"))
+                    })?;
+                    required_proofs = crate::account_identity_proof::AccountProofSet {
+                        v2: ids.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+                        v3: ids.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+                    };
+                }
+            }
+        }
+        Ok((profile, required_proofs))
+    }
+
     fn replace_own_leaf(
         &self,
         mls_group: &MlsGroup,
         due: Option<OwnDeviceTag>,
+        proposals: &[Proposal],
     ) -> Result<Option<Extensions<LeafNode>>, EngineError> {
         let Some(leaf) = mls_group.own_leaf_node() else {
             return Ok(None);
@@ -451,11 +580,30 @@ impl<S: StorageProvider> Engine<S> {
             .leaf_instance_due(mls_group)
             .then(|| crate::push_v2::generate_leaf_instance_id(&self.crypto))
             .transpose()?;
-        own_leaf_refresh_extensions(
+        let (profile, required_proofs) =
+            Self::resulting_required_account_proofs(mls_group, proposals)?;
+        let mut effective_supported = self.supported_app_components.clone();
+        effective_supported
+            .ids
+            .remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        effective_supported
+            .ids
+            .remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        let (v3_proof, omit_v2_proof_data) = match profile {
+            cgka_traits::group::ProtocolProfile::Current => (
+                self.identity
+                    .account_identity_proof_v3_for_ciphersuite(leaf_ciphersuite),
+                !required_proofs.v2 && required_proofs.v3,
+            ),
+            cgka_traits::group::ProtocolProfile::Legacy => (None, false),
+        };
+        own_leaf_refresh_extensions_with_proofs(
             leaf,
-            &self.supported_app_components,
+            &effective_supported,
             device_tag,
             leaf_instance,
+            v3_proof,
+            omit_v2_proof_data,
         )
     }
 

@@ -222,9 +222,13 @@ pub enum WelcomeWithdrawal {
     AlreadyWithdrawn,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SendAcceptance {
     Prepare,
+    PrepareWithoutQueueingAtState {
+        expected_epoch: u64,
+        expected_confirmation_tag: openmls::messages::ConfirmationTag,
+    },
     QueueAppMessage,
 }
 
@@ -642,6 +646,9 @@ pub struct EngineBuilder<S: StorageProvider> {
     identity_bytes: Option<Vec<u8>>,
     account_identity_proof_signer:
         Option<Arc<dyn crate::account_identity_proof::AccountIdentityProofSigner>>,
+    account_identity_proof_v3_signer:
+        Option<Arc<dyn crate::account_identity_proof::AccountIdentityProofV3Signer>>,
+    account_identity_proof_v3_only: bool,
     registry: FeatureRegistry,
     supported_app_components: AppComponentSet,
     new_protocol_profile: ProtocolProfile,
@@ -671,6 +678,8 @@ impl<S: StorageProvider> EngineBuilder<S> {
             storage,
             identity_bytes: None,
             account_identity_proof_signer: None,
+            account_identity_proof_v3_signer: None,
+            account_identity_proof_v3_only: false,
             registry: FeatureRegistry::new(),
             supported_app_components: AppComponentSet::new(default_group_components()),
             new_protocol_profile: ProtocolProfile::Current,
@@ -705,6 +714,32 @@ impl<S: StorageProvider> EngineBuilder<S> {
         signer: Arc<dyn crate::account_identity_proof::AccountIdentityProofSigner>,
     ) -> Self {
         self.account_identity_proof_signer = Some(signer);
+        self
+    }
+
+    /// Supply a hybrid `0x8011` (`account-identity-proof-v3`) signer for this
+    /// engine's KeyPackages and leaves.
+    pub fn account_identity_proof_v3_signer(
+        mut self,
+        signer: Arc<dyn crate::account_identity_proof::AccountIdentityProofV3Signer>,
+    ) -> Self {
+        self.account_identity_proof_v3_signer = Some(signer);
+        self
+    }
+
+    /// Emit `{0x8011}`-only KeyPackages and leaves without minting `0x8009` proofs.
+    /// Requires [`Self::account_identity_proof_v3_signer`] and `ProtocolProfile::Current`.
+    ///
+    /// Cutover note: enabling this removes `0x8009` from the engine's supported
+    /// capabilities (`self_supported_capabilities`), so Welcomes for groups that
+    /// require `0x8009` (even when addressed to an older dual-proof KeyPackage
+    /// minted before restarting in V3-only mode) are rejected with
+    /// `EngineError::MissingRequiredCapabilities`, and inline Welcome
+    /// deliveries mark their wrapper message ID seen. Hosts expecting Welcomes
+    /// into `{0x8009}` groups must remain in dual mode until V2 KeyPackages are
+    /// retired and replaced.
+    pub fn account_identity_proof_v3_only(mut self) -> Self {
+        self.account_identity_proof_v3_only = true;
         self
     }
 
@@ -869,7 +904,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
         self
     }
 
-    pub fn build(self) -> Result<Engine<S>, EngineError> {
+    pub fn build(mut self) -> Result<Engine<S>, EngineError> {
         if self.new_protocol_profile == ProtocolProfile::Legacy
             && !self.allow_legacy_compatibility_profile
         {
@@ -910,6 +945,22 @@ impl<S: StorageProvider> EngineBuilder<S> {
                 "max_past_epochs must equal the pinned v1 app-message window".into(),
             ));
         }
+        if self.account_identity_proof_v3_only {
+            if self.account_identity_proof_v3_signer.is_none() {
+                return Err(EngineError::Other(
+                    "account_identity_proof_v3_only requires account_identity_proof_v3_signer"
+                        .into(),
+                ));
+            }
+            if self.new_protocol_profile != ProtocolProfile::Current {
+                return Err(EngineError::Other(
+                    "account_identity_proof_v3_only requires ProtocolProfile::Current".into(),
+                ));
+            }
+            self.supported_app_components
+                .ids
+                .remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        }
         crate::app_components::validate_supported_app_components(&self.supported_app_components)?;
         let identity_bytes = self
             .identity_bytes
@@ -917,9 +968,14 @@ impl<S: StorageProvider> EngineBuilder<S> {
         let peeler = self
             .peeler
             .ok_or_else(|| EngineError::Other("TransportPeeler is required".into()))?;
-        let proof_signer = self.account_identity_proof_signer.ok_or_else(|| {
-            EngineError::Other("account identity proof signer is required".into())
-        })?;
+        let proof_signer = if self.account_identity_proof_v3_only {
+            None
+        } else {
+            Some(self.account_identity_proof_signer.ok_or_else(|| {
+                EngineError::Other("account identity proof signer is required".into())
+            })?)
+        };
+        let v3_signer = self.account_identity_proof_v3_signer;
         // Before anything reads a group's stored state: a group whose rewind
         // was interrupted holds a retained anchor's state until its guard
         // snapshot is restored (mdk#3272). Restoring here, where every engine
@@ -935,7 +991,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             .copied()
             .filter(|suite| *suite != self.ciphersuite)
             .collect();
-        let identity = Identity::load_or_generate_for_ciphersuites(
+        let identity = Identity::load_or_generate_for_ciphersuites_with_v3(
             self.ciphersuite,
             &extra_ciphersuites,
             identity_bytes,
@@ -943,7 +999,8 @@ impl<S: StorageProvider> EngineBuilder<S> {
             &crypto,
             self.new_protocol_profile,
             self.wall_clock.now(),
-            proof_signer.as_ref(),
+            proof_signer.as_deref(),
+            v3_signer.as_deref(),
         )
         .map_err(EngineError::Other)?;
 
@@ -1266,6 +1323,81 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self
             .signer_key_pair_for_ciphersuite(ciphersuite)?
             .to_public_vec())
+    }
+
+    /// Activate `marmot.member.account-identity-proof.v3` (`0x8011`) on an existing
+    /// current-profile group once every surviving member leaf carries a valid
+    /// `LeafNode[0x8011]`. When `drop_v2` is `true`, also removes `0x8009` from
+    /// the group's required `app_components` list in the same Commit (or in a
+    /// subsequent Commit once `0x8011` is already required).
+    ///
+    /// Fails closed with [`EngineError::InvalidTransition`] without retaining an
+    /// activation intent or staging an activation commit when the group is not
+    /// `Stable`, has unsettled convergence inputs, or has earlier queued
+    /// outbound work (preflight may still advance due convergence inputs before
+    /// detecting queued work); callers retry once settled. Once settled,
+    /// delegates to `SendIntent::UpdateAppComponents` through
+    /// [`Self::accept_send_with_audit_context`] with non-queueing preparation
+    /// pinned to the `(epoch, confirmation_tag)` read before sending so
+    /// `OwnCommitIntent` baseline conflict detection, metrics, and bounded
+    /// supersession re-issue apply unchanged (`formal/liveness/ConvergenceLifecycle.tla`).
+    pub fn enable_account_identity_proof_v3(
+        &mut self,
+        group_id: &GroupId,
+        drop_v2: bool,
+    ) -> Result<SendResult, EngineError> {
+        self.preflight_settled_outbound_for_activation(group_id)?;
+        let mls_group = self.load_mls_group(group_id)?;
+        let expected_epoch = mls_group.epoch().as_u64();
+        let expected_confirmation_tag = mls_group.confirmation_tag().clone();
+        if crate::account_identity_proof::protocol_profile_of_group(&mls_group)?
+            != ProtocolProfile::Current
+        {
+            return Err(EngineError::Other(
+                "0x8011 activation requires a current-profile group".into(),
+            ));
+        }
+        crate::app_components::require_admin(&mls_group, group_id, self.identity.self_id())?;
+        let blockers = crate::app_components::app_component_support_blockers(
+            &mls_group,
+            cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        )?;
+        if !blockers.is_empty() {
+            return Err(EngineError::Other(format!(
+                "cannot enable 0x8011 while {} member leaf(s) lack valid LeafNode[0x8011] proofs",
+                blockers.len()
+            )));
+        }
+        let mut required = crate::app_components::required_app_components_of_group(&mls_group)?;
+        let changed_v3 = required
+            .ids
+            .insert(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        let changed_v2 = drop_v2
+            && required
+                .ids
+                .remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        if !changed_v3 && !changed_v2 {
+            return Err(EngineError::Other(
+                "group already enforces the requested account identity proof requirements".into(),
+            ));
+        }
+        let update = cgka_traits::app_components::AppComponentData {
+            component_id: cgka_traits::app_components::APP_COMPONENTS_COMPONENT_ID,
+            data: cgka_traits::app_components::encode_components_list(&required.ids),
+        };
+        drop(mls_group);
+        self.accept_send_with_audit_context(
+            SendIntent::UpdateAppComponents {
+                group_id: group_id.clone(),
+                updates: vec![update],
+            },
+            None,
+            SendAcceptance::PrepareWithoutQueueingAtState {
+                expected_epoch,
+                expected_confirmation_tag,
+            },
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+        )
     }
 
     pub(crate) fn is_ciphersuite_supported(&self, ciphersuite: Ciphersuite) -> bool {
@@ -2566,9 +2698,22 @@ impl<S: StorageProvider> Engine<S> {
         let result = {
             let mut engine = OperationAuditScope::enter(self, context.clone());
             match acceptance {
-                SendAcceptance::Prepare => {
-                    engine.do_send_with_ratchet_tree_mode(intent, ratchet_tree_mode)
-                }
+                SendAcceptance::Prepare => engine.do_send_with_ratchet_tree_mode_and_queue_policy(
+                    intent,
+                    ratchet_tree_mode,
+                    crate::message_processor::SendQueuePolicy::AllowQueueing,
+                ),
+                SendAcceptance::PrepareWithoutQueueingAtState {
+                    expected_epoch,
+                    expected_confirmation_tag,
+                } => engine.do_send_with_ratchet_tree_mode_and_queue_policy(
+                    intent,
+                    ratchet_tree_mode,
+                    crate::message_processor::SendQueuePolicy::RejectIfUnsettledOrStateChanged {
+                        expected_epoch,
+                        expected_confirmation_tag,
+                    },
+                ),
                 SendAcceptance::QueueAppMessage => {
                     let SendIntent::AppMessage {
                         group_id,
@@ -7798,5 +7943,146 @@ mod tests {
             preferred_ciphersuite_ids(&[unsupported_classical]),
             vec![classical]
         );
+    }
+
+    #[test]
+    fn enable_v3_rejects_stale_state_if_group_advances_before_staging() {
+        use crate::{
+            AccountIdentityProofV3Request, AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
+        };
+        use cgka_traits::app_components::{
+            APP_COMPONENTS_COMPONENT_ID, AppComponentData, NOSTR_ROUTING_COMPONENT_ID,
+            NostrRoutingV1, default_group_components, encode_components_list,
+            encode_nostr_routing_v1,
+        };
+        use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult};
+        use cgka_traits::storage::OutboundIntentStorage;
+        use storage_sqlite::SqliteAccountStorage;
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let key = super::test_support::signing_key(b"v3-stale-epoch-guard");
+        let pq = MlDsa44ProofKeyPair::from_seed(*b"v3-stale-epoch-guard-pq-32-bytes");
+        struct TestV3Signer(k256::schnorr::SigningKey, MlDsa44ProofKeyPair);
+        impl AccountIdentityProofV3Signer for TestV3Signer {
+            fn pq_public_key(&self) -> [u8; 1312] {
+                self.1.public_key()
+            }
+
+            fn sign_classical_v3_proof(
+                &self,
+                request: &AccountIdentityProofV3Request,
+            ) -> Result<[u8; 64], String> {
+                use k256::schnorr::signature::hazmat::PrehashSigner;
+                Ok(self
+                    .0
+                    .sign_prehash(&request.proof_event_id()?)
+                    .map_err(|e| e.to_string())?
+                    .to_bytes())
+            }
+
+            fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; 2420], String> {
+                self.1.sign_deterministic(tbs)
+            }
+        }
+        let mut supported = default_group_components();
+        supported.insert(NOSTR_ROUTING_COMPONENT_ID);
+        let mut engine = EngineBuilder::new(storage.clone())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .protocol_profile(ProtocolProfile::Current)
+            .supported_app_components(supported)
+            .account_identity_proof_signer(Arc::new(super::test_support::SeedProofSigner(
+                key.clone(),
+            )))
+            .account_identity_proof_v3_signer(Arc::new(TestV3Signer(key, pq)))
+            .peeler(Box::new(super::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+
+        let (gid, _) = engine
+            .create_group(CreateGroupRequest {
+                name: "Stale Guard".into(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap();
+
+        let (stale_epoch, stale_tag, stale_required) = engine
+            .with_mls_group(&gid, |mls_group| {
+                Ok((
+                    mls_group.epoch().as_u64(),
+                    mls_group.confirmation_tag().clone(),
+                    crate::app_components::required_app_components_of_group(mls_group)?,
+                ))
+            })
+            .unwrap();
+
+        // Advance the group epoch and add NOSTR_ROUTING_COMPONENT_ID to app_components.
+        let mut updated_required = stale_required.clone();
+        updated_required.insert(NOSTR_ROUTING_COMPONENT_ID);
+        let routing = NostrRoutingV1::new([0x33; 32], vec!["wss://relay.example".into()]).unwrap();
+        let SendResult::GroupEvolution { pending, .. } = engine
+            .send(SendIntent::UpdateAppComponents {
+                group_id: gid.clone(),
+                updates: vec![
+                    AppComponentData {
+                        component_id: APP_COMPONENTS_COMPONENT_ID,
+                        data: encode_components_list(&updated_required.ids),
+                    },
+                    AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&routing).unwrap(),
+                    },
+                ],
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution");
+        };
+        engine.confirm_published(pending).unwrap();
+
+        // Attempting non-queueing activation pinned to the pre-advance snapshot must fail
+        // closed without queueing or overwriting NOSTR_ROUTING_COMPONENT_ID.
+        let err = engine
+            .accept_send_with_audit_context(
+                SendIntent::UpdateAppComponents {
+                    group_id: gid.clone(),
+                    updates: vec![AppComponentData {
+                        component_id: APP_COMPONENTS_COMPONENT_ID,
+                        data: encode_components_list(&stale_required.ids),
+                    }],
+                },
+                None,
+                SendAcceptance::PrepareWithoutQueueingAtState {
+                    expected_epoch: stale_epoch,
+                    expected_confirmation_tag: stale_tag,
+                },
+                cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            EngineError::InvalidTransition(cgka_traits::engine_state::InvalidTransition {
+                from: "Unsettled",
+                to: "EnableAccountIdentityProofV3",
+                ..
+            })
+        ));
+        assert!(
+            storage
+                .list_queued_outbound_intents(&gid)
+                .unwrap()
+                .is_empty(),
+            "stale state refusal must not queue an outbound intent"
+        );
+        let current_required = engine
+            .with_mls_group(
+                &gid,
+                crate::app_components::required_app_components_of_group,
+            )
+            .unwrap();
+        assert!(current_required.contains(NOSTR_ROUTING_COMPONENT_ID));
     }
 }
