@@ -3332,6 +3332,25 @@ impl<S: StorageProvider> Engine<S> {
                 self.restore_disband_tombstone(group_id, tombstone)?;
             }
         }
+        for edge in self.storage.list_group_reinit_lineage()? {
+            if self
+                .quarantined_groups
+                .contains_key(&edge.predecessor_group_id)
+                || self.epoch_manager.is_disbanded(&edge.predecessor_group_id)
+            {
+                continue;
+            }
+            reinitialized_groups.insert(edge.predecessor_group_id.clone());
+            if !stored_group_ids.contains(&edge.predecessor_group_id)
+                && self
+                    .epoch_manager
+                    .state(&edge.predecessor_group_id)
+                    .is_none()
+            {
+                self.epoch_manager
+                    .restore_reinitialized(edge.predecessor_group_id, edge.old_group_epoch)?;
+            }
+        }
         if let Some(maintenance) = self.storage.maintenance_storage() {
             let stored_ids: Vec<GroupId> = stored_group_ids.iter().cloned().collect();
             for gid in maintenance.list_reinit_guard_group_ids(&stored_ids)? {

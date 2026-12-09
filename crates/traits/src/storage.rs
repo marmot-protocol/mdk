@@ -260,6 +260,28 @@ pub trait GroupStorage {
         let _ = group_id;
         Ok(())
     }
+
+    /// Persist one cryptographically authenticated `G_old -> G_new` ReInit
+    /// lineage edge in protocol storage.
+    ///
+    /// Callers must pass only edges authenticated by OpenMLS `ReInit` commit,
+    /// resumption PSK binding, and `0x8010` validation for non-device groups.
+    /// Implementations must be idempotent for identical `(predecessor, successor)`
+    /// facts and reject conflicting overwrites or cycles.
+    fn record_group_reinit_lineage(
+        &self,
+        edge: &crate::group::GroupReInitLineageEdge,
+    ) -> StorageResult<()>;
+
+    /// Direct authenticated `ReInit` successor of `group_id`, if recorded.
+    fn reinit_successor(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<crate::group::GroupReInitLineageEdge>>;
+
+    /// List all persisted authenticated `G_old -> G_new` ReInit lineage edges.
+    fn list_group_reinit_lineage(&self)
+    -> StorageResult<Vec<crate::group::GroupReInitLineageEdge>>;
 }
 
 // ── CommittedRosterStorage ──────────────────────────────────────────────────

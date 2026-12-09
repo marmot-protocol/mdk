@@ -3548,6 +3548,8 @@ mod pq {
         let bob_db = dir.path().join("bob.sqlite3");
         let carol_db = dir.path().join("carol.sqlite3");
 
+        use cgka_traits::storage::GroupStorage as _;
+
         let (mut alice, alice_storage) = open_reinit_client(
             Some(&alice_db),
             b"e2e-alice",
@@ -3562,7 +3564,7 @@ mod pq {
             &[],
             clock.clone(),
         );
-        let (mut carol, _carol_storage) = open_reinit_client(
+        let (mut carol, carol_storage) = open_reinit_client(
             Some(&carol_db),
             b"e2e-carol",
             &[DEFAULT_CIPHERSUITE, PQ_SUITE],
@@ -3978,14 +3980,14 @@ mod pq {
         drop(alice_storage);
         drop(bob);
         drop(bob_storage);
-        let (mut alice_reopened, _) = open_reinit_client(
+        let (mut alice_reopened, alice_reopened_storage) = open_reinit_client(
             Some(&alice_db),
             b"e2e-alice",
             &[DEFAULT_CIPHERSUITE, PQ_SUITE],
             &[],
             clock.clone(),
         );
-        let (mut bob_reopened, _) = open_reinit_client(
+        let (mut bob_reopened, bob_reopened_storage) = open_reinit_client(
             Some(&bob_db),
             b"e2e-bob",
             &[DEFAULT_CIPHERSUITE, PQ_SUITE],
@@ -4019,6 +4021,69 @@ mod pq {
             received_texts(&mut alice_reopened, &new_gid),
             vec!["after-restart-pq"]
         );
+
+        // Authenticated lineage persisted on creator (Alice), Epoch-1 ReInit Welcome
+        // recipients (Bob & Carol), and across encrypted SQLite restart.
+        for (client, storage) in [
+            (&alice_reopened, &alice_reopened_storage),
+            (&bob_reopened, &bob_reopened_storage),
+            (&carol, &carol_storage),
+        ] {
+            let edge = storage
+                .reinit_successor(&old_gid)
+                .unwrap()
+                .expect("authenticated G_old -> G_new lineage edge");
+            assert_eq!(edge.predecessor_group_id, old_gid);
+            assert_eq!(edge.successor_group_id, new_gid);
+            assert_eq!(edge.new_ciphersuite, u16::from(PQ_SUITE));
+            assert_eq!(storage.list_group_reinit_lineage().unwrap(), vec![edge]);
+            let old_auth = client.group_authority(&old_gid).unwrap();
+            assert!(old_auth.facts.reinitialized);
+            assert_eq!(
+                old_auth.lifecycle,
+                cgka_traits::GroupLifecycleState::Reinitialized
+            );
+        }
+
+        // External non-ReInit Epoch >= 2 invitee (Dave) receives 0x8010 in GroupContext,
+        // but Epoch >= 2 WelcomeRoute::Delivery must NOT forge local lineage edges.
+        if inline_ratchet_tree {
+            let (mut dave, dave_storage) = open_reinit_client(
+                None,
+                b"e2e-dave-ext",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[],
+                FixedWallClock::at(now_secs + 10),
+            );
+            let dave_kp = dave.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
+            let SendResult::GroupEvolution {
+                msg: add_dave,
+                pending: add_dave_pending,
+                welcomes: dave_welcomes,
+                ..
+            } = alice_reopened
+                .send(SendIntent::Invite {
+                    group_id: new_gid.clone(),
+                    key_packages: vec![dave_kp],
+                    initial_admins: vec![],
+                })
+                .unwrap()
+            else {
+                panic!("expected Invite for external Epoch >= 2 invitee");
+            };
+            alice_reopened.confirm_published(add_dave_pending).unwrap();
+            deliver_and_settle_commit(&mut bob_reopened, &new_gid, add_dave.clone());
+            deliver_and_settle_commit(&mut carol, &new_gid, add_dave);
+            assert_eq!(dave_welcomes.len(), 1);
+            let dave_wires = seal_and_bind(&mut alice_reopened, &dave_welcomes);
+            assert_eq!(join_raw(&mut dave, dave_wires[0].clone()).unwrap(), new_gid);
+            assert!(dave.group_record(&new_gid).unwrap().reinit_origin.is_some());
+            assert!(
+                dave_storage.list_group_reinit_lineage().unwrap().is_empty(),
+                "Epoch >= 2 WelcomeRoute::Delivery must not persist cgka_group_reinit_lineage"
+            );
+            assert!(dave_storage.reinit_successor(&old_gid).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -4806,6 +4871,16 @@ mod pq {
         let settled_dev2_tomb = bob_dev2.reinit_tombstone(&chat_old_gid).unwrap().unwrap();
         assert!(settled_dev2_tomb.resumption_psk_erased);
         assert!(settled_dev2_tomb.openmls_reinit_info.is_none());
+        let sib_edge = bob_dev2_storage
+            .reinit_successor(&chat_old_gid)
+            .unwrap()
+            .expect("validated WelcomeRoute::Sibling must persist authenticated lineage");
+        assert_eq!(sib_edge.predecessor_group_id, chat_old_gid);
+        assert_eq!(sib_edge.successor_group_id, chat_new_gid);
+        assert_eq!(
+            bob_dev2_storage.list_group_reinit_lineage().unwrap(),
+            vec![sib_edge]
+        );
     }
 
     #[test]
@@ -6546,6 +6621,271 @@ mod pq {
                 .reinit_readiness(&gid, PQ_SUITE)
                 .unwrap()
                 .all_offers_ready
+        );
+    }
+
+    #[test]
+    fn reinit_terminal_wipe_retains_lineage_guard_and_rejects_old_branch_welcome() {
+        use cgka_traits::app_components::{
+            AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1,
+        };
+        use cgka_traits::storage::{GroupStorage as _, StorageError};
+
+        let now_secs = SystemWallClock.now().0;
+        let clock = FixedWallClock::at(now_secs);
+        let dir = tempfile::tempdir().unwrap();
+        let bob_db = dir.path().join("bob-wipe.sqlite3");
+
+        let (mut alice, _alice_storage) = open_reinit_client(
+            None,
+            b"wipe-alice",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock.clone(),
+        );
+        let (mut bob, bob_storage) = open_reinit_client(
+            Some(&bob_db),
+            b"wipe-bob",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock.clone(),
+        );
+        let (mut carol, _carol_storage) = open_reinit_client(
+            None,
+            b"wipe-carol",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock.clone(),
+        );
+
+        let bob_kp = bob.fresh_key_package().unwrap();
+        let carol_kp = carol.fresh_key_package().unwrap();
+        let routing = encode_nostr_routing_v1(
+            &NostrRoutingV1::new([0x66; 32], vec!["wss://relay.wipe.example".to_owned()]).unwrap(),
+        )
+        .unwrap();
+        let (old_gid, created) = alice
+            .create_group(CreateGroupRequest {
+                name: "ReInit Wipe Anti-Rollback".into(),
+                description: String::new(),
+                members: vec![bob_kp, carol_kp],
+                required_features: vec![],
+                app_components: vec![AppComponentData {
+                    component_id: NOSTR_ROUTING_COMPONENT_ID,
+                    data: routing,
+                }],
+                initial_admins: vec![carol.self_id()],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated");
+        };
+        let wires = seal_and_bind(&mut alice, &welcomes);
+        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), old_gid);
+
+        exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
+
+        let SendResult::GroupEvolution {
+            msg: phase1_commit_msg,
+            pending: phase1_pending,
+            ..
+        } = alice
+            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution from prepare_reinit_commit");
+        };
+        alice.confirm_published(phase1_pending).unwrap();
+        assert_eq!(
+            alice
+                .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+                .unwrap()
+                .convergence_status,
+            ConvergenceStatus::Settled
+        );
+        let phase2 = alice.complete_reinit_phase2(&old_gid).unwrap();
+        let new_gid = phase2.new_group_id.clone();
+
+        // Bob follows Alice to G_new; Carol never receives phase1_commit_msg and remains live on 0x0001 G_old.
+        deliver_and_settle_commit(&mut bob, &old_gid, phase1_commit_msg);
+        let welcome_bob = phase2
+            .welcomes
+            .iter()
+            .find(|w| w.recipient == bob.self_id())
+            .unwrap();
+        let (bob_wire, bob_peeled) =
+            seal_reinit_welcome_bundle(&mut alice, welcome_bob, Timestamp(now_secs));
+        assert_eq!(
+            deliver_reinit_welcome(&mut bob, bob_wire, bob_peeled, None),
+            IngestOutcome::Processed
+        );
+        assert!(bob_storage.reinit_successor(&old_gid).unwrap().is_some());
+
+        // Bob wipes local state for terminal G_old, then reopens encrypted storage.
+        drop(bob);
+        assert!(
+            bob_storage
+                .delete_local_group_data(&hex::encode(old_gid.as_slice()))
+                .unwrap()
+                .did_delete()
+        );
+        assert!(matches!(
+            bob_storage.get_group(&old_gid),
+            Err(StorageError::NotFound)
+        ));
+        assert!(bob_storage.reinit_successor(&old_gid).unwrap().is_some());
+        drop(bob_storage);
+
+        let (mut bob_reopened, bob_reopened_storage) = open_reinit_client(
+            Some(&bob_db),
+            b"wipe-bob",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock.clone(),
+        );
+        bob_reopened.hydrate_all_stored_groups().unwrap();
+        assert!(matches!(
+            bob_reopened.group_record(&old_gid),
+            Err(EngineError::Storage(StorageError::NotFound))
+        ));
+        assert!(matches!(
+            bob_reopened.epoch_state(&old_gid),
+            Some(cgka_traits::EpochState::Reinitialized(_))
+        ));
+        let live = bob_reopened.live_group_ids().unwrap();
+        assert!(!live.contains(&old_gid));
+        assert!(live.contains(&new_gid));
+        assert!(bob_reopened.quarantined_groups().is_empty());
+        assert!(matches!(
+            bob_reopened.send(SendIntent::AppMessage {
+                group_id: old_gid.clone(),
+                payload: chat_payload(&bob_reopened.self_id(), "post-wipe", now_secs),
+                expected_epoch: None,
+                only_to_members: None,
+            }),
+            Err(EngineError::InvalidTransition(t)) if t.from == "Reinitialized"
+        ));
+
+        // Carol (still on 0x0001 G_old) removes Bob and sends a valid classical Welcome into G_old.
+        let SendResult::GroupEvolution {
+            pending: rm_pending,
+            ..
+        } = carol
+            .send(SendIntent::RemoveMembers {
+                group_id: old_gid.clone(),
+                members: vec![bob_reopened.self_id()],
+            })
+            .unwrap()
+        else {
+            panic!("expected RemoveMembers on G_old");
+        };
+        carol.confirm_published(rm_pending).unwrap();
+        assert_eq!(
+            carol
+                .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+                .unwrap()
+                .convergence_status,
+            ConvergenceStatus::Settled
+        );
+
+        let bob_classical_kp = bob_reopened
+            .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let SendResult::GroupEvolution {
+            pending: inv_pending,
+            welcomes: old_branch_welcomes,
+            ..
+        } = carol
+            .send(SendIntent::Invite {
+                group_id: old_gid.clone(),
+                key_packages: vec![bob_classical_kp],
+                initial_admins: vec![],
+            })
+            .unwrap()
+        else {
+            panic!("expected Invite on G_old");
+        };
+        carol.confirm_published(inv_pending).unwrap();
+        assert_eq!(old_branch_welcomes.len(), 1);
+        let old_branch_wires = seal_and_bind(&mut carol, &old_branch_welcomes);
+
+        // Durable lineage guard MUST reject the valid classical Welcome back into G_old.
+        assert!(matches!(
+            join_raw(&mut bob_reopened, old_branch_wires[0].clone()),
+            Err(EngineError::InvalidWelcome)
+        ));
+        assert!(matches!(
+            bob_reopened.group_record(&old_gid),
+            Err(EngineError::Storage(StorageError::NotFound))
+        ));
+        assert!(!bob_reopened.live_group_ids().unwrap().contains(&old_gid));
+
+        // G_new PQ messaging still works cleanly.
+        let SendResult::ApplicationMessage { msg: pq_msg, .. } = alice
+            .send(SendIntent::AppMessage {
+                group_id: new_gid.clone(),
+                payload: chat_payload(&alice.self_id(), "still-on-pq", now_secs + 1),
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected ApplicationMessage on G_new");
+        };
+        bob_reopened.drain_events();
+        assert_eq!(
+            bob_reopened.ingest(pq_msg).unwrap(),
+            IngestOutcome::Processed
+        );
+        assert_eq!(
+            received_texts(&mut bob_reopened, &new_gid),
+            vec!["still-on-pq"]
+        );
+
+        // Forgetting successor `new_gid` preserves wiped `old_gid`'s rollback guard across reopen.
+        assert!(bob_reopened.forget_group_local(&new_gid).unwrap());
+        assert!(
+            bob_reopened_storage
+                .reinit_successor(&old_gid)
+                .unwrap()
+                .is_some()
+        );
+        drop(bob_reopened);
+        drop(bob_reopened_storage);
+
+        let (mut bob_after_forget_new, bob_after_forget_new_storage) = open_reinit_client(
+            Some(&bob_db),
+            b"wipe-bob",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock,
+        );
+        bob_after_forget_new.hydrate_all_stored_groups().unwrap();
+        assert!(matches!(
+            bob_after_forget_new.epoch_state(&old_gid),
+            Some(cgka_traits::EpochState::Reinitialized(_))
+        ));
+        let mut redelivered = old_branch_wires[0].clone();
+        redelivered.id = sha256_id(b"old-branch-welcome-after-forget-new");
+        assert!(matches!(
+            join_raw(&mut bob_after_forget_new, redelivered),
+            Err(EngineError::InvalidWelcome)
+        ));
+        assert!(
+            !bob_after_forget_new
+                .live_group_ids()
+                .unwrap()
+                .contains(&old_gid)
+        );
+
+        // Explicit forget_group_local on G_old removes the durable lineage guard.
+        assert!(bob_after_forget_new.forget_group_local(&old_gid).unwrap());
+        assert!(
+            bob_after_forget_new_storage
+                .reinit_successor(&old_gid)
+                .unwrap()
+                .is_none()
         );
     }
 }

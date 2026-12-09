@@ -439,6 +439,19 @@ pub struct GroupReInitLineage {
     pub epoch1_external_ratchet_tree: Option<Vec<u8>>,
 }
 
+/// Persisted protocol-side `G_old -> G_new` ReInit lineage edge (`cgka_group_reinit_lineage`).
+///
+/// Written only after OpenMLS cryptographically verifies the `ReInit` commit,
+/// resumption PSK binding, and `0x8010` origin/lineage for a non-device group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupReInitLineageEdge {
+    pub predecessor_group_id: GroupId,
+    pub successor_group_id: GroupId,
+    pub old_group_epoch: EpochId,
+    pub new_ciphersuite: u16,
+    pub authenticated_at: crate::transport::Timestamp,
+}
+
 /// One member of a group, as storage sees it.
 ///
 /// `id` is the stable cross-epoch identifier (signature public key). The MLS

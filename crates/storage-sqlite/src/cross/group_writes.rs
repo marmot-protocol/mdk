@@ -736,6 +736,13 @@ fn covered_tables() -> Vec<Covered> {
                 scope: STATE,
                 rows: every_row,
             },
+            Covered {
+                table: "cgka_group_reinit_lineage",
+                column: "predecessor_group_id",
+                kind: RAW_ID,
+                scope: STATE,
+                rows: every_row,
+            },
         ])
         .collect()
 }
@@ -1050,6 +1057,45 @@ fn trigger_sql() -> String {
         "",
         &[old],
     );
+
+    // Lineage edges bind two groups (predecessor + successor), so every insert,
+    // update, delete, or PK/UNIQUE conflict REPLACE counts both endpoints.
+    let table = "cgka_group_reinit_lineage";
+    let pred_col = "predecessor_group_id";
+    let succ_col = "successor_group_id";
+    let new_pred = call(STATE, RAW_ID, &format!("NEW.{pred_col}"));
+    let new_succ = call(STATE, RAW_ID, &format!("NEW.{succ_col}"));
+    let old_pred = call(STATE, RAW_ID, &format!("OLD.{pred_col}"));
+    let old_succ = call(STATE, RAW_ID, &format!("OLD.{succ_col}"));
+    trigger(
+        &format!("{table}_insert"),
+        "INSERT",
+        table,
+        "",
+        &[new_pred.clone(), new_succ.clone()],
+    );
+    trigger(
+        &format!("{table}_update"),
+        "UPDATE",
+        table,
+        "",
+        &[old_pred.clone(), old_succ.clone(), new_pred, new_succ],
+    );
+    trigger(
+        &format!("{table}_delete"),
+        "DELETE",
+        table,
+        "",
+        &[old_pred, old_succ],
+    );
+    let existing_succ = format!(
+        "SELECT {FUNCTION}({STATE}, {RAW_ID}, existing.{succ_col}) FROM main.{table} AS existing WHERE existing.{pred_col} = NEW.{pred_col} COLLATE BINARY;"
+    );
+    sql.push_str(&format!(
+        "CREATE TEMP TRIGGER mdk_group_writes_{table}_replace_pred_insert BEFORE INSERT ON main.{table} BEGIN {existing_succ} END;\n\
+         CREATE TEMP TRIGGER mdk_group_writes_{table}_replace_pred_update BEFORE UPDATE ON main.{table} WHEN NEW.{pred_col} IS NOT OLD.{pred_col} BEGIN {existing_succ} END;\n"
+    ));
+
     sql
 }
 
@@ -1113,6 +1159,67 @@ mod tests {
             )
             .unwrap();
         assert!(generation(&storage, &group).committed > committed.committed);
+    }
+
+    #[test]
+    fn reinit_lineage_writes_move_both_endpoints_including_replace_collisions() {
+        let storage = SqliteAccountStorage::in_memory().unwrap();
+        let g1 = GroupId::new(vec![1; 16]);
+        let g2 = GroupId::new(vec![2; 16]);
+        let g3 = GroupId::new(vec![3; 16]);
+        let g4 = GroupId::new(vec![4; 16]);
+        let untouched = GroupId::new(vec![9; 16]);
+
+        let before = (
+            generation(&storage, &g1).state,
+            generation(&storage, &g2).state,
+            generation(&storage, &untouched).state,
+        );
+        storage
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_group_reinit_lineage
+                 (predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at)
+                 VALUES (?1, ?2, 4, 33, 100)",
+                rusqlite::params![g1.as_slice(), g2.as_slice()],
+            )
+            .unwrap();
+        assert!(generation(&storage, &g1).state > before.0);
+        assert!(generation(&storage, &g2).state > before.1);
+        assert_eq!(generation(&storage, &untouched).state, before.2);
+
+        // Collision on PK(predecessor_group_id): replacing (g1 -> g2) with (g1 -> g3) moves g2 too.
+        let before_g2 = generation(&storage, &g2).state;
+        let before_g3 = generation(&storage, &g3).state;
+        storage
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO cgka_group_reinit_lineage
+                 (predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at)
+                 VALUES (?1, ?2, 5, 33, 200)",
+                rusqlite::params![g1.as_slice(), g3.as_slice()],
+            )
+            .unwrap();
+        assert!(generation(&storage, &g2).state > before_g2);
+        assert!(generation(&storage, &g3).state > before_g3);
+
+        // Collision on UNIQUE(successor_group_id): replacing (g1 -> g3) with (g4 -> g3) moves g1 too.
+        let before_g1 = generation(&storage, &g1).state;
+        let before_g4 = generation(&storage, &g4).state;
+        storage
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO cgka_group_reinit_lineage
+                 (predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at)
+                 VALUES (?1, ?2, 6, 33, 300)",
+                rusqlite::params![g4.as_slice(), g3.as_slice()],
+            )
+            .unwrap();
+        assert!(generation(&storage, &g1).state > before_g1);
+        assert!(generation(&storage, &g4).state > before_g4);
     }
 
     fn write_device_group(storage: &SqliteAccountStorage, group: &GroupId) {

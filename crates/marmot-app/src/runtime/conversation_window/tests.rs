@@ -2625,6 +2625,7 @@ fn a_stale_member_row_reads_a_device_removal_apart_from_an_account_removal() {
             removed,
             unrecoverable: false,
             disbanded: false,
+            reinitialized: false,
             disbanding_enabled: false,
             has_disbanding_blockers: false,
         },
