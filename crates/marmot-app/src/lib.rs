@@ -6466,27 +6466,6 @@ impl MarmotApp {
         bootstrap_relays: Vec<TransportEndpoint>,
         method: &'static str,
     ) -> Result<Vec<nostr_directory::FetchedKeyPackage>, AppError> {
-        Ok(self
-            .fetch_account_key_package_events_and_validated(label, bootstrap_relays, method)
-            .await?
-            .0)
-    }
-
-    /// Like [`Self::fetch_validated_account_key_packages`], also returning
-    /// the raw kind-30443 records so callers such as device pairing can inspect
-    /// unsupported-ciphersuite requests immediately.
-    pub(crate) async fn fetch_account_key_package_events_and_validated(
-        &self,
-        label: &str,
-        bootstrap_relays: Vec<TransportEndpoint>,
-        method: &'static str,
-    ) -> Result<
-        (
-            Vec<nostr_directory::FetchedKeyPackage>,
-            Vec<transport_nostr::DirectoryRelayEventRecord>,
-        ),
-        AppError,
-    > {
         let (account_id_hex, source_relays, _) = self
             .account_key_package_source_relays(label, bootstrap_relays)
             .await?;
@@ -6496,8 +6475,8 @@ impl MarmotApp {
             .await?;
         sort_directory_records(&mut relay_records);
         let mut packages = Vec::new();
-        for record in &relay_records {
-            match key_package_from_record(record.clone()) {
+        for record in relay_records {
+            match key_package_from_record(record) {
                 Ok(fetched) => packages.push(fetched),
                 Err(err) => {
                     tracing::warn!(
@@ -6509,7 +6488,7 @@ impl MarmotApp {
                 }
             }
         }
-        Ok((packages, relay_records))
+        Ok(packages)
     }
 
     /// Read every KeyPackage slot of the account for new sign-ins (mdk#2628
@@ -6517,7 +6496,6 @@ impl MarmotApp {
     /// inviter's rules, and `own_slot` on its own (3.4). A read of the
     /// configured directory relays, when the account lists none, is never
     /// complete: they need not be where its KeyPackages are.
-    #[cfg(all(test, feature = "test-policy-overrides"))]
     pub(crate) async fn read_account_key_package_slots(
         &self,
         label: &str,
@@ -6533,6 +6511,31 @@ impl MarmotApp {
         )
         .await
         .expect("an uncancelled read returns its result")
+    }
+
+    /// Like [`Self::read_account_key_package_slots`], also returning the raw
+    /// fetched kind-30443 and kind-5 records so device pairing can refuse
+    /// unsupported-ciphersuite requests immediately.
+    pub(crate) async fn read_account_key_package_slots_with_records(
+        &self,
+        label: &str,
+    ) -> Result<
+        (
+            nostr_directory::AccountKeyPackageSlots,
+            Vec<transport_nostr::DirectoryRelayEventRecord>,
+        ),
+        AppError,
+    > {
+        let (account_id_hex, source_relays, listed) = self
+            .account_key_package_source_relays(label, Vec::new())
+            .await?;
+        let (mut slots, mut records) = self
+            .directory()
+            .read_account_key_package_slots_with_records(&account_id_hex, &source_relays)
+            .await?;
+        slots.complete &= listed;
+        sort_directory_records(&mut records);
+        Ok((slots, records))
     }
 
     /// The account id, the relays its KeyPackages are listed from, and
@@ -10394,7 +10397,6 @@ pub use runtime::{
 /// and returns `None`: before each stage starts, and during the slot fetch,
 /// which writes nothing. A relay-list discovery fetch, which writes the
 /// directory's store, runs to its end once it has started (mdk#3466).
-#[cfg(all(test, feature = "test-policy-overrides"))]
 pub(crate) async fn read_account_key_package_slots(
     directory: &nostr_directory::Directory<MarmotApp>,
     relay_plane: &MarmotRelayPlane,
