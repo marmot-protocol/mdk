@@ -5558,6 +5558,123 @@ fn groups_with_expiring_app_events_discovers_hidden_and_expired_groups_only() {
     );
 }
 
+/// The next expiry after a time is the earliest pinned one strictly after it,
+/// in any group, including one absent from the chat list; rows without an
+/// expiry never count, and none after the time means `None` (mdk#3986).
+#[test]
+fn earliest_retention_expiry_after_finds_the_next_pinned_expiry_in_any_group() {
+    let store = setup_store();
+    let app = store.app_storage();
+    assert_eq!(app.earliest_retention_expiry_after(0).unwrap(), None);
+
+    // Chat-list group expiring at 100 + 50 = 150.
+    app.record_app_event_with_retention(
+        &live("visible", 0, 100),
+        Some(AppMessageRetentionDecision::new(100, 50)),
+    )
+    .unwrap();
+    // Group absent from the chat list expiring at 100 + 300 = 400.
+    let mut hidden = live("hidden", 0, 100);
+    hidden.group_id_hex = "01".repeat(16);
+    app.record_app_event_with_retention(&hidden, Some(AppMessageRetentionDecision::new(100, 300)))
+        .unwrap();
+    // A row with no expiry.
+    let mut non_expiring = live("non-expiring", 0, 100);
+    non_expiring.group_id_hex = "02".repeat(16);
+    app.record_app_event(&non_expiring).unwrap();
+
+    assert_eq!(app.earliest_retention_expiry_after(0).unwrap(), Some(150));
+    assert_eq!(app.earliest_retention_expiry_after(149).unwrap(), Some(150));
+    assert_eq!(app.earliest_retention_expiry_after(150).unwrap(), Some(400));
+    assert_eq!(app.earliest_retention_expiry_after(400).unwrap(), None);
+}
+
+/// Expiring-group discovery seeks the group-leading index group by group and
+/// never scans `app_events`, so a group whose unread backlog keeps it deferred
+/// does not make each call cost that backlog (mdk#3986).
+#[test]
+fn groups_with_expiring_app_events_seeks_group_by_group() {
+    let store = setup_store();
+    let plan = store
+        .lock()
+        .unwrap()
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {GROUPS_WITH_EXPIRING_APP_EVENTS_SQL}"
+        ))
+        .unwrap()
+        .query_map([0_i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("USING COVERING INDEX idx_app_events_group_retention_expiry"),
+        "expiring-group discovery must seek the group-leading index: {plan}"
+    );
+    assert!(
+        !plan.contains("SCAN app_events")
+            && !plan.contains("SCAN next")
+            && !plan.contains("SCAN expired"),
+        "expiring-group discovery must never scan app_events: {plan}"
+    );
+}
+
+/// In a chat with no read marker, an expired row from a blocked sender is not
+/// unread, as the projection never counts it, so blocking the sender lets the
+/// sweep prune it; before, it stayed deferred until the chat was read
+/// (mdk#3986).
+#[test]
+fn retention_scan_without_a_read_marker_lets_a_blocked_senders_rows_expire() {
+    let store = setup_store();
+    let app = store.app_storage();
+    record_expiring(
+        &app,
+        &chat("blocked", REMOTE, 100, "from a sender blocked later"),
+    )
+    .unwrap();
+    let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(
+        scan.expired_unread,
+        "with no read marker, an expired received row is unread"
+    );
+
+    store
+        .lock()
+        .unwrap()
+        .execute("INSERT INTO user_blocks VALUES (?1, 0, 0)", [REMOTE])
+        .unwrap();
+    let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(
+        !scan.expired_unread,
+        "a blocked sender's row is never unread"
+    );
+    assert!(scan.expired_rows);
+}
+
+/// The next-expiry read is one seek of the expiry-leading partial index, not a
+/// walk of every expiring row, so its cost does not grow with retained
+/// history (mdk#3986).
+#[test]
+fn earliest_retention_expiry_after_seeks_the_expiry_leading_index() {
+    let store = setup_store();
+    let plan = store
+        .lock()
+        .unwrap()
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {EARLIEST_RETENTION_EXPIRY_AFTER_SQL}"
+        ))
+        .unwrap()
+        .query_map([0_i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH app_events USING COVERING INDEX idx_app_events_retention_expiry"),
+        "the next-expiry read must seek the expiry-leading index: {plan}"
+    );
+}
+
 /// mdk#3580: a device that stores a chat after it began (a sibling's copy,
 /// a restore) anchors its creation at that moment, after all the history it
 /// then imports. Creation orders only a chat with no activity; one with

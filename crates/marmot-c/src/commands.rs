@@ -92,8 +92,8 @@ use crate::types::media::{
     MarmotMediaUploadRequest, MarmotMediaUploadResult,
 };
 use crate::types::message::{
-    MarmotAppMessageRecordList, MarmotDiscardFailedSendResult, MarmotRetentionSweepReport,
-    MarmotSecureDeleteExpiredResult,
+    MarmotAppMessageRecordList, MarmotDiscardFailedSendResult, MarmotRetentionSweepDue,
+    MarmotRetentionSweepReport, MarmotSecureDeleteExpiredResult,
 };
 use crate::types::notification::{
     MarmotBackgroundNotificationCollection, MarmotNotificationSettings,
@@ -1614,6 +1614,16 @@ c_cmd! {
     /// `now_ms` is the caller's wall clock. Free with
     /// `marmot_retention_sweep_report_free`.
     async fn marmot_sweep_expired_retention(account_ref: str, now_ms: val u64) -> rec(MarmotRetentionSweepReport) = sweep_expired_retention;
+
+    /// When `marmot_sweep_expired_retention` next has work to do, given the
+    /// caller's wall clock `now_ms`. Sweep now when `due_at_ms` is at or
+    /// before `now_ms`; stop waking when it is unset. Expired rows the sweep
+    /// defers as unread are left out until they are read. Ask again after a
+    /// sweep, a sync, a sent or recorded message, a retention change, a read or
+    /// a block-list change. Back off when a prune fails, keep a minimum gap
+    /// between wakes, and fall back to a timer if this call fails. Free with
+    /// `marmot_retention_sweep_due_free`.
+    async fn marmot_next_retention_sweep_due(account_ref: str, now_ms: val u64) -> rec(MarmotRetentionSweepDue) = next_retention_sweep_due;
 }
 
 /// Answer the unrecognized sign-in in `slot_id_hex`. `response` is a

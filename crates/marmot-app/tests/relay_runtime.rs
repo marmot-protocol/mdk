@@ -11097,9 +11097,21 @@ async fn sweep_keeps_unread_message_in_read_marker_wall_second() {
             .any(|message| message.message_id_hex == unread_id),
         "the message the projection counts unread must survive the sweep"
     );
+    // An expired row deferred as unread has no deadline: it waits for a read,
+    // so no sweep is due now (mdk#3986).
+    let due = bob.next_retention_sweep_due(sweep_now_ms).unwrap();
+    assert!(
+        due.is_none_or(|due| due > sweep_now_ms),
+        "an unread expired row makes no sweep due: {due:?}"
+    );
 
     app.mark_timeline_message_read("bob", &group_id_hex, &unread_id)
         .unwrap();
+    assert_eq!(
+        bob.next_retention_sweep_due(sweep_now_ms).unwrap(),
+        Some(sweep_now_ms),
+        "once read, the expired pair makes a sweep due now"
+    );
     let report = bob.sweep_expired_retention(sweep_now_ms).unwrap();
     let outcome = report
         .groups
@@ -11113,6 +11125,11 @@ async fn sweep_keeps_unread_message_in_read_marker_wall_second() {
             .iter()
             .any(|message| message.message_id_hex == unread_id),
         "once read, the expired pair prunes"
+    );
+    let due = bob.next_retention_sweep_due(sweep_now_ms).unwrap();
+    assert!(
+        due.is_none_or(|due| due > sweep_now_ms),
+        "nothing is due right after the prune: {due:?}"
     );
 }
 
@@ -11183,7 +11200,20 @@ async fn sweep_prunes_expired_messages_after_policy_turns_off() {
     )
     .await;
 
+    // The pinned expiry still schedules a sweep once the policy is 0: due no
+    // later than the expiry plus the sweep's tolerance, and due now after it
+    // (mdk#3986).
+    let before_ms = (expires_at - 1) * 1_000;
+    let due = bob.next_retention_sweep_due(before_ms).unwrap();
+    assert!(
+        due.is_some_and(|due| due > before_ms && due <= expires_at * 1_000 + 5_000),
+        "a policy-0 group's pinned expiry is still due: {due:?}"
+    );
     let sweep_now_ms = (expires_at + 6) * 1_000;
+    assert_eq!(
+        bob.next_retention_sweep_due(sweep_now_ms).unwrap(),
+        Some(sweep_now_ms)
+    );
     let report = bob.sweep_expired_retention(sweep_now_ms).unwrap();
     let outcome = report
         .groups

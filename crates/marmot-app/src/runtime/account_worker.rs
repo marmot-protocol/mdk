@@ -869,6 +869,10 @@ pub(crate) enum AccountWorkerCommand {
         now_ms: u64,
         respond: oneshot::Sender<Result<RetentionSweepReport, AppError>>,
     },
+    NextRetentionSweepDue {
+        now_ms: u64,
+        respond: ReadReply<Result<Option<u64>, AppError>>,
+    },
     RetryGroupConvergence {
         group_id: GroupId,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -1081,6 +1085,7 @@ impl AccountWorkerCommand {
                 | Self::DurablyOwnedKeyPackages { .. }
                 | Self::MaintenanceStatus { .. }
                 | Self::PeriodicMaintenancePolicy { .. }
+                | Self::NextRetentionSweepDue { .. }
                 | Self::RetryRuntimeGroupSubscriptions { .. }
         )
     }
@@ -4806,6 +4811,13 @@ mod maintenance_change_tests {
             respond: ReadReply::unobserved().0,
         };
         assert!(!quarantined.may_change_maintenance());
+        // Nor does the next-sweep read a host may make after every sync
+        // (mdk#3986).
+        let next_sweep_due = AccountWorkerCommand::NextRetentionSweepDue {
+            now_ms: 0,
+            respond: ReadReply::unobserved().0,
+        };
+        assert!(!next_sweep_due.may_change_maintenance());
     }
 }
 
@@ -9540,6 +9552,13 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::SweepExpiredRetention { now_ms, respond } => {
             crate::client::boxed(move || async move {
                 let result = client.sweep_expired_retention(now_ms);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::NextRetentionSweepDue { now_ms, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.next_retention_sweep_due(now_ms);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })

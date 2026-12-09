@@ -2416,6 +2416,10 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 Free a value of this type returned by this library. NULL is a no-op.
 
+### `marmot_retention_sweep_due_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
+
 ### `marmot_relay_health_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
@@ -2645,6 +2649,12 @@ Search public identities cached through any connected account. Follow flags refe
 Prune messages past their disappearing-message retention. `now_ms` is the caller's wall clock. Free with `marmot_retention_sweep_report_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsweep_expired_retention)
+
+### `marmot_next_retention_sweep_due`
+
+When `marmot_sweep_expired_retention` next has work to do. `now_ms` is the caller's wall clock. Sweep now when `due_at_ms` is at or before `now_ms`; stop waking when `has_due_at_ms` is false. Ask again after a sweep, a sync, sending or recording a message, a retention change, marking messages read, or a block-list change; back off when a prune fails and keep a minimum gap between wakes. Free with `marmot_retention_sweep_due_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotnext_retention_sweep_due)
 
 ### `marmot_set_relay_telemetry_settings`
 

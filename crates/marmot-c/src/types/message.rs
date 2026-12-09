@@ -3,8 +3,9 @@
 use super::sticker::MarmotStickerRef;
 use marmot_uniffi::conversions::{
     AppMessageRecordFfi, DiscardFailedSendOutcomeFfi, DiscardFailedSendResultFfi, MessageUpdateFfi,
-    ReceivedMessageFfi, RetentionSweepGroupOutcomeFfi, RetentionSweepReportFfi,
-    RetentionSweepStatusFfi, RuntimeMessageReceivedFfi, SecureDeleteExpiredResultFfi,
+    ReceivedMessageFfi, RetentionSweepDueFfi, RetentionSweepGroupOutcomeFfi,
+    RetentionSweepReportFfi, RetentionSweepStatusFfi, RuntimeMessageReceivedFfi,
+    SecureDeleteExpiredResultFfi,
 };
 
 use super::common::MarmotMessageTag;
@@ -185,5 +186,16 @@ c_mirror! {
     MarmotRetentionSweepReport from RetentionSweepReportFfi,
     free marmot_retention_sweep_report_free {
         vec groups/groups_len: MarmotRetentionSweepGroupOutcome,
+    }
+}
+
+c_mirror! {
+    /// When the account's retention sweep next has work to do. Free with
+    /// `marmot_retention_sweep_due_free`.
+    MarmotRetentionSweepDue from RetentionSweepDueFfi,
+    free marmot_retention_sweep_due_free {
+        /// Unix milliseconds at which a sweep could first prune something.
+        /// Unset when nothing will expire.
+        opt_copy has_due_at_ms/due_at_ms: u64,
     }
 }

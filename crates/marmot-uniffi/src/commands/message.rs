@@ -5,8 +5,8 @@ use marmot_app::AppMessageQuery;
 use crate::Marmot;
 use crate::conversions::{
     AppMessageRecordFfi, DiscardFailedSendResultFfi, MediaAttachmentReferenceFfi, PollTypeFfi,
-    RetentionSweepReportFfi, SecureDeleteExpiredResultFfi, SendSummaryFfi, StickerRefFfi,
-    group_id_from_hex,
+    RetentionSweepDueFfi, RetentionSweepReportFfi, SecureDeleteExpiredResultFfi, SendSummaryFfi,
+    StickerRefFfi, group_id_from_hex,
 };
 use crate::errors::MarmotKitError;
 use crate::optional_group_id_hex;
@@ -287,6 +287,27 @@ impl Marmot {
         Ok(self
             .runtime
             .sweep_expired_retention(&account_ref, now_ms)
+            .await?
+            .into())
+    }
+
+    /// When `sweep_expired_retention` next has work to do for one account,
+    /// given the supplied Unix wall-clock time in milliseconds. Schedule the
+    /// sweep at `due_at_ms`, sweep now when it is at or before `now_ms`, and
+    /// stop waking when it is `None`. Ask again after a sweep, a sync, sending
+    /// or recording a message, a retention change, marking messages read, or a
+    /// block-list change: expired rows the sweep defers as unread have no
+    /// deadline and are left out until they are read. Back off when a sweep's
+    /// prune fails, keep a minimum gap between wakes, and fall back to a timer
+    /// if this call fails.
+    pub async fn next_retention_sweep_due(
+        &self,
+        account_ref: String,
+        now_ms: u64,
+    ) -> Result<RetentionSweepDueFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .next_retention_sweep_due(&account_ref, now_ms)
             .await?
             .into())
     }

@@ -3128,6 +3128,19 @@ impl AccountManager {
         account_worker_response(response).await
     }
 
+    pub(crate) async fn next_retention_sweep_due(
+        &self,
+        account_ref: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
+        command
+            .send(AccountWorkerCommand::NextRetentionSweepDue { now_ms, respond })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
     pub async fn retry_group_convergence(
         &self,
         account_ref: &str,

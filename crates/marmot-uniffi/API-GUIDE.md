@@ -1732,6 +1732,16 @@ Securely scrub and prune expired disappearing-message plaintext for a group acco
 
 Run the engine-owned disappearing-message sweep for one account using the supplied Unix wall-clock time in milliseconds. Each group reports pruning, a fail-closed deferral, or a privacy-safe failure category.
 
+### `Marmot::next_retention_sweep_due`
+
+**Current.**
+
+When `sweep_expired_retention` next has work to do for one account, given the supplied Unix wall-clock time in milliseconds, so a host can schedule its background sweep instead of waking on a fixed timer. `due_at_ms` is the first moment a sweep could prune something: the earliest pinned expiry plus the sweep's clock-skew tolerance, whatever the group's policy is today and whether or not the group is visible. It is at or before `now_ms` when a sweep would prune now, and `None` when nothing will expire. The sweep may still defer a group at that moment, for a newer row inside the tolerance or an unread one.
+
+Expired rows the sweep defers as unread have no deadline of their own and are left out: they wait for the account to read them, or for their sender to be blocked. Ask again after anything that can add or free an expiry: a sweep, a sync, sending or recording a message, a retention change, marking messages read, or a block-list change.
+
+Schedule defensively. A sweep whose prune fails (`RetentionSweepStatusFfi::Failed`) leaves its rows, so the answer stays due now: back off between such sweeps rather than sweeping again at once. A due time can also find nothing to prune, when a newer row inside the tolerance or an unread row defers the group, so keep a minimum gap between wakes. If this call itself fails, fall back to a timer.
+
 ### `Marmot::edit_message`
 
 **Current.**

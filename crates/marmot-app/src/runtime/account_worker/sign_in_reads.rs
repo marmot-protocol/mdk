@@ -362,6 +362,7 @@ impl AccountWorkerCommand {
             | Self::ConfirmGroupRejoin { .. }
             | Self::DeclineGroupRejoin { .. }
             | Self::SweepExpiredRetention { .. }
+            | Self::NextRetentionSweepDue { .. }
             | Self::PendingWelcomeDeliveries { .. }
             | Self::RedeliverWelcome { .. }
             | Self::PublishKeyPackage { .. }
