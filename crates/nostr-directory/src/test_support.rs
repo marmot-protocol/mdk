@@ -259,6 +259,7 @@ impl<R: DirectoryResources> Directory<R> {
                 primary_complete,
                 discovery: &discovery,
                 requirements: Some(requirements),
+                allowed_ciphersuites: None,
                 fence: None,
                 cached_target: None,
                 wanted: MAX_KEY_PACKAGES_PER_ACCOUNT,

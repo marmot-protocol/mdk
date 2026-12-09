@@ -2060,11 +2060,44 @@ impl AccountDeviceSession {
         welcome_options: FoundingWelcomeOptions<'_>,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
+        self.prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_pow_and_audit_context(
+            request,
+            None,
+            optional_app_components,
+            siblings,
+            chosen_group_id,
+            welcome_options,
+            context,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::prepare_create_group_with_optional_group_id_and_siblings_and_pow_and_audit_context`]
+    /// creating the founding group under an explicit supported `ciphersuite`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "parallel explicit-ciphersuite founding group creation API matching the primary sibling variant"
+    )]
+    pub(crate) async fn prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_pow_and_audit_context(
+        &mut self,
+        request: CreateGroupRequest,
+        ciphersuite: Option<u16>,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen_group_id: Option<GroupId>,
+        welcome_options: FoundingWelcomeOptions<'_>,
+        context: AuditEventContext,
+    ) -> SessionResult<CreateGroupEffects> {
+        let suite = match ciphersuite {
+            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id)?,
+            None => self.engine.ciphersuite(),
+        };
         let _selection = self.pause_welcome_publishes().await;
         let result = self
             .engine
-            .create_group_with_optional_group_id_and_siblings_and_audit_context(
+            .create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
                 request,
+                suite,
                 optional_app_components,
                 siblings,
                 chosen_group_id,

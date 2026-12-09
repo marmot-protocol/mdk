@@ -6466,6 +6466,27 @@ impl MarmotApp {
         bootstrap_relays: Vec<TransportEndpoint>,
         method: &'static str,
     ) -> Result<Vec<nostr_directory::FetchedKeyPackage>, AppError> {
+        Ok(self
+            .fetch_account_key_package_events_and_validated(label, bootstrap_relays, method)
+            .await?
+            .0)
+    }
+
+    /// Like [`Self::fetch_validated_account_key_packages`], also returning
+    /// the raw kind-30443 records so callers such as device pairing can inspect
+    /// unsupported-ciphersuite requests immediately.
+    pub(crate) async fn fetch_account_key_package_events_and_validated(
+        &self,
+        label: &str,
+        bootstrap_relays: Vec<TransportEndpoint>,
+        method: &'static str,
+    ) -> Result<
+        (
+            Vec<nostr_directory::FetchedKeyPackage>,
+            Vec<transport_nostr::DirectoryRelayEventRecord>,
+        ),
+        AppError,
+    > {
         let (account_id_hex, source_relays, _) = self
             .account_key_package_source_relays(label, bootstrap_relays)
             .await?;
@@ -6475,8 +6496,8 @@ impl MarmotApp {
             .await?;
         sort_directory_records(&mut relay_records);
         let mut packages = Vec::new();
-        for record in relay_records {
-            match key_package_from_record(record) {
+        for record in &relay_records {
+            match key_package_from_record(record.clone()) {
                 Ok(fetched) => packages.push(fetched),
                 Err(err) => {
                     tracing::warn!(
@@ -6488,7 +6509,7 @@ impl MarmotApp {
                 }
             }
         }
-        Ok(packages)
+        Ok((packages, relay_records))
     }
 
     /// Read every KeyPackage slot of the account for new sign-ins (mdk#2628

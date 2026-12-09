@@ -1098,6 +1098,62 @@ fn validate_configured_ciphersuite_with_crypto(
     }
 }
 
+/// Preference rank for creator ciphersuite selection
+/// (`foundation/key-packages.md#selection-and-lifecycle` step 3).
+///
+/// Higher ranks are preferred when every invited logical device and own-account
+/// linked sibling advertises support for them.
+pub fn ciphersuite_preference_rank(suite: Ciphersuite) -> u8 {
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    match suite {
+        Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87 => 3,
+        Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65 => 2,
+        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44 => 1,
+        _ => 0,
+    }
+    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
+    {
+        let _ = suite;
+        0
+    }
+}
+
+/// Deduplicate and order `supported` ciphersuites from highest to lowest creator preference.
+pub fn preferred_ciphersuites(supported: &[Ciphersuite]) -> Vec<Ciphersuite> {
+    let mut ordered = Vec::with_capacity(supported.len());
+    for &suite in supported {
+        if !ordered.contains(&suite) {
+            ordered.push(suite);
+        }
+    }
+    ordered.sort_by_key(|suite| {
+        std::cmp::Reverse((ciphersuite_preference_rank(*suite), u16::from(*suite)))
+    });
+    ordered
+}
+
+/// Filter `supported` ciphersuite IDs to valid configured suites for this build and order from
+/// highest to lowest creator preference, falling back to `[DEFAULT_CIPHERSUITE]` when empty.
+pub fn preferred_ciphersuite_ids(supported: &[u16]) -> Vec<u16> {
+    let crypto = new_crypto();
+    let suites: Vec<Ciphersuite> = supported
+        .iter()
+        .filter_map(|&id| {
+            Ciphersuite::try_from(id).ok().filter(|suite| {
+                validate_configured_ciphersuite_with_crypto(&crypto, *suite).is_ok()
+            })
+        })
+        .collect();
+    if suites.is_empty() {
+        vec![u16::from(DEFAULT_CIPHERSUITE)]
+    } else {
+        preferred_ciphersuites(&suites)
+            .into_iter()
+            .map(u16::from)
+            .collect()
+    }
+}
+
 impl<S: StorageProvider> Engine<S> {
     /// Change the explicit replay-probe ceiling for a running exhaustion
     /// campaign. Production builds do not expose this method.
@@ -2631,6 +2687,33 @@ impl<S: StorageProvider> Engine<S> {
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
         let ciphersuite = self.ciphersuite;
+        self.create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
+            req,
+            ciphersuite,
+            optional_app_components,
+            siblings,
+            chosen_group_id,
+            welcome_check,
+            context,
+        )
+    }
+
+    /// Variant of [`Self::create_group_with_optional_group_id_and_siblings_and_audit_context`]
+    /// creating the founding group under an explicit supported `ciphersuite`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "parallel explicit-ciphersuite founding group creation API matching the primary sibling variant"
+    )]
+    pub fn create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
+        &mut self,
+        req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen_group_id: Option<GroupId>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        context: Option<AuditEventContext>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
         let chosen = chosen_group_id.map(|group_id| crate::group_lifecycle::ChosenGroup {
             group_id,
             roster_update: None,
@@ -7642,5 +7725,35 @@ mod tests {
         // A subsequent empty drain does not replace or grow the bounded buffer.
         assert!(engine.drain_events().is_empty());
         assert_eq!(engine.events_buf.capacity(), bounded_cap);
+    }
+
+    #[test]
+    fn preferred_ciphersuite_ids_respects_preference_order_and_feature_gate() {
+        let pq_128 = u16::from(Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44);
+        let pq_192 = u16::from(Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65);
+        let pq_256 = u16::from(Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87);
+        let classical = u16::from(DEFAULT_CIPHERSUITE);
+        let unsupported_classical = u16::from(Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256);
+
+        let ordered = preferred_ciphersuite_ids(&[
+            classical,
+            pq_128,
+            unsupported_classical,
+            pq_256,
+            pq_192,
+            pq_128,
+            classical,
+        ]);
+
+        #[cfg(feature = "pq-ciphersuites-experimental")]
+        assert_eq!(ordered, vec![pq_256, pq_192, pq_128, classical]);
+
+        #[cfg(not(feature = "pq-ciphersuites-experimental"))]
+        assert_eq!(ordered, vec![classical]);
+
+        assert_eq!(
+            preferred_ciphersuite_ids(&[unsupported_classical]),
+            vec![classical]
+        );
     }
 }
