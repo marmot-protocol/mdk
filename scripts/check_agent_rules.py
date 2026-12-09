@@ -24,6 +24,10 @@ known limits:
   that panics before that call (`assert!`, `unreachable!`) is not seen.
 - Manifest rules read each Cargo.toml on its own: features enabled only
   through another crate's feature unification are not followed.
+- Markdown is read line by line: only inline links (`[text](target)`) are
+  checked, not reference-style links, HTML links or a link split across
+  lines; the index.md catalogue includes a section README it links and the
+  section's own pages that README links, no deeper.
 """
 
 from __future__ import annotations

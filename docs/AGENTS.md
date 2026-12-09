@@ -29,6 +29,8 @@ implementation checklist.
   works and why it is shaped that way; when a planned change lands, update the docs that describe the result. The
   older `*-plan.md` pages predate this rule; do not start new ones.
 - Update `updated:` dates in front matter when changing a dated architecture page.
+- Cite a doc page or one of its headings, never a line number (`page.md:120`), from docs and code comments alike:
+  pages are rewritten, and a line citation goes stale without anything noticing.
 - Keep spec-like language in `marmot-architecture/cgka-engine-spec.md`,
   `marmot-architecture/cgka-engine-canonicalization-contract.md`, and `marmot-architecture/distributed-convergence.md`.
 - Keep overview docs short. Move long rationale into `further-context/`.
@@ -56,7 +58,8 @@ Do not label lower-level APIs deprecated without actual source deprecation evide
 
 ## Verification
 
-After doc changes, run:
+After doc changes, run `just agent-rules-gate` (relative links and anchors, the `index.md` catalogue, plan pages,
+placeholders, line citations) and:
 
 ```sh
 rg -n \
