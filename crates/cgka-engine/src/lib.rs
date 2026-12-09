@@ -80,6 +80,7 @@ pub mod pending_commit_guard;
 pub mod private_key_packages;
 pub mod provider;
 pub mod publish;
+pub mod push_v2;
 mod queued_intent_refusal;
 pub mod ratchet_tree_blob;
 pub mod ratchet_tree_custody;
@@ -113,6 +114,11 @@ pub use key_package::{
     KeyPackageMetadata, KeyPackageRetirementReport, key_package_member_id, key_package_metadata,
 };
 pub use publish::RollbackPass;
+pub use push_v2::{
+    PushRecordV2VerificationInput, SignedPushRecordV2, VerifiedPushRecordV2,
+    leaf_advertises_push_v2, leaf_instance_id_of_leaf, sign_push_record_v2, verify_push_record_v2,
+    verify_push_record_v2_in_tree,
+};
 pub use ratchet_tree_blob::{
     RatchetTreeBlobError, RatchetTreeBlobKey, decrypt_and_verify_ratchet_tree_blob,
     encrypt_ratchet_tree_blob, padded_len,

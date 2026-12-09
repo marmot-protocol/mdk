@@ -627,6 +627,10 @@ impl<S: StorageProvider> Engine<S> {
             &request.required_features,
             self.new_protocol_profile,
         )?;
+        crate::app_components::reject_never_required_extensions(
+            required.extensions.iter().copied(),
+            "group creation request",
+        )?;
         for component in &request.app_components {
             required.app_components.insert(component.component_id);
         }
@@ -793,6 +797,9 @@ impl<S: StorageProvider> Engine<S> {
         );
         let advertised = crate::capabilities::advertised_capabilities_from_caps(&caps);
         let advertised_ciphersuites = crate::capabilities::advertised_ciphersuites_from_caps(&caps);
+        if crate::app_components::leaf_has_leaf_instance(decoded.leaf_node()) {
+            return Ok(false);
+        }
         let own_tag = self.own_device_tag(&self.storage)?;
         if let Some(own_tag) = &own_tag
             && !own_tag.reads_as_own(decoded.leaf_node())
@@ -908,11 +915,12 @@ impl<S: StorageProvider> Engine<S> {
         let supported = supported_override
             .as_ref()
             .unwrap_or(&self.supported_app_components);
-        let leaf_extensions = self.identity.leaf_extensions_for_with_reinit_proof(
+        let leaf_extensions = self.identity.leaf_extensions_for_with_options(
             ciphersuite,
             supported,
             device_tag,
             reinit_leaf_proof,
+            None,
         )?;
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
         let signer = self.signer_for_ciphersuite(ciphersuite)?;

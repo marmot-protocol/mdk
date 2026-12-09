@@ -6888,6 +6888,816 @@ mod pq {
                 .is_none()
         );
     }
+
+    #[test]
+    fn pq_0x0020_push_v2_leaf_instance_and_mldsa44_sign_verify() {
+        use cgka_engine::{PushRecordV2VerificationInput, leaf_instance_id_of_leaf};
+        use cgka_traits::app_components::{
+            AppComponentData, LEAF_INSTANCE_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
+            NostrRoutingV1, encode_nostr_routing_v1,
+        };
+        use cgka_traits::capabilities::{
+            Capability, CapabilityRequirement, Feature, RequirementLevel,
+        };
+        use cgka_traits::push_notifications::{
+            PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_FEATURE, PUSH_PLATFORM_APNS_BYTE,
+            PushSignedRecordV2Payload,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = cgka_engine::feature_registry::FeatureRegistry::new();
+        reg.register(
+            Feature("marmot.feature.self_remove"),
+            CapabilityRequirement {
+                requires: Capability::Proposal(10),
+                level: RequirementLevel::Required,
+                description: "MIP-03 SelfRemove",
+            },
+        );
+        reg.register(
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+            CapabilityRequirement {
+                requires: cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "marmot-push-v2",
+            },
+        );
+
+        let open_pq_push_client = |path: &Path, seed: &[u8]| {
+            let storage = SqliteAccountStorage::open_encrypted(path, &db_key()).unwrap();
+            let (proof_signer, _) = RecordingProofSigner::new(seed);
+            let mut comps: Vec<u16> = default_group_components().into_iter().collect();
+            comps.push(NOSTR_ROUTING_COMPONENT_ID);
+            comps.push(LEAF_INSTANCE_COMPONENT_ID);
+            let engine = EngineBuilder::new(storage.clone())
+                .identity(valid_identity(seed))
+                .account_identity_proof_signer(proof_signer)
+                .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+                .feature_registry(reg.clone())
+                .supported_app_components(comps)
+                .peeler(Box::new(MockPeeler))
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+                .build()
+                .unwrap();
+            (engine, storage)
+        };
+
+        let (mut alice, _alice_storage) =
+            open_pq_push_client(&dir.path().join("alice.sqlite"), b"pq-push-alice");
+        let (mut bob, bob_storage) =
+            open_pq_push_client(&dir.path().join("bob.sqlite"), b"pq-push-bob");
+
+        let bob_pq_kp = bob.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
+        let bob_parsed = parse_mls_key_package(&bob_pq_kp);
+        assert_eq!(leaf_instance_id_of_leaf(bob_parsed.leaf_node()), None);
+        assert!(cgka_engine::leaf_advertises_push_v2(bob_parsed.leaf_node()));
+
+        let (gid, created) = alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "pq push v2".into(),
+                    description: String::new(),
+                    members: vec![bob_pq_kp],
+                    required_features: vec![],
+                    app_components: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(
+                            &NostrRoutingV1::new(
+                                [0x91_u8; 32],
+                                vec!["wss://pq-relay.example".to_owned()],
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap(),
+                    }],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .unwrap();
+        let welcomes = match created {
+            SendResult::FoundingGroupCreated { welcomes } => welcomes,
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        let alice_inst = alice
+            .own_leaf_instance_id(&gid)
+            .unwrap()
+            .expect("PQ founding leaf carries 0x8013");
+        let sealed = seal_and_bind(&mut alice, &welcomes);
+        join_raw(&mut bob, sealed[0].clone()).unwrap();
+        assert_eq!(bob.own_leaf_instance_id(&gid).unwrap(), None);
+
+        let SendResult::GroupEvolution { msg, pending, .. } = bob
+            .send(SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected SelfUpdate");
+        };
+        bob.confirm_published(pending).unwrap();
+        deliver_and_settle_commit(&mut alice, &gid, msg);
+
+        let bob_inst = bob
+            .own_leaf_instance_id(&gid)
+            .unwrap()
+            .expect("PQ joiner installs 0x8013 after SelfUpdate");
+        assert_ne!(bob_inst, alice_inst);
+        assert!(alice.group_all_leaves_advertise_push_v2(&gid).unwrap());
+
+        let server_pk = [0x31_u8; 32];
+        let fp = [0x41_u8; 12];
+        let enc_token = [0x51_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
+        let signed = bob
+            .sign_push_record_v2(
+                &gid,
+                PUSH_PLATFORM_APNS_BYTE,
+                server_pk,
+                fp,
+                1_700_000_010_000,
+                PushSignedRecordV2Payload::Token {
+                    relay_hint: Some("wss://pq-relay.example"),
+                    encrypted_token: &enc_token,
+                },
+            )
+            .unwrap();
+        // ML-DSA-44 signature length per FIPS 204 / draft-ietf-mls-pq-ciphersuites is 2420 bytes.
+        assert_eq!(signed.owner_sig.len(), 2420);
+
+        let bob_member_id: [u8; 32] = bob.self_id().as_slice().try_into().unwrap();
+        let bob_leaf = load_mls_group(&bob_storage, &gid).own_leaf_index().u32();
+        let verified = alice
+            .verify_push_record_v2(
+                &gid,
+                &PushRecordV2VerificationInput {
+                    member_id: bob_member_id,
+                    leaf_index: bob_leaf,
+                    leaf_instance_id: bob_inst,
+                    platform: PUSH_PLATFORM_APNS_BYTE,
+                    server_pubkey: server_pk,
+                    token_fingerprint: fp,
+                    owner_ts: 1_700_000_010_000,
+                    payload: PushSignedRecordV2Payload::Token {
+                        relay_hint: Some("wss://pq-relay.example"),
+                        encrypted_token: &enc_token,
+                    },
+                },
+                &signed.owner_sig,
+            )
+            .unwrap()
+            .expect("ML-DSA-44 PushSignedRecordV2 verifies in canonical ratchet tree");
+        assert_eq!(verified.record_digest_v2, signed.record_digest_v2);
+
+        // Tampered ML-DSA-44 signature & wrong instance id reject.
+        let mut tampered_sig = signed.owner_sig.clone();
+        tampered_sig[10] ^= 0x01;
+        assert!(
+            alice
+                .verify_push_record_v2(
+                    &gid,
+                    &PushRecordV2VerificationInput {
+                        member_id: bob_member_id,
+                        leaf_index: bob_leaf,
+                        leaf_instance_id: bob_inst,
+                        platform: PUSH_PLATFORM_APNS_BYTE,
+                        server_pubkey: server_pk,
+                        token_fingerprint: fp,
+                        owner_ts: 1_700_000_010_000,
+                        payload: PushSignedRecordV2Payload::Token {
+                            relay_hint: Some("wss://pq-relay.example"),
+                            encrypted_token: &enc_token,
+                        },
+                    },
+                    &tampered_sig,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            alice
+                .verify_push_record_v2(
+                    &gid,
+                    &PushRecordV2VerificationInput {
+                        member_id: bob_member_id,
+                        leaf_index: bob_leaf,
+                        leaf_instance_id: alice_inst,
+                        platform: PUSH_PLATFORM_APNS_BYTE,
+                        server_pubkey: server_pk,
+                        token_fingerprint: fp,
+                        owner_ts: 1_700_000_010_000,
+                        payload: PushSignedRecordV2Payload::Token {
+                            relay_hint: Some("wss://pq-relay.example"),
+                            encrypted_token: &enc_token,
+                        },
+                    },
+                    &signed.owner_sig,
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pq_0x0020_reinit_produces_fresh_leaf_instances_and_isolates_old_group_records() {
+        use cgka_engine::reinit::{
+            KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST, ReInitKeyPackageOfferV1,
+        };
+        use cgka_engine::{PushRecordV2VerificationInput, leaf_instance_id_of_leaf};
+        use cgka_traits::app_components::{
+            AppComponentData, GROUP_REINIT_COMPONENT_ID, LEAF_INSTANCE_COMPONENT_ID,
+            NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1,
+        };
+        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+        use cgka_traits::push_notifications::{
+            PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_CAPABILITY,
+            PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE, PUSH_NOTIFICATIONS_V2_FEATURE,
+            PUSH_PLATFORM_APNS_BYTE, PushSignedRecordV2Payload,
+        };
+
+        let now_secs = SystemWallClock.now().0;
+        let clock = FixedWallClock::at(now_secs);
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut reg = cgka_engine::feature_registry::FeatureRegistry::new();
+        reg.register(
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+            CapabilityRequirement {
+                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "marmot-push-v2",
+            },
+        );
+        let open_push_reinit_client = |path: &Path, seed: &[u8]| {
+            let storage = SqliteAccountStorage::open_encrypted(path, &db_key()).unwrap();
+            let (proof_signer, _) = RecordingProofSigner::new(seed);
+            let mut comps: std::collections::BTreeSet<u16> = default_group_components();
+            comps.insert(NOSTR_ROUTING_COMPONENT_ID);
+            comps.insert(GROUP_REINIT_COMPONENT_ID);
+            comps.insert(LEAF_INSTANCE_COMPONENT_ID);
+            EngineBuilder::new(storage.clone())
+                .identity(valid_identity(seed))
+                .account_identity_proof_signer(proof_signer)
+                .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+                .feature_registry(reg.clone())
+                .supported_app_components(comps.into_iter().collect::<Vec<_>>())
+                .maintenance_sources(
+                    Arc::new(clock.clone()),
+                    Arc::new(cgka_traits::maintenance::OsEntropy),
+                )
+                .peeler(Box::new(MockPeeler))
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+                .build()
+                .unwrap()
+        };
+
+        let mut alice =
+            open_push_reinit_client(&dir.path().join("alice.sqlite3"), b"pq-reinit-push-alice");
+        let mut bob =
+            open_push_reinit_client(&dir.path().join("bob.sqlite3"), b"pq-reinit-push-bob");
+
+        let bob_kp = bob.fresh_key_package().unwrap();
+        let routing_data = encode_nostr_routing_v1(
+            &NostrRoutingV1::new([0x24; 32], vec!["wss://relay.old.example".to_owned()]).unwrap(),
+        )
+        .unwrap();
+        let (old_gid, created) = alice
+            .create_group(CreateGroupRequest {
+                name: "ReInit Push v2".into(),
+                description: String::new(),
+                members: vec![bob_kp],
+                required_features: vec![],
+                app_components: vec![AppComponentData {
+                    component_id: NOSTR_ROUTING_COMPONENT_ID,
+                    data: routing_data,
+                }],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated");
+        };
+        let wires = seal_and_bind(&mut alice, &welcomes);
+        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+
+        // Bob installs 0x8013 in G_old and signs an Ed25519 PushSignedRecordV2 on G_old.
+        let SendResult::GroupEvolution {
+            msg: bob_up,
+            pending: bob_pending,
+            ..
+        } = bob
+            .send(SendIntent::SelfUpdate {
+                group_id: old_gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected SelfUpdate");
+        };
+        bob.confirm_published(bob_pending).unwrap();
+        deliver_and_settle_commit(&mut alice, &old_gid, bob_up);
+
+        let alice_old_inst = alice.own_leaf_instance_id(&old_gid).unwrap().unwrap();
+        let bob_old_inst = bob.own_leaf_instance_id(&old_gid).unwrap().unwrap();
+        let server_pk = [0x33_u8; 32];
+        let fp = [0x44_u8; 12];
+        let enc_token = [0x55_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
+        let bob_old_sig = bob
+            .sign_push_record_v2(
+                &old_gid,
+                PUSH_PLATFORM_APNS_BYTE,
+                server_pk,
+                fp,
+                1_700_000_005_000,
+                PushSignedRecordV2Payload::Token {
+                    relay_hint: Some("wss://relay.old.example"),
+                    encrypted_token: &enc_token,
+                },
+            )
+            .unwrap();
+        assert_eq!(bob_old_sig.owner_sig.len(), 64);
+
+        // Exchange kind 462/463 manually so we can inspect the kind 463 offer's KeyPackage leaf.
+        let SendResult::ApplicationMessage { msg: req_msg, .. } = alice
+            .send_reinit_key_package_request(&old_gid, PQ_SUITE, None)
+            .unwrap()
+        else {
+            panic!("expected kind 462 request");
+        };
+        assert_eq!(bob.ingest(req_msg).unwrap(), IngestOutcome::Processed);
+        let (req_sender, req_leaf, req_app) = extract_latest_reinit_request(&mut bob, &old_gid);
+        assert_eq!(req_app.kind, KIND_REINIT_KEY_PACKAGE_REQUEST);
+        let Some(SendResult::ApplicationMessage { msg: offer_msg, .. }) = bob
+            .respond_to_reinit_request(&old_gid, req_leaf, &req_sender, &req_app)
+            .unwrap()
+        else {
+            panic!("expected kind 463 offer");
+        };
+        assert_eq!(alice.ingest(offer_msg).unwrap(), IngestOutcome::Processed);
+        let offer_events = alice
+            .drain_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                GroupEvent::MessageReceived { payload, .. } => {
+                    let app = MarmotAppEvent::decode(&payload).ok()?;
+                    (app.kind == KIND_REINIT_KEY_PACKAGE_OFFER).then_some(app)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(offer_events.len(), 1);
+        let offer = ReInitKeyPackageOfferV1::decode_base64(&offer_events[0].content).unwrap();
+        let offer_kp_wire = KeyPackage::new(offer.key_package.clone())
+            .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
+        let offer_mls_kp = parse_mls_key_package(&offer_kp_wire);
+        let offer_leaf_comps = decode_components_list(
+            offer_mls_kp
+                .leaf_node()
+                .extensions()
+                .app_data_dictionary()
+                .expect("kind 463 offer leaf carries app_data_dictionary")
+                .dictionary()
+                .get(&APP_COMPONENTS_COMPONENT_ID)
+                .expect("kind 463 offer leaf advertises 0x0001"),
+        )
+        .unwrap();
+        assert!(offer_leaf_comps.contains(&LEAF_INSTANCE_COMPONENT_ID));
+        assert!(
+            offer_mls_kp
+                .leaf_node()
+                .capabilities()
+                .extensions()
+                .contains(&openmls::extensions::ExtensionType::Unknown(
+                    PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE
+                ))
+        );
+        assert!(cgka_engine::leaf_advertises_push_v2(
+            offer_mls_kp.leaf_node()
+        ));
+        assert_eq!(
+            leaf_instance_id_of_leaf(offer_mls_kp.leaf_node()),
+            None,
+            "kind 463 ReInit KeyPackage offer MUST omit 0x8013 data"
+        );
+
+        // Phase 1 ReInit Commit (`0x0001 -> 0x0020`).
+        let SendResult::GroupEvolution {
+            msg: phase1_commit_msg,
+            pending: phase1_pending,
+            ..
+        } = alice
+            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+            .unwrap()
+        else {
+            panic!("expected ReInit commit");
+        };
+        alice.confirm_published(phase1_pending).unwrap();
+        let pass = alice
+            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+            .unwrap();
+        assert_eq!(pass.convergence_status, ConvergenceStatus::Settled);
+
+        // Phase 2: Alice founds Epoch-1 G_new (0x0020) with fresh non-zero 0x8013 != alice_old_inst.
+        let phase2 = alice.complete_reinit_phase2(&old_gid).unwrap();
+        let new_gid = phase2.new_group_id.clone();
+        let alice_new_inst = alice
+            .own_leaf_instance_id(&new_gid)
+            .unwrap()
+            .expect("primary_creator founding G_new installs fresh 0x8013 at Epoch 1");
+        assert_ne!(alice_new_inst, alice_old_inst);
+
+        deliver_and_settle_commit(&mut bob, &old_gid, phase1_commit_msg);
+        let (bob_wire, bob_peeled) =
+            seal_reinit_welcome_bundle(&mut alice, &phase2.welcomes[0], Timestamp(now_secs));
+        assert_eq!(
+            deliver_reinit_welcome(
+                &mut bob,
+                bob_wire,
+                bob_peeled,
+                phase2.external_ratchet_tree.as_deref(),
+            ),
+            IngestOutcome::Processed
+        );
+        // Joining surviving member receives its G_new leaf from the 463 KeyPackage without 0x8013 yet.
+        assert_eq!(bob.own_leaf_instance_id(&new_gid).unwrap(), None);
+
+        let SendResult::GroupEvolution {
+            msg: bob_new_up,
+            pending: bob_new_pending,
+            ..
+        } = bob
+            .send(SendIntent::SelfUpdate {
+                group_id: new_gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected SelfUpdate on G_new");
+        };
+        bob.confirm_published(bob_new_pending).unwrap();
+        deliver_and_settle_commit(&mut alice, &new_gid, bob_new_up);
+
+        let bob_new_inst = bob
+            .own_leaf_instance_id(&new_gid)
+            .unwrap()
+            .expect("Bob installs fresh 0x8013 on G_new after SelfUpdate");
+        assert_ne!(bob_new_inst, bob_old_inst);
+        assert_ne!(bob_new_inst, alice_new_inst);
+        assert!(alice.group_all_leaves_advertise_push_v2(&new_gid).unwrap());
+
+        // G_old PushSignedRecordV2 fails verification on G_new (both under old and new instance ids).
+        let bob_member_id: [u8; 32] = bob.self_id().as_slice().try_into().unwrap();
+        assert!(
+            alice
+                .verify_push_record_v2(
+                    &new_gid,
+                    &PushRecordV2VerificationInput {
+                        member_id: bob_member_id,
+                        leaf_index: bob_old_sig.leaf_index,
+                        leaf_instance_id: bob_old_inst,
+                        platform: PUSH_PLATFORM_APNS_BYTE,
+                        server_pubkey: server_pk,
+                        token_fingerprint: fp,
+                        owner_ts: 1_700_000_005_000,
+                        payload: PushSignedRecordV2Payload::Token {
+                            relay_hint: Some("wss://relay.old.example"),
+                            encrypted_token: &enc_token,
+                        },
+                    },
+                    &bob_old_sig.owner_sig,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // Fresh ML-DSA-44 PushSignedRecordV2 signed on G_new verifies cleanly on Alice.
+        let bob_new_sig = bob
+            .sign_push_record_v2(
+                &new_gid,
+                PUSH_PLATFORM_APNS_BYTE,
+                server_pk,
+                fp,
+                1_700_000_006_000,
+                PushSignedRecordV2Payload::Removal,
+            )
+            .unwrap();
+        assert_eq!(bob_new_sig.owner_sig.len(), 2420);
+        let verified_new = alice
+            .verify_push_record_v2(
+                &new_gid,
+                &PushRecordV2VerificationInput {
+                    member_id: bob_member_id,
+                    leaf_index: bob_new_sig.leaf_index,
+                    leaf_instance_id: bob_new_inst,
+                    platform: PUSH_PLATFORM_APNS_BYTE,
+                    server_pubkey: server_pk,
+                    token_fingerprint: fp,
+                    owner_ts: 1_700_000_006_000,
+                    payload: PushSignedRecordV2Payload::Removal,
+                },
+                &bob_new_sig.owner_sig,
+            )
+            .unwrap()
+            .expect("ML-DSA-44 record on G_new verifies");
+        assert_eq!(verified_new.record_digest_v2, bob_new_sig.record_digest_v2);
+    }
+
+    #[test]
+    fn pq_0x0020_reinit_rejects_required_0xf2e3_in_new_group_context() {
+        use cgka_traits::MaintenanceStorage as _;
+        use cgka_traits::app_components::{
+            APP_COMPONENTS_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID, GroupReInitOriginV1,
+            LEAF_INSTANCE_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
+            encode_components_list, encode_group_reinit_origin_v1, encode_nostr_routing_v1,
+        };
+        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+        use cgka_traits::ingest::ProposalRejectionCategory;
+        use cgka_traits::push_notifications::{
+            PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE,
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+        };
+        use cgka_traits::transport::{
+            Timestamp, TransportEnvelope, TransportMessage, TransportSource,
+        };
+        use openmls::extensions::{
+            AppDataDictionaryExtension, Extension, ExtensionType, Extensions,
+            RequiredCapabilitiesExtension,
+        };
+        use openmls::messages::proposals::{Proposal, ReInitProposal};
+        use openmls_basic_credential::SignatureKeyPair;
+        use openmls_traits::OpenMlsProvider as _;
+
+        let clock = FixedWallClock::at(SystemWallClock.now().0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = cgka_engine::feature_registry::FeatureRegistry::new();
+        reg.register(
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+            CapabilityRequirement {
+                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "marmot-push-v2",
+            },
+        );
+        let open_client = |path: &Path, seed: &[u8]| {
+            let storage = SqliteAccountStorage::open_encrypted(path, &db_key()).unwrap();
+            let (proof_signer, _) = RecordingProofSigner::new(seed);
+            let mut comps: std::collections::BTreeSet<u16> = default_group_components();
+            comps.insert(NOSTR_ROUTING_COMPONENT_ID);
+            comps.insert(GROUP_REINIT_COMPONENT_ID);
+            comps.insert(LEAF_INSTANCE_COMPONENT_ID);
+            let engine = EngineBuilder::new(storage.clone())
+                .identity(valid_identity(seed))
+                .account_identity_proof_signer(proof_signer)
+                .peeler(Box::new(MockPeeler))
+                .feature_registry(reg.clone())
+                .ciphersuite(DEFAULT_CIPHERSUITE)
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+                .supported_app_components(comps)
+                .maintenance_sources(
+                    Arc::new(clock.clone()),
+                    Arc::new(cgka_traits::maintenance::OsEntropy),
+                )
+                .build()
+                .unwrap();
+            (engine, storage)
+        };
+
+        let run_case = |suffix: &str, require_f2e3: bool| {
+            use cgka_traits::storage::AccountDeviceSignerStorage as _;
+
+            let (mut alice, alice_storage) =
+                open_client(&dir.path().join(format!("alice-{suffix}.db")), b"f2e3-re-a");
+            let (mut bob, bob_storage) =
+                open_client(&dir.path().join(format!("bob-{suffix}.db")), b"f2e3-re-b");
+            let _ = alice.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
+            let alice_pq_pk = alice_storage
+                .account_device_signer(&alice.self_id())
+                .unwrap()
+                .unwrap()
+                .signature_public_key(PQ_SUITE.signature_algorithm() as u16)
+                .unwrap()
+                .to_vec();
+            let bob_kp = bob.fresh_key_package().unwrap();
+
+            let initial_routing = encode_nostr_routing_v1(
+                &NostrRoutingV1::new([0x44; 32], vec!["wss://relay.example".into()]).unwrap(),
+            )
+            .unwrap();
+            let (gid, created) = alice
+                .create_group(CreateGroupRequest {
+                    name: "reinit f2e3 test".into(),
+                    description: String::new(),
+                    members: vec![bob_kp],
+                    required_features: vec![],
+                    app_components: vec![cgka_traits::app_components::AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: initial_routing,
+                    }],
+                    initial_admins: vec![],
+                })
+                .unwrap();
+            let welcomes = match created {
+                SendResult::FoundingGroupCreated { welcomes } => welcomes,
+                other => panic!("expected FoundingGroupCreated, got {other:?}"),
+            };
+            let sealed = seal_and_bind(&mut alice, &welcomes);
+            join_raw(&mut bob, sealed[0].clone()).unwrap();
+            assert!(alice.group_all_leaves_advertise_push_v2(&gid).unwrap());
+            assert!(bob.group_all_leaves_advertise_push_v2(&gid).unwrap());
+
+            let crypto = new_crypto();
+            let mut raw_alice = load_mls_group(&alice_storage, &gid);
+            let prov = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+                &crypto,
+                alice_storage.mls_storage(),
+            );
+            let alice_sig_pk = raw_alice
+                .own_leaf_node()
+                .unwrap()
+                .signature_key()
+                .as_slice()
+                .to_vec();
+            let signer = SignatureKeyPair::read(
+                alice_storage.mls_storage(),
+                &alice_sig_pk,
+                DEFAULT_CIPHERSUITE.signature_algorithm(),
+            )
+            .unwrap();
+            let signer_ref = signer.signer(&crypto);
+
+            let old_rc = raw_alice
+                .extensions()
+                .required_capabilities()
+                .unwrap()
+                .clone();
+            let mut req_exts: Vec<ExtensionType> = old_rc.extension_types().to_vec();
+            if require_f2e3 {
+                req_exts.push(ExtensionType::Unknown(PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE));
+            }
+            let mut dict = raw_alice
+                .extensions()
+                .app_data_dictionary()
+                .unwrap()
+                .dictionary()
+                .clone();
+            let mut req_ids: std::collections::BTreeSet<u16> =
+                cgka_traits::app_components::decode_components_list(
+                    dict.get(&APP_COMPONENTS_COMPONENT_ID).unwrap(),
+                )
+                .unwrap()
+                .into_iter()
+                .collect();
+            req_ids.insert(GROUP_REINIT_COMPONENT_ID);
+            dict.insert(
+                APP_COMPONENTS_COMPONENT_ID,
+                encode_components_list(&req_ids),
+            );
+            dict.insert(
+                NOSTR_ROUTING_COMPONENT_ID,
+                encode_nostr_routing_v1(
+                    &NostrRoutingV1::new([0x55; 32], vec!["wss://relay.example".into()]).unwrap(),
+                )
+                .unwrap(),
+            );
+            dict.insert(
+                GROUP_REINIT_COMPONENT_ID,
+                encode_group_reinit_origin_v1(&GroupReInitOriginV1 {
+                    old_group_id: gid.as_slice().to_vec(),
+                    old_group_epoch: raw_alice.epoch().as_u64() + 1,
+                    primary_creator_signature_key: alice_pq_pk,
+                })
+                .unwrap(),
+            );
+            let reinit_prop = ReInitProposal::new(
+                openmls::group::GroupId::from_slice(&[0x77; 16]),
+                openmls::prelude::ProtocolVersion::Mls10,
+                PQ_SUITE,
+                Extensions::from_vec(vec![
+                    Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+                        &req_exts,
+                        old_rc.proposal_types(),
+                        old_rc.credential_types(),
+                    )),
+                    Extension::AppDataDictionary(AppDataDictionaryExtension::new(dict)),
+                ])
+                .unwrap(),
+            );
+            let route = alice
+                .group_context(&gid)
+                .unwrap()
+                .transport_group_id()
+                .unwrap()
+                .to_vec();
+
+            if require_f2e3 {
+                // 1. Standalone peer ReInit proposal requiring 0xf2e3 is rejected even when all leaves
+                // support 0x0020 and 0xf2e3.
+                let (prop_msg, _) = raw_alice
+                    .propose_reinit(&prov, reinit_prop.clone(), &signer_ref)
+                    .unwrap();
+                let prop_bytes = prop_msg.tls_serialize_detached().unwrap();
+                let prop_outcome = bob
+                    .ingest(TransportMessage {
+                        id: sha256_id(&prop_bytes),
+                        payload: prop_bytes,
+                        timestamp: Timestamp(clock.now().0),
+                        causal_deps: Vec::new(),
+                        source: TransportSource("bad-reinit-prop-f2e3".into()),
+                        envelope: TransportEnvelope::GroupMessage {
+                            transport_group_id: route.clone(),
+                        },
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(
+                        prop_outcome,
+                        IngestOutcome::Rejected {
+                            category: ProposalRejectionCategory::InvalidEncoding
+                                | ProposalRejectionCategory::AuthorizationFailed,
+                            ..
+                        }
+                    ),
+                    "standalone ReInit proposal requiring 0xf2e3 must be rejected, got {prop_outcome:?}"
+                );
+                raw_alice.clear_pending_proposals(prov.storage()).unwrap();
+            }
+
+            // 2. Peer Commit with inline ReInit proposal (control without 0xf2e3 settles;
+            // adding only 0xf2e3 causes rejection).
+            let commit_bundle = raw_alice
+                .commit_builder()
+                .consume_proposal_store(false)
+                .force_self_update(false)
+                .add_proposal(Proposal::re_init(reinit_prop))
+                .load_psks(prov.storage())
+                .unwrap()
+                .build(prov.crypto(), &signer_ref, |_| true)
+                .unwrap()
+                .stage_commit(&prov)
+                .unwrap();
+            let (commit_msg, _, _) = commit_bundle.into_messages();
+            let commit_bytes = commit_msg.tls_serialize_detached().unwrap();
+            let commit_outcome = bob
+                .ingest(TransportMessage {
+                    id: sha256_id(&commit_bytes),
+                    payload: commit_bytes,
+                    timestamp: Timestamp(clock.now().0),
+                    causal_deps: Vec::new(),
+                    source: TransportSource("reinit-commit-f2e3".into()),
+                    envelope: TransportEnvelope::GroupMessage {
+                        transport_group_id: route,
+                    },
+                })
+                .unwrap();
+            if !require_f2e3 {
+                assert!(matches!(commit_outcome, IngestOutcome::Buffered { .. }));
+                let conv = bob
+                    .converge_stored_openmls_messages_at(&gid, u64::MAX)
+                    .unwrap();
+                assert_eq!(
+                    conv.convergence_status,
+                    ConvergenceStatus::Settled,
+                    "control ReInit Commit without 0xf2e3 must settle: {conv:?}"
+                );
+                assert_eq!(
+                    conv.accepted_commits.len(),
+                    1,
+                    "control ReInit Commit without 0xf2e3 must accept cleanly: {conv:?}"
+                );
+                let tomb = bob
+                    .reinit_tombstone(&gid)
+                    .unwrap()
+                    .expect("control ReInit Commit must record a ReInitTombstone");
+                assert_eq!(tomb.new_ciphersuite, u16::from(PQ_SUITE));
+            } else {
+                if matches!(commit_outcome, IngestOutcome::Buffered { .. }) {
+                    let conv = bob
+                        .converge_stored_openmls_messages_at(&gid, u64::MAX)
+                        .unwrap();
+                    assert!(
+                        conv.accepted_commits.is_empty(),
+                        "ReInit Commit requiring 0xf2e3 must not be accepted: {conv:?}"
+                    );
+                    assert_eq!(
+                        conv.selected_tip, None,
+                        "no branch should be selected for invalid ReInit Commit: {conv:?}"
+                    );
+                }
+                assert!(!alice.reinitializing_in_progress(&gid).unwrap());
+                assert!(!bob.reinitializing_in_progress(&gid).unwrap());
+                assert!(bob.reinit_tombstone(&gid).unwrap().is_none());
+                assert!(
+                    bob_storage
+                        .group_maintenance(&gid)
+                        .unwrap()
+                        .is_none_or(|state| state.reinit_candidates.is_empty()),
+                    "invalid 0xf2e3 ReInit must not persist any ReInit candidate"
+                );
+                assert_eq!(bob.epoch(&gid).unwrap(), EpochId(1));
+            }
+        };
+
+        // Control proves an otherwise identical ReInit settles cleanly before adding 0xf2e3.
+        run_case("ctrl", false);
+        run_case("bad", true);
+    }
 }
 
 #[path = "reinit.rs"]

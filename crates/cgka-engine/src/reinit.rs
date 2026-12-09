@@ -549,6 +549,10 @@ pub(crate) fn validate_reinit_proposal_against_parent(
         validate_current_profile_group_context(new_exts, "reinit proposal")?;
     }
     let new_required = optional_required_app_components_of_extensions(new_exts, "reinit proposal")?;
+    crate::app_components::reject_never_required_group_context_capabilities(
+        new_exts,
+        "reinit proposal",
+    )?;
     let old_required = required_app_components_of_group(parent)?;
     if new_required.contains(DEVICE_ROSTER_COMPONENT_ID) {
         return Err(EngineError::ReInitAuthorizationFailed(
@@ -2633,11 +2637,16 @@ impl<S: StorageProvider> Engine<S> {
             .transpose()?;
         let mut creator_supported = self.supported_app_components.clone();
         creator_supported.insert(GROUP_REINIT_COMPONENT_ID);
-        let creator_leaf_exts = self.identity.leaf_extensions_for_with_reinit_proof(
+        let creator_leaf_instance = creator_supported
+            .contains(cgka_traits::app_components::LEAF_INSTANCE_COMPONENT_ID)
+            .then(|| crate::push_v2::generate_leaf_instance_id(&self.crypto))
+            .transpose()?;
+        let creator_leaf_exts = self.identity.leaf_extensions_for_with_options(
             new_ciphersuite,
             &creator_supported,
             own_device_tag,
             None,
+            creator_leaf_instance,
         )?;
         let leaf_caps = leaf_capabilities(
             &self.registry,
