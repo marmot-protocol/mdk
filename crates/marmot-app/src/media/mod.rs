@@ -37,8 +37,10 @@ pub(crate) use crypto::{MediaKey, media_file_key_for_reference};
 mod group_image;
 mod host_safety;
 
+#[cfg(test)]
+pub(crate) use blossom::DnsResolver;
 pub(crate) use blossom::{
-    RatchetTreeHeadStatus, blossom_upload_endpoint_allowed, delete_blossom_blob,
+    RatchetTreeHeadStatus, UploadRules, blossom_upload_endpoint_allowed, delete_blossom_blob,
     delete_ratchet_tree_blob, head_ratchet_tree_blob, upload_blossom_blob,
     upload_ratchet_tree_blob,
 };
@@ -252,15 +254,28 @@ pub(crate) async fn upload_profile_image(
     server: &str,
     signer: &dyn MarmotNostrSigner,
 ) -> Result<String, AppError> {
-    upload_profile_image_with_policy(image, media_type, server, signer, false).await
+    upload_profile_image_with_policy(
+        image,
+        media_type,
+        server,
+        signer,
+        false,
+        &BlossomHttpTransport::new(false),
+    )
+    .await
 }
 
+/// Uploads a profile picture to `server` through `transport`, built for the
+/// uploading account, so its host lookup takes that account's share of the
+/// upload class. Loopback HTTP is allowed only when both
+/// `allow_loopback_http` and `transport` allow it.
 pub(crate) async fn upload_profile_image_with_policy(
     image: &[u8],
     media_type: &str,
     server: &str,
     signer: &dyn MarmotNostrSigner,
     allow_loopback_http: bool,
+    transport: &BlossomHttpTransport,
 ) -> Result<String, AppError> {
     if image.is_empty() {
         return Err(AppError::BlobStore("profile image cannot be empty".into()));
@@ -288,13 +303,18 @@ pub(crate) async fn upload_profile_image_with_policy(
             "profile image bytes do not match the declared media type".into(),
         ));
     }
+    let transport = if allow_loopback_http {
+        transport.clone()
+    } else {
+        transport.with_loopback_disabled()
+    };
     let hash_hex = hex::encode(Sha256::digest(image));
     let url = upload_blossom_blob_with_content_type(
         server,
         Bytes::copy_from_slice(image),
         &hash_hex,
         signer,
-        &BlossomHttpTransport::new(allow_loopback_http),
+        &transport,
         &media_type,
         Some(extension),
     )

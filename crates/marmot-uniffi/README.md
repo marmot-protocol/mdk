@@ -2282,8 +2282,10 @@ remain supported. This identity is local metadata and is never included in
 
 Cancellation observed before message admission starts prevents publication.
 Admission is not interruptible once started, including while durable acceptance
-is pending. File-backed uploads have no fixed worker-response timeout;
-per-endpoint network deadlines still apply.
+is pending. Uploads, byte and file-backed, have no fixed worker-response timeout;
+per-endpoint network deadlines still apply, and a step the upload runs on the
+blocking pool that no thread takes up within 16 minutes fails the call with
+`media upload timed out`.
 
 `maxFileMediaCiphertextBytes` includes a 16-byte AEAD tag for each attachment in
 the batch. This is a finite implementation bound, not a claimed server maximum.

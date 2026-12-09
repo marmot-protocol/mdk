@@ -160,6 +160,18 @@ token-bound request. Upload completion must precede message acceptance;
 does not abandon the owned upload task, but process restart before admission does
 not resume an upload.
 
+An attachment's key comes from the group's epoch at upload time. When the group
+has moved to another epoch or branch by the time the upload finishes, MDK
+encrypts the staged bodies again at the current epoch and uploads them again,
+up to twice, before it replies or sends, under the same server rules as the first
+upload. The returned references, and a `send` message, then use the epoch current
+when the upload finished. Each re-upload asks the signer for a new Blossom
+authorization per attachment, and `processed_bytes` keeps its maximum meanwhile.
+A signer that does not answer an authorization fails the upload with
+`ExternalSignerUnanswered`. A commit still held in convergence when the upload
+finishes is not seen then; admission can apply it and reject the references in
+the same call.
+
 Each uploaded attachment holds a staging row until a message admits it or the
 row expires after seven days, and an account with 256 such rows refuses further
 uploads. A host that uploads with `send=false` and then decides not to admit the
@@ -178,11 +190,18 @@ A changed request conflicts with a retained token. File-backed retries still
 require the original bytes. Use
 `local_send_status` to check admission without reopening the attachment sources
 or to reconcile tokens admitted by versions that did not store an upload receipt.
-Media references remain epoch-bound and
-can be rejected if the group changes before engine acceptance: the send fails
-with `MediaReferenceStaleEpoch` (upload the file again; a rejected submission
-needs freshly prepared references and a new token) or, while the group's epoch
-is unsettled, `MediaReferenceEpochUnsettled` (sync and send again).
+Media references remain epoch-bound. When the group keeps changing through both
+re-uploads, the upload itself fails with `MediaReferenceStaleEpoch`, with or
+without `send`, before any submission is recorded, so its token stays unused.
+When the group changes after the upload finished and before engine acceptance,
+including a commit still held in convergence at that moment, admission rejects
+the references with `MediaReferenceStaleEpoch` (upload the file again; a
+rejected submission needs freshly prepared references and a new token).
+Admission compares each reference with the group's stored epoch number; the
+epoch-pinned engine send runs after it, so a refusal there, for an unsettled
+epoch or a branch change at the same number, is reported by
+`local_send_status` as `Rejected`, which does not say why, rather than returned
+by the call.
 
 ## Captured ordinary-media drafts
 
@@ -216,8 +235,10 @@ observed before admission starts returns an error and admits nothing; an upload
 that already completed is left unreferenced on the server. Dropping the host's
 wait is not cancellation. Once admission starts it is not interruptible, even
 before durable acceptance returns; use `local_send_status` and timeline delivery
-as for any token-bound send. File-backed uploads have no fixed worker-response
-timeout; per-endpoint network deadlines still apply.
+as for any token-bound send. Uploads, byte and file-backed, have no fixed
+worker-response timeout; per-endpoint network deadlines still apply, and a step
+an upload runs on the blocking pool that no thread takes up within 16 minutes
+fails it with `media upload timed out`.
 
 ## Conversation windows and draft cost
 

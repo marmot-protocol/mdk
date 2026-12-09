@@ -20,7 +20,7 @@ mod draft_files;
 mod draft_lifecycle;
 mod follow_list_edits;
 mod group_lookup;
-mod invite_plans;
+pub(crate) mod invite_plans;
 pub(crate) mod invite_recovery;
 mod key_package_client_tag;
 pub(crate) mod key_package_inventory;
@@ -3394,9 +3394,8 @@ async fn media_send_branch_pin_body(before_send: bool, upload_and_send: bool, re
         sender.send_app_event(&group, intent).await.map(|_| ())
     }
     .unwrap_err();
-    if let Some((_, _, uploads)) = completion {
-        uploads.release().await;
-    }
+    // Dropping the guard releases the uploads in the background.
+    drop(completion);
     if let Some(server) = server {
         server.abort();
     }

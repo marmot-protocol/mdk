@@ -3072,10 +3072,6 @@ impl AccountManager {
             .media_worker_commands_for_account(account.clone())
             .await?;
         self.resolve_original(&account)?;
-        let file_backed = matches!(
-            request,
-            crate::media::file_transfer::MediaUploadPayload::Files(..)
-        );
         let (respond, response) = oneshot::channel();
         command
             .send(AccountWorkerCommand::UploadMedia {
@@ -3086,13 +3082,10 @@ impl AccountManager {
             })
             .await
             .map_err(|_| AppError::TransportClosed)?;
-        // File preparation and ordered endpoint attempts can outlast the legacy
-        // worker wait. Keep ownership until completion; HTTP bounds each attempt.
-        let result = if file_backed {
-            response.await.map_err(|_| AppError::TransportClosed)??
-        } else {
-            long_account_worker_response(response).await?
-        };
+        // File preparation, ordered endpoint attempts and the re-uploads after
+        // an epoch change (mdk#2158) can outlast the legacy worker wait. Keep
+        // ownership until completion; HTTP bounds each attempt.
+        let result = response.await.map_err(|_| AppError::TransportClosed)??;
         if result.sent.is_some() {
             self.schedule_audit_log_tracker_update("upload_media_send");
         }

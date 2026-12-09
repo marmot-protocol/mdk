@@ -4,6 +4,7 @@
 )]
 
 use super::*;
+use crate::media::UploadRules;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use media_store::memory::MemoryCatalog;
@@ -179,6 +180,8 @@ enum Reply {
     Descriptor,
     DescriptorWithoutHash,
     DescriptorWrongSize,
+    /// `{}`: a server that omits every BUD-02 field.
+    BareDescriptor,
 }
 
 /// One connection per scripted reply, in order. Every request body is read
@@ -228,6 +231,7 @@ async fn scripted_upload_server(
                 Reply::Descriptor => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "sha256": hash, "size": size}).to_string()),
                 Reply::DescriptorWithoutHash => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "size": size}).to_string()),
                 Reply::DescriptorWrongSize => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "sha256": hash, "size": size + 1}).to_string()),
+                Reply::BareDescriptor => (200, "{}".to_owned()),
             };
             let _ = socket
                 .write_all(format!("HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
@@ -248,17 +252,19 @@ async fn upload_with(
         servers,
         sources,
         control,
+        UploadRules::File,
         &nostr::prelude::Keys::generate(),
     )
     .await
 }
 
-/// [`upload_with`], authorized by `signer`.
+/// [`upload_with`] under `rules`, authorized by `signer`.
 async fn upload_signed(
     media: &MediaStore<MemoryCatalog>,
     servers: &[String],
     sources: Vec<StagedSource>,
     control: Arc<MediaFileTransferControl>,
+    rules: UploadRules,
     signer: &dyn MarmotNostrSigner,
 ) -> Result<MediaUploadResult, AppError> {
     let allowed = ["blossom-v1".to_owned()];
@@ -277,9 +283,126 @@ async fn upload_signed(
         },
         &BlossomHttpTransport::new(true),
         control,
+        rules,
         &crate::runtime::account_worker::WorkerTaskScope::new(),
     )
     .await
+}
+
+/// An account signer that takes a blocking thread to sign, as a host signer
+/// behind the UniFFI adapter does.
+#[derive(Debug)]
+struct BlockingSigner(nostr::prelude::Keys);
+
+impl MarmotNostrSigner for BlockingSigner {
+    fn get_public_key(
+        &self,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::get_public_key(&self.0)
+    }
+
+    fn sign_event(
+        &self,
+        unsigned: nostr::prelude::UnsignedEvent,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        let keys = self.0.clone();
+        Box::pin(async move {
+            let keys = tokio::task::spawn_blocking(move || keys)
+                .await
+                .map_err(|error| {
+                    transport_nostr_peeler::MarmotSignerError::from(error.to_string())
+                })?;
+            MarmotNostrSigner::sign_event(&keys, unsigned).await
+        })
+    }
+
+    fn nip04_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip04_encrypt(&self.0, public_key, content)
+    }
+
+    fn nip04_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip04_decrypt(&self.0, public_key, payload)
+    }
+
+    fn nip44_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip44_encrypt(&self.0, public_key, content)
+    }
+
+    fn nip44_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip44_decrypt(&self.0, public_key, payload)
+    }
+}
+
+/// A staged body starts streaming only after Blossom has resolved the host
+/// and signed. On a runtime with one blocking thread, a signer that needs that
+/// thread, as a host signer does, is never stuck behind a body producer that
+/// fills its channel and waits for a PUT that cannot start.
+#[test]
+fn a_staged_body_waits_for_its_signature_on_one_blocking_thread() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let (_store_dir, catalog, media) = store();
+        let (path, _) = generated_source(directory.path(), 8 * FILE_TRANSFER_BUFFER_BYTES);
+        let staged = stage_generated(&catalog, &media, &path, 0);
+        let (server, mut bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
+        let signer = BlockingSigner(nostr::prelude::Keys::generate());
+        let uploaded = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            upload_signed(
+                &media,
+                &[server],
+                vec![staged],
+                Arc::default(),
+                UploadRules::File,
+                &signer,
+            ),
+        )
+        .await
+        .expect("the signature is not stuck behind the body producer");
+        assert!(uploaded.is_ok(), "{:?}", uploaded.err());
+        assert!(bodies.try_recv().is_ok(), "the body reached the server");
+    });
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -391,6 +514,48 @@ async fn staged_upload_fails_over_missing_or_mismatched_descriptor_and_reports_a
     assert!(
         matches!(&failure, AppError::BlobStore(detail) if detail.contains("server 1") && detail.contains("server 2")),
         "aggregate failure keeps per-server summaries"
+    );
+}
+
+/// A staged upload keeps the rules of the payload the host handed over: file
+/// rules refuse a descriptor without `sha256` and `size`, while byte rules
+/// accept it at the server's blob URL, as the first byte upload did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_rules_accept_a_bare_descriptor_that_file_rules_refuse() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 1024);
+    let (bare, _a) = scripted_upload_server(vec![Reply::BareDescriptor]).await;
+    let refused = upload_signed(
+        &media,
+        &[bare],
+        vec![stage_generated(&catalog, &media, &path, 0)],
+        Arc::default(),
+        UploadRules::File,
+        &nostr::prelude::Keys::generate(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&refused, AppError::BlobStore(detail) if detail.contains("omitted size or hash")),
+        "{refused:?}"
+    );
+    let (bare, _b) = scripted_upload_server(vec![Reply::BareDescriptor]).await;
+    let result = upload_signed(
+        &media,
+        std::slice::from_ref(&bare),
+        vec![stage_generated(&catalog, &media, &path, 1)],
+        Arc::default(),
+        UploadRules::Bytes,
+        &nostr::prelude::Keys::generate(),
+    )
+    .await
+    .unwrap();
+    let reference = &result.attachments[0].reference;
+    assert_eq!(
+        reference.locators[0].value,
+        format!("{bare}/{}", reference.ciphertext_sha256)
     );
 }
 
@@ -510,6 +675,7 @@ async fn a_signer_that_never_answers_fails_the_upload_after_three_minutes() {
             &[first, second],
             vec![stage_generated(&catalog, &media, &path, 0)],
             Arc::default(),
+            UploadRules::File,
             &signer,
         ),
     )
@@ -560,6 +726,7 @@ async fn an_unanswered_signer_stops_the_upload_without_asking_the_next_server() 
             &[first, second],
             vec![stage_generated(&catalog, &media, &path, 0)],
             Arc::default(),
+            UploadRules::File,
             &signer,
         )
         .await
@@ -632,4 +799,115 @@ fn a_full_disk_refuses_staging_with_the_storage_full_error() {
         error,
         AppError::Storage(cgka_traits::StorageError::Capacity(_))
     ));
+}
+
+/// A blocking upload step waits at most [`UPLOAD_STEP_START_WAIT`] for a
+/// thread: with the only blocking thread held, as a host signer callback that
+/// never returns holds it, the caller fails as timed out at that bound, and
+/// the step, once a thread takes it up, learns its caller is gone. A step a
+/// thread takes up past its bound, before its caller has noticed, only
+/// releases too, and its caller fails as timed out. A step that started in
+/// time runs to its end past the bound.
+#[test]
+fn an_upload_step_waits_for_a_thread_only_until_its_bound() {
+    // One thread, since only a current-thread clock can pause, and one
+    // blocking thread, which the test holds as a stuck callback would.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let tasks = crate::runtime::account_worker::WorkerTaskScope::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (running, is_running) = tokio::sync::oneshot::channel();
+        let holding = tokio::task::spawn_blocking(move || {
+            let _ = running.send(());
+            let _ = held.recv();
+        });
+        is_running.await.unwrap();
+        let (told, caller_waited) = std::sync::mpsc::channel();
+        let asked = tokio::time::Instant::now();
+        let waiting = tokio::spawn({
+            let tasks = tasks.clone();
+            async move { upload_step(&tasks, move |waiting| told.send(waiting).unwrap()).await }
+        });
+        // A running blocking task keeps the paused clock from advancing on
+        // its own: let the step queue for the held thread, then advance to
+        // the bound, which the paused clock rounds up to its next millisecond.
+        tokio::task::yield_now().await;
+        tokio::time::advance(UPLOAD_STEP_START_WAIT + std::time::Duration::from_millis(1)).await;
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !waiting.is_finished() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the caller fails at the bound"
+            );
+            tokio::task::yield_now().await;
+        }
+        let error = waiting.await.unwrap().unwrap_err();
+        assert!(matches!(error, AppError::MediaUploadTimedOut), "{error:?}");
+        // The paused clock rounds a timer up to its next millisecond.
+        let elapsed = asked.elapsed();
+        assert!(
+            (UPLOAD_STEP_START_WAIT..=UPLOAD_STEP_START_WAIT + std::time::Duration::from_millis(1))
+                .contains(&elapsed),
+            "{elapsed:?}"
+        );
+        release.send(()).unwrap();
+        holding.await.unwrap();
+        assert!(
+            !caller_waited.recv().unwrap(),
+            "the late step learns its caller is gone"
+        );
+
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (running, is_running) = tokio::sync::oneshot::channel();
+        let holding = tokio::task::spawn_blocking(move || {
+            let _ = running.send(());
+            let _ = held.recv();
+        });
+        is_running.await.unwrap();
+        let (told, caller_waited) = std::sync::mpsc::channel();
+        let mut unnoticed = std::pin::pin!(upload_step(&tasks, move |waiting| {
+            told.send(waiting).unwrap();
+        }));
+        assert!(futures::poll!(&mut unnoticed).is_pending());
+        // Past the bound with the caller not polled again: the thread takes
+        // the step up before the caller has noticed its bound.
+        tokio::time::advance(UPLOAD_STEP_START_WAIT + std::time::Duration::from_millis(1)).await;
+        release.send(()).unwrap();
+        holding.await.unwrap();
+        assert!(
+            !caller_waited.recv().unwrap(),
+            "a step taken up past its bound learns its caller is gone"
+        );
+        let error = unnoticed.await.unwrap_err();
+        assert!(matches!(error, AppError::MediaUploadTimedOut), "{error:?}");
+
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (finish, finishing) = std::sync::mpsc::channel::<()>();
+        let step = tokio::spawn({
+            let (tasks, started) = (tasks.clone(), started.clone());
+            async move {
+                upload_step(&tasks, move |waiting| {
+                    started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = finishing.recv();
+                    waiting
+                })
+                .await
+            }
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < give_up, "the step starts");
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(UPLOAD_STEP_START_WAIT * 2).await;
+        finish.send(()).unwrap();
+        assert!(
+            step.await.unwrap().unwrap().unwrap(),
+            "a step that started in time runs to its end for a waiting caller"
+        );
+    });
 }

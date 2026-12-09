@@ -397,8 +397,10 @@ cancel it from another thread, and free it only after all calls on the handle
 have returned. Results use the existing upload/submission deep-free functions.
 No host path is included in published attachment metadata. A source the disk
 cannot hold returns `MARMOT_STATUS_STORAGE_FULL` before any upload.
-File-backed calls have no fixed worker-response timeout; per-endpoint network
-deadlines still apply. Cancellation observed before message admission starts
+Upload calls, byte and file-backed, have no fixed worker-response timeout;
+per-endpoint network deadlines still apply, and a step the upload runs on the
+blocking pool that no thread takes up within 16 minutes fails the call with
+`media upload timed out`. Cancellation observed before message admission starts
 prevents publication; admission is not interruptible once started.
 
 ## Account attachment history

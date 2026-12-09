@@ -6051,6 +6051,10 @@ impl MarmotAppRuntime {
             &server,
             signer.as_ref(),
             self.accounts.app.allow_loopback_blob_endpoints(),
+            &self
+                .accounts
+                .app
+                .client_blossom_transport(&account.account_id_hex),
         )
         .await
     }

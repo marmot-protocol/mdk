@@ -1391,12 +1391,38 @@ async fn profile_image_upload_uses_media_extension_and_accepts_test_loopback_pol
         &server,
         &signing_keys(),
         true,
+        &BlossomHttpTransport::new(true),
     )
     .await
     .expect("profile upload should accept the explicit test loopback policy");
 
     assert!(url.ends_with(".png"), "unexpected profile image URL: {url}");
     assert!(!url.ends_with(".bin"));
+}
+
+/// A profile picture upload whose policy refuses loopback HTTP never
+/// connects to a loopback server, even through a transport that allows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_image_upload_refuses_loopback_its_policy_refuses() {
+    let png_header = b"\x89PNG\r\n\x1a\n";
+    let (server, accepted, answering) = spawn_keep_alive_http_server(b"{}", 1).await;
+    let error = upload_profile_image_with_policy(
+        png_header,
+        "image/png",
+        &server,
+        &signing_keys(),
+        false,
+        &BlossomHttpTransport::new(true),
+    )
+    .await
+    .unwrap_err();
+    answering.abort();
+
+    assert_eq!(
+        error.to_string(),
+        "unsafe media fetch: unsafe Blossom URL: URL scheme must be https"
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing connected");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1408,10 +1434,16 @@ async fn profile_image_upload_rejects_cross_site_descriptor_url() {
         "sha256": hash,
     });
     let server = spawn_http_response(http_json_response(&descriptor.to_string()));
-    let error =
-        upload_profile_image_with_policy(png_header, "image/png", &server, &signing_keys(), true)
-            .await
-            .unwrap_err();
+    let error = upload_profile_image_with_policy(
+        png_header,
+        "image/png",
+        &server,
+        &signing_keys(),
+        true,
+        &BlossomHttpTransport::new(true),
+    )
+    .await
+    .unwrap_err();
 
     assert!(
         error.to_string().contains("unsafe upload descriptor host"),

@@ -88,7 +88,13 @@ fn populate_directory_fetcher_member(
     ));
 }
 
-async fn deliver_new(client: &mut AppClient, relay: &ScriptedPushRelayClient, cursor: &mut usize) {
+/// Ingest the relay's publications since `cursor` into `client`, as the
+/// group and inbox planes would deliver them, and move `cursor` past them.
+pub(crate) async fn deliver_new(
+    client: &mut AppClient,
+    relay: &ScriptedPushRelayClient,
+    cursor: &mut usize,
+) {
     let events = relay.published_events.lock().unwrap().clone();
     let account = client
         .app

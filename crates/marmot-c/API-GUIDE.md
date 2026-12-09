@@ -3404,7 +3404,7 @@ Read monotonic processed bytes into a required cleared output. It counts the cop
 
 ### `marmot_upload_media_files`
 
-Blocking file-backed upload using borrowed regular-file inputs, copied into the account's encrypted media store before PUT; `MARMOT_STATUS_STORAGE_FULL` when the disk cannot hold a source beyond its reserve, before anything is uploaded. Use off the UI thread and keep strings, request and source paths valid until return. Required output preflight precedes work. Ordered fallback preserves identical ciphertext; signer denial/cancellation stops, and a signer that does not answer a Blossom authorization, because its NIP-46 request timed out or three minutes passed, stops with `MARMOT_STATUS_EXTERNAL_SIGNER_UNANSWERED` without trying the next server. Free the owned result with `marmot_media_upload_result_free`. See the [shared contract](../marmot-uniffi/README.md#file-backed-media-upload).
+Blocking file-backed upload using borrowed regular-file inputs, copied into the account's encrypted media store before PUT; `MARMOT_STATUS_STORAGE_FULL` when the disk cannot hold a source beyond its reserve, before anything is uploaded. Use off the UI thread and keep strings, request and source paths valid until return. Required output preflight precedes work. Ordered fallback preserves identical ciphertext; signer denial/cancellation stops, and a signer that does not answer a Blossom authorization, because its NIP-46 request timed out or three minutes passed, stops with `MARMOT_STATUS_EXTERNAL_SIGNER_UNANSWERED` without trying the next server. A commit during the upload is handled as the shared `upload_media` guidance describes. Free the owned result with `marmot_media_upload_result_free`. See the [shared contract](../marmot-uniffi/README.md#file-backed-media-upload).
 
 ### `marmot_abandon_uploaded_media`
 
@@ -3412,7 +3412,7 @@ Blocking release of the staging of uploaded references the host will not admit. 
 
 ### `marmot_upload_media_files_with_client_token`
 
-Token-aware blocking twin: upload all files, then optionally admit the resulting message when `send` is set. Keep one token for the logical submission and probe `marmot_local_send_status` after an interrupted/unknown outcome before reuploading. Input and control lifetimes match `marmot_upload_media_files`; free the result with `marmot_media_upload_submission_free`. Admission is not interruptible once started and does not certify relay delivery. There is no fixed worker-response timeout; per-endpoint network deadlines still apply.
+Token-aware blocking twin: upload all files, then optionally admit the resulting message when `send` is set. Keep one token for the logical submission and probe `marmot_local_send_status` after an interrupted/unknown outcome before reuploading. Input and control lifetimes match `marmot_upload_media_files`; free the result with `marmot_media_upload_submission_free`. Admission is not interruptible once started and does not certify relay delivery. There is no fixed worker-response timeout; per-endpoint network deadlines still apply, and a step the upload runs on the blocking pool that no thread takes up within 16 minutes fails it with `media upload timed out`.
 
 </details>
 

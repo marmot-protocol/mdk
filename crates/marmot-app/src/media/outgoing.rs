@@ -443,8 +443,25 @@ fn ciphertext_digest<C: MediaCatalog>(
 /// The second pass, once per server attempt: the wire ciphertext streamed
 /// from the staged file by a blocking task, through a small bounded channel.
 /// A ciphertext that differs from the first pass ends the stream with an
-/// error before its last chunk.
+/// error before its last chunk. The task starts on the body's first read,
+/// once Blossom has resolved the host and signed: a producer that filled its
+/// channel holds a blocking thread, and a host signer behind the UniFFI
+/// adapter signs on the same pool.
 fn stream_staged<C: MediaCatalog + 'static>(
+    media: MediaStore<C>,
+    file: FileId,
+    len: u64,
+    wire: WireKey,
+    digest: [u8; 32],
+    tasks: crate::runtime::account_worker::WorkerTaskScope,
+) -> FileUploadStream {
+    Box::pin(futures::StreamExt::flatten(futures::stream::once(
+        async move { produce_staged(media, file, len, wire, digest, tasks) },
+    )))
+}
+
+/// Start [`stream_staged`]'s blocking producer and return its receiving end.
+fn produce_staged<C: MediaCatalog + 'static>(
     media: MediaStore<C>,
     file: FileId,
     len: u64,
@@ -509,9 +526,103 @@ fn stream_staged<C: MediaCatalog + 'static>(
     }))
 }
 
+/// How long one blocking step of an upload or re-upload waits for a blocking
+/// thread before the upload fails with [`AppError::MediaUploadTimedOut`]: the
+/// 16 minutes a byte upload's whole answer had before re-uploads (mdk#2158)
+/// left uploads with no worker-response deadline.
+pub(crate) const UPLOAD_STEP_START_WAIT: std::time::Duration =
+    crate::APP_RUNTIME_LONG_WORKER_RESPONSE_WAIT;
+
+/// A blocking upload step not yet taken up by a thread.
+const STEP_QUEUED: u8 = 0;
+/// A blocking upload step whose caller still waited when it started.
+const STEP_STARTED: u8 = 1;
+/// A blocking upload step whose caller gave up before it started.
+const STEP_ABANDONED: u8 = 2;
+
+/// Marks a queued upload step abandoned when its caller stops waiting.
+struct AbandonQueuedStep(Arc<std::sync::atomic::AtomicU8>);
+
+impl AbandonQueuedStep {
+    /// Abandons the step unless a thread has started it; whether it did.
+    fn abandon(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(
+                STEP_QUEUED,
+                STEP_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+impl Drop for AbandonQueuedStep {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+/// Runs one blocking step of an upload or re-upload on `tasks`' blocking
+/// pool and returns its result once it has run. Uploads have no
+/// worker-response deadline, and an endpoint attempt's network deadlines
+/// start only once its request is sent, so without this bound a blocking pool
+/// held by host signer callbacks that never return would hold the upload, its
+/// staging and its media permit with no deadline at all. The caller waits at
+/// most [`UPLOAD_STEP_START_WAIT`] for a thread to take the step up, then
+/// fails with [`AppError::MediaUploadTimedOut`]; a step that started in time
+/// runs to its end. `step` learns whether its caller still waits when it
+/// starts: one that starts after its caller gave up, by being dropped, or
+/// past that bound, even before its caller has noticed, must only release
+/// what it holds, and its caller fails as timed out.
+pub(crate) async fn upload_step<F, R>(
+    tasks: &crate::runtime::account_worker::WorkerTaskScope,
+    step: F,
+) -> Result<Result<R, tokio::task::JoinError>, AppError>
+where
+    F: FnOnce(bool) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    let deadline = tokio::time::Instant::now() + UPLOAD_STEP_START_WAIT;
+    let state = Arc::new(std::sync::atomic::AtomicU8::new(STEP_QUEUED));
+    let claim = state.clone();
+    let mut joined = tasks.spawn_blocking(move || {
+        // The runtime's clock, which a test can pause, on this thread too.
+        let next = if tokio::time::Instant::now() < deadline {
+            STEP_STARTED
+        } else {
+            STEP_ABANDONED
+        };
+        let waiting = claim
+            .compare_exchange(STEP_QUEUED, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && next == STEP_STARTED;
+        step(waiting)
+    });
+    let queued = AbandonQueuedStep(state.clone());
+    let finished = tokio::select! {
+        biased;
+        result = &mut joined => Some(result),
+        () = tokio::time::sleep_until(deadline) => None,
+    };
+    let result = match finished {
+        Some(result) => result,
+        None if queued.abandon() => return Err(AppError::MediaUploadTimedOut),
+        None => joined.await,
+    };
+    if state.load(Ordering::Acquire) == STEP_ABANDONED {
+        // A thread took the step up only past its bound: it only released.
+        return Err(AppError::MediaUploadTimedOut);
+    }
+    Ok(result)
+}
+
 /// Uploads every staged body with ordered server fallback, streaming each
-/// wire ciphertext from its staged file in two passes. The descriptors carry
-/// the staged digests; nothing is written to disk.
+/// wire ciphertext from its staged file in two passes, under the `rules` of
+/// the payload the host handed over. The descriptors carry the staged
+/// digests; nothing is written to disk.
 #[expect(
     clippy::too_many_arguments,
     reason = "store, sources, servers and upload controls are separate inputs"
@@ -526,6 +637,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
     control: Arc<MediaFileTransferControl>,
+    rules: super::UploadRules,
     tasks: &crate::runtime::account_worker::WorkerTaskScope,
 ) -> Result<MediaUploadResult, AppError> {
     use rand::RngCore;
@@ -551,13 +663,15 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
             ),
         };
         let (pass_media, pass_wire, pass_control) = (media.clone(), wire.clone(), control.clone());
-        let (source, digest) = tasks
-            .spawn_blocking(move || {
-                let digest = ciphertext_digest(&pass_media, &source, &pass_wire, &pass_control);
-                (source, digest)
-            })
-            .await
-            .map_err(|_| AppError::BlockingTask("media file preparation failed".into()))?;
+        let (source, digest) = upload_step(tasks, move |waiting| {
+            if !waiting {
+                return (source, Err(AppError::MediaUploadTimedOut));
+            }
+            let digest = ciphertext_digest(&pass_media, &source, &pass_wire, &pass_control);
+            (source, digest)
+        })
+        .await?
+        .map_err(|_| AppError::BlockingTask("media file preparation failed".into()))?;
         let digest = digest?;
         let len = source.len + MEDIA_AEAD_TAG_BYTES;
         let (stream_media, file, plaintext_len, stream_tasks) =
@@ -587,6 +701,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 signer,
                 transport,
                 control.clone(),
+                rules,
             )
             .await
             {
@@ -652,11 +767,12 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
 }
 
 /// The uploads of one send until message admission takes them over. Dropping
-/// it unfinished (a cancelled job) releases them on the blocking pool under
-/// the worker's task scope using the already-open storage/media handles (never
-/// reopening storage by label after cache eviction, mdk#3801); error paths
-/// call [`Self::release`] to finish that before they return. The upload TTL
-/// and the media sweep reclaim anything a release misses.
+/// it unfinished, as a cancelled job or a failed upload does, releases them
+/// on the blocking pool under the worker's task scope using the already-open
+/// storage/media handles (never reopening storage by label after cache
+/// eviction, mdk#3801). The release runs on its own, so an error's answer
+/// never waits for a blocking thread. The upload TTL and the media sweep
+/// reclaim anything a release misses.
 pub(crate) struct OutgoingUploads {
     handles: Option<(SqliteAccountStorage, AccountMediaStore)>,
     tasks: crate::runtime::account_worker::WorkerTaskScope,
@@ -719,15 +835,6 @@ impl OutgoingUploads {
         std::mem::take(&mut self.tokens)
     }
 
-    /// Releases every upload not owned by an admitted message.
-    pub(crate) async fn release(mut self) {
-        let tokens = std::mem::take(&mut self.tokens);
-        let Some((storage, media)) = self.handles.take() else {
-            return;
-        };
-        release_outgoing_uploads(storage, media, &self.tasks, tokens).await;
-    }
-
     /// Releases every upload synchronously on the current blocking thread and
     /// clears `tokens` so a subsequent `Drop` does not spawn a detached task
     /// after a tracked blocking closure has already released its tracker token
@@ -771,6 +878,7 @@ impl Drop for OutgoingUploads {
 /// Releases outgoing uploads no admitted message owns: their rows, then
 /// their staged files. Failures are logged; the TTL prune and media sweep
 /// retry them.
+#[cfg(test)]
 pub(crate) async fn release_outgoing_uploads(
     storage: SqliteAccountStorage,
     media: AccountMediaStore,
@@ -914,23 +1022,29 @@ impl SendStaging {
         tokens: &[Vec<u8>],
         result: &MediaUploadResult,
     ) -> Result<(), AppError> {
-        let slots = result
-            .attachments
-            .iter()
-            .map(|attachment| {
-                Ok((
-                    serde_json::to_value(attachment.reference.imeta_tag()).map_err(|_| {
-                        AppError::InvalidEncryptedMedia("invalid upload descriptor".into())
-                    })?,
-                    super::media_hash_from_reference(&attachment.reference)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, AppError>>()?;
         self.storage
             .app_storage()
-            .bind_attachment_uploads(tokens, &slots)?;
+            .bind_attachment_uploads(tokens, &upload_slots(result)?)?;
         Ok(())
     }
+}
+
+/// Each uploaded attachment's staging slot: its imeta descriptor and plaintext digest.
+pub(crate) fn upload_slots(
+    result: &MediaUploadResult,
+) -> Result<Vec<(serde_json::Value, [u8; 32])>, AppError> {
+    result
+        .attachments
+        .iter()
+        .map(|attachment| {
+            Ok((
+                serde_json::to_value(attachment.reference.imeta_tag()).map_err(|_| {
+                    AppError::InvalidEncryptedMedia("invalid upload descriptor".into())
+                })?,
+                super::media_hash_from_reference(&attachment.reference)?,
+            ))
+        })
+        .collect()
 }
 
 /// The disk reserve a local copy of an outgoing body must leave. Blocking.
