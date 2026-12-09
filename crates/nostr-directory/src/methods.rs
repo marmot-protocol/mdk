@@ -899,6 +899,35 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         own_slot: Option<&str>,
         own_secondary_slots: &[String],
     ) -> Result<AccountKeyPackageSlots, DirectoryError> {
+        self.read_account_key_package_slots_inner(
+            account_id_hex,
+            source_relays,
+            own_slot,
+            own_secondary_slots,
+        )
+        .await
+        .map(|(slots, _)| slots)
+    }
+
+    /// [`Self::read_account_key_package_slots`] also returning the raw
+    /// fetched kind-30443 and kind-5 records so callers such as device pairing
+    /// can classify unsupported-ciphersuite requests immediately.
+    pub async fn read_account_key_package_slots_with_records(
+        &self,
+        account_id_hex: &str,
+        source_relays: &[TransportEndpoint],
+    ) -> Result<(AccountKeyPackageSlots, Vec<RelayEventRecord>), DirectoryError> {
+        self.read_account_key_package_slots_inner(account_id_hex, source_relays, None, &[])
+            .await
+    }
+
+    async fn read_account_key_package_slots_inner(
+        &self,
+        account_id_hex: &str,
+        source_relays: &[TransportEndpoint],
+        own_slot: Option<&str>,
+        own_secondary_slots: &[String],
+    ) -> Result<(AccountKeyPackageSlots, Vec<RelayEventRecord>), DirectoryError> {
         let account = PublicKey::parse(account_id_hex)
             .map_err(|_| DirectoryError::InvalidPublicKey)?
             .to_hex();
@@ -928,7 +957,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .map_err(|e| DirectoryError::RelayDirectory(format!("fetch key packages: {e}")))?;
         self.journal_key_package_records(&account, &outcome.records)
             .await?;
-        Ok(account_key_package_slots_from_records_with_secondary(
+        let slots = account_key_package_slots_from_records_with_secondary(
             &account,
             &outcome.records,
             outcome.complete,
@@ -936,7 +965,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.directory_freshness(),
             own_slot,
             own_secondary_slots,
-        ))
+        );
+        Ok((slots, outcome.records))
     }
 
     /// KeyPackage slot ids persisted for `account_id_hex` in the shared

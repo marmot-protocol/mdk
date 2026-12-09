@@ -286,22 +286,25 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("device_group_exists"));
         }
         let account = self.app.account_home().account(&self.state.label)?;
-        let fetched = self
+        let slots = self
             .app
-            .fetch_validated_account_key_packages(
-                &self.state.label,
-                Vec::new(),
-                "create_device_group",
-            )
+            .read_account_key_package_slots(&self.state.label, None)
             .await?;
-        let sibling = fetched
+        let sibling = slots
+            .all_valid_key_packages
             .iter()
             .find(|candidate| {
-                candidate.key_package_event_id == link.key_package_event_id_hex
-                    && candidate.key_package_ref_hex == link.key_package_ref_hex
+                candidate.fetched.key_package_event_id == link.key_package_event_id_hex
+                    && candidate.fetched.key_package_ref_hex == link.key_package_ref_hex
             })
-            .cloned()
-            .ok_or(AppError::DeviceGroupRefused("key_package_not_published"))?;
+            .map(|candidate| candidate.fetched.clone())
+            .ok_or_else(|| {
+                if !slots.complete {
+                    AppError::DirectoryLookupIncomplete(account.account_id_hex.clone())
+                } else {
+                    AppError::DeviceGroupRefused("key_package_not_published")
+                }
+            })?;
         // The founding exception: this account's own device, through exactly
         // the confirmed KeyPackage. Directory validation already bound the
         // event's author to the credential; check the account and ref again
@@ -325,16 +328,27 @@ impl AppClient {
             .runtime
             .own_signature_key_for_ciphersuite(target_ciphersuite)
             .map_err(|_| AppError::DeviceGroupRefused("unsupported_ciphersuite"))?;
-        let sibling_slot =
-            resolve_canonical_roster_slot(&account.account_id_hex, &sibling, &metadata, &fetched)
-                .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
+        let published_sibling_slot = device_slot(&sibling.key_package_id)?;
+        let sibling_slot = match resolve_canonical_roster_slot(
+            &account.account_id_hex,
+            published_sibling_slot,
+            target_ciphersuite,
+            &slots.all_valid_key_packages,
+        ) {
+            CanonicalSlotResolution::Resolved(slot) => slot,
+            CanonicalSlotResolution::MissingPrimary if !slots.complete => {
+                return Err(AppError::DirectoryLookupIncomplete(account.account_id_hex));
+            }
+            CanonicalSlotResolution::MissingPrimary | CanonicalSlotResolution::AmbiguousPrimary => {
+                return Err(AppError::DeviceGroupRefused("slot_unavailable"));
+            }
+        };
         let own_lifecycle = self
             .app
             .account_storage(&self.state.label)?
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
         let own_slot = device_slot(&own_lifecycle.stable_slot_id)?;
-        let published_sibling_slot = device_slot(&sibling.key_package_id)?;
         if own_slot == sibling_slot
             || (target_ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
                 && published_sibling_slot
@@ -1497,49 +1511,62 @@ fn requires_roster(group: &Group) -> bool {
         .contains(DEVICE_ROSTER_COMPONENT_ID)
 }
 
-/// Resolve a fetched KeyPackage publication to the canonical device roster slot
-/// (`0x0001` primary slot). For `0x0001` KeyPackages, the publication's `d` tag
-/// is the slot directly. For non-`0x0001` KeyPackages published under a derived
-/// secondary suite slot `d_s`, find the unique valid `0x0001` primary
-/// KeyPackage of the same account whose `derive_suite_slot(d_primary, cs) == d_s`
-/// and whose `LeafNode.capabilities.ciphersuites` advertises `cs`.
+/// Outcome of resolving a published KeyPackage slot to its canonical device
+/// roster slot (`0x0001` primary slot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanonicalSlotResolution {
+    Resolved(DeviceSlotId),
+    MissingPrimary,
+    AmbiguousPrimary,
+}
+
+/// Resolve a validated KeyPackage slot publication to the canonical device
+/// roster slot (`0x0001` primary slot). For `0x0001` KeyPackages,
+/// `published_slot` is the slot directly. For non-`0x0001` KeyPackages
+/// published under a derived secondary suite slot `d_s`, find the unique
+/// valid `0x0001` primary KeyPackage of the same account whose
+/// `derive_suite_slot(d_primary, cs) == d_s` and whose
+/// `LeafNode.capabilities.ciphersuites` advertises `cs`.
 pub(crate) fn resolve_canonical_roster_slot(
     account_id_hex: &str,
-    target: &nostr_directory::FetchedKeyPackage,
-    target_metadata: &marmot_session::KeyPackageMetadata,
-    all_fetched: &[nostr_directory::FetchedKeyPackage],
-) -> Option<DeviceSlotId> {
-    let published_slot = device_slot(&target.key_package_id).ok()?;
-    if target_metadata.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
-        return Some(published_slot);
+    published_slot: DeviceSlotId,
+    target_ciphersuite: u16,
+    all_slots: &[nostr_directory::SlotKeyPackage],
+) -> CanonicalSlotResolution {
+    if target_ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        return CanonicalSlotResolution::Resolved(published_slot);
     }
-    let target_cs = target_metadata.ciphersuite;
     let mut matched_slot: Option<DeviceSlotId> = None;
-    for candidate in all_fetched {
-        let Ok(candidate_slot) = device_slot(&candidate.key_package_id) else {
-            continue;
-        };
-        if cgka_traits::app_components::derive_suite_slot(&candidate_slot, target_cs)
-            != published_slot
+    for candidate in all_slots {
+        if candidate.fetched.account_id_hex != account_id_hex
+            || candidate.ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
+            || !candidate
+                .advertised_ciphersuites
+                .contains(&target_ciphersuite)
         {
             continue;
         }
-        let Ok(candidate_meta) = marmot_session::key_package_metadata(&candidate.key_package)
-        else {
+        let Ok(candidate_slot) = device_slot(&candidate.fetched.key_package_id) else {
             continue;
         };
-        if candidate_meta.credential_identity_hex == account_id_hex
-            && candidate_meta.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID
-            && candidate_meta.advertised_ciphersuites.contains(&target_cs)
+        if candidate_slot == published_slot
+            || cgka_traits::app_components::derive_suite_slot(&candidate_slot, target_ciphersuite)
+                != published_slot
         {
-            match matched_slot {
-                Some(prev) if prev != candidate_slot => return None,
-                Some(_) => {}
-                None => matched_slot = Some(candidate_slot),
+            continue;
+        }
+        match matched_slot {
+            Some(prev) if prev != candidate_slot => {
+                return CanonicalSlotResolution::AmbiguousPrimary;
             }
+            Some(_) => {}
+            None => matched_slot = Some(candidate_slot),
         }
     }
-    matched_slot
+    matched_slot.map_or(
+        CanonicalSlotResolution::MissingPrimary,
+        CanonicalSlotResolution::Resolved,
+    )
 }
 
 /// A KeyPackage slot as the roster keys it: 32 bytes, the Nostr `d`.
@@ -1548,4 +1575,97 @@ pub(super) fn device_slot(slot_hex: &str) -> Result<DeviceSlotId, AppError> {
         .ok()
         .and_then(|bytes| DeviceSlotId::try_from(bytes).ok())
         .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot_key_package(
+        account_id_hex: &str,
+        slot: DeviceSlotId,
+        ciphersuite: u16,
+        advertised_ciphersuites: Vec<u16>,
+    ) -> nostr_directory::SlotKeyPackage {
+        nostr_directory::SlotKeyPackage {
+            fetched: nostr_directory::FetchedKeyPackage {
+                account_id_hex: account_id_hex.to_owned(),
+                key_package: KeyPackage::new(Vec::new()),
+                key_package_id: hex::encode(slot),
+                key_package_ref_hex: String::new(),
+                key_package_event_id: String::new(),
+                created_at: 1,
+                source_relays: Vec::new(),
+                relay_lists: nostr_directory::AccountRelayListStatus::empty(),
+            },
+            client: None,
+            ciphersuite,
+            advertised_ciphersuites,
+            leaf_signature_key: Vec::new(),
+            fresh: true,
+        }
+    }
+
+    #[test]
+    fn resolve_canonical_roster_slot_resolves_primary_and_rejects_missing_or_unadvertised() {
+        const PQ_SUITE: u16 = 0x0020;
+        let account = "aa".repeat(32);
+        let other_account = "bb".repeat(32);
+        let d_primary: DeviceSlotId = [0x11; 32];
+        let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+
+        assert_eq!(
+            resolve_canonical_roster_slot(
+                &account,
+                d_primary,
+                cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                &[],
+            ),
+            CanonicalSlotResolution::Resolved(d_primary)
+        );
+        assert_eq!(
+            resolve_canonical_roster_slot(&account, d_s, PQ_SUITE, &[]),
+            CanonicalSlotResolution::MissingPrimary
+        );
+
+        let wrong_account = slot_key_package(
+            &other_account,
+            d_primary,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        );
+        let unadvertised = slot_key_package(
+            &account,
+            d_primary,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID],
+        );
+        let non_primary_suite = slot_key_package(&account, d_primary, PQ_SUITE, vec![PQ_SUITE]);
+        assert_eq!(
+            resolve_canonical_roster_slot(
+                &account,
+                d_s,
+                PQ_SUITE,
+                &[wrong_account, unadvertised, non_primary_suite],
+            ),
+            CanonicalSlotResolution::MissingPrimary
+        );
+
+        let valid_primary = slot_key_package(
+            &account,
+            d_primary,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        );
+        let secondary = slot_key_package(&account, d_s, PQ_SUITE, vec![PQ_SUITE]);
+        assert_eq!(
+            resolve_canonical_roster_slot(
+                &account,
+                d_s,
+                PQ_SUITE,
+                &[valid_primary.clone(), valid_primary, secondary],
+            ),
+            CanonicalSlotResolution::Resolved(d_primary)
+        );
+    }
 }
