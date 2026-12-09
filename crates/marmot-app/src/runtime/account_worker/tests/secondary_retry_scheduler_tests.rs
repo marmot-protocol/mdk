@@ -533,9 +533,11 @@ impl PacedNovelDeliveryStream {
                         continue;
                     }
                     if let Some((index, event)) = events.next() {
-                        relay.deliver_relay_event(&endpoint, &subscription_id, &event);
+                        // Count the delivery before handing it to the relay: a concurrent
+                        // publication must not mistake the final event for remaining budget.
                         sent_in_batch += 1;
-                        sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        sent.store(sent_in_batch, std::sync::atomic::Ordering::Release);
+                        relay.deliver_relay_event(&endpoint, &subscription_id, &event);
                         if index == 1
                             && let Some(notify) = &first_sent
                         {
@@ -789,10 +791,11 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     runtime
         .shared_services()
         .set_next_catch_up_barrier(&alice, pin.clone());
-    let catch_up = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.catch_up_accounts().await }
-    });
+    let (respond, catch_up) = oneshot::channel();
+    let catch_up = Arc::new(catch_up);
+    commands
+        .try_send(AccountWorkerCommand::CatchUp { respond })
+        .unwrap();
     timeout(Duration::from_secs(15), pin.wait())
         .await
         .expect("catch-up enters its hold");
@@ -858,37 +861,64 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     });
 
     let published_before = relay.published_events.lock().unwrap().len();
+    // Sample both independent clocks at relay acceptance. A window refresh can
+    // be NotReady during a slice, and a suspended receiver may wake even later.
+    let (report, mut publications) = tokio::sync::mpsc::unbounded_channel();
+    *relay.on_published.lock().unwrap() = Some(Box::new({
+        let sent = producer.sent.clone();
+        let catch_up = catch_up.clone();
+        move |event| {
+            if event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE {
+                let _ = report.send((
+                    event.id.clone(),
+                    sent.load(std::sync::atomic::Ordering::Acquire),
+                    catch_up.is_empty(),
+                ));
+            }
+        }
+    }));
     pin.wait().await;
 
-    // The durable local submission must publish while novel deliveries are
-    // still arriving and BEFORE the catch-up responder replies.
+    // The projected row identifies the durable send; it does not timestamp it.
     let durable_published = timeout(Duration::from_secs(15), async {
-        loop {
-            if window.snapshot.page.page().messages.iter().any(|row| {
-                row.message_id_hex == accepted.message_id_hex && row.source_message_id_hex.is_some()
-            }) {
-                break;
+        let source_id = loop {
+            if let Some(source_id) = window
+                .snapshot
+                .page
+                .page()
+                .messages
+                .iter()
+                .find(|row| row.message_id_hex == accepted.message_id_hex)
+                .and_then(|row| row.source_message_id_hex.as_ref())
+            {
+                break source_id;
             }
             window.snapshot = window.recv().await.unwrap().unwrap();
+        };
+        loop {
+            let (id, sent, catch_up_pending) = publications.recv().await.unwrap();
+            if &id == source_id {
+                break (id, sent, catch_up_pending);
+            }
         }
     })
     .await;
-    let sent_at_durable = producer.sent_count();
-    let catch_up_finished_before_durable = catch_up.is_finished();
     let observations = probe.observations.lock().unwrap().clone();
     drop(probe_guard);
+    *relay.on_published.lock().unwrap() = None;
+    let catch_up = Arc::try_unwrap(catch_up).unwrap();
 
     let total_sent = producer.stop().await;
     relay.replies_handled().await;
 
-    durable_published
+    let (durable_source_id, sent_at_durable, catch_up_pending_at_durable) = durable_published
         .expect("durable local send submitted mid-drain must publish between catch-up slices");
     assert!(
         sent_at_durable < total_novel_budget,
         "durable send must publish while novel deliveries are still arriving ({sent_at_durable}/{total_novel_budget})"
     );
     assert!(
-        !catch_up_finished_before_durable,
+        catch_up_pending_at_durable,
         "durable local send must publish before the catch-up responder replies"
     );
 
@@ -924,15 +954,6 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     );
 
     // Verify #2849 same-group publish order: direct predecessor published before durable send.
-    let durable_source_id = window
-        .snapshot
-        .page
-        .page()
-        .messages
-        .iter()
-        .find(|row| row.message_id_hex == accepted.message_id_hex)
-        .and_then(|row| row.source_message_id_hex.clone())
-        .expect("durable send has published source message id");
     let direct_source_id = window
         .snapshot
         .page

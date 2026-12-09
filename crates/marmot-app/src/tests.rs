@@ -655,10 +655,14 @@ type HeldPublish = (u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 /// A one-shot callback paired with the 1-based `connection_reads` count that fires it.
 type ScheduledReadHook = (usize, Box<dyn FnOnce() + Send>);
 
+type PublishObserver = Box<dyn Fn(&NostrTransportEvent) + Send>;
+
 #[derive(Default)]
 pub(crate) struct ScriptedPushRelayClient {
     publish_results: std::sync::Mutex<std::collections::VecDeque<bool>>,
     pub(crate) published_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
+    /// Observe relay acceptance before the ACK returns to the worker.
+    pub(crate) on_published: std::sync::Mutex<Option<PublishObserver>>,
     attempted_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
     attempted_publish_routes: std::sync::Mutex<Vec<(u64, Vec<TransportEndpoint>)>>,
     pub(crate) block_indexer_publish: std::sync::atomic::AtomicBool,
@@ -2113,6 +2117,9 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             .unwrap_or(true)
         {
             self.published_events.lock().unwrap().push(event.clone());
+            if let Some(observe) = self.on_published.lock().unwrap().as_ref() {
+                observe(event);
+            }
             let accepted = if self
                 .accept_first_endpoint_only
                 .load(std::sync::atomic::Ordering::SeqCst)
