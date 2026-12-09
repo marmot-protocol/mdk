@@ -2,6 +2,25 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.23.0 - 2026-12-09
+
+### Breaking changes
+
+- Added public field `ciphersuite: u16` to `SignInRecord` and `ObservedSignIn` (backed by migration `0244_sign_in_ciphersuite`).
+- Changed `BackupHistorySource.recovery_public_key` from `[u8; 32]` to `Vec<u8>` and changed `SqliteAppStorage::retain_backup_restore_archives` key parameter from `&[u8; 32]` to `&[u8]` (validated `1..=8192` bytes).
+- Added account-database schema migration `0242_cache_schema_versions`, which creates `cache_schema_versions` and records version 1 of the `timeline` cache for the `message_timeline` table a database already has, so the upgrade rebuilds nothing. Older binaries refuse schema version 242; schema downgrade is not supported.
+- Added account-database schema migration `0243_chat_activity_anchors`. It moves the `retained_activity_sort_at` and `accepted_activity_insert_order` columns of `chat_list_rows` into the new `chat_activity_anchors` table, and drops them. It also replaces `chat_list_projection_meta` with the `chat_list` row of `cache_schema_versions`. A chat list already built at the current projection version keeps every chat's place without a rebuild; an older one is rebuilt by `install_caches` at the first open instead of at the first chat-list read. Older binaries refuse schema version 243; schema downgrade is not supported (#3506).
+- Added account-database schema migration `0245_ratchet_tree_reference_receive`, creating `held_ratchet_tree_welcomes`, `ratchet_tree_blobs`, and `expired_ratchet_tree_invites`. Older binaries refuse schema version 245; schema downgrade is not supported (`#3516`).
+- Added account-database schema migration `0247_ratchet_tree_reference_send` creating `cgka_outbound_ratchet_tree_blobs` and `cgka_ratchet_tree_invite_custody` (and persisting `FoundingCreate`, `Reference`, `MissingRequiredCapabilities`, and `BlobUploadFailed` variants in existing `app_invite_plans` text columns) (`#3516`).
+
+### Added
+
+- `SqliteAccountStorage::list_key_package_lifecycles` returning all persisted ciphersuite KeyPackage lifecycle rows, `SqliteAppStorage::sign_in_removals` listing recorded sign-in removal timestamps, and `SqliteAppStorage::dismiss_paired_secondary_sign_ins`.
+- Added ciphersuite-scoped private KeyPackage need storage helpers (`private_key_package_need_for_ciphersuite`, `put_private_key_package_need_for_ciphersuite`, `delete_private_key_package_need_for_ciphersuite`, and `list_private_key_package_needs_for_issuer`) cleared atomically when discarding a sibling (`#3975`).
+- Added migration `0246_widen_backup_recovery_keys` widening recovery public key length bounds to `BETWEEN 1 AND 8192` across `backup_recovery_key`, `backup_runs`, `backup_condemned_blobs`, `backup_schedule`, `backup_restore_catalog`, and `app_event_imports` (`#3975`).
+- Added `SqliteAppStorage::install_caches(&CacheRebuildContext)`. It drops, recreates and rebuilds, in one transaction, each cache whose registered version differs from the version in `cache_schema_versions`, and returns the rebuild's error with the old tables kept. `CacheRebuildContext` names the local account and its mention classifier, which the chat-list cache counts unread mentions with. `marmot-app` calls it on every account open; a host that opens account storage without `marmot-app` must call it once per open, before any read (#3505, #3506).
+- Added `SqliteAppStorage` helpers for R10-bounded held external-tree Welcomes, atomic held-to-sibling-stash transfer, verified encrypted blob LRU caching, and bounded/age-pruned Decision 7 expired-invite notices (`#3516`).
+
 ## 0.22.0 - 2026-12-06
 
 ### Breaking changes
