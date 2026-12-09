@@ -49,12 +49,16 @@ const EARLIEST_RETENTION_EXPIRY_AFTER_SQL: &str = "SELECT MIN(retention_expires_
      WHERE retention_expires_at IS NOT NULL
        AND retention_expires_at > ?1";
 
-/// The expired-row probe behind [`SqliteAppStorage::has_retention_expiry_at_or_before`],
-/// named so a test can pin its query plan to `idx_app_events_retention_expiry`.
-const RETENTION_EXPIRY_AT_OR_BEFORE_SQL: &str = "SELECT EXISTS(SELECT 1
+/// The expiring-group discovery behind
+/// [`SqliteAppStorage::groups_with_expiring_app_events`], named so a test can pin
+/// its query plan to `idx_app_events_retention_expiry`. It has neither
+/// `DISTINCT` nor `ORDER BY`: either one makes SQLite walk the group-leading
+/// index across every expiring row instead, so the caller deduplicates and
+/// sorts the groups.
+const GROUPS_WITH_EXPIRING_APP_EVENTS_SQL: &str = "SELECT group_id_hex
      FROM app_events
      WHERE retention_expires_at IS NOT NULL
-       AND retention_expires_at <= ?1)";
+       AND retention_expires_at <= ?1";
 pub use window::{ChatListWindowQuery, ChatListWindowRead};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -634,41 +638,25 @@ impl SqliteAppStorage {
 
     /// Distinct groups in `app_events` holding at least one row whose pinned
     /// source-epoch retention expiry has reached `now_seconds`, sorted by
-    /// group id. Scans the partial index
-    /// `idx_app_events_group_retention_expiry` (only rows with
-    /// `retention_expires_at IS NOT NULL`, keyed by `(group_id_hex,
-    /// retention_expires_at)`) so groups whose current policy is `0` or that
-    /// are absent from `chat_list_rows` are still discovered.
+    /// group id. Seeks the expiry-leading partial index
+    /// `idx_app_events_retention_expiry` (migration 0249, keyed by
+    /// `(retention_expires_at, group_id_hex)`) over expired rows only, then
+    /// deduplicates and sorts here, so its cost does not grow with rows that
+    /// expire later. Groups whose current policy is `0` or that are absent
+    /// from `chat_list_rows` are still discovered.
     pub fn groups_with_expiring_app_events(&self, now_seconds: u64) -> StorageResult<Vec<String>> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT DISTINCT group_id_hex
-                 FROM app_events
-                 WHERE retention_expires_at IS NOT NULL
-                   AND retention_expires_at <= ?1
-                 ORDER BY group_id_hex ASC",
-            )
+            .prepare_cached(GROUPS_WITH_EXPIRING_APP_EVENTS_SQL)
             .storage()?;
-        stmt.query_map([u64_to_i64(now_seconds)?], |row| row.get(0))
+        let mut groups = stmt
+            .query_map([u64_to_i64(now_seconds)?], |row| row.get(0))
             .storage()?
             .collect::<Result<Vec<String>, _>>()
-            .storage()
-    }
-
-    /// Whether any `app_events` row has a pinned retention expiry at or before
-    /// `seconds`, in any group. One seek of `idx_app_events_retention_expiry`
-    /// (migration 0249), where [`Self::groups_with_expiring_app_events`] walks
-    /// the group-leading index, so a caller can skip group discovery when
-    /// nothing has expired yet (mdk#3986).
-    pub fn has_retention_expiry_at_or_before(&self, seconds: u64) -> StorageResult<bool> {
-        let conn = self.lock()?;
-        conn.query_row_cached(
-            RETENTION_EXPIRY_AT_OR_BEFORE_SQL,
-            [u64_to_i64(seconds)?],
-            |row| row.get::<_, bool>(0),
-        )
-        .storage()
+            .storage()?;
+        groups.sort();
+        groups.dedup();
+        Ok(groups)
     }
 
     /// The earliest pinned source-epoch retention expiry in `app_events`

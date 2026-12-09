@@ -5589,39 +5589,18 @@ fn earliest_retention_expiry_after_finds_the_next_pinned_expiry_in_any_group() {
     assert_eq!(app.earliest_retention_expiry_after(400).unwrap(), None);
 }
 
-/// The expired-row probe answers for any group, at or before the time asked,
-/// and ignores rows without an expiry (mdk#3986).
+/// Expiring-group discovery seeks the expiry-leading index over expired rows
+/// only, rather than walking the group-leading index across every expiring
+/// row, so a group whose unread row keeps it deferred does not make each call
+/// cost its whole retained history (mdk#3986).
 #[test]
-fn has_retention_expiry_at_or_before_finds_an_expired_row_in_any_group() {
-    let store = setup_store();
-    let app = store.app_storage();
-    assert!(
-        !app.has_retention_expiry_at_or_before(u64::MAX >> 1)
-            .unwrap()
-    );
-
-    let mut hidden = live("hidden", 0, 100);
-    hidden.group_id_hex = "01".repeat(16);
-    app.record_app_event_with_retention(&hidden, Some(AppMessageRetentionDecision::new(100, 50)))
-        .unwrap();
-    let mut non_expiring = live("non-expiring", 0, 100);
-    non_expiring.group_id_hex = "02".repeat(16);
-    app.record_app_event(&non_expiring).unwrap();
-
-    assert!(!app.has_retention_expiry_at_or_before(149).unwrap());
-    assert!(app.has_retention_expiry_at_or_before(150).unwrap());
-}
-
-/// The expired-row probe is one seek of the expiry-leading partial index, so
-/// an account with nothing expired never walks expiring history (mdk#3986).
-#[test]
-fn has_retention_expiry_at_or_before_seeks_the_expiry_leading_index() {
+fn groups_with_expiring_app_events_seeks_the_expiry_leading_index() {
     let store = setup_store();
     let plan = store
         .lock()
         .unwrap()
         .prepare(&format!(
-            "EXPLAIN QUERY PLAN {RETENTION_EXPIRY_AT_OR_BEFORE_SQL}"
+            "EXPLAIN QUERY PLAN {GROUPS_WITH_EXPIRING_APP_EVENTS_SQL}"
         ))
         .unwrap()
         .query_map([0_i64], |row| row.get::<_, String>(3))
@@ -5631,7 +5610,7 @@ fn has_retention_expiry_at_or_before_seeks_the_expiry_leading_index() {
         .join("\n");
     assert!(
         plan.contains("SEARCH app_events USING COVERING INDEX idx_app_events_retention_expiry"),
-        "the expired-row probe must seek the expiry-leading index: {plan}"
+        "expiring-group discovery must seek the expiry-leading index: {plan}"
     );
 }
 

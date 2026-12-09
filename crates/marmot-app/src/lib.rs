@@ -4186,19 +4186,6 @@ impl MarmotApp {
             .groups_with_expiring_app_events(now_seconds)?)
     }
 
-    pub(crate) fn has_retention_expiry_at_or_before(
-        &self,
-        label: &str,
-        seconds: u64,
-    ) -> Result<bool, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
-        Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .has_retention_expiry_at_or_before(seconds)?)
-    }
-
     pub(crate) fn earliest_retention_expiry_after(
         &self,
         label: &str,

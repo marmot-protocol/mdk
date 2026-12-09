@@ -97,27 +97,27 @@ impl AppClient {
         let skew_now_seconds =
             now_ms.saturating_sub(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS) / 1_000;
         let label = &self.state.label;
-        let prunable_now = any_group_prunable(
-            self.app
-                .has_retention_expiry_at_or_before(label, skew_now_seconds)?,
-            || {
-                self.app
-                    .groups_with_expiring_app_events(label, skew_now_seconds)
-            },
-            |group_id_hex| {
-                let scan = self.app.retention_expiry_scan(
-                    label,
-                    group_id_hex,
-                    raw_now_seconds,
-                    skew_now_seconds,
-                )?;
-                Ok(decide_expired_group_action(&scan) == ExpiredGroupDecision::Prune)
-            },
-        )?;
+        // Groups holding a row expired by the skew-adjusted now, found with one
+        // seek of the expiry-leading index; one that would prune makes a sweep
+        // due now, with no need to read the next expiry.
+        for group_id_hex in self
+            .app
+            .groups_with_expiring_app_events(label, skew_now_seconds)?
+        {
+            let scan = self.app.retention_expiry_scan(
+                label,
+                &group_id_hex,
+                raw_now_seconds,
+                skew_now_seconds,
+            )?;
+            if decide_expired_group_action(&scan) == ExpiredGroupDecision::Prune {
+                return Ok(Some(now_ms));
+            }
+        }
         let next_expiry = self
             .app
             .earliest_retention_expiry_after(label, skew_now_seconds)?;
-        Ok(retention_sweep_due(now_ms, prunable_now, next_expiry))
+        Ok(next_expiry.map(sweep_due_for_expiry))
     }
 
     fn sweep_expired_retention_for_group(
@@ -166,43 +166,13 @@ impl AppClient {
     }
 }
 
-/// Whether some group would prune now. Only an account holding a row expired
-/// by the skew-adjusted now has groups to ask, and the expiry-leading index
-/// answers that with one seek, so an account with nothing expired never walks
-/// group discovery's group-leading index (mdk#3986). Groups are asked in turn
-/// until one would prune.
-fn any_group_prunable(
-    has_expired_rows: bool,
-    groups: impl FnOnce() -> Result<Vec<String>, AppError>,
-    mut prunes: impl FnMut(&str) -> Result<bool, AppError>,
-) -> Result<bool, AppError> {
-    if !has_expired_rows {
-        return Ok(false);
-    }
-    for group_id_hex in groups()? {
-        if prunes(&group_id_hex)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// `now_ms` when a group would prune now; otherwise the first moment a sweep
-/// prunes a row expiring at `next_expiry_seconds`: once that expiry is at or
-/// before the sweep's skew-adjusted now.
-fn retention_sweep_due(
-    now_ms: u64,
-    prunable_now: bool,
-    next_expiry_seconds: Option<u64>,
-) -> Option<u64> {
-    if prunable_now {
-        return Some(now_ms);
-    }
-    next_expiry_seconds.map(|seconds| {
-        seconds
-            .saturating_mul(1_000)
-            .saturating_add(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS)
-    })
+/// The first moment, in Unix milliseconds, a sweep can prune a row expiring at
+/// `expiry_seconds`: once that expiry is at or before the sweep's skew-adjusted
+/// now.
+fn sweep_due_for_expiry(expiry_seconds: u64) -> u64 {
+    expiry_seconds
+        .saturating_mul(1_000)
+        .saturating_add(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS)
 }
 
 fn run_retention_group_sweeps(
@@ -308,54 +278,19 @@ mod tests {
         assert_eq!(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS, 5_000);
     }
 
-    /// A prunable group makes a sweep due now; otherwise the next expiry is
-    /// due once the skew-adjusted now reaches it, which a sweep at that
-    /// instant confirms; and nothing pending is `None` (mdk#3986).
+    /// A future expiry is due once the sweep's skew-adjusted now reaches it,
+    /// which a sweep at that instant confirms, and saturates rather than wraps
+    /// (mdk#3986).
     #[test]
-    fn next_sweep_is_due_now_or_once_the_skew_adjusted_clock_reaches_the_next_expiry() {
-        const NOW_MS: u64 = 1_000_500;
+    fn an_expiry_is_due_once_the_skew_adjusted_clock_reaches_it() {
         const TOLERANCE_MS: u64 = 5_000;
-        assert_eq!(retention_sweep_due(NOW_MS, true, Some(2_000)), Some(NOW_MS));
-        assert_eq!(retention_sweep_due(NOW_MS, false, None), None);
-
-        let due = retention_sweep_due(NOW_MS, false, Some(2_000)).unwrap();
+        let due = sweep_due_for_expiry(2_000);
         assert_eq!(due, 2_000 * 1_000 + TOLERANCE_MS);
         // The sweep's own skew-adjusted second reaches the expiry exactly then,
         // and not a millisecond before.
         assert_eq!(due.saturating_sub(TOLERANCE_MS) / 1_000, 2_000);
         assert!((due - 1).saturating_sub(TOLERANCE_MS) / 1_000 < 2_000);
-
-        assert_eq!(
-            retention_sweep_due(NOW_MS, false, Some(u64::MAX)),
-            Some(u64::MAX)
-        );
-    }
-
-    /// An account with nothing expired never runs group discovery; one with
-    /// expired rows asks its groups in turn and stops at the first that would
-    /// prune (mdk#3986).
-    #[test]
-    fn only_an_account_with_expired_rows_runs_group_discovery() {
-        let nothing_expired = any_group_prunable(
-            false,
-            || panic!("group discovery ran with nothing expired"),
-            |_| panic!("a group was scanned with nothing expired"),
-        )
-        .unwrap();
-        assert!(!nothing_expired);
-
-        let mut asked = Vec::new();
-        let found = any_group_prunable(
-            true,
-            || Ok(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]),
-            |group| {
-                asked.push(group.to_owned());
-                Ok(group == "b")
-            },
-        )
-        .unwrap();
-        assert!(found);
-        assert_eq!(asked, ["a", "b"]);
+        assert_eq!(sweep_due_for_expiry(u64::MAX), u64::MAX);
     }
 
     #[test]

@@ -6152,8 +6152,8 @@ mod poll_response_edge_tests {
         );
     }
 
-    /// Migration 0249 adds the expiry-leading partial index the account-wide
-    /// next-expiry read seeks (mdk#3986).
+    /// Migration 0249 adds the expiry-leading partial index, then group, that
+    /// the account-wide retention reads seek (mdk#3986).
     #[test]
     fn migration_0249_creates_the_expiry_leading_retention_index_at_version_249() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -6167,7 +6167,7 @@ mod poll_response_edge_tests {
             )
             .unwrap();
         assert!(
-            index_sql.contains("app_events(retention_expires_at)")
+            index_sql.contains("app_events(retention_expires_at, group_id_hex)")
                 && index_sql.contains("WHERE retention_expires_at IS NOT NULL"),
             "the index leads with the expiry and stays partial: {index_sql}"
         );
