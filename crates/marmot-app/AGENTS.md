@@ -925,6 +925,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `EncryptingReader` (never write ciphertext or a plaintext snapshot to disk); `OutgoingUploads` releases every upload
   of a failed or dropped send (rows, then files). The worker's `promote_uploads` pass promotes owned uploads of
   confirmed messages and drops uploads whose file was lost. Keep chunks at 64 KiB and never build a whole-file `Vec`.
+  An upload a commit overtook (mdk#2158) is encrypted again from its staged files at the current epoch off the worker
+  (`StagedReupload`, at most `MAX_EPOCH_REUPLOADS` times, from the worker's upload completion) and rebound with
+  `rebind_attachment_uploads`, which moves `slot_json` and `source_epoch` together: the promotion and staged-upload
+  joins match on both, and checks that match on the slot alone follow it, since the slot moves too.
 - Downloaded attachment bodies are retained in the account's encrypted media store (`media-store` crate,
   `MarmotApp::account_media_store`, one per account; mdk#2314). Callers pass the database handle they already hold, so
   creating a store never opens a database; creation is admitted under the storage lifecycle guard like an open. Every media store call (publish, reuse check, reads,
