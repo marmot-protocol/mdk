@@ -42,7 +42,8 @@ use super::{
     DeviceLinkPromptState, DeviceLinkSnapshot, NewDeviceLinkState,
 };
 use crate::client::device_group::{
-    ConfirmedDeviceLink, LINK_DEADLINE_SECS, WELCOME_WAIT_SECS, device_slot,
+    CanonicalSlotResolution, ConfirmedDeviceLink, LINK_DEADLINE_SECS, WELCOME_WAIT_SECS,
+    device_slot,
 };
 use crate::client::device_renames::fresh_rename_id;
 use crate::client::{AppClient, WelcomeDelivery};
@@ -271,6 +272,9 @@ struct Prompt {
 
 struct Approval {
     link: ConfirmedLink,
+    /// Earliest timestamp for retrying this approval (used to pace directory
+    /// lookup retries without delaying `LinkDeviceUnsettled` retries).
+    retry_after: u64,
     retry_until: u64,
     /// When the new device stops waiting for its Welcome.
     wait_ends: u64,
@@ -1077,13 +1081,9 @@ impl AppClient {
     }
 
     async fn find_requested_key_packages(&mut self, now: u64) {
-        let (fetched, raw_records) = match self
+        let (slots, raw_records) = match self
             .app
-            .fetch_account_key_package_events_and_validated(
-                &self.state.label,
-                Vec::new(),
-                "device_pairing",
-            )
+            .read_account_key_package_slots_with_records(&self.state.label)
             .await
         {
             Ok(result) => result,
@@ -1126,57 +1126,99 @@ impl AppClient {
             }
             let event_id_hex = hex::encode(prompt.key_package_event_id.as_bytes());
             let ref_hex = hex::encode(prompt.key_package_ref.as_slice());
-            prompt.found = fetched
-                .iter()
-                .find(|candidate| {
-                    candidate.key_package_event_id == event_id_hex
-                        && candidate.key_package_ref_hex == ref_hex
-                })
-                .and_then(|matched| {
-                    let published_slot_id = device_slot(&matched.key_package_id).ok()?;
-                    let canonical_slot = marmot_session::key_package_metadata(&matched.key_package)
-                        .ok()
-                        .and_then(|meta| {
-                            crate::client::device_group::resolve_canonical_roster_slot(
-                                &account_id_hex,
-                                matched,
-                                &meta,
-                                &fetched,
-                            )
-                        });
-                    Some(FoundKeyPackage {
-                        slot: canonical_slot.unwrap_or(published_slot_id),
-                        canonical_slot,
-                        published_slot: matched.key_package_id.clone(),
-                        key_package: matched.key_package.clone(),
-                    })
-                });
-            if prompt.found.is_none()
-                && let Some((ciphersuite, pub_slot)) = raw_records.iter().find_map(|record| {
-                    if record.event.kind == 30443
-                        && record.event.id == event_id_hex
-                        && record.event.pubkey == account_id_hex
-                        && record.event.to_verified_nostr_event().is_ok()
-                    {
-                        let tags = record.event.tag_values("mls_ciphersuite");
-                        let cs = (tags.len() == 1)
-                            .then(|| parse_mls_ciphersuite_tag(tags[0]))
-                            .flatten()?;
-                        let pub_slot = record
-                            .event
-                            .tag_value("d")
-                            .and_then(|slot| device_slot(slot).ok());
-                        Some((cs, pub_slot))
-                    } else {
-                        None
-                    }
-                })
-                && let Some(missing_suite) = missing_ciphersuite(
-                    existing_group_ciphersuite,
-                    &supported_ciphersuites,
-                    ciphersuite,
-                )
+            if let Some(matched) = slots.all_valid_key_packages.iter().find(|candidate| {
+                candidate.fetched.key_package_event_id == event_id_hex
+                    && candidate.fetched.key_package_ref_hex == ref_hex
+            }) && let Ok(published_slot_id) = device_slot(&matched.fetched.key_package_id)
             {
+                let is_own = own_slot.is_some_and(|own| {
+                    published_slot_id == own
+                        || (matched.ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
+                            && published_slot_id
+                                == cgka_traits::app_components::derive_suite_slot(
+                                    &own,
+                                    matched.ciphersuite,
+                                ))
+                });
+                match crate::client::device_group::resolve_canonical_roster_slot(
+                    &account_id_hex,
+                    published_slot_id,
+                    matched.ciphersuite,
+                    &slots.all_valid_key_packages,
+                ) {
+                    CanonicalSlotResolution::Resolved(canonical_slot) => {
+                        prompt.found = Some(FoundKeyPackage {
+                            slot: canonical_slot,
+                            canonical_slot: Some(canonical_slot),
+                            published_slot: matched.fetched.key_package_id.clone(),
+                            key_package: matched.fetched.key_package.clone(),
+                        });
+                        continue;
+                    }
+                    CanonicalSlotResolution::AmbiguousPrimary => {
+                        prompt.found = Some(FoundKeyPackage {
+                            slot: published_slot_id,
+                            canonical_slot: None,
+                            published_slot: matched.fetched.key_package_id.clone(),
+                            key_package: matched.fetched.key_package.clone(),
+                        });
+                        continue;
+                    }
+                    CanonicalSlotResolution::MissingPrimary => {
+                        if is_own {
+                            own_sessions_to_drop.push(prompt.session_id);
+                        } else if missing_ciphersuite(
+                            existing_group_ciphersuite,
+                            &supported_ciphersuites,
+                            matched.ciphersuite,
+                        )
+                        .is_some()
+                        {
+                            prompt.unsupported_ciphersuite_slot =
+                                Some((published_slot_id, matched.ciphersuite));
+                            prompt.found = Some(FoundKeyPackage {
+                                slot: published_slot_id,
+                                canonical_slot: None,
+                                published_slot: matched.fetched.key_package_id.clone(),
+                                key_package: matched.fetched.key_package.clone(),
+                            });
+                        } else if slots.complete {
+                            prompt.found = Some(FoundKeyPackage {
+                                slot: published_slot_id,
+                                canonical_slot: None,
+                                published_slot: matched.fetched.key_package_id.clone(),
+                                key_package: matched.fetched.key_package.clone(),
+                            });
+                        } else {
+                            missing = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some((ciphersuite, pub_slot)) = raw_records.iter().find_map(|record| {
+                if record.event.kind == 30443
+                    && record.event.id == event_id_hex
+                    && record.event.pubkey == account_id_hex
+                    && record.event.to_verified_nostr_event().is_ok()
+                {
+                    let tags = record.event.tag_values("mls_ciphersuite");
+                    let cs = (tags.len() == 1)
+                        .then(|| parse_mls_ciphersuite_tag(tags[0]))
+                        .flatten()?;
+                    let pub_slot = record
+                        .event
+                        .tag_value("d")
+                        .and_then(|slot| device_slot(slot).ok());
+                    Some((cs, pub_slot))
+                } else {
+                    None
+                }
+            }) && let Some(missing_suite) = missing_ciphersuite(
+                existing_group_ciphersuite,
+                &supported_ciphersuites,
+                ciphersuite,
+            ) {
                 let is_own = own_slot.is_some_and(|own| {
                     pub_slot.is_some_and(|slot| {
                         slot == own
@@ -1548,22 +1590,28 @@ impl AppClient {
         let began = sent_at.min(now);
         let approval = Approval {
             link,
+            retry_after: 0,
             retry_until: began.saturating_add(LINK_RETRY_SECS),
             wait_ends: began.saturating_add(WELCOME_WAIT_SECS),
         };
         self.approve_link(approval, now).await;
     }
 
-    /// Retry each link the device group was too unsettled to commit. The
-    /// engine never queues a link, so the retry lives here, bounded by the new
-    /// device's Welcome wait.
+    /// Retry each link the device group was too unsettled to commit or whose
+    /// directory read was incomplete. The engine never queues a link, so the
+    /// retry lives here, bounded by the new device's Welcome wait.
     async fn retry_link_approvals(&mut self, now: u64) {
         let waiting: Vec<Approval> = self
             .device_pairing
             .prompts
             .iter_mut()
             .filter(|prompt| matches!(prompt.stage, Stage::Linking(_)))
-            .filter_map(|prompt| prompt.approval.take())
+            .filter_map(|prompt| {
+                let ready = prompt.approval.as_ref().is_some_and(|approval| {
+                    now >= approval.retry_after || now >= approval.retry_until
+                });
+                ready.then(|| prompt.approval.take()).flatten()
+            })
             .collect();
         for approval in waiting {
             self.approve_link(approval, now).await;
@@ -1619,12 +1667,20 @@ impl AppClient {
                 }
             }
             Err(error) if link_waits(&error, now, approval.retry_until) => {
+                let retry_after = if link_lookup_waits(&error) {
+                    now.saturating_add(KEY_PACKAGE_RETRY_SECS)
+                } else {
+                    0
+                };
                 tracing::debug!(
                     target: TARGET,
                     method = "approve_link",
-                    "the device group is unsettled; the link waits"
+                    error_kind = error.privacy_safe_kind(),
+                    "the link cannot be committed yet; waiting to retry"
                 );
                 if let Some(prompt) = self.device_pairing.prompt_mut(&session_id) {
+                    let mut approval = approval;
+                    approval.retry_after = retry_after;
                     prompt.approval = Some(approval);
                 }
             }
@@ -2735,13 +2791,22 @@ fn new_prompt_id() -> String {
     format!("link-{}", hex::encode(bytes))
 }
 
-/// Whether a link that failed with `error` waits for a later drive: only while
-/// the device group is unsettled, and only until `retry_until`.
-fn link_waits(error: &AppError, now: u64, retry_until: u64) -> bool {
+fn link_lookup_waits(error: &AppError) -> bool {
     matches!(
+        error,
+        AppError::DirectoryLookupIncomplete(_) | AppError::RelayDirectory(_)
+    )
+}
+
+/// Whether a link that failed with `error` waits for a later drive: while the
+/// device group is unsettled or canonical primary discovery is incomplete, and
+/// only until `retry_until`.
+fn link_waits(error: &AppError, now: u64, retry_until: u64) -> bool {
+    (matches!(
         error.as_engine_error(),
         Some(EngineError::LinkDeviceUnsettled { .. })
-    ) && now < retry_until
+    ) || link_lookup_waits(error))
+        && now < retry_until
 }
 
 fn pairing_refusal(error: PairingError) -> AppError {
@@ -2876,17 +2941,23 @@ fn prompt_matches_device(prompt: &Prompt, canonical_slot: Option<DeviceSlotId>) 
 mod tests {
     use super::*;
 
-    /// A link the device group was too unsettled to commit waits for a later
-    /// drive until the new device's Welcome wait would end; any other refusal
-    /// ends it at once.
+    /// A link whose device group was unsettled or whose directory read was
+    /// incomplete waits for a later drive until the new device's Welcome wait
+    /// would end; any other refusal ends it at once.
     #[test]
     fn a_link_waits_only_while_the_device_group_is_unsettled_and_the_new_device_waits() {
         let engine = |error| AppError::Account(marmot_session::AccountError::Engine(error));
         let unsettled = engine(EngineError::LinkDeviceUnsettled {
             group_id: GroupId::new(vec![1; 16]),
         });
+        let incomplete = AppError::DirectoryLookupIncomplete("aa".repeat(32));
+        let relay_dir = AppError::RelayDirectory("fetch failed".into());
         assert!(link_waits(&unsettled, 99, 100));
         assert!(!link_waits(&unsettled, 100, 100));
+        assert!(link_waits(&incomplete, 99, 100));
+        assert!(!link_waits(&incomplete, 100, 100));
+        assert!(link_waits(&relay_dir, 99, 100));
+        assert!(!link_waits(&relay_dir, 100, 100));
         assert!(!link_waits(
             &engine(EngineError::Other("refused".into())),
             99,
@@ -2894,6 +2965,16 @@ mod tests {
         ));
         assert!(!link_waits(
             &AppError::DeviceGroupRefused("roster_invalid"),
+            99,
+            100
+        ));
+        assert!(!link_waits(
+            &AppError::DeviceGroupRefused("slot_unavailable"),
+            99,
+            100
+        ));
+        assert!(!link_waits(
+            &AppError::DeviceGroupRefused("key_package_not_published"),
             99,
             100
         ));
