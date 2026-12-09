@@ -2652,7 +2652,7 @@ Prune messages past their disappearing-message retention. `now_ms` is the caller
 
 ### `marmot_next_retention_sweep_due`
 
-When `marmot_sweep_expired_retention` next has work to do. `now_ms` is the caller's wall clock. Sweep now when `due_at_ms` is at or before `now_ms`; stop waking when `has_due_at_ms` is false. Free with `marmot_retention_sweep_due_free`.
+When `marmot_sweep_expired_retention` next has work to do. `now_ms` is the caller's wall clock. Sweep now when `due_at_ms` is at or before `now_ms`; stop waking when `has_due_at_ms` is false. Ask again after a sweep, a sync, sending or recording a message, a retention change, marking messages read, or a block-list change; back off when a prune fails and keep a minimum gap between wakes. Free with `marmot_retention_sweep_due_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotnext_retention_sweep_due)
 

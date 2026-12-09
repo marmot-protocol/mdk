@@ -5589,6 +5589,30 @@ fn earliest_retention_expiry_after_finds_the_next_pinned_expiry_in_any_group() {
     assert_eq!(app.earliest_retention_expiry_after(400).unwrap(), None);
 }
 
+/// The next-expiry read is one seek of the expiry-leading partial index, not a
+/// walk of every expiring row, so its cost does not grow with retained
+/// history (mdk#3986).
+#[test]
+fn earliest_retention_expiry_after_seeks_the_expiry_leading_index() {
+    let store = setup_store();
+    let plan = store
+        .lock()
+        .unwrap()
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {EARLIEST_RETENTION_EXPIRY_AFTER_SQL}"
+        ))
+        .unwrap()
+        .query_map([0_i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH app_events USING COVERING INDEX idx_app_events_retention_expiry"),
+        "the next-expiry read must seek the expiry-leading index: {plan}"
+    );
+}
+
 /// mdk#3580: a device that stores a chat after it began (a sibling's copy,
 /// a restore) anchors its creation at that moment, after all the history it
 /// then imports. Creation orders only a chat with no activity; one with

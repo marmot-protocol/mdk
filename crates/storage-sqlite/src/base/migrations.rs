@@ -485,6 +485,8 @@ mod migration_0246_widen_backup_recovery_keys;
 mod migration_0247_ratchet_tree_reference_send;
 #[path = "migrations/0248_group_reinit_lineage.rs"]
 mod migration_0248_group_reinit_lineage;
+#[path = "migrations/0249_app_event_retention_expiry_index.rs"]
+mod migration_0249_app_event_retention_expiry_index;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1827,6 +1829,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0248_group_reinit_lineage",
         suspend_foreign_keys: &[],
         apply: migration_0248_group_reinit_lineage::apply,
+    },
+    Migration {
+        version: 249,
+        name: "0249_app_event_retention_expiry_index",
+        suspend_foreign_keys: &[],
+        apply: migration_0249_app_event_retention_expiry_index::apply,
     },
 ];
 
@@ -6141,6 +6149,27 @@ mod poll_response_edge_tests {
                     at: 250,
                 },
             ]
+        );
+    }
+
+    /// Migration 0249 adds the expiry-leading partial index the account-wide
+    /// next-expiry read seeks (mdk#3986).
+    #[test]
+    fn migration_0249_creates_the_expiry_leading_retention_index_at_version_249() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 249).unwrap();
+        let index_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_app_events_retention_expiry'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            index_sql.contains("app_events(retention_expires_at)")
+                && index_sql.contains("WHERE retention_expires_at IS NOT NULL"),
+            "the index leads with the expiry and stays partial: {index_sql}"
         );
     }
 }

@@ -70,10 +70,11 @@ impl AppClient {
 
     /// When [`Self::sweep_expired_retention`] next has work to do, as Unix
     /// milliseconds, so a host can schedule its background sweep instead of
-    /// waking on a fixed timer (mdk#3986). `None` means nothing will expire:
-    /// the host can stop waking until a message, a sync or a policy change
-    /// could add an expiring row, when it should ask again. A value at or
-    /// before `now_ms` means a sweep run now would prune.
+    /// waking on a fixed timer (mdk#3986). `None` means nothing will expire
+    /// yet. A value at or before `now_ms` means a sweep run now would prune.
+    /// Ask again after anything that can add or free an expiry: a sweep, a
+    /// sync, sending or recording a message, a retention change, marking
+    /// messages read, or a block-list change.
     ///
     /// Otherwise it is the earliest pinned expiry plus the sweep's clock-skew
     /// tolerance, the first moment a sweep could prune it, whatever the
@@ -83,8 +84,14 @@ impl AppClient {
     ///
     /// Rows that have expired but that the sweep defers because they are
     /// still unread have no deadline of their own and are left out: they wait
-    /// for the account to read them, not for a time. After marking messages
-    /// read, sweep again, or ask again to learn whether a sweep is now due.
+    /// for the account to read them, or for their sender to be blocked, not
+    /// for a time.
+    ///
+    /// A sweep whose prune fails leaves its rows, so the answer stays due
+    /// now: back off between sweeps rather than sweeping again at once. A due
+    /// time can also find nothing to prune, when a newer row inside the
+    /// tolerance or an unread one defers the group, so keep a minimum gap
+    /// between wakes. If this call fails, fall back to a timer.
     pub fn next_retention_sweep_due(&self, now_ms: u64) -> Result<Option<u64>, AppError> {
         let raw_now_seconds = now_ms / 1_000;
         let skew_now_seconds =

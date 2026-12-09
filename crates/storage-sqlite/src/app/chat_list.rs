@@ -41,6 +41,13 @@ pub use small_state::{
     SmallStateVersion,
 };
 use std::collections::{HashMap, HashSet};
+
+/// The account-wide next-expiry read behind [`SqliteAppStorage::earliest_retention_expiry_after`],
+/// named so a test can pin its query plan to `idx_app_events_retention_expiry`.
+const EARLIEST_RETENTION_EXPIRY_AFTER_SQL: &str = "SELECT MIN(retention_expires_at)
+     FROM app_events
+     WHERE retention_expires_at IS NOT NULL
+       AND retention_expires_at > ?1";
 pub use window::{ChatListWindowQuery, ChatListWindowRead};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -644,19 +651,19 @@ impl SqliteAppStorage {
 
     /// The earliest pinned source-epoch retention expiry in `app_events`
     /// strictly after `after_seconds`, or `None` when no row has one after it.
-    /// Reads the partial index [`Self::groups_with_expiring_app_events`] scans,
-    /// so, like it, it covers groups whose current policy is `0` and groups
-    /// absent from `chat_list_rows` (mdk#3986).
+    /// One seek of the expiry-leading partial index
+    /// `idx_app_events_retention_expiry` (migration 0249), so a host can ask
+    /// after every sync however much expiring history the account keeps. Like
+    /// [`Self::groups_with_expiring_app_events`], it covers groups whose
+    /// current policy is `0` and groups absent from `chat_list_rows`
+    /// (mdk#3986).
     pub fn earliest_retention_expiry_after(
         &self,
         after_seconds: u64,
     ) -> StorageResult<Option<u64>> {
         let conn = self.lock()?;
         conn.query_row_cached(
-            "SELECT MIN(retention_expires_at)
-             FROM app_events
-             WHERE retention_expires_at IS NOT NULL
-               AND retention_expires_at > ?1",
+            EARLIEST_RETENTION_EXPIRY_AFTER_SQL,
             [u64_to_i64(after_seconds)?],
             |row| {
                 let earliest: Option<i64> = row.get(0)?;

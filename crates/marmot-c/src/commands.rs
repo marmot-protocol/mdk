@@ -1618,7 +1618,9 @@ c_cmd! {
     /// When `marmot_sweep_expired_retention` next has work to do, given the
     /// caller's wall clock `now_ms`. Sweep now when `due_at_ms` is at or
     /// before `now_ms`; stop waking when it is unset. Expired rows the sweep
-    /// defers as unread are left out until they are read. Free with
+    /// defers as unread are left out until they are read. Ask again after a
+    /// sweep, a sync, a sent or recorded message, a retention change, a read or
+    /// a block-list change; back off when a prune fails. Free with
     /// `marmot_retention_sweep_due_free`.
     async fn marmot_next_retention_sweep_due(account_ref: str, now_ms: val u64) -> rec(MarmotRetentionSweepDue) = next_retention_sweep_due;
 }
