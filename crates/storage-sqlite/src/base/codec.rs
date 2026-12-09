@@ -371,6 +371,11 @@ pub(crate) fn unix_now_seconds() -> u64 {
         .as_secs()
 }
 
+/// Build a comma-separated placeholder list (`"?, ?, ..."`) for SQL `IN (...)` clauses.
+pub(crate) fn in_placeholders(len: usize) -> String {
+    std::iter::repeat_n("?", len).collect::<Vec<_>>().join(", ")
+}
+
 /// Current wall-clock seconds since the Unix epoch, saturating at `i64::MAX`.
 pub(crate) fn unix_now_seconds_i64() -> i64 {
     i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX)

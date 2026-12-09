@@ -146,6 +146,8 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("app_emoji_sets", Side::App, TableClass::Ledger),
     ("app_event_imports", Side::App, TableClass::Ledger),
     ("app_events", Side::App, TableClass::Ledger),
+    ("app_group_reinit_continuity", Side::App, TableClass::Ledger),
+    ("app_group_reinit_detached", Side::App, TableClass::LocalState),
     ("app_installed_emoji", Side::App, TableClass::LocalState),
     ("app_installed_emoji_sets", Side::App, TableClass::LocalState),
     ("app_installed_sticker_packs", Side::App, TableClass::LocalState),

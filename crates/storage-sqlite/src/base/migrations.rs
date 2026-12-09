@@ -489,6 +489,8 @@ mod migration_0248_group_reinit_lineage;
 mod migration_0249_app_event_retention_expiry_index;
 #[path = "migrations/0250_account_groups_reinitialized.rs"]
 mod migration_0250_account_groups_reinitialized;
+#[path = "migrations/0251_app_group_reinit_continuity.rs"]
+mod migration_0251_app_group_reinit_continuity;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1843,6 +1845,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0250_account_groups_reinitialized",
         suspend_foreign_keys: &[],
         apply: migration_0250_account_groups_reinitialized::apply,
+    },
+    Migration {
+        version: 251,
+        name: "0251_app_group_reinit_continuity",
+        suspend_foreign_keys: &[],
+        apply: migration_0251_app_group_reinit_continuity::apply,
     },
 ];
 
@@ -6426,5 +6434,119 @@ mod poll_response_edge_tests {
                 .unwrap();
             assert_eq!(remaining, vec![g3_hex.clone()], "table {table}");
         }
+    }
+
+    #[test]
+    fn migration_0251_creates_app_reinit_continuity_and_updates_chat_list_triggers_at_version_251()
+    {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 250).unwrap();
+
+        let g_reinit_hex = hex::encode([0xab; 16]);
+        let g_active_hex = hex::encode([0xcd; 16]);
+        let g_succ_hex = hex::encode([0xef; 16]);
+        conn.execute(
+            "INSERT INTO account_groups (group_id_hex, endpoint, reinitialized, updated_at)
+             VALUES (?1, '', 1, 100), (?2, '', 0, 100), (?3, '', 0, 100)",
+            params![&g_reinit_hex, &g_active_hex, &g_succ_hex],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows (group_id_hex, unread_count, updated_at)
+             VALUES (?1, 3, 100), (?2, 2, 100), (?3, 1, 100)",
+            params![&g_reinit_hex, &g_active_hex, &g_succ_hex],
+        )
+        .unwrap();
+
+        run_through(&mut conn, 251).unwrap();
+
+        let scope = |conn: &Connection, group_hex: &str| -> (i64, i64) {
+            conn.query_row(
+                "SELECT list_scope, list_unread FROM chat_list_rows WHERE group_id_hex = ?1",
+                params![group_hex],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        // Pre-existing reinitialized account group backfills list_scope = 2 (no stitched successor yet).
+        assert_eq!(scope(&conn, &g_reinit_hex), (2, 1));
+        assert_eq!(scope(&conn, &g_active_hex), (0, 1));
+
+        // Constraint checks: self-loop, uppercase hex, out-of-range suite, duplicate successor fail.
+        assert!(conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?1, 1, 33, 200)",
+            params![&g_reinit_hex],
+        ).is_err());
+        assert!(conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 1, 33, 200)",
+            params![g_reinit_hex.to_ascii_uppercase(), &g_succ_hex],
+        ).is_err());
+
+        // Inserting continuity edge moves predecessor to superseded (list_scope = 3, list_unread = 0).
+        conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 4, 33, 200)",
+            params![&g_reinit_hex, &g_succ_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_reinit_hex), (3, 0));
+
+        // Duplicate successor rejects.
+        assert!(conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 1, 33, 201)",
+            params![&g_active_hex, &g_succ_hex],
+        ).is_err());
+
+        // Deleting continuity edge recomputes scope from account_groups (`2` for reinitialized=1).
+        conn.execute(
+            "DELETE FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = ?1",
+            params![&g_reinit_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_reinit_hex), (2, 1));
+
+        // Active group transitions to 2 -> 3 -> 0 cleanly via reinitialized + continuity triggers.
+        conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 4, 33, 202)",
+            params![&g_active_hex, &g_succ_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_active_hex), (3, 0));
+        conn.execute(
+            "DELETE FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = ?1",
+            params![&g_active_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_active_hex), (0, 1));
+
+        // Detached tombstone table checks: rejects empty / uppercase hex, accepts canonical lowercase hex.
+        assert!(
+            conn.execute(
+                "INSERT INTO app_group_reinit_detached (predecessor_group_id_hex) VALUES ('')",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO app_group_reinit_detached (predecessor_group_id_hex) VALUES (?1)",
+                params![g_reinit_hex.to_ascii_uppercase()],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO app_group_reinit_detached (predecessor_group_id_hex) VALUES (?1)",
+            params![&g_reinit_hex],
+        )
+        .unwrap();
     }
 }

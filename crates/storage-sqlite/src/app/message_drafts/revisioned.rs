@@ -420,6 +420,11 @@ pub(super) fn check_revision_tx(
     conn: &Connection,
     expected: &MessageDraftRevision,
 ) -> Result<(), MessageDraftRevisionError> {
+    if crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, &expected.group_id_hex)?
+        != expected.group_id_hex
+    {
+        return Err(MessageDraftRevisionError::Conflict);
+    }
     if revision_tx(conn, &expected.group_id_hex)? != *expected {
         return Err(MessageDraftRevisionError::Conflict);
     }

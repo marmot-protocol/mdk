@@ -787,3 +787,510 @@ fn mute_times_round_to_whole_seconds_without_a_spurious_change() {
     );
     assert_eq!(sync(&store, &[], &rule).recorded, 0);
 }
+
+#[test]
+fn reinit_lineage_excludes_superseded_hops_shifts_read_positions_and_remaps_incoming_items() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let g1 = "01".repeat(16);
+    let g2 = "02".repeat(16);
+    let store = started_store(&[(&g1, false), (&g2, false)]);
+    let app = store.app_storage();
+
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(4),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(100),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(120).unwrap();
+
+    app.record_app_event(&delivered_chat(&g1, 1, 2, 100))
+        .unwrap();
+    app.record_app_event(&delivered_chat(&g2, 2, 1, 200))
+        .unwrap();
+
+    let rule = TestRule::new();
+
+    // Pinning/muting superseded G1 is ignored or redirected via head, and outgoing small state
+    // only emits items for canonical head G2, never G1.
+    app.set_chat_pinned(&g2, true).unwrap();
+    sync(&store, &[], &rule);
+    assert!(
+        app.small_state_items()
+            .unwrap()
+            .into_iter()
+            .all(|item| item.group_id_hex == g2)
+    );
+
+    // Incoming versioned Pin/Mute/Archive targeting legacy G1 remap onto head G2, while an
+    // incoming Read targeting G1 stays keyed under origin G1 until G2 itself holds a Read item.
+    let out = sync(
+        &store,
+        &[
+            versioned(
+                &g1,
+                SmallStateValue::Mute(MuteSetting::MutedUntil(500)),
+                1,
+                10,
+            ),
+            versioned(&g1, SmallStateValue::Archive(true), 1, 11),
+            read(&g1, 1, 200, 2),
+        ],
+        &rule,
+    );
+    assert!(out.archive_to_apply.contains(&(g2.clone(), true)));
+    assert!(!out.archive_to_apply.iter().any(|(id, _)| id == &g1));
+    let held_after_g1_sync = app.small_state_items().unwrap();
+    assert!(
+        held_after_g1_sync
+            .iter()
+            .filter(|item| item.name() != SmallStateItemName::Read)
+            .all(|item| item.group_id_hex == g2)
+    );
+    assert!(held_after_g1_sync.contains(&read(&g1, 1, 200, 2)));
+    assert!(
+        !held_after_g1_sync
+            .iter()
+            .any(|item| item.name() == SmallStateItemName::Read && item.group_id_hex == g2)
+    );
+
+    // Mark message in G2 read and verify ReadPosition supersedes G1's Read item and stores on G2's
+    // shifted hop order class.
+    app.mark_timeline_message_read(LOCAL, &g2, &message(2), &no_mentions)
+        .unwrap();
+    let stored_order_class: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = ?1",
+            rusqlite::params![&g2],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_order_class, 5);
+    sync(&store, &[], &rule);
+    assert!(
+        app.small_state_items()
+            .unwrap()
+            .into_iter()
+            .all(|item| item.group_id_hex == g2)
+    );
+    let read_pos = app
+        .small_state_items()
+        .unwrap()
+        .into_iter()
+        .find_map(|item| match item.value {
+            SmallStateValue::Read(pos) if item.group_id_hex == g2 => Some(pos),
+            _ => None,
+        })
+        .expect("head ReadPosition recorded");
+    assert_eq!(read_pos.message_id_hex, message(2));
+    assert_eq!(read_pos.epoch, 1);
+}
+
+#[test]
+fn reinit_archived_pin_drops_pin_position_clears_observed_for_unarchive_and_notifies_read() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let g1 = "21".repeat(32);
+    let g2 = "22".repeat(32);
+    let store = started_store(&[(&g1, false), (&g2, false)]);
+    let app = store.app_storage();
+    let rule = TestRule::new();
+
+    app.record_app_event(&delivered_chat(&g1, 1, 1, 100))
+        .unwrap();
+    app.record_app_event(&delivered_chat(&g2, 2, 1, 200))
+        .unwrap();
+    app.set_chat_pinned(&g1, true).unwrap();
+    assert_eq!(sync(&store, &[], &rule).recorded, 1);
+    app.mark_small_state_sent(&app.unsent_small_state_items().unwrap())
+        .unwrap();
+    save_groups(&store, &[(&g1, false), (&g2, true)]);
+
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(300),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(310).unwrap();
+
+    // Archived head has no chat_pin_positions row and clears `observed` so winning Pin(true) waits
+    // unobserved until unarchived without triggering a spurious Pin(false) broadcast.
+    assert!(pins(&store).is_empty());
+    let g2_observed: Option<String> = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT observed FROM small_state_items WHERE group_id_hex = ?1 AND item = 'pin'",
+            rusqlite::params![&g2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(g2_observed, None);
+
+    // Remapped Read item targeting legacy G1 emits SmallStateItemName::Read under applied[g2],
+    // while the unobserved archived Pin does not synthesize a bogus Pin(false) edit (the only
+    // recorded change is the local g2 Archive(true) flip from `save_groups`).
+    let out = sync(&store, &[read(&g1, 1, 200, 2)], &rule);
+    assert!(
+        !app.unsent_small_state_items()
+            .unwrap()
+            .iter()
+            .any(|item| matches!(item.value, SmallStateValue::Pin(_))),
+        "unobserved archived Pin must not re-emit Pin(false); recorded={}",
+        out.recorded
+    );
+    assert!(
+        out.applied
+            .get(&g2)
+            .is_some_and(|kinds| kinds.contains(&SmallStateItemName::Read)),
+        "remapped Read must notify SmallStateItemName::Read on head g2"
+    );
+}
+
+#[test]
+fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_across_sync() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let rule = TestRule::new();
+
+    // Case 1: G1 has synced v5 MutedUntil(MUTE_UNTIL) and G2 has synced v2 Muted (indefinite).
+    // Stitching G1 -> G2 must adopt v5's MutedUntil(MUTE_UNTIL * 1000) in
+    // chat_notification_settings AND keep `observed` in sync so the next sync records 0 changes
+    // instead of republishing v6.
+    {
+        let g1 = "41".repeat(32);
+        let g2 = "42".repeat(32);
+        let store = started_store(&[(&g1, false), (&g2, false)]);
+        let app = store.app_storage();
+
+        let _ = sync(
+            &store,
+            &[
+                versioned(
+                    &g1,
+                    SmallStateValue::Mute(MuteSetting::MutedUntil(MUTE_UNTIL)),
+                    5,
+                    1,
+                ),
+                versioned(&g2, SmallStateValue::Mute(MuteSetting::Muted), 2, 2),
+            ],
+            &rule,
+        );
+        let g1_settings = app.chat_notification_settings(&g1).unwrap();
+        assert!(g1_settings.muted);
+        assert_eq!(g1_settings.muted_until_ms, Some((MUTE_UNTIL * 1000) as i64));
+        let g2_settings = app.chat_notification_settings(&g2).unwrap();
+        assert!(g2_settings.muted);
+        assert_eq!(g2_settings.muted_until_ms, None);
+
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+                old_group_epoch: EpochId(3),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+        store.stitch_all_pending_reinit_continuity(310).unwrap();
+
+        let head_settings = app.chat_notification_settings(&g2).unwrap();
+        assert!(head_settings.muted);
+        assert_eq!(
+            head_settings.muted_until_ms,
+            Some((MUTE_UNTIL * 1000) as i64)
+        );
+        let next = sync(&store, &[], &rule);
+        assert_eq!(next.recorded, 0);
+        assert!(app.unsent_small_state_items().unwrap().is_empty());
+        assert_eq!(
+            app.small_state_items().unwrap(),
+            vec![versioned(
+                &g2,
+                SmallStateValue::Mute(MuteSetting::MutedUntil(MUTE_UNTIL)),
+                5,
+                1
+            )]
+        );
+    }
+
+    // Case 2 (reverse direction): G1 has v2 Muted and G2 has v5 Unmuted.
+    // Head G2 keeps v5 Unmuted (no row) and next sync emits 0 changes.
+    {
+        let g1 = "43".repeat(32);
+        let g2 = "44".repeat(32);
+        let store = started_store(&[(&g1, false), (&g2, false)]);
+        let app = store.app_storage();
+
+        let _ = sync(
+            &store,
+            &[
+                versioned(&g1, SmallStateValue::Mute(MuteSetting::Muted), 2, 1),
+                versioned(&g2, SmallStateValue::Mute(MuteSetting::Unmuted), 5, 2),
+            ],
+            &rule,
+        );
+        assert!(app.chat_notification_settings(&g1).unwrap().muted);
+        assert!(!app.chat_notification_settings(&g2).unwrap().muted);
+
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+                old_group_epoch: EpochId(3),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+        store.stitch_all_pending_reinit_continuity(310).unwrap();
+
+        assert!(!app.chat_notification_settings(&g2).unwrap().muted);
+        let next = sync(&store, &[], &rule);
+        assert_eq!(next.recorded, 0);
+        assert_eq!(
+            app.small_state_items().unwrap(),
+            vec![versioned(
+                &g2,
+                SmallStateValue::Mute(MuteSetting::Unmuted),
+                5,
+                2
+            )]
+        );
+    }
+
+    // Case 3 (conflicting pin): G1 has synced v5 Pin(false) and G2 has synced v2 Pin(true) (pinned).
+    // Stitching drops G2's pin slot and preserves v5 Pin(false) with 0 local re-emissions.
+    {
+        let g1 = "45".repeat(32);
+        let g2 = "46".repeat(32);
+        let store = started_store(&[(&g1, false), (&g2, false)]);
+        let app = store.app_storage();
+
+        let _ = sync(
+            &store,
+            &[
+                versioned(&g1, SmallStateValue::Pin(false), 5, 1),
+                versioned(&g2, SmallStateValue::Pin(true), 2, 2),
+            ],
+            &rule,
+        );
+        assert_eq!(pins(&store), vec![g2.clone()]);
+
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+                old_group_epoch: EpochId(3),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+        store.stitch_all_pending_reinit_continuity(310).unwrap();
+
+        assert!(pins(&store).is_empty());
+        let next = sync(&store, &[], &rule);
+        assert_eq!(next.recorded, 0);
+        assert_eq!(
+            app.small_state_items().unwrap(),
+            vec![versioned(&g2, SmallStateValue::Pin(false), 5, 1)]
+        );
+    }
+}
+
+#[test]
+fn reinit_predecessor_read_exports_and_syncs_across_two_stitched_stores_and_supersedes_on_head_read()
+ {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let g1 = "31".repeat(32);
+    let g2 = "32".repeat(32);
+    let stitch = |store: &SqliteAccountStorage| {
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+                old_group_epoch: EpochId(5),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+        store.stitch_all_pending_reinit_continuity(310).unwrap();
+    };
+    let seed_messages = |store: &SqliteAccountStorage| {
+        let app = store.app_storage();
+        app.record_app_event(&delivered_chat(&g1, 1, 5, 100))
+            .unwrap();
+        app.record_app_event(&delivered_chat(&g1, 2, 5, 110))
+            .unwrap();
+        app.record_app_event(&delivered_chat(&g2, 3, 1, 200))
+            .unwrap();
+    };
+
+    let store_a = started_store(&[(&g1, false), (&g2, false)]);
+    let store_b = started_store(&[(&g1, false), (&g2, false)]);
+    seed_messages(&store_a);
+    seed_messages(&store_b);
+    stitch(&store_a);
+    stitch(&store_b);
+    let app_a = store_a.app_storage();
+    let app_b = store_b.app_storage();
+    let rule = TestRule::new();
+
+    // 1. Store A reads a pre-upgrade G1 message through head G2 (higher raw epoch 5 than G2's epoch 1).
+    app_a
+        .mark_timeline_message_read(LOCAL, &g2, &message(1), &no_mentions)
+        .unwrap();
+    assert_eq!(sync(&store_a, &[], &rule).recorded, 1);
+    let outgoing_g1 = app_a.unsent_small_state_items().unwrap();
+    assert_eq!(outgoing_g1, vec![read(&g1, 5, 100, 1)]);
+    app_a.mark_small_state_sent(&outgoing_g1).unwrap();
+    assert_eq!(sync(&store_a, &[], &rule).recorded, 0);
+    assert!(app_a.unsent_small_state_items().unwrap().is_empty());
+
+    // 2. Store B ingests Store A's outgoing item: advances G2's read marker to G1 message 1 with zero echo.
+    let out_b = sync(&store_b, &outgoing_g1, &rule);
+    assert!(
+        out_b
+            .applied
+            .get(&g2)
+            .is_some_and(|kinds| kinds.contains(&SmallStateItemName::Read))
+    );
+    let (b_read_msg, b_read_class): (Option<String>, Option<i64>) = store_b
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT last_read_message_id_hex, last_read_order_class
+             FROM conversation_read_state WHERE group_id_hex = ?1",
+            rusqlite::params![&g2],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(b_read_msg.as_deref(), Some(message(1).as_str()));
+    assert_eq!(b_read_class, Some(1));
+    assert_eq!(sync(&store_b, &[], &rule).recorded, 0);
+    assert!(app_b.unsent_small_state_items().unwrap().is_empty());
+
+    // 3. Periodic broadcast on Store A re-emits the origin-keyed G1 Read item.
+    app_a
+        .begin_small_state_broadcast(500, 10, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        app_a.unsent_small_state_items().unwrap(),
+        vec![read(&g1, 5, 100, 1)]
+    );
+    app_a.mark_small_state_sent(&outgoing_g1).unwrap();
+
+    // 4. Store A reads G2 message 3 (lower raw epoch 1 < G1's epoch 5); G1's Read item is pruned.
+    app_a
+        .mark_timeline_message_read(LOCAL, &g2, &message(3), &no_mentions)
+        .unwrap();
+    assert_eq!(sync(&store_a, &[], &rule).recorded, 1);
+    let outgoing_g2 = app_a.unsent_small_state_items().unwrap();
+    assert_eq!(outgoing_g2, vec![read(&g2, 1, 200, 3)]);
+    let a_g1_read_rows: i64 = store_a
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM small_state_items WHERE group_id_hex = ?1 AND item = 'read'",
+            rusqlite::params![&g1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_g1_read_rows, 0);
+
+    // 5. Store B ingests G2 Read, prunes (G1, 'read'), advances to G2, and ignores stale (G1, Read).
+    let out_b2 = sync(&store_b, &outgoing_g2, &rule);
+    assert!(
+        out_b2
+            .applied
+            .get(&g2)
+            .is_some_and(|kinds| kinds.contains(&SmallStateItemName::Read))
+    );
+    let (b_read_msg_2, b_read_class_2): (Option<String>, Option<i64>) = store_b
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT last_read_message_id_hex, last_read_order_class
+             FROM conversation_read_state WHERE group_id_hex = ?1",
+            rusqlite::params![&g2],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(b_read_msg_2.as_deref(), Some(message(3).as_str()));
+    assert_eq!(b_read_class_2, Some(5));
+
+    // Replaying stale G1 Read must not regress Store B or resurrect a (G1, 'read') row.
+    let stale_out = sync(&store_b, &outgoing_g1, &rule);
+    assert!(stale_out.applied.is_empty());
+    let (b_after_stale, b_g1_read_rows): (Option<String>, i64) = {
+        let conn = store_b.lock().unwrap();
+        let msg = conn
+            .query_row(
+                "SELECT last_read_message_id_hex FROM conversation_read_state WHERE group_id_hex = ?1",
+                rusqlite::params![&g2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM small_state_items WHERE group_id_hex = ?1 AND item = 'read'",
+                rusqlite::params![&g1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (msg, count)
+    };
+    assert_eq!(b_after_stale.as_deref(), Some(message(3).as_str()));
+    assert_eq!(b_g1_read_rows, 0);
+
+    // 6. Store C whose read marker sits on a non-delivered pending send in G2 (with no delivered
+    // messages in G2) walks backwards down the chain and exports G1's latest delivered message.
+    let store_c = started_store(&[(&g1, false), (&g2, false)]);
+    let app_c = store_c.app_storage();
+    app_c
+        .record_app_event(&delivered_chat(&g1, 1, 5, 100))
+        .unwrap();
+    app_c
+        .record_app_event(&delivered_chat(&g1, 2, 5, 110))
+        .unwrap();
+    app_c
+        .record_app_event(&StoredAppEvent {
+            source_message_id_hex: None,
+            source_epoch: None,
+            direction: "sent".to_owned(),
+            sender: LOCAL.to_owned(),
+            ..delivered_chat(&g2, 9, 0, 150)
+        })
+        .unwrap();
+    stitch(&store_c);
+    app_c
+        .mark_timeline_message_read(LOCAL, &g2, &message(9), &no_mentions)
+        .unwrap();
+    assert_eq!(sync(&store_c, &[], &rule).recorded, 1);
+    assert_eq!(
+        app_c.unsent_small_state_items().unwrap(),
+        vec![read(&g1, 5, 110, 2)]
+    );
+}

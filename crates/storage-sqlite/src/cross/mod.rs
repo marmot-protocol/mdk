@@ -13,6 +13,7 @@ pub(crate) mod media_cleanup;
 pub(crate) mod migrated_template;
 pub(crate) mod outbound;
 pub(crate) mod projection;
+pub(crate) mod reinit_lineage;
 pub(crate) mod release;
 pub(crate) mod routes;
 #[cfg(test)]

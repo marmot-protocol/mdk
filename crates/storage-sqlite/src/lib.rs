@@ -203,6 +203,7 @@ pub use cross::group_state::StoredAccountGroupState;
 #[cfg(any(test, feature = "test-support"))]
 pub use cross::group_writes::expect_uncounted_writes_for_test;
 pub use cross::outbound::MessageDraftCommitObserver;
+pub use cross::reinit_lineage::StitchedReInitEdge;
 pub use protocol::handle::SqliteAccountStorage;
 #[expect(
     deprecated,
@@ -227,9 +228,9 @@ pub use shared::{
 
 pub(crate) use base::codec::{
     SQLITE_BIND_PARAMETER_CHUNK, SqliteResultExt, bool_i64, created_at_to_i64, deserialize,
-    epoch_to_i64, i64_to_u64, i64_to_usize, message_state_from_i64, message_state_to_i64,
-    optional_u64_to_i64, serialize, tags_from_json, u64_to_i64, unix_now_ms, unix_now_seconds,
-    unix_now_seconds_i64, usize_to_i64,
+    epoch_to_i64, i64_to_u64, i64_to_usize, in_placeholders, message_state_from_i64,
+    message_state_to_i64, optional_u64_to_i64, serialize, tags_from_json, u64_to_i64, unix_now_ms,
+    unix_now_seconds, unix_now_seconds_i64, usize_to_i64,
 };
 
 pub use app::timeline::reports::{
