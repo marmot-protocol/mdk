@@ -2181,6 +2181,7 @@ impl SqliteAppStorage {
             SecurePruneAppEventsMode::RecordedBefore(cutoff_recorded_at),
             local_account_id_hex,
             mention_classifier,
+            || {},
         )
     }
 
@@ -2196,11 +2197,33 @@ impl SqliteAppStorage {
         local_account_id_hex: &str,
         mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
     ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
+        self.secure_prune_expired_app_events_with_commit(
+            group_id_hex,
+            now,
+            local_account_id_hex,
+            mention_classifier,
+            || {},
+        )
+    }
+
+    /// Like [`Self::secure_prune_expired_app_events`], but calls `on_commit`
+    /// as soon as a transaction that pruned messages commits, before restoring
+    /// `secure_delete` or checkpointing the WAL. The callback runs while the
+    /// storage connection is locked and must not call back into storage.
+    pub fn secure_prune_expired_app_events_with_commit(
+        &self,
+        group_id_hex: &str,
+        now: u64,
+        local_account_id_hex: &str,
+        mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
+        on_commit: impl Fn(),
+    ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
         self.secure_prune_app_events(
             group_id_hex,
             SecurePruneAppEventsMode::ExpiredAt(now),
             local_account_id_hex,
             mention_classifier,
+            on_commit,
         )
     }
 
@@ -2222,8 +2245,11 @@ impl SqliteAppStorage {
             crate::app::timeline::TimelineProjectionUpdate,
         )>,
     > {
-        let (outcome, update) =
-            self.secure_prune_with(group_id_hex, "discard_failed_send", |tx| {
+        let (outcome, update) = self.secure_prune_with(
+            group_id_hex,
+            "discard_failed_send",
+            || {},
+            |tx| {
                 Ok(
                     match crate::app::timeline::discard_failed_send_tx(
                         tx,
@@ -2236,7 +2262,8 @@ impl SqliteAppStorage {
                         None => (Default::default(), None),
                     },
                 )
-            })?;
+            },
+        )?;
         Ok(update.map(|update| (outcome, update)))
     }
 
@@ -2246,8 +2273,9 @@ impl SqliteAppStorage {
         mode: SecurePruneAppEventsMode,
         local_account_id_hex: &str,
         mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
+        on_commit: impl Fn(),
     ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
-        self.secure_prune_with(group_id_hex, mode.trace_method(), |tx| {
+        self.secure_prune_with(group_id_hex, mode.trace_method(), on_commit, |tx| {
             let outcome = match mode {
                 SecurePruneAppEventsMode::RecordedBefore(cutoff) => {
                     crate::app::timeline::secure_prune_app_events_before_tx(
@@ -2279,6 +2307,7 @@ impl SqliteAppStorage {
         &self,
         group_id_hex: &str,
         method: &'static str,
+        on_commit: impl Fn(),
         prune: impl Fn(
             &rusqlite::Connection,
         ) -> StorageResult<(crate::app::timeline::SecurePruneAppEventsResult, T)>,
@@ -2306,6 +2335,9 @@ impl SqliteAppStorage {
                     merge_secure_prune_intent_tx(&tx, &group_id_hex, &outcome)?;
                 }
                 tx.commit().storage()?;
+                if outcome.pruned_messages != 0 {
+                    on_commit();
+                }
                 Ok((outcome, value))
             })();
             let restore = restore_secure_delete_pragma(&conn, original);

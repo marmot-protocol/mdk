@@ -668,18 +668,37 @@ const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<us
 
 type AccountStorages = HashMap<String, SqliteAccountStorage>;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TimelineReadRevision {
+    prune: u64,
+    lineage: u64,
+}
+
 struct TimelineReadPolicy {
     block_commit: Arc<tokio::sync::Mutex<()>>,
     prune_commit: RwLock<()>,
     prune_done: tokio::sync::Notify,
-    prune_revision: std::sync::atomic::AtomicU64,
+    revision: tokio::sync::watch::Sender<TimelineReadRevision>,
+}
+
+impl Default for TimelineReadPolicy {
+    fn default() -> Self {
+        Self {
+            block_commit: Default::default(),
+            prune_commit: Default::default(),
+            prune_done: Default::default(),
+            revision: tokio::sync::watch::Sender::new(TimelineReadRevision::default()),
+        }
+    }
 }
 
 impl TimelineReadPolicy {
-    fn prune_revision(&self) -> u64 {
-        self.prune_revision
-            .load(std::sync::atomic::Ordering::Acquire)
+    fn revision(&self) -> TimelineReadRevision {
+        *self.revision.borrow()
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<TimelineReadRevision> {
+        self.revision.subscribe()
     }
 
     fn pin_before_pruning(&self) -> std::sync::RwLockReadGuard<'_, ()> {
@@ -700,7 +719,7 @@ impl TimelineReadPolicy {
         }
     }
 
-    fn prune<T>(&self, apply: impl FnOnce() -> Result<(T, bool), AppError>) -> Result<T, AppError> {
+    fn commit_timeline_change<T>(&self, apply: impl FnOnce() -> T) -> T {
         struct WakeOnDrop<'a>(&'a tokio::sync::Notify);
         impl Drop for WakeOnDrop<'_> {
             fn drop(&mut self) {
@@ -714,13 +733,7 @@ impl TimelineReadPolicy {
             .prune_commit
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let result = apply();
-        // A checkpoint error can be returned after the deletion committed.
-        if !matches!(result, Ok((_, false))) {
-            self.prune_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-        result.map(|(value, _)| value)
+        apply()
     }
 }
 
@@ -7787,7 +7800,21 @@ impl MarmotApp {
         {
             return Err(AppError::GroupDisbanding(group_id_hex.to_owned()));
         }
-        let deleted = storage.delete_local_group_data(group_id_hex)?.did_delete();
+        let policy = self.timeline_read_policy(label);
+        let deleted = policy.commit_timeline_change(|| {
+            let stitched = storage
+                .app_storage()
+                .reinit_lineage_chain_hex(&normalized_group_id_hex)?
+                .len()
+                > 1;
+            let result = storage.delete_local_group_data(group_id_hex);
+            if stitched && !matches!(&result, Ok(outcome) if !outcome.did_delete()) {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.lineage = revision.lineage.wrapping_add(1));
+            }
+            Ok::<_, AppError>(result?.did_delete())
+        })?;
         self.inner.presentation_signals.wake_account(label);
         self.inner
             .chat_list_projection_stale
@@ -8654,36 +8681,52 @@ impl MarmotApp {
         links: &[history_bundle::ReInitLink],
     ) -> Result<(usize, Option<AppProjectionUpdate>, bool), AppError> {
         let storage = self.account_storage(label)?;
-        cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
-            let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
-            let mut linked = false;
-            for link in links.iter().rev() {
-                linked |= storage.ensure_hidden_reinit_predecessor_for_import(
-                    &link.predecessor,
-                    &link.successor,
-                    link.old_epoch,
-                    link.ciphersuite,
-                    stitched_at,
+        let import = || {
+            cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
+                let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
+                let mut linked = false;
+                for link in links.iter().rev() {
+                    linked |= storage.ensure_hidden_reinit_predecessor_for_import(
+                        &link.predecessor,
+                        &link.successor,
+                        link.old_epoch,
+                        link.ciphersuite,
+                        stitched_at,
+                    )?;
+                }
+                let import = storage.app_storage().import_app_events_with_provenance(
+                    group_id_hex,
+                    source,
+                    events,
+                    unix_now_seconds(),
                 )?;
+                if import.update.changes.is_empty() {
+                    return Ok((import.imported, None, linked));
+                }
+                let head_hex = storage
+                    .app_storage()
+                    .resolve_reinit_lineage_head_hex_rw(&import.update.group_id_hex)?;
+                let mut storage_update = import.update;
+                if head_hex != storage_update.group_id_hex {
+                    storage_update.group_id_hex = head_hex;
+                }
+                self.app_projection_update(label, storage_update)
+                    .map(|update| (import.imported, Some(update), linked))
+            })
+        };
+        if links.is_empty() {
+            return import();
+        }
+        // A prepended history hop shifts the display coordinates of existing rows.
+        let policy = self.timeline_read_policy(label);
+        policy.commit_timeline_change(|| {
+            let result = import()?;
+            if result.2 {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.lineage = revision.lineage.wrapping_add(1));
             }
-            let import = storage.app_storage().import_app_events_with_provenance(
-                group_id_hex,
-                source,
-                events,
-                unix_now_seconds(),
-            )?;
-            if import.update.changes.is_empty() {
-                return Ok((import.imported, None, linked));
-            }
-            let head_hex = storage
-                .app_storage()
-                .resolve_reinit_lineage_head_hex_rw(&import.update.group_id_hex)?;
-            let mut storage_update = import.update;
-            if head_hex != storage_update.group_id_hex {
-                storage_update.group_id_hex = head_hex;
-            }
-            self.app_projection_update(label, storage_update)
-                .map(|update| (import.imported, Some(update), linked))
+            Ok(result)
         })
     }
 
@@ -9046,15 +9089,20 @@ impl MarmotApp {
         let account = self.account_home().account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         let storage = self.account_storage(&account.label)?.app_storage();
-        self.timeline_read_policy(&account.label).prune(|| {
-            let result = storage.secure_prune_expired_app_events(
+        let policy = self.timeline_read_policy(&account.label);
+        policy.commit_timeline_change(|| {
+            let result = storage.secure_prune_expired_app_events_with_commit(
                 group_id_hex,
                 now,
                 &account.account_id_hex,
                 &classifier,
+                || {
+                    policy
+                        .revision
+                        .send_modify(|revision| revision.prune = revision.prune.wrapping_add(1));
+                },
             )?;
-            let changed = result.pruned_messages != 0;
-            Ok((result.into(), changed))
+            Ok(result.into())
         })
     }
 

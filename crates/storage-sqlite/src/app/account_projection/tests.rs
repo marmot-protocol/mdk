@@ -1958,6 +1958,8 @@ fn secure_prune_retry_after_reopen_recovers_committed_outcome() {
         ..SqliteStorageOptions::default()
     };
     let store = open_plaintext_file(&db_path, options.clone());
+    let commits = std::cell::Cell::new(0);
+    let on_commit = || commits.set(commits.get() + 1);
     let with_media = |id: &str, at: u64, hash: &str| {
         let mut event = app_event(id, "aa", at);
         event.tags = vec![vec![
@@ -1971,7 +1973,10 @@ fn secure_prune_retry_after_reopen_recovers_committed_outcome() {
     let later_hash = "dc".repeat(32);
     store
         .app_storage()
-        .record_app_event(&with_media("old-aa", 10, &media_hash))
+        .record_app_event_with_retention(
+            &with_media("old-aa", 10, &media_hash),
+            Some(AppMessageRetentionDecision::new(10, 5)),
+        )
         .unwrap();
 
     let reader = rusqlite::Connection::open(&db_path).unwrap();
@@ -1982,12 +1987,13 @@ fn secure_prune_retry_after_reopen_recovers_committed_outcome() {
 
     let pending = store
         .app_storage()
-        .secure_prune_app_events_before("aa", 15, "local", &no_mentions)
+        .secure_prune_expired_app_events_with_commit("aa", 15, "local", &no_mentions, on_commit)
         .expect("checkpoint contention is a committed result with pending erasure");
 
     assert_eq!(pending.pruned_messages, 1);
     assert_eq!(pending.media_ciphertext_sha256, vec![media_hash.clone()]);
     assert!(pending.erasure_pending);
+    assert_eq!(commits.get(), 1);
     assert_eq!(
         store.app_storage().app_message_count().unwrap(),
         0,
@@ -1998,7 +2004,10 @@ fn secure_prune_retry_after_reopen_recovers_committed_outcome() {
     // caller deletes encrypted media by these hashes.
     store
         .app_storage()
-        .record_app_event(&with_media("later-aa", 20, &later_hash))
+        .record_app_event_with_retention(
+            &with_media("later-aa", 20, &later_hash),
+            Some(AppMessageRetentionDecision::new(20, 5)),
+        )
         .unwrap();
     let both = crate::SecurePruneAppEventsResult {
         pruned_messages: 2,
@@ -2009,17 +2018,24 @@ fn secure_prune_retry_after_reopen_recovers_committed_outcome() {
     assert_eq!(
         store
             .app_storage()
-            .secure_prune_app_events_before("aa", 25, "local", &no_mentions)
+            .secure_prune_expired_app_events_with_commit(
+                "aa",
+                25,
+                "local",
+                &no_mentions,
+                on_commit,
+            )
             .unwrap(),
         both
     );
+    assert_eq!(commits.get(), 2);
     reader.execute_batch("COMMIT").unwrap();
     drop(reader);
     drop(store);
 
     let store = open_plaintext_file(&db_path, options).app_storage();
     let outcome = store
-        .secure_prune_app_events_before("aa", 25, "local", &no_mentions)
+        .secure_prune_expired_app_events_with_commit("aa", 25, "local", &no_mentions, on_commit)
         .expect("retry after reopen must re-drive the durable pending checkpoint");
     assert_eq!(
         outcome,
@@ -2028,15 +2044,21 @@ fn secure_prune_retry_after_reopen_recovers_committed_outcome() {
             ..both
         }
     );
+    assert_eq!(
+        commits.get(),
+        2,
+        "checkpoint retry does not commit another prune"
+    );
 
     let empty = store
-        .secure_prune_app_events_before("aa", 25, "local", &no_mentions)
+        .secure_prune_expired_app_events_with_commit("aa", 25, "local", &no_mentions, on_commit)
         .unwrap();
     assert_eq!(
         empty,
         crate::SecurePruneAppEventsResult::default(),
         "the committed result is consumed exactly once after checkpoint completion"
     );
+    assert_eq!(commits.get(), 2, "no-op does not commit another prune");
 }
 
 #[test]

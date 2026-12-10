@@ -1950,7 +1950,7 @@ fn timeline_window(
         page,
         window_limit,
         generation: 0,
-        prune_revision: 0,
+        revision: Default::default(),
         pruned_upper_bound: None,
     }
 }
@@ -1972,6 +1972,7 @@ fn timeline_window_handle(
             label,
             storage,
             policy: Arc::default(),
+            hydrate_preview: Arc::new(|_| {}),
             turn: tokio::sync::RwLock::new(()),
         }),
     }
@@ -1997,6 +1998,7 @@ fn timeline_subscription_with(
         .chat_presentation_version()
         .unwrap()
         .store_epoch;
+    let revision_changes = window.source.policy.subscribe();
     let subscription = RuntimeTimelineMessagesSubscription {
         policy_window_size,
         window,
@@ -2005,9 +2007,12 @@ fn timeline_subscription_with(
         block_changes,
         policy_store_epoch,
         read_policy_revision: 0,
-        read_prune_revision: 0,
+        read_revision: Default::default(),
         pending_read: None,
         priority_refresh: None,
+        revision_changes,
+        published_revision: Default::default(),
+        deferred_signal: None,
         closed: false,
     };
     (block_policy, subscription)
@@ -2378,7 +2383,11 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
                 sender: account.account_id_hex.clone(),
                 plaintext: id.to_owned(),
                 kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-                tags: Vec::new(),
+                tags: if id == "new" {
+                    vec![vec!["imeta".into(), "m image/png".into()]]
+                } else {
+                    Vec::new()
+                },
                 source_epoch: Some(7),
                 retention,
                 recorded_at: Some(at),
@@ -2430,7 +2439,7 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
         15,
         Some(crate::AppMessageRetentionDecision::new(15, 5)),
     );
-    let paginated = runtime
+    let mut paginated = runtime
         .subscribe_timeline_messages("alice", query)
         .await
         .unwrap();
@@ -2438,6 +2447,19 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
         timeline_ids(&paginated.take_snapshot()),
         ["kept", "expired"]
     );
+    let mut parked = runtime
+        .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
+        .await
+        .unwrap();
+    let mut idle_receive = std::pin::pin!(parked.recv());
+    assert!(futures::poll!(&mut idle_receive).is_pending());
+    assert_eq!(
+        app.secure_prune_expired_account_app_events("alice", "aa", 19)
+            .unwrap()
+            .pruned_messages,
+        0
+    );
+    assert!(futures::poll!(&mut idle_receive).is_pending());
     let mut detached = runtime
         .subscribe_timeline_messages(
             "alice",
@@ -2494,6 +2516,32 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
         .unwrap();
     assert_eq!(pruned.pruned_messages, 1);
     drop(commit);
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = idle_receive.await else {
+        panic!("a committed prune must wake a parked receiver");
+    };
+    assert!(!timeline_ids(&page).contains(&"expired".into()));
+
+    let window = paginated.window_handle();
+    let real_query = window.inner.lock().unwrap().query.clone();
+    let (started, query_started) = tokio::sync::oneshot::channel();
+    let (release, query_release) = tokio::sync::oneshot::channel::<()>();
+    let barrier = StdMutex::new(Some((started, query_release)));
+    window.inner.lock().unwrap().query = Arc::new(move |query| {
+        if let Some((started, release)) = barrier.lock().unwrap().take() {
+            started.send(()).unwrap();
+            release.blocking_recv().unwrap();
+        }
+        real_query(query)
+    });
+    let page_task = tokio::spawn(async move { window.paginate_backwards(1).await });
+    query_started.await.unwrap();
+    page_task.abort();
+    assert!(page_task.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = paginated.recv().await else {
+        panic!("cancelled pagination must not consume the host's repair");
+    };
+    assert_eq!(timeline_ids(&page), ["kept"]);
 
     let Some(RuntimeTimelineMessageUpdate::Page { page }) = detached.recv().await else {
         panic!("repair must remove the pruned cursor without re-anchoring");
@@ -2512,6 +2560,15 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
         timeline_ids(&detached.take_snapshot()),
         ["older", "kept", "late"]
     );
+    late_tx
+        .send(TimelineSubscriptionSignal::PolicyRefresh)
+        .await
+        .unwrap();
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = detached.recv().await else {
+        panic!("a policy refresh must preserve the detached viewport");
+    };
+    assert!(page.has_more_after);
+    assert_eq!(timeline_ids(&page), ["older", "kept", "late"]);
     assert_eq!(
         timeline_ids(&filtered.paginate_backwards(1).await.unwrap()),
         ["first", "older", "kept"]
@@ -2543,6 +2600,9 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
             .collect::<Vec<_>>(),
         ["new"]
     );
+    let preview = delta.update.chat_list_row.unwrap().last_message.unwrap();
+    assert_eq!(preview.attachment_count, 1);
+    assert!(preview.attachment_kind.is_some());
     assert_eq!(
         timeline_ids(&subscription.take_snapshot()),
         ["older", "kept", "new"]
@@ -2551,10 +2611,42 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
         timeline_ids(&paginated.paginate_backwards(1).await.unwrap()),
         ["older", "kept"]
     );
+
+    let loaded = subscription.take_snapshot().messages.pop().unwrap();
+    let (block_tx, block_updates) = mpsc::channel(1);
+    subscription.updates = block_updates;
+    block_tx
+        .send(signal(AppProjectionUpdate {
+            group_id_hex: "aa".into(),
+            ..projection_for(vec![loaded])
+        }))
+        .await
+        .unwrap();
+    let blocked = app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .adopt_block_list(
+            &storage_sqlite::StoredBlockList {
+                event_id: "block-after-prune".into(),
+                event_created_at: 21,
+                ..Default::default()
+            },
+            &[(account.account_id_hex.clone(), false)],
+            21,
+            &account.account_id_hex,
+            &|_, _| false,
+        )
+        .unwrap();
+    assert!(blocked);
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = subscription.recv().await else {
+        panic!("a newly blocked loaded row needs a replacement page before replay");
+    };
+    assert!(page.messages.is_empty());
     runtime.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_subscription_closes_when_lineage_refresh_fails() {
     let store = ScriptedTimelineStore::new_results(vec![Err(AppError::Storage(
         cgka_traits::storage::StorageError::Busy("test read failure".into()),
@@ -2568,7 +2660,13 @@ async fn timeline_subscription_closes_when_lineage_refresh_fails() {
         rx,
         lifecycle.subscribe_shutdown(),
     );
-    subscription.window.switch_lineage("bb".into()).await;
+    subscription
+        .window
+        .inner
+        .lock()
+        .unwrap()
+        .base_query
+        .group_id_hex = Some("bb".into());
     tx.send(TimelineSubscriptionSignal::Refresh).await.unwrap();
     tx.send(TimelineSubscriptionSignal::Projection(Box::new(
         RuntimeProjectionUpdate {
@@ -2585,6 +2683,97 @@ async fn timeline_subscription_closes_when_lineage_refresh_fails() {
     assert!(subscription.recv().await.is_none());
     assert!(tx.is_closed());
     assert!(subscription.recv().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_subscription_rehydrates_queued_projections_after_lineage_remap() {
+    let store = ScriptedTimelineStore::new(vec![
+        timeline_test_page(&[("head-1", 20), ("head-2", 30)], true, false),
+        timeline_test_page(&[("older", 5)], false, true),
+    ]);
+    let lifecycle = RuntimeLifecycle::new();
+    let (tx, rx) = mpsc::channel(2);
+    let (_block_policy, mut subscription) = timeline_subscription_with(
+        &store,
+        timeline_test_page(&[("predecessor", 1)], false, false),
+        2,
+        rx,
+        lifecycle.subscribe_shutdown(),
+    );
+    subscription
+        .window
+        .inner
+        .lock()
+        .unwrap()
+        .base_query
+        .group_id_hex = Some("AA".into());
+    let storage = subscription.window.source.storage.app_storage();
+    storage
+        .record_app_event(&storage_sqlite::StoredAppEvent {
+            group_id_hex: "aa".into(),
+            message_id_hex: "fresh".into(),
+            source_message_id_hex: None,
+            source_epoch: None,
+            direction: "received".into(),
+            sender: "sender".into(),
+            plaintext: "durable text".into(),
+            kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: Vec::new(),
+            recorded_at: 15,
+            received_at: 15,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+    let mut queued = timeline_test_record("fresh", 15);
+    queued.group_id_hex = "aa".into();
+    queued.lineage_hop_index = 1;
+    queued.plaintext = "old contents".into();
+    tx.send(TimelineSubscriptionSignal::Projection(Box::new(
+        RuntimeProjectionUpdate {
+            account_id_hex: "alice".into(),
+            account_label: "alice".into(),
+            update: AppProjectionUpdate {
+                group_id_hex: "aa".into(),
+                ..projection_for(vec![queued])
+            },
+        },
+    )))
+    .await
+    .unwrap();
+    drop(tx);
+    let commit = subscription
+        .window
+        .source
+        .policy
+        .block_commit
+        .clone()
+        .lock_owned()
+        .await;
+    let mut receive = Box::pin(subscription.recv());
+    assert!(futures::poll!(&mut receive).is_pending());
+    drop(receive);
+    let policy = &subscription.window.source.policy;
+    policy.commit_timeline_change(|| {
+        policy
+            .revision
+            .send_modify(|revision| revision.lineage += 1)
+    });
+    drop(commit);
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = subscription.recv().await else {
+        panic!("a remapped lineage needs a fresh page");
+    };
+    assert_eq!(timeline_ids(&page), ["head-1", "head-2"]);
+    let page = subscription.paginate_backwards(1).await.unwrap();
+    assert!(page.has_more_after);
+    let Some(RuntimeTimelineMessageUpdate::Projection(delta)) = subscription.recv().await else {
+        panic!("a queued projection should use the current row without re-anchoring");
+    };
+    assert_eq!(delta.update.timeline_messages[0].plaintext, "durable text");
+    assert_eq!(delta.update.timeline_messages[0].lineage_hop_index, 0);
+    let page = subscription.take_snapshot();
+    assert!(page.has_more_after);
+    assert_eq!(timeline_ids(&page), ["fresh", "head-1"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3391,7 +3580,7 @@ async fn refresh_install_is_dropped_when_window_paginated_during_query() {
 
     // recv() captures the refresh request (a generation snapshot) before
     // awaiting the store.
-    let (_query_fn, _query, _head_query, generation, _) = handle.refresh_request();
+    let (_query_fn, _query, _head_query, generation, _, _) = handle.refresh_request();
 
     // A concurrent pagination lands while the refresh query is "in flight".
     let paginated = handle.paginate_backwards(2).await.expect("paginate");
@@ -3401,7 +3590,7 @@ async fn refresh_install_is_dropped_when_window_paginated_during_query() {
     let installed = handle.install_refresh(
         timeline_test_page(&[("c", 30), ("d", 40)], true, false),
         generation,
-        0,
+        Default::default(),
     );
     assert!(installed.is_none());
     assert_eq!(timeline_ids(&handle.snapshot()), vec!["a", "b", "c", "d"]);

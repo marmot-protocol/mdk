@@ -426,13 +426,12 @@ fn slice(
     };
     let pagination = ValidatedPagination {
         direction,
-        cursor_at: None,
-        cursor_message_id_hex: None,
         cursor_order: key.cloned(),
         inclusive: true,
         limit,
+        ..Default::default()
     };
-    let rows = select_timeline_rows_tx(conn, &query, &pagination, true, true, Some(chain))?;
+    let rows = select_timeline_rows_tx(conn, &query, &pagination, true, true, Some(chain), None)?;
     let more = rows.len() > limit;
     let mut rows = rows.into_iter().take(limit).collect::<Vec<_>>();
     if direction != CursorDirection::After {
