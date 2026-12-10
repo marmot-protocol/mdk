@@ -7,7 +7,7 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
 
 ## Integration binaries (6)
 
-- `app_runtime_journeys/main.rs` — public-runtime journeys (root), `app_runtime_interaction_journeys`, `app_runtime_adapter`, `public_app_families`, `app_generated_variance`
+- `app_runtime_journeys/main.rs` — public-runtime journeys (root), `app_runtime_interaction_journeys`, `app_runtime_adapter`, `public_app_families`, `app_generated_variance`, `app_reinit_auto_upgrade` (`pq-ciphersuites-experimental`)
 - `convergence_verification/main.rs` — `adversarial_reliability_campaigns`, `independent_reference_model`, `lifecycle_model`, `mutation_adequacy`, `policy_sweeps` (`test-policy-overrides`), `protocol_decision_gate`, `route_assurance`, `semantic_reduction`
 - `process_orchestrator.rs` — standalone process-group orchestrator (exclusive nextest group)
 - `proptest_invariants.rs` — standalone property suite (`conformance-slow`)
@@ -62,6 +62,12 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
     one device with a removal and reopen, two admins editing different profile fields at the same instant, a
     concurrent invite plus rename, a member removed while its device is closed, a voluntary leave with three
     remaining auto-committers, and the explicit slow manual self-update. Same harness and evidence layout as `app_runtime_journeys.rs`; see `../APP_PATH_COVERAGE.md`.
+
+- **File:** `app_runtime_journeys/app_reinit_auto_upgrade.rs`
+  - **Owns:** The public automatic `ReInit` upgrade journey (mdk#3976): a direct message under MDK's default tiers and
+    a three-member group whose two co-admins fire at once each settle on one post-quantum successor, with chat lists,
+    unread counts and timelines free of kinds 462/463 and messaging afterwards. Compiled only with
+    `pq-ciphersuites-experimental`; ignored without `test-policy-overrides` (`just simulator-pq-auto-upgrade`).
 
 - **File:** `convergence_verification/adversarial_reliability_campaigns.rs`
   - **Owns:** `adversarial-reliability/v1` catalog coverage, small headline regressions, and the ignored sustained,

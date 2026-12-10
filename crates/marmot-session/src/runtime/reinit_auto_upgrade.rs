@@ -166,19 +166,7 @@ where
     /// The strongest configured ciphersuite `group_ciphersuite` may upgrade
     /// to, if any.
     fn reinit_auto_upgrade_target(&self, group_ciphersuite: u16) -> Option<u16> {
-        use cgka_engine::reinit::{ciphersuite_security_rank, is_allowed_reinit_upgrade};
-        let current = cgka_engine::Ciphersuite::try_from(group_ciphersuite).ok()?;
-        self.session
-            .supported_ciphersuite_ids()
-            .into_iter()
-            .filter_map(|id| {
-                let suite = cgka_engine::Ciphersuite::try_from(id).ok()?;
-                is_allowed_reinit_upgrade(current, suite)
-                    .then(|| ciphersuite_security_rank(suite).map(|rank| (rank, id)))
-                    .flatten()
-            })
-            .max()
-            .map(|(_, id)| id)
+        reinit_upgrade_target(group_ciphersuite, &self.session.supported_ciphersuite_ids())
     }
 
     /// The schedule `group_id` should have now, or `None` when this device
@@ -664,6 +652,24 @@ impl MaintenanceTiming {
     fn reinit_auto_upgrade_delay_max_ms(self) -> u64 {
         u64::try_from(self.reinit_auto_upgrade_delay_max.as_millis()).unwrap_or(u64::MAX)
     }
+}
+
+/// The strongest of the `supported` ciphersuite ids a `ReInit` may upgrade a
+/// group on `group_ciphersuite` to, if any. A device whose configured suites
+/// give the classical default no target never upgrades a group (#3973).
+pub fn reinit_upgrade_target(group_ciphersuite: u16, supported: &[u16]) -> Option<u16> {
+    use cgka_engine::reinit::{ciphersuite_security_rank, is_allowed_reinit_upgrade};
+    let current = cgka_engine::Ciphersuite::try_from(group_ciphersuite).ok()?;
+    supported
+        .iter()
+        .filter_map(|&id| {
+            let suite = cgka_engine::Ciphersuite::try_from(id).ok()?;
+            is_allowed_reinit_upgrade(current, suite)
+                .then(|| ciphersuite_security_rank(suite).map(|rank| (rank, id)))
+                .flatten()
+        })
+        .max()
+        .map(|(_, id)| id)
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ pub use runtime::{
     PreparedSessionSend, PreparedWelcomePublishTask, PublishFailure, PublishedApplicationMessage,
     ReInitAutoUpgradeTiers, UndeliveredCommit, UnresolvedApplicationMessage, UnresolvedPublish,
     UnresolvedPublishReason, WallClockWindow, WelcomeDeliveryFailure, WelcomeDeliveryOutcome,
-    WelcomeRouteLookup, WelcomeRouteLookupPlan,
+    WelcomeRouteLookup, WelcomeRouteLookupPlan, reinit_upgrade_target,
 };
 pub use session::{
     CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,
@@ -61,6 +61,7 @@ pub use session::{AccountDeviceSession, IngestEffects};
 // Engine items the session's API exposes, re-exported so hosts need not name
 // the engine (mdk#2602).
 pub use cgka_engine::engine::preferred_ciphersuite_ids;
+pub use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
 pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, CanonicalGroupMembership,

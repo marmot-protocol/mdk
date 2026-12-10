@@ -14,8 +14,8 @@ use cgka_traits::engine::{SupersededIntentKind, SupersededIntentOutcome};
 use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_app::MaintenanceTiming;
 use marmot_app::{
-    AccountSetupRequest, AppError, AppMessageQuery, MarmotApp, MarmotAppConfig, MarmotAppEvent,
-    MarmotAppRuntime, Nip46Error,
+    AccountSetupRequest, AppError, AppGroupMlsState, AppMessageQuery, ChatListRow, MarmotApp,
+    MarmotAppConfig, MarmotAppEvent, MarmotAppRuntime, Nip46Error, ReInitAutoUpgradeTiers,
 };
 use nostr_relay_builder::LocalRelay;
 use serde::{Deserialize, Serialize};
@@ -256,8 +256,37 @@ impl AppRuntimeProbe {
     }
 
     pub async fn epoch(&self, group: &GroupId) -> Result<u64, SubjectError> {
+        Ok(self.group_mls_state(group).await?.epoch)
+    }
+
+    /// The group's public MLS state. A group a `ReInit` replaced reads as
+    /// the successor that now holds its chat.
+    pub async fn group_mls_state(&self, group: &GroupId) -> Result<AppGroupMlsState, SubjectError> {
         let state = self.runtime.group_mls_state(&self.account_id, group);
-        Ok(state.await.map_err(app_error)?.epoch)
+        state.await.map_err(app_error)
+    }
+
+    /// The account's chat list as a host shows it, archived chats left out.
+    pub async fn chat_list(&self) -> Result<Vec<ChatListRow>, SubjectError> {
+        let (app, account) = (self.app.clone(), self.account_id.clone());
+        let read = tokio::task::spawn_blocking(move || app.chat_list(&account, false));
+        read.await.map_err(environment_error)?.map_err(app_error)
+    }
+
+    /// The inner app-event kind of every stored message of the group's chat.
+    pub async fn message_kinds(&self, group: &GroupId) -> Result<Vec<u64>, SubjectError> {
+        let (app, account) = (self.app.clone(), self.account_id.clone());
+        let group_id_hex = hex::encode(group.as_slice());
+        let read = tokio::task::spawn_blocking(move || {
+            let query = AppMessageQuery {
+                group_id_hex: Some(group_id_hex),
+                kinds: None,
+                limit: None,
+            };
+            let messages = app.messages_with_query(&account, query)?;
+            Ok::<_, AppError>(messages.into_iter().map(|m| m.kind).collect())
+        });
+        read.await.map_err(environment_error)?.map_err(app_error)
     }
 
     /// Phases of the group's own-leaf maintenance obligations that may still
@@ -446,6 +475,9 @@ struct Participant {
     cached_members: BTreeMap<String, Vec<String>>,
     cached_epochs: BTreeMap<String, u64>,
     offline_observation: Option<AppRuntimeObservationV1>,
+    /// Configured for the post-quantum suite, upgrading these tiers; kept
+    /// across reopens.
+    post_quantum: Option<ReInitAutoUpgradeTiers>,
     // Drop the child handles before removing its database directory.
     root: TempDir,
 }
@@ -589,6 +621,7 @@ impl AppRuntimeHarness {
                 &relay_urls,
                 settlement_quiescence_ms,
                 maintenance_timing,
+                None,
                 Seat::new(in_process),
                 true,
             )
@@ -615,6 +648,7 @@ impl AppRuntimeHarness {
                     cached_members: BTreeMap::new(),
                     cached_epochs: BTreeMap::new(),
                     offline_observation: None,
+                    post_quantum: None,
                 },
             );
         }
@@ -1158,6 +1192,55 @@ impl AppRuntimeHarness {
         Err(app_error(AppError::AccountWorkerBusy))
     }
 
+    /// Reopen `client` configured for the post-quantum suite `0x0020` beside
+    /// `0x0001`, the #3973 rollout gate on, with the automatic `ReInit`
+    /// upgrade on for `tiers` (mdk#3976). Later reopens keep both. A fresh
+    /// runtime reads every group's upgrade readiness on its first
+    /// maintenance pass. Needs `pq-ciphersuites-experimental`.
+    pub async fn reopen_post_quantum(
+        &mut self,
+        client: &str,
+        tiers: ReInitAutoUpgradeTiers,
+    ) -> Result<(), SubjectError> {
+        self.participant_mut(client)?.post_quantum = Some(tiers);
+        self.reopen(client).await
+    }
+
+    /// Like [`Self::run_due_maintenance`], with every named participant's
+    /// pass released at the same instant, so work that comes due on several
+    /// devices at once is sent by each before any reads the others'.
+    pub async fn run_due_maintenance_together(
+        &mut self,
+        clients: &[String],
+    ) -> Result<(), SubjectError> {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+        let mut passes = tokio::task::JoinSet::new();
+        for label in clients {
+            let participant = self.participant(label)?;
+            let (runtime, account_id) = (
+                participant.runtime()?.clone(),
+                participant.account_id.clone(),
+            );
+            let (barrier, label) = (barrier.clone(), label.clone());
+            passes.spawn(async move {
+                barrier.wait().await;
+                (label, runtime.run_due_maintenance(&account_id).await)
+            });
+        }
+        let mut first_error = None;
+        while let Some(joined) = passes.join_next().await {
+            let (label, result) = joined.map_err(environment_error)?;
+            if let Err(error) = result {
+                record_failure(self.participant_mut(&label)?, &error);
+                first_error.get_or_insert(app_error(error));
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        self.refresh_cached_members(clients).await
+    }
+
     pub async fn reopen(&mut self, client: &str) -> Result<(), SubjectError> {
         let relay_urls = self.relay_urls();
         let settlement_quiescence_ms = self.settlement_quiescence_ms;
@@ -1175,6 +1258,7 @@ impl AppRuntimeHarness {
             &relay_urls,
             settlement_quiescence_ms,
             maintenance_timing,
+            participant.post_quantum,
             seat,
             false,
         )
@@ -2800,13 +2884,26 @@ pub(crate) fn full_history_settlement_window(quiescence_ms: Option<u64>) -> Dura
     ) + FULL_HISTORY_SETTLEMENT_MARGIN
 }
 
+/// The post-quantum suite a [`AppRuntimeHarness::reopen_post_quantum`]
+/// participant is configured for beside `0x0001`.
+const POST_QUANTUM_CIPHERSUITE_ID: u16 = 0x0020;
+
 fn app_for_root(
     root: &Path,
     relay_urls: &[String],
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
+    post_quantum: Option<ReInitAutoUpgradeTiers>,
 ) -> MarmotApp {
     let mut config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    if let Some(tiers) = post_quantum {
+        config = config
+            .with_supported_ciphersuites([
+                cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                POST_QUANTUM_CIPHERSUITE_ID,
+            ])
+            .with_reinit_auto_upgrade_tiers(tiers);
+    }
     if let Some(ms) = settlement_quiescence_ms {
         config = config.with_dev_settlement_quiescence_ms(ms);
     }
@@ -3302,6 +3399,7 @@ async fn make_participant(
     relay_urls: &[String],
     settlement_ms: Option<u64>,
     maintenance: Option<MaintenanceTiming>,
+    post_quantum: Option<ReInitAutoUpgradeTiers>,
     seat: Seat,
     create_identity: bool,
 ) -> Result<
@@ -3323,13 +3421,15 @@ async fn make_participant(
                     extra_relay_urls: relay_urls[1..].to_vec(),
                     settlement_ms,
                     immediate_maintenance: maintenance.is_some(),
+                    post_quantum: post_quantum
+                        .map(|tiers| (tiers.direct_messages, tiers.multi_member_groups)),
                     create_identity,
                 })
                 .await?;
             return Ok((app, runtime, None, account));
         }
     }
-    let app = app_for_root(root, relay_urls, settlement_ms, maintenance);
+    let app = app_for_root(root, relay_urls, settlement_ms, maintenance, post_quantum);
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.start().await?;
     let account = if create_identity {

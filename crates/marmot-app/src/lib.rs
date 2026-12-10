@@ -9574,14 +9574,11 @@ impl MarmotApp {
     /// upgrade the classical default to: the post-quantum rollout gate
     /// (#3973), off by default.
     fn reinit_upgrades_configured(&self) -> bool {
-        self.inner.config.supported_ciphersuites.iter().any(|id| {
-            cgka_engine::Ciphersuite::try_from(*id).is_ok_and(|suite| {
-                cgka_engine::reinit::is_allowed_reinit_upgrade(
-                    cgka_engine::DEFAULT_CIPHERSUITE,
-                    suite,
-                )
-            })
-        })
+        marmot_session::reinit_upgrade_target(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &self.inner.config.supported_ciphersuites,
+        )
+        .is_some()
     }
 
     pub(crate) fn require_push_v2_only(&self) -> bool {

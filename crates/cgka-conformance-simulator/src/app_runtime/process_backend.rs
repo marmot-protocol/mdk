@@ -91,6 +91,10 @@ pub(super) struct Init {
     pub extra_relay_urls: Vec<String>,
     pub settlement_ms: Option<u64>,
     pub immediate_maintenance: bool,
+    /// Post-quantum suite configured, with the automatic `ReInit` upgrade on
+    /// for (direct messages, multi-member groups).
+    #[serde(default)]
+    pub post_quantum: Option<(bool, bool)>,
     pub create_identity: bool,
 }
 /// Every record in the forensic audit files, one JSON value per line.
@@ -559,6 +563,18 @@ impl ParticipantApp {
                 .map_err(WireError::app),
         }
     }
+    pub fn chat_list(
+        &self,
+        account: &str,
+        include_archived: bool,
+    ) -> Result<Vec<marmot_app::ChatListRow>, AppError> {
+        match self {
+            Self::Local(a) => a.chat_list(account, include_archived),
+            Self::Remote(p) => p
+                .call("chat_list", json!([account, include_archived]))
+                .map_err(WireError::app),
+        }
+    }
     pub fn status(&self, account: &str) -> Result<AppStatus, AppError> {
         match self {
             Self::Local(a) => a.status(account),
@@ -629,6 +645,13 @@ impl ParticipantServer {
             init.settlement_ms,
             init.immediate_maintenance
                 .then(marmot_app::MaintenanceTiming::immediate),
+            init.post_quantum
+                .map(
+                    |(direct_messages, multi_member_groups)| marmot_app::ReInitAutoUpgradeTiers {
+                        direct_messages,
+                        multi_member_groups,
+                    },
+                ),
         );
         let runtime = MarmotAppRuntime::new(app.clone());
         let setup: Result<String, WireError> = async {
@@ -839,6 +862,10 @@ impl ParticipantServer {
             "status" => {
                 let (account,): (String,) = args(arguments)?;
                 value(self.app.status(&account)?)
+            }
+            "chat_list" => {
+                let (account, include_archived): (String, bool) = args(arguments)?;
+                value(self.app.chat_list(&account, include_archived)?)
             }
             "messages" => {
                 let (account, group_id_hex, kinds, limit): (

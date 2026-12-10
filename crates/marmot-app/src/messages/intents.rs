@@ -767,8 +767,8 @@ pub fn is_reserved_app_event_kind(kind: u64) -> bool {
 pub(crate) fn is_reinit_kind(kind: u64) -> bool {
     matches!(
         kind,
-        cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST
-            | cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_OFFER
+        marmot_session::KIND_REINIT_KEY_PACKAGE_REQUEST
+            | marmot_session::KIND_REINIT_KEY_PACKAGE_OFFER
     )
 }
 

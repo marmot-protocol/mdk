@@ -26,6 +26,8 @@ mod recovery_runner_proofs;
 mod recovery_scorecard;
 
 mod app_generated_variance;
+#[cfg(feature = "pq-ciphersuites-experimental")]
+mod app_reinit_auto_upgrade;
 mod app_runtime_adapter;
 mod app_runtime_interaction_journeys;
 mod public_app_families;

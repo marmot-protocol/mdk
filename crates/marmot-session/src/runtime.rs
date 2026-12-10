@@ -103,7 +103,7 @@ pub use maintenance_due::MaintenanceDue;
 mod own_slot;
 pub use own_slot::{ForeignSlotOutcome, ForeignSlotPublication};
 mod reinit_auto_upgrade;
-pub use reinit_auto_upgrade::ReInitAutoUpgradeTiers;
+pub use reinit_auto_upgrade::{ReInitAutoUpgradeTiers, reinit_upgrade_target};
 mod private_key_packages;
 mod removed_device_slot;
 mod removed_slot_expiry;
