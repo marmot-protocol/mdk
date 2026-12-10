@@ -1006,6 +1006,10 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// from the engine's settled tombstones when the runtime is built, then
     /// set by a group settling `Reinitialized` or a Phase 2 or read failing.
     reinit_phase2_owed: bool,
+    /// Whether the host completes owed Phase 2s itself, choosing how each
+    /// delivers its ratchet tree (`set_reinit_phase2_by_host`), so
+    /// maintenance leaves them to it. Off by default.
+    reinit_phase2_by_host: bool,
     /// Secondary maintenance writes must not discard committed session effects.
     /// Keep their group-scoped reconciliation owned until a quiet retry succeeds.
     pending_leaf_reconciliations: HashMap<GroupId, Option<Timestamp>>,
@@ -1141,6 +1145,7 @@ where
             reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::default(),
             reinit_offers_owed: HashMap::new(),
             reinit_phase2_owed,
+            reinit_phase2_by_host: false,
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),
@@ -11972,7 +11977,8 @@ impl AccountDeviceEffects {
         queue.extend(effects.publish);
     }
 
-    fn absorb_account_effects(&mut self, mut other: AccountDeviceEffects) {
+    /// Append `other`'s effects after these, in order.
+    pub fn absorb_account_effects(&mut self, mut other: AccountDeviceEffects) {
         self.events.append(&mut other.events);
         self.queued.append(&mut other.queued);
         self.pending_convergence

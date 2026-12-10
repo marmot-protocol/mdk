@@ -6469,6 +6469,10 @@ impl MarmotApp {
         // strongest configured ciphersuite (mdk#3976); with only `0x0001`
         // configured there is nothing to upgrade to.
         runtime.set_reinit_auto_upgrade_tiers(self.inner.config.reinit_auto_upgrade_tiers);
+        // Phase 2 of a `ReInit` this device won runs in the app's maintenance
+        // pass, which can put a large successor's ratchet tree on Blossom
+        // (mdk#4191).
+        runtime.set_reinit_phase2_by_host(true);
         Ok(OpenAppAccount {
             runtime: Box::new(runtime),
             engine_storage,

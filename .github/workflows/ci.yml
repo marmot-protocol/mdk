@@ -969,7 +969,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Check out repository
@@ -982,6 +982,9 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
+
+      - name: Install pinned Odin
+        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -1006,6 +1009,7 @@ jobs:
         run: |
           cargo test -p cgka-engine --test engine --features pq-ciphersuites-experimental --locked -- multi_suite:: pq_provider_kats:: scaffold::
           cargo test -p marmot-session --test session --features pq-ciphersuites-experimental --locked -- runtime::reinit_auto_upgrade::
+          cargo test -p marmot-app --lib --features pq-ciphersuites-experimental --locked -- tests::pq_welcome::pq_reinit_ tests::reinit_auto_upgrade::
 
       - name: Upload runner diagnostics
         if: always()

@@ -31,6 +31,8 @@ pub use cgka_engine::engine::{
 pub use cgka_engine::group_lifecycle::{FoundingInlineMeasurement, PreparedFoundingCreate};
 pub use cgka_engine::ratchet_tree_custody::RatchetTreeCustodyReconcileSummary;
 pub type SessionPreparedFoundingCreate = PreparedFoundingCreate<SqliteAccountStorage>;
+pub use cgka_engine::reinit::{PreparedReInitPhase2, ReInitPhase2InlineMeasurement};
+pub type SessionPreparedReInitPhase2 = PreparedReInitPhase2<SqliteAccountStorage>;
 
 /// Size check and per-recipient NIP-13 PoW targets for sealing founding Welcomes.
 pub(crate) struct FoundingWelcomeOptions<'a> {
@@ -1758,7 +1760,64 @@ impl AccountDeviceSession {
         let _selection = self.pause_welcome_publishes().await;
         let output = self.engine.complete_reinit_phase2(old_group_id);
         self.refresh_welcome_holds();
-        let output = output?;
+        self.reinit_phase2_effects(output?, &HashMap::new()).await
+    }
+
+    /// Phase 2's inline Welcomes, built without creating `G_new`, so the
+    /// caller can choose inline or external delivery by their size; `None`
+    /// once `G_new` exists. See
+    /// [`cgka_engine::engine::Engine::measure_reinit_phase2_inline_welcomes`].
+    pub fn measure_reinit_phase2_inline_welcomes(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> SessionResult<Option<ReInitPhase2InlineMeasurement>> {
+        Ok(self
+            .engine
+            .measure_reinit_phase2_inline_welcomes(old_group_id)?)
+    }
+
+    /// Stage Phase 2 with the ratchet tree by reference (mdk#4191); see
+    /// [`cgka_engine::engine::Engine::prepare_reinit_phase2_reference`].
+    pub fn prepare_reinit_phase2_reference(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> SessionResult<SessionPreparedReInitPhase2> {
+        Ok(self.engine.prepare_reinit_phase2_reference(old_group_id)?)
+    }
+
+    /// Create `G_new` from a prepared external-tree Phase 2 whose blob is
+    /// uploaded, and seal its Welcomes with the tree reference, as
+    /// [`Self::complete_reinit_phase2`] does inline.
+    pub(crate) async fn commit_prepared_reinit_phase2(
+        &mut self,
+        prepared: SessionPreparedReInitPhase2,
+        welcome: FoundingWelcomeOptions<'_>,
+    ) -> SessionResult<SessionEffects> {
+        let _selection = self.pause_welcome_publishes().await;
+        let output = self
+            .engine
+            .commit_prepared_reinit_phase2(prepared, welcome.size_check);
+        self.refresh_welcome_holds();
+        self.reinit_phase2_effects(output?, welcome.pow_targets)
+            .await
+    }
+
+    /// Abandon a prepared external-tree Phase 2; it stays owed.
+    pub fn abort_prepared_reinit_phase2(
+        &self,
+        prepared: SessionPreparedReInitPhase2,
+        reason: &str,
+    ) -> SessionResult<()> {
+        Ok(self.engine.abort_prepared_reinit_phase2(prepared, reason)?)
+    }
+
+    /// A Phase 2's effects: its Welcomes on the founding path, then
+    /// [`GroupEvent::GroupCreated`] for `G_new`.
+    async fn reinit_phase2_effects(
+        &mut self,
+        output: cgka_engine::reinit::ReInitPhase2Output,
+        welcome_pow: &HashMap<MemberId, u8>,
+    ) -> SessionResult<SessionEffects> {
         let new_group_id = output.new_group_id.clone();
         let mut effects = self
             .create_effects(
@@ -1766,7 +1825,7 @@ impl AccountDeviceSession {
                 SendResult::FoundingGroupCreated {
                     welcomes: output.welcomes,
                 },
-                &HashMap::new(),
+                welcome_pow,
             )
             .await?;
         effects.events.push(GroupEvent::GroupCreated {

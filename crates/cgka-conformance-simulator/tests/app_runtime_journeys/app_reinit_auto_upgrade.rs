@@ -7,9 +7,9 @@
 //! Alice and Carol turn the gate on first and Bob last, as a fleet updates.
 //! Each device's first maintenance pass after it opens reads every group's
 //! readiness, so the admins reopen to notice Bob's refreshed leaves. With
-//! MDK's default tiers only the direct message upgrades; once both co-admins
-//! turn the multi-member tier on, their passes run at the same instant and
-//! the group settles on one successor. Real sockets cannot make both admins
+//! the multi-member tier off only the direct message upgrades; once both
+//! co-admins reopen with MDK's default tiers (both on, mdk#4191), their passes
+//! run at the same instant and the group settles on one successor. Real sockets cannot make both admins
 //! commit at one epoch, so a run may have one committer; marmot-session's
 //! `co_admins_committing_at_once_settle_on_one_successor` owns that race. The
 //! `ReInit` requests and offers
@@ -222,12 +222,16 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     let everyone = labels(&["alice", "bob", "carol"]);
     let pair = labels(&["alice", "bob"]);
     let default_tiers = MarmotAppConfig::white_noise().reinit_auto_upgrade_tiers;
-    assert!(default_tiers.direct_messages && !default_tiers.multi_member_groups);
+    assert_eq!(default_tiers, ReInitAutoUpgradeTiers::all());
+    let direct_only = ReInitAutoUpgradeTiers {
+        direct_messages: true,
+        multi_member_groups: false,
+    };
 
     // Alice and Carol run with the gate on; Bob still on 0x0001 only, so
     // both chats are created on 0x0001.
-    subject.reopen_post_quantum("alice", default_tiers).await?;
-    subject.reopen_post_quantum("carol", default_tiers).await?;
+    subject.reopen_post_quantum("alice", direct_only).await?;
+    subject.reopen_post_quantum("carol", direct_only).await?;
     let direct = create_group(subject, "direct", &labels(&["bob"]), &labels(&["alice"])).await?;
     let group = create_group(
         subject,
@@ -243,7 +247,7 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     // 0x8010 in both chats.
     let direct_epoch = states(subject, &direct, &pair).await?[0].epoch;
     let group_epoch = states(subject, &group, &everyone).await?[0].epoch;
-    subject.reopen_post_quantum("bob", default_tiers).await?;
+    subject.reopen_post_quantum("bob", direct_only).await?;
     let deadline = tokio::time::Instant::now() + STEP_BUDGET;
     loop {
         subject.run_due_maintenance(&everyone).await?;
@@ -260,9 +264,9 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     let before = chat_lists(subject, &everyone).await?;
     save(out, "before-upgrades.json", &before)?;
 
-    // Alice reopens with MDK's default tiers and notices both chats ready:
-    // the direct message upgrades, the multi-member group does not.
-    subject.reopen_post_quantum("alice", default_tiers).await?;
+    // Alice reopens with only the direct-message tier and notices both chats
+    // ready: the direct message upgrades, the multi-member group does not.
+    subject.reopen_post_quantum("alice", direct_only).await?;
     let direct_head =
         until_upgraded(subject, &direct, &pair, &[], out, "direct-upgraded.json").await?;
     let group_states = states(subject, &group, &everyone).await?;
@@ -270,19 +274,15 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         group_states
             .iter()
             .all(|state| state.group_id_hex == hex::encode(group.as_slice())),
-        "the multi-member tier is off by default"
+        "the multi-member tier is off"
     );
 
-    // Both co-admins turn the multi-member tier on. Each reopened runtime
+    // Both co-admins reopen with MDK's default tiers. Each reopened runtime
     // finds the group ready on its first pass; their later passes run at the
     // same instant, and the group settles on one successor whichever of them
     // commits.
-    subject
-        .reopen_post_quantum("alice", ReInitAutoUpgradeTiers::all())
-        .await?;
-    subject
-        .reopen_post_quantum("carol", ReInitAutoUpgradeTiers::all())
-        .await?;
+    subject.reopen_post_quantum("alice", default_tiers).await?;
+    subject.reopen_post_quantum("carol", default_tiers).await?;
     let group_head = until_upgraded(
         subject,
         &group,

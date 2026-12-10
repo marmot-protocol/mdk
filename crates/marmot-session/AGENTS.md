@@ -108,7 +108,11 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     `reinit_upgrade_target` is the same target rule for the app's capability gate. Members answer a `kind 462` from `note_reinit_events`
     (in memory: a lost answer is asked again). Phase 2 is ungated: the primary creator of any settled `ReInit`
     completes it from the engine tombstone (`reinit_phase2_owed_group_ids`). The runtime reads that list when it is
-    built, so a Phase 2 owed across a restart wakes maintenance, and an idle device with none stays quiet.
+    built, so a Phase 2 owed across a restart wakes maintenance, and an idle device with none stays quiet. A host
+    that can upload to Blossom takes Phase 2 over (`set_reinit_phase2_by_host`): it drains `take_owed_reinit_phase2`
+    and either completes inline (`complete_reinit_phase2`) or measures, prepares by reference, uploads, and commits
+    (`measure_reinit_phase2_inline_welcomes`, `prepare_reinit_phase2_reference`, `commit_prepared_reinit_phase2`),
+    reporting a failure with `reinit_phase2_failed` so it stays owed.
   - `runtime/removed_slot_expiry.rs` — maintenance drops `removed` slot records 30 days after their `rejected_at`, by
     this device's clock (device-roster-v1.md), in one roster update after the KeyPackage steps. `not_me` records stay.
   - `runtime/sign_in_rejection.rs` — the host's rejected sign-ins (mdk#2628 3.2) as `not_me` rejected slots, in one

@@ -58,6 +58,9 @@ use cgka_traits::message::{
     UnsealedWelcomeOrigin,
 };
 use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeBlobState, PendingRatchetTreeRef, RatchetTreeInviteCustodyRecord,
+};
 use cgka_traits::storage::{
     IssuedPrivateKeyPackage, MaintenanceStorage, PrivateKeyPackageKind, StorageProvider,
 };
@@ -336,6 +339,113 @@ pub struct ReInitPhase2Output {
     pub new_ciphersuite: Ciphersuite,
     pub welcomes: Vec<OutboundWelcome>,
     pub external_ratchet_tree: Option<Vec<u8>>,
+}
+
+/// Phase 2's inline Welcomes, measured without creating `G_new`
+/// ([`Engine::measure_reinit_phase2_inline_welcomes`]).
+#[derive(Clone, Debug)]
+pub struct ReInitPhase2InlineMeasurement {
+    pub welcomes: Vec<OutboundWelcome>,
+    /// Whether every offer KeyPackage advertises `0xF2E1`, so the Welcomes
+    /// may carry the ratchet tree by reference instead.
+    pub all_support_ratchet_tree_ref: bool,
+}
+
+/// An external-tree Phase 2 staged by
+/// [`Engine::prepare_reinit_phase2_reference`], waiting for its blob's upload
+/// before [`Engine::commit_prepared_reinit_phase2`]. Dropping or aborting it
+/// deletes the staged `G_new` and condemns the blob.
+pub struct PreparedReInitPhase2<S: StorageProvider> {
+    plan: Box<ReInitPhase2Plan>,
+    mls_group: MlsGroup,
+    welcomes: Vec<OutboundWelcome>,
+    blob_sha256: [u8; 32],
+    custody_records: Vec<RatchetTreeInviteCustodyRecord>,
+    new_group_guard: crate::group_lifecycle::NewGroupCleanupGuard<S>,
+}
+
+impl<S: StorageProvider> PreparedReInitPhase2<S> {
+    /// The predecessor whose Phase 2 this is.
+    pub fn old_group_id(&self) -> &GroupId {
+        &self.plan.old_group_id
+    }
+
+    /// SHA-256 of the encrypted ratchet tree blob to upload before commit.
+    pub fn blob_sha256(&self) -> &[u8; 32] {
+        &self.blob_sha256
+    }
+
+    /// The Epoch-1 Welcomes, without a ratchet tree reference yet, for
+    /// checking their size before the upload.
+    pub fn welcomes(&self) -> &[OutboundWelcome] {
+        &self.welcomes
+    }
+}
+
+/// What a Phase 2 builds `G_new` from, read and checked before any write.
+struct ReInitPhase2Plan {
+    old_group_id: GroupId,
+    old_group_epoch: EpochId,
+    staged_offers: Vec<StagedReInitCreatorOffer>,
+    new_ciphersuite: Ciphersuite,
+    parsed_kps: Vec<MlsKeyPackage>,
+    pq_wraps: Vec<Option<cgka_traits::peeler::PqWelcomeWrapTarget>>,
+    reinit_info: ReInitInfo,
+    new_group_id: GroupId,
+    creator_leaf_exts: Extensions<LeafNode>,
+    leaf_caps: openmls::prelude::Capabilities,
+    enrolled_at: Timestamp,
+}
+
+enum ReInitPhase2Start {
+    /// `G_new` already exists; its Epoch-1 Welcomes.
+    Created(ReInitPhase2Output),
+    Plan(Box<ReInitPhase2Plan>),
+}
+
+/// The ratchet tree an external-tree Phase 2 delivers by reference.
+struct ExternalReInitTree<'a> {
+    tree: Vec<u8>,
+    pending: PendingRatchetTreeRef,
+    custody_records: &'a [RatchetTreeInviteCustodyRecord],
+}
+
+/// One Welcome per staged offer, in offer order, split from `G_new`'s Epoch-1
+/// Welcome and addressed by each offer's KeyPackage.
+fn reinit_phase2_welcomes(
+    plan: &ReInitPhase2Plan,
+    new_mls_group: &MlsGroup,
+    welcome: Option<openmls::prelude::MlsMessageOut>,
+) -> Result<Vec<OutboundWelcome>, EngineError> {
+    if plan.staged_offers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let welcome = welcome.ok_or_else(|| {
+        EngineError::Backend("build_reinit produced no Welcome for non-creator leaves".into())
+    })?;
+    let split = SplitWelcome::from_mls_message(&welcome)?;
+    let relays =
+        crate::group_lifecycle::welcome_relays_for_group(new_mls_group)?.unwrap_or_default();
+    let mut welcomes = Vec::with_capacity(plan.staged_offers.len());
+    for (offer, pq_wrap) in plan.staged_offers.iter().zip(&plan.pq_wraps) {
+        let ciphertext = split.for_key_package_ref(&offer.key_package_ref)?;
+        let mut metadata =
+            WelcomeMetadata::reinit_offer(offer.key_package_ref.clone(), relays.clone());
+        metadata.pq_wrap = pq_wrap.clone();
+        welcomes.push(OutboundWelcome {
+            local_id: crate::message_processor::welcome_local_id(
+                plan.new_group_id.as_slice(),
+                &offer.key_package_ref,
+            ),
+            recipient: offer.account_identity.clone(),
+            payload: EncryptedPayload {
+                ciphertext,
+                aad: vec![],
+            },
+            metadata: Some(metadata),
+        });
+    }
+    Ok(welcomes)
 }
 
 /// Snapshot of non-blank leaf signature keys keyed by MLS leaf index prior to a Commit merge.
@@ -2870,21 +2980,282 @@ impl<S: StorageProvider> Engine<S> {
         Ok(true)
     }
 
-    /// Execute Phase 2 as `primary_creator` using inline ratchet tree (`true`).
+    /// Execute Phase 2 as `primary_creator`, creating Epoch-1 `G_new` with the
+    /// ratchet tree inline in its Welcomes. A retry after `G_new` was created,
+    /// here or by [`Self::commit_prepared_reinit_phase2`], returns the same
+    /// Welcomes.
     pub fn complete_reinit_phase2(
         &mut self,
         old_group_id: &GroupId,
     ) -> Result<ReInitPhase2Output, EngineError> {
-        self.complete_reinit_phase2_with_ratchet_tree_mode(old_group_id, true)
+        let plan = match self.plan_reinit_phase2(old_group_id)? {
+            ReInitPhase2Start::Created(output) => return Ok(output),
+            ReInitPhase2Start::Plan(plan) => plan,
+        };
+        let (welcomes, new_mls_group) =
+            self.storage
+                .with_transaction(|storage| -> Result<_, EngineError> {
+                    self.ensure_chosen_group_id_is_free_in(storage, &plan.new_group_id)?;
+                    let provider =
+                        EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+                    let (mut new_mls_group, welcome) =
+                        self.build_reinit_phase2_group(&provider, &plan, true)?;
+                    new_mls_group
+                        .merge_pending_commit(&provider)
+                        .map_err(|e| EngineError::Backend(format!("merge_reinit_epoch1: {e:?}")))?;
+                    crate::app_components::validate_current_profile_group_invariants(
+                        &new_mls_group,
+                    )?;
+                    let welcomes = reinit_phase2_welcomes(&plan, &new_mls_group, welcome)?;
+                    self.persist_reinit_phase2(storage, &plan, &new_mls_group, &welcomes, None)?;
+                    Ok((welcomes, new_mls_group))
+                })?;
+        Ok(self.finish_reinit_phase2(plan, &new_mls_group, welcomes, None))
     }
 
-    /// Execute Phase 2 as `primary_creator`, creating Epoch-1 `G_new` with either inline
-    /// (`inline_ratchet_tree == true`) or external (`inline_ratchet_tree == false`) ratchet tree.
-    pub fn complete_reinit_phase2_with_ratchet_tree_mode(
+    /// The Welcomes [`Self::complete_reinit_phase2`] would send with the
+    /// ratchet tree inline, built inside a rolled-back transaction (no durable
+    /// SQLite or OpenMLS write), so the caller can choose inline or external
+    /// delivery by their size. `None` when `G_new` already exists.
+    pub fn measure_reinit_phase2_inline_welcomes(
         &mut self,
         old_group_id: &GroupId,
-        inline_ratchet_tree: bool,
+    ) -> Result<Option<ReInitPhase2InlineMeasurement>, EngineError> {
+        enum DryRun {
+            Measured(ReInitPhase2InlineMeasurement),
+            Engine(EngineError),
+            Storage(cgka_traits::storage::StorageError),
+        }
+        impl From<cgka_traits::storage::StorageError> for DryRun {
+            fn from(error: cgka_traits::storage::StorageError) -> Self {
+                Self::Storage(error)
+            }
+        }
+        let plan = match self.plan_reinit_phase2(old_group_id)? {
+            ReInitPhase2Start::Created(_) => return Ok(None),
+            ReInitPhase2Start::Plan(plan) => plan,
+        };
+        let result = self
+            .storage
+            .with_transaction(|storage| -> Result<(), DryRun> {
+                let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+                let (new_mls_group, welcome) = self
+                    .build_reinit_phase2_group(&provider, &plan, true)
+                    .map_err(DryRun::Engine)?;
+                let welcomes =
+                    reinit_phase2_welcomes(&plan, &new_mls_group, welcome).map_err(DryRun::Engine)?;
+                Err(DryRun::Measured(ReInitPhase2InlineMeasurement {
+                    welcomes,
+                    all_support_ratchet_tree_ref: plan.parsed_kps.iter().all(
+                        crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference,
+                    ),
+                }))
+            });
+        match result {
+            Err(DryRun::Measured(measurement)) => Ok(Some(measurement)),
+            Err(DryRun::Engine(error)) => Err(error),
+            Err(DryRun::Storage(error)) => Err(error.into()),
+            Ok(()) => Err(EngineError::Backend(
+                "dry ReInit Phase 2 exited without measurement".into(),
+            )),
+        }
+    }
+
+    /// First step of Phase 2 with an external ratchet tree (mdk#4191), as a
+    /// founding create's [`Self::prepare_founding_create_reference`]: stage
+    /// `G_new`'s Epoch-1 Commit without the ratchet tree extension and persist
+    /// the encrypted tree blob (`PendingUpload`). Nothing canonical changes:
+    /// `G_old` keeps its resumption secret, so an abort or a crash leaves the
+    /// Phase 2 owed. The caller uploads the blob, attaches its locators, then
+    /// calls [`Self::commit_prepared_reinit_phase2`]. As for a founding create,
+    /// the caller chooses this only when every offer advertises `0xF2E1`
+    /// ([`ReInitPhase2InlineMeasurement::all_support_ratchet_tree_ref`]).
+    pub fn prepare_reinit_phase2_reference(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> Result<PreparedReInitPhase2<S>, EngineError> {
+        let plan = match self.plan_reinit_phase2(old_group_id)? {
+            ReInitPhase2Start::Created(_) => {
+                return Err(EngineError::ReInitAuthorizationFailed(
+                    "reinit_phase2_already_created",
+                ));
+            }
+            ReInitPhase2Start::Plan(plan) => plan,
+        };
+        let (mls_group, welcome) =
+            self.storage
+                .with_transaction(|storage| -> Result<_, EngineError> {
+                    self.ensure_chosen_group_id_is_free_in(storage, &plan.new_group_id)?;
+                    let provider =
+                        EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+                    self.build_reinit_phase2_group(&provider, &plan, false)
+                })?;
+        let new_group_guard = crate::group_lifecycle::NewGroupCleanupGuard::arm(
+            std::sync::Arc::clone(&self.storage),
+            std::sync::Arc::clone(&self.wall_clock),
+            plan.new_group_id.clone(),
+        );
+        let welcomes = reinit_phase2_welcomes(&plan, &mls_group, welcome)?;
+        let staged = mls_group.pending_commit().ok_or_else(|| {
+            EngineError::Backend("external ReInit Phase 2 has no pending commit".into())
+        })?;
+        let self_id = self.identity.self_id().clone();
+        let added_leaves = plan
+            .staged_offers
+            .iter()
+            .zip(&plan.parsed_kps)
+            .map(
+                |(offer, kp)| crate::ratchet_tree_custody::StagedAddedLeafInput {
+                    invitee_identity: offer.account_identity.as_slice().to_vec(),
+                    key_package_event_id: MessageId::new(offer.key_package_ref.clone()),
+                    leaf_signature_key: kp.leaf_node().signature_key().as_slice().to_vec(),
+                    is_own_device: offer.account_identity == self_id,
+                },
+            )
+            .collect::<Vec<_>>();
+        let (blob, custody_records) =
+            crate::ratchet_tree_custody::build_blob_and_custody_from_staged_commit(
+                &self.crypto,
+                &plan.new_group_id,
+                EpochId(0),
+                EpochId(1),
+                None,
+                &mls_group,
+                staged,
+                &added_leaves,
+                plan.enrolled_at.0,
+            )?;
+        self.storage.put_outbound_ratchet_tree_blob(&blob)?;
+        Ok(PreparedReInitPhase2 {
+            plan,
+            mls_group,
+            welcomes,
+            blob_sha256: blob.blob_sha256,
+            custody_records,
+            new_group_guard,
+        })
+    }
+
+    /// Second step of an external-tree Phase 2: require an uploaded locator,
+    /// check the final Welcomes with their `ratchet_tree` reference against
+    /// `welcome_check`, then create `G_new` as [`Self::complete_reinit_phase2`]
+    /// does, its Welcome rows waiting on the blob (`ratchet_tree_pending`). A
+    /// refusal before that drops `prepared`, which deletes the staged state
+    /// and condemns the blob; `G_old` keeps the Phase 2 owed.
+    pub fn commit_prepared_reinit_phase2(
+        &mut self,
+        prepared: PreparedReInitPhase2<S>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
     ) -> Result<ReInitPhase2Output, EngineError> {
+        let PreparedReInitPhase2 {
+            plan,
+            mut mls_group,
+            welcomes,
+            blob_sha256,
+            custody_records,
+            mut new_group_guard,
+        } = prepared;
+        let blob = self
+            .storage
+            .get_outbound_ratchet_tree_blob(&blob_sha256)?
+            .ok_or_else(|| {
+                EngineError::Other("staged external ratchet_tree blob missing before commit".into())
+            })?;
+        if blob.state == OutboundRatchetTreeBlobState::Condemned || blob.locators.is_empty() {
+            return Err(EngineError::Other(
+                "external ratchet_tree blob has no uploaded Blossom locator".into(),
+            ));
+        }
+        if let Some(check) = welcome_check {
+            let preview_until = self
+                .wall_clock
+                .now()
+                .0
+                .saturating_add(self.ratchet_tree_custody_policy.retention_secs);
+            let preview_ref = blob
+                .to_reference(preview_until)
+                .map_err(|error| EngineError::Backend(error.into()))?;
+            let checked: Vec<OutboundWelcome> = welcomes
+                .iter()
+                .cloned()
+                .map(|mut welcome| {
+                    if let Some(metadata) = welcome.metadata.as_mut() {
+                        metadata.ratchet_tree_reference = Some(preview_ref.clone());
+                    }
+                    welcome
+                })
+                .collect();
+            if let Some(size_class) = check.oversized_welcome(&checked) {
+                return Err(EngineError::EventTooLarge {
+                    artifact: cgka_traits::OversizedArtifact::Welcome,
+                    size_class,
+                });
+            }
+        }
+        let pending = blob.pending_ref();
+        let external_ratchet_tree =
+            self.storage
+                .with_transaction(|storage| -> Result<_, EngineError> {
+                    let provider =
+                        EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+                    mls_group
+                        .merge_pending_commit(&provider)
+                        .map_err(|e| EngineError::Backend(format!("merge_reinit_epoch1: {e:?}")))?;
+                    crate::app_components::validate_current_profile_group_invariants(&mls_group)?;
+                    let tree = mls_group
+                        .export_ratchet_tree()
+                        .tls_serialize_detached()
+                        .map_err(|e| {
+                            EngineError::Serialize(format!("export ratchet_tree: {e:?}"))
+                        })?;
+                    self.persist_reinit_phase2(
+                        storage,
+                        &plan,
+                        &mls_group,
+                        &welcomes,
+                        Some(ExternalReInitTree {
+                            tree: tree.clone(),
+                            pending,
+                            custody_records: &custody_records,
+                        }),
+                    )?;
+                    Ok(tree)
+                })?;
+        new_group_guard.disarm();
+        Ok(self.finish_reinit_phase2(plan, &mls_group, welcomes, Some(external_ratchet_tree)))
+    }
+
+    /// Abandon a prepared external-tree Phase 2: condemn its blob (deleted
+    /// remotely if it was uploaded) and delete the staged state. `G_old`
+    /// keeps the Phase 2 owed.
+    pub fn abort_prepared_reinit_phase2(
+        &self,
+        prepared: PreparedReInitPhase2<S>,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        if let Some(blob) = self
+            .storage
+            .get_outbound_ratchet_tree_blob(&prepared.blob_sha256)?
+            && blob.state != OutboundRatchetTreeBlobState::Condemned
+        {
+            self.storage.condemn_ratchet_tree_blob(
+                &blob.blob_sha256,
+                reason,
+                true,
+                self.wall_clock.now().0,
+            )?;
+        }
+        drop(prepared);
+        Ok(())
+    }
+
+    /// Read and check what Phase 2 of `old_group_id` builds `G_new` from,
+    /// before any write except the fail-closed offer lapse. When `G_new`
+    /// already exists, return its Epoch-1 Welcomes instead.
+    fn plan_reinit_phase2(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> Result<ReInitPhase2Start, EngineError> {
         let mut old_group = match self.live_group_record(old_group_id) {
             Ok(group) => group,
             Err(EngineError::Storage(cgka_traits::storage::StorageError::NotFound)) => {
@@ -2921,11 +3292,6 @@ impl<S: StorageProvider> Engine<S> {
                 let new_ciphersuite = Ciphersuite::try_from(tombstone.new_ciphersuite)
                     .map_err(|_| EngineError::ReInitPredecessorMismatch)?;
                 self.ensure_ciphersuite_supported(new_ciphersuite)?;
-                if lineage.epoch1_external_ratchet_tree.is_none() != inline_ratchet_tree {
-                    return Err(EngineError::ReInitAuthorizationFailed(
-                        "reinit_phase2_ratchet_tree_mode_mismatch",
-                    ));
-                }
                 let mut welcomes = Vec::new();
                 for record in self
                     .storage
@@ -2946,13 +3312,13 @@ impl<S: StorageProvider> Engine<S> {
                         welcomes.push(welcome);
                     }
                 }
-                return Ok(ReInitPhase2Output {
+                return Ok(ReInitPhase2Start::Created(ReInitPhase2Output {
                     old_group_id: old_group_id.clone(),
                     new_group_id: tombstone.new_group_id,
                     new_ciphersuite,
                     welcomes,
                     external_ratchet_tree: lineage.epoch1_external_ratchet_tree,
-                });
+                }));
             }
             return Err(EngineError::ReInitAuthorizationFailed(
                 "reinit_resumption_psk_erased",
@@ -3039,6 +3405,7 @@ impl<S: StorageProvider> Engine<S> {
             .map_err(|e| EngineError::Serialize(format!("decode ReInitInfo: {e}")))?;
 
         let new_group_id = tombstone.new_group_id.clone();
+        self.discard_unowned_reinit_phase2_state(&new_group_id)?;
         self.ensure_chosen_group_id_is_free(&new_group_id)?;
         let own_device_tag = self
             .own_device_tag(&self.storage)
@@ -3065,218 +3432,238 @@ impl<S: StorageProvider> Engine<S> {
             new_ciphersuite,
             ProtocolProfile::Current,
         );
-        let enrolled_at = Timestamp(now_secs);
+        Ok(ReInitPhase2Start::Plan(Box::new(ReInitPhase2Plan {
+            old_group_id: old_group_id.clone(),
+            old_group_epoch: tombstone.old_group_epoch,
+            staged_offers,
+            new_ciphersuite,
+            parsed_kps,
+            pq_wraps,
+            reinit_info,
+            new_group_id,
+            creator_leaf_exts,
+            leaf_caps,
+            enrolled_at: Timestamp(now_secs),
+        })))
+    }
 
-        let (welcomes, external_ratchet_tree, new_mls_group) =
-            self.storage
-                .with_transaction(|storage| -> Result<_, EngineError> {
-                    self.ensure_chosen_group_id_is_free_in(storage, &new_group_id)?;
-                    let provider =
-                        EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-                    let new_signer = self.signer_for_ciphersuite(new_ciphersuite)?;
-                    let new_cred = self.credential_with_key_for_ciphersuite(new_ciphersuite)?;
+    /// Delete OpenMLS state and unreleased blobs a crashed
+    /// [`Self::prepare_reinit_phase2_reference`] left under `new_group_id`.
+    /// Only a still-owed Phase 2 calls this, and `G_new` has no record until
+    /// Phase 2 commits, so state under its id with no record is that leftover.
+    fn discard_unowned_reinit_phase2_state(
+        &self,
+        new_group_id: &GroupId,
+    ) -> Result<(), EngineError> {
+        if self.stored_group_record(new_group_id)?.is_some() {
+            return Ok(());
+        }
+        let leftover = self.load_mls_group_in(self.storage.mls_storage(), new_group_id)?;
+        if leftover.is_some() {
+            drop(crate::group_lifecycle::NewGroupCleanupGuard::arm(
+                std::sync::Arc::clone(&self.storage),
+                std::sync::Arc::clone(&self.wall_clock),
+                new_group_id.clone(),
+            ));
+        }
+        Ok(())
+    }
 
-                    let (mut new_mls_group, bundle) = MlsGroup::builder()
-                        .with_capabilities(leaf_caps)
-                        .with_leaf_node_extensions(creator_leaf_exts)
-                        .map_err(|e| EngineError::Backend(format!("creator leaf exts: {e:?}")))?
-                        .with_wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-                        .max_past_epochs(self.max_past_epochs)
-                        .use_ratchet_tree_extension(inline_ratchet_tree)
-                        .sender_ratchet_configuration(default_sender_ratchet_configuration())
-                        .reinit(reinit_info)
-                        .force_self_update(false)
-                        .build_reinit(&provider, &new_signer, new_cred, parsed_kps.clone())
-                        .map_err(|e| EngineError::Backend(format!("build_reinit: {e:?}")))?;
+    /// Build `G_new` and its Epoch-1 Commit (not yet merged) from `plan`, with
+    /// or without the inline ratchet tree extension, returning the Commit's
+    /// Welcome for the non-creator leaves.
+    fn build_reinit_phase2_group(
+        &self,
+        provider: &EngineOpenMlsProvider<'_, S>,
+        plan: &ReInitPhase2Plan,
+        inline_ratchet_tree: bool,
+    ) -> Result<(MlsGroup, Option<openmls::prelude::MlsMessageOut>), EngineError> {
+        let new_signer = self.signer_for_ciphersuite(plan.new_ciphersuite)?;
+        let new_cred = self.credential_with_key_for_ciphersuite(plan.new_ciphersuite)?;
+        let (new_mls_group, bundle) = MlsGroup::builder()
+            .with_capabilities(plan.leaf_caps.clone())
+            .with_leaf_node_extensions(plan.creator_leaf_exts.clone())
+            .map_err(|e| EngineError::Backend(format!("creator leaf exts: {e:?}")))?
+            .with_wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .max_past_epochs(self.max_past_epochs)
+            .use_ratchet_tree_extension(inline_ratchet_tree)
+            .sender_ratchet_configuration(default_sender_ratchet_configuration())
+            .reinit(plan.reinit_info.clone())
+            .force_self_update(false)
+            .build_reinit(provider, &new_signer, new_cred, plan.parsed_kps.clone())
+            .map_err(|e| EngineError::Backend(format!("build_reinit: {e:?}")))?;
+        let (_epoch1_commit, welcome, _group_info) = bundle.into_messages();
+        Ok((new_mls_group, welcome))
+    }
 
-                    new_mls_group
-                        .merge_pending_commit(&provider)
-                        .map_err(|e| EngineError::Backend(format!("merge_reinit_epoch1: {e:?}")))?;
-                    crate::app_components::validate_current_profile_group_invariants(
-                        &new_mls_group,
-                    )?;
+    /// Write merged `G_new` and its Epoch-1 Welcome rows, then erase `G_old`'s
+    /// resumption secret, staging secrets and unused offers, all in the
+    /// caller's transaction. `external` carries the tree and the blob the
+    /// Welcomes wait on when they omit the inline tree.
+    fn persist_reinit_phase2(
+        &self,
+        storage: &S,
+        plan: &ReInitPhase2Plan,
+        new_mls_group: &MlsGroup,
+        welcomes: &[OutboundWelcome],
+        external: Option<ExternalReInitTree<'_>>,
+    ) -> Result<(), EngineError> {
+        let new_group_id = &plan.new_group_id;
+        let old_group_id = &plan.old_group_id;
+        // Read `G_old` again: an external tree's upload awaited after the
+        // plan, and a dismissal or abandonment sweep may have ended the
+        // Phase 2 since.
+        let mut old_group = self.live_group_record_in(storage, old_group_id)?;
+        let Some(tomb) = old_group.reinitialized.as_mut().filter(|tomb| {
+            !tomb.resumption_psk_erased && !tomb.dismissed && tomb.openmls_reinit_info.is_some()
+        }) else {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_resumption_psk_erased",
+            ));
+        };
+        // Erase `resumption_psk_secret`, creator staging secrets and unused
+        // local `G_old` offers in the transaction that creates `G_new`.
+        tomb.openmls_reinit_info = None;
+        tomb.resumption_psk_erased = true;
+        tomb.staged_creator_offers = None;
+        let mut new_group = Group {
+            id: new_group_id.clone(),
+            name: String::new(),
+            description: String::new(),
+            epoch: EpochId(new_mls_group.epoch().as_u64()),
+            members: crate::group_lifecycle::marmot_members(new_mls_group),
+            required_capabilities: crate::capability_manager::required_capabilities_from_group(
+                new_mls_group,
+            ),
+            protocol_profile: ProtocolProfile::Current,
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: EpochId(1),
+            local_copy_install_epoch: EpochId(1),
+            self_removed_sibling_slots: Default::default(),
+            local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
+            device_roster_departures: Vec::new(),
+            leaf_incarnations: init_group_leaf_incarnations(new_mls_group, EpochId(1)),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: Some(GroupReInitLineage {
+                old_group_id: old_group_id.clone(),
+                old_group_epoch: plan.old_group_epoch,
+                welcome_digest: None,
+                epoch1_external_ratchet_tree: external
+                    .as_ref()
+                    .map(|external| external.tree.clone()),
+                reinit_welcome_verified: false,
+            }),
+        };
+        crate::group_lifecycle::mirror_app_components_into_record(new_mls_group, &mut new_group);
+        // Persist `groups` row for `new_group_id` before inserting outbound Welcome
+        // message rows referencing `messages.group_id -> groups.group_id`.
+        storage.put_group_with_roster(
+            &new_group,
+            &crate::group_lifecycle::committed_members(new_mls_group),
+        )?;
+        if !crate::app_components::group_requires_device_roster_extensions(
+            new_mls_group.extensions(),
+        )? {
+            storage.record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: old_group_id.clone(),
+                successor_group_id: new_group_id.clone(),
+                old_group_epoch: plan.old_group_epoch,
+                new_ciphersuite: u16::from(plan.new_ciphersuite),
+                authenticated_at: plan.enrolled_at,
+            })?;
+        }
+        storage.put_invitation_admission(
+            new_group_id,
+            Some(&cgka_traits::group::InvitationAdmission {
+                generation: self.local_invitation_generation(new_mls_group)?,
+                created_locally: true,
+                via_welcome: None,
+            }),
+        )?;
+        crate::group_lifecycle::persist_new_group_maintenance(
+            storage,
+            new_group_id,
+            plan.enrolled_at,
+            None,
+            None,
+        )?;
+        crate::roster_tag_keys::record_roster_tag_keys(
+            storage,
+            new_group_id,
+            new_mls_group,
+            plan.enrolled_at,
+        )?;
+        self.retain_current_epoch_snapshot_on_storage(storage, new_group_id)?;
 
-                    let external_ratchet_tree = if inline_ratchet_tree {
-                        None
-                    } else {
-                        Some(
-                            new_mls_group
-                                .export_ratchet_tree()
-                                .tls_serialize_detached()
-                                .map_err(|e| {
-                                    EngineError::Serialize(format!("export ratchet_tree: {e:?}"))
-                                })?,
-                        )
-                    };
+        for (outbound, offer) in welcomes.iter().zip(&plan.staged_offers) {
+            let payload = StoredMessagePayload::UnsealedWelcome {
+                welcome: outbound.clone(),
+                origin: UnsealedWelcomeOrigin::Founding,
+                key_package_ref: Some(offer.key_package_ref.clone()),
+                deliver_until: Some(crate::welcome_deadline::welcome_deliver_until(
+                    plan.enrolled_at,
+                    offer.not_after,
+                )),
+                key_package_event_id: None,
+                expiry: None,
+                ratchet_tree_pending: external.as_ref().map(|external| external.pending),
+            }
+            .encode()
+            .map_err(|e| EngineError::Serialize(format!("encode ReInit Welcome: {e:?}")))?;
+            storage.put_message(&MessageRecord {
+                id: outbound.local_id.clone(),
+                group_id: new_group_id.clone(),
+                epoch: EpochId(1),
+                state: MessageState::Sent,
+                payload,
+                deferred_peel: None,
+            })?;
+        }
+        if let Some(external) = &external {
+            storage.put_ratchet_tree_invite_custody(external.custody_records)?;
+        }
 
-                    let mut new_group = Group {
-                        id: new_group_id.clone(),
-                        name: String::new(),
-                        description: String::new(),
-                        epoch: EpochId(new_mls_group.epoch().as_u64()),
-                        members: crate::group_lifecycle::marmot_members(&new_mls_group),
-                        required_capabilities:
-                            crate::capability_manager::required_capabilities_from_group(
-                                &new_mls_group,
-                            ),
-                        protocol_profile: ProtocolProfile::Current,
-                        removed: false,
-                        unrecoverable: false,
-                        disbanded: None,
-                        join_epoch: EpochId(1),
-                        local_copy_install_epoch: EpochId(1),
-                        self_removed_sibling_slots: Default::default(),
-                        local_copy_welcome_created_at: None,
-                        local_copy_welcome_created_at_is_lower_bound: false,
-                        device_roster_departures: Vec::new(),
-                        leaf_incarnations: init_group_leaf_incarnations(&new_mls_group, EpochId(1)),
-                        reinit_offers: Vec::new(),
-                        reinitialized: None,
-                        reinit_origin: Some(GroupReInitLineage {
-                            old_group_id: old_group_id.clone(),
-                            old_group_epoch: tombstone.old_group_epoch,
-                            welcome_digest: None,
-                            epoch1_external_ratchet_tree: external_ratchet_tree.clone(),
-                            reinit_welcome_verified: false,
-                        }),
-                    };
-                    crate::group_lifecycle::mirror_app_components_into_record(
-                        &new_mls_group,
-                        &mut new_group,
-                    );
-                    // Persist `groups` row for `new_group_id` before inserting outbound Welcome
-                    // message rows referencing `messages.group_id -> groups.group_id`.
-                    storage.put_group_with_roster(
-                        &new_group,
-                        &crate::group_lifecycle::committed_members(&new_mls_group),
-                    )?;
-                    if !crate::app_components::group_requires_device_roster_extensions(
-                        new_mls_group.extensions(),
-                    )? {
-                        storage.record_group_reinit_lineage(&GroupReInitLineageEdge {
-                            predecessor_group_id: old_group_id.clone(),
-                            successor_group_id: new_group_id.clone(),
-                            old_group_epoch: tombstone.old_group_epoch,
-                            new_ciphersuite: u16::from(new_ciphersuite),
-                            authenticated_at: enrolled_at,
-                        })?;
-                    }
-                    storage.put_invitation_admission(
-                        &new_group_id,
-                        Some(&cgka_traits::group::InvitationAdmission {
-                            generation: self.local_invitation_generation(&new_mls_group)?,
-                            created_locally: true,
-                            via_welcome: None,
-                        }),
-                    )?;
-                    crate::group_lifecycle::persist_new_group_maintenance(
-                        storage,
-                        &new_group_id,
-                        enrolled_at,
-                        None,
-                        None,
-                    )?;
-                    crate::roster_tag_keys::record_roster_tag_keys(
-                        storage,
-                        &new_group_id,
-                        &new_mls_group,
-                        enrolled_at,
-                    )?;
-                    self.retain_current_epoch_snapshot_on_storage(storage, &new_group_id)?;
+        storage.put_group_keeping_roster(&old_group)?;
+        delete_local_reinit_offers_for_group(storage, old_group_id)?;
+        Ok(())
+    }
 
-                    let (_epoch1_commit, welcome_opt, _group_info) = bundle.into_messages();
-                    let welcome_relays =
-                        crate::group_lifecycle::welcome_relays_for_group(&new_mls_group)?;
-                    let mut welcomes = Vec::with_capacity(staged_offers.len());
-                    if !staged_offers.is_empty() {
-                        let welcome_out = welcome_opt.ok_or_else(|| {
-                            EngineError::Backend(
-                                "build_reinit produced no Welcome for non-creator leaves".into(),
-                            )
-                        })?;
-                        let split = SplitWelcome::from_mls_message(&welcome_out)?;
-                        for (offer, pq_wrap) in staged_offers.iter().zip(pq_wraps) {
-                            let ciphertext = split.for_key_package_ref(&offer.key_package_ref)?;
-                            let relays = welcome_relays.clone().unwrap_or_default();
-                            let mut metadata = WelcomeMetadata::reinit_offer(
-                                offer.key_package_ref.clone(),
-                                relays,
-                            );
-                            metadata.pq_wrap = pq_wrap;
-                            let outbound = OutboundWelcome {
-                                local_id: crate::message_processor::welcome_local_id(
-                                    new_group_id.as_slice(),
-                                    &offer.key_package_ref,
-                                ),
-                                recipient: offer.account_identity.clone(),
-                                payload: EncryptedPayload {
-                                    ciphertext,
-                                    aad: vec![],
-                                },
-                                metadata: Some(metadata),
-                            };
-                            let payload = StoredMessagePayload::UnsealedWelcome {
-                                welcome: outbound.clone(),
-                                origin: UnsealedWelcomeOrigin::Founding,
-                                key_package_ref: Some(offer.key_package_ref.clone()),
-                                deliver_until: Some(
-                                    crate::welcome_deadline::welcome_deliver_until(
-                                        enrolled_at,
-                                        offer.not_after,
-                                    ),
-                                ),
-                                key_package_event_id: None,
-                                expiry: None,
-                                ratchet_tree_pending: None,
-                            }
-                            .encode()
-                            .map_err(|e| {
-                                EngineError::Serialize(format!("encode ReInit Welcome: {e:?}"))
-                            })?;
-                            storage.put_message(&MessageRecord {
-                                id: outbound.local_id.clone(),
-                                group_id: new_group_id.clone(),
-                                epoch: EpochId(1),
-                                state: MessageState::Sent,
-                                payload,
-                                deferred_peel: None,
-                            })?;
-                            welcomes.push(outbound);
-                        }
-                    }
-
-                    // Atomically erase `resumption_psk_secret`, creator staging secrets,
-                    // and unused local `G_old` offers.
-                    if let Some(tomb) = old_group.reinitialized.as_mut() {
-                        tomb.openmls_reinit_info = None;
-                        tomb.resumption_psk_erased = true;
-                        tomb.staged_creator_offers = None;
-                    }
-                    storage.put_group_keeping_roster(&old_group)?;
-                    delete_local_reinit_offers_for_group(storage, old_group_id)?;
-
-                    Ok((welcomes, external_ratchet_tree, new_mls_group))
-                })?;
-
+    /// In-memory bookkeeping once Phase 2 committed `G_new`.
+    fn finish_reinit_phase2(
+        &mut self,
+        plan: Box<ReInitPhase2Plan>,
+        new_mls_group: &MlsGroup,
+        welcomes: Vec<OutboundWelcome>,
+        external_ratchet_tree: Option<Vec<u8>>,
+    ) -> ReInitPhase2Output {
+        let ReInitPhase2Plan {
+            old_group_id,
+            new_group_id,
+            new_ciphersuite,
+            ..
+        } = *plan;
         self.epoch_manager.set_stable(
             new_group_id.clone(),
             EpochId(new_mls_group.epoch().as_u64()),
         );
         if let Some(guards) = self.reinit_guard_groups.as_mut() {
-            guards.remove(old_group_id);
+            guards.remove(&old_group_id);
         }
         if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
             reinitialized.insert(old_group_id.clone());
         }
         self.reindex_transport_group_id(&new_group_id);
-
-        Ok(ReInitPhase2Output {
-            old_group_id: old_group_id.clone(),
+        ReInitPhase2Output {
+            old_group_id,
             new_group_id,
             new_ciphersuite,
             welcomes,
             external_ratchet_tree,
-        })
+        }
     }
 
     /// Durable Epoch-1 TLS-serialized external ratchet tree persisted by Phase 2 when

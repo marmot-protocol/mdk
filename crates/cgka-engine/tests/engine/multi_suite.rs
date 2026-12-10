@@ -534,7 +534,7 @@ mod pq {
     use tls_codec::{Deserialize as _, Serialize as _};
 
     use crate::support::raw_inbox::{
-        ingest_raw, join_raw, raw_unseal, raw_welcome_message, seal_and_bind,
+        ingest_raw, join_raw, raw_seal, raw_unseal, raw_welcome_message, seal_and_bind,
     };
 
     fn db_key() -> SqlCipherKey {
@@ -3357,15 +3357,58 @@ mod pq {
             .expect("expected kind 462 request event")
     }
 
+    /// Phase 2 of `old_gid` with the ratchet tree inline, or by reference to
+    /// a blob whose Blossom upload the test stands in for.
+    fn complete_reinit_phase2(
+        creator: &mut Engine<SqliteAccountStorage>,
+        old_gid: &GroupId,
+        inline_ratchet_tree: bool,
+    ) -> cgka_engine::reinit::ReInitPhase2Output {
+        if inline_ratchet_tree {
+            return creator.complete_reinit_phase2(old_gid).unwrap();
+        }
+        let prepared = creator.prepare_reinit_phase2_reference(old_gid).unwrap();
+        let blob_sha256 = *prepared.blob_sha256();
+        let locator =
+            cgka_traits::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
+                "https://blossom.test",
+                &blob_sha256,
+            )
+            .unwrap();
+        creator
+            .attach_staged_ratchet_tree_locators(&blob_sha256, &[locator])
+            .unwrap();
+        creator
+            .commit_prepared_reinit_phase2(prepared, None)
+            .unwrap()
+    }
+
     fn seal_reinit_welcome_bundle(
         creator: &mut Engine<SqliteAccountStorage>,
         outbound: &cgka_traits::OutboundWelcome,
         created_at: Timestamp,
     ) -> (TransportMessage, cgka_traits::ingest::PeeledMessage) {
-        let mut sealed = seal_and_bind(creator, std::slice::from_ref(outbound))
+        // Bind as a session does, releasing any external tree blob the
+        // Welcome's row waits on.
+        let releases: Vec<([u8; 32], u64, u64)> = creator
+            .list_outbound_ratchet_tree_blob_metadata(None, None)
+            .unwrap()
             .into_iter()
-            .next()
+            .filter(|blob| {
+                blob.state
+                    != cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned
+            })
+            .map(|blob| (blob.blob_sha256, created_at.0, created_at.0 + 86_400))
+            .collect();
+        let bound = cgka_traits::engine::SealedWelcome {
+            local_id: outbound.local_id.clone(),
+            rewrap_material: None,
+            message: raw_seal(outbound),
+        };
+        creator
+            .bind_sealed_ratchet_tree_welcomes(std::slice::from_ref(&bound), &releases, None)
             .unwrap();
+        let mut sealed = bound.message;
         let meta = outbound
             .metadata
             .as_ref()
@@ -3677,9 +3720,7 @@ mod pq {
         )));
 
         // Phase 2: Alice builds Epoch-1 `G_new` (`0x0020`), atomically erases `resumption_psk_secret`.
-        let phase2 = alice
-            .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
-            .unwrap();
+        let phase2 = complete_reinit_phase2(&mut alice, &old_gid, inline_ratchet_tree);
         assert_eq!(phase2.new_ciphersuite, PQ_SUITE);
         assert_eq!(phase2.external_ratchet_tree.is_none(), inline_ratchet_tree);
         assert_eq!(phase2.welcomes.len(), 2);
@@ -5708,11 +5749,30 @@ mod pq {
             .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
             .unwrap();
 
-        // Phase 2 runs with `inline_ratchet_tree == false`, then caller crashes before
-        // persisting/publishing the returned `ReInitPhase2Output`.
-        let p2_initial = alice
-            .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, false)
-            .unwrap();
+        // A crash after the external Phase 2 is prepared, before it commits,
+        // leaves staged OpenMLS state under `G_new`'s id and a blob nobody
+        // uploaded; forgetting `prepared` skips its cleanup the same way. The
+        // Phase 2 stays owed, and the next attempt discards that leftover.
+        let crashed = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
+        let crashed_blob = *crashed.blob_sha256();
+        std::mem::forget(crashed);
+        assert!(
+            !alice
+                .reinit_tombstone(&old_gid)
+                .unwrap()
+                .unwrap()
+                .resumption_psk_erased
+        );
+
+        // Phase 2 by reference, then the caller crashes before publishing.
+        let p2_initial = complete_reinit_phase2(&mut alice, &old_gid, false);
+        assert_eq!(
+            alice
+                .outbound_ratchet_tree_blob(&crashed_blob)
+                .unwrap()
+                .map(|blob| blob.state),
+            Some(cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned)
+        );
         let expected_new_gid = p2_initial.new_group_id.clone();
         let expected_tree = p2_initial
             .external_ratchet_tree
@@ -5730,16 +5790,6 @@ mod pq {
             clock.clone(),
         );
         alice_reopened.hydrate_all_stored_groups().unwrap();
-
-        // Wrong mode fails loudly rather than silently dropping the external tree requirement.
-        let wrong_mode =
-            alice_reopened.complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, true);
-        assert!(matches!(
-            wrong_mode,
-            Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_phase2_ratchet_tree_mode_mismatch"
-            ))
-        ));
         assert_eq!(
             alice_reopened
                 .reinit_epoch1_external_ratchet_tree(&expected_new_gid)
@@ -5748,9 +5798,8 @@ mod pq {
             Some(expected_tree.as_slice())
         );
 
-        let p2_recovered = alice_reopened
-            .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, false)
-            .unwrap();
+        // A retry returns the committed Welcomes and tree.
+        let p2_recovered = alice_reopened.complete_reinit_phase2(&old_gid).unwrap();
         assert_eq!(p2_recovered.new_group_id, expected_new_gid);
         assert_eq!(
             p2_recovered.external_ratchet_tree.as_deref(),
@@ -8411,9 +8460,7 @@ mod pq {
                     .convergence_status,
                 ConvergenceStatus::Settled
             );
-            let phase2 = alice
-                .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
-                .unwrap();
+            let phase2 = complete_reinit_phase2(&mut alice, &old_gid, inline_ratchet_tree);
             let new_gid = phase2.new_group_id.clone();
 
             // Bob's OutboundWelcome MUST carry pq_wrap (delivery_kind=2); Carol's MUST fall back to None.
@@ -8452,9 +8499,7 @@ mod pq {
                 clock.clone(),
             );
             alice.hydrate_all_stored_groups().unwrap();
-            let phase2_rec = alice
-                .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
-                .unwrap();
+            let phase2_rec = alice.complete_reinit_phase2(&old_gid).unwrap();
             assert_eq!(phase2_rec.welcomes, phase2.welcomes);
 
             let (bob_wire, bob_peeled) =
@@ -8646,9 +8691,7 @@ mod pq {
         alice
             .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
             .unwrap();
-        let phase2 = alice
-            .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, true)
-            .unwrap();
+        let phase2 = complete_reinit_phase2(&mut alice, &old_gid, true);
         let new_gid = phase2.new_group_id.clone();
         let w_bob = phase2
             .welcomes

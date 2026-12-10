@@ -825,11 +825,13 @@ test-convergence-policy-pin:
     cargo test -p cgka-engine --test convergence_policy_pin --locked
 
 # Exercise experimental multi-suite PQ engine tests behind the non-default
-# `pq-ciphersuites-experimental` feature (marmot-protocol/mdk#3974), and the
-# session runtime's automatic ReInit upgrade (mdk#3976).
+# `pq-ciphersuites-experimental` feature (marmot-protocol/mdk#3974), the
+# session runtime's automatic ReInit upgrade (mdk#3976), and the app's ReInit
+# Phase 2 with its ratchet tree inline or on Blossom (mdk#4191).
 test-pq-ciphersuites-experimental:
     cargo test -p cgka-engine --test engine --features pq-ciphersuites-experimental --locked -- multi_suite:: pq_provider_kats:: scaffold::
     cargo test -p marmot-session --test session --features pq-ciphersuites-experimental --locked -- runtime::reinit_auto_upgrade::
+    cargo test -p marmot-app --lib --features pq-ciphersuites-experimental --locked -- tests::pq_welcome::pq_reinit_ tests::reinit_auto_upgrade::
 
 apple-privacy-gate:
     python3 crates/marmot-uniffi/test-apple-privacy.py

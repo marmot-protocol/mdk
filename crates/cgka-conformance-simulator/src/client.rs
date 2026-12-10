@@ -48,7 +48,7 @@ use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use cgka_traits::{ConvergenceCutoffCause, ConvergencePassPhase, DurableConvergencePass};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3213,15 +3213,72 @@ impl HarnessClient {
     }
 
     /// Seal and bind `ReInit` Phase-2 `OutboundWelcome` bundles and broadcast them on the bus.
+    /// Welcomes that carry the ratchet tree by reference release its blob, as
+    /// a session's founding seal does; receivers here take the tree out of
+    /// band ([`Self::tick_ingest_only_with_ratchet_tree`]).
     pub async fn publish_reinit_welcomes(
         &mut self,
-        welcomes: &[OutboundWelcome],
+        phase2: &cgka_engine::reinit::ReInitPhase2Output,
     ) -> Result<Vec<TransportMessage>, EngineError> {
-        let messages = self.seal_and_bind(welcomes, None).await?;
+        use cgka_traits::maintenance::WallClock as _;
+        let now = cgka_traits::SystemWallClock.now().0;
+        let blobs = self
+            .engine()
+            .unsealed_owed_welcomes_with_refs_for_group(&phase2.new_group_id)?
+            .into_iter()
+            .filter_map(|(_, pending)| pending.map(|pending| pending.blob_sha256))
+            .collect::<BTreeSet<_>>();
+        let releases = blobs
+            .into_iter()
+            .map(|blob| (blob, now, now.saturating_add(86_400)))
+            .collect::<Vec<_>>();
+        let sealer = self.sealer();
+        let mut sealed = Vec::with_capacity(phase2.welcomes.len());
+        for welcome in &phase2.welcomes {
+            sealed.push(SealedWelcome {
+                local_id: welcome.local_id.clone(),
+                rewrap_material: None,
+                message: self
+                    .seal_welcome(&sealer, welcome)
+                    .await
+                    .map_err(EngineError::Peeler)?,
+            });
+        }
+        self.engine_mut()
+            .bind_sealed_ratchet_tree_welcomes(&sealed, &releases, None)?;
+        let messages: Vec<TransportMessage> =
+            sealed.into_iter().map(|sealed| sealed.message).collect();
         for msg in &messages {
             self.bus.send(self.bus_id, msg.clone());
         }
         Ok(messages)
+    }
+
+    /// Phase 2 of `old_group_id` as its primary creator, with the ratchet tree
+    /// inline, or by reference to a blob whose Blossom upload this stands in
+    /// for.
+    pub fn complete_reinit_phase2(
+        &mut self,
+        old_group_id: &GroupId,
+        inline_ratchet_tree: bool,
+    ) -> Result<cgka_engine::reinit::ReInitPhase2Output, EngineError> {
+        if inline_ratchet_tree {
+            return self.engine_mut().complete_reinit_phase2(old_group_id);
+        }
+        let prepared = self
+            .engine_mut()
+            .prepare_reinit_phase2_reference(old_group_id)?;
+        let blob_sha256 = *prepared.blob_sha256();
+        let locator =
+            cgka_traits::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
+                "https://blossom.simulator.test",
+                &blob_sha256,
+            )
+            .map_err(|error| EngineError::Other(error.into()))?;
+        self.engine()
+            .attach_staged_ratchet_tree_locators(&blob_sha256, &[locator])?;
+        self.engine_mut()
+            .commit_prepared_reinit_phase2(prepared, None)
     }
 
     /// Ingest every message in the mailbox without running convergence.

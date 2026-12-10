@@ -113,6 +113,7 @@ pub(crate) use ratchet_tree_receive::{
 pub(crate) mod read_state;
 mod receipts;
 pub(crate) mod recovery;
+mod reinit_phase2;
 pub(crate) mod relay_checks;
 mod retention;
 pub(crate) mod sibling_chat_gaps;
@@ -2103,7 +2104,10 @@ impl AppClient {
         if key_package_before.is_none() || key_package_after != key_package_before {
             self.key_package_lifecycle_changed = true;
         }
-        let effects = effects?;
+        let mut effects = effects?;
+        // After session maintenance, so a `ReInit` it settled completes its
+        // Phase 2 in the same pass.
+        boxed(|| self.complete_owed_reinit_phase2(&mut effects)).await;
         boxed(|| self.finish_maintenance_effects(&effects)).await
     }
 
