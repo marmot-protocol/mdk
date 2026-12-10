@@ -726,7 +726,7 @@ async fn a_device_group_never_gives_or_takes_history() {
         device_group.as_slice(),
         &[],
         position.clone(),
-        position,
+        position.clone(),
     ));
 
     for client in [&mut phone, &mut laptop] {
@@ -744,6 +744,33 @@ async fn a_device_group_never_gives_or_takes_history() {
         Err(AppError::UnknownGroup(_)) => {}
         other => panic!("expected an unknown group, got {other:?}"),
     }
+
+    // Nor does a chat take the device group's history as a `ReInit`
+    // predecessor's, even where its MLS group context names it: the bundle
+    // is refused, not retried.
+    let chat = phone
+        .create_group("team", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    crate::tests::reinit_continuity::record_reinit_origin(&phone, &chat, &device_group, 1);
+    let lineage = [ReInitLink {
+        predecessor: hex::encode(device_group.as_slice()),
+        successor: hex::encode(chat.as_slice()),
+        old_epoch: 1,
+        ciphersuite: 0x0021,
+    }];
+    let bundle = sealed(&HistoryBundle::new(
+        device_group.as_slice(),
+        &lineage,
+        position.clone(),
+        position,
+    ));
+    assert_eq!(
+        refusal(phone.dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)),
+        "history_bundle_lineage"
+    );
 }
 
 /// A bundle of a `ReInit` predecessor links into the chat's conversation only

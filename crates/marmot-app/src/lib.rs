@@ -8574,11 +8574,12 @@ impl MarmotApp {
     /// chat-list refresh in the same transaction. `None` when every event was
     /// already held or skipped.
     ///
-    /// First links each predecessor of `links` (oldest first) into its
-    /// successor's conversation as a hidden group, newest first, so the rows
-    /// land in the conversation they belong to (mdk#3976); a link that
-    /// conflicts with one already held refuses the whole import. Returns
-    /// whether any link was new.
+    /// First links each predecessor of `links` into its successor's
+    /// conversation as a hidden group, newest link first so each successor
+    /// exists before its predecessor links to it, and the rows land in the
+    /// conversation they belong to (mdk#3976); a link that conflicts with one
+    /// already held refuses the whole import. Returns whether any link was
+    /// new.
     pub(crate) fn import_account_app_events(
         &self,
         label: &str,

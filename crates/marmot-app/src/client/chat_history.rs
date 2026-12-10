@@ -193,8 +193,9 @@ impl AppClient {
         // A predecessor this device holds is its own: its rows import as they
         // are, only through the `ReInit` link it already holds, so a bundle
         // never puts rows into a group this device has not seen replaced.
-        // The links it adds must form chains with those held: one that
-        // contradicts them is refused, not retried.
+        // The links it adds must form chains with those held and never name
+        // a device group: one that storage would refuse is refused here, not
+        // retried.
         let (held, links): (Vec<_>, Vec<_>) = lineage
             .iter()
             .cloned()
@@ -214,7 +215,13 @@ impl AppClient {
                     chains.push(link.clone());
                 }
             }
-            if !held_ok || !links_form_chains(&chains) {
+            let mut device_group = false;
+            for link in &links {
+                for group in [&link.predecessor, &link.successor] {
+                    device_group |= self.is_device_group(&GroupId::new(hex::decode(group)?))?;
+                }
+            }
+            if !held_ok || device_group || !links_form_chains(&chains) {
                 return Err(AppError::DeviceGroupRefused("history_bundle_lineage"));
             }
         }
