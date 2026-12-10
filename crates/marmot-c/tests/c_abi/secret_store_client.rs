@@ -15,6 +15,22 @@ use marmot_c::{
 static ENTRIES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static DESTROYED: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn poll_until<T>(
+    timeout: std::time::Duration,
+    step: std::time::Duration,
+    what: &str,
+    mut read: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(value) = read() {
+            return value;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(step);
+    }
+}
+
 unsafe extern "C" fn has(_user_data: *mut c_void, key: *const c_char, out: *mut u8) -> u32 {
     let key = unsafe { CStr::from_ptr(key) }.to_str().unwrap().to_owned();
     let present = ENTRIES.lock().unwrap().iter().any(|(k, _)| *k == key);
@@ -557,7 +573,7 @@ mod experimental_host {
                 use marmot_c::types::account::marmot_account_summary_free;
                 use marmot_c::types::device_link::*;
                 use nostr::prelude::{Keys, ToBech32};
-                use std::time::{Duration, Instant};
+                use std::time::Duration;
 
                 fn check(status: MarmotStatus) {
                     if status != MarmotStatus::Ok {
@@ -579,18 +595,13 @@ mod experimental_host {
                     });
                     value
                 }
-                fn wait<T>(mut read: impl FnMut() -> Option<T>) -> T {
-                    let deadline = Instant::now() + Duration::from_secs(120);
-                    loop {
-                        if let Some(value) = read() {
-                            return value;
-                        }
-                        assert!(
-                            Instant::now() < deadline,
-                            "device-link host state did not advance"
-                        );
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                fn wait<T>(read: impl FnMut() -> Option<T>) -> T {
+                    poll_until(
+                        Duration::from_secs(120),
+                        Duration::from_millis(50),
+                        "device-link host state did not advance",
+                        read,
+                    )
                 }
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
