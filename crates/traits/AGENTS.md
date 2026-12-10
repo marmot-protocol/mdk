@@ -41,6 +41,7 @@ what lives here is in [`README.md`](README.md#what-lives-in-here).
 | `src/app_components/lifecycle.rs` | `GroupLifecycleV1` (`marmot.group.lifecycle.v1`) authenticated terminal lifecycle state. |
 | `src/app_components/leaf_instance.rs` | `LeafInstanceV1` (`marmot.member.leaf-instance.v1` / `0x8013`) 32-byte non-zero per-membership instance identifier codec. |
 | `src/app_components/group_reinit.rs` | `GroupReInitOriginV1`, `ReInitLeafProofV1`, and `ReInitLeafProofContentV1` (`marmot.group.reinit.v1` / `0x8010`) canonical codecs and lifetime constants. |
+| `src/app_components/account_identity_proof_v3.rs` | Hybrid PQ `marmot.member.account-identity-proof.v3` (`0x8011`) fixed-width `3,836`-byte proof (`AccountIdentityProofV3`), `MarmotAuthorizationProof`, and `AccountIdentityProofV3TBS` canonical codecs and constants. |
 | `src/app_components/tests.rs` | Byte-level component codec unit tests. |
 | `src/app_components/avatar_url.rs` | `GroupAvatarUrlV1` state, codec, wire URL validation, and contact-safety helper. |
 | `src/app_event.rs` | Typed `MarmotAppEvent` application-message event and sender-validation errors. |

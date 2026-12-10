@@ -659,9 +659,28 @@ impl<S: StorageProvider> Engine<S> {
             mut required,
             mandatory_components,
             required_roles,
+            explicit_account_proofs,
         } = self.creation_key_package_capabilities(request)?;
         for id in mandatory_components.ids {
             required.app_components.insert(id);
+        }
+        // Only require an account-proof version up-front when explicit policy/features
+        // require it or when the creator cannot issue the other version. Dual v2+v3
+        // creators accept either v2 or v3 invitees here (absent an explicit proof
+        // requirement) and negotiate `{0x8011}` vs `{0x8009}` in `create_group`;
+        // multi-proof-set directory selection for mixed V2+V3 invitees belongs to PR 3.1b.
+        if self.new_protocol_profile == ProtocolProfile::Current {
+            let effective_proofs = if explicit_account_proofs.any() {
+                explicit_account_proofs
+            } else {
+                let self_proofs = self.identity.account_proof_set_for_ciphersuite(ciphersuite);
+                if self_proofs.v2 != self_proofs.v3 {
+                    self_proofs
+                } else {
+                    crate::account_identity_proof::AccountProofSet::default()
+                }
+            };
+            effective_proofs.apply_to(&mut required.app_components);
         }
         crate::capability_manager::merge_capabilities(&mut required, &required_roles);
         Ok(KeyPackageRequirements {
@@ -731,6 +750,7 @@ pub(crate) struct CreationKeyPackageCapabilities {
     pub required: cgka_traits::capabilities::GroupCapabilities,
     pub mandatory_components: cgka_traits::app_components::AppComponentSet,
     pub required_roles: cgka_traits::capabilities::GroupCapabilities,
+    pub explicit_account_proofs: crate::account_identity_proof::AccountProofSet,
 }
 
 impl<S: StorageProvider> Engine<S> {
@@ -748,16 +768,40 @@ impl<S: StorageProvider> Engine<S> {
             required.extensions.iter().copied(),
             "group creation request",
         )?;
+        let mut explicit_account_proofs = crate::account_identity_proof::AccountProofSet::default();
+        if self.new_protocol_profile == ProtocolProfile::Current {
+            use cgka_traits::app_components::{
+                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            };
+            use cgka_traits::capabilities::{Capability as CTCapability, RequirementLevel};
+
+            let mut note_explicit = |cap: CTCapability| match cap {
+                CTCapability::AppComponent(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID) => {
+                    explicit_account_proofs.v2 = true;
+                }
+                CTCapability::AppComponent(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID) => {
+                    explicit_account_proofs.v3 = true;
+                }
+                _ => {}
+            };
+            for (_feature, req) in self.registry.iter() {
+                if req.level == RequirementLevel::Required {
+                    note_explicit(req.requires);
+                }
+            }
+            for feature in &request.required_features {
+                if let Some(req) = self.registry.get(feature) {
+                    note_explicit(req.requires);
+                }
+            }
+            explicit_account_proofs.apply_to(&mut required.app_components);
+        }
         for component in &request.app_components {
             required.app_components.insert(component.component_id);
         }
-        let mut mandatory_components = cgka_traits::app_components::AppComponentSet::from(
+        let mandatory_components = cgka_traits::app_components::AppComponentSet::from(
             cgka_traits::app_components::default_group_components(),
         );
-        if self.new_protocol_profile == ProtocolProfile::Current {
-            mandatory_components
-                .insert(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-        }
         Ok(CreationKeyPackageCapabilities {
             required,
             mandatory_components,
@@ -765,6 +809,7 @@ impl<S: StorageProvider> Engine<S> {
                 crate::capability_manager::required_role_capabilities_from_request_components(
                     &request.app_components,
                 ),
+            explicit_account_proofs,
         })
     }
 }
@@ -1242,6 +1287,21 @@ impl<S: StorageProvider> Engine<S> {
                 had: Box::new(had),
             });
         }
+        let required_proofs = crate::account_identity_proof::AccountProofSet {
+            v2: required
+                .app_components
+                .contains(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+            v3: required
+                .app_components
+                .contains(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        };
+        crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+            parsed.leaf_node(),
+            parsed.ciphersuite(),
+            profile,
+            required_proofs,
+            "group KeyPackage",
+        )?;
         Ok(parsed)
     }
 }
@@ -1415,6 +1475,12 @@ fn validate_key_package_with_lifetime_policy(
     {
         return Err(EngineError::Serialize(
             "KeyPackage LeafNode app_data_dictionary cannot carry 0x8014".into(),
+        ));
+    }
+    if crate::account_identity_proof::key_package_carries_top_level_account_proof(&key_package) {
+        return Err(EngineError::InvalidAccountIdentityProof(
+            "KeyPackage-level app_data_dictionary cannot carry leaf-only account identity proof"
+                .into(),
         ));
     }
     let _ = welcome_wrap_key_of_key_package(&key_package)?;

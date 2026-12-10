@@ -3,8 +3,9 @@
 use cgka_traits::agent_text_stream::AgentTextStreamQuicPolicyV1;
 use cgka_traits::app_components::AGENT_TEXT_STREAM_QUIC_COMPONENT_ID;
 use cgka_traits::app_components::{
-    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
-    AccountEntryV1, AppComponentData, AppComponentId, AppComponentSet, DEVICE_ROSTER_COMPONENT_ID,
+    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, AccountEntryV1,
+    AppComponentData, AppComponentId, AppComponentSet, DEVICE_ROSTER_COMPONENT_ID,
     DEVICE_TAG_COMPONENT_ID, DeviceEntryV1, DeviceRosterV1, DeviceSlotId,
     GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID, GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
@@ -43,11 +44,18 @@ use openmls::schedule::errors::PskError;
 use openmls::treesync::errors::ApplyUpdatePathError;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Registry-level contract enforced for every current-profile group state.
+/// Registry-level contract constants for current-profile groups (`0x8003` + `{0x8009 | 0x8011}`).
 ///
-/// These values are public so portable conformance vectors can cross-check
-/// their implementation-neutral hexadecimal contract against the exact set the
-/// engine validator consumes.
+/// `validate_current_profile_group_context` directly enforces the four sets below:
+/// - [`CURRENT_PROFILE_REQUIRED_GROUP_CONTEXT_EXTENSIONS`] (`[0x0006]`)
+/// - [`CURRENT_PROFILE_REQUIRED_PROPOSALS`] (`[0x0008]`)
+/// - [`CURRENT_PROFILE_REQUIRED_GROUP_CONTEXT_STATE_COMPONENTS`] (`[0x8003]`)
+/// - [`CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS`] (at least one leaf-only proof of `[0x8009, 0x8011]`)
+///
+/// The V2-default founding baseline constants ([`CURRENT_PROFILE_REQUIRED_APP_COMPONENTS`] =
+/// `[0x8003, 0x8009]` and [`CURRENT_PROFILE_LEAF_ONLY_APP_COMPONENTS`] = `[0x8009]`) remain scoped
+/// to `default_group_components()` and the existing V2-default `v1` simulator conformance vectors
+/// while `0x8011` is opt-in (PR 3.1b switches default group creation and updates simulator vectors).
 pub const CURRENT_PROFILE_REQUIRED_GROUP_CONTEXT_EXTENSIONS: [u16; 1] = [0x0006];
 pub const CURRENT_PROFILE_REQUIRED_PROPOSALS: [u16; 1] = [0x0008];
 pub const CURRENT_PROFILE_REQUIRED_APP_COMPONENTS: [AppComponentId; 2] = [
@@ -58,6 +66,13 @@ pub const CURRENT_PROFILE_REQUIRED_GROUP_CONTEXT_STATE_COMPONENTS: [AppComponent
     [GROUP_ADMIN_POLICY_COMPONENT_ID];
 pub const CURRENT_PROFILE_LEAF_ONLY_APP_COMPONENTS: [AppComponentId; 1] =
     [ACCOUNT_IDENTITY_PROOF_COMPONENT_ID];
+
+/// Current-profile leaf-only account identity proof components, at least one of
+/// which every current-profile GroupContext must require alongside `0x8003`.
+pub const CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS: [AppComponentId; 2] = [
+    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+];
 
 /// Protocol components with no data at any location
 /// (app-components/README.md, "Placement"). A group that requires one carries
@@ -85,7 +100,7 @@ const NEVER_REQUIRED_GROUP_CONTEXT_EXTENSIONS: [u16; 1] = [PUSH_NOTIFICATIONS_V2
 /// its KeyPackages and leaves. A protocol id outside this list is refused by
 /// [`validate_supported_app_components`]: advertising a component tells other
 /// clients this one enforces its rules, and a group may then require it.
-const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 17] = [
+const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 18] = [
     APP_COMPONENTS_COMPONENT_ID,
     GROUP_PROFILE_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
@@ -96,6 +111,7 @@ const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 17] = [
     GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
     ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
     GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
     GROUP_LIFECYCLE_COMPONENT_ID,
     ACCOUNT_DEVICES_COMPONENT_ID,
@@ -146,6 +162,7 @@ pub(crate) fn leaf_app_components_extension(
     leaf_app_components_extension_with_options(
         supported,
         account_identity_proof,
+        None,
         device_tag,
         None,
         None,
@@ -155,6 +172,7 @@ pub(crate) fn leaf_app_components_extension(
 pub(crate) fn leaf_app_components_extension_with_options(
     supported: &AppComponentSet,
     account_identity_proof: Option<&[u8]>,
+    account_identity_proof_v3: Option<&[u8]>,
     device_tag: Option<Vec<u8>>,
     reinit_leaf_proof: Option<Vec<u8>>,
     leaf_instance: Option<LeafInstanceV1>,
@@ -164,6 +182,13 @@ pub(crate) fn leaf_app_components_extension_with_options(
     advertised.insert(APP_COMPONENTS_COMPONENT_ID);
     if account_identity_proof.is_some() {
         advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+    } else {
+        advertised.remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+    }
+    if account_identity_proof_v3.is_some() {
+        advertised.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+    } else {
+        advertised.remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     }
     if device_tag.is_some() {
         advertised.insert(DEVICE_TAG_COMPONENT_ID);
@@ -184,6 +209,9 @@ pub(crate) fn leaf_app_components_extension_with_options(
     );
     if let Some(proof) = account_identity_proof {
         dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof.to_vec());
+    }
+    if let Some(proof_v3) = account_identity_proof_v3 {
+        dict.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, proof_v3.to_vec());
     }
     if let Some(tag) = device_tag {
         dict.insert(DEVICE_TAG_COMPONENT_ID, tag);
@@ -1026,6 +1054,11 @@ fn authorize_proposal(
                     "nostr_welcome_wrap_key_forbidden_in_group_context",
                 ));
             }
+            if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&update.component_id()) {
+                return Err(StandaloneProposalRejection::invalid(
+                    "app_data_update_leaf_only_account_proof",
+                ));
+            }
             if update.component_id() == GROUP_LIFECYCLE_COMPONENT_ID
                 && proposal.proposal_or_ref_type() == ProposalOrRefType::Reference
             {
@@ -1052,16 +1085,35 @@ fn authorize_proposal(
                     }
                     _ => None,
                 };
-                let reinit_required_before = required_app_components_of_group(mls_group)
-                    .map_err(|_| {
+                let required_before =
+                    required_app_components_of_group(mls_group).map_err(|_| {
                         StandaloneProposalRejection::invalid("proposal_group_state_invalid")
-                    })?
-                    .contains(GROUP_REINIT_COMPONENT_ID);
+                    })?;
+                let reinit_required_before = required_before.contains(GROUP_REINIT_COMPONENT_ID);
                 if proposed_required.as_ref().is_some_and(|ids| {
                     ids.contains(GROUP_REINIT_COMPONENT_ID) != reinit_required_before
                 }) {
                     return Err(StandaloneProposalRejection::authorization(
                         "group_reinit_component_immutable",
+                    ));
+                }
+                if profile == ProtocolProfile::Current
+                    && proposed_required.as_ref().is_some_and(|ids| {
+                        !ids.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+                            && !ids.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                    })
+                {
+                    return Err(StandaloneProposalRejection::invalid(
+                        "app_components_missing_account_identity_proof",
+                    ));
+                }
+                if required_before.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                    && proposed_required
+                        .as_ref()
+                        .is_some_and(|ids| !ids.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID))
+                {
+                    return Err(StandaloneProposalRejection::authorization(
+                        "app_components_unrequire_account_identity_proof_v3",
                     ));
                 }
                 // device-tag-v1.md, "Registry": no group requires a
@@ -1160,6 +1212,33 @@ fn authorize_proposal(
                     "group_context_extensions_sender_not_admin",
                 ));
             }
+            let current_required = required_app_components_of_group(mls_group).map_err(|_| {
+                StandaloneProposalRejection::invalid("proposal_group_state_invalid")
+            })?;
+            let proposed_required_any = optional_required_app_components_of_extensions(
+                update.extensions(),
+                "proposed group state",
+            )
+            .map_err(|_| {
+                StandaloneProposalRejection::invalid(
+                    "group_context_extensions_app_components_invalid",
+                )
+            })?;
+            if profile == ProtocolProfile::Current
+                && !proposed_required_any.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+                && !proposed_required_any.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            {
+                return Err(StandaloneProposalRejection::invalid(
+                    "group_context_extensions_current_profile_invalid",
+                ));
+            }
+            if current_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                && !proposed_required_any.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            {
+                return Err(StandaloneProposalRejection::authorization(
+                    "group_context_extensions_unrequire_account_identity_proof_v3",
+                ));
+            }
             let proposed_required =
                 validate_group_context_extension_proposal(mls_group, profile, update.extensions())?;
             if standalone {
@@ -1192,19 +1271,6 @@ fn authorize_proposal(
                         "group_context_extensions_drops_group_lifecycle",
                     ));
                 }
-                let current_required =
-                    required_app_components_of_group(mls_group).map_err(|_| {
-                        StandaloneProposalRejection::invalid("proposal_group_state_invalid")
-                    })?;
-                let proposed_required_any = optional_required_app_components_of_extensions(
-                    update.extensions(),
-                    "proposed group state",
-                )
-                .map_err(|_| {
-                    StandaloneProposalRejection::invalid(
-                        "group_context_extensions_app_components_invalid",
-                    )
-                })?;
                 if (current_required.contains(GROUP_ADMIN_POLICY_COMPONENT_ID)
                     || proposed_dict
                         .is_some_and(|dict| dict.contains(&APP_COMPONENTS_COMPONENT_ID)))
@@ -1265,6 +1331,13 @@ fn authorize_proposal(
             {
                 return Err(StandaloneProposalRejection::invalid(
                     "add_carries_reinit_component",
+                ));
+            }
+            if crate::account_identity_proof::key_package_carries_top_level_account_proof(
+                add.key_package(),
+            ) {
+                return Err(StandaloneProposalRejection::invalid(
+                    "add_carries_top_level_account_proof",
                 ));
             }
             if !sender_is_admin && commit != Some(crate::commit_class::CommitClass::SameAccount) {
@@ -1346,6 +1419,11 @@ fn authorize_proposal(
                     "app_ephemeral_carries_welcome_wrap_key",
                 ));
             }
+            if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&ephemeral.component_id()) {
+                return Err(StandaloneProposalRejection::invalid(
+                    "app_ephemeral_carries_leaf_only_account_proof",
+                ));
+            }
             return Err(StandaloneProposalRejection::unsupported(
                 "standalone_proposal_type_unsupported",
             ));
@@ -1401,7 +1479,7 @@ pub(crate) fn authorize_staged_commit_proposals(
             },
         )?;
     }
-    validate_app_data_update_batch(
+    validate_app_data_update_batch_checked(
         mls_group,
         staged.queued_proposals().filter_map(|proposal| {
             if let Proposal::AppDataUpdate(update) = proposal.proposal() {
@@ -1412,10 +1490,13 @@ pub(crate) fn authorize_staged_commit_proposals(
         }),
     )
     .map_err(|err| match err {
-        EngineError::ReInitAuthorizationFailed(reason) => {
+        AppDataUpdateBatchError::Authorization(reason)
+        | AppDataUpdateBatchError::ReInitAuthorization(reason) => {
             StandaloneProposalRejection::authorization(reason)
         }
-        _ => StandaloneProposalRejection::invalid("app_data_update_payload_invalid"),
+        AppDataUpdateBatchError::Invalid(_) => {
+            StandaloneProposalRejection::invalid("app_data_update_payload_invalid")
+        }
     })?;
     Ok(())
 }
@@ -1488,6 +1569,19 @@ fn validate_group_context_extension_proposal(
                 "group_context_extensions_not_supported_by_all_members",
             )
         })?;
+    if profile == ProtocolProfile::Current {
+        validate_resulting_leaf_account_proofs(
+            leaves.iter().copied(),
+            mls_group.ciphersuite(),
+            extensions,
+            "proposed group state",
+        )
+        .map_err(|_| {
+            StandaloneProposalRejection::invalid(
+                "group_context_extensions_leaf_account_proof_missing",
+            )
+        })?;
+    }
     // A roster the proposed state requires must be valid now, as every other
     // known component's bytes must; unknown data elsewhere stays opaque.
     validate_device_roster_state(extensions, &required_components, leaves).map_err(|_| {
@@ -1667,11 +1761,11 @@ pub(crate) fn validate_app_component_integrity_for_staged_commit(
         }
     }
     for component_id in &protected {
-        // The account proof is required by the GroupContext but its data is
-        // LeafNode-only, and on the current profile a no-data component has
-        // none at all. Neither has GroupContext state to keep. Legacy groups
-        // keep every other required entry, as they always have.
-        if *component_id == ACCOUNT_IDENTITY_PROOF_COMPONENT_ID
+        // Account proof data (`0x8009`, `0x8011`) is LeafNode-only, and on the
+        // current profile a no-data component has none at all. Neither has
+        // GroupContext state to keep. Legacy groups keep every other required
+        // entry, as they always have.
+        if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(component_id)
             || (is_current && NO_DATA_APP_COMPONENTS.contains(component_id))
         {
             continue;
@@ -1742,6 +1836,7 @@ pub(crate) fn validate_current_profile_group_invariants(
     let required_components =
         validate_current_profile_group_context(group.extensions(), "group state")?;
     validate_resulting_leaf_capabilities(leaves(), group.extensions(), &required_components)?;
+    validate_resulting_leaf_account_proof_structure(leaves(), group.extensions(), "group state")?;
     validate_account_devices_state(group.extensions(), &required_components, leaves())?;
     validate_device_roster_state(group.extensions(), &required_components, leaves())
 }
@@ -1762,6 +1857,16 @@ pub(crate) fn validate_joined_group_invariants(
     }) {
         return Err(EngineError::Serialize(
             "invalid welcome wrap key state: GroupInfo app_data_dictionary carries 0x8014".into(),
+        ));
+    }
+    if group_info_app_data.is_some_and(|ext| {
+        CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS
+            .iter()
+            .any(|id| ext.dictionary().contains(id))
+    }) {
+        return Err(EngineError::Serialize(
+            "invalid account proof state: GroupInfo app_data_dictionary carries 0x8009 or 0x8011"
+                .into(),
         ));
     }
     validate_current_profile_group_invariants(joined)?;
@@ -1821,6 +1926,29 @@ pub(crate) fn validate_current_profile_invariants_for_staged_commit(
             staged_extensions,
             &required_components,
         )?;
+        let (_, parent_proofs) =
+            crate::account_identity_proof::required_account_proofs_of_group_extensions(
+                group.extensions(),
+            )?;
+        let (_, resulting_proofs) =
+            crate::account_identity_proof::required_account_proofs_of_group_extensions(
+                staged_extensions,
+            )?;
+        if (resulting_proofs.v3 && !parent_proofs.v3) || (resulting_proofs.v2 && !parent_proofs.v2)
+        {
+            validate_resulting_leaf_account_proofs(
+                leaves.iter(),
+                group.ciphersuite(),
+                staged_extensions,
+                "resulting group state",
+            )?;
+        } else {
+            validate_resulting_leaf_account_proof_structure(
+                leaves.iter(),
+                staged_extensions,
+                "resulting group state",
+            )?;
+        }
         validate_account_devices_transition(group, staged, &required_components)?;
         validate_account_devices_state(staged_extensions, &required_components, &leaves)?;
         validate_device_roster_transition(group, &required_components)?;
@@ -2419,7 +2547,7 @@ pub(crate) fn validate_current_profile_group_context(
              {GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID:#06x} is not permitted"
         )));
     }
-    for mandatory in CURRENT_PROFILE_REQUIRED_APP_COMPONENTS {
+    for mandatory in CURRENT_PROFILE_REQUIRED_GROUP_CONTEXT_STATE_COMPONENTS {
         if !required_components.contains(mandatory) {
             return Err(EngineError::Other(format!(
                 "invalid current-profile {context}: missing mandatory component requirement \
@@ -2427,7 +2555,16 @@ pub(crate) fn validate_current_profile_group_context(
             )));
         }
     }
-    for component_id in CURRENT_PROFILE_LEAF_ONLY_APP_COMPONENTS {
+    if !CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS
+        .iter()
+        .any(|id| required_components.contains(*id))
+    {
+        return Err(EngineError::Other(format!(
+            "invalid current-profile {context}: missing mandatory component requirement \
+             {ACCOUNT_IDENTITY_PROOF_COMPONENT_ID:#06x} or {ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID:#06x}"
+        )));
+    }
+    for component_id in CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS {
         if dictionary.dictionary().contains(&component_id) {
             return Err(EngineError::Other(format!(
                 "invalid current-profile {context}: leaf-only account proof appears in GroupContext"
@@ -2447,7 +2584,7 @@ pub(crate) fn validate_current_profile_group_context(
         validate_app_component_bytes(entry.id(), entry.data())?;
     }
     for component_id in &required_components.ids {
-        if CURRENT_PROFILE_LEAF_ONLY_APP_COMPONENTS.contains(component_id)
+        if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(component_id)
             || NO_DATA_APP_COMPONENTS.contains(component_id)
         {
             continue;
@@ -2507,12 +2644,12 @@ fn required_app_components_of_extensions(
 
 fn is_known_group_component(component_id: AppComponentId) -> bool {
     // Protocol-owned minus the ids that carry no GroupContext state at all:
-    // the leaf-only account proof, the no-data components and the
+    // the leaf-only account proofs, the no-data components and the
     // never-required LeafNode components. Reading the canonical list keeps a
     // newly assigned component id format-validated without editing this
     // function.
     PROTOCOL_OWNED_APP_COMPONENT_IDS.contains(&component_id)
-        && !CURRENT_PROFILE_LEAF_ONLY_APP_COMPONENTS.contains(&component_id)
+        && !CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&component_id)
         && !NO_DATA_APP_COMPONENTS.contains(&component_id)
         && !NEVER_REQUIRED_APP_COMPONENTS.contains(&component_id)
 }
@@ -2533,9 +2670,9 @@ pub(crate) fn lifecycle_support_blockers(group: &MlsGroup) -> Result<Vec<MemberI
 }
 
 /// Deduplicated account identifiers for current leaves that do not advertise
-/// `component_id`. An empty result means the group is eligible to require it.
-/// The tree walk is leaf-precise, so one device's support never stands in for
-/// a sibling's.
+/// `component_id` (and for leaf-only account proofs, also carry valid proof data).
+/// An empty result means the group is eligible to require it. The tree walk is
+/// leaf-precise, so one device's support never stands in for a sibling's.
 pub(crate) fn app_component_support_blockers(
     group: &MlsGroup,
     component_id: AppComponentId,
@@ -2543,7 +2680,27 @@ pub(crate) fn app_component_support_blockers(
     let mut seen = std::collections::HashSet::new();
     let mut blockers = Vec::new();
     for (_, leaf) in group_tree_leaves(group) {
-        if !app_components_of_leaf(leaf)?.contains(component_id) {
+        let leaf_supports = if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&component_id) {
+            if !app_components_of_leaf(leaf)?.contains(component_id) {
+                false
+            } else if let Ok((_, carried)) =
+                crate::account_identity_proof::validate_leaf_account_identity_proof_details(
+                    leaf,
+                    group.ciphersuite(),
+                )
+            {
+                if component_id == ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID {
+                    carried.v3
+                } else {
+                    carried.v2
+                }
+            } else {
+                false
+            }
+        } else {
+            app_components_of_leaf(leaf)?.contains(component_id)
+        };
+        if !leaf_supports {
             let member = crate::identity::validated_member_id_of_leaf(leaf)?;
             if seen.insert(member.clone()) {
                 blockers.push(member);
@@ -2626,6 +2783,44 @@ fn validate_resulting_leaf_capabilities<'a>(
                     .into(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_resulting_leaf_account_proof_structure<'a>(
+    leaves: impl IntoIterator<Item = &'a LeafNode>,
+    extensions: &Extensions<GroupContext>,
+    context: &str,
+) -> Result<(), EngineError> {
+    let (profile, required_proofs) =
+        crate::account_identity_proof::required_account_proofs_of_group_extensions(extensions)?;
+    for leaf in leaves {
+        crate::account_identity_proof::validate_leaf_carries_required_account_proofs_structure(
+            leaf,
+            profile,
+            required_proofs,
+            context,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_resulting_leaf_account_proofs<'a>(
+    leaves: impl IntoIterator<Item = &'a LeafNode>,
+    ciphersuite: openmls_traits::types::Ciphersuite,
+    extensions: &Extensions<GroupContext>,
+    context: &str,
+) -> Result<(), EngineError> {
+    let (profile, required_proofs) =
+        crate::account_identity_proof::required_account_proofs_of_group_extensions(extensions)?;
+    for leaf in leaves {
+        crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+            leaf,
+            ciphersuite,
+            profile,
+            required_proofs,
+            context,
+        )?;
     }
     Ok(())
 }
@@ -2890,6 +3085,7 @@ fn validate_initial_app_component(component: &AppComponentData) -> Result<(), En
         APP_COMPONENTS_COMPONENT_ID
         | SAFE_AAD_COMPONENT_ID
         | ACCOUNT_IDENTITY_PROOF_COMPONENT_ID
+        | ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID
         | GROUP_PROFILE_COMPONENT_ID
         | GROUP_ADMIN_POLICY_COMPONENT_ID
         | GROUP_LIFECYCLE_COMPONENT_ID
@@ -2951,9 +3147,12 @@ fn validate_app_component_bytes(
         SAFE_AAD_COMPONENT_ID => Err(EngineError::Other(
             "safe_aad group-component state is not supported yet".into(),
         )),
-        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID => Err(EngineError::Other(
-            "account identity proof is LeafNode-only and cannot be updated in GroupContext".into(),
-        )),
+        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID | ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID => {
+            Err(EngineError::Other(
+                "account identity proof is LeafNode-only and cannot be updated in GroupContext"
+                    .into(),
+            ))
+        }
         GROUP_PROFILE_COMPONENT_ID => decode_group_profile(data).map(|_| ()),
         GROUP_ADMIN_POLICY_COMPONENT_ID => decode_admin_policy(data).map(|_| ()),
         NOSTR_ROUTING_COMPONENT_ID => decode_nostr_routing_v1(data)
@@ -2993,12 +3192,46 @@ fn validate_app_component_bytes(
 /// requirement list, not the parent epoch's list. That permits the spec's
 /// atomic "unrequire and remove" operation while still failing closed if the
 /// resulting epoch requires a component whose GroupContext data is removed.
+pub(crate) enum AppDataUpdateBatchError {
+    Authorization(&'static str),
+    ReInitAuthorization(&'static str),
+    Invalid(EngineError),
+}
+
+impl From<EngineError> for AppDataUpdateBatchError {
+    fn from(error: EngineError) -> Self {
+        match error {
+            EngineError::ReInitAuthorizationFailed(reason) => Self::ReInitAuthorization(reason),
+            other => Self::Invalid(other),
+        }
+    }
+}
+
+impl From<AppDataUpdateBatchError> for EngineError {
+    fn from(err: AppDataUpdateBatchError) -> Self {
+        match err {
+            AppDataUpdateBatchError::Authorization(reason) => Self::Other(reason.into()),
+            AppDataUpdateBatchError::ReInitAuthorization(reason) => {
+                Self::ReInitAuthorizationFailed(reason)
+            }
+            AppDataUpdateBatchError::Invalid(other) => other,
+        }
+    }
+}
+
 pub(crate) fn validate_app_data_update_batch<'a>(
     mls_group: &MlsGroup,
     updates: impl IntoIterator<Item = &'a AppDataUpdateProposal>,
 ) -> Result<(), EngineError> {
+    validate_app_data_update_batch_checked(mls_group, updates).map_err(EngineError::from)
+}
+
+pub(crate) fn validate_app_data_update_batch_checked<'a>(
+    mls_group: &MlsGroup,
+    updates: impl IntoIterator<Item = &'a AppDataUpdateProposal>,
+) -> Result<(), AppDataUpdateBatchError> {
     let updates = updates.into_iter().collect::<Vec<_>>();
-    validate_app_data_update_batch_against(
+    validate_app_data_update_batch_against_checked(
         required_app_components_of_group(mls_group)?,
         crate::account_identity_proof::protocol_profile_of_group(mls_group)?,
         updates.iter().copied(),
@@ -3037,24 +3270,36 @@ fn validate_standalone_app_data_update(update: &AppDataUpdateProposal) -> Result
     }
 }
 
+#[cfg(test)]
 fn validate_app_data_update_batch_against<'a>(
-    mut resulting_required: AppComponentSet,
+    resulting_required: AppComponentSet,
     profile: ProtocolProfile,
     updates: impl IntoIterator<Item = &'a AppDataUpdateProposal>,
 ) -> Result<(), EngineError> {
+    validate_app_data_update_batch_against_checked(resulting_required, profile, updates)
+        .map_err(EngineError::from)
+}
+
+fn validate_app_data_update_batch_against_checked<'a>(
+    mut resulting_required: AppComponentSet,
+    profile: ProtocolProfile,
+    updates: impl IntoIterator<Item = &'a AppDataUpdateProposal>,
+) -> Result<(), AppDataUpdateBatchError> {
     let updates = updates.into_iter().collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
 
     let prior_requires_reinit = resulting_required.contains(GROUP_REINIT_COMPONENT_ID);
+    let prior_requires_v3 = resulting_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     for update in &updates {
         if !seen.insert(update.component_id()) {
             return Err(EngineError::Other(format!(
                 "commit contains multiple AppDataUpdate operations for component {:#06x}",
                 update.component_id()
-            )));
+            ))
+            .into());
         }
         if update.component_id() == GROUP_REINIT_COMPONENT_ID {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(AppDataUpdateBatchError::ReInitAuthorization(
                 "group_reinit_component_immutable",
             ));
         }
@@ -3062,7 +3307,8 @@ fn validate_app_data_update_batch_against<'a>(
             return Err(EngineError::Other(
                 "nostr welcome wrap key (0x8014) is KeyPackage-only and forbidden in AppDataUpdate"
                     .into(),
-            ));
+            )
+            .into());
         }
         if update.component_id() == APP_COMPONENTS_COMPONENT_ID {
             match update.operation() {
@@ -3082,12 +3328,30 @@ fn validate_app_data_update_batch_against<'a>(
                         return Err(EngineError::Other(
                             "commit is invalid: admin-policy component cannot be un-required"
                                 .into(),
+                        )
+                        .into());
+                    }
+                    if profile == ProtocolProfile::Current
+                        && !resulting_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+                        && !resulting_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                    {
+                        return Err(EngineError::InvalidAccountIdentityProof(
+                            "commit is invalid: current-profile group must require 0x8009 or 0x8011"
+                                .into(),
+                        )
+                        .into());
+                    }
+                    if prior_requires_v3
+                        && !resulting_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                    {
+                        return Err(AppDataUpdateBatchError::Authorization(
+                            "app_components_unrequire_account_identity_proof_v3",
                         ));
                     }
                     if resulting_required.contains(GROUP_REINIT_COMPONENT_ID)
                         != prior_requires_reinit
                     {
-                        return Err(EngineError::ReInitAuthorizationFailed(
+                        return Err(AppDataUpdateBatchError::ReInitAuthorization(
                             "group_reinit_component_immutable",
                         ));
                     }
@@ -3095,7 +3359,8 @@ fn validate_app_data_update_batch_against<'a>(
                 AppDataUpdateOperation::Remove => {
                     return Err(EngineError::Other(
                         "app_components component cannot be removed".into(),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -3112,7 +3377,7 @@ fn validate_app_data_update_batch_against<'a>(
     }
     for update in updates {
         if update.component_id() == GROUP_REINIT_COMPONENT_ID {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(AppDataUpdateBatchError::ReInitAuthorization(
                 "group_reinit_component_immutable",
             ));
         }
@@ -3120,7 +3385,8 @@ fn validate_app_data_update_batch_against<'a>(
             return Err(EngineError::Other(
                 "nostr welcome wrap key (0x8014) is KeyPackage-only and forbidden in AppDataUpdate"
                     .into(),
-            ));
+            )
+            .into());
         }
         match update.operation() {
             AppDataUpdateOperation::Update(data) => {
@@ -3149,6 +3415,11 @@ fn validate_app_component_remove_against(
     if component_id == SAFE_AAD_COMPONENT_ID {
         return Err(EngineError::Other(
             "safe_aad group-component state is not supported yet".into(),
+        ));
+    }
+    if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&component_id) {
+        return Err(EngineError::Other(
+            "account identity proof is LeafNode-only and cannot be removed in GroupContext".into(),
         ));
     }
     if component_id == GROUP_ADMIN_POLICY_COMPONENT_ID {
@@ -3186,6 +3457,10 @@ fn validate_group_image(bytes: &[u8]) -> Result<(), EngineError> {
         .map_err(|e| EngineError::Serialize(format!("invalid group image component: {e}")))
 }
 
+/// Return the rejection reason if `processed` carries SafeAAD items for
+/// protocol components whose payloads are forbidden in SafeAAD (`0x8010` ReInit,
+/// `0x8014` KeyPackage-only welcome wrap key, or leaf-only `0x8009`/`0x8011`
+/// account proofs).
 pub(crate) fn forbidden_safe_aad_component(
     processed: &openmls::prelude::ProcessedMessage,
 ) -> Option<&'static str> {
@@ -3197,6 +3472,12 @@ pub(crate) fn forbidden_safe_aad_component(
         .is_some()
     {
         return Some("safe_aad_carries_welcome_wrap_key");
+    }
+    if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS
+        .iter()
+        .any(|id| processed.safe_aad_item(*id).is_some())
+    {
+        return Some("safe_aad_carries_leaf_only_account_proof");
     }
     None
 }
@@ -3838,11 +4119,16 @@ mod tests {
         let initial = AppComponentSet::new([
             GROUP_PROFILE_COMPONENT_ID,
             GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
             GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
         ]);
-        let resulting = [GROUP_PROFILE_COMPONENT_ID, GROUP_ADMIN_POLICY_COMPONENT_ID]
-            .into_iter()
-            .collect();
+        let resulting = [
+            GROUP_PROFILE_COMPONENT_ID,
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+        ]
+        .into_iter()
+        .collect();
         let updates = [
             AppDataUpdateProposal::update(
                 APP_COMPONENTS_COMPONENT_ID,
@@ -3853,6 +4139,79 @@ mod tests {
 
         validate_app_data_update_batch_against(initial, ProtocolProfile::Current, updates.iter())
             .expect("the component is optional in the resulting epoch");
+    }
+
+    #[test]
+    fn app_data_update_batch_enforces_account_proof_anti_downgrade_and_v2_sunset() {
+        let with_both = AppComponentSet::new([
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        ]);
+
+        let neither_proof = [GROUP_ADMIN_POLICY_COMPONENT_ID].into_iter().collect();
+        let neither_err = validate_app_data_update_batch_against_checked(
+            with_both.clone(),
+            ProtocolProfile::Current,
+            [AppDataUpdateProposal::update(
+                APP_COMPONENTS_COMPONENT_ID,
+                encode_components_list(&neither_proof),
+            )]
+            .iter(),
+        )
+        .expect_err("current-profile groups must require 0x8009 or 0x8011");
+        assert!(matches!(
+            neither_err,
+            AppDataUpdateBatchError::Invalid(EngineError::InvalidAccountIdentityProof(ref reason))
+                if reason.contains("0x8009 or 0x8011")
+        ));
+
+        let v3_only = [
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            validate_app_data_update_batch_against_checked(
+                with_both,
+                ProtocolProfile::Current,
+                [AppDataUpdateProposal::update(
+                    APP_COMPONENTS_COMPONENT_ID,
+                    encode_components_list(&v3_only),
+                )]
+                .iter(),
+            )
+            .is_ok(),
+            "0x8009 may be un-required once 0x8011 is required"
+        );
+
+        let v3_initial = AppComponentSet::new([
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        ]);
+        let v2_only = [
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+        ]
+        .into_iter()
+        .collect();
+        let downgrade_err = validate_app_data_update_batch_against_checked(
+            v3_initial,
+            ProtocolProfile::Current,
+            [AppDataUpdateProposal::update(
+                APP_COMPONENTS_COMPONENT_ID,
+                encode_components_list(&v2_only),
+            )]
+            .iter(),
+        )
+        .expect_err("dropping 0x8011 once required must fail authorization");
+        assert!(matches!(
+            downgrade_err,
+            AppDataUpdateBatchError::Authorization(
+                "app_components_unrequire_account_identity_proof_v3"
+            )
+        ));
     }
 
     #[test]
@@ -5878,5 +6237,20 @@ mod tests {
         let gi_err = validate_joined_group_invariants(&r_bob.group, Some(&gi_ext))
             .expect_err("GroupInfo carrying 0x8014 must be rejected");
         assert!(gi_err.to_string().contains("0x8014"));
+    }
+
+    #[test]
+    fn current_profile_public_constants_align_with_v2_baseline_and_validator() {
+        for state_component in CURRENT_PROFILE_REQUIRED_GROUP_CONTEXT_STATE_COMPONENTS {
+            assert!(CURRENT_PROFILE_REQUIRED_APP_COMPONENTS.contains(&state_component));
+        }
+        assert!(
+            CURRENT_PROFILE_REQUIRED_APP_COMPONENTS
+                .iter()
+                .any(|id| CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(id))
+        );
+        for leaf_only in CURRENT_PROFILE_LEAF_ONLY_APP_COMPONENTS {
+            assert!(CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&leaf_only));
+        }
     }
 }

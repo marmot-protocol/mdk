@@ -338,6 +338,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 - **File:** `engine/update_group_data.rs`
   - **Owns:** Group profile `AppDataUpdate` commits and convergence-side Marmot record refresh
 
+- **File:** `engine/account_identity_proof_v3.rs`
+  - **Owns:** Hybrid post-quantum `0x8011` (`account-identity-proof-v3`, `kind 490` + Pure FIPS 204 `ML-DSA-44`) lifecycle end-to-end: `{0x8011}` vs `{0x8009}` creation negotiation & fallback, `{0x8009} -> {0x8009, 0x8011} -> {0x8011}` activation and `0x8009` drop, replacement-leaf `0x8009` data omission vs added KeyPackage strictness, anti-downgrade, invalid locations (`GroupContext`, `GroupInfo`, `KeyPackage` dict, `AppDataUpdate`, `AppEphemeral`, `SafeAAD`), durable v3 proof reuse vs PQ key rotation on restart, and `ReInit` preservation/transition + stale offer eviction/validation (`pq-ciphersuites-experimental`).
+
 - **File:** `engine/account_devices.rs`
   - **Owns:** The `marmot.group.account-devices.v1` (0x800d) rules in groups that require it: no data, support, the
     per-account leaf limit, never un-require, and Welcome acceptance. Each rule is checked by the committer, by replay

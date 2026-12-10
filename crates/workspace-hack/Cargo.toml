@@ -21,6 +21,7 @@ base16ct = { version = "1", default-features = false, features = ["alloc"] }
 base64 = { version = "0.22" }
 bit-set = { version = "0.8" }
 bit-vec = { version = "0.8" }
+block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
 chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha"] }
 chacha20poly1305-93f6ce9d446188ac = { package = "chacha20poly1305", version = "0.10", features = ["std"] }
@@ -35,7 +36,7 @@ ctutils = { version = "0.4", default-features = false, features = ["subtle"] }
 curve25519-dalek = { version = "5", default-features = false, features = ["precomputed-tables", "rand_core", "zeroize"] }
 der = { version = "0.8", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core"] }
+digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core", "zeroize"] }
 either = { version = "1", features = ["use_std"] }
 elliptic-curve = { version = "0.14", features = ["ecdh", "getrandom", "pem", "std"] }
 ff = { version = "0.14", default-features = false, features = ["alloc"] }
@@ -60,7 +61,8 @@ libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["de
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
 miniz_oxide = { version = "0.8", features = ["simd"] }
-module-lattice = { version = "0.2", default-features = false, features = ["alloc", "ctutils"] }
+ml-dsa = { version = "0.1", features = ["zeroize"] }
+module-lattice = { version = "0.2", default-features = false, features = ["alloc", "ctutils", "zeroize"] }
 nostr-246d23c3039e19de = { package = "nostr", git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["nip46", "nip49", "nip59", "os-rng", "std"] }
 nostr-8e56bb57e3bdefa1 = { package = "nostr", version = "0.44", features = ["nip59"] }
 num-traits = { version = "0.2", features = ["i128"] }
@@ -89,8 +91,10 @@ serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "float_roundtrip", "unbounded_depth"] }
 sha2 = { version = "0.11" }
+shake = { version = "0.1", default-features = false, features = ["zeroize"] }
 simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_generics"] }
+sponge-cursor = { version = "0.1", default-features = false, features = ["zeroize"] }
 subtle = { version = "2", default-features = false, features = ["const-generics", "i128"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }

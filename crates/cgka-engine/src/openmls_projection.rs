@@ -5781,8 +5781,19 @@ pub(crate) fn process_commit_with_app_data_updates<S: StorageProvider>(
         .app_data_update_proposals()
         .cloned()
         .collect::<Vec<_>>();
-    crate::app_components::validate_app_data_update_batch(mls_group, app_data_updates.iter())
-        .map_err(|_| ProcessMessageError::ValidationError(ValidationError::WrongWireFormat))?;
+    crate::app_components::validate_app_data_update_batch_checked(
+        mls_group,
+        app_data_updates.iter(),
+    )
+    .map_err(|err| match err {
+        crate::app_components::AppDataUpdateBatchError::Authorization(_) => {
+            ProcessMessageError::UnauthorizedExternalCommitMessage
+        }
+        crate::app_components::AppDataUpdateBatchError::ReInitAuthorization(_)
+        | crate::app_components::AppDataUpdateBatchError::Invalid(_) => {
+            ProcessMessageError::ValidationError(ValidationError::WrongWireFormat)
+        }
+    })?;
     let roster_required = crate::app_components::group_requires_device_roster(mls_group)
         .map_err(|_| ProcessMessageError::ValidationError(ValidationError::WrongWireFormat))?;
     let mut updater = mls_group.app_data_dictionary_updater();

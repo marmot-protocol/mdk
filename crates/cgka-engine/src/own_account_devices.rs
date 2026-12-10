@@ -1348,6 +1348,12 @@ impl<S: StorageProvider> Engine<S> {
                     had: Box::new(had),
                 });
             }
+            crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+                mls_group,
+                parsed.leaf_node(),
+                parsed.ciphersuite(),
+                "own account KeyPackage",
+            )?;
             parsed_kps.push(parsed);
         }
         Ok(parsed_kps)

@@ -98,6 +98,11 @@ mod welcome_deadline;
 mod welcome_split;
 pub mod wire_format;
 
+pub use account_identity_proof::{
+    ACCOUNT_IDENTITY_PROOF_V3_EVENT_KIND, AccountIdentityProofV3Request,
+    AccountIdentityProofV3Signer, MlDsa44ProofKeyPair, account_identity_proof_v3_component,
+    validate_v3_proof_for_key, verify_ml_dsa_44_v3_signature,
+};
 pub use convergence_clock::{
     ConvergenceClock, ConvergenceTime, ManualConvergenceClock, SystemConvergenceClock,
 };
@@ -124,6 +129,7 @@ pub use ratchet_tree_blob::{
     RatchetTreeBlobError, RatchetTreeBlobKey, decrypt_and_verify_ratchet_tree_blob,
     encrypt_ratchet_tree_blob, padded_len,
 };
+pub use reinit::ReInitAccountProofTransition;
 pub use wire_format::{
     DEFAULT_MAX_PAST_EPOCHS, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, WIRE_FORMAT_POLICY_REVIEW_REQUIRED,
     application_message_len, default_join_config, join_config,
