@@ -1,3 +1,7 @@
-### Changed
+### Breaking changes
 
-- `AppReInitContinuityEdge` gains `old_group_epoch` and `new_ciphersuite`, and `SqliteAccountStorage::ensure_hidden_reinit_predecessor_for_import` returns whether it inserted a new link (`Part of #3976`).
+- `SqliteAccountStorage::ensure_hidden_reinit_predecessor_for_import` returns whether it inserted a new link (`StorageResult<bool>`) (`Part of #3976`).
+
+### Added
+
+- `AppReInitContinuityEdge` gains `old_group_epoch` and `new_ciphersuite` (`Part of #3976`).
