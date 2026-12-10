@@ -5879,11 +5879,21 @@ impl<S: StorageProvider> Engine<S> {
             } => !all_hops.contains(group),
         });
         // SQLite already dropped every wiped hop's ReInit offers inside the forget
-        // transaction; this sweep covers other providers. It runs after the
-        // in-memory cleanup so a failing scan cannot leave runtime state for
-        // a group whose rows are gone.
+        // transaction; this sweep covers other providers. The wipe has
+        // committed, so the sweep is best-effort: a failing scan must not
+        // report a failed forget that already happened. An offer it leaves
+        // names a group this device no longer holds.
         for hop in &all_hops {
-            crate::reinit::delete_local_reinit_offers_for_group(self.storage.as_ref(), hop)?;
+            if crate::reinit::delete_local_reinit_offers_for_group(self.storage.as_ref(), hop)
+                .is_err()
+            {
+                tracing::warn!(
+                    target: "cgka_engine::engine",
+                    method = "forget_group_chain_local",
+                    error_kind = "delete_local_reinit_offers_failed",
+                    "reinit offer sweep after a committed forget failed"
+                );
+            }
         }
         Ok(changed)
     }
