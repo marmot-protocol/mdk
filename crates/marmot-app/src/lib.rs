@@ -669,6 +669,7 @@ const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<us
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    block_list_commit_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
     pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<String, u64>>>,
     /// The Welcome waves whose relay tasks run, across this app's clients:
@@ -2072,6 +2073,7 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
+                block_list_commit_locks: Arc::default(),
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
@@ -2208,6 +2210,7 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
+                block_list_commit_locks: Arc::default(),
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),

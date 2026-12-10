@@ -64,6 +64,16 @@ impl MarmotApp {
             .clone()
     }
 
+    pub(crate) fn block_list_commit_lock(&self, label: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner
+            .block_list_commit_locks
+            .lock()
+            .expect("block commit locks poisoned")
+            .entry(label.to_owned())
+            .or_default()
+            .clone()
+    }
+
     pub(crate) fn block_list_endpoints(&self, account_id: &str) -> Vec<TransportEndpoint> {
         let relays = self
             .directory()
@@ -153,17 +163,25 @@ impl MarmotApp {
         // potentially large synchronous transaction off the Tokio executor.
         let local_account_id = account.account_id_hex.clone();
         let app = self.clone();
+        let commit = self.block_list_commit_lock(label).lock_owned().await;
         let label = label.to_owned();
         crate::blocking_app_task(move || {
-            if storage.adopt_block_list(
+            let changed = storage.adopt_block_list(
                 &list,
                 &entries,
                 crate::notifications::unix_now_ms(),
                 &local_account_id,
                 &Self::chat_list_mention_classifier(&local_account_id),
-            )? {
-                // Commit and invalidation stay in the same blocking task even
-                // if its async caller is cancelled while the transaction runs.
+            )?;
+            if changed {
+                app.inner.block_list_updates.send_modify(|revisions| {
+                    let revision = revisions.entry(label.clone()).or_default();
+                    *revision = revision.wrapping_add(1);
+                });
+            }
+            drop(commit);
+            if changed {
+                // The invalidation still runs if the async caller is cancelled.
                 if let Ok(version) = storage.chat_presentation_version() {
                     let _ = app.inner.presentation_signals.updates.send(
                         crate::chat_presentation::signals::PresentationInvalidation {
@@ -172,10 +190,6 @@ impl MarmotApp {
                         },
                     );
                 }
-                app.inner.block_list_updates.send_modify(|revisions| {
-                    let revision = revisions.entry(local_account_id).or_default();
-                    *revision = revision.wrapping_add(1);
-                });
             }
             Ok(())
         })
