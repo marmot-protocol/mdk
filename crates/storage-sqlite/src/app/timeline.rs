@@ -99,9 +99,8 @@ pub(crate) const TIMELINE_WALL_ORDER_BY_DESC: &str =
     "ORDER BY timeline.timeline_at DESC, timeline.message_id_hex DESC";
 
 const DEFAULT_TIMELINE_LIMIT: usize = 50;
-/// Largest number of rows a single timeline cursor query returns. A
-/// materialized window kept above this cannot be re-fetched in one query, so
-/// window owners should not exceed it.
+/// Largest number of rows a single timeline cursor query returns. A window
+/// larger than this cannot be rebuilt in one cursor query.
 pub const MAX_TIMELINE_LIMIT: usize = 200;
 
 /// The invalidation reason a locally-sent row carries when its publish reached
@@ -628,8 +627,9 @@ struct TimelineRow {
     order_seq: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CursorDirection {
+    #[default]
     None,
     Before,
     After,
@@ -637,16 +637,24 @@ enum CursorDirection {
 
 type OwnedTimelineOrderKey = (u8, u64, u8, u64, u64, String);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct ValidatedPagination {
     direction: CursorDirection,
     cursor_at: Option<u64>,
     cursor_message_id_hex: Option<String>,
+    cursor_origin_group_id_hex: Option<String>,
     cursor_order: Option<OwnedTimelineOrderKey>,
     /// Inclusive upper bound for a `Before` cursor (see
     /// [`TimelinePagination::before_inclusive`]); ignored for other directions.
     inclusive: bool,
     limit: usize,
+}
+
+struct TimelineUpperBound<'a> {
+    group_id_hex: &'a str,
+    lineage_hop_index: u32,
+    wall_at: u64,
+    canonical_order: (u8, u64, u8, u64, u64, &'a str),
 }
 
 impl SqliteAppStorage {
@@ -1770,7 +1778,103 @@ impl SqliteAppStorage {
     }
 
     pub fn message_timeline(&self, query: TimelineMessageQuery) -> StorageResult<TimelinePage> {
-        self.message_timeline_ordered(query, true, true)
+        self.message_timeline_ordered(query, true, true, None)
+    }
+
+    /// Re-read exact displayed rows using the timeline's membership filters.
+    /// Keys are `(head group id, lineage hop index, message id)`. Pagination is ignored.
+    pub fn message_timeline_for_rows(
+        &self,
+        query: TimelineMessageQuery,
+        keys: &[(String, u32, String)],
+    ) -> StorageResult<Vec<TimelineMessageRecord>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.connection.with_deferred_read_only(|conn| {
+            let group_chain = timeline_query_group_chain(conn, &query)?;
+            let mut chains = HashMap::new();
+            if group_chain.is_none() {
+                for (head, _, _) in keys {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        chains.entry(head.as_str())
+                    {
+                        entry.insert(crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(
+                            conn, head,
+                        )?);
+                    }
+                }
+            }
+            let mut origins = Vec::with_capacity(keys.len());
+            let mut stamps = HashMap::new();
+            for (head, hop, id) in keys {
+                let chain = group_chain
+                    .as_deref()
+                    .or_else(|| chains.get(head.as_str()).map(Vec::as_slice));
+                let hop_index = usize::try_from(*hop).unwrap_or(usize::MAX);
+                if let Some(chain) = chain
+                    && chain
+                        .iter()
+                        .position(|group| group == head)
+                        .is_some_and(|observed_head| hop_index <= observed_head)
+                    && let (Some(origin), Some(current_head)) = (chain.get(hop_index), chain.last())
+                {
+                    origins.push((origin.as_str(), id.as_str()));
+                    stamps.insert(origin.as_str(), (current_head.as_str(), *hop));
+                }
+            }
+            if origins.is_empty() {
+                return Ok(Vec::new());
+            }
+            let origins_json = serde_json::to_string(&origins)
+                .map_err(|err| StorageError::Serialization(err.to_string()))?;
+            let pagination = ValidatedPagination {
+                limit: origins.len(),
+                ..Default::default()
+            };
+            let mut messages = select_timeline_rows_tx(
+                conn,
+                &query,
+                &pagination,
+                group_chain.is_some() && !query.search_wall_clock,
+                true,
+                group_chain.as_deref(),
+                Some(origins_json),
+            )?;
+            messages.reverse();
+            hydrate_timeline_presentation(conn, &mut messages)?;
+            for message in &mut messages {
+                let (head, hop) = stamps[message.group_id_hex.as_str()];
+                message.lineage_hop_index = hop;
+                if message.group_id_hex != head {
+                    message.group_id_hex = head.to_owned();
+                }
+            }
+            Ok(messages)
+        })
+    }
+
+    /// Read a page ending at an inclusive order key, even if that row is gone.
+    /// Only the pagination limit from `query` is used.
+    pub fn message_timeline_through(
+        &self,
+        query: TimelineMessageQuery,
+        group_id_hex: &str,
+        lineage_hop_index: u32,
+        wall_at: u64,
+        canonical_order: (u8, u64, u8, u64, u64, &str),
+    ) -> StorageResult<TimelinePage> {
+        self.message_timeline_ordered(
+            query,
+            true,
+            true,
+            Some(TimelineUpperBound {
+                group_id_hex,
+                lineage_hop_index,
+                wall_at,
+                canonical_order,
+            }),
+        )
     }
 
     /// Query by the legacy wall-clock tuple regardless of group source epochs.
@@ -1780,7 +1884,7 @@ impl SqliteAppStorage {
         &self,
         query: TimelineMessageQuery,
     ) -> StorageResult<TimelinePage> {
-        self.message_timeline_ordered(query, false, false)
+        self.message_timeline_ordered(query, false, false, None)
     }
 
     fn message_timeline_ordered(
@@ -1788,20 +1892,42 @@ impl SqliteAppStorage {
         query: TimelineMessageQuery,
         canonical_group_order: bool,
         hide_blocked: bool,
+        upper: Option<TimelineUpperBound<'_>>,
     ) -> StorageResult<TimelinePage> {
         let canonical_group_order =
             canonical_group_order && query.group_id_hex.is_some() && !query.search_wall_clock;
-        let mut pagination = validate_pagination(&query.pagination)?;
+        let mut pagination = if let Some(bound) = &upper {
+            let (class, primary, phase, at, seq, id) = bound.canonical_order;
+            ValidatedPagination {
+                direction: CursorDirection::Before,
+                cursor_at: (!canonical_group_order).then_some(bound.wall_at),
+                cursor_message_id_hex: (!canonical_group_order).then(|| id.to_owned()),
+                cursor_order: canonical_group_order
+                    .then(|| (class, primary, phase, at, seq, id.to_owned())),
+                inclusive: true,
+                limit: timeline_page_limit(&query.pagination),
+                ..Default::default()
+            }
+        } else {
+            validate_pagination(&query.pagination)?
+        };
         self.connection.with_deferred_read_only(|conn| {
-            let group_chain = query
-                .group_id_hex
-                .as_deref()
-                .map(|g| {
-                    let c = canonical_group_id_hex(g);
-                    crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, c.as_ref())
-                })
-                .transpose()?;
-            if canonical_group_order
+            let group_chain = timeline_query_group_chain(conn, &query)?;
+            if let Some(bound) = upper {
+                if query.search_wall_clock && group_chain.is_none() {
+                    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(
+                        conn,
+                        bound.group_id_hex,
+                    )?;
+                    let hop = usize::try_from(bound.lineage_hop_index).unwrap_or(usize::MAX);
+                    pagination.cursor_origin_group_id_hex = Some(
+                        chain
+                            .into_iter()
+                            .nth(hop)
+                            .ok_or(StorageError::TimelineCursorExpired)?,
+                    );
+                }
+            } else if canonical_group_order
                 && let (Some(group_id_hex), Some(cursor_message_id_hex)) = (
                     query.group_id_hex.as_deref(),
                     pagination.cursor_message_id_hex.as_deref(),
@@ -1821,6 +1947,7 @@ impl SqliteAppStorage {
                 canonical_group_order,
                 hide_blocked,
                 group_chain.as_deref(),
+                None,
             )?;
             let has_extra = rows.len() > pagination.limit;
             let mut messages = rows.into_iter().take(pagination.limit).collect::<Vec<_>>();
@@ -4786,6 +4913,17 @@ fn timeline_records_by_ids_tx(
     Ok(messages)
 }
 
+fn timeline_query_group_chain(
+    conn: &Connection,
+    query: &TimelineMessageQuery,
+) -> StorageResult<Option<Vec<String>>> {
+    query
+        .group_id_hex
+        .as_deref()
+        .map(|group| crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group))
+        .transpose()
+}
+
 // Shared bounded row selection; callers own the transaction and hydrate only
 // the final window's reply previews.
 fn select_timeline_rows_tx(
@@ -4795,6 +4933,7 @@ fn select_timeline_rows_tx(
     canonical_group_order: bool,
     hide_blocked: bool,
     group_chain: Option<&[String]>,
+    origins_json: Option<String>,
 ) -> StorageResult<Vec<TimelineMessageRecord>> {
     // Account-wide search responses stamp `group_id_hex` to the lineage head
     // before leaving `timeline_page`, while SQL compares raw `timeline.group_id_hex`
@@ -4803,6 +4942,7 @@ fn select_timeline_rows_tx(
     // compares a stamped head ID against raw predecessor rows.
     let search_cursor_group = if query.search_wall_clock
         && query.group_id_hex.is_none()
+        && pagination.cursor_origin_group_id_hex.is_none()
         && !matches!(pagination.direction, CursorDirection::None)
         && let (Some(cursor_gid), Some(cursor_mid)) = (
             query.cursor_group_id.as_deref(),
@@ -4849,6 +4989,7 @@ fn select_timeline_rows_tx(
         hide_blocked,
         group_chain,
         search_cursor_group.as_deref(),
+        origins_json,
     )?;
     let _span = tracing::debug_span!(
         target: "storage_sqlite::app::timeline",
@@ -4956,6 +5097,13 @@ fn timeline_order_cursor_tx(
     ))
 }
 
+fn timeline_page_limit(pagination: &TimelinePagination) -> usize {
+    pagination
+        .limit
+        .unwrap_or(DEFAULT_TIMELINE_LIMIT)
+        .min(MAX_TIMELINE_LIMIT)
+}
+
 fn validate_pagination(pagination: &TimelinePagination) -> StorageResult<ValidatedPagination> {
     if pagination.before.is_some() != pagination.before_message_id.is_some() {
         return Err(StorageError::Backend(
@@ -4972,10 +5120,6 @@ fn validate_pagination(pagination: &TimelinePagination) -> StorageResult<Validat
             "timeline pagination cannot use before and after cursors together".to_owned(),
         ));
     }
-    let limit = pagination
-        .limit
-        .unwrap_or(DEFAULT_TIMELINE_LIMIT)
-        .min(MAX_TIMELINE_LIMIT);
     let direction = if pagination.before.is_some() {
         CursorDirection::Before
     } else if pagination.after.is_some() {
@@ -4992,9 +5136,10 @@ fn validate_pagination(pagination: &TimelinePagination) -> StorageResult<Validat
         direction,
         cursor_at,
         cursor_message_id_hex,
+        cursor_origin_group_id_hex: None,
         cursor_order: None,
         inclusive: pagination.before_inclusive,
-        limit,
+        limit: timeline_page_limit(pagination),
     })
 }
 
@@ -5018,6 +5163,7 @@ fn timeline_query_sql(
     hide_blocked: bool,
     group_chain: Option<&[String]>,
     search_cursor_group: Option<&str>,
+    origins_json: Option<String>,
 ) -> StorageResult<(String, Vec<rusqlite::types::Value>)> {
     let source = if hide_blocked {
         "visible_message_timeline"
@@ -5093,13 +5239,26 @@ fn timeline_query_sql(
                  ELSE 0 END)"
         ));
     }
+    if let Some(origins_json) = origins_json {
+        clauses.push(
+            "(timeline.group_id_hex, timeline.message_id_hex) IN
+             (SELECT value ->> 0, value ->> 1 FROM json_each(?))"
+                .to_owned(),
+        );
+        params.push(rusqlite::types::Value::Text(origins_json));
+    }
     let account_search_order = query.search_wall_clock && query.group_id_hex.is_none();
     if account_search_order && !matches!(pagination.direction, CursorDirection::None) {
-        let cursor_group_id = query.cursor_group_id.as_ref().ok_or_else(|| {
-            StorageError::Backend(
-                "timeline account-wide search cursor requires cursor_group_id".to_owned(),
-            )
-        })?;
+        let cursor_group_id = pagination
+            .cursor_origin_group_id_hex
+            .as_deref()
+            .or(search_cursor_group)
+            .or(query.cursor_group_id.as_deref())
+            .ok_or_else(|| {
+                StorageError::Backend(
+                    "timeline account-wide search cursor requires cursor_group_id".to_owned(),
+                )
+            })?;
         let comparison = match pagination.direction {
             CursorDirection::Before if pagination.inclusive => "<=",
             CursorDirection::Before => "<",
@@ -5116,9 +5275,7 @@ fn timeline_query_sql(
             pagination.cursor_message_id_hex.clone().unwrap_or_default(),
         ));
         params.push(rusqlite::types::Value::Text(
-            search_cursor_group
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| canonical_group_id_hex(cursor_group_id).into_owned()),
+            canonical_group_id_hex(cursor_group_id).into_owned(),
         ));
     } else {
         match (pagination.direction, pagination.cursor_order.as_ref()) {

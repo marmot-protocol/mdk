@@ -290,11 +290,9 @@ impl TimelineMessagesSubscription {
     /// Extend the materialized window toward older history by up to `count`
     /// messages and return the new window. The returned page is already sorted,
     /// deduplicated, capped, and carries correct `has_more_before` /
-    /// `has_more_after` flags — render it directly; no client-side merging or
-    /// windowing is required. The store read runs off the caller thread and uses
-    /// a different lock than `next()`, so a host driving `next()` on a background
-    /// task can paginate without blocking (and this never blocks the UI thread,
-    /// unlike the synchronous `Marmot::timeline_messages`).
+    /// `has_more_after` flags. Render it directly without merging pages.
+    /// The store read runs off the caller thread. Pagination does not wait for
+    /// a parked `next()` call, but it can wait for a refresh retry.
     pub async fn paginate_backwards(&self, count: u32) -> Result<TimelinePageFfi, MarmotKitError> {
         let page = self.window.paginate_backwards(count as usize).await?;
         Ok(convert_timeline_page_cached(&self.conversion_cache, page))

@@ -2936,13 +2936,13 @@ Consume raw timeline deltas or a replacement page. Use either next or next_updat
 
 **Lower-level.** For the corresponding lower-level subscription; use prepared screen windows for default chat UI.
 
-Extend the materialized window toward older history by up to `count` messages and return the new window. The returned page is already sorted, deduplicated, capped, and carries correct `has_more_before` / `has_more_after` flags — render it directly; no client-side merging or windowing is required. The store read runs off the caller thread and uses a different lock than `next()`, so a host driving `next()` on a background task can paginate without blocking (and this never blocks the UI thread, unlike the synchronous `Marmot::timeline_messages`).
+Extend the window toward older history by up to `count` messages. Render the returned page directly. It is sorted, deduplicated, capped, and includes both pagination flags. Storage reads run off the caller thread. Pagination does not wait for a parked `next()` call, but it can wait for a refresh retry.
 
 ### `TimelineMessagesSubscription::paginate_forwards`
 
 **Lower-level.** For the corresponding lower-level subscription; use prepared screen windows for default chat UI.
 
-Extend the materialized window toward the live head by up to `count` messages and return the new window. Reaching the head re-anchors the window (`has_more_after` becomes false). Same windowing/threading guarantees as `paginate_backwards`(Self::paginate_backwards).
+Extend the window toward the live head by up to `count` messages. Reaching the head clears `has_more_after`. The threading and refresh rules are the same as for [`paginate_backwards`](#timelinemessagessubscriptionpaginate_backwards).
 
 ### `GroupStateSubscription::snapshot`
 
