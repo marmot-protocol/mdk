@@ -610,9 +610,10 @@ impl AppClient {
         &self,
         group_id: Option<&GroupId>,
     ) -> Result<Vec<crate::AppExpiredInvitation>, AppError> {
+        let resolved = group_id.map(|id| self.resolve_group_id(id)).transpose()?;
         let records = self
             .runtime
-            .list_expired_ratchet_tree_invitations(group_id)?;
+            .list_expired_ratchet_tree_invitations(resolved.as_ref())?;
         Ok(records
             .into_iter()
             .filter(|rec| self.host_may_see_group(&rec.group_id))

@@ -1076,7 +1076,7 @@ impl AccountManager {
                     // The profiles load once the group is known, as for the
                     // worker's read. Their failure is the caller's, not A's,
                     // so it answers here, as for `group_members`.
-                    let profiles = if state.groups.contains_key(group_id) {
+                    let profiles = if state.contains_group(group_id) {
                         match self.member_profiles().await {
                             Ok(profiles) => profiles,
                             Err(error) => return Some(Err(error)),
@@ -1528,11 +1528,13 @@ impl AccountManager {
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
         let app = self.app.clone();
-        let forgotten = group_id.clone();
+        let target = group_id.clone();
         if !self.signs_on_worker(&account)
-            && let Some((account, changed)) = self
+            && let Some((account, (changed, resolved))) = self
                 .write_without_worker(account_ref, move |account| {
                     use cgka_traits::storage::{GroupStorage, KeyPackageBundleStorage};
+                    let resolved =
+                        app.resolve_reinit_lineage_head_group_id(&account.label, &target)?;
                     let storage = app.account_storage(&account.label)?;
                     let max_existing_wrap = storage
                         .list_welcome_wrap_keys()?
@@ -1542,17 +1544,22 @@ impl AccountManager {
                         .unwrap_or(0);
                     let reset_at =
                         cgka_traits::Timestamp(crate::unix_now_seconds().max(max_existing_wrap));
-                    Ok(storage.forget_group_local(&forgotten, reset_at)?)
+                    let changed = storage.forget_group_local(&resolved, reset_at)?;
+                    Ok((changed, resolved))
                 })
                 .await?
         {
             if changed {
+                self.app
+                    .inner
+                    .reinit_lineage_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 publish_app_runtime_group_state_updated(
                     Emit::Unpublished(Unpublished::NoClient),
                     &self.events,
                     &account.account_id_hex,
                     &account.label,
-                    group_id,
+                    &resolved,
                 );
             }
             return Ok(changed);
@@ -1578,21 +1585,29 @@ impl AccountManager {
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
         let app = self.app.clone();
-        let group_id_hex = hex::encode(group_id.as_slice());
+        let target = group_id.clone();
         if !self.signs_on_worker(&account)
-            && let Some((account, deleted)) = self
+            && let Some((account, (deleted, resolved))) = self
                 .write_without_worker(account_ref, move |account| {
-                    app.delete_group_local_data(&account.label, &group_id_hex)
+                    let resolved =
+                        app.resolve_reinit_lineage_head_group_id(&account.label, &target)?;
+                    let resolved_hex = hex::encode(resolved.as_slice());
+                    let deleted = app.delete_group_local_data(&account.label, &resolved_hex)?;
+                    Ok((deleted, resolved))
                 })
                 .await?
         {
             if deleted {
+                self.app
+                    .inner
+                    .reinit_lineage_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 publish_app_runtime_group_state_updated(
                     Emit::Unpublished(Unpublished::NoClient),
                     &self.events,
                     &account.account_id_hex,
                     &account.label,
-                    group_id,
+                    &resolved,
                 );
             }
             return Ok(deleted);

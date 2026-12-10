@@ -167,7 +167,7 @@ pub(crate) struct CapturedConversation {
 // navigation or a normal worker read invalidates that speculative tail capture.
 // The worker holds weak references so closing a window releases its rows.
 pub(crate) struct SendCapture {
-    group: GroupId,
+    group: Mutex<GroupId>,
     epoch: Vec<u8>,
     state: Mutex<SendCaptureState>,
     changed: watch::Sender<()>,
@@ -181,7 +181,7 @@ struct SendCaptureState {
 impl SendCapture {
     fn new(group: GroupId, epoch: Vec<u8>, query: ConversationWindowQuery) -> Self {
         Self {
-            group,
+            group: Mutex::new(group),
             epoch,
             state: Mutex::new(SendCaptureState {
                 query,
@@ -191,6 +191,12 @@ impl SendCapture {
             }),
             changed: watch::channel(()).0,
         }
+    }
+    pub(crate) fn group(&self) -> GroupId {
+        self.group.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub(crate) fn set_group(&self, group: GroupId) {
+        *self.group.lock().unwrap_or_else(|e| e.into_inner()) = group;
     }
     fn set_query(&self, query: &ConversationWindowQuery) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,7 +262,7 @@ impl AppClient {
         self.conversation_captures
             .iter()
             .filter_map(Weak::upgrade)
-            .map(|capture| capture.group.as_slice().to_vec())
+            .map(|capture| capture.group().as_slice().to_vec())
             .collect()
     }
     pub(crate) fn publish_conversation_captures(&mut self, group: &GroupId) {
@@ -284,7 +290,7 @@ pub(crate) fn publish_conversation_captures_from_session(
     let observers: Vec<_> = observers
         .iter()
         .filter_map(Weak::upgrade)
-        .filter(|observer| observer.group == *group)
+        .filter(|observer| observer.group() == *group)
         .collect();
     for observer in observers {
         let (query, generation) = {
@@ -310,7 +316,7 @@ pub(crate) fn publish_conversation_captures_from_session(
                 view,
                 app,
                 label,
-                &observer.group,
+                group,
                 latest_query.clone(),
                 &observer.epoch,
             )
@@ -319,14 +325,9 @@ pub(crate) fn publish_conversation_captures_from_session(
         } else {
             None
         };
-        if let Ok(captured) = capture_conversation_from_session(
-            view,
-            app,
-            label,
-            &observer.group,
-            query,
-            &observer.epoch,
-        ) {
+        if let Ok(captured) =
+            capture_conversation_from_session(view, app, label, group, query, &observer.epoch)
+        {
             let mut state = observer.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.generation == generation {
                 state.generation += 1;
@@ -363,11 +364,12 @@ pub(super) fn capture_conversation(
     query: ConversationWindowQuery,
     epoch: &[u8],
 ) -> Result<CapturedConversation, ConversationWindowError> {
+    let group = client.resolve_group_id(group)?;
     capture_conversation_from_session(
         client.runtime.group_authority_view(),
         &client.app,
         &client.state.label,
-        group,
+        &group,
         query,
         epoch,
     )
@@ -642,6 +644,16 @@ struct Reader {
     send_capture: Arc<SendCapture>,
 }
 impl Reader {
+    fn maybe_advance_head_group(&mut self, actual_group_id_hex: &str) {
+        if hex::encode(self.group.as_slice()) != actual_group_id_hex
+            && let Ok(bytes) = hex::decode(actual_group_id_hex)
+        {
+            let new_head = GroupId::new(bytes);
+            self.group = new_head.clone();
+            self.send_capture.set_group(new_head);
+        }
+    }
+
     async fn capture_live(
         &mut self,
         query: &ConversationWindowQuery,
@@ -658,37 +670,50 @@ impl Reader {
         self.send_capture.set_query(query);
         let mut changed = self.send_capture.changed.subscribe();
         if allow_checkpoint && let Some((captured, generation)) = self.send_capture.checkpoint() {
+            let actual = captured.account.presentation_input.group_id_hex.clone();
+            self.maybe_advance_head_group(&actual);
             return Ok((captured, Some(generation)));
         }
         let (respond, rx) = worker.read_reply(&self.telemetry, ReadClass::R4);
-        let capture = async {
-            worker
-                .commands
-                .send(AccountWorkerCommand::CaptureConversation {
-                    queued: Some(Box::new(
-                        self.telemetry.observe(RuntimeOp::ConversationCaptureQueue),
-                    )),
-                    group_id: self.group.clone(),
-                    query: Box::new(query.clone()),
-                    store_epoch: self.store_epoch.clone(),
-                    observer: Some(Arc::downgrade(&self.send_capture)),
-                    respond,
-                })
-                .await
-                .map_err(|_| ConversationWindowError::Closed)?;
-            rx.await.map_err(|_| ConversationWindowError::Closed)?
-        };
-        tokio::pin!(capture);
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut capture => return result.map(|captured| (captured, None)),
-                _ = changed.changed(), if allow_checkpoint => {
-                    if worker.commands.is_closed() { return Err(ConversationWindowError::Closed); }
-                    if let Some((captured, generation)) = self.send_capture.checkpoint() { return Ok((captured, Some(generation))); }
+        let outcome = {
+            let capture = async {
+                worker
+                    .commands
+                    .send(AccountWorkerCommand::CaptureConversation {
+                        queued: Some(Box::new(
+                            self.telemetry.observe(RuntimeOp::ConversationCaptureQueue),
+                        )),
+                        group_id: self.group.clone(),
+                        query: Box::new(query.clone()),
+                        store_epoch: self.store_epoch.clone(),
+                        observer: Some(Arc::downgrade(&self.send_capture)),
+                        respond,
+                    })
+                    .await
+                    .map_err(|_| ConversationWindowError::Closed)?;
+                rx.await.map_err(|_| ConversationWindowError::Closed)?
+            };
+            tokio::pin!(capture);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut capture => break result.map(|captured| (captured, None)),
+                    _ = changed.changed(), if allow_checkpoint => {
+                        if worker.commands.is_closed() {
+                            break Err(ConversationWindowError::Closed);
+                        }
+                        if let Some((captured, generation)) = self.send_capture.checkpoint() {
+                            break Ok((captured, Some(generation)));
+                        }
+                    }
                 }
             }
+        };
+        if let Ok((ref captured, _)) = outcome {
+            let actual = captured.account.presentation_input.group_id_hex.clone();
+            self.maybe_advance_head_group(&actual);
         }
+        outcome
     }
 
     async fn read(
@@ -744,7 +769,7 @@ impl Reader {
     }
 
     async fn read_local(
-        &self,
+        &mut self,
         query: &ConversationWindowQuery,
         revision: ConversationWindowRevision,
     ) -> Result<ConversationWindowSnapshot, ConversationWindowError> {
@@ -788,6 +813,8 @@ impl Reader {
             if captured.page.store_epoch() != epoch {
                 return Err(ConversationWindowError::Closed);
             }
+            let actual = captured.presentation_input.group_id_hex.clone();
+            self.maybe_advance_head_group(&actual);
             self.present(
                 CapturedConversation {
                     account: captured,
@@ -922,6 +949,7 @@ impl MarmotAppRuntime {
             let authority_ready = telemetry.observe(RuntimeOp::ConversationAuthorityReady);
             let send_ready = telemetry.observe(RuntimeOp::ConversationSendReady);
             let app = &self.accounts.app;
+            let requested_group = group.clone();
             let mut sources = Sources {
                 avatars: app.inner.presentation_signals.avatars.subscribe(),
                 events: self.events.subscribe(),
@@ -942,15 +970,19 @@ impl MarmotAppRuntime {
             let initialize = async {
                 let app = app.clone();
                 let label = account.label.clone();
-                let epoch = blocking_app_task(move || {
-                    Ok(app
+                let (group, epoch) = blocking_app_task(move || {
+                    let group =
+                        app.resolve_reinit_lineage_head_group_id(&label, &requested_group)?;
+                    let epoch = app
                         .account_storage(&label)?
-                        .app_storage().chat_presentation_version()?
-                        .store_epoch)
+                        .app_storage()
+                        .chat_presentation_version()?
+                        .store_epoch;
+                    Ok((group, epoch))
                 })
                 .await?;
                 let (ready, worker) = watch::channel(None);
-                let reader = Reader {
+                let mut reader = Reader {
                     telemetry: telemetry.clone(),
                     authority_ready: Some(authority_ready),
                     send_ready: Some(send_ready),

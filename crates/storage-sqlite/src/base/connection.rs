@@ -964,7 +964,7 @@ impl SharedConnection {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn has_read_only_companion(&self) -> bool {
         self.inner.read_only.is_some()
     }

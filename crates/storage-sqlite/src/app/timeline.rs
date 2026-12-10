@@ -1889,6 +1889,32 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Return the actual originating hop `group_id_hex` for `message_id_hex`
+    /// across `group_id_hex`'s authenticated `ReInit` lineage chain.
+    ///
+    /// Media encryption epoch secrets remain keyed by origin `(origin_group_id_hex,
+    /// component_id, source_epoch)`, so downloads of pre-ReInit media resolve the
+    /// origin hop before reading the secret.
+    pub fn message_origin_group_id_hex(
+        &self,
+        group_id_hex: &str,
+        message_id_hex: &str,
+    ) -> StorageResult<Option<String>> {
+        let requested = canonical_group_id_hex(group_id_hex);
+        self.connection.with_deferred_read_only(|conn| {
+            let chain =
+                crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, requested.as_ref())?;
+            Ok(
+                crate::app::reinit_lineage::read_marker_origin_hop_tx(
+                    conn,
+                    &chain,
+                    message_id_hex,
+                )?
+                .and_then(|idx| chain.get(idx).cloned()),
+            )
+        })
+    }
+
     /// The kind and author of a thread root this device no longer stores, as
     /// the nearest row from `from_message_id_hex` up through its parents
     /// names them with `E`/`K`/`P`. Deleted rows count: deletion hides their

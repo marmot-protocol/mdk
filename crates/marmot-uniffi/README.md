@@ -42,7 +42,7 @@ Read the documentation at the tag matching your binaries; `master` can describe 
   [moderation reports to the operator](#moderation-reports-to-the-operator),
   [stickers](#stickers), [emoji sets](#emoji-sets),
   [history may be incomplete notices](#history-may-be-incomplete-notices),
-  [ReInit lifecycle and sibling auto-accept](#reinit-lifecycle-and-sibling-auto-accept),
+  [ReInit lineage and continuity](#reinit-lineage-and-continuity),
   [Push v2 server KEM configuration](#push-v2-server-kem-configuration)
 - Media: [file-backed media upload](#file-backed-media-upload),
   [account attachment history](#account-attachment-history),
@@ -2585,13 +2585,15 @@ integration changes, and unresolved release questions.
 
 `account_attachment_history_page` reads bounded indexed attachment candidates across one local account. Original album slots retain source identity and shared-parser metadata; group/sender selections and inclusive dates bind the cursor. Empty filtered pages may still continue, and destructive source changes require replacing loaded rows; additions offer a separate head refresh. Reads perform no acquisition or decryption. See [Account attachment history](ACCOUNT-ATTACHMENT-HISTORY.md) for integration and bounds.
 
-## ReInit lifecycle and sibling auto-accept
+## ReInit lineage and continuity
 
-When a non-device group settles into MLS `ReInit`, terminal projection and push gossip follow dedicated lifecycle rules:
+When a non-device group upgrades across an authenticated MLS `ReInit` (`G_old -> G_new`), continuity surfaces keep one conversation identity while retiring the superseded copy:
 
-- `AppGroupRecordFfi::reinitialized` and `GroupLifecycleStateFfi::Reinitialized` mark a superseded group terminally unavailable: hosts hide the message composer and disable ordinary and admin group actions permanently (matching `disbanded`).
+- `AppGroupRecordFfi::reinitialized` and `GroupLifecycleStateFfi::Reinitialized` expose the terminal state of a reinitialized predecessor when no live successor is joined yet; hide the message composer and disable ordinary and admin group actions whenever either is set (matching `AppGroupRecordFfi::disbanded`).
 - Push registration queues, per-group push gossip state, and cached tokens for a reinitialized predecessor are retired atomically on transition and excluded from subsequent push registration sharing; joining a verified `ReInit` successor schedules a fresh `SignedRecord` share for the new group's rotated `nostr_group_id`.
 - When an already accepted non-device group is followed by a cryptographically verified `ReInit` Welcome (`0x8010` matching the stored `cgka_group_reinit_lineage` transition) that has not been declined or locally deleted, the successor clears `pending_confirmation` automatically while preserving explicit `archived` standing; pending, declined, or locally deleted predecessors and ordinary non-`ReInit` invites remain `pending_confirmation = true`.
+- Once an authenticated successor joins and stitches, predecessor groups drop out of group/chat lists while timelines, reactions, moderation deletes, drafts (and staged files), pin/mute/archive/read markers, and media epoch secrets resolve seamlessly under the current head.
+- Callers passing a retired predecessor `group_id_hex` to read, write, draft, window, subscription, or send commands continue targeting the current head transparently across multi-hop upgrades.
 
 ## Push v2 server KEM configuration
 

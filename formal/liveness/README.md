@@ -94,6 +94,16 @@ plan per group with bounded batch work (`MAX_BATCHES_PER_MAINTENANCE_PASS` /
 - **Pre-`adminPending` fail-closed boundary:** when `EpochState` is not `Stable`, inbound convergence inputs remain unsettled, or an earlier outbound send is queued (`outbound_queue_reason`), activation fails closed with `EngineError::InvalidTransition` without retaining an activation intent or staging an activation commit (though preflight convergence checks may advance settleable convergence inputs or stage due maintenance before detecting an earlier queued intent; matching the non-queueing boundary of `LinkDevice`, `ReplaceAccountEntry`, and external-ratchet-tree sends). No `adminPending = TRUE` transition occurs until settled; convergence still reaches settlement under `InputClosureLeadsToSettlement` (`CloseInput` -> `FreezePass` -> `SettlePass` under `Fairness`), and eventual activation across an unsettled window relies on explicit caller/host retry once settled (automatic session-driven retry belongs to follow-up PR 3.1b).
 - **Accepted activation path:** once settled, `enable_account_identity_proof_v3` reads the settled group state, constructs the `APP_COMPONENTS` update requiring `0x8011` (and optionally dropping `0x8009`), and delegates to `accept_send_with_audit_context(SendIntent::UpdateAppComponents { ... }, None, SendAcceptance::PrepareWithoutQueueingAtState { .. }, OutboundRatchetTreeMode::Inline)`. That enters the existing `UpdateAppComponents` administrative-commit lifecycle modeled by `ConvergenceLifecycle.tla`: staging/publishing corresponds to `adminPending = TRUE`, winning settlement corresponds to `SettlePass` (`adminApplied = TRUE`), and concurrent-commit supersession corresponds to `SettlePassSupersedesAdmin` bounded by `MaxOwnCommitReissues = 2` (`MAX_OWN_COMMIT_REISSUE_ATTEMPTS`) via `OwnCommitBaseline::AppComponents`, terminating cleanly as `SupersededIntentOutcome::Conflict` (if the winning branch altered `APP_COMPONENTS`), `QueuedIntentRefused` (if the winner added a leaf lacking `0x8011`), or `SupersededIntentOutcome::Abandoned` (`adminAbandoned = TRUE`, preserving `OwnCommitReissueBounded` and `AdminEventuallyResolves`).
 
+App-layer MLS `ReInit` continuity ([`crates/marmot-app/src/client/projection.rs`](../../crates/marmot-app/src/client/projection.rs)
+`stitch_reinit_continuity_and_sync`) likewise sits strictly above the single-group state machines in
+`ConvergenceLifecycle.tla` and introduces no new engine lifecycle transitions or Tamarin protocol states: stitching runs
+only *after* `Engine` has cryptographically verified `ReInit`, joined the successor via resumption PSK, and committed its
+checkpoint (`save_state_and_ack` / `reconcile_hydrated_account_state`), recording post-stitch `pending_stitch_*` work in
+memory for immediate retry on the live client while the durable `app_group_reinit_continuity` rows persist across
+restarts. Explicit convergence retry redirection (`AppClient::resolve_group_id`) targets only joined, stitched
+successors (keeping unjoined `Reinitialized` predecessors terminal on exact-hop inspection), and retiring a predecessor
+preserves `NoFrozenPassWhileRemoved` and `SelfRemoveWakePreserved` on the active successor head.
+
 ## Rust mirror
 
 The Rust/Stateright mirror is

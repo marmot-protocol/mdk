@@ -314,6 +314,13 @@ impl MarmotAppRuntime {
         let group = group.clone();
         tokio::spawn(async move {
             let owner = runtime.accounts.resolve(&account)?;
+            let app = runtime.accounts.app.clone();
+            let label = owner.label.clone();
+            let requested_group = group;
+            let group = crate::blocking_app_task(move || {
+                app.resolve_reinit_lineage_head_group_id(&label, &requested_group)
+            })
+            .await?;
             let Some(submission) = submission else {
                 let upload = runtime
                     .accounts
@@ -1113,6 +1120,7 @@ impl MarmotAppRuntime {
             let admission = gate.blocking_lock();
             shared.lifecycle().ensure_running()?;
             accounts.resolve_original(&account)?;
+            let group = app.resolve_reinit_lineage_head_group_id_rw(&account.label, &group)?;
             let (accepted, update) = app.admit_local_message_with_draft_policy_at(
                 &account.label,
                 &group,

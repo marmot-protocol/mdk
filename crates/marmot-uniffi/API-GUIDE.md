@@ -1130,7 +1130,7 @@ Lightweight membership roster projection for membership screens: one entry per m
 
 **Current.**
 
-Current caller permissions plus per-member action availability.
+Current caller permissions plus per-member action availability. Accepts any `group_id_hex` along an authenticated `ReInit` lineage chain and resolves to the current live head when stitched; an unjoined `Reinitialized` predecessor exposes terminal capabilities with composer disabled.
 
 ### `Marmot::enable_group_disbanding`
 
@@ -1422,7 +1422,7 @@ Demote the current account and return detailed operation outcome.
 
 **Current.**
 
-Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components) for the conversation developer/debug view. `GroupLifecycleStateFfi::Reinitialized` denotes a group whose MLS state settled into terminal `ReInit`; hide the message composer permanently whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
+Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components) for the conversation developer/debug view. `GroupLifecycleStateFfi::Reinitialized` denotes a superseded predecessor pending successor join or continuity stitch; hide the message composer whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
 
 ### `Marmot::quarantined_groups`
 
