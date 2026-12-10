@@ -957,10 +957,10 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
         ],
     };
     let (initial, start) =
-        exporter.since_baseline(batch(10, 5, vec![2, 3], 80), &Default::default());
+        exporter.since_baseline(batch(10, 5, vec![2, 3], 80), &Default::default(), &[]);
     assert_eq!(initial.points[3].value, ExportMetricValue::Counter(0));
     let (later, later_start) =
-        exporter.since_baseline(batch(20, 7, vec![4, 4], 110), &Default::default());
+        exporter.since_baseline(batch(20, 7, vec![4, 4], 110), &Default::default(), &[]);
     assert_eq!(start, later_start);
     assert_eq!(initial.points[2].value, ExportMetricValue::Gauge(0.0));
     assert_eq!(later.points[2].value, ExportMetricValue::Gauge(0.2));
@@ -977,7 +977,7 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
     );
     // Still above the original baseline, but below the previous sample: a source reset.
     let (reset, reset_start) =
-        exporter.since_baseline(batch(15, 6, vec![3, 4], 100), &Default::default());
+        exporter.since_baseline(batch(15, 6, vec![3, 4], 100), &Default::default(), &[]);
     assert!(reset_start.default >= later_start.default);
     assert_eq!(reset.points[2].value, ExportMetricValue::Gauge(0.0));
     assert_eq!(reset.points[3].value, ExportMetricValue::Counter(0));
@@ -988,7 +988,7 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
         failure: None,
         value: ExportMetricValue::Counter(3),
     });
-    let (next, _) = exporter.since_baseline(next, &Default::default());
+    let (next, _) = exporter.since_baseline(next, &Default::default(), &[]);
     assert_eq!(
         next.points.last().unwrap().value,
         ExportMetricValue::Counter(0)
@@ -1034,18 +1034,18 @@ fn late_cumulative_sources_start_at_zero_and_retain_their_baseline_when_absent()
         ],
     };
     let empty = || RelayTelemetryExportBatch { points: vec![] };
-    let (_, start) = exporter.since_baseline(empty(), &Default::default());
-    let (first, first_start) = exporter.since_baseline(batch(100), &Default::default());
+    let (_, start) = exporter.since_baseline(empty(), &Default::default(), &[]);
+    let (first, first_start) = exporter.since_baseline(batch(100), &Default::default(), &[]);
     assert_eq!(start, first_start);
     assert_eq!(first.points[0].value, ExportMetricValue::Counter(0));
     assert_eq!(first.points[1].value, batch(0).points[1].value);
     assert_eq!(first.points[2].value, ExportMetricValue::Gauge(12.0));
-    exporter.since_baseline(empty(), &Default::default());
-    let (next, _) = exporter.since_baseline(batch(103), &Default::default());
+    exporter.since_baseline(empty(), &Default::default(), &[]);
+    let (next, _) = exporter.since_baseline(batch(103), &Default::default(), &[]);
     assert_eq!(next.points[0].value, ExportMetricValue::Counter(3));
     assert_eq!(next.points[1].value, batch(3).points[1].value);
-    exporter.since_baseline(empty(), &Default::default());
-    let (reset, _) = exporter.since_baseline(batch(102), &Default::default());
+    exporter.since_baseline(empty(), &Default::default(), &[]);
+    let (reset, _) = exporter.since_baseline(batch(102), &Default::default(), &[]);
     assert_eq!(reset.points[0].value, ExportMetricValue::Counter(0));
     assert_eq!(reset.points[1].value, batch(0).points[1].value);
 }
@@ -1182,14 +1182,14 @@ fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels(
             Some(&telemetry.snapshot()),
         )
     };
-    exporter.since_baseline(batch(), &Default::default());
+    exporter.since_baseline(batch(), &Default::default(), &[]);
     telemetry.record_runtime(
         Op::AccountStartupRetrySuppressed,
         std::time::Duration::ZERO,
         Outcome::NotReady,
     );
     let observation = telemetry.observe(Op::ConversationOpen);
-    let (active, _) = exporter.since_baseline(batch(), &Default::default());
+    let (active, _) = exporter.since_baseline(batch(), &Default::default(), &[]);
     let points: Vec<_> = active
         .points
         .iter()
@@ -1226,7 +1226,7 @@ fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels(
         ExportMetricValue::Gauge(1.0)
     );
     observation.finish(Outcome::Success);
-    let (finished, _) = exporter.since_baseline(batch(), &Default::default());
+    let (finished, _) = exporter.since_baseline(batch(), &Default::default(), &[]);
     assert_eq!(
         metric(&finished, "app_runtime_conversation_open_completed"),
         ExportMetricValue::Counter(1)
@@ -1261,7 +1261,7 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
     #[cfg(feature = "otlp-export")]
     {
         let (primed, _) =
-            exporter.since_baseline(exporter.build_batch(None).await, &Default::default());
+            exporter.since_baseline(exporter.build_batch(None).await, &Default::default(), &[]);
         for (name, _) in expected {
             assert!(
                 primed.points.iter().any(|point| {
@@ -1304,7 +1304,7 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
         };
         use prost::Message;
 
-        let (delta, started) = exporter.since_baseline(batch, &Default::default());
+        let (delta, started) = exporter.since_baseline(batch, &Default::default(), &[]);
         let start_ns = started
             .default
             .duration_since(std::time::UNIX_EPOCH)
@@ -1536,14 +1536,14 @@ async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
         let batch = exporter
             .build_batch_with_app_performance(None, Some(snapshot))
             .await;
-        exporter.since_baseline(batch, &sums);
+        exporter.since_baseline(batch, &sums, &[]);
         for (sample_us, expected_count, expected_ms) in [(500, 1, 0), (500, 2, 1), (1_500, 3, 2)] {
             record(sample_us);
             let (snapshot, sums) = telemetry.snapshot_for_export();
             let batch = exporter
                 .build_batch_with_app_performance(None, Some(snapshot))
                 .await;
-            let (delta, _) = exporter.since_baseline(batch, &sums);
+            let (delta, _) = exporter.since_baseline(batch, &sums, &[]);
             for name in [
                 metric_names::APP_START_DURATION,
                 RuntimePerformanceOperation::ConversationOpen.metric_names()[7],
@@ -1628,7 +1628,7 @@ async fn precise_collection_period_handles_resets_and_absence() {
             overflow_count: 0,
             sum_ms: relay_total,
         });
-        let (delta, started) = exporter.since_baseline(batch, &sums);
+        let (delta, started) = exporter.since_baseline(batch, &sums, &[]);
         if matches!(step, 0 | 1) {
             period_start = Some(started.default);
         }
@@ -1643,7 +1643,10 @@ async fn precise_collection_period_handles_resets_and_absence() {
                     && p.relay.as_deref() == Some("wss://relay.example")
             })
             .unwrap();
-        assert_eq!(relay.value, ExportMetricValue::Counter(expected_relay_delta));
+        assert_eq!(
+            relay.value,
+            ExportMetricValue::Counter(expected_relay_delta)
+        );
         let relay_hist = delta
             .points
             .iter()
@@ -1694,9 +1697,7 @@ async fn precise_collection_period_handles_resets_and_absence() {
             );
             assert_eq!(
                 relay.data_points[0].value,
-                Some(number_data_point::Value::AsInt(
-                    expected_relay_delta as i64
-                ))
+                Some(number_data_point::Value::AsInt(expected_relay_delta as i64))
             );
             let app = points
                 .iter()
@@ -1717,6 +1718,6 @@ async fn precise_collection_period_handles_resets_and_absence() {
         absent
             .points
             .retain(|p| p.name != metric_names::CROSS_RELAY_SPREAD);
-        exporter.since_baseline(absent, &Default::default());
+        exporter.since_baseline(absent, &Default::default(), &[]);
     }
 }

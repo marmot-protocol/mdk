@@ -1948,6 +1948,8 @@ struct ExportStartTimes {
     // Exact microsecond sums for this export. The OTLP encoder converts these
     // to fractional milliseconds so a 1.5 ms sample is not reported as 1 ms.
     precise_sums_us: std::collections::BTreeMap<&'static str, u64>,
+    // Rounded app snapshots cannot supply an exact collection-period sum.
+    omitted_sums: std::collections::BTreeSet<&'static str>,
 }
 
 #[cfg(any(test, feature = "otlp-export"))]
@@ -1956,6 +1958,7 @@ impl ExportStartTimes {
         Self {
             default: started,
             precise_sums_us: Default::default(),
+            omitted_sums: Default::default(),
         }
     }
 }
@@ -2157,8 +2160,9 @@ mod otlp {
                                 start_time_unix_nano: start_ns,
                                 time_unix_nano: now_ns,
                                 count,
-                                sum: if let Some(sum_us) =
-                                    started.precise_sums_us.get(point.name)
+                                sum: if started.omitted_sums.contains(point.name) {
+                                    None
+                                } else if let Some(sum_us) = started.precise_sums_us.get(point.name)
                                 {
                                     Some(*sum_us as f64 / 1_000.0)
                                 } else {
@@ -2500,6 +2504,99 @@ mod otlp {
             attempts
         }
 
+        // Preserve the public Some(snapshot) call and its consent boundary while
+        // switching to/from the precise recorder API. Recorder-only tests cannot
+        // catch rounding pre-consent work into the exported period's sum.
+        #[cfg(feature = "app-performance-telemetry")]
+        #[tokio::test]
+        async fn snapshot_and_recorder_exports_preserve_the_collection_period() {
+            use std::time::Duration;
+
+            use crate::app_telemetry::runtime::Outcome;
+            use crate::{
+                AppPerformanceOperation, AppPerformanceTelemetry, RuntimePerformanceOperation,
+            };
+
+            for (precise_baseline, prior_us) in [(false, 0), (false, 800), (true, 800)] {
+                let (endpoint, mut requests, server) = collector(&[200]).await;
+                let exporter = exporter(endpoint, crate::product_analytics::test_permit());
+                let performance = AppPerformanceTelemetry::default();
+                let record = |us| {
+                    performance.record(
+                        AppPerformanceOperation::AppStart,
+                        Duration::from_micros(us),
+                        true,
+                    );
+                    performance.record_runtime(
+                        RuntimePerformanceOperation::ConversationOpen,
+                        Duration::from_micros(us),
+                        Outcome::Success,
+                    );
+                };
+                if prior_us != 0 {
+                    record(prior_us);
+                }
+                let mut start = None;
+                for (step, (precise, sample_us, exact_sum)) in [
+                    (precise_baseline, 0, 0.0),
+                    (false, 300, 0.3),
+                    (true, 1_200, 1.5),
+                    (false, 300, 1.8),
+                    (true, 1_200, 3.0),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if sample_us != 0 {
+                        record(sample_us);
+                    }
+                    if precise {
+                        exporter
+                            .export_once_with_app_performance_recorder(None, Some(&performance))
+                            .await
+                            .unwrap();
+                    } else {
+                        exporter
+                            .export_once_with_app_performance(None, Some(performance.snapshot()))
+                            .await
+                            .unwrap();
+                    }
+                    let request = requests.try_recv().unwrap();
+                    let expected_sum =
+                        (precise && (precise_baseline || prior_us == 0)).then_some(exact_sum);
+                    for name in [
+                        metric_names::APP_START_DURATION,
+                        RuntimePerformanceOperation::ConversationOpen.metric_names()[7],
+                    ] {
+                        let metric = request.resource_metrics[0].scope_metrics[0]
+                            .metrics
+                            .iter()
+                            .find(|metric| metric.name == name)
+                            .unwrap();
+                        let Some(metric::Data::Histogram(histogram)) = &metric.data else {
+                            panic!("expected app/runtime histogram");
+                        };
+                        let point = &histogram.data_points[0];
+                        assert_eq!(
+                            point.start_time_unix_nano,
+                            *start.get_or_insert(point.start_time_unix_nano)
+                        );
+                        assert_eq!(point.count, step as u64, "{name}");
+                        assert_eq!(
+                            point.bucket_counts.iter().sum::<u64>(),
+                            step as u64,
+                            "{name}"
+                        );
+                        assert_eq!(
+                            point.sum, expected_sum,
+                            "{name}, precise baseline {precise_baseline}, prior {prior_us}, step {step}"
+                        );
+                    }
+                }
+                server.abort();
+            }
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn wire_collection_omits_history_and_uses_the_permit_identity() {
             use cgka_traits::TransportAdapter;
@@ -2571,10 +2668,17 @@ mod otlp {
                         true,
                     );
                 }
-                exporter
-                    .export_once_with_app_performance(None, Some(&performance))
-                    .await
-                    .unwrap();
+                if expected == 1 {
+                    exporter
+                        .export_once_with_app_performance(None, Some(performance.snapshot()))
+                        .await
+                        .unwrap();
+                } else {
+                    exporter
+                        .export_once_with_app_performance_recorder(None, Some(&performance))
+                        .await
+                        .unwrap();
+                }
                 let request = requests.try_recv().unwrap();
                 let resource = request.resource_metrics[0].resource.as_ref().unwrap();
                 assert_eq!(
@@ -3060,7 +3164,6 @@ mod otlp {
             assert_eq!(point.count, 6);
             assert_eq!(point.sum, Some(123.0));
         }
-
     }
 }
 
@@ -3078,9 +3181,27 @@ impl RelayTelemetryExporter {
 
     /// Build the batch with optional app-performance rollups and push it once.
     ///
-    /// The recorder is captured here so app/runtime histograms always export
-    /// with their precise microsecond sums.
+    /// This snapshot-taking entry point preserves the existing host API. App/runtime
+    /// histogram sums are omitted on the wire because snapshots contain only rounded
+    /// sums; counts and buckets still accumulate from the collection baseline.
+    /// Use [`Self::export_once_with_app_performance_recorder`] for precise sums.
     pub async fn export_once_with_app_performance(
+        &self,
+        engine: Option<EngineReorgMetrics>,
+        app_performance: Option<AppPerformanceSnapshot>,
+    ) -> Result<usize, RelayExportError> {
+        self.export_once_with_precise_app_performance(
+            engine,
+            app_performance.map(|snapshot| (snapshot, Default::default())),
+        )
+        .await
+    }
+
+    /// Capture optional app-performance rollups with precise sums and push once.
+    ///
+    /// A nonempty snapshot-only baseline has no exact sum, so its app/runtime sums
+    /// remain omitted for that collection period even when using this method.
+    pub async fn export_once_with_app_performance_recorder(
         &self,
         engine: Option<EngineReorgMetrics>,
         app_performance: Option<&AppPerformanceTelemetry>,
@@ -3129,13 +3250,25 @@ impl RelayTelemetryExporter {
                 cgka_traits::TransportEndpoint(relay.relay_index.to_string()),
             )
         }));
-        let raw_batch = build_export_batch_with_app_performance(
-            &rollup,
-            &internal_labels,
-            app_performance.as_ref().map(|(snapshot, _)| snapshot),
-        );
+        let raw_batch = build_export_batch(&rollup, &internal_labels);
+        let app_start = raw_batch.points.len();
+        #[cfg(feature = "app-performance-telemetry")]
+        let raw_batch = {
+            let mut batch = raw_batch;
+            if let Some((snapshot, _)) = &app_performance {
+                append_app_performance_points(&mut batch.points, snapshot);
+            }
+            batch
+        };
+        // Track the schema's app histograms directly, including runtime operations;
+        // unlabeled relay histograms must keep their existing sum handling.
+        let app_histograms: Vec<_> = raw_batch.points[app_start..]
+            .iter()
+            .filter(|point| matches!(point.value, ExportMetricValue::Histogram(_)))
+            .map(|point| point.name)
+            .collect();
         let sums_us = app_performance.map(|(_, sums)| sums).unwrap_or_default();
-        let (mut batch, started_at) = self.since_baseline(raw_batch, &sums_us);
+        let (mut batch, started_at) = self.since_baseline(raw_batch, &sums_us, &app_histograms);
         if !self.permit.valid() {
             return Err(RelayExportError::Request);
         }
@@ -3343,6 +3476,7 @@ impl RelayTelemetryExporter {
         &self,
         current: RelayTelemetryExportBatch,
         sums_us: &crate::app_telemetry::DurationSums,
+        app_histograms: &[&'static str],
     ) -> (RelayTelemetryExportBatch, ExportStartTimes) {
         let mut state = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
         let reset = state.as_ref().is_some_and(|period| {
@@ -3388,6 +3522,7 @@ impl RelayTelemetryExporter {
         }
         let mut started = period.started.clone();
         started.precise_sums_us.clear();
+        started.omitted_sums.clear();
         let baseline = &mut period.baseline;
         let mut output = current;
         for point in &mut output.points {
@@ -3429,12 +3564,25 @@ impl RelayTelemetryExporter {
                                 period.baseline_sums_us.insert(point.name, sum);
                                 started.precise_sums_us.insert(point.name, 0);
                             }
+                            None if base.overflow_count == 0
+                                && base.bucket_counts.iter().all(|count| *count == 0) =>
+                            {
+                                // An empty rounded baseline is exactly zero. A
+                                // nonempty one can hide sub-millisecond history.
+                                value.sum_ms = sum / 1_000;
+                                period.baseline_sums_us.insert(point.name, 0);
+                                started.precise_sums_us.insert(point.name, sum);
+                            }
                             None => {
                                 value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                                started.omitted_sums.insert(point.name);
                             }
                         }
                     } else {
                         value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                        if app_histograms.contains(&point.name) {
+                            started.omitted_sums.insert(point.name);
+                        }
                     }
                 }
                 _ => {}
