@@ -322,11 +322,10 @@ impl MarmotApp {
         account_ref: &str,
         group: &str,
     ) -> Result<SelectedMessageDraft, AppError> {
-        let storage = self.draft_storage(account_ref)?;
-        let app = storage.app_storage();
-        let resolved = app.resolve_reinit_lineage_head_hex(group)?;
-        app.selected_message_draft(&resolved)
-            .map_err(|error| draft_storage_error(error, &resolved))
+        self.draft_storage(account_ref)?
+            .app_storage()
+            .selected_message_draft(group)
+            .map_err(|error| draft_storage_error(error, group))
     }
     /// Replace the draft's text and attachments if `expected` is still
     /// current. An attachment left out is deleted, and a file it owned is
@@ -521,11 +520,11 @@ impl MarmotApp {
     ) -> Result<Option<MessageDraft>, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
-        let app = self.account_storage(&account.label)?.app_storage();
-        let resolved_hex = app.resolve_reinit_lineage_head_hex(group_id_hex)?;
-        Ok(app
-            .message_draft(&resolved_hex)
-            .map_err(|error| revision_error(error, &resolved_hex))?
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .message_draft(group_id_hex)
+            .map_err(|error| revision_error(error, group_id_hex))?
             .map(Into::into))
     }
 
@@ -549,12 +548,9 @@ impl MarmotApp {
             .map(Into::into)
             .collect::<Vec<_>>();
         let storage = self.account_storage(&account.label)?;
-        let resolved_hex = storage
-            .app_storage()
-            .resolve_reinit_lineage_head_hex_rw(group_id_hex)?;
-        let files = self.draft_files(&storage, &resolved_hex);
+        let files = self.draft_files(&storage, group_id_hex);
         let result = storage.app_storage().save_message_draft(
-            &resolved_hex,
+            group_id_hex,
             content,
             reply_to_message_id_hex,
             &attachments,
@@ -564,7 +560,7 @@ impl MarmotApp {
         }
         match result {
             Ok(draft) => {
-                self.notify_draft_changed(&account.label, &resolved_hex);
+                self.notify_draft_changed(&account.label, &draft.group_id_hex);
                 Ok(draft.into())
             }
             Err(StorageError::NotFound) => Err(AppError::UnknownGroup(group_id_hex.to_owned())),
@@ -581,13 +577,12 @@ impl MarmotApp {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
         let storage = self.account_storage(&account.label)?;
-        let resolved_hex = storage
-            .app_storage()
-            .resolve_reinit_lineage_head_hex_rw(group_id_hex)?;
-        self.releasing_draft_files(&account.label, &storage, &resolved_hex, || {
-            Ok(storage.app_storage().delete_message_draft(&resolved_hex)?)
+        let head = self.releasing_draft_files(&account.label, &storage, group_id_hex, || {
+            Ok(storage
+                .app_storage()
+                .delete_message_draft_at_head(group_id_hex)?)
         })?;
-        self.notify_draft_changed(&account.label, &resolved_hex);
+        self.notify_draft_changed(&account.label, &head);
         Ok(())
     }
 }

@@ -1333,6 +1333,140 @@ async fn reinit_stale_local_submission_rejected_and_cross_hop_actions_route_via_
     runtime.shutdown_and_close().await.unwrap();
 }
 
+/// mdk#4181: a draft send accepted on a chat's predecessor and retried after a
+/// `ReInit` stitch returns the stored acceptance. The runtime resolves the
+/// retry to the head, which the draft revision taken before the stitch does
+/// not name, so the replay must be found before the revision is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_draft_send_retried_after_a_stitch_returns_the_stored_acceptance() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let mut create = async |name| {
+        client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    };
+    let g1 = create("Draft Retry").await;
+    let g2 = create("Draft Retry").await;
+    app.save_message_draft("alice", &hex_of(&g1), "sent from g1", None, Vec::new())
+        .unwrap();
+    let revision = app
+        .selected_message_draft("alice", &hex_of(&g1))
+        .unwrap()
+        .revision;
+    let admit = |group: &GroupId| {
+        app.admit_local_message_at(
+            "alice",
+            group,
+            "draft-tok".to_owned(),
+            crate::local_submissions::LocalMessageRequest::default(),
+            Some(revision.clone()),
+            unix_now_seconds(),
+        )
+    };
+    let (accepted, _) = admit(&g1).unwrap();
+    record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
+
+    let (retried, update) = admit(&g2).expect("the retry replays the stored acceptance");
+    assert_eq!(retried.message_id_hex, accepted.message_id_hex);
+    assert!(update.is_none());
+}
+
+/// mdk#4181: discarding a failed send waits on the hop the send was made in.
+/// A send that failed on a chat's predecessor, with an intent the engine may
+/// still publish queued there, stays while that intent is queued, even when
+/// the discard names the chat's head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_failed_send_discard_waits_on_the_hop_the_send_was_made_in() {
+    use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let g1 = client
+        .create_group("Failed Send Discard", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G1");
+    let g1_hex = hex_of(&g1);
+    let failed = "44".repeat(32);
+    app.record_account_app_event(
+        "alice",
+        &AppMessageProjection {
+            authority: None,
+            message_id_hex: failed.clone(),
+            source_message_id_hex: None,
+            direction: "sent".to_owned(),
+            group_id_hex: g1_hex.clone(),
+            sender: account.account_id_hex.clone(),
+            plaintext: "never left g1".to_owned(),
+            kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: Vec::new(),
+            source_epoch: None,
+            retention: None,
+            recorded_at: Some(unix_now_seconds()),
+            origin_commit_id: None,
+            moderation_grant: false,
+        },
+    )
+    .unwrap();
+    app.invalidate_timeline_app_event(
+        "alice",
+        &g1_hex,
+        &failed,
+        crate::LOCAL_PUBLISH_FAILED_REASON,
+    )
+    .unwrap();
+    app.account_storage("alice")
+        .unwrap()
+        .put_queued_outbound_intent(&QueuedOutboundIntent {
+            id: cgka_traits::MessageId::new(vec![5; 32]),
+            group_id: g1.clone(),
+            intent: cgka_traits::SendIntent::AppMessage {
+                group_id: g1.clone(),
+                payload: b"held".to_vec(),
+                expected_epoch: None,
+                only_to_members: None,
+            },
+            created_at_ms: 1,
+            reissue_attempts: 0,
+        })
+        .unwrap();
+    let g2 = client
+        .create_group("Failed Send Discard", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G2");
+    record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
+
+    let refused = client
+        .discard_failed_send_with_local_projection(&g2, &failed, |_| {})
+        .unwrap();
+    assert_eq!(
+        refused.outcome,
+        crate::DiscardFailedSendOutcome::StillSending
+    );
+    assert!(
+        app.timeline_message("alice", &hex_of(&g2), &failed)
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_multihop_stitch_syncs_client_archive_mirror_across_saves() {
     let dir = tempfile::tempdir().unwrap();

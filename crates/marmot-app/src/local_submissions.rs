@@ -425,9 +425,6 @@ impl MarmotApp {
         }
         if let Some(policy) = &draft {
             let revision = policy.revision();
-            if revision.group_id_hex() != group_hex {
-                return Err(AppError::MessageDraftRevisionConflict);
-            }
             if matches!(policy, LocalDraftAdmission::ConsumeIfCurrent(_)) {
                 request_hash.update(b"consume-unchanged-draft-v1");
             }
@@ -463,6 +460,14 @@ impl MarmotApp {
                     None,
                     false,
                 ));
+            }
+            // Only after the replay: a retry resolved to a `ReInit` successor
+            // carries the revision taken on the predecessor it was accepted on.
+            if draft
+                .as_ref()
+                .is_some_and(|policy| policy.revision().group_id_hex() != group_hex)
+            {
+                return Err(AppError::MessageDraftRevisionConflict);
             }
             let stored_group = storage.get_group(group)?;
             if stored_group.is_terminal() {

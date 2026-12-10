@@ -6826,10 +6826,8 @@ impl AppClient {
         };
         let head = self.resolve_group_id(group_id)?;
         let head_hex = hex::encode(head.as_slice());
-        let failed = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let failed = storage
             .timeline_message(&head_hex, message_id_hex)?
             .is_some_and(|row| {
                 row.direction == "sent"
@@ -6843,9 +6841,13 @@ impl AppClient {
         // A failed verdict is not always final: an intent the engine still
         // queues, or a fanout it still retries, can publish the message later
         // (`revive_published_local_send`). The engine cannot cancel one, so
-        // discard waits until the group's sends settle.
-        if self.runtime.has_queued_outbound_intents(&head)?
-            || self.runtime.has_pending_outbound_fanouts(&head)?
+        // discard waits until the sends of the `ReInit` hop it was made in settle.
+        let origin = match storage.message_origin_group_id_hex(&head_hex, message_id_hex)? {
+            Some(origin) if origin != head_hex => GroupId::new(hex::decode(origin)?),
+            _ => head.clone(),
+        };
+        if self.runtime.has_queued_outbound_intents(&origin)?
+            || self.runtime.has_pending_outbound_fanouts(&origin)?
         {
             return Ok(unchanged(crate::DiscardFailedSendOutcome::StillSending));
         }

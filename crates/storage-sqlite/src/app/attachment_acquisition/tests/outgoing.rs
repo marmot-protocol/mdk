@@ -42,6 +42,23 @@ fn usage(store: &SqliteAccountStorage) -> u64 {
         .unwrap()
 }
 
+/// mdk#4181: an upload binds its staging to the chat's head, and the host may
+/// abandon it under a predecessor id of that chat. Abandoning releases staging
+/// bound to any hop of the named chat's `ReInit` chain.
+#[test]
+fn abandoning_an_upload_under_a_predecessor_id_releases_the_head_staging() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let predecessor = "cd".repeat(16);
+    store.stitch_reinit_chat_for_test(&predecessor, GROUP);
+    bound(&app, "upload");
+    assert_eq!(usage(&store), BODY.len() as u64);
+
+    app.abandon_bound_attachment_uploads(&predecessor, &[selected("upload").slot])
+        .unwrap();
+    assert_eq!(usage(&store), 0);
+}
+
 /// A late owner-insert failure must not commit an earlier owner's protection.
 #[test]
 fn outgoing_owner_batch_rolls_back_late_insert_failure() {

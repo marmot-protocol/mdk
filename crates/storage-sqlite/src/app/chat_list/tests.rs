@@ -6393,3 +6393,19 @@ fn group_with_id(group_id_hex: &str) -> StoredAccountGroup {
     g.group_id_hex = group_id_hex.to_owned();
     g
 }
+
+/// mdk#4181: a pin named by a head resolved just before a `ReInit` stitch pins
+/// the successor and reports it, so the caller's `PinOrderChanged` names the
+/// chat the transaction pinned.
+#[test]
+fn chat_pin_named_by_a_head_resolved_before_a_stitch_reports_the_successor() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (old, new) = ("a1".repeat(16), "b2".repeat(16));
+    let stale_head = app.resolve_reinit_lineage_head_hex_rw(&old).unwrap();
+    store.stitch_reinit_chat_for_test(&old, &new);
+
+    let (state, pinned) = app.set_chat_pinned_at_head(&stale_head, true).unwrap();
+    assert_eq!(pinned, new);
+    assert_eq!(state.ordered_group_ids, vec![new]);
+}

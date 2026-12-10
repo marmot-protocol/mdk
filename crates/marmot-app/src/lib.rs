@@ -4549,10 +4549,10 @@ impl MarmotApp {
         pinned: bool,
     ) -> Result<(ChatPinState, String), AppError> {
         self.ensure_account_state(label)?;
-        let app_storage = self.account_storage(label)?.app_storage();
-        let resolved_hex = app_storage.resolve_reinit_lineage_head_hex_rw(group_id_hex)?;
-        let state = app_storage
-            .set_chat_pinned(&resolved_hex, pinned)
+        let (state, resolved_hex) = self
+            .account_storage(label)?
+            .app_storage()
+            .set_chat_pinned_at_head(group_id_hex, pinned)
             .map_err(chat_pin_error_from_storage)?;
         // The worker knows its account by label, whatever reference named it.
         // The pin is saved: a failed lookup only skips the wake.

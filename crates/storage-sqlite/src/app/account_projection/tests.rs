@@ -7241,3 +7241,28 @@ fn push_v2_token_apply_takes_immediate_write_lock_under_wal_contention() {
     );
     hold.join();
 }
+
+/// mdk#4181: a mute named by a head resolved just before a `ReInit` stitch
+/// lands on the successor, because the write resolves the head inside its own
+/// transaction.
+#[test]
+fn chat_mute_named_by_a_head_resolved_before_a_stitch_lands_on_the_successor() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (old, new) = ("a1".repeat(16), "b2".repeat(16));
+    let stale_head = app.resolve_reinit_lineage_head_hex_rw(&old).unwrap();
+    store.stitch_reinit_chat_for_test(&old, &new);
+
+    let muted = app.set_chat_muted(&stale_head, None).unwrap();
+    assert_eq!(
+        (muted.group_id_hex.as_str(), muted.muted),
+        (new.as_str(), true)
+    );
+    assert!(app.chat_notification_settings(&new).unwrap().muted);
+    let cleared = app.clear_chat_muted(&stale_head).unwrap();
+    assert_eq!(
+        (cleared.group_id_hex.as_str(), cleared.muted),
+        (new.as_str(), false)
+    );
+    assert!(!app.chat_notification_settings(&new).unwrap().muted);
+}
