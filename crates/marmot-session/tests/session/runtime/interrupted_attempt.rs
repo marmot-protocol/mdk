@@ -172,7 +172,7 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
         .unwrap();
     let accepted_at = 100_000 + READ_BACK_BOUND_SECS + 120;
     wall.set(accepted_at);
-    adapter.answer_read_backs(relay, TransportReadBack::Found);
+    adapter.answer_read_backs(relay.clone(), TransportReadBack::Found);
     let error = restarted.resume_outbound_fanouts().await.unwrap_err();
     assert!(
         matches!(
@@ -214,6 +214,6 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
     assert!(
         restarted.resume_outbound_fanouts().await.unwrap().pending.is_empty()
     );
-    assert_eq!(adapter.read_backs().len(), 2);
+    assert_eq!(adapter.read_backs(), vec![(sent.id, vec![relay]); 2]);
     assert_eq!(adapter.publishes().len(), 3);
 }

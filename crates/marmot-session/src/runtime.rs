@@ -7715,9 +7715,7 @@ where
             }
             let outcome = fanout.outcome();
             let retirement = fanout_retirement(&fanout, &outcome);
-            if matches!(retirement, FanoutRetirement::Keep)
-                || !fanout.pending_post_confirmation_welcomes().is_empty()
-            {
+            if matches!(retirement, FanoutRetirement::Keep) {
                 let fanout_group = fanout.group_id().cloned();
                 let status = Box::pin(self.drive_outbound_fanout(
                     fanout,
@@ -11146,7 +11144,11 @@ fn fanout_retirement<'a>(
     fanout: &'a OutboundFanout,
     outcome: &OutboundFanoutOutcome,
 ) -> FanoutRetirement<'a> {
-    if !outcome.fanout_complete || fanout.pending_ref().is_some() {
+    if !outcome.fanout_complete
+        || fanout.pending_ref().is_some()
+        || (fanout.mls_state() == FanoutMlsState::Confirmed
+            && !fanout.pending_post_confirmation_welcomes().is_empty())
+    {
         FanoutRetirement::Keep
     } else if outcome.accepted_targets > 0
         && let Some(application) = fanout.application_message()

@@ -976,7 +976,9 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
     alice.confirm_published(*pending).await.unwrap();
 
     let endpoint = TransportEndpoint("wss://ordered-fanout.example".into());
-    let make_request = |group_id: &GroupId, id: u8| TransportPublishRequest {
+    let blocked = TransportEndpoint("wss://ordered-fanout-blocked.example".into());
+    let make_request = |group_id: &GroupId, id: u8, endpoints: Vec<TransportEndpoint>| TransportPublishRequest {
+        required_acks: endpoints.len(),
         account_id: alice.self_id(),
         message: TransportMessage {
             id: MessageId::new(vec![id; 32]),
@@ -991,29 +993,47 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         target: TransportPublishTarget::Group {
             group_id: group_id.clone(),
             transport_group_id: group_id.as_slice().to_vec(),
-            endpoints: vec![endpoint.clone()],
+            endpoints,
         },
-        required_acks: 1,
     };
-    let mut older = OutboundFanout::stage(make_request(&group_id, 1), None, None, 100_000).unwrap();
+    let mut older = OutboundFanout::stage(
+        make_request(&group_id, 1, vec![endpoint.clone(), blocked.clone()]),
+        None,
+        None,
+        100_000,
+    )
+    .unwrap();
     older.mark_attempt_started_at(0, 100_000).unwrap();
+    older.mark_target_accepted(0).unwrap();
+    older.mark_attempt_started_at(1, 100_000).unwrap();
     older
         .record_target_failure(
-            0,
+            1,
             TransportEndpointFailure {
                 pre_send: false,
                 size_class: None,
                 required_pow_difficulty: None,
-                endpoint: endpoint.clone(),
+                endpoint: blocked,
                 reason: "acknowledgement unknown".into(),
                 kind: TransportEndpointFailureKind::PossiblyExposed,
                 rejection_category: None,
             },
         )
         .unwrap();
-    let newer = OutboundFanout::stage(make_request(&group_id, 2), None, None, 100_001).unwrap();
-    let other =
-        OutboundFanout::stage(make_request(&unrelated.group_id, 3), None, None, 100_002).unwrap();
+    let newer = OutboundFanout::stage(
+        make_request(&group_id, 2, vec![endpoint.clone()]),
+        None,
+        None,
+        100_001,
+    )
+    .unwrap();
+    let other = OutboundFanout::stage(
+        make_request(&unrelated.group_id, 3, vec![endpoint.clone()]),
+        None,
+        None,
+        100_002,
+    )
+    .unwrap();
     alice.put_outbound_fanout(&older).unwrap();
     alice.put_outbound_fanout(&newer).unwrap();
     alice.put_outbound_fanout(&other).unwrap();
