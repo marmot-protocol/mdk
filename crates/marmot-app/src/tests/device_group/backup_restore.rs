@@ -3,6 +3,7 @@
 
 use super::super::history_delivery::add_laptop;
 use super::*;
+use crate::history_bundle::ReInitLink;
 use crate::{BackupRestorePhase, BackupRestoreWords, HistoryImportProvenance};
 use cgka_traits::storage::GroupStorage as _;
 use std::collections::HashMap;
@@ -1043,4 +1044,148 @@ async fn upgrading_v1_to_v2_preserves_independent_catalogs_and_restores_both() {
     keys.sort();
     expected.sort();
     assert_eq!(keys, expected);
+}
+
+/// After an MLS `ReInit`, a backup carries the link from the replaced group
+/// to the one that replaced it, and a device that joined only the newer
+/// group restores both groups' history as one conversation. An archive
+/// written before the link restores as before: the replaced group's history
+/// stays out. A restore stopped after its first import keeps that import
+/// whole, link and rows together, and the next restore adds nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversation() {
+    use super::super::history_delivery::conversation;
+    use crate::tests::reinit_continuity::{record_and_stitch_reinit, record_reinit_origin};
+    let blossom = local_blossom();
+    let (mut devices, old, words) = lone_writer(&blossom).await;
+    let before = first_message(&devices.phone, &old);
+    let new = devices
+        .phone
+        .create_group("team, upgraded", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let after = send_text(&mut devices.phone, &new, "after the upgrade").await;
+    let (old_hex, new_hex) = (hex::encode(old.as_slice()), hex::encode(new.as_slice()));
+    write_backup(&mut devices.phone).await;
+    let (_, unlinked) = read_backup(
+        &blossom,
+        &pointer(&devices.relay, &words.public)[0],
+        &words.public,
+    );
+    assert_eq!((unlinked.v, unlinked.lineage), (1, None));
+
+    record_and_stitch_reinit(&mut devices.phone, &old, &new, 0x0021);
+    let old_epoch = storage(&devices.phone_app)
+        .list_reinit_continuity_edges()
+        .unwrap()[0]
+        .old_group_epoch;
+    add_laptop(&mut devices, &new).await;
+    record_reinit_origin(&devices.laptop, &new, &old, old_epoch);
+    let status = restore(&mut devices.laptop, &words).await;
+    assert_eq!(status.phase, BackupRestorePhase::Complete);
+    assert_eq!(status.imported_events, 1, "only the held group's history");
+    let reader = storage(&devices.laptop_app);
+    assert!(
+        reader
+            .timeline_message(&old_hex, &before)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        conversation(&devices.laptop_app, &new_hex),
+        vec![after.clone()]
+    );
+
+    age_backups(&devices.phone, &devices.relay, &words.public, 2 * DAY).await;
+    due_now(&devices.phone);
+    write_backup(&mut devices.phone).await;
+    // List only the new backup: the re-dated old one no longer matches its
+    // own index.
+    let (entry, linked) = pointer(&devices.relay, &words.public)
+        .into_iter()
+        .map(|entry| {
+            let index = read_backup(&blossom, &entry, &words.public).1;
+            (entry, index)
+        })
+        .find(|(_, index)| index.lineage.is_some())
+        .expect("the new backup links the groups");
+    publish_pointer(&devices.phone, &devices.relay, &words.public, vec![entry]).await;
+    assert_eq!(linked.v, 2);
+    assert_eq!(
+        linked.lineage(),
+        [ReInitLink {
+            predecessor: old_hex.clone(),
+            successor: new_hex.clone(),
+            old_epoch,
+            ciphersuite: 0x0021,
+        }]
+    );
+
+    devices
+        .laptop
+        .begin_backup_restore(BackupRestoreWords::new(words.phrase.clone()))
+        .unwrap();
+    while devices.laptop.backup_restore_status().imported_events == 0 {
+        let work = devices
+            .laptop
+            .prepare_backup_restore()
+            .unwrap()
+            .expect("the replaced group's blob is still to come");
+        devices.laptop.finish_backup_restore(work.run().await);
+    }
+    assert_eq!(
+        reader.reinit_lineage_chain_hex(&new_hex).unwrap(),
+        vec![old_hex.clone(), new_hex.clone()]
+    );
+    assert!(
+        reader
+            .timeline_message(&old_hex, &before)
+            .unwrap()
+            .is_some()
+    );
+    // The laptop's own backup, written before it opens again, carries the
+    // group it just linked and that link.
+    let laptop_words = confirm_words(&mut devices.laptop).await;
+    write_backup(&mut devices.laptop).await;
+    let (_, laptop_index) = read_backup(
+        &blossom,
+        &pointer(&devices.relay, &laptop_words.public)[0],
+        &laptop_words.public,
+    );
+    assert!(laptop_index.chats.iter().any(|chat| chat.chat == old_hex));
+    assert_eq!(laptop_index.lineage(), linked.lineage());
+
+    drop(devices.laptop);
+    devices.laptop_app.close_storage().unwrap();
+    let reopened = device_group_app_at(&devices._dirs[1], devices.relay.clone());
+    let plane = MarmotRelayPlane::new(None, devices.relay.clone());
+    devices.laptop = reopened
+        .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
+        .await
+        .unwrap();
+    devices.laptop_app = reopened;
+    let status = restore(&mut devices.laptop, &words).await;
+    assert_eq!(status.phase, BackupRestorePhase::Complete);
+    assert_eq!(status.imported_events, 0, "everything was already restored");
+    assert_eq!(
+        conversation(&devices.laptop_app, &new_hex),
+        vec![before.clone(), after]
+    );
+    assert!(matches!(
+        storage(&devices.laptop_app)
+            .app_event_import_provenance(&old_hex, &before)
+            .unwrap(),
+        Some(HistoryImportProvenance::Backup(_))
+    ));
+    assert!(
+        devices
+            .laptop_app
+            .groups("alice")
+            .unwrap()
+            .iter()
+            .all(|group| group.group_id_hex != old_hex),
+        "the replaced group is no chat of its own"
+    );
 }

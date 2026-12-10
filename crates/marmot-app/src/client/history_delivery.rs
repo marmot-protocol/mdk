@@ -16,6 +16,11 @@
 //! one whose device-group record was evicted, or that a crash interrupted,
 //! loses that history.
 //!
+//! A chat an MLS `ReInit` replaced (mdk#3976) has its predecessors' history
+//! sent with its own, each predecessor's in bundles that carry the `ReInit`s
+//! leading to the chat (`chat_history.rs`), all counted against the same
+//! bundle limits. Every delivery names the chat the receiver was added to.
+//!
 //! A history longer than [`MAX_INLINE_BUNDLES`], or with an event too large
 //! for one, goes through Blossom instead (D77): its newest
 //! [`MAX_BLOSSOM_BUNDLES`] bundles of up to 8 MiB, older ones left out, each
@@ -52,7 +57,9 @@ use transport_nostr_peeler::MarmotNostrSigner;
 use zeroize::Zeroizing;
 
 use super::AppClient;
-use super::chat_history::{ExportedBundle, export_history, newest_bundles_start};
+use super::chat_history::{
+    ExportedBundle, HistorySegment, export_history, history_segments, newest_segment_starts,
+};
 use super::device_group::Exchange;
 use crate::history_bundle::{ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, seal_history_bundle};
 use crate::history_delivery::{
@@ -148,19 +155,15 @@ impl HistoryUpload {
     }
 
     async fn upload(&self) -> Result<Vec<UploadedBundle>, AppError> {
-        let group_id_hex = self.owed.group_id_hex.clone();
-        let export = |after: Option<ChatPosition>| {
-            let (storage, chat, group_id_hex) = (
-                self.storage.clone(),
-                self.chat.clone(),
-                group_id_hex.clone(),
-            );
+        let export = |segment: Arc<HistorySegment>, after: Option<ChatPosition>| {
+            let storage = self.storage.clone();
             let allow_loopback_http = self.allow_loopback_http;
             tokio::task::spawn_blocking(move || {
                 export_history(
                     &storage,
-                    &chat,
-                    &group_id_hex,
+                    &segment.group,
+                    &segment.group_hex,
+                    &segment.lineage,
                     after.as_ref(),
                     HISTORY_BUNDLE_MAX_PLAINTEXT,
                     allow_loopback_http,
@@ -171,49 +174,54 @@ impl HistoryUpload {
                 .transpose()
             })
         };
-        let start = {
-            let (storage, chat, group_id_hex) = (
-                self.storage.clone(),
-                self.chat.clone(),
-                group_id_hex.clone(),
-            );
+        let plan = {
+            let (storage, group_id_hex) = (self.storage.clone(), hex::encode(self.chat.as_slice()));
             let allow_loopback_http = self.allow_loopback_http;
             tokio::task::spawn_blocking(move || {
-                newest_bundles_start(
+                let segments = history_segments(&storage.app_storage(), &group_id_hex)?;
+                let starts = newest_segment_starts(
                     &storage,
-                    &chat,
-                    &group_id_hex,
+                    &segments,
                     HISTORY_BUNDLE_MAX_PLAINTEXT,
                     MAX_BLOSSOM_BUNDLES,
                     allow_loopback_http,
+                )?;
+                let segments = segments.into_iter().map(Arc::new).collect::<Vec<_>>();
+                Ok::<_, AppError>(
+                    starts
+                        .into_iter()
+                        .map(|(at, start)| (segments[at].clone(), start))
+                        .collect::<Vec<_>>(),
                 )
             })
             .await
             .map_err(|_| AppError::BlockingTask("history export failed".into()))??
         };
-        let mut after = start;
         let mut uploaded = Vec::new();
-        while uploaded.len() < MAX_BLOSSOM_BUNDLES {
-            let Some((sealed, to)) = export(after)
-                .await
-                .map_err(|_| AppError::BlockingTask("history export failed".into()))??
-            else {
-                break;
-            };
-            let server = upload_history_blob(
-                &self.servers,
-                Bytes::from(sealed.ciphertext),
-                &hex::encode(sealed.ciphertext_sha256),
-                self.signer.as_ref(),
-                &self.transport,
-            )
-            .await?;
-            uploaded.push(UploadedBundle {
-                key: sealed.key,
-                ciphertext_sha256: sealed.ciphertext_sha256,
-                server,
-            });
-            after = Some(to);
+        for (segment, start) in plan {
+            let mut after = start;
+            while uploaded.len() < MAX_BLOSSOM_BUNDLES {
+                let Some((sealed, to)) = export(segment.clone(), after)
+                    .await
+                    .map_err(|_| AppError::BlockingTask("history export failed".into()))??
+                else {
+                    break;
+                };
+                let server = upload_history_blob(
+                    &self.servers,
+                    Bytes::from(sealed.ciphertext),
+                    &hex::encode(sealed.ciphertext_sha256),
+                    self.signer.as_ref(),
+                    &self.transport,
+                )
+                .await?;
+                uploaded.push(UploadedBundle {
+                    key: sealed.key,
+                    ciphertext_sha256: sealed.ciphertext_sha256,
+                    server,
+                });
+                after = Some(to);
+            }
         }
         Ok(uploaded)
     }
@@ -514,14 +522,26 @@ impl AppClient {
         chat: &GroupId,
         max_plaintext: usize,
     ) -> Result<InlineBuildOutcome, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?;
+        let allow_loopback_http = self.app.allow_loopback_blob_endpoints();
         let mut bundles = Vec::new();
-        let mut after = None;
-        while let Some(exported) = self.export_chat_history(chat, after.as_ref(), max_plaintext)? {
-            if bundles.len() == MAX_INLINE_BUNDLES || exported.left_out_oversized {
-                return Ok(InlineBuildOutcome::UseBlossom);
+        for segment in history_segments(&storage.app_storage(), &hex::encode(chat.as_slice()))? {
+            let mut after = None;
+            while let Some(exported) = export_history(
+                &storage,
+                &segment.group,
+                &segment.group_hex,
+                &segment.lineage,
+                after.as_ref(),
+                max_plaintext,
+                allow_loopback_http,
+            )? {
+                if bundles.len() == MAX_INLINE_BUNDLES || exported.left_out_oversized {
+                    return Ok(InlineBuildOutcome::UseBlossom);
+                }
+                after = Some(exported.bundle.to.clone());
+                bundles.push(exported.bundle);
             }
-            after = Some(exported.bundle.to.clone());
-            bundles.push(exported.bundle);
         }
         let mut events = Vec::with_capacity(bundles.len());
         for bundle in &bundles {

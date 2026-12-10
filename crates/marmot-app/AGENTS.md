@@ -510,6 +510,13 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   ciphertext; a failed upload, send or fetch waits and tries again, and a row that fails to prepare waits alone
   rather than block the rest. A chat with no Blossom endpoint forgets such a history. Only a refusal drops a
   received delivery: any other error fails the projection so it is read again.
+- Carry `ReInit` continuity through history and backups (mdk#3976): a predecessor's history travels as its own
+  version-2 bundles carrying the `ReInit` links to the delivered chat, and a backup index lists the links between its
+  chats only as version 2; both stay version 1, byte for byte, without links. An import checks the last link against
+  the held chat's MLS `reinit_origin`, imports rows into a held predecessor only through a link this device already
+  holds, and creates the others' hidden predecessors in the transaction that imports their rows
+  (`import_account_app_events`), never the protocol lineage table. Restore follows this device's links before the
+  index's. Never flatten a predecessor's rows into the successor's bundles: epochs restart across a `ReInit`.
 - Show imported history only as facts (mdk#2628 4.2d, D78, `src/client/history_imports.rs`). A row's source device
   comes from storage (`imported_from`), its name resolved at read time from the TEMP `device_labels` table: give
   storage the roster's names (`refresh_device_labels`) wherever `LinkedDevicesChanged` is drained, and before an

@@ -1071,6 +1071,17 @@ impl AppClient {
         }
     }
 
+    /// Tell every reader that caches a chat's `ReInit` chain that some
+    /// chain changed.
+    pub(crate) fn note_reinit_lineage_changed(&mut self) {
+        self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
+        self.app
+            .inner
+            .reinit_lineage_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.app.invalidate_chat_list_projection(&self.state.label);
+    }
+
     pub(crate) fn stitch_reinit_continuity_and_sync(
         &mut self,
     ) -> Result<Vec<AppProjectionUpdate>, AppError> {
@@ -1079,12 +1090,7 @@ impl AppClient {
         let stitched = storage.stitch_all_pending_reinit_continuity(stitched_at)?;
         let app_storage = storage.app_storage();
         if !stitched.is_empty() {
-            self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
-            self.app
-                .inner
-                .reinit_lineage_generation
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            self.app.invalidate_chat_list_projection(&self.state.label);
+            self.note_reinit_lineage_changed();
             let preds_in_batch: HashSet<&str> = stitched
                 .iter()
                 .map(|edge| edge.predecessor_group_id_hex.as_str())

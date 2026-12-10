@@ -75,6 +75,10 @@ pub(crate) fn group_in_clause(column: &str, count: usize) -> String {
 pub struct AppReInitContinuityEdge {
     pub predecessor_group_id_hex: String,
     pub successor_group_id_hex: String,
+    /// The predecessor's last epoch, as the `ReInit` recorded it.
+    pub old_group_epoch: u64,
+    /// The successor's ciphersuite.
+    pub new_ciphersuite: u16,
 }
 
 pub(crate) fn has_any_continuity_tx(conn: &Connection) -> StorageResult<bool> {
@@ -91,15 +95,31 @@ pub(crate) fn all_reinit_continuity_edges_tx(
 ) -> StorageResult<Vec<AppReInitContinuityEdge>> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT predecessor_group_id_hex, successor_group_id_hex
+            "SELECT predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite
              FROM app_group_reinit_continuity
              ORDER BY stitched_at ASC, predecessor_group_id_hex ASC",
         )
         .storage()?;
     stmt.query_map([], |row| {
+        let old_group_epoch = u64::try_from(row.get::<_, i64>(2)?).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Integer,
+                Box::new(err),
+            )
+        })?;
+        let new_ciphersuite = u16::try_from(row.get::<_, i64>(3)?).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Integer,
+                Box::new(err),
+            )
+        })?;
         Ok(AppReInitContinuityEdge {
             predecessor_group_id_hex: row.get(0)?,
             successor_group_id_hex: row.get(1)?,
+            old_group_epoch,
+            new_ciphersuite,
         })
     })
     .storage()?
@@ -519,5 +539,13 @@ mod tests {
         assert_eq!(edges[0].successor_group_id_hex, g2);
         assert_eq!(edges[1].predecessor_group_id_hex, g2);
         assert_eq!(edges[1].successor_group_id_hex, g3);
+        assert_eq!(
+            (edges[0].old_group_epoch, edges[0].new_ciphersuite),
+            (4, 33)
+        );
+        assert_eq!(
+            (edges[1].old_group_epoch, edges[1].new_ciphersuite),
+            (7, 34)
+        );
     }
 }

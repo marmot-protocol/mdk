@@ -19,12 +19,14 @@
 //! ```text
 //! head  = {"v":1|2,"id":"<32 hex>","key":"<base64>","index":"<base64>"}
 //! index = {"v":1,"written_at":t,"writer":"<slot hex>","small_state":L?,"chats":[C,...]}
+//!       | {"v":2,"written_at":t,"writer":"<slot hex>","small_state":L?,"chats":[C,...],"lineage":[R,...]}
 //! C     = {"chat":"<MLS group id hex>","blobs":[B,...]}
 //! B     = {"from":P,"to":P,"expires":t?,"sha256":"<64 hex>","size":n,"server":"<url>"}
 //! L     = {"sha256":"<64 hex>","size":n,"server":"<url>"}
 //! ```
 //!
-//! `P` is a chat position as bundles write it. Each `B` is one bundle blob:
+//! `P` is a chat position and `R` a `ReInit` link as bundles write them. Each
+//! `B` is one bundle blob:
 //! the stretch its bundle vouches for, when every event in it has expired
 //! (absent when one never does), and where it is. Blobs are numbered from 0
 //! in index order, each chat's in turn. Key derivation follows the recovery key
@@ -32,8 +34,13 @@
 //! for Recovery Key v2 (`head.v = 2`, `pointer.v = 2`), or HKDF-SHA256 with
 //! `v1` salts and `"marmot backup pointer v1"` AAD for legacy v1 keys
 //! (`head.v = 1`, `pointer.v = 1`). Small-state AAD (`"marmot backup small
-//! state v1"`), index AAD (`"marmot backup index v1"`), and `index.v = 1` are
-//! shared across both versions.
+//! state v1"`), index AAD (`"marmot backup index v1"`), and the index
+//! versions are shared across both versions.
+//!
+//! An index is `v: 2` when the writer held chats an MLS `ReInit` replaced
+//! (mdk#3976): `lineage` then lists those `ReInit`s, so a reader that holds
+//! only a newer group restores the older groups' history into the same
+//! conversation. Otherwise it is `v: 1`, as before.
 
 use std::fmt;
 
@@ -53,8 +60,9 @@ use zeroize::Zeroizing;
 
 use crate::AppError;
 use crate::history_bundle::{
-    ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, MAX_INTEGER, is_chat_hex,
-    is_hash_hex, is_lower_hex, open_history_bundle, present, seal_history_bundle_with_key,
+    ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, MAX_INTEGER, ReInitLink,
+    is_chat_hex, is_hash_hex, is_lower_hex, links_form_chains, open_history_bundle, present,
+    seal_history_bundle_with_key,
 };
 use crate::history_delivery::blossom_server_is_valid;
 use crate::small_state::{decode_small_state_items, encode_small_state_items};
@@ -67,6 +75,8 @@ pub(crate) const MAX_BACKUP_BLOB_BYTES: u64 = HISTORY_BUNDLE_MAX_PLAINTEXT as u6
 /// The longest head.
 pub(crate) const MAX_BACKUP_HEAD_BYTES: usize = HISTORY_BUNDLE_MAX_PLAINTEXT;
 const BACKUP_INDEX_VERSION: u64 = 1;
+/// An index that carries `lineage`.
+const BACKUP_INDEX_LINEAGE_VERSION: u64 = 2;
 const TAG_LEN: usize = 16;
 const ARCHIVE_SALT_V1: &[u8] = b"marmot backup v1";
 const ARCHIVE_SALT_V2: &[u8] = b"marmot backup v2";
@@ -271,6 +281,12 @@ pub(crate) struct BackupIndex {
     )]
     pub(crate) small_state: Option<BlobLocator>,
     pub(crate) chats: Vec<IndexChat>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub(crate) lineage: Option<Vec<ReInitLink>>,
 }
 
 /// One chat's bundle blobs, in chat order.
@@ -364,7 +380,25 @@ impl BackupIndex {
             writer: hex::encode(writer),
             small_state: None,
             chats: Vec::new(),
+            lineage: None,
         }
+    }
+
+    /// Records the `ReInit`s between the writer's chats, making this a
+    /// `v: 2` index when there are any.
+    pub(crate) fn set_lineage(&mut self, lineage: Vec<ReInitLink>) {
+        if lineage.is_empty() {
+            self.v = BACKUP_INDEX_VERSION;
+            self.lineage = None;
+        } else {
+            self.v = BACKUP_INDEX_LINEAGE_VERSION;
+            self.lineage = Some(lineage);
+        }
+    }
+
+    /// The `ReInit`s between the writer's chats.
+    pub(crate) fn lineage(&self) -> &[ReInitLink] {
+        self.lineage.as_deref().unwrap_or_default()
     }
 
     /// The number the next bundle blob takes.
@@ -407,14 +441,23 @@ impl BackupIndex {
 
     /// Decode an index, refusing it whole when anything in it breaks the
     /// format: a missing, extra or repeated member, a value out of range, a
-    /// chat named twice or with no blobs, or a stretch whose `from` is after
-    /// its `to`. Whitespace and member order are not checked, which only the
+    /// chat named twice or with no blobs, a stretch whose `from` is after its
+    /// `to`, or a `lineage` on a `v: 1` index, missing from a `v: 2` one, or
+    /// that does not form chains of `ReInit`s. Whitespace and member order are not checked, which only the
     /// writer's rule fixes.
     fn decode(bytes: &[u8]) -> Result<Self, AppError> {
         let index: Self =
             serde_json::from_slice(bytes).map_err(|_| backup_error("backup_format"))?;
         let mut chats = std::collections::BTreeSet::new();
-        let well_formed = index.v == BACKUP_INDEX_VERSION
+        let version_holds = match index.lineage.as_deref() {
+            None => index.v == BACKUP_INDEX_VERSION,
+            Some(links) => {
+                index.v == BACKUP_INDEX_LINEAGE_VERSION
+                    && !links.is_empty()
+                    && links_form_chains(links)
+            }
+        };
+        let well_formed = version_holds
             && index.written_at <= MAX_INTEGER
             && is_hash_hex(&index.writer)
             && index

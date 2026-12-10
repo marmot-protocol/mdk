@@ -87,9 +87,31 @@ fn synthetic_reinit_tombstone(
     }
 }
 
+/// Record on `client`'s copy of `new` the `ReInit` origin MLS reports when a
+/// device joins a group a `ReInit` created: the `0x8010` group context names
+/// the group it replaced and that group's last epoch.
+#[cfg(feature = "test-policy-overrides")]
+pub(in crate::tests) fn record_reinit_origin(
+    client: &AppClient,
+    new_group_id: &GroupId,
+    old_group_id: &GroupId,
+    old_group_epoch: u64,
+) {
+    let storage = client.app.account_storage(&client.state.label).unwrap();
+    let mut new_group = storage.get_group(new_group_id).unwrap();
+    new_group.reinit_origin = Some(GroupReInitLineage {
+        old_group_id: old_group_id.clone(),
+        old_group_epoch: EpochId(old_group_epoch),
+        welcome_digest: Some([0x44; 32]),
+        epoch1_external_ratchet_tree: None,
+        reinit_welcome_verified: false,
+    });
+    storage.put_group(&new_group).unwrap();
+}
+
 /// Record an authenticated `old -> new` non-device `ReInit` transition in SQLite
 /// storage and stitch `client`'s continuity state without bypassing validation.
-fn record_and_stitch_reinit(
+pub(in crate::tests) fn record_and_stitch_reinit(
     client: &mut AppClient,
     old_group_id: &GroupId,
     new_group_id: &GroupId,
