@@ -562,6 +562,124 @@ impl PacedNovelDeliveryStream {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_drain_services_commands_before_due_session_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let (chat, maintenance_group) = {
+        let fixture = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut client = fixture.client("alice").await.unwrap();
+        let chat = client
+            .create_group("send", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let maintenance_group = client
+            .create_group("maintenance", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        client
+            .schedule_manual_self_update(&maintenance_group)
+            .unwrap();
+        let session = client.runtime.session();
+        let mut owed = session
+            .maintenance_obligations_for_group(&maintenance_group)
+            .unwrap()
+            .pop()
+            .unwrap();
+        owed.phase = cgka_traits::MaintenancePhase::Retry;
+        session.put_maintenance_obligation(&owed).unwrap();
+        (chat, maintenance_group)
+    };
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let runtime = crate::MarmotAppRuntime::new(app);
+    let startup = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(startup.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), startup.wait())
+        .await
+        .unwrap();
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    // Fill the command prefix past the scheduled-work fairness threshold.
+    for index in 0..SCHEDULED_FAIRNESS_TURN_LIMIT + 2 {
+        let (respond, _response) = oneshot::channel();
+        commands
+            .send(AccountWorkerCommand::SetGroupArchived {
+                group_id: chat.clone(),
+                archived: index % 2 == 0,
+                respond,
+            })
+            .await
+            .unwrap();
+    }
+    let (respond, sent) = oneshot::channel();
+    commands
+        .send(AccountWorkerCommand::SendMessage {
+            enqueued_at: PerformanceTimer::start(),
+            queued: None,
+            group_id: chat.clone(),
+            payload: b"before background maintenance".to_vec(),
+            respond,
+        })
+        .await
+        .unwrap();
+    crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
+        .await
+        .unwrap();
+    startup.wait().await;
+    let sent = timeout(Duration::from_secs(5), sent)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
+        .unwrap()
+        .id
+        .clone();
+    let message = runtime
+        .timeline_message("alice", &hex::encode(&chat), &sent.message_ids[0])
+        .unwrap()
+        .unwrap();
+    let order = message.source_message_id_hex.as_deref() == Some(first.as_str());
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        let mut tick = interval(Duration::from_millis(10));
+        while runtime
+            .group_mls_state("alice", &maintenance_group)
+            .await
+            .unwrap()
+            .epoch
+            == 0
+        {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("the deferred self-update publishes after startup");
+    runtime.shutdown_and_close().await.unwrap();
+    assert!(
+        order,
+        "maintenance published ahead of a command during the initial drain"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_handoff_publishes_an_owed_send_before_later_commands() {
     let (_dir, _, relay, app, group, _, _) = setup_continuous_delivery_catch_up_fixture(0).await;
     let runtime = crate::MarmotAppRuntime::new(app.clone());

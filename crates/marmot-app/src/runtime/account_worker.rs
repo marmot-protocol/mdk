@@ -2275,7 +2275,7 @@ async fn run_app_runtime_account_worker(
         // Spaced, so a burst of deliveries reads it once, not once each.
         let due_read_ready =
             maintenance_due_read_at.is_none_or(|at| at.elapsed() >= MAINTENANCE_DUE_READ_SPACING);
-        if maintenance_due_dirty && due_read_ready {
+        if !startup_draining && maintenance_due_dirty && due_read_ready {
             maintenance_due_dirty = false;
             maintenance_due_read_at = Some(TokioInstant::now());
             let step = shared
@@ -2298,12 +2298,28 @@ async fn run_app_runtime_account_worker(
         }
         let now = TokioInstant::now();
         let now_wall = crate::unix_now_seconds();
-        let mut scheduled_at = schedule.next_at(now, now_wall);
-        if maintenance_due_dirty && let Some(read_at) = maintenance_due_read_at {
+        // Use the initial relay inventory before running background work.
+        // Explicit attachment requests still get a turn during the drain.
+        let (mut scheduled_at, job_due) = if startup_draining {
+            let job = schedule::Job::AttachmentPass;
+            (
+                schedule.next_for_job_at(job, now, now_wall),
+                schedule.due(job, now, now_wall),
+            )
+        } else {
+            (
+                schedule.next_at(now, now_wall),
+                schedule.has_due(now, now_wall),
+            )
+        };
+        if !startup_draining
+            && maintenance_due_dirty
+            && let Some(read_at) = maintenance_due_read_at
+        {
             let reread = read_at + MAINTENANCE_DUE_READ_SPACING;
             scheduled_at = Some(scheduled_at.map_or(reread, |at| at.min(reread)));
         }
-        let scheduled_due_now = !lifecycle.is_stopping() && schedule.has_due(now, now_wall);
+        let scheduled_due_now = !lifecycle.is_stopping() && job_due;
         if !scheduled_due_now {
             scheduled_starvation_turns = 0;
         }
@@ -3172,6 +3188,7 @@ async fn run_app_runtime_account_worker(
                         "startup_retained_send_wake",
                     );
                     client.start_startup_welcome_retry();
+                    schedule.wake(schedule::Job::AttachmentPass);
                 }
                 schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
                 scheduled_runtime_group_subscription_refresh.observe_pending(
@@ -3895,7 +3912,7 @@ async fn run_app_runtime_account_worker(
             () = sleep_until_scheduled(scheduled_at), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
                 run_scheduled = true;
             }
-            _ = maintenance_tick.tick() => {
+            _ = maintenance_tick.tick(), if !startup_draining => {
                 client.open_read_state_unit();
                 // Every job runs on its own wakes and deadlines, session
                 // maintenance included (mdk#3265). The tick only runs the
@@ -4003,11 +4020,21 @@ async fn run_app_runtime_account_worker(
                     .observer
                     .performance()
                     .observe(RuntimeOp::WorkerAttachmentPass);
-                let result =
-                    attachments::schedule(&client, &shared, &media_http, &mut attachment_admission);
+                let result = if startup_draining {
+                    attachments::run_transfer_pass(
+                        attachments::TransferPass::Startup(&mut client),
+                        &shared,
+                        &media_http,
+                        &mut attachment_admission,
+                    )
+                } else {
+                    attachments::schedule(&client, &shared, &media_http, &mut attachment_admission)
+                };
                 step.finish_app(&result);
                 if matches!(result, Ok(true)) {
                     schedule.wake(job);
+                } else if startup_draining {
+                    schedule.ran(job, true, now);
                 } else {
                     let (mut next, wall) =
                         attachments::next_pass_at(&client, &attachment_admission);
@@ -4024,7 +4051,13 @@ async fn run_app_runtime_account_worker(
                         TokioInstant::now(),
                     );
                 }
-                schedule.wake(schedule::Job::Housekeeping);
+                if !startup_draining {
+                    schedule.wake(schedule::Job::Housekeeping);
+                }
+            }
+            if startup_draining {
+                tokio::task::yield_now().await;
+                continue 'worker;
             }
             if schedule.due(schedule::Job::Recovery, now, now_wall) {
                 // Recovery applies inbound state, which can change what
@@ -6893,7 +6926,8 @@ fn waits_for_startup_drain(command: &AccountWorkerCommand) -> bool {
     match command {
         AccountWorkerCommand::NetworkStartupSettled { .. }
         | AccountWorkerCommand::PendingWelcomeDeliveries { .. }
-        | AccountWorkerCommand::RepairFullHistory { .. } => true,
+        | AccountWorkerCommand::RepairFullHistory { .. }
+        | AccountWorkerCommand::RunDueMaintenance { .. } => true,
         #[cfg(test)]
         AccountWorkerCommand::RecoveryRunnerPassForTest { .. } => true,
         _ => false,
