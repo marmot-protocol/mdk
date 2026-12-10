@@ -3,8 +3,8 @@ use crate::base::connection::{
 };
 use crate::{
     SQLITE_BIND_PARAMETER_CHUNK, SqliteAppStorage, SqliteResultExt,
-    base::connection::retry_on_busy, bool_i64, i64_to_u64, i64_to_usize, u64_to_i64, unix_now_ms,
-    unix_now_seconds, unix_now_seconds_i64, usize_to_i64,
+    base::connection::retry_on_busy, bool_i64, i64_to_u64, i64_to_usize, in_placeholders,
+    u64_to_i64, unix_now_ms, unix_now_seconds, unix_now_seconds_i64, usize_to_i64,
 };
 use cgka_traits::storage::{StorageError, StorageResult};
 use cgka_traits::types::MessageId;
@@ -151,11 +151,14 @@ pub struct StoredGroupStanding {
     pub pending_confirmation: bool,
 }
 
-/// The `account_groups` columns [`SqliteAppStorage::group_standing`] reads.
-/// A published group answer reads no other column of the saved row: the
-/// rest is the in-memory mirror's. `cross::group_writes` counts a change to
-/// any of them as a write to the group's state.
-pub(crate) const GROUP_STANDING_COLUMNS: [&str; 2] = ["self_membership", "pending_confirmation"];
+/// The `account_groups` columns whose changes move the saved group's
+/// published standing/lifecycle state (`self_membership` and
+/// `pending_confirmation` read by [`SqliteAppStorage::group_standing`], plus
+/// `reinitialized` read by [`SqliteAppStorage::account_group_state`]).
+/// `cross::group_writes` counts a change to any of them as a write to the
+/// group's state.
+pub(crate) const GROUP_STANDING_COLUMNS: [&str; 3] =
+    ["self_membership", "pending_confirmation", "reinitialized"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoredAccountState {
@@ -315,6 +318,7 @@ pub struct StoredAppMessageQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
 enum AppMessageRead {
     RawReplay,
     VisibleReplay,
@@ -758,7 +762,11 @@ impl SqliteAppStorage {
             .prepare_cached(
                 "SELECT group_id_hex, welcomer_account_id_hex
                  FROM account_groups
-                 WHERE pending_confirmation = 1 AND archived = 0
+                 WHERE pending_confirmation = 1 AND archived = 0 AND reinitialized = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM app_group_reinit_continuity c
+                       WHERE c.predecessor_group_id_hex = account_groups.group_id_hex
+                   )
                  ORDER BY group_id_hex",
             )
             .storage()?;
@@ -1127,6 +1135,10 @@ impl SqliteAppStorage {
                      WHERE NOT EXISTS (
                         SELECT 1 FROM message_drafts
                         WHERE message_drafts.group_id_hex = account_groups.group_id_hex
+                     )
+                       AND NOT EXISTS (
+                        SELECT 1 FROM app_group_reinit_continuity
+                        WHERE app_group_reinit_continuity.predecessor_group_id_hex = account_groups.group_id_hex
                      )",
                     &[],
                     "DELETE FROM account_groups WHERE group_id_hex IN",
@@ -1894,11 +1906,26 @@ impl SqliteAppStorage {
         let group_id_hex = canonical_group_id_hex_opt(group_id_hex);
         let conn = self.lock()?;
         match group_id_hex.as_deref() {
-            Some(group_id_hex) => conn.query_row_cached(
-                "SELECT COALESCE(MAX(insert_order), 0) FROM app_events WHERE group_id_hex = ?1",
-                params![group_id_hex],
-                |row| row.get(0),
-            ),
+            Some(group_id_hex) => {
+                let chain =
+                    crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group_id_hex)?;
+                if chain.len() <= 1 {
+                    conn.query_row_cached(
+                        "SELECT COALESCE(MAX(insert_order), 0) FROM app_events WHERE group_id_hex = ?1",
+                        params![group_id_hex],
+                        |row| row.get(0),
+                    )
+                } else {
+                    let placeholders = in_placeholders(chain.len());
+                    conn.prepare_cached(&format!(
+                        "SELECT COALESCE(MAX(insert_order), 0) FROM app_events WHERE group_id_hex IN ({placeholders})"
+                    ))
+                    .storage()?
+                    .query_row(params_from_iter(chain.iter().map(String::as_str)), |row| {
+                        row.get(0)
+                    })
+                }
+            }
             None => conn.query_row_cached(
                 "SELECT COALESCE(MAX(insert_order), 0) FROM app_events",
                 [],
@@ -1935,6 +1962,7 @@ impl SqliteAppStorage {
                 cgka_traits::app_event::MARMOT_APP_EVENT_KIND_AGENT_STREAM_START
             ));
         }
+        let conn = self.lock()?;
         let mut values: Vec<Value> = Vec::new();
         if let AppMessageRead::VisibleAfter(after) = read {
             conditions.push("insert_order > ?".into());
@@ -1943,16 +1971,28 @@ impl SqliteAppStorage {
                 "(retention_expires_at IS NULL OR retention_expires_at > unixepoch())".into(),
             );
         }
+        let mut resolved_head = None::<String>;
         if let Some(group_id_hex) = &query.group_id_hex {
-            conditions.push("group_id_hex = ?".to_owned());
-            values.push(Value::Text(
-                canonical_group_id_hex(group_id_hex).into_owned(),
-            ));
+            let canonical = canonical_group_id_hex(group_id_hex).into_owned();
+            let chain = if matches!(read, AppMessageRead::RawReplay) {
+                Vec::new()
+            } else {
+                crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, &canonical)?
+            };
+            if chain.len() > 1 {
+                resolved_head = chain.last().cloned();
+                let placeholders = in_placeholders(chain.len());
+                conditions.push(format!("group_id_hex IN ({placeholders})"));
+                for hop in chain {
+                    values.push(Value::Text(hop));
+                }
+            } else {
+                conditions.push("group_id_hex = ?".to_owned());
+                values.push(Value::Text(canonical));
+            }
         }
         if let Some(kinds) = query.kinds.as_deref().filter(|kinds| !kinds.is_empty()) {
-            let placeholders = std::iter::repeat_n("?", kinds.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = in_placeholders(kinds.len());
             conditions.push(format!("kind IN ({placeholders})"));
             for kind in kinds {
                 values.push(Value::Integer(u64_to_i64(*kind)?));
@@ -1975,7 +2015,6 @@ impl SqliteAppStorage {
             sql.push_str(" LIMIT ?");
             values.push(Value::Integer(usize_to_i64(limit)?));
         }
-        let conn = self.lock()?;
         let mut statement = conn.prepare_cached(&sql).storage()?;
         let rows = statement
             .query_map(params_from_iter(values.iter()), app_message_from_row)
@@ -1985,6 +2024,29 @@ impl SqliteAppStorage {
             // DESC reverses every component of the unique replay key. Reversing
             // the selected page avoids copying wide rows through a SQL sorter.
             records.reverse();
+        }
+        if !matches!(read, AppMessageRead::RawReplay) {
+            if let Some(head_hex) = resolved_head {
+                for record in &mut records {
+                    record.group_id_hex.clone_from(&head_hex);
+                }
+            } else if query.group_id_hex.is_none()
+                && crate::app::reinit_lineage::has_any_continuity_tx(&conn)?
+            {
+                let mut heads = HashMap::<String, String>::new();
+                for record in &mut records {
+                    if let Some(head) = heads.get(&record.group_id_hex) {
+                        record.group_id_hex.clone_from(head);
+                    } else {
+                        let head = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
+                            &conn,
+                            &record.group_id_hex,
+                        )?;
+                        heads.insert(record.group_id_hex.clone(), head.clone());
+                        record.group_id_hex = head;
+                    }
+                }
+            }
         }
         Ok(records)
     }
@@ -4591,11 +4653,29 @@ pub(crate) fn load_account_groups(
     let mut presentation_members = load_presentation_members(conn, group_id_hex)?;
     let mut groups = Vec::with_capacity(raw_groups.len());
     for raw in raw_groups {
-        let prior_nostr_routes = serde_json::from_str(&raw.prior_nostr_routes_json)
-            .map_err(|err| StorageError::Serialization(err.to_string()))?;
         let components = components_by_group
             .remove(&raw.group_id_hex)
             .unwrap_or_default();
+        // Hidden ReInit predecessor stubs inserted for imported history lack
+        // routing components and must not be returned by full account scans.
+        if group_id_hex.is_none()
+            && raw.reinitialized
+            && components.is_empty()
+            && conn
+                .query_row_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM app_group_reinit_continuity
+                        WHERE predecessor_group_id_hex = ?1
+                    )",
+                    params![&raw.group_id_hex],
+                    |row| row.get::<_, bool>(0),
+                )
+                .storage()?
+        {
+            continue;
+        }
+        let prior_nostr_routes = serde_json::from_str(&raw.prior_nostr_routes_json)
+            .map_err(|err| StorageError::Serialization(err.to_string()))?;
         let direct_member_ids_hex = members_by_group.remove(&raw.group_id_hex);
         let presentation_member_ids_hex = presentation_members.remove(&raw.group_id_hex);
         groups.push(StoredAccountGroup {

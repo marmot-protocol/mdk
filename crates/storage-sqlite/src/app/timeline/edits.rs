@@ -36,10 +36,11 @@ pub struct TimelineEditHistoryPage {
 /// Apply each row's edits. An agent item this group holds edits of, but not
 /// the first event of, first gets its row: see [`held_agent_item_row`]. One
 /// retention removed (`expired`) does not.
-pub(super) fn apply_group(
+pub(super) fn apply_group_in_chain(
     rows: &mut BTreeMap<String, TimelineRow>,
     events: &[RawAppEvent],
     expired: &HashSet<String>,
+    allowed_groups: Option<&HashSet<&str>>,
 ) {
     let stored = events
         .iter()
@@ -54,7 +55,7 @@ pub(super) fn apply_group(
             rows.insert(target.to_owned(), held);
         }
         if let Some(row) = rows.get_mut(target) {
-            let versions = resolve(row, edits.into_iter(), &deleted);
+            let versions = resolve_in_chain(row, edits.into_iter(), &deleted, allowed_groups);
             apply(row, &versions);
         }
     }
@@ -161,10 +162,11 @@ pub(super) struct AcceptedEdit {
     agent_item: Option<(u64, Vec<Vec<String>>)>,
 }
 
-pub(super) fn resolve<'a>(
+pub(super) fn resolve_in_chain<'a>(
     row: &TimelineRow,
     edits: impl Iterator<Item = &'a RawAppEvent>,
     deleted: &HashSet<String>,
+    allowed_groups: Option<&HashSet<&str>>,
 ) -> Vec<AcceptedEdit> {
     if !is_editable_message(row.kind, &row.tags) || row.invalidation_status.is_some() || row.deleted
     {
@@ -176,9 +178,13 @@ pub(super) fn resolve<'a>(
     let base_version = cgka_traits::AgentItem::from_tags(&row.tags).map_or(0, |item| item.version);
     let mut versions = edits
         .filter(|e| {
+            let group_matches = match allowed_groups {
+                Some(chain) => chain.contains(e.group_id_hex.as_str()),
+                None => e.group_id_hex == row.group_id_hex,
+            };
             !e.invalidated
                 && e.sender == row.sender
-                && e.group_id_hex == row.group_id_hex
+                && group_matches
                 && !deleted.contains(&e.message_id_hex)
                 && sole_target(e) == Some(row.message_id_hex.as_str())
         })
@@ -231,14 +237,21 @@ pub(super) fn accepted_versions_tx(
     {
         return Ok(Vec::new());
     }
-    let edits = app_events_targeting_message_tx(
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, &row.group_id_hex)?;
+    let edits = app_events_targeting_message_chain_tx(
         conn,
-        &row.group_id_hex,
+        &chain,
         MARMOT_APP_EVENT_KIND_EDIT,
         &row.message_id_hex,
     )?;
-    let deleted = deleted_reaction_ids_for_target_tx(conn, &row.group_id_hex, &edits)?;
-    Ok(resolve(row, edits.iter(), &deleted))
+    let deleted = deleted_reaction_ids_for_target_chain_tx(conn, &chain, &edits)?;
+    let chain_set: HashSet<&str> = chain.iter().map(String::as_str).collect();
+    Ok(resolve_in_chain(
+        row,
+        edits.iter(),
+        &deleted,
+        Some(&chain_set),
+    ))
 }
 
 pub(super) fn apply(row: &mut TimelineRow, versions: &[AcceptedEdit]) {
@@ -301,15 +314,24 @@ impl SqliteAppStorage {
             ));
         }
         self.connection.with_deferred_read_only(|conn| {
-            // Honor the same block/deletion boundary as visible timeline reads.
+            let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group)?;
+            // Honor the same block/deletion boundary as visible timeline reads across the chain.
+            let group_clause =
+                crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+            let mut params: Vec<rusqlite::types::Value> = chain
+                .iter()
+                .cloned()
+                .map(rusqlite::types::Value::Text)
+                .collect();
+            params.push(rusqlite::types::Value::Text(target.to_owned()));
             let visible: bool = conn
-                .query_row_cached(
+                .prepare_cached(&format!(
                     "SELECT EXISTS(SELECT 1 FROM visible_message_timeline
-                 WHERE group_id_hex=?1 AND message_id_hex=?2
-                 AND deleted=0 AND invalidation_status IS NULL)",
-                    params![group, target],
-                    |r| r.get(0),
-                )
+                     WHERE {group_clause} AND message_id_hex=?
+                     AND deleted=0 AND invalidation_status IS NULL)"
+                ))
+                .storage()?
+                .query_row(params_from_iter(params), |r| r.get(0))
                 .storage()?;
             let empty = || TimelineEditHistoryPage {
                 versions: vec![],
@@ -318,7 +340,7 @@ impl SqliteAppStorage {
             if !visible {
                 return Ok(empty());
             }
-            let Some(event) = raw_app_event_tx(conn, group, target)? else {
+            let Some(event) = raw_app_event_chain_tx(conn, &chain, target)? else {
                 return Ok(empty());
             };
             if event.invalidated {

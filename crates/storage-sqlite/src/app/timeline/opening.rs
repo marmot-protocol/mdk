@@ -7,6 +7,7 @@ use crate::SqliteAppStorage;
 pub struct ConversationAnchor {
     store_epoch: Vec<u8>,
     group_id_hex: String,
+    origin_group_id_hex: String,
     key: OwnedTimelineOrderKey,
 }
 impl ConversationAnchor {
@@ -135,16 +136,33 @@ impl SqliteAppStorage {
 fn opening_read_state_tx(
     conn: &Connection,
     group: &str,
+    chain: &[String],
 ) -> Result<ConversationOpenReadState, ConversationOpenError> {
+    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+    let params: Vec<rusqlite::types::Value> = if chain.is_empty() {
+        vec![rusqlite::types::Value::Text(group.to_owned())]
+    } else {
+        chain
+            .iter()
+            .cloned()
+            .map(rusqlite::types::Value::Text)
+            .collect()
+    };
+    let dirty_absent = conn
+        .prepare_cached(&format!(
+            "SELECT NOT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages WHERE {group_clause})"
+        ))
+        .storage()?
+        .query_row(params_from_iter(params), |row| row.get::<_, bool>(0))
+        .storage()?;
     let ready: bool = conn
         .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1)
-            AND NOT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1)",
             [group],
             |row| row.get(0),
         )
         .storage()?;
-    if !ready {
+    if !ready || !dirty_absent {
         return Err(ConversationOpenError::ReadStateNotReady);
     }
     // Readiness uses durable membership and structural marker agreement, never
@@ -211,8 +229,9 @@ pub(super) fn opening_tx(
     query: ConversationOpenQuery,
     before_anchor: Option<usize>,
 ) -> Result<ConversationOpenSnapshot, ConversationOpenError> {
-    let group = canonical_group_id_hex(group);
-    let group = group.as_ref();
+    let requested = canonical_group_id_hex(group);
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, requested.as_ref())?;
+    let group = chain.last().expect("non-empty lineage chain").as_str();
     let pending_confirmation: bool = conn
         .query_row_cached(
             "SELECT pending_confirmation FROM account_groups WHERE group_id_hex = ?1",
@@ -230,11 +249,12 @@ pub(super) fn opening_tx(
         )
         .storage()?;
     if let ConversationOpenTarget::Anchor(anchor) = &query.target
-        && (anchor.store_epoch != store_epoch || anchor.group_id_hex != group)
+        && (anchor.store_epoch != store_epoch
+            || (anchor.group_id_hex != group && !chain.iter().any(|h| h == &anchor.group_id_hex)))
     {
         return Err(ConversationOpenError::AnchorScopeMismatch);
     }
-    let read_state = opening_read_state_tx(conn, group)?;
+    let read_state = opening_read_state_tx(conn, group, &chain)?;
     let mut outcome = ConversationOpenAnchorOutcome::Latest { index: 0 };
     let key = match query.target {
         ConversationOpenTarget::Automatic
@@ -245,34 +265,50 @@ pub(super) fn opening_tx(
                 .first_unread_message_id_hex
                 .as_deref()
                 .expect("checked above");
-            Some(match timeline_order_cursor_tx(conn, group, id) {
-                Err(StorageError::TimelineCursorExpired) => {
-                    return Err(ConversationOpenError::ReadStateNotReady);
-                }
-                result => result?,
-            })
+            Some(
+                match timeline_order_cursor_tx(conn, group, Some(&chain), id) {
+                    Err(StorageError::TimelineCursorExpired) => {
+                        return Err(ConversationOpenError::ReadStateNotReady);
+                    }
+                    result => result?,
+                },
+            )
         }
         ConversationOpenTarget::Automatic | ConversationOpenTarget::Latest => None,
         ConversationOpenTarget::Message(id) => {
             outcome = ConversationOpenAnchorOutcome::Message { index: 0 };
-            Some(match timeline_order_cursor_tx(conn, group, &id) {
-                Err(StorageError::TimelineCursorExpired) => {
-                    return Err(ConversationOpenError::MessageNotFound);
-                }
-                result => result?,
-            })
+            Some(
+                match timeline_order_cursor_tx(conn, group, Some(&chain), &id) {
+                    Err(StorageError::TimelineCursorExpired) => {
+                        return Err(ConversationOpenError::MessageNotFound);
+                    }
+                    result => result?,
+                },
+            )
         }
         ConversationOpenTarget::Anchor(anchor) => {
-            match timeline_order_cursor_tx(conn, group, anchor.message_id_hex()) {
+            match timeline_order_cursor_tx(conn, group, Some(&chain), anchor.message_id_hex()) {
                 Ok(key) => {
                     outcome = ConversationOpenAnchorOutcome::Retained { index: 0 };
                     Some(key)
                 }
                 Err(StorageError::TimelineCursorExpired) => {
-                    if let Some(key) = neighbor_key(conn, group, &anchor.key, true)? {
+                    let anchor_key = match chain
+                        .iter()
+                        .position(|hop| hop == &anchor.origin_group_id_hex)
+                    {
+                        Some(hop_index) => {
+                            let mut key = anchor.key.clone();
+                            key.0 = crate::app::reinit_lineage::hop_class_offset(hop_index)
+                                .saturating_add(anchor.key.0);
+                            key
+                        }
+                        None => (0, 0, 0, 0, 0, String::new()),
+                    };
+                    if let Some(key) = neighbor_key(conn, group, &anchor_key, true)? {
                         outcome = ConversationOpenAnchorOutcome::RecoveredNext { index: 0 };
                         Some(key)
-                    } else if let Some(key) = neighbor_key(conn, group, &anchor.key, false)? {
+                    } else if let Some(key) = neighbor_key(conn, group, &anchor_key, false)? {
                         outcome = ConversationOpenAnchorOutcome::RecoveredPrevious { index: 0 };
                         Some(key)
                     } else {
@@ -287,11 +323,18 @@ pub(super) fn opening_tx(
         // Keep the requested viewport placement, or center the initial opening.
         // Fill missing context from the other side; hydrate reply previews once.
         let left_limit = 1 + before_anchor.unwrap_or((query.limit - 1) / 2);
-        let (mut left, mut more_before) =
-            slice(conn, group, Some(&key), CursorDirection::Before, left_limit)?;
+        let (mut left, mut more_before) = slice(
+            conn,
+            group,
+            &chain,
+            Some(&key),
+            CursorDirection::Before,
+            left_limit,
+        )?;
         let (right, more_after) = slice(
             conn,
             group,
+            &chain,
             Some(&key),
             CursorDirection::After,
             query.limit - left.len(),
@@ -300,6 +343,7 @@ pub(super) fn opening_tx(
             (left, more_before) = slice(
                 conn,
                 group,
+                &chain,
                 Some(&key),
                 CursorDirection::Before,
                 query.limit - right.len(),
@@ -309,7 +353,14 @@ pub(super) fn opening_tx(
         left.extend(right);
         (left, more_before, more_after, index)
     } else {
-        let (rows, more) = slice(conn, group, None, CursorDirection::None, query.limit)?;
+        let (rows, more) = slice(
+            conn,
+            group,
+            &chain,
+            None,
+            CursorDirection::None,
+            query.limit,
+        )?;
         let index = rows.len().saturating_sub(1);
         (rows, more, false, index)
     };
@@ -330,14 +381,24 @@ pub(super) fn opening_tx(
     let anchors = messages
         .iter()
         .map(|message| {
-            let (class, primary, phase, at, seq, id) = message.canonical_order_key();
+            let (base_class, primary, phase, at, seq, id) = canonical_timeline_order_key(
+                message.source_message_id_hex.as_deref(),
+                message.source_epoch,
+                message.invalidation_status.as_deref(),
+                message.kind,
+                message.timeline_at,
+                message.timeline_order_seq,
+                &message.message_id_hex,
+            );
             ConversationAnchor {
                 store_epoch: store_epoch.clone(),
                 group_id_hex: group.to_owned(),
-                key: (class, primary, phase, at, seq, id.to_owned()),
+                origin_group_id_hex: message.group_id_hex.clone(),
+                key: (base_class, primary, phase, at, seq, id.to_owned()),
             }
         })
         .collect();
+    super::stamp_lineage_head(&mut messages, &chain);
     Ok(ConversationOpenSnapshot {
         page: TimelinePage {
             messages,
@@ -354,6 +415,7 @@ pub(super) fn opening_tx(
 fn slice(
     conn: &Connection,
     group: &str,
+    chain: &[String],
     key: Option<&OwnedTimelineOrderKey>,
     direction: CursorDirection,
     limit: usize,
@@ -370,7 +432,7 @@ fn slice(
         inclusive: true,
         limit,
     };
-    let rows = select_timeline_rows_tx(conn, &query, &pagination, true, true)?;
+    let rows = select_timeline_rows_tx(conn, &query, &pagination, true, true, Some(chain))?;
     let more = rows.len() > limit;
     let mut rows = rows.into_iter().take(limit).collect::<Vec<_>>();
     if direction != CursorDirection::After {
@@ -386,17 +448,83 @@ fn neighbor_key(
     next: bool,
 ) -> StorageResult<Option<OwnedTimelineOrderKey>> {
     let op = if next { ">" } else { "<" };
-    let order = if next {
-        TIMELINE_GROUP_ORDER_BY_ASC
-    } else {
-        TIMELINE_GROUP_ORDER_BY_DESC
-    };
-    let sql = format!("SELECT timeline_order_class, timeline_order_primary, timeline_order_phase, timeline_order_at, timeline_order_seq, message_id_hex
-        FROM visible_message_timeline AS timeline WHERE group_id_hex = ? AND
-        (timeline_order_class, timeline_order_primary, timeline_order_phase, timeline_order_at, timeline_order_seq, message_id_hex) {op} (?, ?, ?, ?, ?, ?)
-        {order} LIMIT 1");
-    let mut values = vec![rusqlite::types::Value::Text(group.to_owned())];
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group)?;
+    if chain.len() == 1 {
+        let order = if next {
+            TIMELINE_GROUP_ORDER_BY_ASC
+        } else {
+            TIMELINE_GROUP_ORDER_BY_DESC
+        };
+        let sql = format!(
+            "SELECT timeline_order_class, timeline_order_primary, timeline_order_phase, timeline_order_at, timeline_order_seq, message_id_hex
+             FROM visible_message_timeline AS timeline WHERE group_id_hex = ? AND
+             (timeline_order_class, timeline_order_primary, timeline_order_phase, timeline_order_at, timeline_order_seq, message_id_hex) {op} (?, ?, ?, ?, ?, ?)
+             {order} LIMIT 1"
+        );
+        let mut values = vec![rusqlite::types::Value::Text(group.to_owned())];
+        values.extend(canonical_cursor_params(key)?);
+        let key = conn
+            .query_row_cached(&sql, params_from_iter(values), |row| {
+                Ok((
+                    row.get::<_, u8>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, u8>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .optional()
+            .storage()?;
+        return key
+            .map(|(class, primary, phase, at, seq, id)| {
+                Ok((
+                    class,
+                    i64_to_u64(primary)?,
+                    phase,
+                    i64_to_u64(at)?,
+                    i64_to_u64(seq)?,
+                    id,
+                ))
+            })
+            .transpose();
+    }
+
+    let dir = if next { "ASC" } else { "DESC" };
+    let mut values = Vec::new();
+    let select_class = crate::app::reinit_lineage::hop_order_class_expr(
+        &chain,
+        "timeline",
+        "timeline_order_class",
+        &mut values,
+    );
+    let placeholders = in_placeholders(chain.len());
+    for g in &chain {
+        values.push(rusqlite::types::Value::Text(g.clone()));
+    }
+    let where_class = crate::app::reinit_lineage::hop_order_class_expr(
+        &chain,
+        "timeline",
+        "timeline_order_class",
+        &mut values,
+    );
     values.extend(canonical_cursor_params(key)?);
+    let order_class = crate::app::reinit_lineage::hop_order_class_expr(
+        &chain,
+        "timeline",
+        "timeline_order_class",
+        &mut values,
+    );
+    let sql = format!(
+        "SELECT {select_class} AS effective_class, timeline.timeline_order_primary, timeline.timeline_order_phase,
+                timeline.timeline_order_at, timeline.timeline_order_seq, timeline.message_id_hex
+         FROM visible_message_timeline AS timeline
+         WHERE timeline.group_id_hex IN ({placeholders})
+           AND ({where_class}, timeline.timeline_order_primary, timeline.timeline_order_phase, timeline.timeline_order_at, timeline.timeline_order_seq, timeline.message_id_hex) {op} (?, ?, ?, ?, ?, ?)
+         ORDER BY ({order_class}) {dir}, timeline.timeline_order_primary {dir}, timeline.timeline_order_phase {dir},
+                  timeline.timeline_order_at {dir}, timeline.timeline_order_seq {dir}, timeline.message_id_hex {dir}
+         LIMIT 1"
+    );
     let key = conn
         .query_row_cached(&sql, params_from_iter(values), |row| {
             Ok((

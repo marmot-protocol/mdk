@@ -304,7 +304,7 @@ pub enum ChatListMessageDeliveryState {
 }
 
 impl ChatListMessageDeliveryState {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::NotApplicable => "not_applicable",
             Self::Pending => "pending",
@@ -1622,8 +1622,8 @@ pub(crate) fn chat_list_delivery_state_sql(column_prefix: &str) -> String {
     )
 }
 
-struct LatestChatListMessage {
-    preview: ChatListMessagePreview,
+pub(crate) struct LatestChatListMessage {
+    pub(crate) preview: ChatListMessagePreview,
     canonical_order_prefix: (u8, u64, u8, u64),
 }
 
@@ -2182,6 +2182,36 @@ pub(crate) fn reconcile_chat_list_row_after_prefix_detach_tx(
         }
     }
 
+    refresh_existing_chat_list_row_tx(tx, head_hex)
+}
+
+pub(crate) fn rebuild_existing_chat_list_row_for_group_tx(
+    tx: &Connection,
+    local_account_id_hex: &str,
+    group_id_hex: &str,
+    mention_classifier: &MentionClassifier<'_>,
+) -> StorageResult<()> {
+    let group_id_hex = canonical_group_id_hex(group_id_hex);
+    let group_id_hex = group_id_hex.as_ref();
+    let has_chat_list_row: bool = tx
+        .query_row_cached(
+            "SELECT EXISTS(SELECT 1 FROM chat_list_rows WHERE group_id_hex = ?1)",
+            params![group_id_hex],
+            |row| row.get(0),
+        )
+        .storage()?;
+    if has_chat_list_row && let Some(group) = account_group_tx(tx, group_id_hex)? {
+        rebuild_chat_list_row_for_group_tx(tx, local_account_id_hex, group, mention_classifier)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_existing_chat_list_row_tx(
+    tx: &Connection,
+    head_hex: &str,
+) -> StorageResult<()> {
+    let head_hex = canonical_group_id_hex(head_hex);
+    let head_hex = head_hex.as_ref();
     let has_chat_list_row: bool = tx
         .query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM chat_list_rows WHERE group_id_hex = ?1)",
@@ -2223,7 +2253,10 @@ pub(crate) fn reconcile_chat_list_row_after_prefix_detach_tx(
     Ok(())
 }
 
-fn chain_retained_activity_sort_at_tx(tx: &Connection, chain: &[String]) -> StorageResult<i64> {
+pub(crate) fn chain_retained_activity_sort_at_tx(
+    tx: &Connection,
+    chain: &[String],
+) -> StorageResult<i64> {
     if chain.is_empty() {
         return Ok(0);
     }
@@ -2253,7 +2286,7 @@ fn chain_retained_activity_sort_at_tx(tx: &Connection, chain: &[String]) -> Stor
     .storage()
 }
 
-fn chain_accepted_activity_insert_order_high_water_tx(
+pub(crate) fn chain_accepted_activity_insert_order_high_water_tx(
     tx: &Connection,
     chain: &[String],
 ) -> StorageResult<i64> {
@@ -3295,7 +3328,7 @@ fn latest_chat_list_activity_tx(
     .storage()
 }
 
-fn latest_chat_list_activity_in_chain_tx(
+pub(crate) fn latest_chat_list_activity_in_chain_tx(
     tx: &Connection,
     chain: &[String],
 ) -> StorageResult<Option<LatestChatListMessage>> {
@@ -3308,14 +3341,13 @@ fn latest_chat_list_activity_in_chain_tx(
     let high_water = chain_accepted_activity_insert_order_high_water_tx(tx, chain)?;
     let activity_filter = chat_list_activity_filter_sql("preview.");
     let placeholders = in_placeholders(chain.len());
-    let mut hop_case = String::from("(CASE preview.group_id_hex");
     let mut params = Vec::<rusqlite::types::Value>::with_capacity(chain.len() * 3 + 2);
-    for (hop_idx, hop_g) in chain.iter().enumerate() {
-        let offset = i64::from(hop_class_offset(hop_idx));
-        hop_case.push_str(&format!(" WHEN ? THEN {offset}"));
-        params.push(rusqlite::types::Value::Text(hop_g.clone()));
-    }
-    hop_case.push_str(" ELSE 0 END + preview.timeline_order_class)");
+    let hop_case = crate::app::reinit_lineage::hop_order_class_expr(
+        chain,
+        "preview",
+        "timeline_order_class",
+        &mut params,
+    );
     for hop_g in chain {
         params.push(rusqlite::types::Value::Text(hop_g.clone()));
     }
@@ -3332,13 +3364,12 @@ fn latest_chat_list_activity_in_chain_tx(
              AND COALESCE(source.insert_order, 0) >= ? THEN 2
             ELSE 1
          END";
-    let mut order_hop_case = String::from("(CASE preview.group_id_hex");
-    for (hop_idx, hop_g) in chain.iter().enumerate() {
-        let offset = i64::from(hop_class_offset(hop_idx));
-        order_hop_case.push_str(&format!(" WHEN ? THEN {offset}"));
-        params.push(rusqlite::types::Value::Text(hop_g.clone()));
-    }
-    order_hop_case.push_str(" ELSE 0 END + preview.timeline_order_class)");
+    let order_hop_case = crate::app::reinit_lineage::hop_order_class_expr(
+        chain,
+        "preview",
+        "timeline_order_class",
+        &mut params,
+    );
     let sql = format!(
         "SELECT preview.message_id_hex, preview.sender, preview.plaintext,
                 preview.kind, preview.tags_json, preview.timeline_at, preview.deleted,

@@ -6692,3 +6692,155 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
         vec![g_active.as_str(), g_active.as_str()]
     );
 }
+
+#[test]
+fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_per_group() {
+    use cgka_traits::GroupStorage;
+    use cgka_traits::group::GroupReInitLineageEdge;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = crate::base::test_support::gid(0x41);
+    let g2 = crate::base::test_support::gid(0x42);
+    let g1_hex = hex::encode(g1.as_slice());
+    let g2_hex = hex::encode(g2.as_slice());
+
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".into(),
+            groups: vec![group(&g1_hex, ""), group(&g2_hex, "")],
+            ..Default::default()
+        },
+        16_384,
+        MAX_FUTURE_SKEW_SECS,
+    )
+    .unwrap();
+
+    let mut ev1 = app_event(&"11".repeat(32), &g1_hex, 100);
+    ev1.plaintext = "from g1".into();
+    let mut ev2 = app_event(&"22".repeat(32), &g2_hex, 200);
+    ev2.plaintext = "from g2".into();
+    app.record_app_event_with_retention(&ev1, None).unwrap();
+    app.record_app_event_with_retention(&ev2, None).unwrap();
+
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g1.clone(),
+            successor_group_id: g2.clone(),
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::Timestamp(150),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(200).unwrap();
+
+    let visible_head = app
+        .visible_app_messages(StoredAppMessageQuery {
+            group_id_hex: Some(g2_hex.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let visible_legacy = app
+        .visible_app_messages(StoredAppMessageQuery {
+            group_id_hex: Some(g1_hex.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(visible_head.len(), 2);
+    assert!(visible_head.iter().all(|r| r.group_id_hex == g2_hex));
+    assert_eq!(visible_legacy.len(), 2);
+    assert!(visible_legacy.iter().all(|r| r.group_id_hex == g2_hex));
+    let visible_account = app
+        .visible_app_messages(StoredAppMessageQuery::default())
+        .unwrap();
+    assert_eq!(visible_account.len(), 2);
+    assert!(visible_account.iter().all(|r| r.group_id_hex == g2_hex));
+
+    let after_g1 = app
+        .visible_app_messages_after_insert_order(
+            StoredAppMessageQuery {
+                group_id_hex: Some(g2_hex.clone()),
+                ..Default::default()
+            },
+            app.latest_app_message_insert_order(Some(&g1_hex)).unwrap() - 1,
+        )
+        .unwrap();
+    assert_eq!(after_g1.len(), 1);
+    assert_eq!(after_g1[0].group_id_hex, g2_hex);
+
+    // RawReplay stays strictly per-group without lineage expansion or relabeling.
+    let raw_g1 = app
+        .app_messages(StoredAppMessageQuery {
+            group_id_hex: Some(g1_hex.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let raw_g2 = app
+        .app_messages(StoredAppMessageQuery {
+            group_id_hex: Some(g2_hex),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(raw_g1.len(), 1);
+    assert_eq!(raw_g1[0].group_id_hex, g1_hex);
+    assert_eq!(raw_g1[0].plaintext, "from g1");
+    assert_eq!(raw_g2.len(), 1);
+    assert_eq!(raw_g2[0].plaintext, "from g2");
+}
+
+#[test]
+fn reinit_hidden_continuity_import_stub_excluded_from_account_list_and_preserved_on_save() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = crate::base::test_support::gid(0x51);
+    let g2 = crate::base::test_support::gid(0x52);
+    let g1_hex = hex::encode(g1.as_slice());
+    let g2_hex = hex::encode(g2.as_slice());
+
+    let mut stub = group(&g1_hex, "");
+    stub.reinitialized = true;
+    stub.components = Vec::new();
+    let live = group(&g2_hex, "");
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".into(),
+            groups: vec![stub, live.clone()],
+            ..Default::default()
+        },
+        16_384,
+        MAX_FUTURE_SKEW_SECS,
+    )
+    .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g1,
+            successor_group_id: g2,
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::Timestamp(150),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(200).unwrap();
+
+    // Keyed lookup sees G1 while full-account projection hides superseded stub.
+    assert!(app.account_groups(Some(&g1_hex)).unwrap().len() == 1);
+    let listed = app.account_groups(None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].group_id_hex, g2_hex);
+
+    // Saving only the filtered visible groups must not delete the hidden G1 continuity stub.
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".into(),
+            groups: vec![live],
+            ..Default::default()
+        },
+        16_384,
+        MAX_FUTURE_SKEW_SECS,
+    )
+    .unwrap();
+    assert_eq!(app.account_groups(Some(&g1_hex)).unwrap().len(), 1);
+}
