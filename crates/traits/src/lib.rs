@@ -108,7 +108,8 @@ pub use maintenance::{
     KEY_PACKAGE_REPLACEMENT_GRACE_SECS, KeyPackageLifecycleState, MaintenanceObligation,
     MaintenancePhase, MaintenanceRunSummary, MaintenanceTrigger, MonotonicClock, OsEntropy,
     PendingKeyPackageReplacement, PeriodicMaintenancePolicy, PostJoinHistoryFetch,
-    PostJoinHistoryFetchCompletion, PostJoinHistoryFetchOutcome, RetainedKeyPackagePrivateMaterial,
+    PostJoinHistoryFetchCompletion, PostJoinHistoryFetchOutcome, ReInitAutoUpgrade,
+    ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep, RetainedKeyPackagePrivateMaterial,
     SendMaintenanceDisposition, SignedPublicationArtifact, SystemWallClock,
     TransportFanoutAttemptState, TransportFanoutSchedule, TransportFanoutTarget, WallClock,
 };

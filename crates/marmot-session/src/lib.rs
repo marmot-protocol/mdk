@@ -45,9 +45,9 @@ pub use runtime::{
     MaintenanceDue, MaintenanceTiming, OversizedArtifact, OversizedEvent, PendingCommit,
     PendingCommitState, PendingResolution, PreparedOutboundFanoutTail, PreparedSessionCommit,
     PreparedSessionSend, PreparedWelcomePublishTask, PublishFailure, PublishedApplicationMessage,
-    UndeliveredCommit, UnresolvedApplicationMessage, UnresolvedPublish, UnresolvedPublishReason,
-    WallClockWindow, WelcomeDeliveryFailure, WelcomeDeliveryOutcome, WelcomeRouteLookup,
-    WelcomeRouteLookupPlan,
+    ReInitAutoUpgradeTiers, UndeliveredCommit, UnresolvedApplicationMessage, UnresolvedPublish,
+    UnresolvedPublishReason, WallClockWindow, WelcomeDeliveryFailure, WelcomeDeliveryOutcome,
+    WelcomeRouteLookup, WelcomeRouteLookupPlan,
 };
 pub use session::{
     CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,

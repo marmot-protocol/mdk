@@ -66,6 +66,7 @@ where
         // An unfinished search for unrecorded Welcome expiries is owed too,
         // retried on each pass until it reads (`welcome_delivery`).
         if !self.pending_leaf_reconciliations.is_empty()
+            || (!self.maintenance_paused && self.reinit_work_owed())
             || self.welcome_expiries_unfinished()
             || !self.sealing_commits.is_empty()
             || self.seal_rollback_batch.is_some()
@@ -130,6 +131,9 @@ where
                         None => due.owed(),
                     }
                 }
+                due.at_opt(self.reinit_auto_upgrade_due_at(
+                    state.and_then(|state| state.reinit_auto_upgrade.as_ref()),
+                ));
                 let Some(state) = state.filter(|state| state.periodic_enrolled) else {
                     continue;
                 };

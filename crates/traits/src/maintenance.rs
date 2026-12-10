@@ -174,6 +174,49 @@ pub struct GroupMaintenanceState {
     /// bounded convergence pass before `Recovering -> Reinitialized` settles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reinit_candidates: Vec<ReInitCandidate>,
+    /// This admin device's automatic ciphersuite upgrade of the group
+    /// (mdk#3976 PR 2.3c), written before each send it makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinit_auto_upgrade: Option<ReInitAutoUpgrade>,
+}
+
+/// An admin device's automatic `ReInit` ciphersuite upgrade of one group: what
+/// it does next, and when. Maintenance rewrites it whenever the group's
+/// readiness changes and drops it once the group can no longer upgrade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReInitAutoUpgrade {
+    /// The ciphersuite the group upgrades to.
+    pub target_ciphersuite: u16,
+    /// What this device does at `due_at`.
+    pub step: ReInitAutoUpgradeStep,
+    /// When `step` is due, by this device's wall clock.
+    pub due_at: Timestamp,
+    /// The `kind 462` KeyPackage request this device last made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ReInitAutoUpgradeRequest>,
+}
+
+/// The next step of a [`ReInitAutoUpgrade`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReInitAutoUpgradeStep {
+    /// Ask every member for a `kind 463` offer with a `kind 462` request.
+    RequestOffers,
+    /// Every member has a valid offer: commit the `ReInit`.
+    Commit,
+}
+
+/// A `kind 462` request recorded before it is sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReInitAutoUpgradeRequest {
+    pub request_id: String,
+    /// The epoch the request was made in. Members who joined later never
+    /// read it.
+    pub epoch: EpochId,
+    /// When the send returned. `None` means the request was recorded but
+    /// may not have gone out, so it is sent again under the same id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Timestamp>,
 }
 
 /// Durable `Reinitializing` intent staged by `primary_creator` when preparing a

@@ -839,6 +839,7 @@ fn load_or_default_maintenance(
         post_join_history: None,
         reinit_request: None,
         reinit_candidates: Vec::new(),
+        reinit_auto_upgrade: None,
     })
 }
 
@@ -851,6 +852,7 @@ fn maintenance_state_is_empty(state: &GroupMaintenanceState) -> bool {
         && state.post_join_history.is_none()
         && state.reinit_request.is_none()
         && state.reinit_candidates.is_empty()
+        && state.reinit_auto_upgrade.is_none()
 }
 
 fn save_or_prune_maintenance(
@@ -1566,6 +1568,36 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self
             .stored_group_record(group_id)?
             .and_then(|group| group.reinitialized.map(ReInitTombstone::without_secrets)))
+    }
+
+    /// Settled `Reinitialized` predecessors whose Phase 2 this device still
+    /// owes as `primary_creator`: its `ReInit` Commit won, and `G_new` is not
+    /// created yet. Empty until hydration has loaded the account's groups.
+    pub fn reinit_phase2_owed_group_ids(&self) -> Result<Vec<GroupId>, EngineError> {
+        let Some(reinitialized) = self.reinitialized_group_ids.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut owed = Vec::new();
+        for group_id in reinitialized {
+            if self.quarantined_reason(group_id).is_some() {
+                continue;
+            }
+            let Some(tombstone) = self
+                .stored_group_record(group_id)?
+                .and_then(|group| group.reinitialized)
+            else {
+                continue;
+            };
+            if tombstone.local_was_committer_leaf
+                && tombstone.primary_creator == *self.identity.self_id()
+                && !tombstone.resumption_psk_erased
+                && !tombstone.dismissed
+            {
+                owed.push(group_id.clone());
+            }
+        }
+        owed.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+        Ok(owed)
     }
 
     pub(crate) fn has_reinit_tombstone(&self, group_id: &GroupId) -> Result<bool, EngineError> {
