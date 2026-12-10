@@ -31,6 +31,12 @@ use cgka_traits::RATCHET_TREE_MAX_LOCATOR_VALUE_LEN;
 use cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN;
 
 const BLOSSOM_UPLOAD_AUTH_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long Blossom authorization waits for the account's signer before it
+/// gives up: a backstop for a signer that never answers, which would otherwise
+/// hold the transfer, its media permit and its staging open forever
+/// (mdk#4141). It outlasts the approval windows signers give the user
+/// (Amber's 120 s, a NIP-46 request's 90 s), so a slow approval still counts.
+pub(crate) const BLOSSOM_AUTH_SIGN_WAIT: Duration = Duration::from_secs(180);
 /// How long one Blossom delete may take.
 const BLOSSOM_DELETE_TIMEOUT: Duration = Duration::from_secs(60);
 const BLOSSOM_UPLOAD_CONTENT_TYPE: &str = "application/octet-stream";
@@ -2823,10 +2829,22 @@ async fn blossom_authorization_header(
         .custom_created_at(NostrTimestamp::from(now))
         .finalize_unsigned(public_key);
     unsigned.ensure_id();
-    let event = signer
-        .sign_event(unsigned)
+    // A host-registered signer answers the public key from its pinned key, so
+    // only the signature can wait on the host or the user. A signer that gave
+    // up on its own (a NIP-46 timeout) or a host adapter that refused the call
+    // counts as unanswered too, so the upload does not ask it again for the
+    // next server.
+    let unanswered = || AppError::ExternalSignerUnanswered(public_key.to_hex());
+    let event = tokio::time::timeout(BLOSSOM_AUTH_SIGN_WAIT, signer.sign_event(unsigned))
         .await
-        .map_err(|err| crate::external_signer_error(err, "Blossom auth"))?;
+        .map_err(|_| unanswered())?
+        .map_err(|err| {
+            if err.to_string().contains(crate::EXTERNAL_SIGNER_UNANSWERED) {
+                unanswered()
+            } else {
+                crate::external_signer_error(err, "Blossom auth")
+            }
+        })?;
     Ok(format!(
         "Nostr {}",
         BASE64_URL_SAFE_NO_PAD.encode(event.as_json())

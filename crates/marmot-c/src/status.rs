@@ -254,6 +254,13 @@ pub enum MarmotStatus {
     /// endpoints failed before publishing, and an inline Welcome did not fit
     /// relay limits. Nothing was sent or claimed; retry once endpoints recover.
     RatchetTreeBlobUploadFailed = 136,
+    /// The account's registered signer did not answer a Blossom upload or
+    /// delete authorization in time: its NIP-46 request timed out, or the
+    /// signer took longer than MDK's three-minute Blossom signing limit. Other
+    /// signing paths report a signer that does not answer as before. The signer
+    /// is still registered: check it and retry later instead of registering it
+    /// again.
+    ExternalSignerUnanswered = 137,
 }
 
 thread_local! {
@@ -363,6 +370,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::AccountUnlinked { .. } => MarmotStatus::AccountUnlinked,
         MarmotKitError::Runtime { .. } => MarmotStatus::Runtime,
         MarmotKitError::ExternalSignerUnavailable { .. } => MarmotStatus::ExternalSignerUnavailable,
+        MarmotKitError::ExternalSignerUnanswered { .. } => MarmotStatus::ExternalSignerUnanswered,
         MarmotKitError::ExternalSignerMismatch => MarmotStatus::ExternalSignerMismatch,
         MarmotKitError::Nip46 { reason } => crate::nip46::status_from_nip46_error(reason),
         MarmotKitError::ExternalSignerRejected => MarmotStatus::ExternalSignerRejected,
@@ -696,6 +704,9 @@ mod tests {
             MarmotKitError::ExternalSignerUnavailable {
                 account: "a".into(),
             },
+            MarmotKitError::ExternalSignerUnanswered {
+                account: "a".into(),
+            },
             MarmotKitError::ExternalSignerMismatch,
             MarmotKitError::ExternalSignerRejected,
             MarmotKitError::GroupSendQueueFull {
@@ -868,6 +879,12 @@ mod tests {
         assert_eq!(
             take_last_error().as_deref(),
             Some("ratchet tree blob upload failed")
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::ExternalSignerUnanswered {
+                account: "aa".repeat(32),
+            }) as i32,
+            137
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

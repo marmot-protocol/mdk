@@ -70,10 +70,11 @@ pub(crate) fn group_in_clause(column: &str, count: usize) -> String {
 }
 
 /// One persisted app-side `G_old -> G_new` continuity edge (`app_group_reinit_continuity`).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AppReInitContinuityEdge {
-    pub(crate) predecessor_group_id_hex: String,
-    pub(crate) successor_group_id_hex: String,
+pub struct AppReInitContinuityEdge {
+    pub predecessor_group_id_hex: String,
+    pub successor_group_id_hex: String,
 }
 
 pub(crate) fn has_any_continuity_tx(conn: &Connection) -> StorageResult<bool> {
@@ -166,6 +167,61 @@ pub(crate) fn read_marker_origin_hop_tx(
         .into_iter()
         .filter_map(|origin| chain.iter().position(|hop| hop == &origin))
         .max())
+}
+
+/// The hop of `group_id_hex`'s `ReInit` lineage chain that holds
+/// `message_id_hex`, or the canonical `group_id_hex` when no hop does.
+///
+/// Attachment rows stay keyed by the hop a message was sent in, while hosts
+/// name the stitched chat by its head (or a predecessor), so every
+/// message-addressed attachment lookup resolves through this first.
+pub(crate) fn message_hop_or_group_hex_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+    message_id_hex: &str,
+) -> StorageResult<String> {
+    let canonical = canonical_group_id_hex(group_id_hex).into_owned();
+    if !has_any_continuity_tx(conn)? {
+        return Ok(canonical);
+    }
+    let chain = reinit_lineage_chain_hex_tx(conn, &canonical)?;
+    if chain.len() <= 1 {
+        return Ok(canonical);
+    }
+    Ok(read_marker_origin_hop_tx(conn, &chain, message_id_hex)?
+        .and_then(|hop| chain.get(hop).cloned())
+        .unwrap_or(canonical))
+}
+
+/// A SQL subquery selecting every hop of the `ReInit` lineage chain that
+/// contains the canonical group id bound to `param` (itself included), for
+/// `column IN {subquery}` filters that must cover a stitched chat.
+pub(crate) fn lineage_hops_of_param_sql(param: &str) -> String {
+    format!(
+        "(WITH RECURSIVE
+            lineage_up(g) AS (SELECT {param} UNION SELECT c.predecessor_group_id_hex
+                FROM app_group_reinit_continuity c JOIN lineage_up ON c.successor_group_id_hex=lineage_up.g),
+            lineage_down(g) AS (SELECT {param} UNION SELECT c.successor_group_id_hex
+                FROM app_group_reinit_continuity c JOIN lineage_down ON c.predecessor_group_id_hex=lineage_down.g)
+          SELECT g FROM lineage_up UNION SELECT g FROM lineage_down)"
+    )
+}
+
+/// Common table expressions (for a `WITH RECURSIVE` prefix) defining
+/// `reinit_heads(hop, head)`: each stitched predecessor and the head of its
+/// chain. Pair with [`lineage_head_sql`].
+pub(crate) const REINIT_HEADS_CTES: &str = "reinit_walk(hop, cur) AS (
+        SELECT predecessor_group_id_hex, successor_group_id_hex FROM app_group_reinit_continuity
+        UNION SELECT w.hop, c.successor_group_id_hex
+        FROM reinit_walk w JOIN app_group_reinit_continuity c ON c.predecessor_group_id_hex=w.cur),
+    reinit_heads(hop, head) AS (
+        SELECT hop, cur FROM reinit_walk WHERE NOT EXISTS(
+            SELECT 1 FROM app_group_reinit_continuity n WHERE n.predecessor_group_id_hex=reinit_walk.cur))";
+
+/// The head of `column`'s lineage chain (`column` itself when unstitched),
+/// within a query that declares [`REINIT_HEADS_CTES`].
+pub(crate) fn lineage_head_sql(column: &str) -> String {
+    format!("coalesce((SELECT head FROM reinit_heads WHERE hop={column}), {column})")
 }
 
 pub(crate) fn continuity_successor_hex_tx(
@@ -316,6 +372,52 @@ pub(crate) fn is_superseded_reinit_predecessor_tx(
     .storage()
 }
 
+impl crate::SqliteAppStorage {
+    /// Resolve any historical or canonical group id to its active head conversation
+    /// id along `app_group_reinit_continuity`. Returns the canonicalized input when unlinked.
+    pub fn resolve_reinit_lineage_head_hex(&self, group_id_hex: &str) -> StorageResult<String> {
+        self.connection
+            .with_deferred_read_only(|conn| resolve_reinit_head_hex_tx(conn, group_id_hex))
+    }
+
+    /// Resolve using the RW connection so write paths and worker state never
+    /// block behind a concurrent WAL read-only UI snapshot.
+    pub fn resolve_reinit_lineage_head_hex_rw(&self, group_id_hex: &str) -> StorageResult<String> {
+        let conn = self.connection.lock()?;
+        resolve_reinit_head_hex_tx(&conn, group_id_hex)
+    }
+
+    /// Return `[G1, G2, ..., Gk]` ordered oldest -> newest containing `group_id_hex`.
+    pub fn reinit_lineage_chain_hex(&self, group_id_hex: &str) -> StorageResult<Vec<String>> {
+        self.connection
+            .with_deferred_read_only(|conn| reinit_lineage_chain_hex_tx(conn, group_id_hex))
+    }
+
+    /// Return `[G1, G2, ..., Gk]` ordered oldest -> newest using the RW connection
+    /// so write paths and worker state never block behind a WAL read-only snapshot.
+    pub fn reinit_lineage_chain_hex_rw(&self, group_id_hex: &str) -> StorageResult<Vec<String>> {
+        let conn = self.connection.lock()?;
+        reinit_lineage_chain_hex_tx(&conn, group_id_hex)
+    }
+
+    /// The hop holding `message_id_hex` in `group_id_hex`'s `ReInit` chain,
+    /// or the canonical `group_id_hex` (see [`message_hop_or_group_hex_tx`]).
+    pub(crate) fn attachment_message_hop(
+        &self,
+        group_id_hex: &str,
+        message_id_hex: &str,
+    ) -> StorageResult<String> {
+        let conn = self.lock()?;
+        message_hop_or_group_hex_tx(&conn, group_id_hex, message_id_hex)
+    }
+
+    /// List every stitched continuity edge in `app_group_reinit_continuity`.
+    pub fn list_reinit_continuity_edges(&self) -> StorageResult<Vec<AppReInitContinuityEdge>> {
+        self.connection
+            .with_deferred_read_only(all_reinit_continuity_edges_tx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +494,30 @@ mod tests {
         assert!(is_superseded_reinit_predecessor_tx(&conn, &g2).unwrap());
         assert!(!is_superseded_reinit_predecessor_tx(&conn, &g3).unwrap());
         assert!(!is_superseded_reinit_predecessor_tx(&conn, &other_upper).unwrap());
+        drop(conn);
+
+        let app = store.app_storage();
+        assert_eq!(
+            app.resolve_reinit_lineage_head_hex(&g1.to_ascii_uppercase())
+                .unwrap(),
+            g3
+        );
+        assert_eq!(
+            app.resolve_reinit_lineage_head_hex_rw(&g1.to_ascii_uppercase())
+                .unwrap(),
+            g3
+        );
+        assert_eq!(app.resolve_reinit_lineage_head_hex(&other).unwrap(), other);
+        assert_eq!(
+            app.reinit_lineage_chain_hex(&g2.to_ascii_uppercase())
+                .unwrap(),
+            vec![g1.clone(), g2.clone(), g3.clone()]
+        );
+        let edges = app.list_reinit_continuity_edges().unwrap();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].predecessor_group_id_hex, g1);
+        assert_eq!(edges[0].successor_group_id_hex, g2);
+        assert_eq!(edges[1].predecessor_group_id_hex, g2);
+        assert_eq!(edges[1].successor_group_id_hex, g3);
     }
 }

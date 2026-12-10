@@ -669,10 +669,11 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         match group_id {
             Some(group_id) => {
-                if !self.host_may_see_group(group_id) {
+                let resolved = self.resolve_group_id(group_id)?;
+                if !self.host_may_see_group(&resolved) {
                     return Ok(Vec::new());
                 }
-                let group_id_hex = hex::encode(group_id.as_slice());
+                let group_id_hex = hex::encode(resolved.as_slice());
                 Ok(storage
                     .list_invite_plans_for_group(&group_id_hex)?
                     .into_iter()

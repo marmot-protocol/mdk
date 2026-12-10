@@ -2231,3 +2231,86 @@ fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
         Some("unread-g3")
     );
 }
+
+#[test]
+fn stitch_batch_interrupted_after_a_commit_returns_the_committed_edges() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+    use rusqlite::functions::FunctionFlags;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let ids: Vec<GroupId> = (0x51..=0x53).map(|b| GroupId::new(vec![b; 16])).collect();
+    let hexes: Vec<String> = ids.iter().map(|g| hex::encode(g.as_slice())).collect();
+    let (g1, g2, g3) = (&hexes[0], &hexes[1], &hexes[2]);
+    {
+        let conn = store.lock().unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES
+                (x'{g1}', 4, x'00'), (x'{g2}', 5, x'00'), (x'{g3}', 1, x'00');
+             INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES
+                ('{g1}', '', 100), ('{g2}', '', 200), ('{g3}', '', 300);
+             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES
+                ('{g1}', 100), ('{g2}', 200), ('{g3}', 300);"
+        ))
+        .unwrap();
+        // Fail the second hop's continuity insert with SQLITE_FULL (`Capacity`),
+        // after the first hop's transaction has committed.
+        conn.create_scalar_function("fail_disk_full", 0, FunctionFlags::SQLITE_UTF8, |_| {
+            Err::<i64, _>(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                None,
+            ))
+        })
+        .unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_second_hop BEFORE INSERT ON app_group_reinit_continuity
+             WHEN NEW.predecessor_group_id_hex = '{g2}'
+             BEGIN SELECT fail_disk_full(); END;"
+        ))
+        .unwrap();
+    }
+    for (pred, succ, epoch) in [(0, 1, 4), (1, 2, 5)] {
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: ids[pred].clone(),
+                successor_group_id: ids[succ].clone(),
+                old_group_epoch: EpochId(epoch),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+    }
+
+    let first = store.stitch_all_pending_reinit_continuity(400).unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|e| (
+                e.predecessor_group_id_hex.as_str(),
+                e.successor_group_id_hex.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(g1.as_str(), g2.as_str())],
+        "the committed hop must be handed back, not dropped with the error"
+    );
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_second_hop;")
+        .unwrap();
+    let retried = store.stitch_all_pending_reinit_continuity(401).unwrap();
+    assert_eq!(
+        retried
+            .iter()
+            .map(|e| (
+                e.predecessor_group_id_hex.as_str(),
+                e.successor_group_id_hex.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(g2.as_str(), g3.as_str())],
+        "the interrupted hop stays pending for the next pass"
+    );
+}

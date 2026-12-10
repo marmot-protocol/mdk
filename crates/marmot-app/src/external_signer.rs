@@ -7,6 +7,11 @@ use nostr::prelude::{Event, FinalizeEvent, PublicKey, Signature, UnsignedEvent};
 use transport_nostr_peeler::{MarmotNostrSigner, MarmotSignerError, SignerFuture};
 
 pub const EXTERNAL_SIGNER_REJECTED: &str = "external_signer_rejected";
+/// Carried in a signer error when the signer never answered: a NIP-46 request
+/// timed out, or a host adapter refused a call because the host still owes
+/// earlier callbacks. Blossom authorization treats it as an unavailable
+/// signer and stops instead of asking it again for the next server.
+pub const EXTERNAL_SIGNER_UNANSWERED: &str = "external_signer_unanswered";
 
 /// Host-provided signer for accounts whose Nostr secret never enters MDK.
 ///

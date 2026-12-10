@@ -1111,6 +1111,19 @@ pub struct AppClient {
     /// path. The runtime account worker drains this after each command and
     /// broadcasts `ProjectionUpdated` so live timeline subscriptions refresh.
     pub(crate) pending_projection_updates: Vec<crate::AppProjectionUpdate>,
+    /// Unflushed projection updates from `stitch_reinit_continuity_and_sync`,
+    /// retained across errors so a partial post-stitch failure never loses
+    /// predecessor removal or successor refresh updates on retry.
+    pub(crate) pending_stitch_projection_updates: Vec<crate::AppProjectionUpdate>,
+    /// Predecessor/intermediate hops whose push retirement remains to be run
+    /// after `stitch_all_pending_reinit_continuity` committed in SQLite.
+    pub(crate) pending_stitch_retire_hops: Vec<String>,
+    /// Head hops whose push share / chat-list refresh remains to be run after
+    /// `stitch_all_pending_reinit_continuity` committed in SQLite.
+    pub(crate) pending_stitch_head_syncs: Vec<String>,
+    /// Bumped whenever `stitch_reinit_continuity_and_sync` stitches a continuity
+    /// edge (or wipes a chain) so `ReadStatePublisher` republishes legacy head mappings.
+    pub(crate) reinit_lineage_revision: u64,
     /// Sync summary for group events the engine applied as a side effect of an
     /// outbound send: a send that lands while inbound convergence input is
     /// retained folds those commits before publishing, so its effects can carry
@@ -1750,6 +1763,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<cgka_traits::GroupMaintenanceStatus, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.maintenance_status(group_id)?)
     }
@@ -1773,6 +1787,7 @@ impl AppClient {
     }
 
     pub fn schedule_manual_self_update(&mut self, group_id: &GroupId) -> Result<String, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(hex::encode(
             self.runtime
@@ -3666,6 +3681,7 @@ impl AppClient {
         group_ids
             .iter()
             .map(|group_id| {
+                let group_id = &self.resolve_group_id(group_id)?;
                 let group_record = self
                     .state_group_record(group_id)
                     .ok_or_else(|| AppError::UnknownGroup(hex::encode(group_id.as_slice())))?;
@@ -3690,6 +3706,7 @@ impl AppClient {
         group_id: &GroupId,
         profiles: &HashMap<String, String>,
     ) -> Result<Vec<AppGroupMemberRecord>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.members_with_profiles_unchecked(group_id, profiles)
     }
@@ -3717,6 +3734,7 @@ impl AppClient {
     }
 
     pub fn group_mls_state(&self, group_id: &GroupId) -> Result<AppGroupMlsState, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.group_mls_state_unchecked(group_id)
     }
@@ -3731,6 +3749,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<crate::groups::AppGroupRosterSession, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         let group_id_hex = hex::encode(group_id.as_slice());
         let mut group_record = self
             .state
@@ -3878,6 +3897,7 @@ impl AppClient {
         group_id: &GroupId,
         component_id: cgka_traits::AppComponentId,
     ) -> Result<SecretBytes, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.safe_export_secret(group_id, component_id)?)
     }
@@ -3888,6 +3908,7 @@ impl AppClient {
         label: &str,
         length: usize,
     ) -> Result<SecretBytes, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.exporter_secret(group_id, label, length)?)
     }
@@ -4031,6 +4052,7 @@ impl AppClient {
         allow_durable_plan: bool,
         telemetry: Option<&PerformanceRecorder>,
     ) -> Result<crate::AppInviteMembersOutcome, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let has_active_plan = self.has_active_invite_plan_for_group(group_id)?;
         if allow_durable_plan && has_active_plan {
@@ -4335,6 +4357,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let mut members = Vec::with_capacity(member_refs.len());
@@ -4402,6 +4425,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<sign_out::SignOutLeave, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         if self
             .runtime
@@ -4443,6 +4467,7 @@ impl AppClient {
     /// (`reconcile_canonical_self_membership`), so if this write fails the
     /// next account open finishes it.
     pub fn cancel_leave(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.runtime.cancel_leave(group_id)?;
         self.pending_convergence_groups.insert(group_id.clone());
@@ -4463,6 +4488,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     let audit_context = Self::local_human_action_context(
                         "leave_group",
                         vec!["membership"],
@@ -4482,6 +4508,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let audit_context = Self::local_human_action_context(
@@ -4525,6 +4552,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<crate::AppAccountDevicesReadiness, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let activation = self
             .runtime
@@ -4567,6 +4595,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let audit_context = Self::local_human_action_context(
@@ -4614,6 +4643,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     self.ensure_group_change_admitted(group_id)?;
                     let audit_context = Self::local_human_action_context(
@@ -4664,51 +4694,86 @@ impl AppClient {
     }
 
     pub fn acknowledge_disband_failure(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.acknowledge_disband_failure(group_id)?)
     }
 
     /// Forget a group on this account-device without publishing a leave.
     /// Old Welcomes stay rejected; a valid invitation created strictly after
-    /// this reset can join the same MLS group id with fresh state.
+    /// this reset can join the same MLS group id with fresh state. Passing any
+    /// group id in a stitched `ReInit` lineage chain resolves to the head and
+    /// forgets the entire chain locally.
     pub async fn forget_group_local(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
-        let changed = self.runtime.forget_group_local(group_id)?;
-        let group_hex = hex::encode(group_id.as_slice());
+        let group_id = &self
+            .app
+            .resolve_reinit_lineage_head_group_id_rw(&self.state.label, group_id)?;
+        let chain_ordered = self.resolve_group_chain_hex(group_id)?;
+        let chain_hex = chain_ordered.iter().cloned().collect::<HashSet<_>>();
+        let mut chain_ids = Vec::with_capacity(chain_ordered.len());
+        chain_ids.push(group_id.clone());
+        for hop_hex in chain_ordered.iter().rev() {
+            if let Ok(bytes) = hex::decode(hop_hex) {
+                let hop = GroupId::new(bytes);
+                if &hop != group_id && !chain_ids.contains(&hop) {
+                    chain_ids.push(hop);
+                }
+            }
+        }
+        let changed = self
+            .runtime
+            .forget_group_chain_local(group_id, &chain_ids[1..])?;
         self.state
             .groups
-            .retain(|group| group.group_id_hex != group_hex);
-        self.routing.replace_group_routes(group_id, Vec::new());
-        self.pending_group_projection_updates.remove(&group_hex);
-        self.pending_local_group_deletion_frontier_clears
-            .remove(&group_hex);
-        self.history_recovery
-            .forget_recovery_status_update(group_id);
-        self.announced_convergence_parks.remove(group_id);
-        self.pending_convergence_park_notices.remove(group_id);
-        self.pending_projection_updates
-            .retain(|update| update.group_id_hex != group_hex);
-        self.pending_welcome_delivery_events
-            .retain(|event| event.group_id_hex != group_hex);
-        self.pending_superseded_change_events
-            .retain(|event| &event.group_id != group_id);
-        if self
-            .unpublished_welcome_delivery
-            .as_ref()
-            .is_some_and(|work| &work.group_id == group_id)
-        {
-            self.unpublished_welcome_delivery = None;
+            .retain(|group| !chain_hex.contains(&group.group_id_hex));
+        for hop in &chain_ids {
+            self.routing.replace_group_routes(hop, Vec::new());
+            self.history_recovery.forget_recovery_status_update(hop);
+            self.announced_convergence_parks.remove(hop);
+            self.pending_convergence_park_notices.remove(hop);
+            self.pending_superseded_change_events
+                .retain(|event| &event.group_id != hop);
+            if self
+                .unpublished_welcome_delivery
+                .as_ref()
+                .is_some_and(|work| &work.group_id == hop)
+            {
+                self.unpublished_welcome_delivery = None;
+            }
+            self.history_recovery.forget_epoch_gap(hop);
+            self.pending_convergence_groups.remove(hop);
+            self.forget_pending_effect_projections(hop);
+            self.pending_push_leaf_reconciliations.remove(hop);
+            self.pending_push_v2_leaf_reconciliations.remove(hop);
+            self.pending_member_add_push_shares.remove(hop);
+            self.pending_own_add_push_snapshots.remove(hop);
+            self.accepted_push_announces.remove(hop);
+            self.history_recovery.forget_settled_recovery_copy(hop);
+            self.push_repairs.forget_group(hop);
         }
-        self.history_recovery.forget_epoch_gap(group_id);
-        self.encrypted_media_not_required_epochs.remove(&group_hex);
-        self.pending_convergence_groups.remove(group_id);
-        self.forget_pending_effect_projections(group_id);
-        self.pending_push_leaf_reconciliations.remove(group_id);
-        self.pending_push_v2_leaf_reconciliations.remove(group_id);
-        self.pending_member_add_push_shares.remove(group_id);
-        self.pending_own_add_push_snapshots.remove(group_id);
-        self.accepted_push_announces.remove(group_id);
-        self.history_recovery.forget_settled_recovery_copy(group_id);
-        self.push_repairs.forget_group(group_id);
+        for group_hex in &chain_hex {
+            self.pending_group_projection_updates.remove(group_hex);
+            self.pending_local_group_deletion_frontier_clears
+                .remove(group_hex);
+            self.encrypted_media_not_required_epochs.remove(group_hex);
+        }
+        self.pending_projection_updates
+            .retain(|update| !chain_hex.contains(&update.group_id_hex));
+        self.pending_stitch_projection_updates
+            .retain(|update| !chain_hex.contains(&update.group_id_hex));
+        self.pending_stitch_retire_hops
+            .retain(|hop| !chain_hex.contains(hop));
+        self.pending_stitch_head_syncs
+            .retain(|hop| !chain_hex.contains(hop));
+        if changed {
+            self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
+            self.app
+                .inner
+                .reinit_lineage_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        self.pending_welcome_delivery_events
+            .retain(|event| !chain_hex.contains(&event.group_id_hex));
         self.app
             .inner
             .presentation_signals
@@ -4727,6 +4792,7 @@ impl AppClient {
 
     pub(crate) fn is_group_forgotten(&self, group_id: &GroupId) -> Result<bool, AppError> {
         use cgka_traits::storage::GroupStorage;
+        let group_id = &self.resolve_group_id(group_id)?;
         Ok(self
             .app
             .account_storage(&self.state.label)?
@@ -4750,6 +4816,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     if self.runtime.disbanding_in_progress(group_id)? {
                         return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
                     }
@@ -4759,16 +4826,20 @@ impl AppClient {
                     self.drain_existing_push_registration_removals_for_group(group_id)
                         .await?;
                     let group_id_hex = hex::encode(group_id.as_slice());
+                    let chain_hex = self
+                        .resolve_group_chain_hex(group_id)?
+                        .into_iter()
+                        .collect::<HashSet<_>>();
                     let original_groups = self.state.groups.clone();
                     let original_routing = self.routing.snapshot();
                     let was_live = original_groups
                         .iter()
-                        .any(|group| group.group_id_hex == group_id_hex);
+                        .any(|group| chain_hex.contains(&group.group_id_hex));
 
                     if was_live {
                         self.state
                             .groups
-                            .retain(|group| group.group_id_hex != group_id_hex);
+                            .retain(|group| !chain_hex.contains(&group.group_id_hex));
                         if let Err(error) = self.refresh_routing() {
                             self.restore_local_group_after_failed_delete(
                                 original_groups,
@@ -4808,12 +4879,32 @@ impl AppClient {
                     };
                     // A committed deletion supersedes every previously admitted projection
                     // for this group, including a cached decision to cross an older frontier.
-                    self.forget_pending_effect_projections(group_id);
-                    self.pending_group_projection_updates.remove(&group_id_hex);
-                    self.pending_local_group_deletion_frontier_clears
-                        .remove(&group_id_hex);
+                    for hop in chain_hex
+                        .iter()
+                        .filter_map(|hop| hex::decode(hop).ok().map(GroupId::new))
+                    {
+                        self.forget_pending_effect_projections(&hop);
+                    }
+                    for hop_hex in &chain_hex {
+                        self.pending_group_projection_updates.remove(hop_hex);
+                        self.pending_local_group_deletion_frontier_clears
+                            .remove(hop_hex);
+                    }
                     self.pending_projection_updates
-                        .retain(|update| update.group_id_hex != group_id_hex);
+                        .retain(|update| !chain_hex.contains(&update.group_id_hex));
+                    self.pending_stitch_projection_updates
+                        .retain(|update| !chain_hex.contains(&update.group_id_hex));
+                    self.pending_stitch_retire_hops
+                        .retain(|hop| !chain_hex.contains(hop));
+                    self.pending_stitch_head_syncs
+                        .retain(|hop| !chain_hex.contains(hop));
+                    if result {
+                        self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
+                        self.app
+                            .inner
+                            .reinit_lineage_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
                     if was_live {
                         // The wipe has committed. Route restoration is a best-effort
                         // post-success step: a transient adapter failure must not report
@@ -5174,10 +5265,11 @@ impl AppClient {
     }
 
     pub fn accept_group_invite(&mut self, group_id: &GroupId) -> Result<AppGroupRecord, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         let group_id_hex = hex::encode(group_id.as_slice());
         let authoritative = self
             .app
-            .group(&self.state.label, &group_id_hex)?
+            .exact_group(&self.state.label, &group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.clone()))?;
         if let Some(sender) = &authoritative.welcomer_account_id_hex
             && self
@@ -5233,6 +5325,19 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let requested = group_id;
+                    let group_id = &self.resolve_group_id(group_id)?;
+                    // Declining leaves the group. A stale id that now resolves to a
+                    // stitched successor may decline it only while that successor is
+                    // itself a pending invitation; never leave an accepted chat.
+                    if group_id != requested
+                        && !self
+                            .app
+                            .exact_group(&self.state.label, &hex::encode(group_id.as_slice()))?
+                            .is_some_and(|group| group.pending_confirmation)
+                    {
+                        return Err(AppError::GroupInviteNotPending);
+                    }
                     let audit_context = Self::local_human_action_context(
                         "decline_group_invite",
                         vec!["membership"],
@@ -5267,6 +5372,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     let member_id = self.app.member_id(member_ref)?;
                     let mut admins = self.runtime.admin_pubkeys(group_id)?;
@@ -5299,6 +5405,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     let member_id = self.app.member_id(member_ref)?;
                     let target = admin_pubkey_from_member_id(&member_id)?;
@@ -5328,6 +5435,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     let account = self.app.account_home().account(&self.state.label)?;
                     let local = admin_pubkey_from_account_id_hex(&account.account_id_hex)?;
@@ -5408,6 +5516,7 @@ impl AppClient {
         component_id: u16,
     ) -> Result<Option<Vec<u8>>, AppError> {
         validate_app_component(component_id, &[])?;
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.app_component(group_id, component_id)?)
     }
@@ -5420,6 +5529,7 @@ impl AppClient {
         data: Vec<u8>,
     ) -> Result<SendSummary, AppError> {
         validate_app_component(component_id, &data)?;
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         self.sync_runtime_groups_for_send("update_app_component", Some(group_id))
@@ -5479,6 +5589,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let component =
@@ -5522,6 +5633,7 @@ impl AppClient {
         group_id: &GroupId,
         endpoints: Vec<AppBlobEndpoint>,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let endpoint_count = endpoints.len() as u64;
@@ -5599,6 +5711,7 @@ impl AppClient {
         dim: Option<String>,
         thumbhash: Option<String>,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let component = match url {
@@ -5726,6 +5839,19 @@ impl AppClient {
         let group = GroupId::new(hex::decode(&submission.group_id_hex).map_err(|_| {
             AppError::InvalidAppMessagePayload("invalid local submission group".into())
         })?);
+        let group_hex = hex::encode(group.as_slice());
+        if self
+            .app
+            .resolve_reinit_lineage_head_hex(&self.state.label, &group_hex)?
+            != group_hex
+            || self
+                .state
+                .groups
+                .get_hex(&group_hex)
+                .is_some_and(|group| group.reinitialized)
+        {
+            return Err(AppError::UnknownGroup(submission.group_id_hex.clone()));
+        }
         let (request, edit_of_client_token) =
             crate::local_submissions::LocalMessageRequest::decode_retained(
                 submission.request_json.as_deref().ok_or_else(|| {
@@ -5866,6 +5992,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+            let group_id = &self.resolve_group_id(group_id)?;
             self.ensure_chat_hydrated(group_id)?;
             self.ensure_group_application_messages_allowed(group_id)?;
             // A retained sticker was authorized before its event was admitted.
@@ -6538,6 +6665,7 @@ impl AppClient {
     where
         F: FnMut(crate::AppProjectionUpdate),
     {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         crate::messages::validate_reaction_content(emoji)?;
         if !attachments.is_empty() {
@@ -6694,12 +6822,13 @@ impl AppClient {
             media_ciphertext_sha256: Vec::new(),
             erasure_pending: false,
         };
-        let group_id_hex = hex::encode(group_id.as_slice());
+        let head = self.resolve_group_id(group_id)?;
+        let head_hex = hex::encode(head.as_slice());
         let failed = self
             .app
             .account_storage(&self.state.label)?
             .app_storage()
-            .timeline_message(&group_id_hex, message_id_hex)?
+            .timeline_message(&head_hex, message_id_hex)?
             .is_some_and(|row| {
                 row.direction == "sent"
                     && row.source_message_id_hex.is_none()
@@ -6713,15 +6842,15 @@ impl AppClient {
         // queues, or a fanout it still retries, can publish the message later
         // (`revive_published_local_send`). The engine cannot cancel one, so
         // discard waits until the group's sends settle.
-        if self.runtime.has_queued_outbound_intents(group_id)?
-            || self.runtime.has_pending_outbound_fanouts(group_id)?
+        if self.runtime.has_queued_outbound_intents(&head)?
+            || self.runtime.has_pending_outbound_fanouts(&head)?
         {
             return Ok(unchanged(crate::DiscardFailedSendOutcome::StillSending));
         }
         Ok(
             match self
                 .app
-                .discard_failed_send(&self.state.label, &group_id_hex, message_id_hex)?
+                .discard_failed_send(&self.state.label, &head_hex, message_id_hex)?
             {
                 Some((pruned, update)) => {
                     on_projection(update);
@@ -6765,6 +6894,7 @@ impl AppClient {
     where
         F: FnMut(crate::AppProjectionUpdate),
     {
+        let group = &self.resolve_group_id(group)?;
         self.ensure_group_application_messages_allowed(group)?;
         let selected = self
             .app
@@ -6930,6 +7060,7 @@ impl AppClient {
         caption: Option<String>,
         message_tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("send_tagged_media", Some(group_id))
             .await?;
@@ -6957,6 +7088,7 @@ impl AppClient {
         group_id: &GroupId,
         reference: &MediaAttachmentReference,
     ) -> Result<Vec<String>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("build_media_imeta_tag", Some(group_id))
             .await?;
@@ -7023,6 +7155,7 @@ impl AppClient {
         group_id: &GroupId,
         request: crate::media::file_transfer::MediaUploadPayload,
     ) -> Result<(EncryptedMediaUploadHttp, EncryptedMediaUploadFinish), AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_chat_hydrated(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("prepare_encrypted_media_upload_payload", Some(group_id))
@@ -7236,6 +7369,26 @@ impl AppClient {
     /// Without a cached secret, only the key a sibling sent with this very
     /// message (`message_id_hex`, when this device imported it) opens it; a
     /// message this device received waits for its secret.
+    fn resolve_message_origin_group_id(
+        &self,
+        head_group_id: &GroupId,
+        message_id_hex: Option<&str>,
+    ) -> Result<GroupId, AppError> {
+        let Some(message_id_hex) = message_id_hex else {
+            return Ok(head_group_id.clone());
+        };
+        let head_hex = hex::encode(head_group_id.as_slice());
+        if let Some(origin_hex) = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .message_origin_group_id_hex(&head_hex, message_id_hex)?
+        {
+            return Ok(GroupId::new(hex::decode(&origin_hex)?));
+        }
+        Ok(head_group_id.clone())
+    }
+
     pub(crate) fn prepare_background_attachment_download_for_message(
         &self,
         group_id: &GroupId,
@@ -7243,6 +7396,7 @@ impl AppClient {
         reference: MediaAttachmentReference,
         max_bytes: u64,
     ) -> Result<Option<EncryptedMediaDownloadHttp>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let policy = self
             .state
@@ -7254,14 +7408,15 @@ impl AppClient {
             .endpoint_policy()?;
         let version = EncryptedMediaVersion::parse(&reference.version)?;
         let storage = self.app.account_storage(&self.state.label)?;
+        let origin_group_id = self.resolve_message_origin_group_id(group_id, message_id_hex)?;
         let secret = if storage
             .app_storage()
             .encrypted_media_epoch_secret_may_be_served(
-                &hex::encode(group_id.as_slice()),
+                &hex::encode(origin_group_id.as_slice()),
                 reference.source_epoch,
             )? {
             self.cached_encrypted_media_epoch_secret(
-                group_id,
+                &origin_group_id,
                 version.component_id(),
                 reference.source_epoch,
             )?
@@ -7271,7 +7426,7 @@ impl AppClient {
         let key = match secret {
             Some(secret) => MediaDownloadKey::EpochSecret(SecretBytes::new(secret)),
             None => match message_id_hex
-                .map(|message| self.imported_media_file_key(group_id, message, &reference))
+                .map(|message| self.imported_media_file_key(&origin_group_id, message, &reference))
                 .transpose()?
                 .flatten()
             {
@@ -7305,17 +7460,20 @@ impl AppClient {
         message_id_hex: &str,
         reference: &MediaAttachmentReference,
     ) -> Result<(), AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
+        let origin_group_id =
+            self.resolve_message_origin_group_id(group_id, Some(message_id_hex))?;
         let component_id = EncryptedMediaVersion::parse(&reference.version)?.component_id();
         match self.encrypted_media_secret_if_available(
-            group_id,
+            &origin_group_id,
             reference.source_epoch,
             component_id,
         )? {
             EpochMediaSecret::Available(_) => Ok(()),
             EpochMediaSecret::Unavailable(_)
                 if self
-                    .imported_media_file_key(group_id, message_id_hex, reference)?
+                    .imported_media_file_key(&origin_group_id, message_id_hex, reference)?
                     .is_some() =>
             {
                 Ok(())
@@ -7348,6 +7506,7 @@ impl AppClient {
         group_id: &GroupId,
         reference: MediaAttachmentReference,
     ) -> Result<EncryptedMediaDownloadHttp, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_chat_hydrated(group_id)?;
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         // The current group policy governs fetch endpoints, but the retained
@@ -7355,6 +7514,23 @@ impl AppClient {
         // row contains its source-epoch exporter. Adopted V1 -> V2 migration
         // deliberately leaves historical V1 references as V1.
         let reference_version = EncryptedMediaVersion::parse(&reference.version)?;
+        // Secrets are keyed by the ReInit hop the message was sent in, and
+        // epochs restart at each ReInit, so the hop comes from the chat's
+        // attachment history; the head when no earlier hop names this file.
+        let ciphertext_sha256 = reference.ciphertext_sha256.to_ascii_lowercase();
+        let key_group_id = match self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .attachment_ciphertext_hop(
+                &hex::encode(group_id.as_slice()),
+                reference.source_epoch,
+                &ciphertext_sha256,
+            )? {
+            Some(hop) => GroupId::new(hex::decode(hop)?),
+            None => group_id.clone(),
+        };
+        let group_id = &key_group_id;
         // The host names no message, so an imported message's file opens with
         // the chat's one imported key for its ciphertext (mdk#2628 4.2a), and
         // only when the epoch's secret is unavailable here.
@@ -7370,7 +7546,7 @@ impl AppClient {
                 .app_storage()
                 .imported_media_file_key_for_ciphertext(
                     &hex::encode(group_id.as_slice()),
-                    &reference.ciphertext_sha256.to_ascii_lowercase(),
+                    &ciphertext_sha256,
                 )? {
                 Some(key) => MediaDownloadKey::File(key),
                 None => return Err(error),
@@ -7403,6 +7579,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group_application_messages_allowed(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let audit_context = Self::local_human_action_context(
@@ -7462,6 +7639,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<GroupImageDownloadHttp, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.sync_runtime_groups_for_send("prepare_group_image_download", Some(group_id))
             .await?;
@@ -7516,6 +7694,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
 
                     // Unlike a send, a convergence retry needs live subscriptions, and its
@@ -7585,6 +7764,7 @@ impl AppClient {
                         ));
                     }
                     validate_group_profile(name.unwrap_or(""), description.unwrap_or(""))?;
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let mut fields = Vec::new();
@@ -7646,6 +7826,61 @@ impl AppClient {
         Ok(())
     }
 
+    pub(crate) fn resolve_group_id(&self, group_id: &GroupId) -> Result<GroupId, AppError> {
+        if self.engine_storage.is_closed()
+            || self
+                .app
+                .inner
+                .storage_closed
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(group_id.clone());
+        }
+        let requested_hex = hex::encode(group_id.as_slice());
+        let chain = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .reinit_lineage_chain_hex_rw(&requested_hex)?;
+        for hop_hex in chain.into_iter().rev() {
+            if self.state.groups.get_hex(&hop_hex).is_some()
+                && let Ok(bytes) = hex::decode(&hop_hex)
+            {
+                return Ok(GroupId::new(bytes));
+            }
+        }
+        Ok(group_id.clone())
+    }
+
+    fn resolve_group_chain_hex(&self, group_id: &GroupId) -> Result<Vec<String>, AppError> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_hex = |hex_id: String| {
+            if seen.insert(hex_id.clone()) {
+                chain.push(hex_id);
+            }
+        };
+        let head = self.resolve_group_id(group_id)?;
+        let head_hex = hex::encode(head.as_slice());
+        if !self
+            .app
+            .inner
+            .storage_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            for hop_hex in self
+                .app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .reinit_lineage_chain_hex_rw(&head_hex)?
+            {
+                push_hex(hop_hex);
+            }
+        }
+        push_hex(hex::encode(group_id.as_slice()));
+        Ok(chain)
+    }
+
     fn ensure_group(&self, group_id: &GroupId) -> Result<(), AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
         if self.state.groups.get_hex(&group_id_hex).is_some() {
@@ -7661,6 +7896,7 @@ impl AppClient {
     /// consumes the acknowledgement whether or not it commits. Returns `false`, recording
     /// nothing, when the group is not catching up.
     pub fn acknowledge_group_catching_up(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let epoch = self.runtime.group_record(group_id)?.epoch;
         let now_ms = recovery::wall_now_ms()?;
@@ -7847,6 +8083,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let (undelivered, _) = self.runtime.undelivered_commits_in(group_id, None)?;
         if undelivered.is_empty() {
@@ -7872,6 +8109,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<crate::GroupChangeNotDelivered>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self
             .runtime
@@ -7890,6 +8128,7 @@ impl AppClient {
         commit_id_hex: &str,
     ) -> Result<bool, AppError> {
         let commit_id = cgka_traits::MessageId::new(hex::decode(commit_id_hex)?);
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self
             .runtime
@@ -7904,6 +8143,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<crate::GroupPendingCommit>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self
             .runtime
@@ -7921,6 +8161,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<crate::GroupCommitDelivery>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.group_commit_delivery_until(group_id, None)?.0)
     }
@@ -8079,6 +8320,7 @@ impl AppClient {
             crate::ProductUnit::Action,
         );
         let work = || -> Result<AppGroupRecord, AppError> {
+            let group_id = &self.resolve_group_id(group_id)?;
             let group_id_hex = hex::encode(group_id.as_slice());
             let group = self
                 .state
@@ -8965,9 +9207,10 @@ impl AppClient {
         &self,
         group_id: Option<&GroupId>,
     ) -> Result<Vec<crate::InviteDelivery>, AppError> {
+        let resolved = group_id.map(|id| self.resolve_group_id(id)).transpose()?;
         let deliveries = self
             .runtime
-            .welcome_delivery_outcomes(group_id, None)?
+            .welcome_delivery_outcomes(resolved.as_ref(), None)?
             .into_iter()
             .filter(|invite| {
                 invite

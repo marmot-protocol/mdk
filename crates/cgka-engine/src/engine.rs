@@ -5746,16 +5746,41 @@ impl<S: StorageProvider> Engine<S> {
             .retain(|_, (queued_group, _)| queued_group != group_id);
     }
 
-    /// Reset this group on this account-device, without network
+    /// Reset this group on this account-device without network
     /// traffic. Storage commits the deletion before any in-memory state changes.
     pub fn forget_group_local(&mut self, group_id: &GroupId) -> Result<bool, EngineError> {
-        let pending = self.epoch_manager.pending_refs_for_group(group_id);
-        let routes = self
-            .transport_group_id_index
-            .iter()
-            .filter(|(_, mapped)| *mapped == group_id)
-            .map(|(route, _)| route.clone())
-            .collect::<HashSet<_>>();
+        self.forget_group_chain_local(group_id, &[])
+    }
+
+    /// Reset a group and any extra wiped lineage hops on this account-device in
+    /// one durable wipe, collecting and scrubbing in-memory engine state for all
+    /// hops after a single storage commit so no follow-up per-hop failure can
+    /// strand state. Callers must ensure `StorageProvider::forget_group_local`
+    /// atomically wipes every hop in `extra_wiped_hops` (as `storage-sqlite`
+    /// does for stitched `app_group_reinit_continuity` chains).
+    pub fn forget_group_chain_local(
+        &mut self,
+        primary_group_id: &GroupId,
+        extra_wiped_hops: &[GroupId],
+    ) -> Result<bool, EngineError> {
+        let mut all_hops = Vec::with_capacity(1 + extra_wiped_hops.len());
+        all_hops.push(primary_group_id.clone());
+        for hop in extra_wiped_hops {
+            if !all_hops.contains(hop) {
+                all_hops.push(hop.clone());
+            }
+        }
+        let mut pending = HashSet::new();
+        let mut routes = HashSet::new();
+        for hop in &all_hops {
+            pending.extend(self.epoch_manager.pending_refs_for_group(hop));
+            routes.extend(
+                self.transport_group_id_index
+                    .iter()
+                    .filter(|(_, mapped)| *mapped == hop)
+                    .map(|(route, _)| route.clone()),
+            );
+        }
         // Raise `reset_at` to at least the newest retained `0x8014` wrap key
         // timestamp so every existing wrap key is invalidated for the forgotten
         // group. A subsequent fresh KP clamps its wrap key to `cutoff + 1`, so
@@ -5769,20 +5794,26 @@ impl<S: StorageProvider> Engine<S> {
             .max()
             .unwrap_or(0);
         let reset_at = cgka_traits::Timestamp(self.wall_clock.now().0.max(max_existing_wrap));
-        let changed = self.storage.forget_group_local(group_id, reset_at)?;
-        self.epoch_manager.forget_group(group_id);
-        self.unhydrated_groups.remove(group_id);
-        self.quarantined_groups.remove(group_id);
-        if let Some(guards) = self.reinit_guard_groups.as_mut() {
-            guards.remove(group_id);
+        let changed = self
+            .storage
+            .forget_group_local(primary_group_id, reset_at)?;
+        for hop in &all_hops {
+            self.epoch_manager.forget_group(hop);
+            self.unhydrated_groups.remove(hop);
+            self.quarantined_groups.remove(hop);
+            if let Some(guards) = self.reinit_guard_groups.as_mut() {
+                guards.remove(hop);
+            }
+            if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+                reinitialized.remove(hop);
+            }
+            self.rewinds.forget(hop);
         }
-        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
-            reinitialized.remove(group_id);
-        }
-        self.rewinds.forget(group_id);
         // Recompute the account byte budget lazily from the remaining durable rows.
         self.deferred_peel_account = Default::default();
-        self.clear_group_runtime_shadow_state(group_id);
+        for hop in &all_hops {
+            self.clear_group_runtime_shadow_state(hop);
+        }
         self.pending_origin_commits
             .retain(|reference, _| !pending.contains(reference));
         self.auto_publish_buf
@@ -5790,7 +5821,8 @@ impl<S: StorageProvider> Engine<S> {
         self.auto_proposal_buf.retain(|message| {
             !matches!(&message.envelope,
             cgka_traits::TransportEnvelope::GroupMessage { transport_group_id }
-                if routes.contains(transport_group_id) || transport_group_id == group_id.as_slice())
+                if routes.contains(transport_group_id)
+                    || all_hops.iter().any(|hop| transport_group_id == hop.as_slice()))
         });
         self.events_buf.retain(|event| match event {
             GroupEvent::LocalGroupCopyTerminated {
@@ -5843,13 +5875,15 @@ impl<S: StorageProvider> Engine<S> {
             }
             | GroupEvent::GroupHydrationRecovered {
                 group_id: group, ..
-            } => group != group_id,
+            } => !all_hops.contains(group),
         });
-        // SQLite already dropped this group's ReInit offers inside the forget
+        // SQLite already dropped every wiped hop's ReInit offers inside the forget
         // transaction; this sweep covers other providers. It runs after the
         // in-memory cleanup so a failing scan cannot leave runtime state for
         // a group whose rows are gone.
-        crate::reinit::delete_local_reinit_offers_for_group(self.storage.as_ref(), group_id)?;
+        for hop in &all_hops {
+            crate::reinit::delete_local_reinit_offers_for_group(self.storage.as_ref(), hop)?;
+        }
         Ok(changed)
     }
 

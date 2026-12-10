@@ -1,0 +1,9 @@
+### Breaking changes
+
+- New `MarmotKitError::ExternalSignerUnanswered { account }`: the registered signer did not answer a Blossom upload or delete authorization in time (its three-minute limit passed, its NIP-46 request timed out, the adapter refused the signature, or the host callback returned `ExternalSignerUnanswered`). The signer is still registered, so check it and retry later instead of asking the user to register it again. Other signing paths report a signer that does not answer as before. Exhaustive matches on `MarmotKitError` must handle the new variant (`#4141`).
+
+### Fixed
+
+- A Blossom upload or delete whose registered signer never answers the authorization now fails with `ExternalSignerUnanswered` after three minutes, longer than a signer's own approval prompt, instead of waiting forever. A host callback that returns `ExternalSignerUnanswered` ends the authorization the same way, without asking the next server (`#4141`).
+- A callback MDK stopped waiting for while it still waited for a thread no longer reaches the host, so a busy blocking pool cannot prompt the user for an upload that already failed (`#4141`).
+- A callback MDK stopped waiting for keeps running until the host returns, so once one registered `ExternalAccountSignerFfi` owes eight of them, further Blossom authorization signatures (kind 24242) fail at once without reaching the host until that count falls below eight. Other signatures, decryption and the other callbacks are never refused, so a sticker, a KeyPackage or an incoming Welcome is never refused for it, and no call waits for a slot behind a pending prompt. Every callback still needs a thread from Tokio's shared blocking pool, so while that pool is saturated any callback can wait for a thread. Calls already running when the cap is reached can still leave more than eight threads waiting on a host that never answers (`#4141`).

@@ -1240,36 +1240,56 @@ where
 
     /// Abandon a group locally without sending a leave or disband.
     pub fn forget_group_local(&mut self, group_id: &GroupId) -> AccountResult<bool> {
+        self.forget_group_chain_local(group_id, &[])
+    }
+
+    /// Abandon a group and any extra wiped lineage hops locally in one durable
+    /// wipe, collecting obligation, fanout, and Welcome ids across all hops
+    /// before mutating storage so follow-up cleanup is infallible.
+    pub fn forget_group_chain_local(
+        &mut self,
+        primary_group_id: &GroupId,
+        extra_wiped_hops: &[GroupId],
+    ) -> AccountResult<bool> {
         use cgka_traits::storage::{
             MaintenanceStorage as _, MessageStorage as _, OutboundFanoutStorage as _,
         };
 
-        // Capture group-owned ids before `session.forget_group_local` deletes
-        // the durable rows so message- and obligation-keyed runtime state is
+        let mut all_hops = Vec::with_capacity(1 + extra_wiped_hops.len());
+        all_hops.push(primary_group_id.clone());
+        for hop in extra_wiped_hops {
+            if !all_hops.contains(hop) {
+                all_hops.push(hop.clone());
+            }
+        }
+
+        // Capture group-owned ids across every hop before `session.forget_group_chain_local`
+        // deletes the durable rows so message- and obligation-keyed runtime state is
         // scrubbed alongside group-keyed collections.
-        let obligation_ids: HashSet<cgka_traits::MessageId> = match self
-            .session
-            .storage
-            .list_maintenance_obligations_for_group(group_id)
-        {
-            Ok(obligations) => obligations.into_iter().map(|ob| ob.id).collect(),
-            Err(cgka_traits::storage::StorageError::NotFound) => HashSet::new(),
-            Err(error) => return Err(SessionError::from(error).into()),
-        };
-        let mut fanout_ids: HashSet<cgka_traits::MessageId> = match self
-            .session
-            .storage
-            .list_outbound_fanouts_for_group(group_id)
-        {
-            Ok(fanouts) => fanouts
-                .into_iter()
-                .map(|fanout| fanout.message_id().clone())
-                .collect(),
-            Err(cgka_traits::storage::StorageError::NotFound) => HashSet::new(),
-            Err(error) => return Err(SessionError::from(error).into()),
-        };
+        let mut obligation_ids: HashSet<cgka_traits::MessageId> = HashSet::new();
+        let mut fanout_ids: HashSet<cgka_traits::MessageId> = HashSet::new();
+        for hop in &all_hops {
+            match self
+                .session
+                .storage
+                .list_maintenance_obligations_for_group(hop)
+            {
+                Ok(obligations) => obligation_ids.extend(obligations.into_iter().map(|ob| ob.id)),
+                Err(cgka_traits::storage::StorageError::NotFound) => {}
+                Err(error) => return Err(SessionError::from(error).into()),
+            }
+            match self.session.storage.list_outbound_fanouts_for_group(hop) {
+                Ok(fanouts) => fanout_ids.extend(
+                    fanouts
+                        .into_iter()
+                        .map(|fanout| fanout.message_id().clone()),
+                ),
+                Err(cgka_traits::storage::StorageError::NotFound) => {}
+                Err(error) => return Err(SessionError::from(error).into()),
+            }
+        }
         for tail in &self.prepared_outbound_fanout_tails {
-            if tail.group_id() == Some(group_id) {
+            if tail.group_id().is_some_and(|gid| all_hops.contains(gid)) {
                 fanout_ids.insert(tail.message_id().clone());
             }
         }
@@ -1300,7 +1320,7 @@ where
         let mut welcome_ids: HashSet<cgka_traits::MessageId> = HashSet::new();
         for id in candidate_welcomes {
             match self.session.storage.get_message(&id) {
-                Ok(record) if &record.group_id == group_id => {
+                Ok(record) if all_hops.contains(&record.group_id) => {
                     welcome_ids.insert(id);
                 }
                 Ok(_) | Err(cgka_traits::storage::StorageError::NotFound) => {}
@@ -1308,18 +1328,25 @@ where
             }
         }
 
-        let forgotten = self.session.forget_group_local(group_id)?;
-        self.pending_leaf_reconciliations.remove(group_id);
-        self.component_migration_checked_at.remove(group_id);
-        self.account_devices_activation_due.remove(group_id);
-        self.unread_welcome_groups.retain(|id| id != group_id);
-        self.unread_expiry_groups.retain(|id| id != group_id);
+        let forgotten = self
+            .session
+            .forget_group_chain_local(primary_group_id, extra_wiped_hops)?;
+        for hop in &all_hops {
+            self.pending_leaf_reconciliations.remove(hop);
+            self.component_migration_checked_at.remove(hop);
+            self.account_devices_activation_due.remove(hop);
+        }
+        self.unread_welcome_groups
+            .retain(|id| !all_hops.contains(id));
+        self.unread_expiry_groups
+            .retain(|id| !all_hops.contains(id));
         self.recovery_turn
-            .retain(|record| &record.group_id != group_id);
+            .retain(|record| !all_hops.contains(&record.group_id));
         self.maintenance_quiet_monotonic
             .retain(|id, _| !obligation_ids.contains(id));
         self.prepared_outbound_fanout_tails.retain(|tail| {
-            tail.group_id() != Some(group_id) && !fanout_ids.contains(tail.message_id())
+            !tail.group_id().is_some_and(|gid| all_hops.contains(gid))
+                && !fanout_ids.contains(tail.message_id())
         });
         self.detached_outbound_fanout_tails
             .retain(|id, _| !fanout_ids.contains(id));
@@ -1341,7 +1368,7 @@ where
         self.welcome_delivery_changes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(id, _)| id != group_id);
+            .retain(|(id, _)| !all_hops.contains(id));
         Ok(forgotten)
     }
 
@@ -13297,6 +13324,268 @@ mod tests {
         assert_eq!(
             *runtime.welcome_delivery_changes.lock().unwrap(),
             vec![(kept, bob.self_id())]
+        );
+    }
+
+    #[tokio::test]
+    async fn forget_group_chain_local_scrubs_predecessor_and_head_in_one_wipe() {
+        use cgka_traits::storage::OutboundFanoutStorage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut bob = unit_test_runtime(dir.path(), "bob-chain");
+        let kp_g1 = bob.session.fresh_key_package().await.unwrap();
+        let kp_g2 = bob.session.fresh_key_package().await.unwrap();
+        let kp_kept = bob.session.fresh_key_package().await.unwrap();
+
+        let mut runtime = unit_test_runtime(dir.path(), "alice-chain");
+        let c_g1 = unit_create_group_with_member(&mut runtime.session, "hop1", kp_g1).await;
+        let c_g2 = unit_create_group_with_member(&mut runtime.session, "hop2", kp_g2).await;
+        let c_kept = unit_create_group_with_member(&mut runtime.session, "kept", kp_kept).await;
+        let g1 = c_g1.group_id;
+        let g2 = c_g2.group_id;
+        let kept = c_kept.group_id;
+
+        let extract_welcome_id = |effects: &SessionEffects| match &effects.publish[..] {
+            [PublishWork::GroupCreated { welcomes, .. }] => welcomes[0].local_id.clone(),
+            [PublishWork::FoundingGroupCreated { welcomes }] => welcomes[0].id.clone(),
+            other => panic!("unexpected create work: {other:?}"),
+        };
+        let confirm_create = |effects: &SessionEffects| match &effects.publish[..] {
+            [PublishWork::GroupCreated { pending, .. }] => Some(*pending),
+            _ => None,
+        };
+        let w_g1 = extract_welcome_id(&c_g1.effects);
+        let w_g2 = extract_welcome_id(&c_g2.effects);
+        let w_kept = extract_welcome_id(&c_kept.effects);
+        for effects in [&c_g1.effects, &c_g2.effects, &c_kept.effects] {
+            if let Some(pending) = confirm_create(effects) {
+                runtime.session.confirm_published(pending).await.unwrap();
+            }
+        }
+
+        let ob_g1 = runtime.schedule_manual_self_update(&g1).unwrap();
+        let ob_g2 = runtime.schedule_manual_self_update(&g2).unwrap();
+        let ob_kept = runtime.schedule_manual_self_update(&kept).unwrap();
+
+        let mk_fanout = |gid: &GroupId, byte: u8| {
+            OutboundFanout::stage(
+                TransportPublishRequest {
+                    account_id: runtime.session.self_id(),
+                    message: TransportMessage {
+                        id: cgka_traits::MessageId::new(vec![byte; 32]),
+                        envelope: TransportEnvelope::GroupMessage {
+                            transport_group_id: vec![byte; 32],
+                        },
+                        payload: vec![byte],
+                        timestamp: Timestamp(10),
+                        causal_deps: Vec::new(),
+                        source: cgka_traits::TransportSource("unit-test".into()),
+                    },
+                    target: TransportPublishTarget::Group {
+                        group_id: gid.clone(),
+                        transport_group_id: vec![byte; 32],
+                        endpoints: vec![TransportEndpoint("wss://f.example".into())],
+                    },
+                    required_acks: 1,
+                },
+                None,
+                Some(gid.clone()),
+                1_000,
+            )
+            .unwrap()
+        };
+        let f_g1 = mk_fanout(&g1, 0x91);
+        let f_g2 = mk_fanout(&g2, 0x92);
+        let f_kept = mk_fanout(&kept, 0x93);
+        let f_g1_id = f_g1.message_id().clone();
+        let f_g2_id = f_g2.message_id().clone();
+        let f_kept_id = f_kept.message_id().clone();
+        for fanout in [&f_g1, &f_g2, &f_kept] {
+            runtime.session.storage.put_outbound_fanout(fanout).unwrap();
+        }
+
+        for gid in [&g1, &g2, &kept] {
+            runtime
+                .pending_leaf_reconciliations
+                .insert(gid.clone(), None);
+            runtime
+                .component_migration_checked_at
+                .insert(gid.clone(), Duration::from_secs(1));
+            runtime
+                .account_devices_activation_due
+                .insert(gid.clone(), cgka_traits::Timestamp(50));
+            runtime.unread_welcome_groups.push(gid.clone());
+            runtime.unread_expiry_groups.push(gid.clone());
+        }
+        runtime
+            .prepared_outbound_fanout_tails
+            .push(fanout_tails::PreparedOutboundFanoutTail::new(
+                f_g1_id.clone(),
+                Some(g1.clone()),
+                None,
+                Vec::new(),
+            ));
+        runtime
+            .prepared_outbound_fanout_tails
+            .push(fanout_tails::PreparedOutboundFanoutTail::new(
+                f_g2_id.clone(),
+                Some(g2.clone()),
+                None,
+                Vec::new(),
+            ));
+        runtime
+            .prepared_outbound_fanout_tails
+            .push(fanout_tails::PreparedOutboundFanoutTail::new(
+                f_kept_id.clone(),
+                Some(kept.clone()),
+                None,
+                Vec::new(),
+            ));
+        runtime
+            .detached_outbound_fanout_tails
+            .insert(f_g1_id.clone(), vec![1]);
+        runtime
+            .detached_outbound_fanout_tails
+            .insert(f_g2_id.clone(), vec![2]);
+        runtime
+            .detached_outbound_fanout_tails
+            .insert(f_kept_id.clone(), vec![3]);
+        runtime.session.detached_welcome_publishes.extend([
+            w_g1.clone(),
+            w_g2.clone(),
+            w_kept.clone(),
+        ]);
+        runtime
+            .watched_welcomes
+            .extend([w_g1.clone(), w_g2.clone(), w_kept.clone()]);
+        runtime
+            .v5_prepared_welcomes
+            .extend([w_g1.clone(), w_g2.clone(), w_kept.clone()]);
+        runtime.expiries_to_record.lock().unwrap().extend([
+            w_g1.clone(),
+            w_g2.clone(),
+            w_kept.clone(),
+        ]);
+        runtime.welcome_delivery_changes.lock().unwrap().extend([
+            (g1.clone(), bob.self_id()),
+            (g2.clone(), bob.self_id()),
+            (kept.clone(), bob.self_id()),
+        ]);
+
+        // Stitch a real `g1 -> g2` app continuity edge so the single storage wipe of
+        // head `g2` must durably erase predecessor `g1` too.
+        let (g1_hex, g2_hex, kept_hex) = (
+            hex::encode(g1.as_slice()),
+            hex::encode(g2.as_slice()),
+            hex::encode(kept.as_slice()),
+        );
+        runtime
+            .session
+            .storage
+            .execute_batch_for_test(&format!(
+                "INSERT OR IGNORE INTO account_groups(group_id_hex, endpoint, updated_at)
+                 VALUES ('{g1_hex}', '', 0), ('{g2_hex}', '', 0), ('{kept_hex}', '', 0);
+                 INSERT INTO app_group_reinit_continuity
+                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                 VALUES ('{g1_hex}', '{g2_hex}', 1, 32, 1);"
+            ))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .session
+                .storage
+                .app_storage()
+                .reinit_lineage_chain_hex_rw(&g2_hex)
+                .unwrap(),
+            vec![g1_hex.clone(), g2_hex.clone()]
+        );
+
+        assert!(
+            runtime
+                .forget_group_chain_local(&g2, std::slice::from_ref(&g1))
+                .unwrap()
+        );
+
+        // Durable erasure: both hops are gone from storage and marked forgotten,
+        // the continuity edge is removed, and the unrelated group survives.
+        {
+            use cgka_traits::storage::{GroupStorage as _, MaintenanceStorage as _};
+            let storage = &runtime.session.storage;
+            for hop in [&g1, &g2] {
+                assert!(matches!(
+                    storage.get_group(hop),
+                    Err(cgka_traits::storage::StorageError::NotFound)
+                ));
+                assert!(storage.is_group_forgotten(hop).unwrap());
+                assert!(
+                    storage
+                        .list_maintenance_obligations_for_group(hop)
+                        .unwrap_or_default()
+                        .is_empty()
+                );
+            }
+            assert!(storage.get_group(&kept).is_ok());
+            assert!(!storage.is_group_forgotten(&kept).unwrap());
+            assert!(
+                storage
+                    .app_storage()
+                    .list_reinit_continuity_edges()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        for hop in [&g1, &g2] {
+            assert!(!runtime.pending_leaf_reconciliations.contains_key(hop));
+            assert!(!runtime.component_migration_checked_at.contains_key(hop));
+            assert!(!runtime.account_devices_activation_due.contains_key(hop));
+        }
+        assert!(runtime.pending_leaf_reconciliations.contains_key(&kept));
+        assert_eq!(runtime.unread_welcome_groups, vec![kept.clone()]);
+        assert_eq!(runtime.unread_expiry_groups, vec![kept.clone()]);
+        assert!(!runtime.maintenance_quiet_monotonic.contains_key(&ob_g1));
+        assert!(!runtime.maintenance_quiet_monotonic.contains_key(&ob_g2));
+        assert!(runtime.maintenance_quiet_monotonic.contains_key(&ob_kept));
+        assert_eq!(
+            runtime
+                .prepared_outbound_fanout_tails
+                .iter()
+                .map(|t| t.message_id().clone())
+                .collect::<Vec<_>>(),
+            vec![f_kept_id.clone()]
+        );
+        assert!(
+            !runtime
+                .detached_outbound_fanout_tails
+                .contains_key(&f_g1_id)
+        );
+        assert!(
+            !runtime
+                .detached_outbound_fanout_tails
+                .contains_key(&f_g2_id)
+        );
+        assert!(
+            runtime
+                .detached_outbound_fanout_tails
+                .contains_key(&f_kept_id)
+        );
+        assert_eq!(runtime.watched_welcomes, vec![w_kept.clone()]);
+        assert!(!runtime.v5_prepared_welcomes.contains(&w_g1));
+        assert!(!runtime.v5_prepared_welcomes.contains(&w_g2));
+        assert!(runtime.v5_prepared_welcomes.contains(&w_kept));
+        assert_eq!(*runtime.expiries_to_record.lock().unwrap(), vec![w_kept]);
+        assert_eq!(
+            *runtime.welcome_delivery_changes.lock().unwrap(),
+            vec![(kept, bob.self_id())]
+        );
+        let holds = runtime.session.detached_welcome_holds.lock().unwrap();
+        assert_eq!(
+            holds.get(&w_g1),
+            Some(&Some(crate::session::WelcomeHold::Withdrawn))
+        );
+        assert_eq!(
+            holds.get(&w_g2),
+            Some(&Some(crate::session::WelcomeHold::Withdrawn))
         );
     }
 

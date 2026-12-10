@@ -265,6 +265,23 @@ impl SqliteAppStorage {
         let _ = held.send(());
         let _ = release.recv();
     }
+
+    /// Holds both the primary RW connection and any WAL read-only companion
+    /// connection, signaling `held` and waiting for `release`. Test support only.
+    pub fn hold_all_connections_for_test(
+        &self,
+        held: &std::sync::mpsc::Sender<()>,
+        release: &std::sync::mpsc::Receiver<()>,
+    ) {
+        let _conn = self.lock().expect("account connection");
+        let _ro = self.connection.has_read_only_companion().then(|| {
+            self.connection
+                .lock_read_only()
+                .expect("read-only connection")
+        });
+        let _ = held.send(());
+        let _ = release.recv();
+    }
 }
 
 /// `wal_checkpoint(TRUNCATE)` without waiting on the busy handler: a reader

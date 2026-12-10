@@ -167,6 +167,8 @@ Log in with an external account signer such as Amber/NIP-55. `inbox_relays` (def
 
 Re-register an external signer for an already-known external account.
 
+MDK can stop waiting for a callback, as when a Blossom authorization reaches its three-minute limit. A callback still waiting for a thread then never reaches the host, so the user is not prompted for an upload that already failed, but one already with the host keeps going until the host returns. Once one registration owes eight such callbacks, further Blossom authorization signatures (kind 24242) fail at once without reaching the host until that count falls below eight. Other signatures, decryption and the other callbacks are never refused, so a sticker, a KeyPackage or an incoming Welcome is never refused for it, and no call waits for a slot behind a pending prompt. Every callback still needs a thread from Tokio's shared blocking pool, so while that pool is saturated any callback can wait for a thread. A Blossom authorization the signer does not answer, because of the three-minute limit, a NIP-46 request timeout, this refusal or a host callback that returns `ExternalSignerUnanswered` after its own prompt times out, fails with `ExternalSignerUnanswered` without asking the next server: the signer is still registered, so check it and retry later instead of asking the user to register it again. Only Blossom uploads and deletes return it. Other signing paths, such as relay AUTH and KeyPackage signing, report a signer that does not answer as before, and onboarding repair reports `OnboardingIssueFfi::SignerUnavailable` after 60 seconds. Account identity-proof signing calls `sign_event` directly on the blocking thread opening the account, so it is neither counted nor refused.
+
 ### `Marmot::sign_in_account`
 
 **Current.**
@@ -1128,7 +1130,7 @@ Lightweight membership roster projection for membership screens: one entry per m
 
 **Current.**
 
-Current caller permissions plus per-member action availability.
+Current caller permissions plus per-member action availability. Accepts any `group_id_hex` along an authenticated `ReInit` lineage chain and resolves to the current live head when stitched; an unjoined `Reinitialized` predecessor exposes terminal capabilities with composer disabled.
 
 ### `Marmot::enable_group_disbanding`
 
@@ -1420,7 +1422,7 @@ Demote the current account and return detailed operation outcome.
 
 **Current.**
 
-Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components) for the conversation developer/debug view. `GroupLifecycleStateFfi::Reinitialized` denotes a group whose MLS state settled into terminal `ReInit`; hide the message composer permanently whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
+Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components) for the conversation developer/debug view. `GroupLifecycleStateFfi::Reinitialized` denotes a superseded predecessor pending successor join or continuity stitch; hide the message composer whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
 
 ### `Marmot::quarantined_groups`
 

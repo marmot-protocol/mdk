@@ -59,6 +59,7 @@ impl AppClient {
         group_id: &cgka_traits::GroupId,
     ) -> Result<crate::GroupRecoveryStatus, AppError> {
         let read = self.read_recovery()?;
+        let group_id = &self.resolve_group_id(group_id)?;
         let group = self.runtime.group_record(group_id)?;
         let judged_at = crate::client::read_state::system_clock_now();
         self.group_recovery_status_in(group_id, &group, &read, &LiveFacts(self), None, judged_at)

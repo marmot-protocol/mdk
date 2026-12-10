@@ -522,6 +522,225 @@ async fn a_run_that_never_counts_is_deleted_later() {
     assert!(condemned(&phone, &key).is_empty());
 }
 
+/// Condemn two blobs under `key` on `blossom` at `condemned_at`, due at
+/// once, and return their hashes in delete order.
+fn condemn_two(
+    device: &AppClient,
+    blossom: &LocalBlossom,
+    key: &[u8],
+    condemned_at: u64,
+) -> (String, String) {
+    let (first, second) = ("aa".repeat(32), "bb".repeat(32));
+    storage(&device.app)
+        .condemn_backup_blobs(
+            key,
+            &[0xc5; 16],
+            &[
+                (first.clone(), blossom.url.clone()),
+                (second.clone(), blossom.url.clone()),
+            ],
+            condemned_at,
+            0,
+        )
+        .unwrap();
+    (first, second)
+}
+
+/// The account's signer, except that it declines every Blossom delete
+/// authorization, as a user who approves uploads but not deletes would.
+#[derive(Debug)]
+struct DeclinesDeletes {
+    signer: std::sync::Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
+    declined: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl transport_nostr_peeler::MarmotNostrSigner for DeclinesDeletes {
+    fn get_public_key(
+        &self,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.get_public_key()
+    }
+
+    fn sign_event(
+        &self,
+        unsigned: nostr::prelude::UnsignedEvent,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        let delete = unsigned.kind == nostr::prelude::Kind::Custom(24242)
+            && unsigned.tags.iter().any(
+                |tag| matches!(tag.as_slice(), [name, verb] if name == "t" && verb == "delete"),
+            );
+        if delete {
+            self.declined.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(async {
+                Err(transport_nostr_peeler::MarmotSignerError::from(
+                    crate::EXTERNAL_SIGNER_REJECTED,
+                ))
+            });
+        }
+        self.signer.sign_event(unsigned)
+    }
+
+    fn nip04_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.nip04_encrypt(public_key, content)
+    }
+
+    fn nip04_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.nip04_decrypt(public_key, payload)
+    }
+
+    fn nip44_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.nip44_encrypt(public_key, content)
+    }
+
+    fn nip44_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.nip44_decrypt(public_key, payload)
+    }
+}
+
+/// A signer that does not answer a condemned blob's delete is not asked again
+/// that pass: the rest of the due deletes back off with it, so no pass wakes
+/// early to ask again, and the pass still settles (mdk#4141).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_signer_stops_the_deletes_of_a_pass() {
+    let blossom = local_blossom();
+    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (mut phone, key) = (devices.phone, words.public);
+    // The day's backup is written, so the next pass wakes only for deletes.
+    assert_eq!(phone.drive_backup_pass().await, None);
+    let (first, second) = condemn_two(&phone, &blossom, &key, crate::unix_now_seconds());
+    let signer = std::sync::Arc::new(crate::media::outgoing::tests::StubSigner::new(
+        &nostr::prelude::Keys::generate(),
+        Some(format!(
+            "remote signer request timed out: {}",
+            crate::EXTERNAL_SIGNER_UNANSWERED
+        )),
+    ));
+    let stub = || {
+        let signer = signer.clone();
+        move |_| signer as std::sync::Arc<dyn transport_nostr_peeler::MarmotNostrSigner>
+    };
+    assert_eq!(phone.drive_backup_pass_signed_by(stub()).await, None);
+    assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+    let ledger = storage(&devices.phone_app);
+    assert_eq!(ledger.backup_schedule().unwrap().failed_passes, 0);
+    assert!(
+        ledger
+            .next_condemned_backup_try(&key)
+            .unwrap()
+            .is_some_and(|at| at > crate::unix_now_seconds()),
+        "both deletes back off"
+    );
+    assert_eq!(phone.drive_backup_pass_signed_by(stub()).await, None);
+    assert_eq!(
+        signer.signs.load(Ordering::SeqCst),
+        1,
+        "no pass asks the signer again before the deletes are due"
+    );
+    assert_eq!(condemned(&phone, &key), BTreeSet::from([first, second]));
+}
+
+/// A delete skipped after the signer stopped is kept for a later try even past
+/// its week of tries: only a delete that was tried is given up (mdk#4141).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skipped_delete_is_kept_past_its_week() {
+    let blossom = local_blossom();
+    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (mut phone, key) = (devices.phone, words.public);
+    assert_eq!(phone.drive_backup_pass().await, None);
+    let week_ago = crate::unix_now_seconds() - 8 * DAY;
+    let (_first, second) = condemn_two(&phone, &blossom, &key, week_ago);
+    let signer = std::sync::Arc::new(crate::media::outgoing::tests::StubSigner::new(
+        &nostr::prelude::Keys::generate(),
+        Some(format!(
+            "remote signer request timed out: {}",
+            crate::EXTERNAL_SIGNER_UNANSWERED
+        )),
+    ));
+    let stub = signer.clone();
+    assert_eq!(
+        phone
+            .drive_backup_pass_signed_by(move |_| {
+                stub as std::sync::Arc<dyn transport_nostr_peeler::MarmotNostrSigner>
+            })
+            .await,
+        None
+    );
+    assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        condemned(&phone, &key),
+        BTreeSet::from([second]),
+        "the tried delete is given up, the skipped one kept"
+    );
+}
+
+/// A signer that declines old blobs' deletes but signs uploads still gets the
+/// due backup written and listed: cleanup backs off without asking it again
+/// and never holds up the backup (mdk#4141).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declined_delete_neither_blocks_the_backup_nor_asks_again() {
+    let blossom = local_blossom();
+    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (mut phone, relay, key) = (devices.phone, devices.relay, words.public);
+    let (first, second) = condemn_two(&phone, &blossom, &key, crate::unix_now_seconds());
+    let declined = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wrap = {
+        let declined = declined.clone();
+        move |signer| {
+            std::sync::Arc::new(DeclinesDeletes { signer, declined })
+                as std::sync::Arc<dyn transport_nostr_peeler::MarmotNostrSigner>
+        }
+    };
+    assert_eq!(phone.drive_backup_pass_signed_by(wrap).await, None);
+    assert_eq!(
+        pointer(&relay, &key).len(),
+        1,
+        "the backup was written and listed"
+    );
+    assert_eq!(declined.load(Ordering::SeqCst), 1);
+    assert!(
+        storage(&devices.phone_app)
+            .due_condemned_backup_blobs(&key, crate::unix_now_seconds())
+            .unwrap()
+            .is_empty(),
+        "both deletes back off"
+    );
+    assert_eq!(condemned(&phone, &key), BTreeSet::from([first, second]));
+}
+
 /// Retention drops a backup newer ones cover and condemns its blobs before
 /// the pointer that drops it goes out. A later pass deletes them, unless
 /// the pointer it fetched lists that backup again, as another writer's may:

@@ -243,6 +243,24 @@ async fn upload_with(
     sources: Vec<StagedSource>,
     control: Arc<MediaFileTransferControl>,
 ) -> Result<MediaUploadResult, AppError> {
+    upload_signed(
+        media,
+        servers,
+        sources,
+        control,
+        &nostr::prelude::Keys::generate(),
+    )
+    .await
+}
+
+/// [`upload_with`], authorized by `signer`.
+async fn upload_signed(
+    media: &MediaStore<MemoryCatalog>,
+    servers: &[String],
+    sources: Vec<StagedSource>,
+    control: Arc<MediaFileTransferControl>,
+    signer: &dyn MarmotNostrSigner,
+) -> Result<MediaUploadResult, AppError> {
     let allowed = ["blossom-v1".to_owned()];
     upload_staged(
         media,
@@ -250,7 +268,7 @@ async fn upload_with(
         servers,
         42,
         &[7u8; 32],
-        &nostr::prelude::Keys::generate(),
+        signer,
         MediaOperationPolicy {
             version: EncryptedMediaVersion::V2,
             default_endpoints: &[],
@@ -374,6 +392,190 @@ async fn staged_upload_fails_over_missing_or_mismatched_descriptor_and_reports_a
         matches!(&failure, AppError::BlobStore(detail) if detail.contains("server 1") && detail.contains("server 2")),
         "aggregate failure keeps per-server summaries"
     );
+}
+
+/// An account signer whose signature requests never answer, or, with a
+/// `refusal`, fail with it at once. It counts the requests it gets.
+#[derive(Debug)]
+pub(crate) struct StubSigner {
+    keys: nostr::prelude::Keys,
+    refusal: Option<String>,
+    /// Signature requests received so far.
+    pub(crate) signs: std::sync::atomic::AtomicUsize,
+}
+
+impl StubSigner {
+    /// A signer for `keys` that never answers, or fails with `refusal`.
+    pub(crate) fn new(keys: &nostr::prelude::Keys, refusal: Option<String>) -> Self {
+        Self {
+            keys: keys.clone(),
+            refusal,
+            signs: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl MarmotNostrSigner for StubSigner {
+    fn get_public_key(
+        &self,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::get_public_key(&self.keys)
+    }
+
+    fn sign_event(
+        &self,
+        _unsigned: nostr::prelude::UnsignedEvent,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match &self.refusal {
+            Some(refusal) => {
+                let refusal = refusal.clone();
+                Box::pin(
+                    async move { Err(transport_nostr_peeler::MarmotSignerError::from(refusal)) },
+                )
+            }
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
+    fn nip04_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
+    }
+
+    fn nip04_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
+    }
+
+    fn nip44_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
+    }
+
+    fn nip44_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
+    }
+}
+
+/// A signer that never answers the Blossom authorization fails the upload as
+/// unanswered for its account after three minutes, not before, and the upload
+/// neither sends a body nor asks the signer again for the next server.
+#[tokio::test(start_paused = true)]
+async fn a_signer_that_never_answers_fails_the_upload_after_three_minutes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 1024);
+    let (first, mut first_bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let (second, mut second_bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let keys = nostr::prelude::Keys::generate();
+    let signer = StubSigner::new(&keys, None);
+    let started = tokio::time::Instant::now();
+    // Bounded so a missing signing deadline fails here instead of hanging.
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(400),
+        upload_signed(
+            &media,
+            &[first, second],
+            vec![stage_generated(&catalog, &media, &path, 0)],
+            Arc::default(),
+            &signer,
+        ),
+    )
+    .await
+    .expect("the signing deadline ends the upload")
+    .err()
+    .unwrap();
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(180));
+    assert!(
+        matches!(&error, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
+        "{error:?}"
+    );
+    assert_eq!(error.sync_error_class(), crate::SyncErrorClass::Timeout);
+    assert!(first_bodies.try_recv().is_err() && second_bodies.try_recv().is_err());
+    assert_eq!(signer.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A signer that never answered counts as unanswered: a NIP-46 request that
+/// timed out (through NIP-46's own signer error), a host adapter refusing a
+/// signature, or a host callback that returned `ExternalSignerUnanswered`
+/// fails the upload as unanswered for its account after that one request,
+/// without asking the signer again for the next server or sending a body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_signer_stops_the_upload_without_asking_the_next_server() {
+    // A NIP-46 timeout, the UniFFI adapter's refusal, and a host callback that
+    // returned `ExternalSignerUnanswered` itself, as the adapter reports each.
+    let refusals = [
+        crate::nip46::Nip46Error::Timeout.signer_error().to_string(),
+        format!(
+            "external signer has not returned from earlier requests: {}",
+            crate::EXTERNAL_SIGNER_UNANSWERED
+        ),
+        format!(
+            "external signer did not answer for account host: {}",
+            crate::EXTERNAL_SIGNER_UNANSWERED
+        ),
+    ];
+    for refusal in refusals {
+        let directory = tempfile::tempdir().unwrap();
+        let (_store_dir, catalog, media) = store();
+        let (path, _) = generated_source(directory.path(), 1024);
+        let (first, mut first_bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
+        let (second, mut second_bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
+        let keys = nostr::prelude::Keys::generate();
+        let signer = StubSigner::new(&keys, Some(refusal.clone()));
+        let error = upload_signed(
+            &media,
+            &[first, second],
+            vec![stage_generated(&catalog, &media, &path, 0)],
+            Arc::default(),
+            &signer,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&error, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
+            "{refusal}: {error:?}"
+        );
+        assert_eq!(
+            signer.signs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{refusal}"
+        );
+        assert!(first_bodies.try_recv().is_err() && second_bodies.try_recv().is_err());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -497,7 +497,16 @@ async fn reinit_linked_sibling_auto_accepts_accepted_chat_and_preserves_other_ca
     let saved_g2 = observe_welcome_and_save(&app, &mut client, &g2, 0xaa, "case-a-src").await;
     assert!(!saved_g2.pending_confirmation);
     assert!(saved_g2.archived);
-    assert!(app.group("alice", &g1_hex).unwrap().unwrap().reinitialized);
+    assert_eq!(
+        app.group("alice", &g1_hex).unwrap().unwrap().group_id_hex,
+        g2_hex
+    );
+    assert!(
+        app.exact_group("alice", &g1_hex)
+            .unwrap()
+            .unwrap()
+            .reinitialized
+    );
 
     // Case B: Pending-confirmation predecessor G1_p -> G2_p MUST NOT auto-accept.
     let g1_p = client

@@ -850,6 +850,51 @@ async fn upload_encrypted_media_falls_back_to_second_blossom_endpoint() {
     );
 }
 
+/// A signer that did not answer stops a byte upload and a history upload at
+/// their first server with `ExternalSignerUnanswered`, after one signing
+/// request each, instead of asking the signer again for the next server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_signer_stops_byte_and_history_upload_fallback() {
+    let servers = [
+        spawn_http_response(http_json_response("{}")),
+        spawn_http_response(http_json_response("{}")),
+    ];
+    let endpoints = servers.clone().map(blossom_endpoint);
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let keys = signing_keys();
+    let unanswered = |error: &AppError| matches!(error, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex());
+    let timed_out = || Some(crate::nip46::Nip46Error::Timeout.signer_error().to_string());
+    let signer = crate::media::outgoing::tests::StubSigner::new(&keys, timed_out());
+    let error = upload_encrypted_media(
+        media_upload_request(None),
+        42,
+        &secret,
+        &signer,
+        operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+        &BlossomHttpTransport::new(true),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(unanswered(&error), "{error:?}");
+    assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+
+    let signer = crate::media::outgoing::tests::StubSigner::new(&keys, timed_out());
+    let error = upload_history_blob(
+        &servers,
+        bytes::Bytes::from_static(b"history"),
+        &hex::encode([7u8; 32]),
+        &signer,
+        &BlossomHttpTransport::new(true),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(unanswered(&error), "{error:?}");
+    assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blossom_fallback_reuses_the_identical_encrypted_body() {
     let (failing, first_body) =

@@ -104,6 +104,9 @@ pub(crate) struct ReadState {
     pub(crate) account: Arc<AccountAnswers>,
     /// One entry per group in the account's group mirror.
     pub(crate) groups: Arc<HashMap<GroupId, Arc<GroupAnswers>>>,
+    /// Authenticated `predecessor -> terminal head` lineage map from stitched app
+    /// continuity so published snapshots resolve legacy group ids in memory.
+    pub(crate) reinit_lineage_heads: Arc<HashMap<GroupId, GroupId>>,
 }
 
 /// The worker's answer to a hydration request (mdk#3273 PR 4): the version
@@ -368,11 +371,23 @@ fn with_profiles(
 
 /// The answers the moved reads give, from this version alone.
 impl ReadState {
-    fn group(&self, group_id: &GroupId) -> ReadAnswer<&GroupAnswers> {
-        self.groups
+    fn resolve_group_id<'a>(&'a self, group_id: &'a GroupId) -> &'a GroupId {
+        self.reinit_lineage_heads
             .get(group_id)
+            .filter(|head| self.groups.contains_key(head))
+            .unwrap_or(group_id)
+    }
+
+    pub(crate) fn contains_group(&self, group_id: &GroupId) -> bool {
+        self.groups.contains_key(self.resolve_group_id(group_id))
+    }
+
+    fn group(&self, group_id: &GroupId) -> ReadAnswer<&GroupAnswers> {
+        let resolved = self.resolve_group_id(group_id);
+        self.groups
+            .get(resolved)
             .map(Arc::as_ref)
-            .ok_or_else(|| unknown_group(group_id))
+            .ok_or_else(|| unknown_group(resolved))
     }
 
     /// `Members`: `profiles` is loaded at read time, before anything else.
@@ -393,10 +408,11 @@ impl ReadState {
         group_ids
             .iter()
             .map(|group_id| {
-                let group = self.group(group_id)?;
+                let resolved = self.resolve_group_id(group_id);
+                let group = self.group(resolved)?;
                 let members = group.members.as_ref().map_err(Arc::clone)?;
                 Ok(AppGroupMemberIds {
-                    group_id_hex: hex::encode(group_id.as_slice()),
+                    group_id_hex: hex::encode(resolved.as_slice()),
                     member_ids_hex: members
                         .iter()
                         .map(|(member_id, _)| hex::encode(member_id.as_slice()))
@@ -471,7 +487,9 @@ impl ReadState {
     /// where every group read already answers `UnknownGroup`.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn host_may_see(&self, group_id: &GroupId) -> Option<bool> {
-        self.groups.get(group_id).map(|group| group.host_may_see)
+        self.groups
+            .get(self.resolve_group_id(group_id))
+            .map(|group| group.host_may_see)
     }
 
     /// The groups of `group_ids`, in order, that this version shows seeded
@@ -479,15 +497,20 @@ impl ReadState {
     /// the worker first. A group outside the mirror awaits nothing; every
     /// read answers it `UnknownGroup`.
     pub(crate) fn awaiting_hydration(&self, group_ids: &[GroupId]) -> Vec<GroupId> {
-        group_ids
-            .iter()
-            .filter(|group_id| {
-                self.groups
-                    .get(*group_id)
+        let mut seen = HashSet::with_capacity(group_ids.len());
+        let mut awaiting = Vec::new();
+        for group_id in group_ids {
+            let resolved = self.resolve_group_id(group_id);
+            if seen.insert(resolved)
+                && self
+                    .groups
+                    .get(resolved)
                     .is_some_and(|group| group.awaits_hydration)
-            })
-            .cloned()
-            .collect()
+            {
+                awaiting.push(resolved.clone());
+            }
+        }
+        awaiting
     }
 
     /// Whether this version holds every group in `group_ids` or lists it
@@ -496,12 +519,17 @@ impl ReadState {
     /// after it (mdk#3273 PR 4; the oracle checks it at every publish).
     pub(crate) fn holds(&self, group_ids: &[GroupId]) -> bool {
         group_ids.iter().all(|group_id| {
-            self.groups.contains_key(group_id)
-                || self
-                    .account
-                    .quarantined_groups
-                    .iter()
-                    .any(|group| group.group_id_hex == hex::encode(group_id.as_slice()))
+            let resolved = self.resolve_group_id(group_id);
+            let mapped = self.reinit_lineage_heads.get(group_id);
+            self.groups.contains_key(resolved)
+                || self.account.quarantined_groups.iter().any(|group| {
+                    let group_hex = hex::encode(group_id.as_slice());
+                    let resolved_hex = hex::encode(resolved.as_slice());
+                    group.group_id_hex == group_hex
+                        || group.group_id_hex == resolved_hex
+                        || mapped
+                            .is_some_and(|head| group.group_id_hex == hex::encode(head.as_slice()))
+                })
         })
     }
 
@@ -714,7 +742,7 @@ impl ReadState {
         group_id: &GroupId,
     ) -> Option<ReadAnswer<GroupRecoveryStatus>> {
         self.groups
-            .get(group_id)
+            .get(self.resolve_group_id(group_id))
             .map(|group| group.recovery_status.clone())
     }
 }
@@ -927,6 +955,7 @@ pub(crate) fn read_state_channel() -> (ReadStateSender, ReadStateReader) {
         valid_until: None,
         account: Arc::new(empty_account_answers()),
         groups: Arc::new(HashMap::new()),
+        reinit_lineage_heads: Arc::default(),
     }));
     #[cfg(test)]
     let counts = Arc::<PublishCounts>::default();
@@ -975,6 +1004,7 @@ impl ReadStateSender {
             valid_until: None,
             account: Arc::new(account),
             groups: Arc::default(),
+            reinit_lineage_heads: Arc::default(),
         }));
     }
 }
@@ -1387,6 +1417,7 @@ struct MemoryInputs {
     profile: ProtocolProfile,
     storage_closed: bool,
     engine_closed: bool,
+    reinit_lineage_revision: u64,
     backup_restore: BackupRestoreStatus,
     uploads_in_flight: Option<HashSet<String>>,
 }
@@ -1399,6 +1430,7 @@ impl MemoryInputs {
             profile: client.runtime.new_protocol_profile(),
             storage_closed: client.app.inner.storage_closed.load(Ordering::Acquire),
             engine_closed: client.engine_storage.is_closed(),
+            reinit_lineage_revision: client.reinit_lineage_revision,
             backup_restore: client.backup_restore_status(),
             uploads_in_flight: publisher.uploads_in_flight(),
         }
@@ -1441,6 +1473,9 @@ pub(crate) struct ReadStatePublisher {
     unit_open: bool,
     /// The memory inputs the last publish read.
     inputs: Option<MemoryInputs>,
+    /// The `client.reinit_lineage_revision` at which `reinit_lineage_heads`
+    /// was last built; `None` until populated or after `forget_inputs()`.
+    reinit_lineage_heads_revision: Option<u64>,
     /// The group mirror's revision at the last publish: the mirror's change
     /// log names the groups changed since.
     mirror_revision: u64,
@@ -1526,6 +1561,7 @@ impl ReadStatePublisher {
             // drives) rebuilds as it did before marks (mdk#3805).
             unit_open: true,
             inputs: None,
+            reinit_lineage_heads_revision: None,
             mirror_revision: 0,
             #[cfg(test)]
             counts,
@@ -1549,6 +1585,7 @@ impl ReadStatePublisher {
         self.recovery = None;
         self.dirty.all = true;
         self.inputs = None;
+        self.reinit_lineage_heads_revision = None;
         #[cfg(any(test, feature = "test-support"))]
         {
             self.key_package_inputs = None;
@@ -1619,7 +1656,7 @@ impl ReadStatePublisher {
         // A group entering or leaving the mirror changes account answers
         // (the held chats a history import lists), so it rebuilds them all.
         all |= groups.iter().any(|group_id| {
-            client.state.groups.contains(group_id) != current.groups.contains_key(group_id)
+            client.state.groups.contains(group_id) != current.contains_group(group_id)
         });
         if !self.unit_open {
             self.dirty.all = false;
@@ -1828,7 +1865,19 @@ impl ReadStatePublisher {
         // build checks every entry's validity too, in memory: a write a mark
         // did not name still rebuilds its group, and only an entry whose
         // validity fails is read again.
-        let mirror: Vec<(GroupId, &AppGroupRecord)> = client
+        let (reinit_lineage_heads, reinit_lineage_unsettled) =
+            if self.reinit_lineage_heads_revision != Some(client.reinit_lineage_revision) {
+                match build_reinit_lineage_heads(client) {
+                    Ok(heads) => {
+                        self.reinit_lineage_heads_revision = Some(client.reinit_lineage_revision);
+                        (heads, false)
+                    }
+                    Err(_) => (HashMap::clone(&current.reinit_lineage_heads), true),
+                }
+            } else {
+                (HashMap::clone(&current.reinit_lineage_heads), false)
+            };
+        let raw_mirror: Vec<(GroupId, &AppGroupRecord)> = client
             .state
             .groups
             .iter()
@@ -1836,6 +1885,25 @@ impl ReadStatePublisher {
                 hex::decode(&record.group_id_hex)
                     .ok()
                     .map(|bytes| (GroupId::new(bytes), record))
+            })
+            .collect();
+        let mirror_ids: HashSet<GroupId> = raw_mirror
+            .iter()
+            .map(|(group_id, _)| group_id.clone())
+            .collect();
+        let quarantined_ids: HashSet<GroupId> = client
+            .runtime
+            .quarantined_groups()
+            .into_iter()
+            .map(|(group_id, _)| group_id)
+            .collect();
+        let mirror: Vec<(GroupId, &AppGroupRecord)> = raw_mirror
+            .into_iter()
+            .filter(|(group_id, _)| {
+                reinit_lineage_heads.get(group_id).is_none_or(|head| {
+                    head == group_id
+                        || (!mirror_ids.contains(head) && !quarantined_ids.contains(head))
+                })
             })
             .collect();
         let generations = client
@@ -1981,17 +2049,20 @@ impl ReadStatePublisher {
             || !self
                 .recovery
                 .as_ref()
-                .is_some_and(|answer| answer.read().is_ok());
+                .is_some_and(|answer| answer.read().is_ok())
+            || reinit_lineage_unsettled;
         let valid_until = earliest(
             earliest(key_packages_valid_until, groups_valid_until),
             groups_key_packages_until,
         );
+        let reinit_lineage_changed = reinit_lineage_heads != *current.reinit_lineage_heads;
         // Version 0 is the channel's empty state, never a publish.
         let first = current.version == 0;
         if !first
             && !account_changed
             && changed == 0
             && !dropped
+            && !reinit_lineage_changed
             && valid_until == current.valid_until
         {
             return false;
@@ -2003,6 +2074,7 @@ impl ReadStatePublisher {
             valid_until,
             account,
             groups: Arc::new(groups),
+            reinit_lineage_heads: Arc::new(reinit_lineage_heads),
         }));
         let elapsed = started.elapsed();
         if let Some(telemetry) = client.runtime_telemetry.as_ref() {
@@ -2034,6 +2106,58 @@ impl ReadStatePublisher {
 
 fn arc_err<T>(result: Result<T, AppError>) -> ReadAnswer<T> {
     result.map_err(Arc::new)
+}
+
+/// Build the `predecessor -> terminal head` lineage map from stitched app
+/// continuity (`app_group_reinit_continuity`) so published snapshots resolve
+/// legacy group ids consistently with `AppClient::resolve_group_id` and
+/// `MarmotApp::groups()`.
+fn build_reinit_lineage_heads(client: &AppClient) -> Result<HashMap<GroupId, GroupId>, AppError> {
+    if client.engine_storage.is_closed()
+        || client
+            .app
+            .inner
+            .storage_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Ok(HashMap::new());
+    }
+    let edges = client
+        .app
+        .account_storage(&client.state.label)?
+        .app_storage()
+        .list_reinit_continuity_edges()?;
+    if edges.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut next: HashMap<GroupId, GroupId> = HashMap::with_capacity(edges.len());
+    for edge in edges {
+        let Ok(pred_bytes) = hex::decode(&edge.predecessor_group_id_hex) else {
+            continue;
+        };
+        let Ok(succ_bytes) = hex::decode(&edge.successor_group_id_hex) else {
+            continue;
+        };
+        next.insert(GroupId::new(pred_bytes), GroupId::new(succ_bytes));
+    }
+    let mut heads = HashMap::with_capacity(next.len());
+    for predecessor in next.keys() {
+        let mut visited = HashSet::new();
+        visited.insert(predecessor);
+        let mut cursor = predecessor;
+        while let Some(successor) = next.get(cursor) {
+            if !visited.insert(successor) {
+                return Err(AppError::Storage(StorageError::Corruption(
+                    "cycle detected in app_group_reinit_continuity".into(),
+                )));
+            }
+            cursor = successor;
+        }
+        if cursor != predecessor {
+            heads.insert(predecessor.clone(), cursor.clone());
+        }
+    }
+    Ok(heads)
 }
 
 /// The account answers, by today's read code, around the owned KeyPackage
@@ -3569,6 +3693,7 @@ mod tests {
                 valid_until: state.valid_until,
                 account: Arc::clone(&state.account),
                 groups: Arc::new(groups),
+                reinit_lineage_heads: Arc::clone(&state.reinit_lineage_heads),
             });
         });
         let marked = marked.unwrap();
@@ -3627,6 +3752,7 @@ mod tests {
                 valid_until: None,
                 account: Arc::clone(&empty.account),
                 groups: Arc::clone(&empty.groups),
+                reinit_lineage_heads: Arc::default(),
             })
         };
         sender.send_replace(Arc::clone(&published));
@@ -3662,6 +3788,7 @@ mod tests {
                 ..empty_account_answers()
             }),
             groups: Arc::default(),
+            reinit_lineage_heads: Arc::default(),
         };
         assert!(!state.watch_backup_restore().receiver.has_changed().unwrap());
 
@@ -3694,6 +3821,7 @@ mod tests {
                 ..empty_account_answers()
             }),
             groups: Arc::default(),
+            reinit_lineage_heads: Arc::default(),
         };
         let mut watch = state.watch_backup_restore();
         assert_eq!(watch.snapshot(), announced);

@@ -845,6 +845,9 @@ impl SqliteAppStorage {
         let index = u32::try_from(selected.attachment_index)
             .map_err(|_| invalid("invalid attachment index"))?;
         self.connection.with_transaction(|| {
+            // Rows stay keyed by the ReInit hop the message was sent in.
+            let group = self.attachment_message_hop(group, &selected.message_id_hex)?;
+            let group = group.as_str();
             let current = self.attachment_control_entry(
                 group,
                 &selected.message_id_hex,
@@ -1146,6 +1149,8 @@ pub enum RetainedAttachmentRead {
     MediaFile(media_store::FileId),
 }
 
+#[cfg(test)]
+mod lineage_tests;
 #[cfg(test)]
 mod tests;
 

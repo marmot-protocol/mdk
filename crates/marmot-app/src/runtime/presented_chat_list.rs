@@ -213,10 +213,15 @@ async fn prepared_snapshot(
             app.ensure_account_state(&label)?;
             app.ensure_chat_list_projection(&account)?;
             let storage = app.account_storage(&label)?;
+            let app_storage = storage.app_storage();
+            let resolved_group = group
+                .as_deref()
+                .map(|g| app_storage.resolve_reinit_lineage_head_hex(g))
+                .transpose()?;
             let snapshot = read_or_prepare(
-                &storage.app_storage(),
+                &app_storage,
                 ChatListQuery { include_archived },
-                group.as_deref(),
+                resolved_group.as_deref(),
                 || {
                     let result = crate::chat_presentation::maintenance::prepare_batch(
                         &storage,

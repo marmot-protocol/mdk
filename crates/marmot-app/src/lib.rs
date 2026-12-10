@@ -19,8 +19,8 @@ use cgka_traits::agent_text_stream::{
 };
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID,
-    LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
-    default_group_components,
+    GROUP_REINIT_COMPONENT_ID, LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    NostrRoutingV1, default_group_components,
 };
 #[expect(
     deprecated,
@@ -185,7 +185,9 @@ pub use emoji_sets::{
     parse_emoji_set_input,
 };
 use external_signer::{AccountSigner, RegisteredExternalSigner};
-pub use external_signer::{EXTERNAL_SIGNER_REJECTED, ExternalAccountSigner};
+pub use external_signer::{
+    EXTERNAL_SIGNER_REJECTED, EXTERNAL_SIGNER_UNANSWERED, ExternalAccountSigner,
+};
 pub(crate) use groups::AppGroupImageInput;
 pub use marmot_session::{
     AccountError, AccountIdentityProofRequest, AccountIdentityProofSigner, MaintenanceTiming,
@@ -773,6 +775,9 @@ pub(crate) struct MarmotAppInner {
     /// Live KeyPackages of this app's accounts that their clients have not
     /// checked for new sign-ins yet (mdk#2628 3.2).
     pub(crate) sign_in_nudges: Arc<client::sign_ins::SignInNudges>,
+    /// Bumped when stitched app `ReInit` continuity advances or resets so
+    /// filtered runtime subscriptions avoid checking SQLite on unrelated traffic.
+    pub(crate) reinit_lineage_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Changes the account workers do not otherwise see that can make
     /// device-group maintenance owed: a sign-in nudge or a small-state edit
     /// (mdk#3265).
@@ -2110,6 +2115,7 @@ impl MarmotApp {
                 shared_storage: Arc::new(Mutex::new(None)),
                 presentation_signals: Arc::new(Default::default()),
                 sign_in_nudges: Arc::new(Default::default()),
+                reinit_lineage_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 device_group_wakes: Arc::new(Default::default()),
                 unlinked_publish_stops: Arc::default(),
                 signing_out_accounts: Arc::default(),
@@ -2245,6 +2251,7 @@ impl MarmotApp {
                 shared_storage: Arc::new(Mutex::new(None)),
                 presentation_signals: Arc::new(Default::default()),
                 sign_in_nudges: Arc::new(Default::default()),
+                reinit_lineage_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 device_group_wakes: Arc::new(Default::default()),
                 unlinked_publish_stops: Arc::default(),
                 signing_out_accounts: Arc::default(),
@@ -2683,6 +2690,10 @@ impl MarmotApp {
             device_unlinked: false,
             cursor_audit_placements,
             pending_projection_updates: Vec::new(),
+            pending_stitch_projection_updates: Vec::new(),
+            pending_stitch_retire_hops: Vec::new(),
+            pending_stitch_head_syncs: Vec::new(),
+            reinit_lineage_revision: 0,
             pending_applied_sync_summary: SyncSummary::default(),
             pending_applied_effects: Default::default(),
             retained_projection_failures: 0,
@@ -4118,6 +4129,68 @@ impl MarmotApp {
             .collect())
     }
 
+    pub(crate) fn resolve_reinit_lineage_head_hex(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<String, AppError> {
+        let storage = self.account_storage(label)?;
+        Ok(storage
+            .app_storage()
+            .resolve_reinit_lineage_head_hex(group_id_hex)?)
+    }
+
+    pub(crate) fn resolve_reinit_lineage_head_hex_rw(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<String, AppError> {
+        let storage = self.account_storage(label)?;
+        Ok(storage
+            .app_storage()
+            .resolve_reinit_lineage_head_hex_rw(group_id_hex)?)
+    }
+
+    pub(crate) fn resolve_reinit_lineage_head_group_id(
+        &self,
+        label: &str,
+        group_id: &GroupId,
+    ) -> Result<GroupId, AppError> {
+        self.resolve_reinit_lineage_head_group_id_with(label, group_id, false)
+    }
+
+    pub(crate) fn resolve_reinit_lineage_head_group_id_rw(
+        &self,
+        label: &str,
+        group_id: &GroupId,
+    ) -> Result<GroupId, AppError> {
+        self.resolve_reinit_lineage_head_group_id_with(label, group_id, true)
+    }
+
+    fn resolve_reinit_lineage_head_group_id_with(
+        &self,
+        label: &str,
+        group_id: &GroupId,
+        rw: bool,
+    ) -> Result<GroupId, AppError> {
+        let storage = self.account_storage(label)?;
+        let requested_hex = hex::encode(group_id.as_slice());
+        let head_hex = if rw {
+            storage
+                .app_storage()
+                .resolve_reinit_lineage_head_hex_rw(&requested_hex)?
+        } else {
+            storage
+                .app_storage()
+                .resolve_reinit_lineage_head_hex(&requested_hex)?
+        };
+        if head_hex == requested_hex {
+            Ok(group_id.clone())
+        } else {
+            Ok(GroupId::new(hex::decode(&head_hex)?))
+        }
+    }
+
     /// Resolve one app-visible event by group/message id, applying block policy.
     pub fn message_by_id(
         &self,
@@ -4127,10 +4200,29 @@ impl MarmotApp {
     ) -> Result<Option<AppMessageRecord>, AppError> {
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?.app_storage();
-        let Some(record) = storage.app_message(group_id_hex, message_id_hex)? else {
+        let head_hex = storage.resolve_reinit_lineage_head_hex(group_id_hex)?;
+        let record = if let Some(origin_hex) =
+            storage.message_origin_group_id_hex(&head_hex, message_id_hex)?
+        {
+            storage.app_message(&origin_hex, message_id_hex)?
+        } else {
+            let mut found = None;
+            for hop_hex in storage
+                .reinit_lineage_chain_hex(&head_hex)?
+                .into_iter()
+                .rev()
+            {
+                if let Some(candidate) = storage.app_message(&hop_hex, message_id_hex)? {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
-        if !storage.is_app_author_visible(&record.sender, group_id_hex)? {
+        if !storage.is_app_author_visible(&record.sender, &head_hex)? {
             return Ok(None);
         }
         Ok(Some(app_message_record_from_stored(record)))
@@ -4337,10 +4429,9 @@ impl MarmotApp {
         let account = self.account_home().account(label)?;
         self.ensure_account_state(&account.label)?;
         self.ensure_chat_list_projection(&account)?;
-        let mut row = self
-            .account_storage(&account.label)?
-            .app_storage()
-            .chat_list_row(group_id_hex)?;
+        let app = self.account_storage(&account.label)?.app_storage();
+        let resolved_hex = app.resolve_reinit_lineage_head_hex(group_id_hex)?;
+        let mut row = app.chat_list_row(&resolved_hex)?;
         self.hydrate_chat_list_row(row.as_mut());
         Ok(row)
     }
@@ -4373,11 +4464,21 @@ impl MarmotApp {
         group_id_hex: &str,
         pinned: bool,
     ) -> Result<ChatPinState, AppError> {
+        let (state, _) = self.set_chat_pinned_resolving_head(label, group_id_hex, pinned)?;
+        Ok(state)
+    }
+
+    pub(crate) fn set_chat_pinned_resolving_head(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        pinned: bool,
+    ) -> Result<(ChatPinState, String), AppError> {
         self.ensure_account_state(label)?;
-        let state = self
-            .account_storage(label)?
-            .app_storage()
-            .set_chat_pinned(group_id_hex, pinned)
+        let app_storage = self.account_storage(label)?.app_storage();
+        let resolved_hex = app_storage.resolve_reinit_lineage_head_hex_rw(group_id_hex)?;
+        let state = app_storage
+            .set_chat_pinned(&resolved_hex, pinned)
             .map_err(chat_pin_error_from_storage)?;
         // The worker knows its account by label, whatever reference named it.
         // The pin is saved: a failed lookup only skips the wake.
@@ -4386,7 +4487,7 @@ impl MarmotApp {
                 .device_group_wakes
                 .small_state_edited(&account.label);
         }
-        Ok(state)
+        Ok((state, resolved_hex))
     }
 
     /// Atomically replace the order of the current pinned set.
@@ -4398,10 +4499,17 @@ impl MarmotApp {
         ordered_group_ids: &[String],
     ) -> Result<ChatPinState, AppError> {
         self.ensure_account_state(label)?;
-        let state = self
-            .account_storage(label)?
-            .app_storage()
-            .set_pinned_chat_order(ordered_group_ids)
+        let app_storage = self.account_storage(label)?.app_storage();
+        let mut resolved_ids = Vec::with_capacity(ordered_group_ids.len());
+        let mut seen = HashSet::with_capacity(ordered_group_ids.len());
+        for group_id_hex in ordered_group_ids {
+            let head_hex = app_storage.resolve_reinit_lineage_head_hex_rw(group_id_hex)?;
+            if seen.insert(head_hex.clone()) {
+                resolved_ids.push(head_hex);
+            }
+        }
+        let state = app_storage
+            .set_pinned_chat_order(&resolved_ids)
             .map_err(chat_pin_error_from_storage)?;
         // The worker knows its account by label, whatever reference named it.
         // The pin is saved: a failed lookup only skips the wake.
@@ -4593,12 +4701,13 @@ impl MarmotApp {
     ) -> Result<ChatNotificationSettings, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
-        self.group(&account.label, group_id_hex)?
+        let group = self
+            .group(&account.label, group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         let settings = self
             .account_storage(&account.label)?
             .app_storage()
-            .chat_notification_settings(group_id_hex)?;
+            .chat_notification_settings(&group.group_id_hex)?;
         Ok(chat_notification_settings_from_account(
             account.label,
             account.account_id_hex,
@@ -4614,12 +4723,13 @@ impl MarmotApp {
     ) -> Result<ChatNotificationSettings, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
-        self.group(&account.label, group_id_hex)?
+        let group = self
+            .group(&account.label, group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         let settings = self
             .account_storage(&account.label)?
             .app_storage()
-            .set_chat_muted(group_id_hex, muted_until_ms)?;
+            .set_chat_muted(&group.group_id_hex, muted_until_ms)?;
         self.inner
             .device_group_wakes
             .small_state_edited(&account.label);
@@ -4637,12 +4747,13 @@ impl MarmotApp {
     ) -> Result<ChatNotificationSettings, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
-        self.group(&account.label, group_id_hex)?
+        let group = self
+            .group(&account.label, group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         let settings = self
             .account_storage(&account.label)?
             .app_storage()
-            .clear_chat_muted(group_id_hex)?;
+            .clear_chat_muted(&group.group_id_hex)?;
         self.inner
             .device_group_wakes
             .small_state_edited(&account.label);
@@ -5780,10 +5891,17 @@ impl MarmotApp {
         // Keep overlays aligned with group(); keyed_group_matches_list checks parity.
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?;
+        let superseded = storage
+            .app_storage()
+            .list_reinit_continuity_edges()?
+            .into_iter()
+            .map(|edge| edge.predecessor_group_id_hex)
+            .collect::<HashSet<_>>();
         let mut groups = storage
             .app_storage()
             .account_groups(None)?
             .into_iter()
+            .filter(|group| !superseded.contains(&group.group_id_hex))
             .map(app_group_from_stored_group)
             .collect::<Result<Vec<_>, _>>()?;
         // Engine-owned leave and disband state can change without an app projection write.
@@ -5921,6 +6039,26 @@ impl MarmotApp {
         // Keep overlays aligned with groups(); keyed_group_matches_list checks parity.
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?;
+        let resolved_hex = storage
+            .app_storage()
+            .resolve_reinit_lineage_head_hex(group_id_hex)?;
+        Self::exact_group_in_storage(&storage, &resolved_hex)
+    }
+
+    pub(crate) fn exact_group(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<Option<AppGroupRecord>, AppError> {
+        self.ensure_account_state(label)?;
+        let storage = self.account_storage(label)?;
+        Self::exact_group_in_storage(&storage, group_id_hex)
+    }
+
+    fn exact_group_in_storage(
+        storage: &storage_sqlite::SqliteAccountStorage,
+        group_id_hex: &str,
+    ) -> Result<Option<AppGroupRecord>, AppError> {
         let Some(state) = storage.app_storage().account_group_state(group_id_hex)? else {
             return Ok(None);
         };
@@ -5947,10 +6085,11 @@ impl MarmotApp {
         archived: bool,
     ) -> Result<AppGroupRecord, AppError> {
         self.ensure_account_state(label)?;
+        let resolved_hex = self.resolve_reinit_lineage_head_hex_rw(label, group_id_hex)?;
         let mut state = self.load_state(label)?;
         let group = state
             .groups
-            .get_hex_mut(group_id_hex)
+            .get_hex_mut(&resolved_hex)
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         group.archived = archived;
         let group = group.clone();
@@ -6326,7 +6465,9 @@ impl MarmotApp {
             // (mdk#1161) every engine group record answers `GroupNotHydrated`.
             // Departures are reconciled against the engine record instead, in
             // `reconcile_hydrated_account_state`.
-            if disbanded_group_ids.contains(&hex::encode(group_id.as_slice())) {
+            if group.reinitialized
+                || disbanded_group_ids.contains(&hex::encode(group_id.as_slice()))
+            {
                 continue;
             }
             match group.transport_subscriptions(&group_id) {
@@ -8450,7 +8591,14 @@ impl MarmotApp {
             if import.update.changes.is_empty() {
                 return Ok((import.imported, None));
             }
-            self.app_projection_update(label, import.update)
+            let head_hex = storage
+                .app_storage()
+                .resolve_reinit_lineage_head_hex_rw(&import.update.group_id_hex)?;
+            let mut storage_update = import.update;
+            if head_hex != storage_update.group_id_hex {
+                storage_update.group_id_hex = head_hex;
+            }
+            self.app_projection_update(label, storage_update)
                 .map(|update| (import.imported, Some(update)))
         })
     }
@@ -8779,8 +8927,11 @@ impl MarmotApp {
             } else {
                 chat_list_trigger
             };
+        let group_id_hex = chat_list_row
+            .as_ref()
+            .map_or(storage_update.group_id_hex, |row| row.group_id_hex.clone());
         Ok(AppProjectionUpdate {
-            group_id_hex: storage_update.group_id_hex,
+            group_id_hex,
             timeline_messages: storage_update.messages,
             timeline_changes: storage_update.changes,
             chat_list_row,
@@ -9381,6 +9532,9 @@ impl MarmotApp {
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
         components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         components.insert(LEAF_INSTANCE_COMPONENT_ID);
+        // Advertise 0x8010 so leaves are eligible for ReInit upgrades; founding
+        // 0x0001 groups do not require 0x8010 until an upgrade commits it.
+        components.insert(GROUP_REINIT_COMPONENT_ID);
         if self.device_groups_enabled() {
             components.insert(DEVICE_ROSTER_COMPONENT_ID);
         }

@@ -102,6 +102,35 @@ fn lineage_edge_error_kind(err: &StorageError) -> &'static str {
 }
 
 impl SqliteAccountStorage {
+    /// Record and stitch `old -> new` as one authenticated `ReInit` hop, adding
+    /// both chats' `account_groups` rows when missing.
+    #[cfg(test)]
+    pub(crate) fn stitch_reinit_chat_for_test(&self, old: &str, new: &str) {
+        use cgka_traits::storage::GroupStorage;
+        for group in [old, new] {
+            self.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0)
+                     ON CONFLICT DO NOTHING",
+                    [group],
+                )
+                .unwrap();
+        }
+        self.record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: cgka_traits::types::GroupId::new(hex::decode(old).unwrap()),
+            successor_group_id: cgka_traits::types::GroupId::new(hex::decode(new).unwrap()),
+            old_group_epoch: cgka_traits::types::EpochId(4),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::transport::Timestamp(20),
+        })
+        .unwrap();
+        assert_eq!(
+            self.stitch_all_pending_reinit_continuity(20).unwrap().len(),
+            1
+        );
+    }
+
     /// Reconcile every pending `cgka_group_reinit_lineage` edge whose successor is
     /// already projected into `account_groups`.
     ///
@@ -154,7 +183,21 @@ impl SqliteAccountStorage {
                     | StorageError::Busy(_)
                     | StorageError::Capacity(_)
                     | StorageError::UnsupportedSchemaVersion { .. }),
-                ) => return Err(err),
+                ) => {
+                    // Already-committed edges are no longer pending, so a retry would
+                    // skip them: hand them back and leave the rest for the next pass.
+                    if newly_stitched.is_empty() {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        target: "storage_sqlite::cross::reinit_lineage",
+                        method = "stitch_all_pending_reinit_continuity",
+                        error_kind = lineage_edge_error_kind(&err),
+                        stitched = newly_stitched.len(),
+                        "reinit lineage stitch batch interrupted; remaining edges stay pending"
+                    );
+                    break;
+                }
                 Err(err) => {
                     tracing::warn!(
                         target: "storage_sqlite::cross::reinit_lineage",
