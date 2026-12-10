@@ -14,23 +14,31 @@ publish.workspace = true
 
 ### BEGIN HAKARI SECTION
 [dependencies]
-aead = { version = "0.5", default-features = false, features = ["getrandom", "std"] }
+aead-3b31131e45eafb45 = { package = "aead", version = "0.6", default-features = false, features = ["alloc", "getrandom"] }
+aead-d8f496e17d97b5cb = { package = "aead", version = "0.5", default-features = false, features = ["getrandom", "std"] }
+aes-gcm = { version = "0.11" }
+base16ct = { version = "1", default-features = false, features = ["alloc"] }
 base64 = { version = "0.22" }
 bit-set = { version = "0.8" }
 bit-vec = { version = "0.8" }
 camino = { version = "1", default-features = false, features = ["serde1"] }
 chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha"] }
-chacha20poly1305 = { version = "0.10", features = ["std"] }
+chacha20poly1305-93f6ce9d446188ac = { package = "chacha20poly1305", version = "0.10", features = ["std"] }
+chacha20poly1305-a6292c17cd707f01 = { package = "chacha20poly1305", version = "0.11" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
+crypto-bigint = { version = "0.7", default-features = false, features = ["getrandom", "hybrid-array", "subtle", "zeroize"] }
 crypto-common-6f8ce4dd05d13bba = { package = "crypto-common", version = "0.2", default-features = false, features = ["getrandom"] }
 crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["getrandom", "std"] }
 ctutils = { version = "0.4", default-features = false, features = ["subtle"] }
 curve25519-dalek = { version = "5", default-features = false, features = ["precomputed-tables", "rand_core", "zeroize"] }
+der = { version = "0.8", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core"] }
 either = { version = "1", features = ["use_std"] }
+elliptic-curve = { version = "0.14", features = ["ecdh", "getrandom", "pem", "std"] }
+ff = { version = "0.14", default-features = false, features = ["alloc"] }
 form_urlencoded = { version = "1" }
 futures = { version = "0.3" }
 futures-channel = { version = "0.3", features = ["sink"] }
@@ -42,6 +50,7 @@ futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+group = { version = "0.14", default-features = false, features = ["alloc"] }
 hashbrown = { version = "0.17" }
 hex = { version = "0.4" }
 hpke-rs = { version = "0.8", features = ["hazmat", "serialization"] }
@@ -60,15 +69,20 @@ openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8
 openmls_memory_storage = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
+p256 = { version = "0.14", features = ["ecdh"] }
+p384 = { version = "0.14", features = ["ecdh"] }
 percent-encoding = { version = "2" }
+primeorder = { version = "0.14", default-features = false, features = ["basepoint-table", "std"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8" }
+rand_chacha = { version = "0.10" }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 rusqlite = { version = "0.41", default-features = false, features = ["backup", "blob", "bundled-sqlcipher-vendored-openssl", "cache", "functions", "hooks", "trace"] }
+sec1 = { version = "0.8", features = ["ctutils", "pem", "std", "subtle"] }
 secp256k1 = { version = "0.30" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }

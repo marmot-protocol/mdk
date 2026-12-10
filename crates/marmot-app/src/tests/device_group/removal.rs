@@ -2166,6 +2166,9 @@ fn key_package_tagged_by(
     let bundle = MlsKeyPackage::builder()
         .leaf_node_capabilities(leaf.capabilities().clone())
         .leaf_node_extensions(extensions)
+        .key_package_extensions(
+            crate::tests::read_state::key_package_extensions_with_wrap_key(&template),
+        )
         .key_package_lifetime(Lifetime::init(now - 60, now + 30 * 24 * 60 * 60))
         .build(
             cgka_engine::DEFAULT_CIPHERSUITE,

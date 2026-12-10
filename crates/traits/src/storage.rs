@@ -188,6 +188,11 @@ pub trait GroupStorage {
         Ok(None)
     }
 
+    /// Maximum `forgotten_at` reset cutoff across all locally forgotten groups.
+    fn max_group_local_reset_cutoff(&self) -> StorageResult<Option<crate::Timestamp>> {
+        Ok(None)
+    }
+
     /// Permit group insertion after a fully validated fresh Welcome. The caller
     /// must include this write in the same transaction as the MLS join. The
     /// cutoff remains intact; failed joins must roll back this transition.
@@ -1403,6 +1408,27 @@ impl fmt::Debug for StoredKeyPackageBundle {
 pub trait KeyPackageBundleStorage {
     fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>>;
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()>;
+
+    fn put_welcome_wrap_key(&self, _key: &crate::peeler::LocalWelcomeWrapKey) -> StorageResult<()> {
+        Err(StorageError::Backend(
+            "welcome wrap key storage is not implemented by this backend".into(),
+        ))
+    }
+
+    fn welcome_wrap_key(
+        &self,
+        _key_package_ref: &[u8],
+    ) -> StorageResult<Option<crate::peeler::LocalWelcomeWrapKey>> {
+        Ok(None)
+    }
+
+    fn list_welcome_wrap_keys(&self) -> StorageResult<Vec<crate::peeler::LocalWelcomeWrapKey>> {
+        Ok(Vec::new())
+    }
+
+    fn delete_welcome_wrap_key(&self, _key_package_ref: &[u8]) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 // ── PrivateKeyPackageStorage ───────────────────────────────────────────────

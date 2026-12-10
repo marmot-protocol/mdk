@@ -405,6 +405,7 @@ fn insert_marmot_group_without_openmls_state(
             local_copy_install_epoch: EpochId(0),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
             leaf_incarnations: Default::default(),
             reinit_offers: Vec::new(),
@@ -1265,6 +1266,30 @@ impl KeyPackageBundleStorage for FlakyGroupRecordStorage {
 
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
         self.inner.delete_stored_key_package_bundle(storage_key)
+    }
+
+    fn put_welcome_wrap_key(
+        &self,
+        key: &cgka_traits::peeler::LocalWelcomeWrapKey,
+    ) -> StorageResult<()> {
+        self.inner.put_welcome_wrap_key(key)
+    }
+
+    fn welcome_wrap_key(
+        &self,
+        key_package_ref: &[u8],
+    ) -> StorageResult<Option<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.inner.welcome_wrap_key(key_package_ref)
+    }
+
+    fn list_welcome_wrap_keys(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.inner.list_welcome_wrap_keys()
+    }
+
+    fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
+        self.inner.delete_welcome_wrap_key(key_package_ref)
     }
 }
 

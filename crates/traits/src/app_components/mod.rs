@@ -31,6 +31,7 @@ mod group_reinit;
 mod host_safety;
 mod leaf_instance;
 mod lifecycle;
+mod nostr_welcome_wrap_key;
 mod profile;
 mod routing;
 
@@ -91,6 +92,13 @@ pub use leaf_instance::{
     LEAF_INSTANCE_ID_LEN, LeafInstanceV1, decode_leaf_instance_v1, encode_leaf_instance_v1,
 };
 pub use lifecycle::{GroupLifecycleV1, decode_group_lifecycle_v1, encode_group_lifecycle_v1};
+pub use nostr_welcome_wrap_key::{
+    NOSTR_WELCOME_WRAP_KEY_CANONICAL_LEN, NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+    NOSTR_WELCOME_WRAP_KEY_MAX_PUBLIC_KEY_LEN, NOSTR_WELCOME_WRAP_KEY_MLKEM768_X25519_ENC_LEN,
+    NOSTR_WELCOME_WRAP_KEY_MLKEM768_X25519_PK_LEN, NostrWelcomeWrapKeyV1,
+    decode_nostr_welcome_wrap_key_v1, encode_nostr_welcome_wrap_key_v1,
+    validate_mlkem768_x25519_public_key,
+};
 pub use profile::{
     GROUP_PROFILE_DESCRIPTION_MAX_LEN, GROUP_PROFILE_NAME_MAX_LEN, GroupProfileV1,
     decode_group_profile_v1, encode_group_profile_v1,
@@ -177,9 +185,16 @@ pub const GROUP_REINIT_COMPONENT_ID: AppComponentId = 0x8010;
 /// `GroupContext` and never placed in `KeyPackage`s.
 pub const LEAF_INSTANCE_COMPONENT_ID: AppComponentId = 0x8013;
 
+/// `marmot.transport.nostr.welcome-wrap-key.v1`: carries a per-KeyPackage PQ
+/// HPKE encapsulation public key (`MLKEM768-X25519`, `0x647a`) strictly in
+/// `KeyPackage.extensions` `app_data_dictionary` (`0x0006`) for standard NIP-59
+/// `kind 442` (`MarmotPqWelcomeV1`) Welcome delivery. Never required in
+/// `GroupContext`.
+pub const NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID: AppComponentId = 0x8014;
+
 /// First component id applications may allocate for themselves.
 ///
-/// The protocol registry allocates upward from `0x8001` and is at `0x8013`
+/// The protocol registry allocates upward from `0x8001` and is at `0x8014`
 /// today, so "any private-use id the registry has not taken yet" is not a
 /// safe rule for applications: an id chosen that way can be assigned by a
 /// later registry entry, stranding state already committed in live groups.
@@ -224,6 +239,7 @@ pub const PROTOCOL_OWNED_APP_COMPONENT_IDS: &[AppComponentId] = &[
     DEVICE_TAG_COMPONENT_ID,
     GROUP_REINIT_COMPONENT_ID,
     LEAF_INSTANCE_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
 ];
 
 /// Lookup key for the encrypted-media secret in the
@@ -251,6 +267,7 @@ pub const ACCOUNT_DEVICES_COMPONENT: &str = "marmot.group.account-devices.v1";
 pub const DEVICE_ROSTER_COMPONENT: &str = "marmot.account.device-roster.v1";
 pub const GROUP_REINIT_COMPONENT: &str = "marmot.group.reinit.v1";
 pub const LEAF_INSTANCE_COMPONENT: &str = "marmot.member.leaf-instance.v1";
+pub const NOSTR_WELCOME_WRAP_KEY_COMPONENT: &str = "marmot.transport.nostr.welcome-wrap-key.v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V1: &str = "encrypted-media-v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V2: &str = "encrypted-media-v2";
 pub const BLOSSOM_LOCATOR_KIND_V1: &str = "blossom-v1";

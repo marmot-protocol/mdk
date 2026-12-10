@@ -19,7 +19,8 @@
 
 use crate::engine::Engine;
 use crate::key_package::{
-    KeyPackageMetadata, decoded_key_package_metadata, key_package_device_tag_claim, key_package_ref,
+    KeyPackageMetadata, decoded_key_package_metadata_for_private, key_package_device_tag_claim,
+    key_package_ref,
 };
 use cgka_traits::app_components::{
     DeviceRosterV1, DeviceSlotId, DeviceTagClaim, NOSTR_ROUTING_MAX_RELAYS,
@@ -621,7 +622,10 @@ pub fn validate_received_private_key_package_for_ciphersuite(
 ) -> Result<KeyPackageMetadata, EngineError> {
     let refused =
         |reason: &str| EngineError::Other(format!("private KeyPackage refused: {reason}"));
-    let (decoded, metadata) = decoded_key_package_metadata(key_package)?;
+    let (decoded, metadata) = decoded_key_package_metadata_for_private(key_package)?;
+    if metadata.welcome_wrap_key.is_some() {
+        return Err(refused("carries 0x8014 welcome wrap key"));
+    }
     if metadata.credential_identity_hex != hex::encode(account.as_slice()) {
         return Err(refused("another account"));
     }
@@ -844,7 +848,7 @@ impl<S: StorageProvider> Engine<S> {
             let fresh = count.min(MAX_RETAINED_PRIVATE_KEY_PACKAGES.saturating_sub(retained));
             for _ in 0..fresh {
                 let (wire, key_package) =
-                    self.build_key_package_for_ciphersuite(storage, false, ciphersuite)?;
+                    self.build_private_sibling_key_package_for_ciphersuite(storage, ciphersuite)?;
                 private.put_issued_private_key_package(&IssuedPrivateKeyPackage {
                     key_package_ref: key_package_ref(&key_package)?.as_slice().to_vec(),
                     recipient_slot: *recipient,
@@ -946,6 +950,7 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id: None,
                 ratchet_tree_reference: welcome.ratchet_tree.clone(),
                 key_package_ref: None,
+                pq_welcome: None,
             },
             origin: msg.clone(),
         };
@@ -1021,19 +1026,20 @@ impl<S: StorageProvider> Engine<S> {
                 .with_protocol_profile(ProtocolProfile::Current);
             // One this device cannot decode is left to expire; otherwise judge
             // it against its own ciphersuite without decoding twice.
-            let is_current = match crate::key_package::decoded_key_package_metadata(&key_package) {
-                Ok((decoded, meta)) => {
-                    match openmls_traits::types::Ciphersuite::try_from(meta.ciphersuite) {
+            let is_current =
+                match crate::key_package::decoded_key_package_metadata_for_private(&key_package) {
+                    Ok((decoded, meta)) => {
+                        match openmls_traits::types::Ciphersuite::try_from(meta.ciphersuite) {
                         Ok(suite) => self
-                            .decoded_key_package_advertises_current_capabilities(
-                                &decoded, &meta, suite,
+                            .decoded_key_package_advertises_current_capabilities_with_wrap_policy(
+                                &decoded, &meta, suite, false,
                             )
                             .unwrap_or(true),
                         Err(_) => false,
                     }
-                }
-                Err(_) => true,
-            };
+                    }
+                    Err(_) => true,
+                };
             if !is_current {
                 outdated.push(IssuedPrivateKeyPackage {
                     counted: false,

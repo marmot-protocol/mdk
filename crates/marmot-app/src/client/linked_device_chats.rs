@@ -610,7 +610,7 @@ impl AppClient {
                 let key_package = Self::received_private_key_package(record);
                 // The metadata cache rejects only stable incompatibility.
                 // Lifetime and actual bytes are checked again before claim.
-                if requirements.validate(&key_package).is_err() {
+                if requirements.validate_private_sibling(&key_package).is_err() {
                     continue;
                 }
                 compatible = Some((SiblingKeyPackage { slot, key_package }, record.clone()));

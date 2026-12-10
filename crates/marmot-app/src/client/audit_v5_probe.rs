@@ -68,6 +68,7 @@ pub(crate) struct ProbeSealer {
     pub inner: NostrInboxSealer,
     pub slot: Arc<Mutex<PeelSlot>>,
     pub storage: storage_sqlite::SqliteAppStorage,
+    pub account_storage: Option<storage_sqlite::SqliteAccountStorage>,
     /// Takes the pairing messages among the gift wraps to the account.
     pub pairing: Option<super::device_pairing::PairingInbox>,
 }
@@ -92,7 +93,24 @@ impl ProbeSealer {
                 pairing.offer(unwrapped);
             }
         }
-        opened.into_welcome()
+        let (peeled, mut provenance) = opened.into_welcome()?;
+        if let Some(prov) = provenance.as_mut()
+            && prov.key_package_event_id.is_none()
+            && let Some(kp_ref) = prov.key_package_ref.as_deref()
+            && let Some(account_storage) = &self.account_storage
+            && let Ok(lifecycles) =
+                cgka_traits::storage::MaintenanceStorage::list_key_package_lifecycles(
+                    account_storage,
+                )
+            && let Some((event_id, _)) = lifecycles
+                .iter()
+                .flat_map(|(_, state)| state.held_publications())
+                .find(|(_, held_ref)| *held_ref == kp_ref)
+            && let Ok(bytes) = <[u8; 32]>::try_from(event_id.as_slice())
+        {
+            prov.key_package_event_id = Some(bytes);
+        }
+        Ok((peeled, provenance))
     }
 }
 
@@ -106,8 +124,16 @@ impl InboxSealer for ProbeSealer {
             .await
             .and_then(|(peeled, provenance)| {
                 // The caller holds the account policy lock through admission and
-                // projection. Only an authenticated Welcome is an invitation.
-                if matches!(&peeled.content, cgka_traits::PeeledContent::Welcome { .. }) {
+                // projection. Only an authenticated sender-identified Welcome checks
+                // blocklists prior to MLS processing; `kind 442` Welcomes authenticate
+                // their author inside MLS and check `WelcomeAuthorBlockChecker` there.
+                if matches!(
+                    &peeled.content,
+                    cgka_traits::PeeledContent::Welcome {
+                        pq_welcome: None,
+                        ..
+                    }
+                ) {
                     let sender = peeled
                         .sender
                         .as_ref()
@@ -143,7 +169,9 @@ impl InboxSealer for ProbeSealer {
                 Ok((_, provenance)) => (UnwrapResult::Validated, None, provenance.clone()),
                 Err(error) => {
                     let (outcome, reason) = match error {
-                        PeelerError::WrongRecipient => {
+                        PeelerError::WrongRecipient
+                        | PeelerError::NotAddressedToThisDevice
+                        | PeelerError::LegacyWelcomeRejected => {
                             (UnwrapResult::Rejected, UnwrapReason::WrongRecipient)
                         }
                         PeelerError::InvalidSignature => {
@@ -155,7 +183,9 @@ impl InboxSealer for ProbeSealer {
                         PeelerError::DecryptFailed => {
                             (UnwrapResult::Failed, UnwrapReason::UnwrapFailed)
                         }
-                        PeelerError::MissingContext { .. } | PeelerError::Backend(_) => {
+                        PeelerError::MissingContext { .. }
+                        | PeelerError::Storage(_)
+                        | PeelerError::Backend(_) => {
                             (UnwrapResult::Failed, UnwrapReason::InternalFailed)
                         }
                         PeelerError::StaleEpoch { .. } | PeelerError::WrapFailed(_) => {

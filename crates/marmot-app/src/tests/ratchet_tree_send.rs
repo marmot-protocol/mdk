@@ -23,7 +23,8 @@ use cgka_traits::ratchet_tree_reference::{
 };
 use cgka_traits::storage::AccountDeviceSignerStorage as _;
 use cgka_traits::{
-    EngineError, MemberId, RatchetTreeCustodyStorage as _, StorageProvider as _, Timestamp,
+    EngineError, InboxSealer as _, MemberId, RatchetTreeCustodyStorage as _, StorageProvider as _,
+    Timestamp,
 };
 use nostr_sdk::prelude::{Event as NostrSdkEvent, FinalizeEvent as _, Keys};
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
@@ -554,6 +555,7 @@ fn build_variant_key_package(
     )
     .unwrap();
     let mut advertised: BTreeSet<u16> = supported_components.iter().copied().collect();
+    advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
     advertised.insert(APP_COMPONENTS_COMPONENT_ID);
     advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
     if with_0x800d {
@@ -986,7 +988,8 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
         "0xF2E1 must NEVER be promoted into RequiredCapabilities"
     );
 
-    // Verify Carol's published Welcome carries a `ratchet_tree` tag without `.bin`, and Carol joins via Blossom!
+    // Verify Carol's published external Welcome uses kind 442 (`0x8014` KeyPackage) and
+    // carries the non-`.bin` reference, then Carol joins via Blossom.
     let carol_secret = app
         .account_home()
         .load_signing_keys("carol")
@@ -994,19 +997,46 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
         .secret_key()
         .to_secret_hex();
     let carol_keys = Keys::parse(&carol_secret).unwrap();
+    let carol_sealer = transport_nostr_peeler::NostrInboxSealer::new(
+        Arc::new(carol_keys.clone()),
+        Arc::new(cgka_traits::SystemWallClock),
+    )
+    .with_welcome_wrap_key_source(Arc::new(app.account_storage("carol").unwrap()));
     let mut found_carol_ref = false;
-    for ev in relay.published_events.lock().unwrap().iter() {
+    let published = relay.published_events.lock().unwrap().clone();
+    for ev in &published {
         if ev.kind == 1059
             && let Ok(verified) = ev.to_verified_nostr_event()
             && let Ok(unwrapped) = nostr::nips::nip59::extract_rumor(&carol_keys, &verified)
-            && unwrapped.rumor.kind.as_u16() == KIND_MARMOT_WELCOME_RUMOR
         {
-            for tag in unwrapped.rumor.tags.iter() {
-                let slice = tag.as_slice();
-                if slice.first().is_some_and(|k| k == "ratchet_tree") {
+            assert_ne!(
+                unwrapped.rumor.kind.as_u16(),
+                KIND_MARMOT_WELCOME_RUMOR,
+                "Carol's 0x8014 KeyPackage must not downgrade to legacy kind 444"
+            );
+            if unwrapped.rumor.kind.as_u16() == transport_nostr_peeler::KIND_MARMOT_PQ_WELCOME_RUMOR
+            {
+                assert!(
+                    unwrapped.rumor.tags.is_empty(),
+                    "kind 442 rumor must carry empty tags"
+                );
+                let msg = ev.to_transport_message().unwrap();
+                let peeled = carol_sealer
+                    .unseal(&msg)
+                    .await
+                    .expect("Carol's kind 442 external Welcome must unseal cleanly");
+                if let cgka_traits::ingest::PeeledContent::Welcome {
+                    ratchet_tree_reference: Some(reference),
+                    ..
+                } = peeled.content
+                {
                     assert!(
-                        slice.iter().skip(4).all(|loc| !loc.ends_with(".bin")),
-                        "Welcome ratchet_tree tag must omit .bin: {slice:?}"
+                        reference
+                            .locators
+                            .iter()
+                            .all(|loc| !loc.value.ends_with(".bin")),
+                        "PQ Welcome ratchet_tree locator must omit .bin: {:?}",
+                        reference.locators
                     );
                     found_carol_ref = true;
                 }
@@ -1015,7 +1045,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
     }
     assert!(
         found_carol_ref,
-        "expected external Welcome with ratchet_tree tag"
+        "expected kind 442 external Welcome with ratchet_tree reference for Carol"
     );
     deliver_to_client(&mut carol, &relay).await;
     assert_eq!(

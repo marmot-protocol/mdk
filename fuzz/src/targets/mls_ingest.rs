@@ -512,6 +512,7 @@ fn raw_welcome_peeled(msg: &TransportMessage) -> PeeledMessage {
             key_package_event_id: None,
             ratchet_tree_reference: None,
             key_package_ref: None,
+            pq_welcome: None,
         },
         origin: msg.clone(),
     }

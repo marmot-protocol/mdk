@@ -15,7 +15,7 @@ use zeroize::Zeroize;
 
 use crate::app_components::{
     BLOSSOM_LOCATOR_KIND_V1, ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
-    ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN,
+    ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN, decode_quic_varint, encode_quic_varint,
 };
 use crate::capabilities::{Capability, Feature};
 use crate::{EpochId, GroupId, MessageId};
@@ -254,6 +254,141 @@ impl RatchetTreeReference {
         }
         Ok(fields)
     }
+
+    /// Encode this reference in canonical Marmot binary format (`RatchetTreeReferenceV1`)
+    /// using QUIC variable-length integer vector prefixes.
+    pub fn encode_binary_v1(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        self.validate()?;
+        out.push(self.version);
+        out.extend_from_slice(&self.blob_sha256);
+        out.extend_from_slice(&self.blob_size.to_be_bytes());
+        out.extend_from_slice(&self.available_until.to_be_bytes());
+        let mut locators = Vec::new();
+        for locator in &self.locators {
+            let kind = locator.kind.as_bytes();
+            encode_quic_varint(kind.len() as u64, &mut locators)
+                .map_err(|_| "locator kind length encode")?;
+            locators.extend_from_slice(kind);
+            let value = locator.value.as_bytes();
+            encode_quic_varint(value.len() as u64, &mut locators)
+                .map_err(|_| "locator value length encode")?;
+            locators.extend_from_slice(value);
+        }
+        encode_quic_varint(locators.len() as u64, out).map_err(|_| "locators length encode")?;
+        out.extend_from_slice(&locators);
+        Ok(())
+    }
+
+    /// Decode a canonical `RatchetTreeReferenceV1` from `cursor`, advancing it on
+    /// success and enforcing all structural bounds and QUIC varint minimality.
+    pub fn decode_binary_v1(cursor: &mut &[u8]) -> Result<Self, &'static str> {
+        let (&version, rest) = cursor
+            .split_first()
+            .ok_or("ratchet_tree reference version truncated")?;
+        if version != RATCHET_TREE_REFERENCE_VERSION {
+            return Err("unsupported ratchet_tree reference version");
+        }
+        let (blob_sha256, rest) = rest
+            .split_first_chunk::<32>()
+            .ok_or("ratchet_tree blob_sha256 truncated")?;
+        let (blob_size_bytes, rest) = rest
+            .split_first_chunk::<4>()
+            .ok_or("ratchet_tree blob_size truncated")?;
+        let (available_until_bytes, rest) = rest
+            .split_first_chunk::<8>()
+            .ok_or("ratchet_tree available_until truncated")?;
+        let (locators_len, prefix_len) =
+            decode_quic_varint(rest).map_err(|_| "invalid ratchet_tree locators length")?;
+        let locators_len =
+            usize::try_from(locators_len).map_err(|_| "ratchet_tree locators length overflow")?;
+        let end = prefix_len
+            .checked_add(locators_len)
+            .ok_or("ratchet_tree locators length overflow")?;
+        if rest.len() < end {
+            return Err("ratchet_tree locators truncated");
+        }
+        let mut remaining = &rest[prefix_len..end];
+        let mut locators = Vec::new();
+        while !remaining.is_empty() {
+            if locators.len() >= RATCHET_TREE_MAX_LOCATORS {
+                return Err("ratchet_tree reference exceeds maximum locator count");
+            }
+            let (kind_len, kind_prefix) = decode_quic_varint(remaining)
+                .map_err(|_| "invalid ratchet_tree locator kind length")?;
+            let kind_len = usize::try_from(kind_len)
+                .map_err(|_| "ratchet_tree locator kind length overflow")?;
+            if !(1..=RATCHET_TREE_MAX_LOCATOR_KIND_LEN).contains(&kind_len) {
+                return Err("ratchet_tree locator kind must be 1 to 64 bytes");
+            }
+            let kind_end = kind_prefix
+                .checked_add(kind_len)
+                .ok_or("ratchet_tree locator kind length overflow")?;
+            if remaining.len() < kind_end {
+                return Err("ratchet_tree locator kind truncated");
+            }
+            let kind = std::str::from_utf8(&remaining[kind_prefix..kind_end])
+                .map_err(|_| "ratchet_tree locator kind must be valid UTF-8")?
+                .to_owned();
+            remaining = &remaining[kind_end..];
+
+            let (value_len, value_prefix) = decode_quic_varint(remaining)
+                .map_err(|_| "invalid ratchet_tree locator value length")?;
+            let value_len = usize::try_from(value_len)
+                .map_err(|_| "ratchet_tree locator value length overflow")?;
+            if !(1..=RATCHET_TREE_MAX_LOCATOR_VALUE_LEN).contains(&value_len) {
+                return Err("ratchet_tree locator value must be 1 to 2176 UTF-8 bytes");
+            }
+            let value_end = value_prefix
+                .checked_add(value_len)
+                .ok_or("ratchet_tree locator value length overflow")?;
+            if remaining.len() < value_end {
+                return Err("ratchet_tree locator value truncated");
+            }
+            let value = std::str::from_utf8(&remaining[value_prefix..value_end])
+                .map_err(|_| "ratchet_tree locator value must be valid UTF-8")?
+                .to_owned();
+            remaining = &remaining[value_end..];
+
+            locators.push(RatchetTreeLocator { kind, value });
+        }
+        let reference = Self {
+            version,
+            blob_sha256: *blob_sha256,
+            blob_size: u32::from_be_bytes(*blob_size_bytes),
+            available_until: u64::from_be_bytes(*available_until_bytes),
+            locators,
+        };
+        reference.validate()?;
+        *cursor = &rest[end..];
+        Ok(reference)
+    }
+}
+
+/// NIP-44 `calc_padded_len` without the 65,535-byte cap.
+///
+/// For `1 <= L <= 32`, returns `32`; otherwise returns the smallest multiple of
+/// `chunk` at least `L`, where `chunk` is `32` if `next_power_of_two(L) <= 256`
+/// and `next_power_of_two(L) / 8` otherwise.
+pub fn marmot_padded_len(unpadded_len: usize) -> Result<usize, &'static str> {
+    if unpadded_len == 0 {
+        return Err("padded plaintext length must be at least 1");
+    }
+    let len = u64::try_from(unpadded_len).map_err(|_| "plaintext length overflow")?;
+    if len <= 32 {
+        return Ok(32);
+    }
+    let next_power = len
+        .checked_next_power_of_two()
+        .ok_or("plaintext padding overflow")?;
+    let chunk = if next_power <= 256 {
+        32
+    } else {
+        next_power / 8
+    };
+    let padded = chunk
+        .checked_mul(((len - 1) / chunk) + 1)
+        .ok_or("plaintext padding overflow")?;
+    usize::try_from(padded).map_err(|_| "padded plaintext length exceeds usize")
 }
 
 /// Per-Commit selection for how the MLS ratchet tree accompanies a Welcome.
@@ -532,6 +667,31 @@ mod outbound_tests {
         assert_eq!(fields[2], "128");
         assert_eq!(fields[3], "1900000000");
         assert_eq!(fields[4], format!("{} {}", loc.kind, loc.value));
+
+        let mut binary = Vec::new();
+        reference.encode_binary_v1(&mut binary).unwrap();
+        let mut cursor = binary.as_slice();
+        let decoded = RatchetTreeReference::decode_binary_v1(&mut cursor).unwrap();
+        assert_eq!(decoded, reference);
+        assert!(cursor.is_empty());
+
+        let mut trailing = binary.clone();
+        trailing.push(0);
+        let mut cursor = trailing.as_slice();
+        assert_eq!(
+            RatchetTreeReference::decode_binary_v1(&mut cursor).unwrap(),
+            reference
+        );
+        assert_eq!(cursor, &[0]);
+
+        let truncated = &binary[..binary.len() - 1];
+        assert!(RatchetTreeReference::decode_binary_v1(&mut &*truncated).is_err());
+
+        assert_eq!(marmot_padded_len(1), Ok(32));
+        assert_eq!(marmot_padded_len(8), Ok(32));
+        assert_eq!(marmot_padded_len(32), Ok(32));
+        assert_eq!(marmot_padded_len(33), Ok(64));
+        assert!(marmot_padded_len(0).is_err());
     }
 
     #[test]

@@ -649,7 +649,15 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
         &self,
         hash_ref: &KeyPackageRef,
     ) -> Result<(), Self::Error> {
-        self.delete_value(KEY_PACKAGE_LABEL, serde_json::to_vec(hash_ref)?)
+        let key_json = serde_json::to_vec(hash_ref)?;
+        let raw_ref = super::extract_raw_hash_ref_from_json(&key_json);
+        self.connection.with_transaction(|| {
+            self.delete_value(KEY_PACKAGE_LABEL, key_json.clone())?;
+            if let Some(raw_ref) = raw_ref.clone() {
+                self.delete_value(WELCOME_WRAP_KEY_LABEL, raw_ref)?;
+            }
+            Ok(())
+        })
     }
 
     fn delete_psk<PskKey: traits::PskId<CURRENT_VERSION>>(
@@ -1348,5 +1356,120 @@ mod tests {
             current_exists, 1,
             "failed legacy epoch-key-pair delete must roll back the current-key delete"
         );
+    }
+
+    #[test]
+    fn welcome_wrap_key_persists_across_reopen_and_deletes_atomically_with_key_package() {
+        use cgka_traits::peeler::{LocalWelcomeWrapKey, WelcomeWrapKeySource};
+        use cgka_traits::storage::KeyPackageBundleStorage;
+        use cgka_traits::transport::Timestamp;
+        use tempfile::tempdir;
+        use zeroize::Zeroizing;
+
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct TestKeyPackage(Vec<u8>);
+
+        impl Entity<CURRENT_VERSION> for TestKeyPackage {}
+        impl traits::KeyPackage<CURRENT_VERSION> for TestKeyPackage {}
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("wrap-key.db");
+        let db_key = crate::SqlCipherKey::raw([0x42; 32]);
+        let kp_ref_a: openmls::prelude::KeyPackageRef =
+            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xAAu8; 32] } }))
+                .unwrap();
+        let kp_ref_b: openmls::prelude::KeyPackageRef =
+            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xBBu8; 32] } }))
+                .unwrap();
+
+        let key_a = LocalWelcomeWrapKey {
+            key_package_ref: kp_ref_a.as_slice().to_vec(),
+            kem_id: 0x647a,
+            wrap_pk: vec![0x01; 1216],
+            wrap_sk: Zeroizing::new(vec![0x02; 64]),
+            created_at: Timestamp(1_700_000_001),
+            not_after: Some(Timestamp(1_800_000_000)),
+            delivery_kind: 1,
+        };
+        let key_b = LocalWelcomeWrapKey {
+            key_package_ref: kp_ref_b.as_slice().to_vec(),
+            kem_id: 0x647a,
+            wrap_pk: vec![0x03; 1216],
+            wrap_sk: Zeroizing::new(vec![0x04; 64]),
+            created_at: Timestamp(1_700_000_002),
+            not_after: Some(Timestamp(1_800_000_000)),
+            delivery_kind: 1,
+        };
+
+        {
+            let store = SqliteAccountStorage::open_encrypted(&db_path, &db_key).unwrap();
+            store
+                .openmls
+                .write_key_package(&kp_ref_a, &TestKeyPackage(vec![0x10]))
+                .unwrap();
+            store
+                .openmls
+                .write_key_package(&kp_ref_b, &TestKeyPackage(vec![0x20]))
+                .unwrap();
+            store.put_welcome_wrap_key(&key_a).unwrap();
+            store.put_welcome_wrap_key(&key_b).unwrap();
+
+            // `stored_key_package_bundles()` only returns KEY_PACKAGE_LABEL rows.
+            assert_eq!(store.stored_key_package_bundles().unwrap().len(), 2);
+            assert_eq!(store.list_welcome_wrap_keys().unwrap().len(), 2);
+            assert_eq!(store.local_welcome_wrap_keys().unwrap().len(), 2);
+            store.close().unwrap();
+        }
+
+        // Reopen and verify persistence + companion deletion on both OpenMLS
+        // `delete_key_package` and `delete_stored_key_package_bundle`.
+        let reopened = SqliteAccountStorage::open_encrypted(&db_path, &db_key).unwrap();
+        assert_eq!(
+            reopened
+                .welcome_wrap_key(kp_ref_a.as_slice())
+                .unwrap()
+                .expect("wrap key A persisted across reopen"),
+            key_a
+        );
+        assert_eq!(
+            reopened
+                .welcome_wrap_key(kp_ref_b.as_slice())
+                .unwrap()
+                .expect("wrap key B persisted across reopen"),
+            key_b
+        );
+
+        // Path 1: OpenMLS consumes/deletes kp_ref_a -> wrap key A deleted atomically.
+        reopened.openmls.delete_key_package(&kp_ref_a).unwrap();
+        assert!(
+            reopened
+                .welcome_wrap_key(kp_ref_a.as_slice())
+                .unwrap()
+                .is_none(),
+            "OpenMLS delete_key_package must atomically remove companion wrap_sk"
+        );
+        assert!(
+            reopened
+                .welcome_wrap_key(kp_ref_b.as_slice())
+                .unwrap()
+                .is_some(),
+            "unrelated wrap_sk must stay intact"
+        );
+
+        // Path 2: Bundle pruning deletes kp_ref_b by storage_key -> wrap key B deleted atomically.
+        let bundles = reopened.stored_key_package_bundles().unwrap();
+        assert_eq!(bundles.len(), 1);
+        reopened
+            .delete_stored_key_package_bundle(&bundles[0].storage_key)
+            .unwrap();
+        assert!(reopened.stored_key_package_bundles().unwrap().is_empty());
+        assert!(
+            reopened
+                .welcome_wrap_key(kp_ref_b.as_slice())
+                .unwrap()
+                .is_none(),
+            "delete_stored_key_package_bundle must atomically remove companion wrap_sk"
+        );
+        assert!(reopened.list_welcome_wrap_keys().unwrap().is_empty());
     }
 }

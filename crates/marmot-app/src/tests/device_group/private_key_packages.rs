@@ -290,7 +290,7 @@ async fn a_sibling_takes_asks_for_more_and_discards_private_key_packages() {
     let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
 
     let taken = take_private_key_package(&devices.laptop, &phone_slot);
-    let metadata = marmot_session::key_package_metadata(&taken).unwrap();
+    let metadata = marmot_session::private_key_package_metadata(&taken).unwrap();
     assert!(!metadata.last_resort);
     assert!(
         issued(&devices.phone)

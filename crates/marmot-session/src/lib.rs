@@ -61,6 +61,7 @@ pub use session::{AccountDeviceSession, IngestEffects};
 // Engine items the session's API exposes, re-exported so hosts need not name
 // the engine (mdk#2602).
 pub use cgka_engine::engine::preferred_ciphersuite_ids;
+pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, CanonicalGroupMembership,
     CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot, KeyPackageMetadata,
@@ -68,7 +69,7 @@ pub use session::{
     RatchetTreeFetchInspection, RejoinRatchetTreeResolution, SiblingWelcomeResendOutcome,
     V1_SETTLEMENT_QUIESCENCE_MS, WelcomeDeliveryIndex, WelcomeWithdrawal, application_message_len,
     decrypt_and_verify_ratchet_tree_blob, durably_owned_key_packages, encrypt_ratchet_tree_blob,
-    key_package_metadata, padded_len,
+    key_package_metadata, padded_len, private_key_package_metadata,
 };
 pub use session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,

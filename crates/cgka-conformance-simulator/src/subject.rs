@@ -2578,6 +2578,7 @@ pub(crate) fn classify_engine_error(error: &EngineError) -> (SubjectFailureCateg
         | EngineError::InvalidWelcome
         | EngineError::MissingWelcomeKeyPackage
         | EngineError::WelcomeNotAddressedToThisDevice
+        | EngineError::WelcomeAuthorBlocked
         | EngineError::WelcomeAlreadyProcessed
         | EngineError::SiblingWelcomeHeld { .. }
         | EngineError::SiblingWelcomePredatesForget
@@ -2671,6 +2672,7 @@ fn observe_engine_error(error: &EngineError) -> String {
         EngineError::WelcomeRatchetTreeUnavailable => "welcome_ratchet_tree_unavailable",
         EngineError::MissingWelcomeKeyPackage => "missing_welcome_key_package",
         EngineError::WelcomeNotAddressedToThisDevice => "welcome_not_addressed_to_this_device",
+        EngineError::WelcomeAuthorBlocked => "welcome_author_blocked",
         EngineError::WelcomeAlreadyProcessed => "welcome_already_processed",
         EngineError::SiblingWelcomeHeld { .. } => "sibling_welcome_held",
         EngineError::SiblingWelcomePredatesForget => "sibling_welcome_predates_forget",

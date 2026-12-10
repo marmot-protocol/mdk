@@ -1532,11 +1532,17 @@ impl AccountManager {
         if !self.signs_on_worker(&account)
             && let Some((account, changed)) = self
                 .write_without_worker(account_ref, move |account| {
-                    use cgka_traits::storage::GroupStorage;
-                    Ok(app.account_storage(&account.label)?.forget_group_local(
-                        &forgotten,
-                        cgka_traits::Timestamp(crate::unix_now_seconds()),
-                    )?)
+                    use cgka_traits::storage::{GroupStorage, KeyPackageBundleStorage};
+                    let storage = app.account_storage(&account.label)?;
+                    let max_existing_wrap = storage
+                        .list_welcome_wrap_keys()?
+                        .into_iter()
+                        .map(|k| k.created_at.0)
+                        .max()
+                        .unwrap_or(0);
+                    let reset_at =
+                        cgka_traits::Timestamp(crate::unix_now_seconds().max(max_existing_wrap));
+                    Ok(storage.forget_group_local(&forgotten, reset_at)?)
                 })
                 .await?
         {

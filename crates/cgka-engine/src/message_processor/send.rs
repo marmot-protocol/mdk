@@ -841,6 +841,8 @@ impl<S: StorageProvider> Engine<S> {
                 },
                 metadata: crate::group_lifecycle::welcome_metadata_for_key_package(
                     source_kp,
+                    parsed_kp,
+                    &key_package_ref,
                     welcome_relays.as_deref(),
                 )?,
             };

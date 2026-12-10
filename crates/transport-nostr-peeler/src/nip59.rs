@@ -4,7 +4,7 @@ use crate::signer::{MarmotNostrSigner, SdkSigner};
 use cgka_traits::error::PeelerError;
 use nostr::nips::nip13::get_leading_zero_bits;
 use nostr::nips::nip44;
-use nostr::nips::nip59::{GiftWrapBuilder, GiftWrapSealBuilder};
+use nostr::nips::nip59::{GiftWrapBuilder, GiftWrapSealBuilder, UnwrappedGift};
 use nostr::prelude::{
     Event, EventBuilder, FinalizeEvent, FinalizeEventAsync, FinalizeUnsignedEvent, Keys, Kind,
     PublicKey, Tag, Timestamp, UnsignedEvent,
@@ -108,16 +108,100 @@ pub(crate) async fn gift_wrap_rumor_with_seal(
     Ok((gift_wrap, seal))
 }
 
+/// Construct, NIP-44 seal, and gift-wrap an unsigned rumor under a fresh
+/// ephemeral `kind 13` seal key `E2` and distinct fresh ephemeral `kind 1059`
+/// key `E1 != E2`. Makes zero calls to any account or remote signer.
+pub(crate) async fn gift_wrap_rumor_ephemeral_with_pow(
+    rumor_kind: Kind,
+    content: String,
+    receiver: PublicKey,
+    pow_difficulty: u8,
+) -> Result<(Event, Event), PeelerError> {
+    validate_pow_difficulty(pow_difficulty)?;
+    let seal_keys = Keys::generate();
+    let rumor_created_at =
+        tweaked_timestamp_with_domain(b"marmot-nip59-rumor-timestamp-tweak\0", &seal_keys);
+    let mut rumor = EventBuilder::new(rumor_kind, content)
+        .custom_created_at(rumor_created_at)
+        .finalize_unsigned(seal_keys.public_key());
+    rumor.ensure_id();
+    let seal_content = nip44::encrypt(
+        seal_keys.secret_key(),
+        &receiver,
+        rumor.as_json(),
+        nip44::Version::default(),
+    )
+    .map_err(|e| PeelerError::WrapFailed(format!("NIP-59 ephemeral seal encrypt: {e}")))?;
+    let seal_created_at = tweaked_gift_wrap_timestamp(&seal_keys);
+    let seal = EventBuilder::new(Kind::Seal, seal_content)
+        .custom_created_at(seal_created_at)
+        .finalize_unsigned(seal_keys.public_key())
+        .finalize(&seal_keys)
+        .map_err(|e| PeelerError::WrapFailed(format!("NIP-59 ephemeral seal sign: {e}")))?;
+    let gift_wrap = wrap_seal_with_pow(seal.clone(), receiver, pow_difficulty).await?;
+    Ok((gift_wrap, seal))
+}
+
+/// Unwrap and strictly authenticate a NIP-59 `kind 1059` gift wrap, enforcing
+/// verified `kind 13` seal with empty `tags`, absent `sig` on the inner
+/// unsigned rumor, and matching `rumor.pubkey == seal.pubkey`.
+pub(crate) async fn extract_verified_rumor_async(
+    signer: Arc<dyn MarmotNostrSigner>,
+    gift_wrap: &Event,
+) -> Result<UnwrappedGift, PeelerError> {
+    if gift_wrap.kind != Kind::GiftWrap || gift_wrap.verify().is_err() {
+        return Err(PeelerError::DecryptFailed);
+    }
+    let seal_json = signer
+        .nip44_decrypt(&gift_wrap.pubkey, &gift_wrap.content)
+        .await
+        .map_err(|_| PeelerError::DecryptFailed)?;
+    let seal = Event::from_json(&seal_json).map_err(|_| PeelerError::DecryptFailed)?;
+    if seal.kind != Kind::Seal || seal.verify().is_err() {
+        return Err(PeelerError::DecryptFailed);
+    }
+    if !seal.tags.is_empty() {
+        return Err(PeelerError::Malformed(
+            "NIP-59 kind 13 seal must carry empty tags".into(),
+        ));
+    }
+    let rumor_json = signer
+        .nip44_decrypt(&seal.pubkey, &seal.content)
+        .await
+        .map_err(|_| PeelerError::DecryptFailed)?;
+    let rumor_value: serde_json::Value =
+        serde_json::from_str(&rumor_json).map_err(|_| PeelerError::DecryptFailed)?;
+    if rumor_value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("sig"))
+    {
+        return Err(PeelerError::Malformed(
+            "NIP-59 rumor must not contain a sig field".into(),
+        ));
+    }
+    let rumor = UnsignedEvent::from_json(&rumor_json).map_err(|_| PeelerError::DecryptFailed)?;
+    if rumor.pubkey != seal.pubkey {
+        return Err(PeelerError::DecryptFailed);
+    }
+    Ok(UnwrappedGift {
+        sender: seal.pubkey,
+        rumor,
+    })
+}
+
 /// Encrypt and sign `seal` into a fresh NIP-59 kind-1059 gift wrap for
 /// `receiver`, mining `pow_difficulty` NIP-13 bits when non-zero. Uses a fresh
-/// one-time ephemeral key and never touches the account signer.
+/// one-time ephemeral key (`E1 != seal.pubkey`) and never touches the account signer.
 pub(crate) async fn wrap_seal_with_pow(
     seal: Event,
     receiver: PublicKey,
     pow_difficulty: u8,
 ) -> Result<Event, PeelerError> {
     validate_pow_difficulty(pow_difficulty)?;
-    let keys = Keys::generate();
+    let mut keys = Keys::generate();
+    while keys.public_key() == seal.pubkey {
+        keys = Keys::generate();
+    }
     let content = nip44::encrypt(
         keys.secret_key(),
         &receiver,
@@ -179,9 +263,13 @@ fn validate_pow_difficulty(pow_difficulty: u8) -> Result<(), PeelerError> {
 /// public key, which is visible on the wire) so observers cannot invert the
 /// timestamp tweak to recover the real send time.
 fn tweaked_gift_wrap_timestamp(ephemeral: &Keys) -> Timestamp {
+    tweaked_timestamp_with_domain(b"marmot-nip59-timestamp-tweak\0", ephemeral)
+}
+
+fn tweaked_timestamp_with_domain(domain: &[u8], ephemeral: &Keys) -> Timestamp {
     let secret = zeroize::Zeroizing::new(ephemeral.secret_key().secret_bytes());
     let mut hasher = Sha256::new();
-    hasher.update(b"marmot-nip59-timestamp-tweak\0");
+    hasher.update(domain);
     hasher.update(secret.as_slice());
     let digest = hasher.finalize();
     let sample = u64::from_be_bytes([

@@ -19,7 +19,7 @@ use cgka_traits::agent_text_stream::{
 };
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID,
-    NostrRoutingV1, default_group_components,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, default_group_components,
 };
 #[expect(
     deprecated,
@@ -169,6 +169,7 @@ pub use cgka_traits::EventSizeClass;
 pub use cgka_traits::engine::{
     SupersededIntentKind, SupersededIntentOutcome, SupersededIntentReport,
 };
+pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use emoji_sets::{
     AppEmojiSet, AppEmojiSetAsset, AppEmojiSetCover, AppEmojiSetEmoji, AppEmojiSetInstallResult,
     AppEmojiSetSyncResult, AppEmojiSkip, AppEmojiSkipReason, AppInstalledCustomEmoji,
@@ -5794,13 +5795,7 @@ impl MarmotApp {
         } else {
             None
         };
-        let sealer: Arc<dyn cgka_traits::peeler::InboxSealer> =
-            Arc::new(client::audit_v5_probe::ProbeSealer {
-                inner: NostrInboxSealer::new(nostr_signer.clone(), clock.clone()),
-                slot: audit_v5_peel_slot.clone(),
-                storage: self.account_storage(label)?.app_storage(),
-                pairing: pairing_inbox.clone(),
-            });
+        let app_storage = self.account_storage(label)?.app_storage();
         let session_path = self.account_dir(label).join(SESSION_DB_FILE);
         // The engine gets its own connection to `session.sqlite`, which no
         // cache holds. Open and register it under storage-open admission so
@@ -5830,6 +5825,16 @@ impl MarmotApp {
                 .register(&lifecycle, storage.closer());
             (storage, started.elapsed())
         };
+        let sealer: Arc<dyn cgka_traits::peeler::InboxSealer> =
+            Arc::new(client::audit_v5_probe::ProbeSealer {
+                inner: NostrInboxSealer::new(nostr_signer.clone(), clock.clone())
+                    .with_welcome_wrap_key_source(Arc::new(engine_storage.clone()))
+                    .with_welcome_receive_policy(self.inner.config.welcome_receive_policy),
+                slot: audit_v5_peel_slot.clone(),
+                storage: app_storage.clone(),
+                account_storage: Some(engine_storage.clone()),
+                pairing: pairing_inbox.clone(),
+            });
         // Optional forensic audit log. Enable `AuditLogSettings` before opening
         // an account session to record per-account/device JSONL at
         // `<account_dir>/audit-<engine_id>-v5.jsonl`. The v5 schema contains
@@ -5843,6 +5848,7 @@ impl MarmotApp {
             sealer,
         )
         .account_identity_proof_signer(signer.as_proof_signer())
+        .welcome_author_block_checker(Arc::new(app_storage))
         .maintenance_sources(clock, entropy)
         .feature_registry(app_feature_registry())
         .supported_app_components(self.supported_app_component_ids());
@@ -9094,6 +9100,7 @@ impl MarmotApp {
         // through an admin's activation (item 2.4). Advertising it makes
         // leaves eligible and lets this device join groups that require it.
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+        components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         if self.device_groups_enabled() {
             components.insert(DEVICE_ROSTER_COMPONENT_ID);
         }
@@ -9136,6 +9143,7 @@ impl MarmotApp {
         metadata: &marmot_session::KeyPackageMetadata,
     ) -> bool {
         metadata.protocol_profile == cgka_traits::group::ProtocolProfile::Current
+            && metadata.welcome_wrap_key.is_some()
             && self
                 .supported_app_component_ids()
                 .iter()

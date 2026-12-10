@@ -52,11 +52,13 @@ pub use app_components::{
     GROUP_MESSAGE_RETENTION_COMPONENT_ID, GROUP_PROFILE_COMPONENT, GROUP_PROFILE_COMPONENT_ID,
     GROUP_REINIT_COMPONENT, GROUP_REINIT_COMPONENT_ID, LEAF_INSTANCE_COMPONENT,
     LEAF_INSTANCE_COMPONENT_ID, LEAF_INSTANCE_ID_LEN, LeafInstanceV1, NOSTR_ROUTING_COMPONENT,
-    NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, SAFE_AAD_COMPONENT_ID,
-    SUITE_SLOT_DERIVATION_DOMAIN, decode_components_list, decode_leaf_instance_v1,
-    decode_nostr_routing_v1, decode_quic_varint, default_group_components, derive_suite_slot,
-    derive_suite_slot_hex, encode_component_vectors, encode_components_list,
-    encode_leaf_instance_v1, encode_nostr_routing_v1, parse_canonical_slot_id,
+    NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, NostrWelcomeWrapKeyV1,
+    SAFE_AAD_COMPONENT_ID, SUITE_SLOT_DERIVATION_DOMAIN, decode_components_list,
+    decode_leaf_instance_v1, decode_nostr_routing_v1, decode_nostr_welcome_wrap_key_v1,
+    decode_quic_varint, default_group_components, derive_suite_slot, derive_suite_slot_hex,
+    encode_component_vectors, encode_components_list, encode_leaf_instance_v1,
+    encode_nostr_routing_v1, encode_nostr_welcome_wrap_key_v1, parse_canonical_slot_id,
 };
 pub use app_event::{
     AppMessageRetentionDecision, EVENT_REF_TAG, GROUP_SYSTEM_TYPE_GROUP_DISBANDED,
@@ -97,7 +99,8 @@ pub use group_recovery::{
 };
 pub use ingest::{
     DeferredStallEvidence, DeferredStallRow, IngestOutcome, InputRejectionCategory,
-    LocalIngestState, PeeledContent, PeeledMessage, ProposalRejectionCategory, StaleReason,
+    LocalIngestState, PeeledContent, PeeledMessage, PqWelcomeProvenance, ProposalRejectionCategory,
+    StaleReason,
 };
 pub use maintenance::{
     DurableGroupEvolution, DurableTransportFanout, EntropySource, GroupEvolutionPhase,
@@ -113,7 +116,11 @@ pub use message::{
     MessageRecord, MessageState, OwnApplicationConvergenceStamp, OwnCommitConvergenceStamp,
     StoredMessagePayload,
 };
-pub use peeler::{GroupMessageMetadata, InboxSealer, TransportPeeler};
+pub use peeler::{
+    GroupMessageMetadata, InboxSealer, LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+    PQ_WELCOME_DELIVERY_KIND_REINIT, PqWelcomeWrapTarget, TransportPeeler,
+    WelcomeAuthorBlockChecker, WelcomeReceivePolicy, WelcomeWrapKeySource,
+};
 pub use polls::{
     MARMOT_APP_EVENT_KIND_POLL, MARMOT_APP_EVENT_KIND_POLL_RESPONSE, PollDefinition, PollError,
     PollOptionDefinition, PollOptionResult, PollProjection, PollType, PollVote, PollVotePage,

@@ -139,6 +139,7 @@ impl InboxSealer for MockSealer {
                 key_package_event_id: None,
                 ratchet_tree_reference: None,
                 key_package_ref: None,
+                pq_welcome: None,
             },
             origin: msg.clone(),
         })
@@ -241,10 +242,9 @@ async fn session_runs_on_a_host_opened_connection_the_host_can_close() {
     assert!(
         matches!(
             &error,
-            EngineError::Backend(detail)
-                if detail == "key_package build: StorageError"
+            EngineError::Storage(cgka_traits::StorageError::Closed(_))
         ),
-        "fresh generation must report the host-closed OpenMLS store, got {error:?}"
+        "fresh generation must report the host-closed storage, got {error:?}"
     );
     assert!(storage.is_closed());
 }
@@ -1608,6 +1608,7 @@ async fn group_scoped_account_records_answer_only_for_live_groups() {
                 local_copy_install_epoch: EpochId(0),
                 self_removed_sibling_slots: Default::default(),
                 local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
                 device_roster_departures: Vec::new(),
                 leaf_incarnations: Default::default(),
                 reinit_offers: Vec::new(),
@@ -3106,6 +3107,7 @@ async fn deferred_hydration_background_drain_recovers_deferred_reinit_welcome_af
                     key_package_event_id: None,
                     key_package_ref: None,
                     ratchet_tree: None,
+                    pq_welcome: None,
                 }),
             })
             .unwrap();
@@ -3218,6 +3220,7 @@ async fn deferred_hydration_background_drain_recovers_deferred_reinit_welcome_af
                     key_package_event_id: None,
                     key_package_ref: None,
                     ratchet_tree: None,
+                    pq_welcome: None,
                 }),
             })
             .unwrap();

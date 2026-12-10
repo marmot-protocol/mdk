@@ -10,6 +10,33 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+/// Partition prefix stored in `held_ratchet_tree_welcomes.transport_sender_hex`
+/// for identity-free (`kind 442`) external-ratchet-tree Welcomes so they are
+/// bounded separately from sender-identified deliveries.
+pub const IDENTITY_FREE_HELD_SENDER_PREFIX: &str = "kp:";
+/// Default maximum held identity-free external-tree Welcomes retained per target KeyPackage.
+pub const DEFAULT_MAX_HELD_IDENTITY_FREE_PER_KEY_PACKAGE: usize = 4;
+/// Default maximum total held identity-free external-tree Welcomes retained per account.
+pub const DEFAULT_MAX_HELD_IDENTITY_FREE_PER_ACCOUNT: usize = 16;
+
+/// Construct the partitioned lookup key stored in
+/// `held_ratchet_tree_welcomes.transport_sender_hex` for an identity-free
+/// (`kind 442`) Welcome targeting `key_package_ref`.
+#[must_use]
+pub fn identity_free_held_partition_key(key_package_ref: &[u8]) -> String {
+    format!(
+        "{IDENTITY_FREE_HELD_SENDER_PREFIX}{}",
+        hex::encode(key_package_ref)
+    )
+}
+
+/// Whether `transport_sender_hex` belongs to the isolated identity-free
+/// (`kind 442`) held-delivery sub-bound partition.
+#[must_use]
+pub fn is_identity_free_held_partition(transport_sender_hex: &str) -> bool {
+    transport_sender_hex.starts_with(IDENTITY_FREE_HELD_SENDER_PREFIX)
+}
+
 /// Origin category for a held or expired external-ratchet-tree Welcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,15 +166,36 @@ fn decode_expired_row(
 
 impl SqliteAppStorage {
     /// Store a newly held external-ratchet-tree Welcome while enforcing R10
-    /// per-sender and per-account held caps by evicting the oldest entries
-    /// first. Does not overwrite an already-held delivery with the same id.
+    /// per-bucket (`sender` or `kp:<ref>`) and per-account-partition held caps
+    /// by evicting the oldest entries first. Does not overwrite an already-held
+    /// delivery with the same id.
+    ///
+    /// Identity-free (`kind 442`, `"kp:<ref>"`) entries are automatically
+    /// partitioned from sender-identified deliveries so a flood of forged
+    /// `kind 442` deliveries cannot evict sender-identified deliveries.
     pub fn upsert_held_ratchet_tree_welcome(
         &self,
         row: &HeldRatchetTreeWelcome,
-        max_per_sender: usize,
+        max_per_bucket: usize,
         max_per_account: usize,
     ) -> StorageResult<HeldRatchetTreeUpsertOutcome> {
-        if max_per_sender == 0 || max_per_account == 0 {
+        let identity_free = is_identity_free_held_partition(&row.transport_sender_hex);
+        self.upsert_held_ratchet_tree_welcome_in_partition(
+            row,
+            max_per_bucket,
+            max_per_account,
+            identity_free,
+        )
+    }
+
+    fn upsert_held_ratchet_tree_welcome_in_partition(
+        &self,
+        row: &HeldRatchetTreeWelcome,
+        max_per_bucket: usize,
+        max_per_account_partition: usize,
+        identity_free_partition: bool,
+    ) -> StorageResult<HeldRatchetTreeUpsertOutcome> {
+        if max_per_bucket == 0 || max_per_account_partition == 0 {
             return Ok(HeldRatchetTreeUpsertOutcome::default());
         }
         self.with_transaction(|| {
@@ -198,8 +246,8 @@ impl SqliteAppStorage {
             .map_err(|_| StorageError::Serialization("sender count overflow".into()))?;
 
             let mut evicted_sender = 0usize;
-            if sender_count > max_per_sender {
-                let excess = sender_count - max_per_sender;
+            if sender_count > max_per_bucket {
+                let excess = sender_count - max_per_bucket;
                 evicted_sender = conn
                     .execute_cached(
                         "DELETE FROM held_ratchet_tree_welcomes
@@ -218,26 +266,44 @@ impl SqliteAppStorage {
                     .storage()?;
             }
 
-            let total_count: usize = usize::try_from(i64_to_u64(
-                conn.query_row_cached("SELECT COUNT(*) FROM held_ratchet_tree_welcomes", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .storage()?,
+            let (count_sql, evict_sql) = if identity_free_partition {
+                (
+                    "SELECT COUNT(*) FROM held_ratchet_tree_welcomes
+                     WHERE transport_sender_hex GLOB 'kp:*'",
+                    "DELETE FROM held_ratchet_tree_welcomes
+                     WHERE delivery_id_hex IN (
+                         SELECT delivery_id_hex FROM held_ratchet_tree_welcomes
+                         WHERE transport_sender_hex GLOB 'kp:*' AND delivery_id_hex != ?1
+                         ORDER BY received_at ASC, delivery_id_hex ASC
+                         LIMIT ?2
+                     )",
+                )
+            } else {
+                (
+                    "SELECT COUNT(*) FROM held_ratchet_tree_welcomes
+                     WHERE transport_sender_hex NOT GLOB 'kp:*'",
+                    "DELETE FROM held_ratchet_tree_welcomes
+                     WHERE delivery_id_hex IN (
+                         SELECT delivery_id_hex FROM held_ratchet_tree_welcomes
+                         WHERE transport_sender_hex NOT GLOB 'kp:*' AND delivery_id_hex != ?1
+                         ORDER BY received_at ASC, delivery_id_hex ASC
+                         LIMIT ?2
+                     )",
+                )
+            };
+
+            let partition_count: usize = usize::try_from(i64_to_u64(
+                conn.query_row_cached(count_sql, [], |r| r.get::<_, i64>(0))
+                    .storage()?,
             )?)
             .map_err(|_| StorageError::Serialization("account held count overflow".into()))?;
 
             let mut evicted_account = 0usize;
-            if total_count > max_per_account {
-                let excess = total_count - max_per_account;
+            if partition_count > max_per_account_partition {
+                let excess = partition_count - max_per_account_partition;
                 evicted_account = conn
                     .execute_cached(
-                        "DELETE FROM held_ratchet_tree_welcomes
-                         WHERE delivery_id_hex IN (
-                             SELECT delivery_id_hex FROM held_ratchet_tree_welcomes
-                             WHERE delivery_id_hex != ?1
-                             ORDER BY received_at ASC, delivery_id_hex ASC
-                             LIMIT ?2
-                         )",
+                        evict_sql,
                         params![&row.delivery_id_hex, usize_to_i64(excess)?],
                     )
                     .storage()?;
@@ -1329,6 +1395,100 @@ mod tests {
                 .map(|r| r.kind)
                 .collect::<Vec<_>>(),
             vec![HeldRatchetTreeWelcomeKind::External]
+        );
+    }
+
+    #[test]
+    fn identity_free_held_sub_bound_isolates_floods_from_sender_identified_welcomes() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+
+        // Fill two sender-identified held rows at full sender-identified cap (= 2).
+        for idx in 1..=2 {
+            let outcome = app
+                .upsert_held_ratchet_tree_welcome(
+                    &held_row(
+                        idx,
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        100 + idx as u64,
+                        200,
+                        HeldRatchetTreeWelcomeKind::External,
+                    ),
+                    2,
+                    2,
+                )
+                .unwrap();
+            assert!(outcome.inserted_or_updated);
+            assert_eq!(outcome.evicted_sender, 0);
+            assert_eq!(outcome.evicted_account, 0);
+        }
+
+        // Flood identity-free `kind 442` holds across distinct KeyPackageRefs with
+        // per-KP cap = 2 and identity-free per-account cap = 3.
+        let kp_a = identity_free_held_partition_key(&[0x11; 32]);
+        let kp_b = identity_free_held_partition_key(&[0x22; 32]);
+        for idx in 10..=12 {
+            app.upsert_held_ratchet_tree_welcome(
+                &held_row(
+                    idx,
+                    &kp_a,
+                    300 + idx as u64,
+                    400,
+                    HeldRatchetTreeWelcomeKind::External,
+                ),
+                2,
+                3,
+            )
+            .unwrap();
+        }
+        // Only the 2 newest rows for kp_a should remain.
+        assert!(
+            app.get_held_ratchet_tree_welcome(&format!("{:064x}", 10))
+                .unwrap()
+                .is_none()
+        );
+        for idx in 13..=14 {
+            app.upsert_held_ratchet_tree_welcome(
+                &held_row(
+                    idx,
+                    &kp_b,
+                    500 + idx as u64,
+                    600,
+                    HeldRatchetTreeWelcomeKind::External,
+                ),
+                2,
+                3,
+            )
+            .unwrap();
+        }
+
+        // Sender-identified rows must remain untouched! Identity-free partition has 3 rows.
+        let held = app.list_held_ratchet_tree_welcomes().unwrap();
+        let sender_rows: Vec<_> = held
+            .iter()
+            .filter(|r| !is_identity_free_held_partition(&r.transport_sender_hex))
+            .map(|r| r.delivery_id_hex.as_str())
+            .collect();
+        let kp_rows: Vec<_> = held
+            .iter()
+            .filter(|r| is_identity_free_held_partition(&r.transport_sender_hex))
+            .map(|r| r.delivery_id_hex.as_str())
+            .collect();
+        assert_eq!(sender_rows.len(), 2);
+        assert_eq!(kp_rows.len(), 3);
+        assert!(
+            held.iter()
+                .any(|r| r.delivery_id_hex == format!("{:064x}", 1))
+        );
+        assert!(
+            held.iter()
+                .any(|r| r.delivery_id_hex == format!("{:064x}", 2))
+        );
+        assert!(
+            app.get_held_ratchet_tree_welcome(&format!("{:064x}", 11))
+                .unwrap()
+                .is_none(),
+            "oldest remaining identity-free row should be evicted by kp_b flood"
         );
     }
 }

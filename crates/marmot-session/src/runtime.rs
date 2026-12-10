@@ -2358,6 +2358,13 @@ where
                 self.current_publication_superseded_for(ciphersuite, lifecycle)
                     .then_some("slot_publication_superseded")
             })
+            .or_else(|| {
+                lifecycle
+                    .current_key_package_ref
+                    .as_deref()
+                    .is_some_and(|kp_ref| self.key_package_wrap_key_predates_group_forget(kp_ref))
+                    .then_some("wrap_key_predates_group_forget")
+            })
     }
 
     fn current_key_package_republish_fallback(
@@ -3131,8 +3138,9 @@ where
     /// other than a Welcome consuming it: there is none, it has expired, its
     /// weekly refresh is due, the generator policy changed, the capabilities
     /// this client supports changed (`foundation/key-packages.md`, "Refreshing
-    /// a slot"), or the slot was withdrawn at sign-out or served a foreign
-    /// publication at least as new.
+    /// a slot"), its `0x8014` wrap key predates a local group forget, or the
+    /// slot was withdrawn at sign-out or served a foreign publication at least
+    /// as new.
     pub(super) fn current_key_package_replacement_due_for(
         &self,
         ciphersuite: u16,
@@ -3150,13 +3158,18 @@ where
             || !lifecycle.upgrade_rotation_recorded
             || lifecycle.generation_revision < KEY_PACKAGE_GENERATION_REVISION
             || !self.advertises_current_capabilities_for(ciphersuite, current)
+            || lifecycle
+                .current_key_package_ref
+                .as_deref()
+                .is_some_and(|kp_ref| self.key_package_wrap_key_predates_group_forget(kp_ref))
     }
 
     /// Whether `pending` must be replaced before it is published: expired,
     /// built by an older generator revision, superseded in the slot (staged
     /// before its withdrawal, or no newer than a foreign publication found
-    /// there), or built without the capabilities this device now advertises,
-    /// such as a device tag once this device tags (mdk#2628 3.1d).
+    /// there), its `0x8014` wrap key predates a local group forget, or built
+    /// without the capabilities this device now advertises, such as a device
+    /// tag once this device tags (mdk#2628 3.1d).
     pub(super) fn pending_replacement_obsolete_for(
         &self,
         ciphersuite: u16,
@@ -3172,6 +3185,7 @@ where
                 pending.authored_created_at,
             )
             || !self.advertises_current_capabilities_for(ciphersuite, &pending.key_package)
+            || self.key_package_wrap_key_predates_group_forget(&pending.key_package_ref)
     }
 
     pub(super) fn pending_replacement_obsolete(
@@ -3195,6 +3209,37 @@ where
         self.session
             .key_package_advertises_current_capabilities_for(ciphersuite, key_package)
             .unwrap_or(true)
+    }
+
+    fn key_package_wrap_key_predates_group_forget(&self, key_package_ref: &[u8]) -> bool {
+        use cgka_traits::storage::{GroupStorage as _, KeyPackageBundleStorage as _};
+        let cutoff = match self.session.storage.max_group_local_reset_cutoff() {
+            Ok(Some(cutoff)) => cutoff,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "key_package_wrap_key_predates_group_forget",
+                    error_kind = cgka_traits::EngineError::Storage(error).privacy_safe_kind(),
+                    "failed to read local group reset cutoff while checking KeyPackage staleness"
+                );
+                return false;
+            }
+        };
+        let wrap_key = match self.session.storage.welcome_wrap_key(key_package_ref) {
+            Ok(Some(wrap_key)) => wrap_key,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "key_package_wrap_key_predates_group_forget",
+                    error_kind = cgka_traits::EngineError::Storage(error).privacy_safe_kind(),
+                    "failed to read 0x8014 wrap key while checking KeyPackage staleness"
+                );
+                return false;
+            }
+        };
+        wrap_key.created_at <= cutoff
     }
 
     pub fn key_package_has_pending_fanout(&self) -> AccountResult<bool> {
@@ -5759,6 +5804,7 @@ where
                         key_package_ref: None,
                         relays: Vec::new(),
                         ratchet_tree_reference: None,
+                        pq_wrap: None,
                     })
                     .ratchet_tree_reference = Some(reference.clone());
                 welcome
@@ -6857,6 +6903,16 @@ where
         Ok(self
             .session
             .key_package_supports_ratchet_tree_reference(kp)?)
+    }
+
+    /// See `Engine::private_key_package_supports_ratchet_tree_reference`.
+    pub fn private_key_package_supports_ratchet_tree_reference(
+        &self,
+        kp: &KeyPackage,
+    ) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .private_key_package_supports_ratchet_tree_reference(kp)?)
     }
 
     pub fn measure_inline_invite_welcomes(
@@ -12797,6 +12853,7 @@ mod tests {
                     key_package_event_id: None,
                     ratchet_tree_reference: None,
                     key_package_ref: None,
+                    pq_welcome: None,
                 },
                 origin: msg.clone(),
             })

@@ -90,6 +90,18 @@ impl GroupStorage for SqliteAccountStorage {
             .transpose()
     }
 
+    fn max_group_local_reset_cutoff(&self) -> StorageResult<Option<cgka_traits::Timestamp>> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT MAX(forgotten_at) FROM locally_forgotten_groups",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .storage()?
+            .map(|at| crate::base::codec::i64_to_u64(at).map(cgka_traits::Timestamp))
+            .transpose()
+    }
+
     fn complete_group_local_reset(&self, id: &GroupId) -> StorageResult<()> {
         let conn = self.lock()?;
         crate::cross::groups::clear_media_barrier_on_rejoin(&conn, id)?;
@@ -562,6 +574,7 @@ mod tests {
         group.join_epoch = EpochId(2);
         group.local_copy_install_epoch = EpochId(4);
         group.local_copy_welcome_created_at = Some(Timestamp(1_800_000_000));
+        group.local_copy_welcome_created_at_is_lower_bound = true;
         store.put_group(&group).unwrap();
         assert_eq!(store.get_group(&group.id).unwrap(), group);
     }
