@@ -102,6 +102,8 @@ mod maintenance_due;
 pub use maintenance_due::MaintenanceDue;
 mod own_slot;
 pub use own_slot::{ForeignSlotOutcome, ForeignSlotPublication};
+mod reinit_auto_upgrade;
+pub use reinit_auto_upgrade::ReInitAutoUpgradeTiers;
 mod private_key_packages;
 mod removed_device_slot;
 mod removed_slot_expiry;
@@ -162,6 +164,9 @@ const COMPONENT_MIGRATION_RECHECK: Duration = Duration::from_secs(10 * 60);
 /// The upper bound of the random delay before an automatic account-devices
 /// activation (`runtime/account_devices_activation.rs`).
 const ACCOUNT_DEVICES_ACTIVATION_DELAY_MAX_SECS: u64 = 15 * 60;
+/// The upper bound of each random delay before an automatic `ReInit`
+/// request or Commit (`runtime/reinit_auto_upgrade.rs`).
+const REINIT_AUTO_UPGRADE_DELAY_MAX_SECS: u64 = 15 * 60;
 const TRANSPORT_FANOUT_RETENTION_SECS: u64 = 24 * 60 * 60;
 /// How long a due self-update waits for the group's previous commit to reach
 /// every group relay (mdk#2255). The owed relays keep being retried, backing
@@ -227,6 +232,10 @@ pub struct MaintenanceTiming {
     /// Upper bound of the random delay between finding a group eligible for
     /// automatic account-devices activation and committing it.
     pub account_devices_activation_delay_max: Duration,
+    /// Upper bound of each random delay before an automatic `ReInit` step:
+    /// between finding a group ready for it and sending its `kind 462`
+    /// request, and again before committing the `ReInit`.
+    pub reinit_auto_upgrade_delay_max: Duration,
 }
 
 impl MaintenanceTiming {
@@ -240,6 +249,7 @@ impl MaintenanceTiming {
             eose_timeout: Duration::ZERO,
             post_eose_grace: Duration::ZERO,
             account_devices_activation_delay_max: Duration::ZERO,
+            reinit_auto_upgrade_delay_max: Duration::ZERO,
         }
     }
 
@@ -260,6 +270,7 @@ impl Default for MaintenanceTiming {
             account_devices_activation_delay_max: Duration::from_secs(
                 ACCOUNT_DEVICES_ACTIVATION_DELAY_MAX_SECS,
             ),
+            reinit_auto_upgrade_delay_max: Duration::from_secs(REINIT_AUTO_UPGRADE_DELAY_MAX_SECS),
         }
     }
 }
@@ -985,6 +996,15 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// When each group found eligible is due its automatic account-devices
     /// activation, by the wall clock. In memory only.
     account_devices_activation_due: HashMap<GroupId, Timestamp>,
+    /// Which groups this device upgrades with an automatic `ReInit`
+    /// (`runtime/reinit_auto_upgrade.rs`). The host sets it; off by default.
+    reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers,
+    /// The latest received `kind 462` per group that this device owes a
+    /// `kind 463` answer to. In memory only: the admin asks again.
+    reinit_offers_owed: HashMap<GroupId, reinit_auto_upgrade::OwedReInitOffer>,
+    /// Whether the engine was read for `ReInit` Phase 2s this device owes
+    /// since the last one may have come due.
+    reinit_phase2_checked: bool,
     /// Secondary maintenance writes must not discard committed session effects.
     /// Keep their group-scoped reconciliation owned until a quiet retry succeeds.
     pending_leaf_reconciliations: HashMap<GroupId, Option<Timestamp>>,
@@ -1112,6 +1132,9 @@ where
             component_migration_checked_at: HashMap::new(),
             account_devices_auto_activation: false,
             account_devices_activation_due: HashMap::new(),
+            reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::default(),
+            reinit_offers_owed: HashMap::new(),
+            reinit_phase2_checked: false,
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),
@@ -1335,6 +1358,7 @@ where
             self.pending_leaf_reconciliations.remove(hop);
             self.component_migration_checked_at.remove(hop);
             self.account_devices_activation_due.remove(hop);
+            self.reinit_offers_owed.remove(hop);
         }
         self.unread_welcome_groups
             .retain(|id| !all_hops.contains(id));
@@ -4946,6 +4970,11 @@ where
             }
         }
         boxed(|| self.activate_due_account_devices(held, &mut output)).await?;
+        if !self.maintenance_paused {
+            boxed(|| self.answer_owed_reinit_requests(&mut output)).await?;
+            boxed(|| self.send_due_reinit_auto_upgrades(&live_groups, held, &mut output)).await?;
+            boxed(|| self.complete_owed_reinit_phase2(&mut output)).await?;
+        }
         if let Some(mut delivery) = rollbacks {
             self.seal_rollback_batch = None;
             let mut recovered = std::mem::take(&mut delivery.batch.output);
@@ -4990,7 +5019,8 @@ where
             } else {
                 Ok(())
             }
-            .and_then(|()| self.schedule_account_devices_activation(group_id, now, recheck));
+            .and_then(|()| self.schedule_account_devices_activation(group_id, now, recheck))
+            .and_then(|()| self.schedule_reinit_auto_upgrade(group_id, now, recheck));
             if let Err(error) = scheduled {
                 tracing::warn!(
                     target: TRACE_TARGET,
@@ -7355,6 +7385,7 @@ where
         output.absorb_session_effects(effects, &mut queue);
         self.publish_queue(&mut output, &mut queue, context).await?;
         self.reconcile_confirmed_own_leaf_rotations(&output.events);
+        self.note_reinit_events(&output.events);
         let superseded = self.reconcile_superseded_maintenance(&output.events)?;
         output.superseded_intents.extend(superseded);
         Ok(output)

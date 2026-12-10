@@ -530,6 +530,7 @@ mod tests {
             post_join_history: None,
             reinit_request: None,
             reinit_candidates: Vec::new(),
+            reinit_auto_upgrade: None,
         };
         store.put_group_maintenance(&state).unwrap();
         assert!(!store.post_join_work_owed().unwrap(), "no fetch");
@@ -644,6 +645,7 @@ mod tests {
             post_join_history: None,
             reinit_request: None,
             reinit_candidates: Vec::new(),
+            reinit_auto_upgrade: None,
         };
         store.put_group_maintenance(&enrolled(gid(1))).unwrap();
         store.put_group_maintenance(&enrolled(gid(2))).unwrap();
@@ -677,6 +679,7 @@ mod tests {
             }),
             reinit_request: None,
             reinit_candidates: Vec::new(),
+            reinit_auto_upgrade: None,
         };
         store.put_group_maintenance(&state).unwrap();
         let obligation = MaintenanceObligation {
@@ -920,6 +923,7 @@ mod tests {
             post_join_history: None,
             reinit_request: None,
             reinit_candidates: Vec::new(),
+            reinit_auto_upgrade: None,
         };
         store.put_group_maintenance(&base_state(1)).unwrap();
 

@@ -1680,6 +1680,101 @@ impl AccountDeviceSession {
         })
     }
 
+    /// See [`cgka_engine::engine::Engine::reinit_readiness`].
+    pub fn reinit_readiness(
+        &self,
+        group_id: &GroupId,
+        target_ciphersuite: u16,
+    ) -> SessionResult<cgka_engine::reinit::ReInitReadiness> {
+        let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
+        Ok(self.engine.reinit_readiness(group_id, target)?)
+    }
+
+    /// See [`cgka_engine::engine::Engine::reinit_phase2_owed_group_ids`].
+    pub fn reinit_phase2_owed_group_ids(&self) -> SessionResult<Vec<GroupId>> {
+        Ok(self.engine.reinit_phase2_owed_group_ids()?)
+    }
+
+    /// Send a `kind 462` KeyPackage request for `target_ciphersuite` under
+    /// `request_id`; see
+    /// [`cgka_engine::engine::Engine::send_reinit_key_package_request`].
+    pub async fn send_reinit_key_package_request(
+        &mut self,
+        group_id: &GroupId,
+        target_ciphersuite: u16,
+        request_id: String,
+    ) -> SessionResult<SessionEffects> {
+        let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
+        let _selection = self.pause_welcome_publishes().await;
+        let result =
+            self.engine
+                .send_reinit_key_package_request(group_id, target, Some(request_id));
+        self.refresh_welcome_holds();
+        Ok(self.collect_effects(vec![result?]))
+    }
+
+    /// Answer a received `kind 462` request with this device's `kind 463`
+    /// offer, or `None` when none is owed; see
+    /// [`cgka_engine::engine::Engine::respond_to_reinit_request`].
+    pub async fn respond_to_reinit_request(
+        &mut self,
+        group_id: &GroupId,
+        sender_leaf_index: u32,
+        sender: &MemberId,
+        event: &cgka_traits::MarmotAppEvent,
+    ) -> SessionResult<Option<SessionEffects>> {
+        let _selection = self.pause_welcome_publishes().await;
+        let result =
+            self.engine
+                .respond_to_reinit_request(group_id, sender_leaf_index, sender, event);
+        self.refresh_welcome_holds();
+        Ok(result?.map(|result| self.collect_effects(vec![result])))
+    }
+
+    /// Stage this device's `ReInit` Commit of `group_id` to
+    /// `target_ciphersuite`; see
+    /// [`cgka_engine::engine::Engine::prepare_reinit_commit`].
+    pub async fn prepare_reinit_commit(
+        &mut self,
+        group_id: &GroupId,
+        target_ciphersuite: u16,
+    ) -> SessionResult<SessionEffects> {
+        let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
+        let _selection = self.pause_welcome_publishes().await;
+        let result = self.engine.prepare_reinit_commit(group_id, target, None);
+        self.refresh_welcome_holds();
+        Ok(self.collect_effects(vec![result?]))
+    }
+
+    /// Create `G_new` as the `primary_creator` of `old_group_id`'s settled
+    /// `ReInit` (Phase 2) and hand its Epoch-1 Welcomes to the founding
+    /// Welcome path, as a create does. The effects carry
+    /// [`GroupEvent::GroupCreated`] for `G_new`. Phase 2 is idempotent: a
+    /// retry after `G_new` was created returns the same Welcomes.
+    pub async fn complete_reinit_phase2(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> SessionResult<SessionEffects> {
+        let _selection = self.pause_welcome_publishes().await;
+        let output = self.engine.complete_reinit_phase2(old_group_id);
+        self.refresh_welcome_holds();
+        let output = output?;
+        let new_group_id = output.new_group_id.clone();
+        let mut effects = self
+            .create_effects(
+                &new_group_id,
+                SendResult::FoundingGroupCreated {
+                    welcomes: output.welcomes,
+                },
+                &HashMap::new(),
+            )
+            .await?;
+        effects.events.push(GroupEvent::GroupCreated {
+            group_id: new_group_id,
+        });
+        Ok(effects)
+    }
+
     /// Fully hydrate one seeded group now. Returns `Ok(true)` when the group
     /// is live after the call (hydrated now, or it already was), `Ok(false)`
     /// when hydration failed and the group moved to the quarantine surface —
@@ -3314,13 +3409,6 @@ impl AccountDeviceSession {
         self.collect_effects(vec![])
     }
 
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(
-            dead_code,
-            reason = "only test-support callers read the epoch through the session"
-        )
-    )]
     pub fn epoch(&self, group_id: &GroupId) -> Result<EpochId, EngineError> {
         self.engine.epoch(group_id)
     }
