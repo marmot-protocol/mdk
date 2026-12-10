@@ -64,6 +64,7 @@ fn bundle(chat: &[u8], events: Vec<BundledEvent>) -> HistoryBundle {
     let at = |event: &BundledEvent| ChatPosition::of(&event.event, event.epoch);
     let mut bundle = HistoryBundle::new(
         chat,
+        &[],
         at(events.first().unwrap()),
         at(events.last().unwrap()),
     );
@@ -665,6 +666,72 @@ fn an_index_that_breaks_the_format_is_refused_whole() {
         refusal(BackupIndex::decode(null_expiry.as_bytes())),
         "backup_format"
     );
+}
+
+/// An index records the writer's `ReInit` links only as `v: 2`, and is
+/// refused whole when they do not form chains.
+#[test]
+fn an_index_carries_reinit_lineage_only_as_v2_and_refuses_broken_chains() {
+    let link = |predecessor: &str, successor: &str| ReInitLink {
+        predecessor: predecessor.into(),
+        successor: successor.into(),
+        old_epoch: 4,
+        ciphersuite: 0x0021,
+    };
+    let (g1, g2, g3, g4) = (
+        "a1".repeat(16),
+        "b2".repeat(16),
+        "c3".repeat(16),
+        "d4".repeat(16),
+    );
+    let mut index = BackupIndex::new(10, &WRITER);
+    index.set_lineage(Vec::new());
+    assert!(
+        !String::from_utf8(index.encode().unwrap())
+            .unwrap()
+            .contains("lineage"),
+        "an account without ReInits writes the v1 index it always did"
+    );
+    assert_eq!(index.v, 1);
+    index.set_lineage(vec![link(&g1, &g2), link(&g2, &g3), link(&g4, &g1)]);
+    assert_eq!(index.v, 2);
+    assert_eq!(
+        BackupIndex::decode(&index.encode().unwrap()).unwrap(),
+        index
+    );
+
+    let broken: [(&str, u64, Option<Vec<ReInitLink>>); 8] = [
+        ("v1 with lineage", 1, Some(vec![link(&g1, &g2)])),
+        ("v2 without lineage", 2, None),
+        ("v2 with no links", 2, Some(Vec::new())),
+        ("cycle", 2, Some(vec![link(&g1, &g2), link(&g2, &g1)])),
+        (
+            "a chain into a cycle",
+            2,
+            Some(vec![link(&g1, &g2), link(&g2, &g3), link(&g3, &g2)]),
+        ),
+        (
+            "a group replaced twice",
+            2,
+            Some(vec![link(&g1, &g2), link(&g1, &g3)]),
+        ),
+        (
+            "a group replacing two",
+            2,
+            Some(vec![link(&g1, &g3), link(&g2, &g3)]),
+        ),
+        ("replaces itself", 2, Some(vec![link(&g1, &g1)])),
+    ];
+    for (case, v, lineage) in broken {
+        let mut broken = index.clone();
+        broken.v = v;
+        broken.lineage = lineage;
+        assert_eq!(
+            refusal(BackupIndex::decode(&broken.encode().unwrap())),
+            "backup_format",
+            "{case}"
+        );
+    }
 }
 
 #[test]

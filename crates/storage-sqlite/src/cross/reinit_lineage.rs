@@ -219,7 +219,8 @@ impl SqliteAccountStorage {
     ///
     /// Keeps `predecessor_group_id_hex` hidden (`reinitialized = 1`, `list_scope = 3`)
     /// so it never surfaces as a duplicate dead chat while its imported messages stitch
-    /// into the canonical head conversation.
+    /// into the canonical head conversation. Returns whether the continuity edge is
+    /// new; an identical edge already held changes nothing.
     pub fn ensure_hidden_reinit_predecessor_for_import(
         &self,
         predecessor_group_id_hex: &str,
@@ -227,7 +228,7 @@ impl SqliteAccountStorage {
         old_group_epoch: u64,
         new_ciphersuite: u16,
         stitched_at: i64,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<bool> {
         let pred_bytes = hex::decode(predecessor_group_id_hex).map_err(|err| {
             StorageError::Serialization(format!("invalid predecessor hex id: {err}"))
         })?;
@@ -323,7 +324,7 @@ impl SqliteAccountStorage {
                 )
                 .storage()?;
             }
-            Ok(())
+            Ok(inserted)
         })
     }
 }
@@ -2295,9 +2296,12 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .ensure_hidden_reinit_predecessor_for_import(&g1_hex, &g2_hex, 1, 0x0020, 600)
-            .unwrap();
+        assert!(
+            store
+                .ensure_hidden_reinit_predecessor_for_import(&g1_hex, &g2_hex, 1, 0x0020, 600)
+                .unwrap(),
+            "the first admission links G1 to G2"
+        );
         let read_class = |head_hex: &str| -> i64 {
             store
                 .lock()
@@ -2312,12 +2316,20 @@ mod tests {
         assert_eq!(read_class(&g2_hex), 5);
 
         // Repeat admission of G1 -> G2 is idempotent and must NOT advance 5 -> 9 -> 13.
-        store
-            .ensure_hidden_reinit_predecessor_for_import(&g1_hex, &g2_hex, 1, 0x0020, 601)
-            .unwrap();
-        store
-            .ensure_hidden_reinit_predecessor_for_import(&g1_hex, &g2_hex, 1, 0x0020, 602)
-            .unwrap();
+        for stitched_at in [601, 602] {
+            assert!(
+                !store
+                    .ensure_hidden_reinit_predecessor_for_import(
+                        &g1_hex,
+                        &g2_hex,
+                        1,
+                        0x0020,
+                        stitched_at
+                    )
+                    .unwrap(),
+                "a repeated admission links nothing new"
+            );
+        }
         assert_eq!(read_class(&g2_hex), 5);
 
         // Newer message arriving in G2 (`hop 1 -> order_class = 5`, `epoch 3 > 2`) counts as unread.

@@ -72,7 +72,7 @@ use crate::backup_archive::{
     seal_backup_bundle, seal_backup_small_state,
 };
 use crate::history_bundle::{
-    ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, is_chat_hex,
+    ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, ReInitLink, is_chat_hex,
 };
 use crate::history_delivery::{MAX_BLOSSOM_BUNDLES, blossom_server_for_endpoint};
 use crate::media::{
@@ -130,6 +130,58 @@ fn canonical_endpoint_key(endpoint: &TransportEndpoint) -> String {
     nostr::prelude::RelayUrl::parse(trimmed)
         .map(|url| url.to_string())
         .unwrap_or_else(|_| trimmed.to_owned())
+}
+
+/// `chats` and every group a `ReInit` chain leads from to one of them: a
+/// predecessor a history import linked is stored but not held until the
+/// client opens again.
+fn with_reinit_predecessors(
+    storage: &storage_sqlite::SqliteAppStorage,
+    mut chats: Vec<GroupId>,
+) -> Result<Vec<GroupId>, AppError> {
+    let mut held = chats
+        .iter()
+        .map(|chat| hex::encode(chat.as_slice()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let edges = storage.list_reinit_continuity_edges()?;
+    // Each pass adds a hop back; the ledger is acyclic, so they end.
+    loop {
+        let found = edges
+            .iter()
+            .filter(|edge| {
+                held.contains(&edge.successor_group_id_hex)
+                    && !held.contains(&edge.predecessor_group_id_hex)
+            })
+            .map(|edge| edge.predecessor_group_id_hex.clone())
+            .collect::<Vec<_>>();
+        if found.is_empty() {
+            return Ok(chats);
+        }
+        for predecessor in found {
+            chats.push(GroupId::new(hex::decode(&predecessor)?));
+            held.insert(predecessor);
+        }
+    }
+}
+
+/// The `ReInit`s whose groups are both among `chats`.
+fn backup_lineage(
+    storage: &storage_sqlite::SqliteAppStorage,
+    chats: &[GroupId],
+) -> Result<Vec<ReInitLink>, AppError> {
+    let chats = chats
+        .iter()
+        .map(|chat| hex::encode(chat.as_slice()))
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(storage
+        .list_reinit_continuity_edges()?
+        .into_iter()
+        .filter(|edge| {
+            chats.contains(&edge.predecessor_group_id_hex)
+                && chats.contains(&edge.successor_group_id_hex)
+        })
+        .map(ReInitLink::from)
+        .collect())
 }
 
 fn backup_error(reason: &'static str) -> AppError {
@@ -268,6 +320,9 @@ pub(crate) struct BackupPass {
 struct BackupWrite {
     writer: DeviceSlotId,
     chats: Vec<GroupId>,
+    /// The `ReInit`s between `chats`, so a reader holding only a newer group
+    /// restores an older one's history into the same conversation.
+    lineage: Vec<ReInitLink>,
 }
 
 /// What a [`BackupPass`] found and built, or why it stopped.
@@ -518,6 +573,7 @@ impl BackupPass {
         self.ledger(move |storage| Ok(storage.app_storage().begin_backup_run(&id, &key, now)?))
             .await?;
         let mut index = BackupIndex::new(now, &write.writer);
+        index.set_lineage(write.lineage.clone());
         for chat in &write.chats {
             let mut after = self.newest_bundles_start(chat).await?;
             for _ in 0..MAX_BLOSSOM_BUNDLES {
@@ -629,10 +685,12 @@ impl BackupPass {
                 storage,
                 &chat,
                 &hex::encode(chat.as_slice()),
+                &[],
                 HISTORY_BUNDLE_MAX_PLAINTEXT,
                 MAX_BLOSSOM_BUNDLES,
                 allow_loopback_http,
             )
+            .map(|(start, _)| start)
         })
         .await
     }
@@ -653,6 +711,7 @@ impl BackupPass {
                 storage,
                 &chat,
                 &hex::encode(chat.as_slice()),
+                &[],
                 after.as_ref(),
                 HISTORY_BUNDLE_MAX_PLAINTEXT,
                 allow_loopback_http,
@@ -915,9 +974,11 @@ impl AppClient {
             );
             None
         } else {
+            let chats = with_reinit_predecessors(&storage, self.backup_chats()?)?;
             Some(BackupWrite {
                 writer: self.own_slot()?,
-                chats: self.backup_chats()?,
+                lineage: backup_lineage(&storage, &chats)?,
+                chats,
             })
         };
         Ok(Some(BackupPass {

@@ -8573,15 +8573,34 @@ impl MarmotApp {
     /// Import a sibling's history for one chat (mdk#2628 4.2a), with the
     /// chat-list refresh in the same transaction. `None` when every event was
     /// already held or skipped.
+    ///
+    /// First links each predecessor of `links` into its successor's
+    /// conversation as a hidden group, newest link first so each successor
+    /// exists before its predecessor links to it, and the rows land in the
+    /// conversation they belong to (mdk#3976); a link that conflicts with one
+    /// already held refuses the whole import. Returns whether any link was
+    /// new.
     pub(crate) fn import_account_app_events(
         &self,
         label: &str,
         group_id_hex: &str,
         source: &storage_sqlite::HistoryImportProvenance,
         events: &[storage_sqlite::ImportedAppEvent],
-    ) -> Result<(usize, Option<AppProjectionUpdate>), AppError> {
+        links: &[history_bundle::ReInitLink],
+    ) -> Result<(usize, Option<AppProjectionUpdate>, bool), AppError> {
         let storage = self.account_storage(label)?;
         cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
+            let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
+            let mut linked = false;
+            for link in links.iter().rev() {
+                linked |= storage.ensure_hidden_reinit_predecessor_for_import(
+                    &link.predecessor,
+                    &link.successor,
+                    link.old_epoch,
+                    link.ciphersuite,
+                    stitched_at,
+                )?;
+            }
             let import = storage.app_storage().import_app_events_with_provenance(
                 group_id_hex,
                 source,
@@ -8589,7 +8608,7 @@ impl MarmotApp {
                 unix_now_seconds(),
             )?;
             if import.update.changes.is_empty() {
-                return Ok((import.imported, None));
+                return Ok((import.imported, None, linked));
             }
             let head_hex = storage
                 .app_storage()
@@ -8599,7 +8618,7 @@ impl MarmotApp {
                 storage_update.group_id_hex = head_hex;
             }
             self.app_projection_update(label, storage_update)
-                .map(|update| (import.imported, Some(update)))
+                .map(|update| (import.imported, Some(update), linked))
         })
     }
 
