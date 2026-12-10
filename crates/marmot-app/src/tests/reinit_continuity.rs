@@ -2252,6 +2252,95 @@ async fn reinit_group_state_subscription_follows_head_after_missed_stitch_event(
     runtime.shutdown_and_close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_media_download_named_by_head_opens_with_the_hop_that_sent_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let g1 = client
+        .create_group("Media Download", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G1");
+    let g2 = client
+        .create_group("Media Download", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G2");
+    record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
+    let g1_hex = hex_of(&g1);
+    // G1's history names this file at an epoch only G1 has a secret for.
+    const EPOCH: u64 = 7;
+    let storage = app.account_storage("alice").unwrap().app_storage();
+    storage
+        .remember_encrypted_media_epoch_secret(
+            &g1_hex,
+            GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
+            EPOCH,
+            &[0x7a; 32],
+        )
+        .unwrap();
+    storage
+        .record_app_event(&storage_sqlite::StoredAppEvent {
+            group_id_hex: g1_hex,
+            message_id_hex: "71".repeat(32),
+            source_message_id_hex: Some("71".repeat(32)),
+            source_epoch: Some(EPOCH),
+            direction: "received".into(),
+            sender: "72".repeat(32),
+            plaintext: String::new(),
+            kind: 9,
+            tags: vec![vec![
+                "imeta".into(),
+                "m image/jpeg".into(),
+                format!("ciphertext_sha256 {}", "ab".repeat(32)),
+            ]],
+            recorded_at: 10,
+            received_at: 10,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+    let reference = |ciphertext_sha256: String| MediaAttachmentReference {
+        locators: vec![MediaLocator {
+            kind: "url".into(),
+            value: "http://127.0.0.1:9/blob.bin".into(),
+        }],
+        ciphertext_sha256,
+        plaintext_sha256: "cd".repeat(32),
+        nonce_hex: "ef".repeat(12),
+        file_name: "photo.jpg".into(),
+        media_type: "image/jpeg".into(),
+        version: EncryptedMediaVersion::V1.as_str().to_owned(),
+        source_epoch: EPOCH,
+        source_epoch_identity: None,
+        dim: None,
+        thumbhash: None,
+    };
+    for chat in [&g2, &g1] {
+        assert!(
+            client
+                .prepare_encrypted_media_download(chat, reference("AB".repeat(32)))
+                .await
+                .is_ok(),
+            "a file G1 sent opens with G1's secret, whichever hop names the chat"
+        );
+        // No hop's history names this file, so only the head is asked.
+        assert!(
+            client
+                .prepare_encrypted_media_download(chat, reference("ac".repeat(32)))
+                .await
+                .is_err()
+        );
+    }
+}
+
 #[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq_e2e {
     use super::*;

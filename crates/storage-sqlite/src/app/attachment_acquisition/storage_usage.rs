@@ -280,7 +280,8 @@ impl SqliteAppStorage {
     }
 
     /// Up to `limit` (1..=256) chats by retained attachment bytes, largest
-    /// first, after `after`.
+    /// first, after `after`. A chat continued through `ReInit` is one row,
+    /// named by its current head.
     pub fn attachment_storage_by_chat(
         &self,
         now: u64,
@@ -300,21 +301,25 @@ impl SqliteAppStorage {
             .prepare(&format!(
                 // One row per stored body within a chat: a media file is
                 // counted once however many of the chat's attachments share
-                // it, while each legacy body is its own stored copy.
-                "SELECT group_id_hex,bytes,attachments FROM (
-                   SELECT group_id_hex,sum(len) AS bytes,sum(slots) AS attachments FROM (
-                     SELECT q.group_id_hex AS group_id_hex,max({RETAINED_BYTE_LEN}) AS len,
+                // it, while each legacy body is its own stored copy. A chat
+                // ReInit stitched together counts once, under its head.
+                "WITH RECURSIVE {heads}
+                 SELECT group_id_hex,bytes,attachments FROM (
+                   SELECT chat AS group_id_hex,sum(len) AS bytes,sum(slots) AS attachments FROM (
+                     SELECT {chat} AS chat,max({RETAINED_BYTE_LEN}) AS len,
                             count(*) AS slots
                      FROM attachment_acquisition q WHERE {}
-                     GROUP BY q.group_id_hex,coalesce(
+                     GROUP BY chat,coalesce(
                        'f'||(SELECT hex(mr.file_id) FROM media_file_refs mr
                              JOIN media_files mf ON mf.id=mr.file_id
                              WHERE mr.token=q.token AND mf.state=1),
                        't'||hex(q.token)))
-                   GROUP BY group_id_hex)
+                   GROUP BY chat)
                  WHERE bytes<?2 OR (bytes=?2 AND group_id_hex>?3)
                  ORDER BY bytes DESC,group_id_hex LIMIT ?4",
-                retained("?1")
+                retained("?1"),
+                heads = crate::app::reinit_lineage::REINIT_HEADS_CTES,
+                chat = crate::app::reinit_lineage::lineage_head_sql("q.group_id_hex"),
             ))
             .storage()?;
         stmt.query_map(params![u64_to_i64(now)?, bytes, group, limit], |r| {
@@ -330,7 +335,8 @@ impl SqliteAppStorage {
     }
 
     /// Up to `limit` (1..=256) retained attachments, largest first, after
-    /// `after`; optionally within one chat.
+    /// `after`; optionally within one chat, across every hop of its `ReInit`
+    /// chain. Entries name the chat's current head.
     pub fn largest_retained_attachments(
         &self,
         now: u64,
@@ -353,17 +359,21 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT g,m,s,i,len,slot,received FROM (
-                   SELECT q.group_id_hex AS g,q.message_id_hex AS m,q.source_message_id_hex AS s,
+                "WITH RECURSIVE {heads}
+                 SELECT g,m,s,i,len,slot,received FROM (
+                   SELECT {chat} AS g,q.message_id_hex AS m,q.source_message_id_hex AS s,
                           q.attachment_index AS i,{RETAINED_BYTE_LEN} AS len,q.slot_json AS slot,
                           (SELECT h.received_at FROM attachment_history h
                            WHERE h.group_id_hex=q.group_id_hex AND h.message_id_hex=q.message_id_hex
                              AND h.attachment_index=q.attachment_index) AS received
                    FROM attachment_acquisition q
-                   WHERE {} AND (?2 IS NULL OR q.group_id_hex=?2))
+                   WHERE {} AND (?2 IS NULL OR q.group_id_hex IN {hops}))
                  WHERE len<?3 OR (len=?3 AND (g,m,i)>(?4,?5,?6))
                  ORDER BY len DESC,g,m,i LIMIT ?7",
-                retained("?1")
+                retained("?1"),
+                heads = crate::app::reinit_lineage::REINIT_HEADS_CTES,
+                chat = crate::app::reinit_lineage::lineage_head_sql("q.group_id_hex"),
+                hops = crate::app::reinit_lineage::lineage_hops_of_param_sql("?2"),
             ))
             .storage()?;
         stmt.query_map(
@@ -394,8 +404,8 @@ impl SqliteAppStorage {
     }
 
     /// Removes up to [`ATTACHMENT_REMOVAL_BATCH`] retained attachments, as
-    /// explicit `Remove` does, in one transaction: those of chat `group` (or
-    /// every chat), received before `received_before` when given. Unlink the
+    /// explicit `Remove` does, in one transaction: those of chat `group`
+    /// across its whole `ReInit` chain (or every chat), received before `received_before` when given. Unlink the
     /// returned files, then call again while `more`.
     pub fn remove_retained_attachments(
         &self,
@@ -410,13 +420,14 @@ impl SqliteAppStorage {
         self.remove_batch(
             now,
             &format!(
-                "{} AND (?2 IS NULL OR q.group_id_hex=?2)
+                "{} AND (?2 IS NULL OR q.group_id_hex IN {hops})
              AND (?3 IS NULL OR EXISTS(SELECT 1 FROM attachment_history h
                  WHERE h.group_id_hex=q.group_id_hex
                    AND h.message_id_hex=q.message_id_hex
                    AND h.attachment_index=q.attachment_index
                    AND h.received_at<?3))",
-                retained("?1")
+                retained("?1"),
+                hops = crate::app::reinit_lineage::lineage_hops_of_param_sql("?2"),
             ),
             params![group.as_deref(), before],
             RemovalReason::ByYou,

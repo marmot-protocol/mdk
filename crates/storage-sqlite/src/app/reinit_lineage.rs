@@ -169,6 +169,61 @@ pub(crate) fn read_marker_origin_hop_tx(
         .max())
 }
 
+/// The hop of `group_id_hex`'s `ReInit` lineage chain that holds
+/// `message_id_hex`, or the canonical `group_id_hex` when no hop does.
+///
+/// Attachment rows stay keyed by the hop a message was sent in, while hosts
+/// name the stitched chat by its head (or a predecessor), so every
+/// message-addressed attachment lookup resolves through this first.
+pub(crate) fn message_hop_or_group_hex_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+    message_id_hex: &str,
+) -> StorageResult<String> {
+    let canonical = canonical_group_id_hex(group_id_hex).into_owned();
+    if !has_any_continuity_tx(conn)? {
+        return Ok(canonical);
+    }
+    let chain = reinit_lineage_chain_hex_tx(conn, &canonical)?;
+    if chain.len() <= 1 {
+        return Ok(canonical);
+    }
+    Ok(read_marker_origin_hop_tx(conn, &chain, message_id_hex)?
+        .and_then(|hop| chain.get(hop).cloned())
+        .unwrap_or(canonical))
+}
+
+/// A SQL subquery selecting every hop of the `ReInit` lineage chain that
+/// contains the canonical group id bound to `param` (itself included), for
+/// `column IN {subquery}` filters that must cover a stitched chat.
+pub(crate) fn lineage_hops_of_param_sql(param: &str) -> String {
+    format!(
+        "(WITH RECURSIVE
+            lineage_up(g) AS (SELECT {param} UNION SELECT c.predecessor_group_id_hex
+                FROM app_group_reinit_continuity c JOIN lineage_up ON c.successor_group_id_hex=lineage_up.g),
+            lineage_down(g) AS (SELECT {param} UNION SELECT c.successor_group_id_hex
+                FROM app_group_reinit_continuity c JOIN lineage_down ON c.predecessor_group_id_hex=lineage_down.g)
+          SELECT g FROM lineage_up UNION SELECT g FROM lineage_down)"
+    )
+}
+
+/// Common table expressions (for a `WITH RECURSIVE` prefix) defining
+/// `reinit_heads(hop, head)`: each stitched predecessor and the head of its
+/// chain. Pair with [`lineage_head_sql`].
+pub(crate) const REINIT_HEADS_CTES: &str = "reinit_walk(hop, cur) AS (
+        SELECT predecessor_group_id_hex, successor_group_id_hex FROM app_group_reinit_continuity
+        UNION SELECT w.hop, c.successor_group_id_hex
+        FROM reinit_walk w JOIN app_group_reinit_continuity c ON c.predecessor_group_id_hex=w.cur),
+    reinit_heads(hop, head) AS (
+        SELECT hop, cur FROM reinit_walk WHERE NOT EXISTS(
+            SELECT 1 FROM app_group_reinit_continuity n WHERE n.predecessor_group_id_hex=reinit_walk.cur))";
+
+/// The head of `column`'s lineage chain (`column` itself when unstitched),
+/// within a query that declares [`REINIT_HEADS_CTES`].
+pub(crate) fn lineage_head_sql(column: &str) -> String {
+    format!("coalesce((SELECT head FROM reinit_heads WHERE hop={column}), {column})")
+}
+
 pub(crate) fn continuity_successor_hex_tx(
     conn: &Connection,
     group_id_hex: &str,
@@ -343,6 +398,17 @@ impl crate::SqliteAppStorage {
     pub fn reinit_lineage_chain_hex_rw(&self, group_id_hex: &str) -> StorageResult<Vec<String>> {
         let conn = self.connection.lock()?;
         reinit_lineage_chain_hex_tx(&conn, group_id_hex)
+    }
+
+    /// The hop holding `message_id_hex` in `group_id_hex`'s `ReInit` chain,
+    /// or the canonical `group_id_hex` (see [`message_hop_or_group_hex_tx`]).
+    pub(crate) fn attachment_message_hop(
+        &self,
+        group_id_hex: &str,
+        message_id_hex: &str,
+    ) -> StorageResult<String> {
+        let conn = self.lock()?;
+        message_hop_or_group_hex_tx(&conn, group_id_hex, message_id_hex)
     }
 
     /// List every stitched continuity edge in `app_group_reinit_continuity`.
