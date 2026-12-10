@@ -215,7 +215,7 @@ impl AppClient {
             return Ok(None);
         }
         let chat = hex::encode(group_id.as_slice());
-        let Some(group) = self.app.group(&self.state.label, &chat)? else {
+        let Some(group) = self.app.exact_group(&self.state.label, &chat)? else {
             return Ok(None);
         };
         if group.self_membership != SelfMembership::Member || !group.pending_confirmation {
@@ -675,7 +675,9 @@ impl AppClient {
             self.invitation_decisions_changed = true;
             return Ok(true);
         }
-        let group = self.app.group(&self.state.label, &decision.group_id_hex)?;
+        let group = self
+            .app
+            .exact_group(&self.state.label, &decision.group_id_hex)?;
         if self.is_device_group(&group_id)? {
             storage.defer_uninstalled_invitation_decision(decision)?;
             return Ok(false);

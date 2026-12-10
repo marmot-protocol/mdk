@@ -1288,7 +1288,25 @@ impl AccountDeviceSession {
     }
 
     /// Abandon a group locally without sending a leave or disband.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn forget_group_local(&mut self, group_id: &GroupId) -> SessionResult<bool> {
+        self.forget_group_chain_local(group_id, &[])
+    }
+
+    /// Abandon a group and all extra wiped lineage hops locally in one durable
+    /// wipe, capturing detached Welcome holds across every hop before mutating storage.
+    pub fn forget_group_chain_local(
+        &mut self,
+        primary_group_id: &GroupId,
+        extra_wiped_hops: &[GroupId],
+    ) -> SessionResult<bool> {
+        let mut all_hops = Vec::with_capacity(1 + extra_wiped_hops.len());
+        all_hops.push(primary_group_id.clone());
+        for hop in extra_wiped_hops {
+            if !all_hops.contains(hop) {
+                all_hops.push(hop.clone());
+            }
+        }
         let shared_holds = self.detached_welcome_holds.clone();
         let mut holds = shared_holds
             .lock()
@@ -1298,12 +1316,14 @@ impl AccountDeviceSession {
         let mut forgotten = Vec::new();
         for id in &self.detached_welcome_publishes {
             match self.storage.get_message(id) {
-                Ok(record) if &record.group_id == group_id => forgotten.push(id),
+                Ok(record) if all_hops.contains(&record.group_id) => forgotten.push(id),
                 Ok(_) | Err(StorageError::NotFound) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        let result = self.engine.forget_group_local(group_id);
+        let result = self
+            .engine
+            .forget_group_chain_local(primary_group_id, extra_wiped_hops);
         if result.is_ok() {
             for id in forgotten {
                 *holds.entry(id.clone()).or_insert(None) = Some(WelcomeHold::Withdrawn);

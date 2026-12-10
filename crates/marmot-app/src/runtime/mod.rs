@@ -189,7 +189,7 @@ use crate::TimelineMessageChange;
 
 #[derive(Clone)]
 pub struct MarmotAppRuntime {
-    events: broadcast::Sender<MarmotAppEvent>,
+    pub(crate) events: broadcast::Sender<MarmotAppEvent>,
     /// The listener every notification wake of a wake-collection runtime
     /// (`CursorPersistence::Frozen`) drains; `None` for any other runtime,
     /// whose wakes each listen for themselves. See `WakeNotificationListener`.
@@ -3523,19 +3523,13 @@ impl MarmotAppRuntime {
             Ok(row) => row,
             Err(_) => return Ok(summary),
         };
-        let _ = self
-            .events
-            .send(MarmotAppEvent::ProjectionUpdated(RuntimeProjectionUpdate {
-                account_id_hex: account.account_id_hex,
-                account_label: account.label,
-                update: AppProjectionUpdate {
-                    group_id_hex,
-                    timeline_messages: Vec::new(),
-                    timeline_changes: Vec::new(),
-                    chat_list_row,
-                    chat_list_trigger: ChatListUpdateTrigger::SnapshotRefresh,
-                },
-            }));
+        self.publish_chat_list_projection_update(
+            account.account_id_hex,
+            account.label,
+            group_id_hex,
+            chat_list_row,
+            ChatListUpdateTrigger::SnapshotRefresh,
+        );
         Ok(summary)
     }
 
@@ -6796,10 +6790,11 @@ impl MarmotAppRuntime {
     ) -> Result<ChatPinState, AppError> {
         let account = self.accounts.resolve(account_ref)?;
         let group_id_hex = normalize_group_id_hex_app(group_id_hex)?;
-        let state = self
-            .accounts
-            .app
-            .set_chat_pinned(&account.label, &group_id_hex, pinned)?;
+        let (state, group_id_hex) = self.accounts.app.set_chat_pinned_resolving_head(
+            &account.label,
+            &group_id_hex,
+            pinned,
+        )?;
         let row = self
             .accounts
             .app
@@ -6824,15 +6819,15 @@ impl MarmotAppRuntime {
         ordered_group_ids: Vec<String>,
     ) -> Result<ChatPinState, AppError> {
         let account = self.accounts.resolve(account_ref)?;
-        let ordered_group_ids = ordered_group_ids
+        let raw_ids = ordered_group_ids
             .into_iter()
             .map(|group_id_hex| normalize_group_id_hex_app(&group_id_hex))
             .collect::<Result<Vec<_>, _>>()?;
         let state = self
             .accounts
             .app
-            .set_pinned_chat_order(&account.label, &ordered_group_ids)?;
-        if let Some(group_id_hex) = ordered_group_ids.first() {
+            .set_pinned_chat_order(&account.label, &raw_ids)?;
+        if let Some(group_id_hex) = state.ordered_group_ids.first() {
             let row = self
                 .accounts
                 .app
@@ -6863,7 +6858,13 @@ impl MarmotAppRuntime {
         archived: bool,
     ) -> Result<AppGroupRecord, AppError> {
         let account = self.accounts.resolve(account_ref)?;
-        let group_id_hex = normalize_group_id_hex_app(group_id_hex)?;
+        let app = self.accounts.app.clone();
+        let label = account.label.clone();
+        let requested_hex = normalize_group_id_hex_app(group_id_hex)?;
+        let group_id_hex = blocking_app_task(move || {
+            app.resolve_reinit_lineage_head_hex_rw(&label, &requested_hex)
+        })
+        .await?;
         let group_id = GroupId::new(hex::decode(&group_id_hex)?);
         // An account that signs on a worker archives through it, so the
         // worker's in-memory `AccountState` changes in place (mdk#178,
@@ -6872,10 +6873,11 @@ impl MarmotAppRuntime {
             .accounts
             .set_group_archived_on_worker(account_ref, &group_id, archived)
             .await?;
-        let chat_list_row = self
-            .accounts
-            .app
-            .refresh_chat_list_row(&account.label, &group_id_hex)?;
+        let app = self.accounts.app.clone();
+        let label = account.label.clone();
+        let refresh_hex = group_id_hex.clone();
+        let chat_list_row =
+            blocking_app_task(move || app.refresh_chat_list_row(&label, &refresh_hex)).await?;
         self.publish_chat_list_projection_update(
             account.account_id_hex.clone(),
             account.label.clone(),
@@ -6916,11 +6918,11 @@ impl MarmotAppRuntime {
             group_id_hex,
             message_id_hex,
         )?;
-        if row.is_some() {
+        if let Some(ref resolved_row) = row {
             self.publish_chat_list_projection_update(
                 account.account_id_hex,
                 account.label,
-                group_id_hex.to_owned(),
+                resolved_row.group_id_hex.clone(),
                 row.clone(),
                 ChatListUpdateTrigger::UnreadChanged,
             );
@@ -6940,11 +6942,11 @@ impl MarmotAppRuntime {
             group_id_hex,
             manually_unread,
         )?;
-        if row.is_some() {
+        if let Some(ref resolved_row) = row {
             self.publish_chat_list_projection_update(
                 account.account_id_hex,
                 account.label,
-                group_id_hex.to_owned(),
+                resolved_row.group_id_hex.clone(),
                 row.clone(),
                 ChatListUpdateTrigger::ManualUnreadChanged,
             );
@@ -6981,6 +6983,9 @@ impl MarmotAppRuntime {
         chat_list_row: Option<ChatListRow>,
         chat_list_trigger: ChatListUpdateTrigger,
     ) {
+        let group_id_hex = chat_list_row
+            .as_ref()
+            .map_or(group_id_hex, |row| row.group_id_hex.clone());
         let _ = self
             .events
             .send(MarmotAppEvent::ProjectionUpdated(RuntimeProjectionUpdate {

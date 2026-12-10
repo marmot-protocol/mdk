@@ -2294,7 +2294,30 @@ impl AppClient {
         // A failed checkpoint leaves the engine outbox unacknowledged;
         // retain this batch's progress and notifications for the next retry.
         self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        let stitched = self.stitch_reinit_continuity_after_commit();
+        self.pending_applied_sync_summary
+            .projection_updates
+            .extend(stitched);
         Ok(())
+    }
+
+    /// Stitch ReInit continuity after durable state is committed (a checkpoint, or
+    /// account open). A stitch failure must not fail that work (or hold back its
+    /// batch, summary, route refresh, or the open): the failed work stays in the
+    /// pending stitch buffers for the next stitch pass.
+    pub(super) fn stitch_reinit_continuity_after_commit(
+        &mut self,
+    ) -> Vec<crate::AppProjectionUpdate> {
+        self.stitch_reinit_continuity_and_sync()
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    target: "marmot_app::client",
+                    method = "stitch_reinit_continuity_after_commit",
+                    error_kind = error.privacy_safe_kind(),
+                    "reinit continuity stitch after checkpoint remains pending"
+                );
+                Vec::new()
+            })
     }
 
     /// Observe group events the engine applied as a side effect of an outbound
@@ -4109,6 +4132,9 @@ impl AppClient {
 
         summary.merge(std::mem::take(&mut self.pending_failed_sync_summary));
 
+        let stitched = self.stitch_reinit_continuity_after_commit();
+        summary.projection_updates.extend(stitched);
+
         if routes_dirty || routes_changed {
             self.pending_applied_sync_summary
                 .merge(std::mem::take(summary));
@@ -5667,6 +5693,10 @@ impl AppClient {
             // only its new row (the whole list only when other groups were
             // dirty too), so it compares versions as a skip does: a foreign
             // commit since the last checkpoint invalidates the list here.
+            if changed_groups != 0 || created_group_id_hex.is_some() {
+                let stitched = self.stitch_reinit_continuity_after_commit();
+                self.pending_projection_updates.extend(stitched);
+            }
             if created_group_id_hex.is_some()
                 && (pre_save_commit_version.is_none()
                     || self.observed_commit_version != pre_save_commit_version)
@@ -6297,7 +6327,7 @@ impl AppClient {
                     && match event_group_id(event) {
                         Some(group_id) => self
                             .app
-                            .group(&self.state.label, &hex::encode(group_id.as_slice()))?
+                            .exact_group(&self.state.label, &hex::encode(group_id.as_slice()))?
                             .is_none(),
                         None => false,
                     };

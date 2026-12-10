@@ -1676,6 +1676,12 @@ async fn run_app_runtime_account_worker(
                 &account_label,
                 &summary,
             );
+            publish_client_pending_projection_updates(
+                &mut client,
+                &events,
+                &account_id_hex,
+                &account_label,
+            );
             start_post_join_history_after_visibility(
                 &mut client,
                 &summary,
@@ -1735,6 +1741,12 @@ async fn run_app_runtime_account_worker(
                         &account_id_hex,
                         &account_label,
                         &summary,
+                    );
+                    publish_client_pending_projection_updates(
+                        &mut client,
+                        &events,
+                        &account_id_hex,
+                        &account_label,
                     );
                     start_post_join_history_after_visibility(
                         &mut client,
@@ -1951,6 +1963,12 @@ async fn run_app_runtime_account_worker(
     // unrelated network I/O. The durable outbox arms the existing retry timer;
     // explicit registration and departure commands retain their own semantics.
     scheduled_push_retry.observe_pending(client.has_pending_push_registration_work(), &command_tx);
+    publish_client_pending_projection_updates(
+        &mut client,
+        &events,
+        &account_id_hex,
+        &account_label,
+    );
     publish_client_pending_applied_summary(&mut client, &events, &account_id_hex, &account_label);
 
     // #637: mutations replayed during deferred startup (e.g. a queued SendMessage
@@ -3778,6 +3796,12 @@ async fn run_app_runtime_account_worker(
                                                 &account_id_hex,
                                                 &account_label,
                                                 &summary,
+                                            );
+                                            publish_client_pending_projection_updates(
+                                                &mut reopened,
+                                                &events,
+                                                &account_id_hex,
+                                                &account_label,
                                             );
                                             crate::client::boxed(|| {
                                                 start_post_join_history_after_visibility(
@@ -5987,8 +6011,9 @@ async fn handle_startup_hydration_command(
             mut respond,
         } => {
             respond.dispatched();
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
-            let _ = reply(respond, client.members(&group_id), client);
+            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+            let _ = client.runtime.ensure_group_hydrated(&resolved);
+            let _ = reply(respond, client.members(&resolved), client);
         }
         AccountWorkerCommand::GroupCoMembers { mut respond } => {
             respond.dispatched();
@@ -6039,8 +6064,9 @@ async fn handle_startup_hydration_command(
             mut respond,
         } => {
             respond.dispatched();
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
-            let _ = reply(respond, client.group_mls_state(&group_id), client);
+            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+            let _ = client.runtime.ensure_group_hydrated(&resolved);
+            let _ = reply(respond, client.group_mls_state(&resolved), client);
         }
         AccountWorkerCommand::GroupRoster {
             group_id,
@@ -6082,14 +6108,15 @@ async fn handle_startup_hydration_command(
         AccountWorkerCommand::ForgetGroupLocal { group_id, respond } => {
             wait.take_up();
             let storage_permit = shared.observer.product().permit();
-            let result = client.forget_group_local(&group_id).await;
+            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+            let result = client.forget_group_local(&resolved).await;
             if matches!(result, Ok(true)) {
                 publish_app_runtime_group_state_updated(
                     Emit::Quiescent(client),
                     events,
                     account_id_hex,
                     account_label,
-                    &group_id,
+                    &resolved,
                 );
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
@@ -6099,18 +6126,20 @@ async fn handle_startup_hydration_command(
             mut respond,
         } => {
             respond.dispatched();
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
-            let _ = reply(respond, client.group_push_debug_info(&group_id), client);
+            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+            let _ = client.runtime.ensure_group_hydrated(&resolved);
+            let _ = reply(respond, client.group_push_debug_info(&resolved), client);
         }
         AccountWorkerCommand::AccountDevicesActivation {
             group_id,
             mut respond,
         } => {
             respond.dispatched();
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
+            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+            let _ = client.runtime.ensure_group_hydrated(&resolved);
             let _ = reply(
                 respond,
-                client.account_devices_activation(&group_id),
+                client.account_devices_activation(&resolved),
                 client,
             );
         }
@@ -7336,9 +7365,13 @@ fn acknowledge_from_published(
 /// answered from A: the first hydration error, if any, is the read's.
 fn hydrate_named_groups(client: &mut AppClient, group_ids: &[GroupId]) -> Option<AppError> {
     group_ids.iter().find_map(|group_id| {
+        let resolved = match client.resolve_group_id(group_id) {
+            Ok(id) => id,
+            Err(error) => return Some(error),
+        };
         client
             .runtime
-            .ensure_group_hydrated(group_id)
+            .ensure_group_hydrated(&resolved)
             .err()
             .map(AppError::from)
     })
@@ -7390,6 +7423,7 @@ fn finish_sign_in_check(
     account_id_hex: &str,
     account_label: &str,
 ) {
+    publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
     publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
     publish_account_level_changes(client, events, account_id_hex, account_label);
     if let sign_in_reads::Settled::Answer(respond, result) = settled {
@@ -7462,6 +7496,7 @@ async fn handle_account_worker_command(
     if account_worker_command_future(client, command, context).await {
         // One publication seam covers all successful dispatch completions. Early
         // admission failures and cancelled commands retain their previous behavior.
+        publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
         publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
         publish_account_level_changes(client, events, account_id_hex, account_label);
     }
@@ -7701,6 +7736,12 @@ fn account_worker_command_future<'a>(
                             account_id_hex,
                             account_label,
                             &summary,
+                        );
+                        publish_client_pending_projection_updates(
+                            client,
+                            events,
+                            account_id_hex,
+                            account_label,
                         );
                         if sync_summary_triggers_audit_tracker_update(&summary) {
                             shared.schedule_audit_log_tracker_update("repair_full_history");
@@ -8013,8 +8054,9 @@ fn account_worker_command_future<'a>(
                 // pipeline hydrated everything), but if the pipeline aborted on a
                 // storage error the leftover groups must still promote on first
                 // read instead of surfacing GroupHydrationPending forever.
-                let _ = client.runtime.ensure_group_hydrated(&group_id);
-                let result = client.members(&group_id);
+                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let result = client.members(&resolved);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -8073,8 +8115,9 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 // See the Members arm: on-demand promotion for pipeline-abort
                 // leftovers.
-                let _ = client.runtime.ensure_group_hydrated(&group_id);
-                let result = client.group_mls_state(&group_id);
+                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let result = client.group_mls_state(&resolved);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -8111,8 +8154,9 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::AccountDevicesActivation { group_id, respond } => {
             crate::client::boxed(move || async move {
-                let _ = client.runtime.ensure_group_hydrated(&group_id);
-                let result = client.account_devices_activation(&group_id);
+                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let result = client.account_devices_activation(&resolved);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -8184,13 +8228,21 @@ fn account_worker_command_future<'a>(
                     // consumers refresh and the group leaves the recovery
                     // surface and reappears as a normal chat.
                     match client.drain_pending_session_events().await {
-                        Ok(summary) => publish_app_runtime_summary_with_v5(
-                            client,
-                            events,
-                            account_id_hex,
-                            account_label,
-                            &summary,
-                        ),
+                        Ok(summary) => {
+                            publish_app_runtime_summary_with_v5(
+                                client,
+                                events,
+                                account_id_hex,
+                                account_label,
+                                &summary,
+                            );
+                            publish_client_pending_projection_updates(
+                                client,
+                                events,
+                                account_id_hex,
+                                account_label,
+                            );
+                        }
                         Err(err) => publish_app_runtime_account_error(
                             Emit::Quiescent(client),
                             events,
@@ -8217,8 +8269,9 @@ fn account_worker_command_future<'a>(
             respond,
         } => crate::client::boxed(move || async move {
             let result = (|| {
-                client.runtime.ensure_group_hydrated(&group_id)?;
-                client.group_app_component(&group_id, component_id)
+                let resolved = client.resolve_group_id(&group_id)?;
+                client.runtime.ensure_group_hydrated(&resolved)?;
+                client.group_app_component(&resolved, component_id)
             })();
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -8514,9 +8567,10 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::ForgetGroupLocal { group_id, respond } => {
             crate::client::boxed(move || async move {
-                let result = client.forget_group_local(&group_id).await;
+                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                let result = client.forget_group_local(&resolved).await;
                 if result.is_ok() {
-                    scheduled_convergence.note_success(&group_id);
+                    scheduled_convergence.note_success(&resolved);
                 }
                 if matches!(result, Ok(true)) {
                     publish_app_runtime_group_state_updated(
@@ -8524,7 +8578,7 @@ fn account_worker_command_future<'a>(
                         events,
                         account_id_hex,
                         account_label,
-                        &group_id,
+                        &resolved,
                     );
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
@@ -8533,14 +8587,15 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::DeleteGroupLocal { group_id, respond } => {
             crate::client::boxed(move || async move {
-                let result = client.delete_group_local(&group_id).await;
+                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                let result = client.delete_group_local(&resolved).await;
                 if matches!(result, Ok(true)) {
                     publish_app_runtime_group_state_updated(
                         Emit::Quiescent(client),
                         events,
                         account_id_hex,
                         account_label,
-                        &group_id,
+                        &resolved,
                     );
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
@@ -8912,12 +8967,13 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 // The records answer only for a live group. See the Members
                 // arm: on-demand promotion for pipeline-abort leftovers.
-                let _ = client.runtime.ensure_group_hydrated(&group_id);
+                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                let _ = client.runtime.ensure_group_hydrated(&resolved);
                 let _ = respond_diagnosed(
                     shared,
                     storage_permit.as_ref(),
                     respond,
-                    client.group_changes_not_delivered(&group_id),
+                    client.group_changes_not_delivered(&resolved),
                     client,
                 );
                 true
@@ -8927,12 +8983,13 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 // See the Members arm: on-demand promotion for pipeline-abort
                 // leftovers.
-                let _ = client.runtime.ensure_group_hydrated(&group_id);
+                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                let _ = client.runtime.ensure_group_hydrated(&resolved);
                 let _ = respond_diagnosed(
                     shared,
                     storage_permit.as_ref(),
                     respond,
-                    client.group_pending_commit(&group_id),
+                    client.group_pending_commit(&resolved),
                     client,
                 );
                 true
@@ -8943,12 +9000,13 @@ fn account_worker_command_future<'a>(
             commit_id_hex,
             respond,
         } => crate::client::boxed(move || async move {
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
+            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+            let _ = client.runtime.ensure_group_hydrated(&resolved);
             let _ = respond_diagnosed(
                 shared,
                 storage_permit.as_ref(),
                 respond,
-                client.acknowledge_change_not_delivered(&group_id, &commit_id_hex),
+                client.acknowledge_change_not_delivered(&resolved, &commit_id_hex),
                 client,
             );
             true
@@ -9882,8 +9940,9 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 // See the Members arm: on-demand promotion for pipeline-abort
                 // leftovers.
-                let _ = client.runtime.ensure_group_hydrated(&group_id);
-                let result = client.group_push_debug_info(&group_id);
+                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let result = client.group_push_debug_info(&resolved);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -9924,8 +9983,9 @@ fn group_recovery_after_hydration(
     client: &mut AppClient,
     group_id: &GroupId,
 ) -> Result<crate::GroupRecoveryStatus, AppError> {
-    client.runtime.ensure_group_hydrated(group_id)?;
-    client.group_recovery_status(group_id)
+    let resolved = client.resolve_group_id(group_id)?;
+    client.runtime.ensure_group_hydrated(&resolved)?;
+    client.group_recovery_status(&resolved)
 }
 
 /// Observe committed same-account work before waiting on its coalesced signal.
@@ -10135,8 +10195,9 @@ pub(super) fn group_roster_after_hydration(
     client: &mut AppClient,
     group_id: &GroupId,
 ) -> Result<crate::groups::AppGroupRosterSession, AppError> {
-    client.runtime.ensure_group_hydrated(group_id)?;
-    client.group_roster_session(group_id)
+    let resolved = client.resolve_group_id(group_id)?;
+    client.runtime.ensure_group_hydrated(&resolved)?;
+    client.group_roster_session(&resolved)
 }
 
 /// `GroupCoMembers` on the worker, as `group_co_members` read it before it
@@ -10158,10 +10219,13 @@ fn member_ids_page_after_hydration(
     // on demand, while a failed promotion enters quarantine and is exposed as
     // UnknownGroup. Build the response only after all requested rosters pass
     // that gate so callers never receive a partial page.
+    let mut resolved_ids = Vec::with_capacity(group_ids.len());
     for group_id in group_ids {
-        let _live = client.runtime.ensure_group_hydrated(group_id)?;
+        let resolved = client.resolve_group_id(group_id)?;
+        let _live = client.runtime.ensure_group_hydrated(&resolved)?;
+        resolved_ids.push(resolved);
     }
-    client.member_ids_page(group_ids)
+    client.member_ids_page(&resolved_ids)
 }
 
 #[derive(Debug, Clone)]
@@ -11173,6 +11237,7 @@ fn publish_sync_summary_with_audit(
     audit_trigger: &'static str,
 ) {
     publish_app_runtime_summary_with_v5(client, events, account_id_hex, account_label, summary);
+    publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
     if sync_summary_triggers_audit_tracker_update(summary) {
         shared.schedule_audit_log_tracker_update(audit_trigger);
     }
@@ -11904,13 +11969,19 @@ pub(crate) fn publish_app_runtime_group_state_updated(
     account_label: &str,
     group_id: &GroupId,
 ) {
+    let resolved = match at {
+        Emit::Quiescent(client) => client
+            .resolve_group_id(group_id)
+            .unwrap_or_else(|_| group_id.clone()),
+        Emit::Unpublished(_) => group_id.clone(),
+    };
     let _ = emit(
         at,
         events,
         MarmotAppEvent::GroupStateUpdated {
             account_id_hex: account_id_hex.to_owned(),
             account_label: account_label.to_owned(),
-            group_id: group_id.clone(),
+            group_id: resolved,
         },
     );
 }

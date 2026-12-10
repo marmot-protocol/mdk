@@ -7054,3 +7054,113 @@ fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
         assert_eq!(edge_count, 0, "message_modifier_edges leftover for {id}");
     }
 }
+
+#[test]
+fn message_origin_group_id_hex_resolves_origin_across_multihop_chain_and_app_events_fallback() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let app = account.app_storage();
+    let g1 = "a1".repeat(16);
+    let g2 = "b2".repeat(16);
+    let g3 = "c3".repeat(16);
+    let solo = "a9".repeat(16);
+    let g3_upper = g3.to_ascii_uppercase();
+    assert_ne!(g3_upper, g3);
+
+    for (idx, g) in [&g1, &g2, &g3, &solo].into_iter().enumerate() {
+        account
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', ?2)",
+                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
+            )
+            .unwrap();
+    }
+    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
+        account
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
+                old_group_epoch: EpochId(4),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(at),
+            })
+            .unwrap();
+    }
+    account.stitch_all_pending_reinit_continuity(350).unwrap();
+
+    let mut m1 = chat("g1-m1", "alice", 10, "origin g1");
+    m1.group_id_hex = g1.clone();
+    m1.source_epoch = Some(1);
+    app.record_app_event(&m1).unwrap();
+
+    let mut m2 = chat("g2-m1", "alice", 20, "origin g2");
+    m2.group_id_hex = g2.clone();
+    m2.source_epoch = Some(1);
+    app.record_app_event(&m2).unwrap();
+
+    let mut m3 = chat("g3-m1", "alice", 30, "origin g3");
+    m3.group_id_hex = g3.clone();
+    m3.source_epoch = Some(1);
+    app.record_app_event(&m3).unwrap();
+
+    // Modifier (reaction) lives in `app_events` rather than `message_timeline`.
+    let mut r2 = reaction("g2-react", "bob", "g1-m1", 25, "🔥");
+    r2.group_id_hex = g2.clone();
+    r2.source_epoch = Some(1);
+    app.record_app_event(&r2).unwrap();
+
+    let mut ms = chat("solo-m1", "alice", 40, "origin solo");
+    ms.group_id_hex = solo.clone();
+    ms.source_epoch = Some(1);
+    app.record_app_event(&ms).unwrap();
+
+    for lookup_group in [&g1, &g2, &g3, &g3_upper] {
+        assert_eq!(
+            app.message_origin_group_id_hex(lookup_group, "g1-m1")
+                .unwrap()
+                .as_deref(),
+            Some(g1.as_str())
+        );
+        assert_eq!(
+            app.message_origin_group_id_hex(lookup_group, "g2-m1")
+                .unwrap()
+                .as_deref(),
+            Some(g2.as_str())
+        );
+        assert_eq!(
+            app.message_origin_group_id_hex(lookup_group, "g3-m1")
+                .unwrap()
+                .as_deref(),
+            Some(g3.as_str())
+        );
+        assert_eq!(
+            app.message_origin_group_id_hex(lookup_group, "g2-react")
+                .unwrap()
+                .as_deref(),
+            Some(g2.as_str())
+        );
+        assert_eq!(
+            app.message_origin_group_id_hex(lookup_group, "missing")
+                .unwrap(),
+            None
+        );
+    }
+
+    assert_eq!(
+        app.message_origin_group_id_hex(&solo.to_ascii_uppercase(), "solo-m1")
+            .unwrap()
+            .as_deref(),
+        Some(solo.as_str())
+    );
+    assert_eq!(
+        app.message_origin_group_id_hex(&solo, "g1-m1").unwrap(),
+        None
+    );
+}

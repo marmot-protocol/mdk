@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use cgka_traits::MARMOT_APP_EVENT_KIND_POLL;
 use cgka_traits::app_components::{
     GROUP_AVATAR_URL_COMPONENT_ID, GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
@@ -18,8 +20,8 @@ use crate::{
     AppError, AppGroupAdminPolicyComponent, AppGroupAvatarUrlComponent,
     AppGroupEncryptedMediaComponent, AppGroupImageInput, AppGroupMessageRetentionComponent,
     AppGroupNostrRoutingComponent, AppGroupOpaqueComponent, AppGroupProfileComponent,
-    AppGroupRecord, AppMessageProjection, AppPriorNostrRoute, AppTransportRouting,
-    SecureDeleteExpiredResult, unix_now_seconds,
+    AppGroupRecord, AppMessageProjection, AppPriorNostrRoute, AppProjectionUpdate,
+    AppTransportRouting, ChatListUpdateTrigger, SecureDeleteExpiredResult, unix_now_seconds,
 };
 
 use super::AppClient;
@@ -690,6 +692,10 @@ impl AppClient {
         if self.reconcile_live_engine_groups()? {
             self.save_state_with_pending_local_group_deletion_frontier_clears()?;
         }
+        let stitched = self.stitch_reinit_continuity_after_commit();
+        self.pending_applied_sync_summary
+            .projection_updates
+            .extend(stitched);
         // Route seeding at open reads persisted group state, which carries no
         // departure marker; the engine record does. This is the first point on
         // either open path where that record is readable, and on an eager open
@@ -1071,6 +1077,101 @@ impl AppClient {
         }
     }
 
+    pub(crate) fn stitch_reinit_continuity_and_sync(
+        &mut self,
+    ) -> Result<Vec<AppProjectionUpdate>, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?;
+        let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
+        let stitched = storage.stitch_all_pending_reinit_continuity(stitched_at)?;
+        let app_storage = storage.app_storage();
+        if !stitched.is_empty() {
+            self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
+            self.app
+                .inner
+                .reinit_lineage_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.app.invalidate_chat_list_projection(&self.state.label);
+            let preds_in_batch: HashSet<&str> = stitched
+                .iter()
+                .map(|edge| edge.predecessor_group_id_hex.as_str())
+                .collect();
+            for edge in &stitched {
+                let pred_hex = &edge.predecessor_group_id_hex;
+                let succ_hex = &edge.successor_group_id_hex;
+                if !self.pending_stitch_retire_hops.contains(pred_hex) {
+                    self.pending_stitch_retire_hops.push(pred_hex.clone());
+                }
+                self.pending_stitch_projection_updates
+                    .push(AppProjectionUpdate {
+                        group_id_hex: pred_hex.clone(),
+                        timeline_messages: Vec::new(),
+                        timeline_changes: Vec::new(),
+                        chat_list_row: None,
+                        chat_list_trigger: ChatListUpdateTrigger::Removed,
+                    });
+                if !preds_in_batch.contains(succ_hex.as_str())
+                    && !self.pending_stitch_head_syncs.contains(succ_hex)
+                {
+                    self.pending_stitch_head_syncs.push(succ_hex.clone());
+                }
+            }
+        }
+        if self.pending_stitch_retire_hops.is_empty()
+            && self.pending_stitch_head_syncs.is_empty()
+            && self.pending_stitch_projection_updates.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+
+        while let Some(hop_hex) = self.pending_stitch_retire_hops.first().cloned() {
+            let hop_bytes = hex::decode(&hop_hex)?;
+            self.retire_reinitialized_group_push_and_state(&GroupId::new(hop_bytes))?;
+            self.pending_stitch_retire_hops.remove(0);
+        }
+
+        let mut synced_heads = HashSet::new();
+        while let Some(queued_head) = self.pending_stitch_head_syncs.first().cloned() {
+            let head_hex = app_storage.resolve_reinit_lineage_head_hex_rw(&queued_head)?;
+            if queued_head != head_hex {
+                let intermediate_bytes = hex::decode(&queued_head)?;
+                self.retire_reinitialized_group_push_and_state(&GroupId::new(intermediate_bytes))?;
+            }
+            if synced_heads.insert(head_hex.clone()) {
+                // Carry-over can archive or unarchive the head (a winning versioned
+                // predecessor item), so mirror the stored value in either direction;
+                // a stale mirror would overwrite the winner on the next save.
+                if let Some(stored_head) = app_storage.account_groups(Some(&head_hex))?.pop()
+                    && let Some(head_group) = self.state.groups.get_hex_mut(&head_hex)
+                    && stored_head.archived != head_group.archived
+                {
+                    head_group.archived = stored_head.archived;
+                    if let Ok(head_bytes) = hex::decode(&head_hex) {
+                        self.mark_group_projection_dirty(&GroupId::new(head_bytes));
+                    }
+                }
+                self.push_registration_share_queued |=
+                    self.app.queue_current_push_registration_share_for_group(
+                        &self.state.label,
+                        &head_hex,
+                    )?;
+                let chat_list_row = self
+                    .app
+                    .refresh_chat_list_row(&self.state.label, &head_hex)?;
+                self.pending_stitch_projection_updates
+                    .push(AppProjectionUpdate {
+                        group_id_hex: head_hex,
+                        timeline_messages: Vec::new(),
+                        timeline_changes: Vec::new(),
+                        chat_list_row,
+                        chat_list_trigger: ChatListUpdateTrigger::SnapshotRefresh,
+                    });
+            }
+            self.pending_stitch_head_syncs.remove(0);
+        }
+
+        Ok(std::mem::take(&mut self.pending_stitch_projection_updates))
+    }
+
     /// Build the full [`EventGroupProjection`] for one group: one batched
     /// engine read answers every component (instead of a state load each), plus
     /// the admin-policy lookup. Per-component fallbacks match the individual
@@ -1092,7 +1193,7 @@ impl AppClient {
                 Some(previous) => previous,
                 None => self
                     .app
-                    .group(&self.state.label, &hex::encode(group_id.as_slice()))?
+                    .exact_group(&self.state.label, &hex::encode(group_id.as_slice()))?
                     .ok_or_else(|| AppError::UnknownGroup(hex::encode(group_id.as_slice())))?,
             };
             return Ok(EventGroupProjection {

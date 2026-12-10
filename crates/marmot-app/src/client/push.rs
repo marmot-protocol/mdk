@@ -2357,6 +2357,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<notifications::GroupPushDebugInfo, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let membership = self.runtime.canonical_group_membership(group_id)?;
         let local_leaf_index = if membership.local_leaf_active {

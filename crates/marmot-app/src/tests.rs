@@ -50,6 +50,7 @@ mod quarantine_receive;
 mod ratchet_tree_reference;
 mod ratchet_tree_send;
 mod read_state;
+mod reinit_continuity;
 mod reinit_lifecycle;
 mod relay_event_limits;
 mod relay_health_checks;
@@ -13932,6 +13933,7 @@ async fn key_package_capabilities_advertise_every_supported_group_component() {
     assert!(supported.contains(&GROUP_AVATAR_URL_COMPONENT_ID));
     assert!(supported.contains(&GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID));
     assert!(supported.contains(&GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID));
+    assert!(supported.contains(&cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID));
 
     let key_package = fresh_key_package_for_account(&app, &account, false).await;
     let metadata = cgka_engine::key_package::key_package_metadata(&key_package).unwrap();

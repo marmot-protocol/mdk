@@ -32,7 +32,7 @@ per feature.
   [KeyPackage inventory](#keypackage-inventory), [invitation lookup outcomes](#invitation-lookup-outcomes), [selected chat-list presentation](#selected-chat-list-presentation),
   [chat screens and avatars](#chat-screens-and-avatars), [advanced timeline search](#advanced-timeline-search),
   [history may be incomplete notices](#history-may-be-incomplete-notices), [blocked leaves](#blocked-leaves),
-  [ReInit lifecycle](#reinit-lifecycle),
+  [ReInit lifecycle and continuity](#reinit-lifecycle-and-continuity),
   [group reporting](#group-reporting),
   [turning on account devices](#turning-on-account-devices),
   [undelivered Welcomes](#undelivered-welcomes), [invite delivery](#invite-delivery),
@@ -932,9 +932,9 @@ embedded allocations released by the timeline record's deep-free; do not free th
 sibling-only `imported_from` field when supporting older rendering paths. The additional timeline field changes its
 layout, including records that embed it.
 
-## ReInit lifecycle
+## ReInit lifecycle and continuity
 
-`MarmotAppGroupRecord` includes `reinitialized: bool` and `MarmotGroupLifecycleState` includes `MARMOT_GROUP_LIFECYCLE_STATE_REINITIALIZED` (changing the C struct layout of `MarmotAppGroupRecord` and embedding types such as `MarmotGroupDetails` and `MarmotGroupInviteDeclineResult`). Hosts treat either flag as terminally unavailable alongside `disbanded`, hiding the composer and disabling group management actions. See the [shared ReInit lifecycle contract](../marmot-uniffi/README.md#reinit-lifecycle-and-sibling-auto-accept).
+`MarmotAppGroupRecord` includes `reinitialized: bool` and `MarmotGroupLifecycleState` includes `MARMOT_GROUP_LIFECYCLE_STATE_REINITIALIZED` (changing the C struct layout of `MarmotAppGroupRecord` and embedding types such as `MarmotGroupDetails` and `MarmotGroupInviteDeclineResult`). Hosts treat either flag as terminally unavailable alongside `disbanded`, hiding the composer and disabling group management actions while awaiting a successor join; once an authenticated successor stitches, callers passing a predecessor `group_id_hex` resolve transparently to the live head. See the [shared ReInit continuity contract](../marmot-uniffi/README.md#reinit-lineage-and-continuity).
 
 ## Push v2 server KEM configuration
 

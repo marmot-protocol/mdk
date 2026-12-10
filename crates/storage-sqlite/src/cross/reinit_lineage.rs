@@ -154,7 +154,21 @@ impl SqliteAccountStorage {
                     | StorageError::Busy(_)
                     | StorageError::Capacity(_)
                     | StorageError::UnsupportedSchemaVersion { .. }),
-                ) => return Err(err),
+                ) => {
+                    // Already-committed edges are no longer pending, so a retry would
+                    // skip them: hand them back and leave the rest for the next pass.
+                    if newly_stitched.is_empty() {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        target: "storage_sqlite::cross::reinit_lineage",
+                        method = "stitch_all_pending_reinit_continuity",
+                        error_kind = lineage_edge_error_kind(&err),
+                        stitched = newly_stitched.len(),
+                        "reinit lineage stitch batch interrupted; remaining edges stay pending"
+                    );
+                    break;
+                }
                 Err(err) => {
                     tracing::warn!(
                         target: "storage_sqlite::cross::reinit_lineage",
