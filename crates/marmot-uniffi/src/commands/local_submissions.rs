@@ -262,6 +262,43 @@ impl Marmot {
             .into())
     }
 
+    /// [`Marmot::send_custom_event_with_client_token`] for an event only
+    /// `members` may receive: account pubkeys in hex, the sending account's
+    /// included. The engine checks the group's member accounts when it encrypts
+    /// the event, so an event still queued when an unlisted account joins is
+    /// not sent, and [`Marmot::local_send_status`] reports
+    /// [`LocalSendStatusFfi::RefusedNewMembers`]. The list limits accounts, not
+    /// devices; history delivery to a device linked later is governed
+    /// separately. The list is part of the request (case and order ignored).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
+    pub async fn send_custom_event_to_members_with_client_token(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        kind: u64,
+        tags: Vec<Vec<String>>,
+        content: String,
+        members: Vec<String>,
+        client_token: String,
+    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .submit_custom_event_to_members(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                kind,
+                tags,
+                content,
+                members,
+                client_token,
+            )
+            .await?
+            .into())
+    }
+
     /// Atomically consume this draft revision and admit its token-bound message.
     pub async fn send_message_draft_with_client_token(
         &self,

@@ -772,3 +772,340 @@ fn begin_onboarding_with_options_validates_flags_and_persists_opt_in_options() {
         assert_eq!(read_checkpoint_options(&id), expected);
     }
 }
+
+#[test]
+fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotency() {
+    use marmot_c::commands::{
+        marmot_local_send_status, marmot_send_custom_event_to_members_with_client_token,
+    };
+    use marmot_c::types::common::MarmotStringArray;
+    use marmot_c::types::local_submissions::{
+        marmot_local_send_acceptance_free, marmot_local_send_status_free,
+    };
+
+    let mut fixture = ClientFixture::new();
+    fixture.populate();
+
+    let content = CString::new(r#"{"answer":"ok"}"#).unwrap();
+    let token_bad = CString::new("c-tok-bad").unwrap();
+
+    // Non-NULL out-pointer is cleared on NULL members with nonzero length.
+    let mut out = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1202,
+                std::ptr::null(),
+                0,
+                content.as_ptr(),
+                std::ptr::null(),
+                1,
+                token_bad.as_ptr(),
+                &raw mut out,
+            )
+        },
+        MarmotStatus::NullPointer
+    );
+    assert!(out.is_null());
+
+    // Invalid group hex fails with InvalidHex and clears out-pointer.
+    let bad_group = CString::new("not-hex").unwrap();
+    let account_only = [fixture.account.as_ptr()];
+    let mut out = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                bad_group.as_ptr(),
+                1202,
+                std::ptr::null(),
+                0,
+                content.as_ptr(),
+                account_only.as_ptr(),
+                account_only.len(),
+                token_bad.as_ptr(),
+                &raw mut out,
+            )
+        },
+        MarmotStatus::InvalidHex
+    );
+    assert!(out.is_null());
+
+    // Empty member list and malformed member hex fail before admission.
+    let mut out = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1202,
+                std::ptr::null(),
+                0,
+                content.as_ptr(),
+                std::ptr::null(),
+                0,
+                token_bad.as_ptr(),
+                &raw mut out,
+            )
+        },
+        MarmotStatus::Runtime
+    );
+    assert!(out.is_null());
+
+    let bad_member = CString::new("not-32-byte-hex").unwrap();
+    let bad_members = [bad_member.as_ptr()];
+    let mut out = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1202,
+                std::ptr::null(),
+                0,
+                content.as_ptr(),
+                bad_members.as_ptr(),
+                bad_members.len(),
+                token_bad.as_ptr(),
+                &raw mut out,
+            )
+        },
+        MarmotStatus::Runtime
+    );
+    assert!(out.is_null());
+
+    let account_upper = CString::new(fixture.account.to_str().unwrap().to_uppercase()).unwrap();
+    let other_lower = CString::new("bb".repeat(32)).unwrap();
+    let other_upper = CString::new("BB".repeat(32)).unwrap();
+    let extra = CString::new("cc".repeat(32)).unwrap();
+    let token_allowed = CString::new("c-tok-allowed").unwrap();
+
+    let tag_p = CString::new("p").unwrap();
+    let tag_e = CString::new("e").unwrap();
+    let tag_e_val = CString::new("dd".repeat(32)).unwrap();
+    let tag_details = CString::new("details").unwrap();
+    let tag_details_val = CString::new(r#"{"action":"interrupt"}"#).unwrap();
+    let row_p = [tag_p.as_ptr(), other_lower.as_ptr()];
+    let row_e = [tag_e.as_ptr(), tag_e_val.as_ptr()];
+    let row_details = [tag_details.as_ptr(), tag_details_val.as_ptr()];
+    let tags = [
+        MarmotStringArray {
+            values: row_p.as_ptr(),
+            values_len: row_p.len(),
+        },
+        MarmotStringArray {
+            values: row_e.as_ptr(),
+            values_len: row_e.len(),
+        },
+        MarmotStringArray {
+            values: row_details.as_ptr(),
+            values_len: row_details.len(),
+        },
+    ];
+
+    // NULL out-pointer on an otherwise valid submission must be rejected
+    // before admission, leaving the client token unassociated.
+    let members_initial = [fixture.account.as_ptr(), other_lower.as_ptr()];
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1202,
+                tags.as_ptr(),
+                tags.len(),
+                content.as_ptr(),
+                members_initial.as_ptr(),
+                members_initial.len(),
+                token_allowed.as_ptr(),
+                std::ptr::null_mut(),
+            )
+        },
+        MarmotStatus::NullPointer
+    );
+    let mut preflight_status = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_local_send_status(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                token_allowed.as_ptr(),
+                &raw mut preflight_status,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    assert!(
+        preflight_status.is_null(),
+        "NULL out-pointer must not admit the submission or bind its token"
+    );
+
+    // Positive control: the same valid submission with a writable out-pointer
+    // is durably admitted and its acceptance frees cleanly.
+    let mut acceptance = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1202,
+                tags.as_ptr(),
+                tags.len(),
+                content.as_ptr(),
+                members_initial.as_ptr(),
+                members_initial.len(),
+                token_allowed.as_ptr(),
+                &raw mut acceptance,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    assert!(!acceptance.is_null());
+    let first_message_id = unsafe {
+        assert_eq!(
+            std::ffi::CStr::from_ptr((*acceptance).client_token),
+            token_allowed.as_c_str()
+        );
+        let id = std::ffi::CStr::from_ptr((*acceptance).message_id_hex).to_owned();
+        marmot_local_send_acceptance_free(acceptance);
+        id
+    };
+    assert!(!first_message_id.is_empty());
+
+    // Replaying the same token with reordered, mixed-case, duplicated members
+    // returns the identical message id; changing the member set is rejected.
+    let members_reordered = [
+        other_upper.as_ptr(),
+        account_upper.as_ptr(),
+        fixture.account.as_ptr(),
+    ];
+    let mut replayed = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1202,
+                tags.as_ptr(),
+                tags.len(),
+                content.as_ptr(),
+                members_reordered.as_ptr(),
+                members_reordered.len(),
+                token_allowed.as_ptr(),
+                &raw mut replayed,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    assert!(!replayed.is_null());
+    let replayed_message_id = unsafe {
+        let id = std::ffi::CStr::from_ptr((*replayed).message_id_hex).to_owned();
+        marmot_local_send_acceptance_free(replayed);
+        id
+    };
+    assert_eq!(replayed_message_id, first_message_id);
+
+    let members_mismatch = [fixture.account.as_ptr(), extra.as_ptr()];
+    let mut mismatched = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1202,
+                tags.as_ptr(),
+                tags.len(),
+                content.as_ptr(),
+                members_mismatch.as_ptr(),
+                members_mismatch.len(),
+                token_allowed.as_ptr(),
+                &raw mut mismatched,
+            )
+        },
+        MarmotStatus::Runtime
+    );
+    assert!(mismatched.is_null());
+
+    let wait_settled_state = |token: &std::ffi::CStr| -> (u32, u32) {
+        super::secret_store_client::poll_until(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(10),
+            "local send status did not settle within 10s",
+            || {
+                let mut status_ptr = std::ptr::null_mut();
+                assert_eq!(
+                    unsafe {
+                        marmot_local_send_status(
+                            fixture.client,
+                            fixture.account.as_ptr(),
+                            fixture.a.as_ptr(),
+                            token.as_ptr(),
+                            &raw mut status_ptr,
+                        )
+                    },
+                    MarmotStatus::Ok
+                );
+                if status_ptr.is_null() {
+                    return None;
+                }
+                let (state, published) = unsafe {
+                    let s = &*status_ptr;
+                    let published = if s.summary.is_null() {
+                        0
+                    } else {
+                        (*s.summary).published
+                    };
+                    let state = s.state;
+                    marmot_local_send_status_free(status_ptr);
+                    (state, published)
+                };
+                (state != 0 && state != 1).then_some((state, published))
+            },
+        )
+    };
+
+    let (allowed_state, published) = wait_settled_state(token_allowed.as_c_str());
+    assert_eq!(allowed_state, 2);
+    assert!(published > 0);
+
+    // Omitting an active group member settles asynchronously to state 4 (RefusedNewMembers).
+    let content_refused = CString::new(r#"{"answer":"refused"}"#).unwrap();
+    let token_refused = CString::new("c-tok-refused").unwrap();
+    let members_unlisted = [extra.as_ptr()];
+    let mut refused = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            marmot_send_custom_event_to_members_with_client_token(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1202,
+                tags.as_ptr(),
+                tags.len(),
+                content_refused.as_ptr(),
+                members_unlisted.as_ptr(),
+                members_unlisted.len(),
+                token_refused.as_ptr(),
+                &raw mut refused,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    assert!(!refused.is_null());
+    unsafe { marmot_local_send_acceptance_free(refused) };
+
+    let (refused_state, refused_published) = wait_settled_state(token_refused.as_c_str());
+    assert_eq!(refused_state, 4);
+    assert_eq!(refused_published, 0);
+}

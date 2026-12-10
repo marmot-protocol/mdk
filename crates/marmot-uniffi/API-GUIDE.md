@@ -3012,9 +3012,9 @@ Read a retained submission's local state without relay I/O. `None` means no reta
 association. `Completed` describes the worker attempt; inspect its summary disposition
 and follow timeline updates for later delivery. `Queued` and `EngineOwned` name the
 send's event (`message_id_hex`), so a host that lost the acceptance learns it by asking
-rather than by submitting again. `RefusedNewMembers` is final: a send
-limited to member accounts was not sent because the group has a member it leaves out.
-See [local sends](LOCAL-SENDS.md).
+rather than by submitting again. `RefusedNewMembers` is final: a send limited to member accounts
+(`send_custom_event_to_members_with_client_token`) was not sent because the group has a
+member it leaves out. See [local sends](LOCAL-SENDS.md).
 
 ### `Marmot::edit_local_message_with_client_token`
 
@@ -3051,6 +3051,18 @@ Admit an app-defined event durably under `send_custom_event`'s rules, with the s
 token correlation and status reporting as `send_text_with_client_token`. Use it for an
 answer or a control sent to an agent (kind 1202): the same token after a restart returns
 the same event and sends nothing, so a retried interrupt is not sent twice. See [local sends](LOCAL-SENDS.md).
+
+### `Marmot::send_custom_event_to_members_with_client_token`
+
+**C:** `marmot_send_custom_event_to_members_with_client_token`.
+
+`send_custom_event_with_client_token` limited to the listed member accounts: 64-character
+hex account public keys, including the sending account's. The list limits accounts, not
+devices; history delivery to devices linked later is governed separately. Case, order,
+and duplicates are ignored. If an unlisted account is in the group when the engine
+encrypts the event, it is not sent and `local_send_status` reports `RefusedNewMembers`
+(re-check the group roster and submit again with a new token if it should still be sent).
+The normalized member list is part of the request bound to `client_token`. See [local sends](LOCAL-SENDS.md).
 
 ### `Marmot::send_text_with_client_token`
 
