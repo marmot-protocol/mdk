@@ -971,6 +971,16 @@ async fn empty_bootstrap_refresh_still_queries_the_network() {
     runtime.shutdown().await;
 }
 
+fn hold_inventory_fetch(
+    fetcher: &MemberResolutionDirectoryFetcher,
+) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    // Slot discovery also looks for KeyPackages, but asks for their
+    // deletions in the same request. Only hold the inventory query.
+    fetcher.hold_fetches_matching(|request| {
+        matches!(request.queries.as_slice(), [query] if query.kind == KIND_MARMOT_KEY_PACKAGE)
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_refresh_uses_post_rotation_local_snapshot() {
     let (_dir, runtime, account, fetcher, relay) = runtime_inventory_fixture().await;
@@ -984,7 +994,7 @@ async fn concurrent_refresh_uses_post_rotation_local_snapshot() {
         .expect("initial current event was published");
     seed_fetcher(&fetcher, &account, vec![original_event], &[DIRECTORY]);
     runtime.catch_up_accounts().await.unwrap();
-    let (entered, release) = fetcher.hold_fetches();
+    let (entered, release) = hold_inventory_fetch(&fetcher);
     let account_id = account.account_id_hex.clone();
     let (refreshed, ()) = tokio::join!(
         runtime.refresh_account_key_packages(&account_id, vec![endpoint(DIRECTORY)]),
@@ -1024,7 +1034,7 @@ async fn legacy_inventory_uses_post_rotation_snapshot_and_matches_typed_records(
         &[DIRECTORY],
     );
     runtime.catch_up_accounts().await.unwrap();
-    let (entered, release) = fetcher.hold_fetches();
+    let (entered, release) = hold_inventory_fetch(&fetcher);
     let (legacy, ()) = tokio::join!(
         runtime.account_key_packages(&account.account_id_hex, vec![endpoint(DIRECTORY)]),
         async {

@@ -790,15 +790,9 @@ pub(crate) struct MemberResolutionDirectoryFetcher {
     incomplete_query_kind: std::sync::Mutex<Option<u64>>,
     failing_endpoint: std::sync::Mutex<Option<String>>,
     failing_endpoint_kind: std::sync::Mutex<Option<u64>>,
-    fetch_gate_kind: std::sync::Mutex<Option<u64>>,
     /// Answer every deletion proof with nothing, as a relay that lost them.
     pub(crate) empty_deletion_proofs: std::sync::atomic::AtomicBool,
-    fetch_gate: std::sync::Mutex<
-        Option<(
-            std::sync::Arc<tokio::sync::Notify>,
-            std::sync::Arc<tokio::sync::Notify>,
-        )>,
-    >,
+    fetch_gate: std::sync::Mutex<Option<DirectoryFetchGate>>,
     fail_all: std::sync::atomic::AtomicBool,
     /// Fetches left unanswered, as a relay that takes the REQ and never
     /// reaches EOSE. A held fetch stays pending until the test ends.
@@ -806,6 +800,12 @@ pub(crate) struct MemberResolutionDirectoryFetcher {
 }
 
 type HeldFetch = dyn Fn(&transport_nostr::DirectoryFetchRequest) -> bool + Send + Sync;
+
+struct DirectoryFetchGate {
+    matches: Box<HeldFetch>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
 
 impl MemberResolutionDirectoryFetcher {
     /// Leave every later fetch that `held` matches unanswered.
@@ -829,10 +829,25 @@ impl MemberResolutionDirectoryFetcher {
         &self,
         kind: u64,
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        self.hold_fetches_matching(move |request| {
+            request
+                .queries
+                .iter()
+                .any(|query| targets_kind(query, Some(kind)))
+        })
+    }
+
+    fn hold_fetches_matching(
+        &self,
+        matches: impl Fn(&transport_nostr::DirectoryFetchRequest) -> bool + Send + Sync + 'static,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        *self.fetch_gate_kind.lock().unwrap() = Some(kind);
-        *self.fetch_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+        *self.fetch_gate.lock().unwrap() = Some(DirectoryFetchGate {
+            matches: Box::new(matches),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
         (entered, release)
     }
 
@@ -901,20 +916,18 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
         }
         let gate = {
             let mut fetch_gate = self.fetch_gate.lock().unwrap();
-            let gate_kind = *self.fetch_gate_kind.lock().unwrap();
-            if request
-                .queries
-                .iter()
-                .any(|query| targets_kind(query, gate_kind))
+            if fetch_gate
+                .as_ref()
+                .is_some_and(|gate| (gate.matches)(&request))
             {
                 fetch_gate.take()
             } else {
                 None
             }
         };
-        if let Some((entered, release)) = gate {
-            entered.notify_one();
-            release.notified().await;
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
         if self.fail_all.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("directory fetch failed".to_owned());

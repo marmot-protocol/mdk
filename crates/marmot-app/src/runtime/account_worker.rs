@@ -2219,14 +2219,21 @@ async fn run_app_runtime_account_worker(
         // A changes with no write when a time-bound answer in it expires: wake
         // then, and the loop top publishes it (mdk#3273).
         let read_state_deadline = client.read_state_deadline();
-        if active_catch_up.is_some() && local_submission_wakeups.has_changed().unwrap_or(false) {
+        let draining_relay = active_catch_up.is_some();
+        let submission_woke =
+            draining_relay && local_submission_wakeups.has_changed().unwrap_or(false);
+        if submission_woke {
             local_submission_wakeups.borrow_and_update();
             local_submission_due = true;
+        }
+        let local_submission_ready =
+            local_submission_due && TokioInstant::now() >= local_submission_retry_at;
+        // The first drain can inherit an outbox row whose wake preceded this
+        // watch. Give it the same finite turn as a send woken during a slice.
+        if submission_woke || (draining_relay && local_submission_ready) {
             commands.owe_submission_turn(&mut pending);
         }
         let local_submission_service_owed = commands.submission_owed();
-        let local_submission_ready =
-            local_submission_due && TokioInstant::now() >= local_submission_retry_at;
         // A yielded slice or convergence pass gives the durable send a place
         // after its existing command prefix, not after every future window read.
         // During contention backoff keep admitting commands as usual.
@@ -6880,11 +6887,12 @@ fn command_is_ready(
         && !(sign_in_held && command.waits_behind_sign_in_check())
 }
 
-// Recovery must see the initial live inventory before it takes a repair
-// bound; the Welcome fence observes the retry started once that drain ends.
+// These commands need more than a quiescent slice. They observe the initial
+// live inventory or the network maintenance that follows it.
 fn waits_for_startup_drain(command: &AccountWorkerCommand) -> bool {
     match command {
-        AccountWorkerCommand::PendingWelcomeDeliveries { .. }
+        AccountWorkerCommand::NetworkStartupSettled { .. }
+        | AccountWorkerCommand::PendingWelcomeDeliveries { .. }
         | AccountWorkerCommand::RepairFullHistory { .. } => true,
         #[cfg(test)]
         AccountWorkerCommand::RecoveryRunnerPassForTest { .. } => true,

@@ -562,6 +562,97 @@ impl PacedNovelDeliveryStream {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_handoff_publishes_an_owed_send_before_later_commands() {
+    let (_dir, _, relay, app, group, _, _) = setup_continuous_delivery_catch_up_fixture(0).await;
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut updates = runtime.subscribe_events();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(barrier.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), barrier.wait())
+        .await
+        .unwrap();
+
+    // Model a committed outbox row whose wake predates the worker's watch.
+    app.admit_local_message(
+        "alice",
+        &group,
+        "owed-at-handoff".into(),
+        crate::local_submissions::LocalMessageRequest {
+            content: "owed at handoff".into(),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    let direct_send = |text: &str| {
+        let (respond, response) = oneshot::channel();
+        commands
+            .try_send(AccountWorkerCommand::SendMessage {
+                enqueued_at: PerformanceTimer::start(),
+                queued: None,
+                group_id: group.clone(),
+                payload: text.as_bytes().to_vec(),
+                respond,
+            })
+            .unwrap();
+        response
+    };
+    let (entered, release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    let earlier = direct_send("queued before handoff");
+    crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
+        .await
+        .unwrap();
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let later = direct_send("queued after handoff");
+    release.notify_one();
+
+    let publication_order = timeout(Duration::from_secs(5), async {
+        earlier.await.unwrap().unwrap();
+        later.await.unwrap().unwrap();
+        let query = crate::TimelineMessageQuery {
+            group_id_hex: Some(hex::encode(&group)),
+            ..Default::default()
+        };
+        loop {
+            let page = app
+                .timeline_messages_with_query("alice", query.clone())
+                .unwrap();
+            let source = |text| {
+                page.messages
+                    .iter()
+                    .find(|row| row.plaintext == text)
+                    .and_then(|row| row.source_message_id_hex.as_deref())
+            };
+            if let (Some(earlier), Some(owed), Some(later)) = (
+                source("queued before handoff"),
+                source("owed at handoff"),
+                source("queued after handoff"),
+            ) {
+                let ids = relay.published_event_ids();
+                let position = |id| ids.iter().position(|published| published == id).unwrap();
+                break [position(earlier), position(owed), position(later)];
+            }
+            updates.recv().await.unwrap();
+        }
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    let [earlier, owed, later] = publication_order.expect("all three sends publish");
+    assert!(
+        earlier < owed && owed < later,
+        "relay order: {earlier}, {owed}, {later}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_drain_services_a_durable_send_before_going_quiet() {
     let (_dir, _, relay, app, group, events, texts) =
         setup_continuous_delivery_catch_up_fixture(128).await;
@@ -580,6 +671,10 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
     let (respond, mut caught_up) = oneshot::channel();
     commands
         .try_send(AccountWorkerCommand::CatchUp { respond })
+        .unwrap();
+    let (respond, mut network_settled) = oneshot::channel();
+    commands
+        .try_send(AccountWorkerCommand::NetworkStartupSettled { respond })
         .unwrap();
     crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
         .await
@@ -629,6 +724,13 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
                 .and_then(|row| row.source_message_id_hex)
             {
                 assert!(relay.published_event_ids().contains(&source));
+                assert!(
+                    matches!(
+                        network_settled.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ),
+                    "network startup settled before the initial drain",
+                );
                 break matches!(
                     caught_up.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
@@ -639,6 +741,12 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
     })
     .await;
     producer.stop().await;
+    if sent_during_startup.is_ok() {
+        timeout(Duration::from_secs(5), network_settled)
+            .await
+            .expect("network startup did not settle once the relay went quiet")
+            .unwrap();
+    }
     runtime.shutdown_and_close().await.unwrap();
     assert!(
         sent_during_startup.expect("send did not publish"),
