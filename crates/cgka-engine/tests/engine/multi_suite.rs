@@ -4466,13 +4466,37 @@ mod pq {
             Err(EngineError::ReInitPredecessorMismatch)
         ));
 
-        // 2. Fail-closed Phase-2 lapse check: advance clock past offer `not_after` -> `ReInitOfferLapsed`
-        //    WITHOUT creating partial `G_new`, and atomically erasing `resumption_psk_secret`.
+        // 2. Fail-closed Phase-2 lapse check, also across an external tree's
+        //    upload: an offer that passes `not_after` after the Phase 2 was
+        //    prepared fails its commit with `ReInitOfferLapsed`, WITHOUT
+        //    creating partial `G_new`, atomically erasing
+        //    `resumption_psk_secret`, and condemning the staged blob.
+        let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
+        let blob_sha = *prepared.blob_sha256();
+        alice
+            .attach_staged_ratchet_tree_locators(
+                &blob_sha,
+                &[
+                    cgka_traits::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
+                        "https://blossom.test",
+                        &blob_sha,
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
         clock.set(now_secs + REINIT_MAX_OFFER_LIFETIME_SECS + 10);
         assert!(matches!(
-            alice.complete_reinit_phase2(&old_gid),
+            alice.commit_prepared_reinit_phase2(prepared, None),
             Err(EngineError::ReInitOfferLapsed)
         ));
+        assert_eq!(
+            alice
+                .outbound_ratchet_tree_blob(&blob_sha)
+                .unwrap()
+                .map(|blob| blob.state),
+            Some(cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned)
+        );
         let tomb_after_lapse = alice.reinit_tombstone(&old_gid).unwrap().unwrap();
         assert!(tomb_after_lapse.resumption_psk_erased);
         assert!(tomb_after_lapse.openmls_reinit_info.is_none());
@@ -5753,9 +5777,27 @@ mod pq {
         // leaves staged OpenMLS state under `G_new`'s id and a blob nobody
         // uploaded; forgetting `prepared` skips its cleanup the same way. The
         // Phase 2 stays owed, and the next attempt discards that leftover.
+        // While a prepared Phase 2 lives, no other attempt may discard its
+        // staged state (and so let its drop delete a successor that attempt
+        // committed).
         let crashed = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
         let crashed_blob = *crashed.blob_sha256();
+        assert!(matches!(
+            alice.complete_reinit_phase2(&old_gid),
+            Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_phase2_in_flight"
+            ))
+        ));
         std::mem::forget(crashed);
+        drop(alice);
+        let (mut alice, _) = open_reinit_client(
+            Some(&alice_db),
+            b"tree-rec-alice",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock.clone(),
+        );
+        alice.hydrate_all_stored_groups().unwrap();
         assert!(
             !alice
                 .reinit_tombstone(&old_gid)

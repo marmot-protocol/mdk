@@ -362,6 +362,8 @@ pub struct PreparedReInitPhase2<S: StorageProvider> {
     blob_sha256: [u8; 32],
     custody_records: Vec<RatchetTreeInviteCustodyRecord>,
     new_group_guard: crate::group_lifecycle::NewGroupCleanupGuard<S>,
+    /// Keeps the predecessor in the engine's `reinit_phase2_in_flight`.
+    _in_flight: std::sync::Arc<()>,
 }
 
 impl<S: StorageProvider> PreparedReInitPhase2<S> {
@@ -3126,6 +3128,11 @@ impl<S: StorageProvider> Engine<S> {
                 plan.enrolled_at.0,
             )?;
         self.storage.put_outbound_ratchet_tree_blob(&blob)?;
+        let in_flight = std::sync::Arc::new(());
+        self.reinit_phase2_in_flight.insert(
+            plan.old_group_id.clone(),
+            std::sync::Arc::downgrade(&in_flight),
+        );
         Ok(PreparedReInitPhase2 {
             plan,
             mls_group,
@@ -3133,6 +3140,7 @@ impl<S: StorageProvider> Engine<S> {
             blob_sha256: blob.blob_sha256,
             custody_records,
             new_group_guard,
+            _in_flight: in_flight,
         })
     }
 
@@ -3154,7 +3162,19 @@ impl<S: StorageProvider> Engine<S> {
             blob_sha256,
             custody_records,
             mut new_group_guard,
+            _in_flight,
         } = prepared;
+        // The upload took time: an offer that lapsed meanwhile fails closed
+        // as in planning, and dropping the guard discards the staged state.
+        let now_secs = self.wall_clock.now().0;
+        if plan
+            .staged_offers
+            .iter()
+            .any(|offer| now_secs > offer.not_after)
+        {
+            let old_group = self.live_group_record(&plan.old_group_id)?;
+            return Err(self.lapse_reinit_phase2(old_group)?);
+        }
         let blob = self
             .storage
             .get_outbound_ratchet_tree_blob(&blob_sha256)?
@@ -3256,7 +3276,16 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         old_group_id: &GroupId,
     ) -> Result<ReInitPhase2Start, EngineError> {
-        let mut old_group = match self.live_group_record(old_group_id) {
+        if self
+            .reinit_phase2_in_flight
+            .get(old_group_id)
+            .is_some_and(|in_flight| in_flight.strong_count() > 0)
+        {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_phase2_in_flight",
+            ));
+        }
+        let old_group = match self.live_group_record(old_group_id) {
             Ok(group) => group,
             Err(EngineError::Storage(cgka_traits::storage::StorageError::NotFound)) => {
                 return Err(EngineError::UnknownGroup(old_group_id.clone()));
@@ -3355,21 +3384,7 @@ impl<S: StorageProvider> Engine<S> {
         // and atomically erase `resumption_psk_secret` + staging secrets + unused `G_old` offers.
         let now_secs = self.wall_clock.now().0;
         if staged_offers.iter().any(|offer| now_secs > offer.not_after) {
-            self.storage
-                .with_transaction(|storage| -> Result<(), EngineError> {
-                    if let Some(tomb) = old_group.reinitialized.as_mut() {
-                        tomb.openmls_reinit_info = None;
-                        tomb.resumption_psk_erased = true;
-                        tomb.staged_creator_offers = None;
-                    }
-                    storage.put_group_keeping_roster(&old_group)?;
-                    delete_local_reinit_offers_for_group(storage, old_group_id)?;
-                    Ok(())
-                })?;
-            if let Some(guards) = self.reinit_guard_groups.as_mut() {
-                guards.remove(old_group_id);
-            }
-            return Err(EngineError::ReInitOfferLapsed);
+            return Err(self.lapse_reinit_phase2(old_group)?);
         }
 
         // Parse every staged offer KeyPackage and extract its `0x8014` target before opening transaction.
@@ -3445,6 +3460,31 @@ impl<S: StorageProvider> Engine<S> {
             leaf_caps,
             enrolled_at: Timestamp(now_secs),
         })))
+    }
+
+    /// Abandon Phase 2 of `old_group` because a staged offer lapsed: erase
+    /// its resumption secret, staged offers and unused offers in one
+    /// transaction (`protocol-core/reinit.md#phase-2`), and return the error
+    /// to report.
+    fn lapse_reinit_phase2(
+        &mut self,
+        mut old_group: cgka_traits::group::Group,
+    ) -> Result<EngineError, EngineError> {
+        self.storage
+            .with_transaction(|storage| -> Result<(), EngineError> {
+                if let Some(tomb) = old_group.reinitialized.as_mut() {
+                    tomb.openmls_reinit_info = None;
+                    tomb.resumption_psk_erased = true;
+                    tomb.staged_creator_offers = None;
+                }
+                storage.put_group_keeping_roster(&old_group)?;
+                delete_local_reinit_offers_for_group(storage, &old_group.id)?;
+                Ok(())
+            })?;
+        if let Some(guards) = self.reinit_guard_groups.as_mut() {
+            guards.remove(&old_group.id);
+        }
+        Ok(EngineError::ReInitOfferLapsed)
     }
 
     /// Delete OpenMLS state and unreleased blobs a crashed
