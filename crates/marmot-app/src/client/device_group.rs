@@ -212,9 +212,8 @@ impl AppClient {
 
     /// The device group's current route, or none once the group is terminal
     /// or unreadable. A device group never switches routes, so it keeps no
-    /// prior ones. A deferred open has not hydrated the group yet: it has no
-    /// route until the post-hydration reconcile installs one, and a routing
-    /// rebuild before then must not fail on it.
+    /// prior ones. A deferred open may rebuild routes before it hydrates the
+    /// group. Managed startup prepares the device group's route before ready.
     pub(super) fn device_group_subscriptions(
         &self,
         group_id: &GroupId,
@@ -761,18 +760,9 @@ impl AppClient {
                 self.settle_held_device_group(&group_id)?;
             }
         }
-        if let Some(group) = self.trusted_device_group()? {
-            let unavailable = || AppError::DeviceGroupRefused("roster_unavailable");
-            let record = self
-                .stored_group(&group)?
-                .filter(requires_roster)
-                .ok_or_else(unavailable)?;
-            if !record.is_terminal() {
-                self.runtime
-                    .set_device_tag_group(Some(group.clone()))
-                    .map_err(|_| unavailable())?;
-                self.ensure_device_group_route(&group)?;
-            }
+        self.sync_device_tag_group()?;
+        if let Some(group) = self.runtime.device_tag_group().cloned() {
+            self.ensure_device_group_route(&group)?;
         }
         super::boxed(|| self.follow_device_group_removal_live()).await?;
         self.sync_key_package_announcement_group()

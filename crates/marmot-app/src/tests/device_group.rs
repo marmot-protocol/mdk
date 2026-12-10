@@ -1684,10 +1684,6 @@ async fn an_unreadable_roster_never_names_the_group_and_a_terminal_one_lists_not
     assert!(phone.runtime.group_record(&group).is_err());
     unavailable(&mut phone);
     unavailable(&mut phone);
-    assert!(matches!(
-        phone.prepare_managed_start_authority().await,
-        Err(AppError::DeviceGroupRefused("roster_unavailable"))
-    ));
     let chat = phone
         .create_group("chat during deferred quarantine", &[])
         .await
@@ -1700,8 +1696,16 @@ async fn an_unreadable_roster_never_names_the_group_and_a_terminal_one_lists_not
         cgka_traits::EpochId(0)
     );
     drop(phone);
+    let runtime = MarmotAppRuntime::new(phone_app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    let opened = runtime
+        .create_group("alice", "chat during managed quarantine", &[], None)
+        .await;
+    runtime.shutdown().await;
+    let managed_chat = opened.unwrap().operation.expect("worker can create a chat");
     let mut phone = phone_app.client("alice").await.unwrap();
     unavailable(&mut phone);
+    assert_eq!(phone.runtime.members(&managed_chat).unwrap().len(), 1);
     let chat = phone
         .create_group("chat during eager quarantine", &[])
         .await

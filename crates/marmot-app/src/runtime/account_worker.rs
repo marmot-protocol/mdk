@@ -55,8 +55,8 @@ use crate::client::history_recovery::recovery_runner::host::{
 };
 use crate::client::read_state::{ReadStateReader, ReadStateSender, UploadsInFlight};
 use crate::client::{
-    CommittedSyncProgress, EncryptedMediaUploadFinish, PreparedGroupImageUploadStart,
-    RetainedSendWake,
+    CommittedSyncProgress, DrainCompletion, EncryptedMediaUploadFinish, OrdinaryDrainQuantum,
+    PreparedGroupImageUploadStart, RetainedSendWake,
 };
 use crate::messages::AppMessageIntent;
 use crate::performance_timer::PerformanceTimer;
@@ -1646,9 +1646,50 @@ async fn run_app_runtime_account_worker(
                 .prepare_startup_recovery()
                 .await
                 .map_err(state_persist)?;
-            let summary = client
-                .finish_deferred_comparison_sync(Some(&publish_startup_progress))
-                .await?;
+            let mut summary = SyncSummary::default();
+            let mut first_wait = true;
+            loop {
+                let slice = client
+                    .sync_sdk_relay_bounded(
+                        Some(&publish_startup_progress),
+                        OrdinaryDrainQuantum::for_slice(first_wait),
+                        None,
+                    )
+                    .await;
+                let slice = match slice {
+                    Ok(slice) => slice,
+                    Err(mut failure) => {
+                        summary.merge(failure.partial_summary);
+                        failure.partial_summary = summary;
+                        return Err(failure);
+                    }
+                };
+                summary.merge(slice.summary);
+                // Settle media between checkpoints, never during ingest.
+                for _ in 0..media_http_rx.len() {
+                    if client.device_unlinked() {
+                        break;
+                    }
+                    let Ok(done) = media_http_rx.try_recv() else {
+                        break;
+                    };
+                    settle_startup_media(
+                        &mut client,
+                        done,
+                        &shared,
+                        &media_http,
+                        &events,
+                        &account_id_hex,
+                        &account_label,
+                    )
+                    .await;
+                }
+                if slice.completion != DrainCompletion::Yielded {
+                    break;
+                }
+                first_wait = false;
+            }
+            let summary = client.finish_deferred_comparison_sync(summary).await?;
             if !client.device_unlinked() {
                 app.finish_client_open_network_maintenance(&mut client)
                     .await;
@@ -5737,13 +5778,25 @@ async fn run_startup_hydration_pipeline(
             return StartupHydrationOutcome::DeviceUnlinked;
         }
         client.publish_pending_read_state();
-        let force_batch =
-            turns >= STARTUP_HYDRATION_TURN_BUDGET && TokioInstant::now() >= next_batch;
+        let now = TokioInstant::now();
+        let force_batch = turns >= STARTUP_HYDRATION_TURN_BUDGET && now >= next_batch;
         let can_activate = activation.as_ref().is_none_or(Result::is_ok);
+        let can_submit = can_activate && deferred.is_empty();
+        if can_submit && wakeups.has_changed().unwrap_or(false) {
+            wakeups.borrow_and_update();
+            next_submission.get_or_insert(now);
+        }
+        let predecessors_only = can_submit && next_submission.is_some_and(|at| at <= now);
+        if predecessors_only {
+            context.commands.owe_submission_turn(context.pending);
+        }
+        let media_activates_transport = matches!(deferred.first(), Some(DeferredStartupCommand::Command(queued))
+            if matches!(queued.command(), AccountWorkerCommand::UploadMedia { .. }));
         let media_ready = matches!(deferred.first(), Some(DeferredStartupCommand::Command(queued))
             if matches!(queued.command(), AccountWorkerCommand::UploadMedia { .. } | AccountWorkerCommand::DownloadMedia { .. })
                 && command_is_ready(queued.command(), media_http, false));
         let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
+        let buffered_predecessor = context.commands.has_buffered_predecessor(admit_host);
         if !deferred.is_empty() {
             // Do not reserve another account's transfer credit behind a
             // command that must wait for catch-up.
@@ -5762,16 +5815,12 @@ async fn run_startup_hydration_pipeline(
                 return StartupHydrationOutcome::Shutdown { explicit: stop.is_ok() };
             }
             Some(done) = media_http_rx.recv(), if !force_batch => {
-                client.open_read_state_unit();
-                crate::client::boxed(|| complete_media_http(client, done, shared, media_http)).await;
-                publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
-                publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
-                publish_device_group_changes(client, events, account_id_hex, account_label);
+                settle_startup_media(client, done, shared, media_http, events, account_id_hex, account_label).await;
                 next_attachment = TokioInstant::now();
                 continue;
             }
-            _ = std::future::ready(()), if !force_batch && can_activate && media_ready => {
-                if activation.is_some() {
+            _ = std::future::ready(()), if !force_batch && media_ready && (!media_activates_transport || can_activate) => {
+                if !media_activates_transport || activation.is_some() {
                     client.open_read_state_unit();
                     let DeferredStartupCommand::Command(command) = deferred.remove(0) else {
                         unreachable!("the ready transfer is at the head");
@@ -5787,7 +5836,13 @@ async fn run_startup_hydration_pipeline(
                 }
                 true
             }
-            command = context.commands.recv_admitting(admit_host, admit_host), if !force_batch => {
+            command = async {
+                if predecessors_only {
+                    context.commands.try_recv_predecessor(admit_host)
+                } else {
+                    context.commands.recv_admitting(admit_host, admit_host).await
+                }
+            }, if !force_batch && (!predecessors_only || buffered_predecessor) => {
                 let Some(command) = command else {
                     return StartupHydrationOutcome::Shutdown { explicit: false };
                 };
@@ -5798,17 +5853,19 @@ async fn run_startup_hydration_pipeline(
                 ).await;
                 continue;
             }
-            _ = sleep_until_scheduled(next_submission), if !force_batch && can_activate && deferred.is_empty() => {
+            _ = sleep_until_scheduled(next_submission), if !force_batch && can_submit && !buffered_predecessor => {
                 if activation.is_none() {
                     // Do not install transport on behalf of an idle account
                     // just because another account woke the shared watch.
                     match local_submission_pending(app, account_label, &gate) {
                         Ok(true) => {}
                         Ok(false) => {
+                            context.commands.took_submission_turn();
                             next_submission = None;
                             continue;
                         }
                         Err(delay) => {
+                            context.commands.took_submission_turn();
                             next_submission = Some(TokioInstant::now() + delay);
                             continue;
                         }
@@ -5816,6 +5873,7 @@ async fn run_startup_hydration_pipeline(
                     true
                 } else {
                     client.open_read_state_unit();
+                    context.commands.took_submission_turn();
                     let retry = crate::client::boxed(|| {
                         publish_next_local_submission(
                             client, app, shared, unit, events, account_id_hex, account_label,
@@ -5825,19 +5883,18 @@ async fn run_startup_hydration_pipeline(
                     continue;
                 }
             }
-            _ = wakeups.changed(), if !force_batch && can_activate && deferred.is_empty() => {
+            _ = wakeups.changed(), if !force_batch && can_submit => {
                 next_submission.get_or_insert_with(TokioInstant::now);
                 continue;
             }
             _ = tokio::time::sleep_until(next_attachment),
-                if !force_batch && can_activate && deferred.is_empty() => {
+                if !force_batch && deferred.is_empty() => {
                 let result = attachments::run_transfer_pass(
-                    attachments::TransferPass::Startup { client, active: activation.is_some() },
+                    attachments::TransferPass::Startup(client),
                     shared, media_http, attachment_admission,
                 );
                 match result {
-                    Ok(attachments::TransferProgress::Activate) => true,
-                    Ok(attachments::TransferProgress::Next { more }) => {
+                    Ok(more) => {
                         next_attachment = TokioInstant::now()
                             + if more { Duration::ZERO } else { schedule::RETRY_WHILE_OWED };
                         continue;
@@ -5854,7 +5911,7 @@ async fn run_startup_hydration_pipeline(
                 next_attachment = TokioInstant::now();
                 continue;
             }
-            _ = attachment_controls.changed(), if !force_batch && can_activate && deferred.is_empty() => {
+            _ = attachment_controls.changed(), if !force_batch && deferred.is_empty() => {
                 next_attachment = TokioInstant::now();
                 continue;
             }
@@ -5917,6 +5974,7 @@ async fn run_startup_hydration_pipeline(
         next_batch = TokioInstant::now() + batch_delay;
         turns = 0;
     }
+    context.commands.took_submission_turn();
     hydration_observation.finish(if pipeline_ok {
         TelemetryOutcome::Success
     } else {
@@ -5932,6 +5990,22 @@ async fn run_startup_hydration_pipeline(
     finish_deferred_hydration_reconciliation(client);
     client.publish_read_state();
     StartupHydrationOutcome::Completed
+}
+
+async fn settle_startup_media(
+    client: &mut AppClient,
+    done: MediaHttpDone,
+    shared: &RuntimeSharedServices,
+    media_http: &MediaHttpContext,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    client.open_read_state_unit();
+    crate::client::boxed(|| complete_media_http(client, done, shared, media_http)).await;
+    publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
+    publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
+    publish_device_group_changes(client, events, account_id_hex, account_label);
 }
 
 fn finish_deferred_hydration_reconciliation(client: &mut AppClient) {

@@ -1281,6 +1281,7 @@ async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
@@ -1289,7 +1290,7 @@ async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
             .with_allow_loopback_blob_endpoints(true)
             .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged),
     )
-    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    .with_test_relay_client(relay.clone());
     let mut setup = app.client("alice").await.unwrap();
     let chat = setup
         .create_group("photo", &[])
@@ -1305,6 +1306,7 @@ async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
         .unwrap();
     let photo = attachment::prepare(&setup, &chat).await;
     drop(setup);
+    relay.block_next_subscribe();
 
     let runtime = crate::MarmotAppRuntime::new(app);
     runtime.reconcile_accounts().await.unwrap();
@@ -1316,6 +1318,7 @@ async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
             .unwrap()
     })
     .await;
+    relay.release_subscribe();
     runtime.shutdown_and_close().await.unwrap();
-    assert!(acquired.expect("explicit download waited for unrelated hydration") > 0);
+    assert!(acquired.expect("explicit download waited for relay activation") > 0);
 }

@@ -1201,10 +1201,7 @@ fn maintain(
 
 pub(super) enum TransferPass<'a> {
     Scheduled(&'a AppClient),
-    Startup {
-        client: &'a mut AppClient,
-        active: bool,
-    },
+    Startup(&'a mut AppClient),
 }
 
 impl std::ops::Deref for TransferPass<'_> {
@@ -1213,14 +1210,9 @@ impl std::ops::Deref for TransferPass<'_> {
     fn deref(&self) -> &AppClient {
         match self {
             Self::Scheduled(client) => client,
-            Self::Startup { client, .. } => client,
+            Self::Startup(client) => client,
         }
     }
-}
-
-pub(super) enum TransferProgress {
-    Activate,
-    Next { more: bool },
 }
 
 pub(super) fn schedule(
@@ -1229,10 +1221,7 @@ pub(super) fn schedule(
     http: &MediaHttpContext,
     admission: &mut Admission,
 ) -> Result<bool, AppError> {
-    match run_transfer_pass(TransferPass::Scheduled(client), shared, http, admission)? {
-        TransferProgress::Next { more } => Ok(more),
-        TransferProgress::Activate => unreachable!("only startup requests transport activation"),
-    }
+    run_transfer_pass(TransferPass::Scheduled(client), shared, http, admission)
 }
 
 pub(super) fn run_transfer_pass(
@@ -1240,11 +1229,11 @@ pub(super) fn run_transfer_pass(
     shared: &RuntimeSharedServices,
     http: &MediaHttpContext,
     admission: &mut Admission,
-) -> Result<TransferProgress, AppError> {
+) -> Result<bool, AppError> {
     let held_permit = admission.permit.take();
     if client.app.cursor_persistence() == crate::CursorPersistence::Frozen {
         admission.waiting = None;
-        return Ok(TransferProgress::Next { more: false });
+        return Ok(false);
     }
     let storage = client.app.account_storage(&client.state.label)?;
     let now = scheduler_now(&client);
@@ -1256,7 +1245,7 @@ pub(super) fn run_transfer_pass(
             .resume_attachment_acquisitions(now, 64)?
             == 64
         {
-            return Ok(TransferProgress::Next { more: true });
+            return Ok(true);
         }
         admission.attempts_reclaimed = true;
     }
@@ -1284,7 +1273,7 @@ pub(super) fn run_transfer_pass(
     // Admission never evicts an acquired asset and never increments attempts while paused.
     if http.permits.available_permits() <= 1 {
         admission.waiting = None;
-        return Ok(TransferProgress::Next { more });
+        return Ok(more);
     }
     // Publish this account's limit before measuring, and read the bound
     // after: an admission concurrent with another account's then always has
@@ -1324,20 +1313,17 @@ pub(super) fn run_transfer_pass(
         .attachment_transfer_candidates(now, 32, automatic)?;
     if candidates.is_empty() {
         admission.waiting = None;
-        return Ok(TransferProgress::Next { more });
-    }
-    if matches!(client, TransferPass::Startup { active: false, .. }) {
-        return Ok(TransferProgress::Activate);
+        return Ok(more);
     }
     let Some(mut background_permit) = held_permit else {
         if admission.waiting.is_none() {
             admission.waiting = Some(Box::pin(shared.attachment_transfer.clone().acquire_owned()));
         }
-        return Ok(TransferProgress::Next { more });
+        return Ok(more);
     };
     let limit = crate::runtime::ATTACHMENT_TRANSFER_LIMIT;
     let Ok(permit) = http.permits.clone().try_acquire_owned() else {
-        return Ok(TransferProgress::Next { more });
+        return Ok(more);
     };
     // Each pass starts one transfer. Once it is claimed (off the due page),
     // a later candidate asks the worker for another pass, which admits it
@@ -1379,7 +1365,7 @@ pub(super) fn run_transfer_pass(
                 continue;
             }
         };
-        if let TransferPass::Startup { client, .. } = &mut client {
+        if let TransferPass::Startup(client) = &mut client {
             if !explicit {
                 continue;
             }
@@ -1472,7 +1458,7 @@ pub(super) fn run_transfer_pass(
                 },
                 |completion| completion,
             );
-            return Ok(TransferProgress::Next { more: started });
+            return Ok(started);
         }
         // Downloads run concurrently only while free space covers every one
         // the runtime may run writing the most any account's automatic limit
@@ -1500,7 +1486,7 @@ pub(super) fn run_transfer_pass(
                             .clone()
                             .acquire_many_owned(limit as u32),
                     ));
-                    return Ok(TransferProgress::Next { more });
+                    return Ok(more);
                 }
             }
         }
@@ -1568,7 +1554,7 @@ pub(super) fn run_transfer_pass(
                         "attachment decryption material stayed unavailable; acquisition failed"
                     );
                 }
-                return Ok(TransferProgress::Next { more });
+                return Ok(more);
             }
         };
         // A source change replaces the asset token. Claim rechecks the same
@@ -1646,9 +1632,9 @@ pub(super) fn run_transfer_pass(
             },
             |completion| completion,
         );
-        return Ok(TransferProgress::Next { more: started });
+        return Ok(started);
     }
-    Ok(TransferProgress::Next { more })
+    Ok(more)
 }
 
 /// Prefer a finished result over cancellation. Once verification starts its

@@ -1907,13 +1907,11 @@ impl AppClient {
         (live_error, history_error)
     }
 
-    /// Startup already activated the live account subscriptions. Drain them
-    /// without rebuilding any subscription or replaying the account backlog.
+    /// Settle the engine events after the worker's final startup drain slice.
     pub(crate) async fn finish_deferred_comparison_sync(
         &mut self,
-        on_progress: Option<&CommittedSyncProgress<'_>>,
+        summary: SyncSummary,
     ) -> Result<SyncSummary, ClassifiedSyncFailure> {
-        let summary = self.sync_sdk_relay_to_completion(on_progress).await?;
         self.finish_prepared_sync_summary_inner(
             summary,
             self.app.cursor_persistence() == CursorPersistence::Frozen,

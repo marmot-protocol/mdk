@@ -137,7 +137,7 @@ pub(crate) use push::{TestPushOverride, TestPushOverrideGuard};
 pub(crate) use sync::epoch_stall_now_ms;
 pub(crate) use sync::{
     CommittedSyncProgress, ConvergenceScheduleState, DrainCompletion, DrainYieldSignal,
-    EpochBackfillRunOutcome, LiveDeliveryOutcome, RetainedSendWake, SyncMode,
+    EpochBackfillRunOutcome, LiveDeliveryOutcome, OrdinaryDrainQuantum, RetainedSendWake, SyncMode,
 };
 
 #[cfg(test)]

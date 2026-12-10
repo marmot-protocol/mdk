@@ -123,8 +123,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   hydrated, and settle trust in one place (`settle_held_device_group`: the live join and the restart reconcile). A held
   device group with an `awaiting_welcome` row joined in time, whatever the row's age. A held device group with no row
   stays `untrusted`, and a group under a row that does not require the roster drops the row; neither arises through the
-  engine. A routing rebuild skips a device group a deferred open has not hydrated; the post-hydration reconcile installs
-  its route. The founding roster lists only this device and its sign-in rejections, never the linked slot's; the
+  engine. A routing rebuild skips a device group it has not hydrated. Managed startup prepares the route before ready.
+  The founding roster lists only this device and its sign-in rejections, never the linked slot's; the
   founding Add takes the account's own device only through the confirmed `KeyPackageRef` and sets its entry, as a later
   link does (D41). Confirmed links come from device pairing; the `test-policy-overrides` hooks
   (`dev_create_device_group`, `dev_record_confirmed_device_link`, `dev_withdraw_confirmed_device_link`) stay for tests.
@@ -145,7 +145,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - Name the device group to tag from (mdk#2628 3.1d) with `sync_device_tag_group`, which picks the same group the
   announcement does. A managed `Advance` worker calls `prepare_managed_start_authority` before it reports ready:
   settle device-group trust, establish the tag and route for the trusted group, and follow any recorded removal.
-  An unreadable trusted roster must not authorize publication. Ordinary chats need not hydrate for this check.
+  An unreadable roster tags nothing and cannot authorize KeyPackage publication. Ordinary chats can still send.
   Settling a join, creating a group, maintenance and KeyPackage publication also refresh the tag. Under
   `CursorPersistence::Frozen` (iOS NSE / notification actions), user chats stay lazily hydrated on open and reconnect
   (0 user chats hydrated until targeted by an inbound push, send, or query), while `prepare_frozen_device_group` runs

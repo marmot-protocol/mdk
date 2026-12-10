@@ -1070,12 +1070,14 @@ async fn cold_start_publishes_another_groups_send_before_a_retained_secondary_ac
     relay.block_indexer_publish.store(false, Ordering::SeqCst);
     relay.indexer_publish_release.notify_waiters();
     let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        // Tail retirement changes the outbox but does not emit a runtime event.
+        let mut probe = tokio::time::interval(Duration::from_millis(10));
         while storage
             .outbound_fanout(fanout.message_id())
             .unwrap()
             .is_some()
         {
-            events.recv().await.expect("runtime event stream closed");
+            probe.tick().await;
         }
     })
     .await;
