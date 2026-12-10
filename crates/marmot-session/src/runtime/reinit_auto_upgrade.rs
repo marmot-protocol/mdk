@@ -351,14 +351,15 @@ where
                 ReInitAutoUpgradeStep::Commit => {
                     let target = schedule.target_ciphersuite;
                     boxed(|| async {
+                        // The engine's staged `ReInit` request is the record
+                        // from here on, so the schedule goes first: a failed
+                        // staging or publish stores it again below, and a
+                        // staged Commit is never left without its publication.
+                        self.store_reinit_auto_upgrade(&group_id, None)?;
                         let effects = self
                             .session
                             .prepare_reinit_commit(&group_id, target)
                             .await?;
-                        // The engine's staged `ReInit` request is the record
-                        // from here on; a rolled-back publish leaves the group
-                        // ready, and a later pass draws a new delay.
-                        self.store_reinit_auto_upgrade(&group_id, None)?;
                         self.publish_session_effects(effects).await
                     })
                     .await
@@ -571,6 +572,7 @@ where
         for group_id in owed {
             let completed = boxed(|| async {
                 let effects = self.session.complete_reinit_phase2(&group_id).await?;
+                self.note_founding_welcomes(&effects);
                 self.publish_session_effects(effects).await
             })
             .await;
