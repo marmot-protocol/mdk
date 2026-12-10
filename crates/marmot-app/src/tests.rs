@@ -5906,6 +5906,10 @@ async fn push_registration_removal_retry_body() {
         .with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
+    // The scripted failures below belong to removal, not startup publishes.
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
     runtime
         .create_group("alice", "alpha", &[], None)
         .await
