@@ -1284,6 +1284,7 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
         for (index, content) in lists.token_lists.iter().enumerate() {
             let len = list_published_len(
                 crate::messages::AppMessageIntent::PushTokenList {
+                    version: PushGossipVersion::V1,
                     content: content.clone(),
                 },
                 &sender,
@@ -1304,7 +1305,10 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
                 .unwrap();
                 assert!(
                     list_published_len(
-                        crate::messages::AppMessageIntent::PushTokenList { content: grown },
+                        crate::messages::AppMessageIntent::PushTokenList {
+                            version: PushGossipVersion::V1,
+                            content: grown,
+                        },
                         &sender,
                         group_id_len
                     ) > lists::PUSH_GOSSIP_EVENT_MAX_BYTES,
@@ -1323,7 +1327,10 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
             })
             .unwrap();
             list_published_len(
-                crate::messages::AppMessageIntent::PushTokenList { content },
+                crate::messages::AppMessageIntent::PushTokenList {
+                    version: PushGossipVersion::V1,
+                    content,
+                },
                 &sender,
                 group_id_len,
             )
@@ -1489,7 +1496,10 @@ fn push_announce_names_a_prefix_that_fits_64_kib() {
         );
         let published = |content: String| {
             list_published_len(
-                crate::messages::AppMessageIntent::PushTokenUpdate { content },
+                crate::messages::AppMessageIntent::PushTokenUpdate {
+                    version: PushGossipVersion::V1,
+                    content,
+                },
                 &sender,
                 group_id_len,
             )

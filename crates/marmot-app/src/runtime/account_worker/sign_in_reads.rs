@@ -378,7 +378,8 @@ impl AccountWorkerCommand {
             | Self::ResumeMaintenance { .. }
             | Self::RunDueMaintenance { .. }
             | Self::SharePushRegistration { .. }
-            | Self::UpsertPushRegistration { .. }
+            | Self::SetPushServerKemPublicKey { .. }
+            | Self::UpsertPushRegistrationV2 { .. }
             | Self::ClearPushRegistration { .. }
             | Self::SetNativePushEnabled { .. }
             | Self::RemovePushRegistration { .. }

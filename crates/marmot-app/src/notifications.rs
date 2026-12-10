@@ -41,10 +41,16 @@ use cgka_traits::engine::{GroupEvent, GroupStateChange};
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::push_notifications::{
     PUSH_RECORD_V2_MAX_OWNER_TS, PUSH_RECORD_V2_MAX_RELAY_HINT_LEN, PUSH_RECORD_V2_MAX_SIG_LEN,
-    PushSignedRecordV2, PushSignedRecordV2Payload, push_v2_have_prefix, record_digest_v2,
+    push_v2_have_prefix,
+};
+#[cfg(test)]
+use cgka_traits::push_notifications::{
+    PushSignedRecordV2, PushSignedRecordV2Payload, record_digest_v2,
 };
 use cgka_traits::{GroupId, MemberId};
-use hpke_rs::{Hpke, HpkePrivateKey as HpkeRsPrivateKey, HpkePublicKey as HpkeRsPublicKey, Mode};
+#[cfg(test)]
+use hpke_rs::HpkePrivateKey as HpkeRsPrivateKey;
+use hpke_rs::{Hpke, HpkePublicKey as HpkeRsPublicKey, Mode};
 use hpke_rs_crypto::types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
 use hpke_rs_rust_crypto::HpkeRustCrypto;
 
@@ -62,6 +68,32 @@ pub const MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL: u64 = 449;
 pub const KIND_MARMOT_NOTIFICATION_RUMOR: u64 = 446;
 pub const KIND_MARMOT_NOTIFICATION_SERVER_RELAYS: u64 = 10050;
 pub const PUSH_VERSION: &str = "marmot-push-v1";
+
+/// Wire version of `446`/`447`/`448`/`449` push payloads and rumors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PushGossipVersion {
+    V1,
+    V2,
+}
+
+impl PushGossipVersion {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => PUSH_VERSION,
+            Self::V2 => push_v2::PUSH_VERSION_V2,
+        }
+    }
+}
+
+/// Configured authenticated `MLKEM768-X25519` (`0x647a`) public key for a
+/// notification server, pinned out-of-band by `server_pubkey_hex`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushServerKemConfig {
+    pub server_pubkey_hex: String,
+    pub server_kem_pk: Vec<u8>,
+    pub server_key_id_hex: String,
+    pub updated_at_ms: i64,
+}
 pub const PUSH_ENCRYPTED_TOKEN_LEN: usize = 1084;
 const PUSH_MAX_GOSSIP_ENTRIES: usize = 32;
 /// Most elements a kind 447 announce's `have` may carry.
@@ -567,6 +599,49 @@ pub(crate) struct StoredPushTokenTombstone {
     pub removal: Option<PushTokenRemovalRecord>,
 }
 
+/// A `marmot-push-v2` token record read back from storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredGroupPushTokenV2 {
+    pub record: push_v2::GroupPushTokenRecordV2,
+    pub leaf_sig_key_hash_hex: String,
+    pub record_digest: String,
+}
+
+/// A `marmot-push-v2` tombstone read back from storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredPushTokenTombstoneV2 {
+    pub leaf_sig_key_hash_hex: String,
+    pub record_digest: String,
+    pub removal: push_v2::PushTokenRemovalRecordV2,
+}
+
+/// Determine the push gossip wire version from outer tags and JSON `"v"` before
+/// any signature or payload parsing runs. Returns `None` if `"v"` is missing,
+/// unrecognized, or disagrees with an outer `["v", ...]` tag.
+pub(crate) fn peek_push_gossip_version(
+    tags: &[Vec<String>],
+    content: &str,
+) -> Option<PushGossipVersion> {
+    #[derive(Deserialize)]
+    struct VersionEnvelope<'a> {
+        #[serde(borrow)]
+        v: &'a str,
+    }
+    let body_version = match serde_json::from_str::<VersionEnvelope<'_>>(content).ok()?.v {
+        PUSH_VERSION => PushGossipVersion::V1,
+        push_v2::PUSH_VERSION_V2 => PushGossipVersion::V2,
+        _ => return None,
+    };
+    for tag in tags {
+        if tag.first().map(String::as_str) == Some(NOTIFICATION_VERSION_TAG)
+            && (tag.len() != 2 || tag[1] != body_version.as_str())
+        {
+            return None;
+        }
+    }
+    Some(body_version)
+}
+
 pub fn parse_provider_token(platform: PushPlatform, raw_token: &str) -> Result<Vec<u8>, AppError> {
     let token = match platform {
         PushPlatform::Apns => parse_apns_hex_token(raw_token)?,
@@ -712,7 +787,7 @@ fn validate_owner_sig_hex(owner_sig: &str) -> Result<(), AppError> {
 }
 
 /// The 12 raw bytes that a `sha256:`-prefixed token fingerprint encodes.
-fn fingerprint_bytes(token_fingerprint: &str) -> Result<[u8; 12], AppError> {
+pub(crate) fn fingerprint_bytes(token_fingerprint: &str) -> Result<[u8; 12], AppError> {
     let hex_part = token_fingerprint.strip_prefix("sha256:").ok_or_else(|| {
         AppError::InvalidPushGossip("token fingerprint must start with sha256:".into())
     })?;
@@ -1956,6 +2031,7 @@ pub(crate) fn wake_member_ids_from_group_events(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn tokens_for_member_ids(
     tokens: Vec<GroupPushTokenRecord>,
     member_id_hexes: impl IntoIterator<Item = impl AsRef<str>>,
@@ -2702,25 +2778,27 @@ pub(crate) fn group_debug_info(
 /// the lowest leaf on a tie. Equal fingerprints under different members are
 /// all kept: a member signs whatever fingerprint it likes, so collapsing them
 /// would let one member suppress another member's push.
-pub(crate) fn token_records_by_server(
-    tokens: Vec<GroupPushTokenRecord>,
+fn group_tokens_by_server<T>(
+    tokens: Vec<T>,
     local_account_id_hex: &str,
-) -> BTreeMap<String, Vec<GroupPushTokenRecord>> {
-    // Keep records without a relay hint: the trigger publisher falls back to
-    // the server account's published kind-10050 inbox relays, so a missing
-    // hint is not an immediate drop (per features/push-notifications.md).
+    meta: impl Fn(&T) -> (&str, u32, PushPlatform, &str, &str, u64),
+) -> BTreeMap<String, Vec<T>> {
     let tokens = tokens
         .into_iter()
-        .filter(|token| token.member_id_hex != local_account_id_hex)
+        .filter(|token| meta(token).0 != local_account_id_hex)
         .collect::<Vec<_>>();
-    let rank = |token: &GroupPushTokenRecord| (token.owner_ts, Reverse(token.leaf_index));
+    let rank = |token: &T| {
+        let (_, leaf_index, _, _, _, owner_ts) = meta(token);
+        (owner_ts, Reverse(leaf_index))
+    };
     let mut devices = BTreeMap::new();
     for (index, token) in tokens.iter().enumerate() {
+        let (member_id_hex, _, platform, server_pubkey_hex, token_fingerprint, _) = meta(token);
         let device = (
-            token.member_id_hex.as_str(),
-            token.platform.as_str(),
-            token.server_pubkey_hex.as_str(),
-            token.token_fingerprint.as_str(),
+            member_id_hex,
+            platform.as_str(),
+            server_pubkey_hex,
+            token_fingerprint,
         );
         let kept = devices.entry(device).or_insert(index);
         if rank(token) > rank(&tokens[*kept]) {
@@ -2728,16 +2806,46 @@ pub(crate) fn token_records_by_server(
         }
     }
     let selected = devices.into_values().collect::<BTreeSet<_>>();
-    let mut grouped: BTreeMap<String, Vec<GroupPushTokenRecord>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<T>> = BTreeMap::new();
     for (index, token) in tokens.into_iter().enumerate() {
         if selected.contains(&index) {
-            grouped
-                .entry(token.server_pubkey_hex.clone())
-                .or_default()
-                .push(token);
+            let server_pubkey_hex = meta(&token).3.to_owned();
+            grouped.entry(server_pubkey_hex).or_default().push(token);
         }
     }
     grouped
+}
+
+pub(crate) fn token_records_by_server(
+    tokens: Vec<GroupPushTokenRecord>,
+    local_account_id_hex: &str,
+) -> BTreeMap<String, Vec<GroupPushTokenRecord>> {
+    group_tokens_by_server(tokens, local_account_id_hex, |token| {
+        (
+            token.member_id_hex.as_str(),
+            token.leaf_index,
+            token.platform,
+            token.server_pubkey_hex.as_str(),
+            token.token_fingerprint.as_str(),
+            u64::try_from(token.owner_ts).unwrap_or(0),
+        )
+    })
+}
+
+pub(crate) fn token_records_by_server_v2(
+    tokens: Vec<StoredGroupPushTokenV2>,
+    local_account_id_hex: &str,
+) -> BTreeMap<String, Vec<StoredGroupPushTokenV2>> {
+    group_tokens_by_server(tokens, local_account_id_hex, |stored| {
+        (
+            stored.record.member_id_hex.as_str(),
+            stored.record.leaf_index,
+            stored.record.platform,
+            stored.record.server_pubkey_hex.as_str(),
+            stored.record.token_fingerprint.as_str(),
+            stored.record.owner_ts,
+        )
+    })
 }
 
 /// Choose the relays to publish a notification trigger to for one server.
@@ -2827,13 +2935,6 @@ pub(crate) fn decrypt_push_token_for_test(
 // `marmot-push-v2` EncryptedTokenV2 & wire codecs (kinds 446 / 447 / 448 / 449)
 // ---------------------------------------------------------------------------
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "marmot-push-v2 codecs are unit-tested in notifications::tests and wired into push runtime in PR 3.3b"
-    )
-)]
 pub(crate) mod push_v2 {
     use super::*;
 
@@ -2841,13 +2942,16 @@ pub(crate) mod push_v2 {
 
     pub const PUSH_VERSION_V2: &str = "marmot-push-v2";
     pub const PUSH_V2_SERVER_KEM_PK_LEN: usize = 1_216;
+    #[cfg(test)]
     pub const PUSH_V2_SERVER_KEM_SK_LEN: usize = 32;
     pub const PUSH_V2_SERVER_KEY_ID_LEN: usize = 8;
     pub const PUSH_V2_ENC_LEN: usize = 1_120;
     pub const PUSH_ENCRYPTED_TOKEN_V2_B64_LEN: usize = 2_896;
     pub const PUSH_V2_HPKE_INFO_LEN: usize = 62;
+    #[cfg(test)]
     pub const PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES: usize =
         PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS * PUSH_ENCRYPTED_TOKEN_V2_LEN;
+    #[cfg(test)]
     pub const PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN: usize =
         PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES.div_ceil(3) * 4;
     const PUSH_V2_SERVER_KEY_ID_DOMAIN: &[u8] = b"marmot-push-server-key-v2";
@@ -3046,6 +3150,50 @@ pub(crate) mod push_v2 {
         Ok((kem_id, server_key_id))
     }
 
+    fn push_v2_hpke() -> Result<Hpke<HpkeRustCrypto>, AppError> {
+        Hpke::<HpkeRustCrypto>::try_new(
+            Mode::Base,
+            KemAlgorithm::XWingDraft06,
+            KdfAlgorithm::HkdfSha384,
+            AeadAlgorithm::ChaCha20Poly1305,
+        )
+        .map_err(|_| AppError::InvalidPushToken("marmot-push-v2 HPKE suite init failed".into()))
+    }
+
+    /// Validate and canonicalize `(server_pubkey_hex, server_kem_pk)` for
+    /// `marmot-push-v2`, failing closed if `server_pubkey_hex` is invalid,
+    /// `server_kem_pk` is not 1,216 bytes, or HPKE sender setup/seal rejects
+    /// the key structure or ML-KEM coefficients.
+    pub fn validate_server_kem_public_key(
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<(String, [u8; PUSH_V2_SERVER_KEY_ID_LEN]), AppError> {
+        let normalized_pubkey = PublicKey::parse(server_pubkey_hex)
+            .map_err(|_| AppError::InvalidPushServer("server pubkey must be valid".into()))?
+            .to_hex();
+        let server_pubkey = decode_lowercase_hex_32(&normalized_pubkey, "server pubkey")
+            .map_err(|_| AppError::InvalidPushServer("server pubkey must be valid".into()))?;
+        let server_key_id = push_v2_server_key_id(server_kem_pk)?;
+        let info = push_v2_hpke_info(&server_pubkey, &server_key_id);
+        let mut hpke = push_v2_hpke().map_err(|_| {
+            AppError::InvalidPushServer("marmot-push-v2 HPKE suite init failed".into())
+        })?;
+        let pk_r = HpkeRsPublicKey::new(server_kem_pk.to_vec());
+        let (enc, _) = hpke
+            .seal(&pk_r, &info, &[], &[], None, None, None)
+            .map_err(|_| {
+                AppError::InvalidPushServer(
+                    "marmot-push-v2 server KEM public key is invalid".into(),
+                )
+            })?;
+        if enc.len() != PUSH_V2_ENC_LEN {
+            return Err(AppError::InvalidPushServer(
+                "marmot-push-v2 server KEM public key is invalid".into(),
+            ));
+        }
+        Ok((normalized_pubkey, server_key_id))
+    }
+
     /// Encrypt a platform push token as a fixed `2,170`-byte `EncryptedTokenV2`
     /// under `MLKEM768-X25519` (`0x647a`) / `HKDF-SHA384` / `ChaCha20Poly1305` HPKE Base Mode.
     pub fn encrypted_push_token_v2(
@@ -3071,13 +3219,7 @@ pub(crate) mod push_v2 {
         plaintext[3..3 + token_bytes.len()].copy_from_slice(token_bytes);
         OsRng.fill_bytes(&mut plaintext[3 + token_bytes.len()..]);
 
-        let mut hpke = Hpke::<HpkeRustCrypto>::try_new(
-            Mode::Base,
-            KemAlgorithm::XWingDraft06,
-            KdfAlgorithm::HkdfSha384,
-            AeadAlgorithm::ChaCha20Poly1305,
-        )
-        .map_err(|_| AppError::InvalidPushToken("marmot-push-v2 HPKE suite init failed".into()))?;
+        let mut hpke = push_v2_hpke()?;
         let pk_r = HpkeRsPublicKey::new(server_kem_pk.to_vec());
         let (enc, ciphertext) = hpke
             .seal(&pk_r, &info, &[], plaintext.as_slice(), None, None, None)
@@ -3100,6 +3242,7 @@ pub(crate) mod push_v2 {
     }
 
     /// Fail-closed HPKE Base Mode decryption of one `2,170`-byte `EncryptedTokenV2`.
+    #[cfg(test)]
     pub fn decrypt_push_token_v2(
         blob: &[u8],
         server_pubkey_hex: &str,
@@ -3131,13 +3274,7 @@ pub(crate) mod push_v2 {
 
         let enc = &blob[10..10 + PUSH_V2_ENC_LEN];
         let ciphertext = &blob[10 + PUSH_V2_ENC_LEN..];
-        let hpke = Hpke::<HpkeRustCrypto>::try_new(
-            Mode::Base,
-            KemAlgorithm::XWingDraft06,
-            KdfAlgorithm::HkdfSha384,
-            AeadAlgorithm::ChaCha20Poly1305,
-        )
-        .map_err(|_| AppError::InvalidPushToken("marmot-push-v2 HPKE suite init failed".into()))?;
+        let hpke = push_v2_hpke()?;
         let sk_r = HpkeRsPrivateKey::new(server_kem_sk.to_vec());
         let plaintext = Zeroizing::new(
             hpke.open(enc, &sk_r, &info, &[], ciphertext, None, None, None)
@@ -3174,7 +3311,7 @@ pub(crate) mod push_v2 {
         Ok(())
     }
 
-    fn decode_lowercase_hex_32(value: &str, name: &str) -> Result<[u8; 32], AppError> {
+    pub fn decode_lowercase_hex_32(value: &str, name: &str) -> Result<[u8; 32], AppError> {
         if value.len() != 64
             || !value
                 .bytes()
@@ -3355,6 +3492,7 @@ pub(crate) mod push_v2 {
 
         /// Compute canonical `record_digest_v2` using the active leaf's raw
         /// `LeafNode.signature_key` and raw MLS `group_id`.
+        #[cfg(test)]
         pub fn record_digest_v2(
             &self,
             group_id: &[u8],
@@ -3396,6 +3534,7 @@ pub(crate) mod push_v2 {
 
         /// Compute canonical `record_digest_v2` using the active leaf's raw
         /// `LeafNode.signature_key` and raw MLS `group_id`.
+        #[cfg(test)]
         pub fn record_digest_v2(
             &self,
             group_id: &[u8],
@@ -4089,6 +4228,7 @@ pub(crate) mod push_v2 {
 
     /// Strictly validate and slice a `marmot-push-v2` kind `446` notification trigger
     /// before any HPKE work runs.
+    #[cfg(test)]
     pub fn parse_notification_trigger_parts_v2(
         kind: u64,
         tags: &[Vec<String>],
@@ -4135,6 +4275,7 @@ pub(crate) mod push_v2 {
     }
 
     /// Parse and validate an unwrapped `marmot-push-v2` kind `446` rumor into `2,170`-byte chunks.
+    #[cfg(test)]
     pub fn parse_notification_trigger_rumor_v2(
         rumor: &UnsignedEvent,
     ) -> Result<Vec<[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]>, AppError> {
@@ -4151,6 +4292,7 @@ pub(crate) mod push_v2 {
     /// (supporting active + grace-retained rotated server KEM keys). Invalid chunks,
     /// unknown `server_key_id`s, wrong KEM IDs, failed HPKE opens, and random
     /// padding chunks are skipped independently.
+    #[cfg(test)]
     pub fn decrypt_notification_trigger_chunks_v2(
         chunks: &[[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]],
         server_pubkey_hex: &str,
@@ -4177,6 +4319,7 @@ pub(crate) mod push_v2 {
     }
 
     /// Content-hash deduplication key (`SHA-256` over concatenated decoded chunks).
+    #[cfg(test)]
     pub fn notification_trigger_dedup_hash(
         chunks: &[[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]],
     ) -> [u8; 32] {
@@ -4189,7 +4332,9 @@ pub(crate) mod push_v2 {
 }
 
 mod lists;
-pub(crate) use lists::{PushGossipLists, push_announce, push_gossip_lists};
+pub(crate) use lists::{
+    PushGossipLists, push_announce, push_announce_v2, push_gossip_lists, push_gossip_lists_v2,
+};
 
 #[cfg(test)]
 mod tests;

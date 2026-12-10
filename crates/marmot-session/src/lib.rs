@@ -64,12 +64,14 @@ pub use cgka_engine::engine::preferred_ciphersuite_ids;
 pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, CanonicalGroupMembership,
-    CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot, KeyPackageMetadata,
-    KeyPackageRequirements, OwedSiblingWelcome, RatchetTreeBlobError, RatchetTreeBlobKey,
+    CanonicalPushLeafV2, CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot,
+    GroupPushV2Context, KeyPackageMetadata, KeyPackageRequirements, OwedSiblingWelcome,
+    PushRecordV2VerificationInput, RatchetTreeBlobError, RatchetTreeBlobKey,
     RatchetTreeFetchInspection, RejoinRatchetTreeResolution, SiblingWelcomeResendOutcome,
-    V1_SETTLEMENT_QUIESCENCE_MS, WelcomeDeliveryIndex, WelcomeWithdrawal, application_message_len,
-    decrypt_and_verify_ratchet_tree_blob, durably_owned_key_packages, encrypt_ratchet_tree_blob,
-    key_package_metadata, padded_len, private_key_package_metadata,
+    SignedPushRecordV2, V1_SETTLEMENT_QUIESCENCE_MS, VerifiedPushRecordV2, WelcomeDeliveryIndex,
+    WelcomeWithdrawal, application_message_len, decrypt_and_verify_ratchet_tree_blob,
+    durably_owned_key_packages, encrypt_ratchet_tree_blob, key_package_metadata, padded_len,
+    private_key_package_metadata,
 };
 pub use session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,

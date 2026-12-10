@@ -2155,6 +2155,24 @@ Clear the account native-push registration.
 
 Inspect group push-routing debug information; do not log sensitive identifiers indiscriminately.
 
+### `Marmot::push_server_kem_config`
+
+**Current.**
+
+Read the stored `marmot-push-v2` authenticated server KEM configuration (`MLKEM768-X25519`, `0x647a`) bound to `server_pubkey_hex`, returning `None` when none is configured.
+
+### `Marmot::set_push_server_kem_public_key`
+
+**Current.**
+
+Persist or rotate an authenticated `1,216`-byte `MLKEM768-X25519` (`0x647a`) server KEM public key tied to `server_pubkey_hex` and retry any pending push shares under the updated `server_key_id`. Fails closed on invalid server public keys or malformed KEM lengths; never pass unauthenticated peer- or relay-supplied keys.
+
+### `Marmot::upsert_push_registration_v2`
+
+**Current.**
+
+Register or update the account's native push token with an optional authenticated `1,216`-byte `MLKEM768-X25519` (`0x647a`) server KEM public key (`server_kem_pk`) and share across groups (publishing `marmot-push-v2` records where `LeafNode[0x8013]` and authenticated server KEM are available, with coexistence fallback to `marmot-push-v1` only when permitted by group policy).
+
 </details>
 
 <details>

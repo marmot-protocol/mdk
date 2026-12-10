@@ -293,12 +293,15 @@ pub(crate) enum AppMessageIntent {
         data: Option<Value>,
     },
     PushTokenUpdate {
+        version: crate::notifications::PushGossipVersion,
         content: String,
     },
     PushTokenList {
+        version: crate::notifications::PushGossipVersion,
         content: String,
     },
     PushTokenRemoval {
+        version: crate::notifications::PushGossipVersion,
         content: String,
     },
     /// An event with an arbitrary non-reserved kind. Tags and content pass
@@ -685,19 +688,19 @@ pub(crate) fn build_inner_event_with_media_reply(
                 Value::Object(content).to_string(),
             ))
         }
-        AppMessageIntent::PushTokenUpdate { content } => Ok(event(
+        AppMessageIntent::PushTokenUpdate { version, content } => Ok(event(
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            vec![vec!["v".to_owned(), crate::PUSH_VERSION.to_owned()]],
+            vec![vec!["v".to_owned(), version.as_str().to_owned()]],
             content.clone(),
         )),
-        AppMessageIntent::PushTokenList { content } => Ok(event(
+        AppMessageIntent::PushTokenList { version, content } => Ok(event(
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            vec![vec!["v".to_owned(), crate::PUSH_VERSION.to_owned()]],
+            vec![vec!["v".to_owned(), version.as_str().to_owned()]],
             content.clone(),
         )),
-        AppMessageIntent::PushTokenRemoval { content } => Ok(event(
+        AppMessageIntent::PushTokenRemoval { version, content } => Ok(event(
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-            vec![vec!["v".to_owned(), crate::PUSH_VERSION.to_owned()]],
+            vec![vec!["v".to_owned(), version.as_str().to_owned()]],
             content.clone(),
         )),
         AppMessageIntent::Custom {

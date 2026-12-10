@@ -15,15 +15,16 @@ use crate::{
     ChatNotificationSettings, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID, GROUP_MESSAGE_RETENTION_COMPONENT_ID,
     GROUP_PROFILE_COMPONENT_ID, GroupPushTokenRecord, NOSTR_ROUTING_COMPONENT_ID,
-    NotificationSettings, PushPlatform, PushRegistration, RelayTelemetrySettings,
-    UsageDiagnosticsDecision, UsageDiagnosticsSettings,
+    NotificationSettings, PushPlatform, PushRegistration, PushServerKemConfig,
+    RelayTelemetrySettings, UsageDiagnosticsDecision, UsageDiagnosticsSettings,
 };
 use cgka_traits::app_components::{
     GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
 };
 use storage_sqlite::{
     AccountChatNotificationSettings, AccountGroupPushToken, AccountGroupPushTokenTombstone,
-    AccountNotificationSettings, AccountPendingPushRegistrationRemoval, AccountPushRegistration,
+    AccountGroupPushTokenTombstoneV2, AccountGroupPushTokenV2, AccountNotificationSettings,
+    AccountPendingPushRegistrationRemoval, AccountPushRegistration, AccountPushServerKemConfig,
     AccountPushTokenRemovalProof, AccountStoredPushRegistration, StoredAccountGroup,
     StoredAccountGroupComponent, StoredAccountState, StoredAppEvent, StoredAppMessageRecord,
     StoredAuditLogSettings, StoredNostrRoute, StoredRelayTelemetrySettings,
@@ -580,5 +581,115 @@ pub(crate) fn push_token_tombstone_from_account(
     Ok(notifications::StoredPushTokenTombstone {
         record_digest: tombstone.record_digest,
         removal,
+    })
+}
+
+pub(crate) fn push_server_kem_config_from_account(
+    config: AccountPushServerKemConfig,
+) -> PushServerKemConfig {
+    PushServerKemConfig {
+        server_pubkey_hex: config.server_pubkey_hex,
+        server_kem_pk: config.server_kem_pk,
+        server_key_id_hex: config.server_key_id_hex,
+        updated_at_ms: config.updated_at_ms,
+    }
+}
+
+pub(crate) fn account_push_server_kem_config_from_app(
+    config: &PushServerKemConfig,
+) -> AccountPushServerKemConfig {
+    AccountPushServerKemConfig {
+        server_pubkey_hex: config.server_pubkey_hex.clone(),
+        server_kem_pk: config.server_kem_pk.clone(),
+        server_key_id_hex: config.server_key_id_hex.clone(),
+        updated_at_ms: config.updated_at_ms,
+    }
+}
+
+pub(crate) fn account_group_push_token_v2_from_app(
+    stored: &notifications::StoredGroupPushTokenV2,
+    updated_at_ms: i64,
+) -> AccountGroupPushTokenV2 {
+    let record = &stored.record;
+    AccountGroupPushTokenV2 {
+        group_id_hex: record.group_id_hex.clone(),
+        member_id_hex: record.member_id_hex.clone(),
+        leaf_index: record.leaf_index,
+        leaf_instance_id_hex: record.leaf_instance_id_hex.clone(),
+        leaf_sig_key_hash_hex: stored.leaf_sig_key_hash_hex.clone(),
+        platform: record.platform.platform_byte(),
+        server_pubkey_hex: record.server_pubkey_hex.clone(),
+        token_fingerprint: record.token_fingerprint.clone(),
+        relay_hint: record.relay_hint.clone(),
+        encrypted_token: record.encrypted_token.clone(),
+        owner_ts: record.owner_ts,
+        owner_sig: record.owner_sig.clone(),
+        record_digest: stored.record_digest.clone(),
+        updated_at_ms,
+        inactive_since_epoch: None,
+    }
+}
+
+pub(crate) fn stored_group_push_token_v2_from_account(
+    token: AccountGroupPushTokenV2,
+) -> Result<notifications::StoredGroupPushTokenV2, AppError> {
+    Ok(notifications::StoredGroupPushTokenV2 {
+        record: notifications::push_v2::GroupPushTokenRecordV2 {
+            group_id_hex: token.group_id_hex,
+            member_id_hex: token.member_id_hex,
+            leaf_index: token.leaf_index,
+            leaf_instance_id_hex: token.leaf_instance_id_hex,
+            platform: PushPlatform::from_platform_byte(token.platform)?,
+            token_fingerprint: token.token_fingerprint,
+            server_pubkey_hex: token.server_pubkey_hex,
+            relay_hint: token.relay_hint,
+            encrypted_token: token.encrypted_token,
+            owner_ts: token.owner_ts,
+            owner_sig: token.owner_sig,
+        },
+        leaf_sig_key_hash_hex: token.leaf_sig_key_hash_hex,
+        record_digest: token.record_digest,
+    })
+}
+
+pub(crate) fn account_push_token_tombstone_v2_from_app(
+    group_id_hex: &str,
+    tombstone: &notifications::StoredPushTokenTombstoneV2,
+    created_at_ms: i64,
+) -> AccountGroupPushTokenTombstoneV2 {
+    let removal = &tombstone.removal;
+    AccountGroupPushTokenTombstoneV2 {
+        group_id_hex: group_id_hex.to_owned(),
+        member_id_hex: removal.member_id_hex.clone(),
+        leaf_index: removal.leaf_index,
+        leaf_instance_id_hex: removal.leaf_instance_id_hex.clone(),
+        leaf_sig_key_hash_hex: tombstone.leaf_sig_key_hash_hex.clone(),
+        platform: removal.platform.platform_byte(),
+        server_pubkey_hex: removal.server_pubkey_hex.clone(),
+        token_fingerprint: removal.token_fingerprint.clone(),
+        owner_ts: removal.owner_ts,
+        owner_sig: removal.owner_sig.clone(),
+        record_digest: tombstone.record_digest.clone(),
+        created_at_ms,
+        inactive_since_epoch: None,
+    }
+}
+
+pub(crate) fn stored_push_token_tombstone_v2_from_account(
+    tombstone: AccountGroupPushTokenTombstoneV2,
+) -> Result<notifications::StoredPushTokenTombstoneV2, AppError> {
+    Ok(notifications::StoredPushTokenTombstoneV2 {
+        leaf_sig_key_hash_hex: tombstone.leaf_sig_key_hash_hex,
+        record_digest: tombstone.record_digest,
+        removal: notifications::push_v2::PushTokenRemovalRecordV2 {
+            member_id_hex: tombstone.member_id_hex,
+            leaf_index: tombstone.leaf_index,
+            leaf_instance_id_hex: tombstone.leaf_instance_id_hex,
+            platform: PushPlatform::from_platform_byte(tombstone.platform)?,
+            token_fingerprint: tombstone.token_fingerprint,
+            server_pubkey_hex: tombstone.server_pubkey_hex,
+            owner_ts: tombstone.owner_ts,
+            owner_sig: tombstone.owner_sig,
+        },
     })
 }

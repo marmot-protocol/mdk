@@ -1409,6 +1409,7 @@ impl AppClient {
             || self.pending_failed_receive_projection
             || !self.pending_applied_effects.is_empty()
             || !self.pending_push_leaf_reconciliations.is_empty()
+            || !self.pending_push_v2_leaf_reconciliations.is_empty()
             || self
                 .pending_resumed_message_notifications
                 .values()
@@ -5341,48 +5342,7 @@ impl AppClient {
         retention_prunes: &mut Vec<GroupId>,
     ) -> Result<(), AppError> {
         if notifications::is_push_gossip_kind(message.kind) {
-            let ingest_result = group_metadata
-                .map(|group| group.protocol_profile)
-                .ok_or_else(|| {
-                    AppError::InvalidPushGossip("group profile unavailable for push gossip".into())
-                })
-                .and_then(|profile| {
-                    self.runtime
-                        .canonical_group_membership(&message.group_id)
-                        .map_err(AppError::from)
-                        .map(|membership| (profile, membership.member_leaves))
-                })
-                .and_then(|(profile, active_leaves)| {
-                    self.app
-                        .ingest_push_gossip_message(
-                            &self.state.label,
-                            &message,
-                            &active_leaves,
-                            profile,
-                        )
-                        .map(|action| (action, active_leaves))
-                });
-            match ingest_result {
-                // What an announce asks for is worked out after its own
-                // entries are applied, and ranked over the leaves they were
-                // applied against.
-                Ok((_, active_leaves))
-                    if message.kind == notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE =>
-                {
-                    self.note_received_push_repair_ask(&message, sender_leaf, &active_leaves);
-                }
-                Ok((action, _)) => {
-                    self.note_push_repair_cover(&message.group_id, message.source_epoch, &action);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "marmot_app::notifications",
-                        method = "project_received_message",
-                        error_kind = err.privacy_safe_kind(),
-                        "ignoring malformed push token gossip",
-                    );
-                }
-            }
+            self.ingest_push_gossip_for_group(&message, sender_leaf, group_metadata);
             return Ok(());
         }
         let retains_encrypted_media =
@@ -5957,8 +5917,17 @@ impl AppClient {
                         .map_err(marmot_session::SessionError::from)? =>
             {
                 routes_dirty |= self.restore_canonical_self_membership(group_id)?;
+                self.cleanup_stale_push_v2_tokens_best_effort(group_id);
             }
             _ => {}
+        }
+        // Every canonical branch application: a new tip, or a same-height
+        // branch switch, which rolls back the losing commits without moving
+        // the epoch. Either can withdraw a removal and restore a binding.
+        if let cgka_traits::engine::GroupEvent::EpochChanged { group_id, .. }
+        | cgka_traits::engine::GroupEvent::CommitRolledBack { group_id, .. } = event
+        {
+            self.cleanup_stale_push_v2_tokens_best_effort(group_id);
         }
         if let cgka_traits::engine::GroupEvent::GroupStateChanged {
             group_id, change, ..
@@ -6008,6 +5977,7 @@ impl AppClient {
         self.invalidate_terminal_pending_sends(event, summary, cleanup)?;
         if let Some(group_id) = self_arrival_group(event) {
             routes_dirty |= self.restore_joined_self_membership(event, group_id, summary)?;
+            self.cleanup_stale_push_v2_tokens_best_effort(group_id);
         }
         Ok(routes_dirty)
     }

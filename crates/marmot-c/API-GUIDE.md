@@ -3983,3 +3983,30 @@ Refresh at most 100 direct follows with bounded relay work and persist each comp
 
 </details>
 
+<details>
+<summary>Push v2 server KEM configuration</summary>
+
+### `marmot_push_server_kem_config`
+
+Read the stored `marmot-push-v2` authenticated server KEM configuration for `server_pubkey_hex`; writes NULL with `MARMOT_STATUS_OK` when unset. Free with `marmot_push_server_kem_config_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotpush_server_kem_config)
+
+### `marmot_set_push_server_kem_public_key`
+
+Persist or rotate an authenticated `1,216`-byte `MLKEM768-X25519` (`0x647a`) server KEM public key for `server_pubkey_hex` and retry pending push shares. Fails closed on invalid server public keys or malformed KEM lengths. Free with `marmot_push_server_kem_config_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_push_server_kem_public_key)
+
+### `marmot_upsert_push_registration_v2`
+
+Register (or update) the account's native push token with an optional authenticated `marmot-push-v2` server KEM public key (`MLKEM768-X25519`, `1,216` bytes) and share it. Pass `server_kem_pk == NULL` with `server_kem_pk_len == 0` when omitting an inline KEM key. `platform` is a `MarmotPushPlatform` discriminant; out-of-range values are rejected with `MARMOT_STATUS_INVALID_ARGUMENT`. Free with `marmot_push_registration_sync_result_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotupsert_push_registration_v2)
+
+### `marmot_push_server_kem_config_free`
+
+Free a `MarmotPushServerKemConfig` value returned by this library, including its borrowed copy strings and `server_kem_pk` byte buffer. NULL is a no-op.
+
+</details>
+

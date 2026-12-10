@@ -9,7 +9,8 @@
 
 use crate::engine::Engine;
 use cgka_traits::app_components::{
-    LEAF_INSTANCE_COMPONENT_ID, LeafInstanceV1, decode_leaf_instance_v1,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, LEAF_INSTANCE_COMPONENT_ID, LeafInstanceV1,
+    decode_leaf_instance_v1,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::push_notifications::{
@@ -17,7 +18,7 @@ use cgka_traits::push_notifications::{
     PushSignedRecordV2Payload, push_record_v2_sign_content, record_digest_v2,
 };
 use cgka_traits::storage::StorageProvider;
-use cgka_traits::types::GroupId;
+use cgka_traits::types::{GroupId, MemberId};
 use openmls::group::MlsGroup;
 use openmls::prelude::{BasicCredential, LeafNode, LeafNodeIndex};
 use openmls_basic_credential::SignatureKeyPair;
@@ -119,6 +120,32 @@ pub struct PushRecordV2VerificationInput<'a> {
 pub struct VerifiedPushRecordV2 {
     pub record_digest_v2: [u8; 32],
     pub leaf_sig_key_hash: [u8; 32],
+}
+
+/// Canonical non-blank leaf identity and `marmot-push-v2` eligibility fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalPushLeafV2 {
+    pub member: MemberId,
+    pub leaf_index: u32,
+    pub leaf_instance_id: Option<LeafInstanceV1>,
+    pub leaf_sig_key_hash: [u8; 32],
+    pub advertises_push_v2: bool,
+}
+
+/// Canonical MLS ratchet-tree & convergence-policy snapshot used by `marmot-push-v2`
+/// runtime gossip, rollback-horizon reconciliation, and anti-downgrade policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupPushV2Context {
+    pub epoch: u64,
+    pub max_rewind_commits: u64,
+    pub ciphersuite_id: u16,
+    pub is_pq_ciphersuite: bool,
+    pub requires_account_identity_proof_v3: bool,
+    pub own_leaf_index: u32,
+    pub own_leaf_instance_id: Option<LeafInstanceV1>,
+    pub own_leaf_sig_key_hash: [u8; 32],
+    pub all_leaves_advertise_push_v2: bool,
+    pub leaves: Vec<CanonicalPushLeafV2>,
 }
 
 /// Result of signing a `marmot-push-v2` entry under the active own MLS leaf.
@@ -322,6 +349,77 @@ impl<S: StorageProvider> Engine<S> {
             Ok(saw_leaf)
         })
     }
+
+    /// Read `is_pq_ciphersuite`, canonical ratchet-tree leaves, `0x8011`
+    /// requirement, and convergence rollback horizon for `group_id`.
+    /// Reads the active ratchet tree cleanly after loading group policy.
+    pub fn group_push_v2_context(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<GroupPushV2Context, EngineError> {
+        self.ensure_group_live(group_id)?;
+        let policy = self
+            .convergence_policy_for_group(group_id)
+            .map_err(|e| match e {
+                crate::openmls_projection::OpenMlsProjectionError::MissingGroup => {
+                    EngineError::UnknownGroup(group_id.clone())
+                }
+                other => EngineError::Backend(format!("load convergence policy: {other}")),
+            })?;
+        self.with_mls_group(group_id, |mls_group| {
+            group_push_v2_context_from_mls_group(mls_group, policy.convergence.max_rewind_commits)
+        })
+    }
+}
+
+pub(crate) fn group_push_v2_context_from_mls_group(
+    mls_group: &MlsGroup,
+    max_rewind_commits: u64,
+) -> Result<GroupPushV2Context, EngineError> {
+    let epoch = mls_group.epoch().as_u64();
+    let suite = mls_group.ciphersuite();
+    let ciphersuite_id = u16::from(suite);
+    let is_pq_ciphersuite =
+        crate::reinit::ciphersuite_security_rank(suite).is_some_and(|rank| rank >= 2);
+    let requires_account_identity_proof_v3 =
+        crate::capability_manager::required_capabilities_from_group(mls_group)
+            .app_components
+            .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+    let own_leaf = mls_group
+        .own_leaf_node()
+        .ok_or_else(|| EngineError::Backend("group has no local leaf".into()))?;
+    let own_leaf_index = mls_group.own_leaf_index().u32();
+    let own_leaf_instance_id = leaf_instance_id_of_leaf(own_leaf);
+    let own_leaf_sig_key_hash: [u8; 32] =
+        Sha256::digest(own_leaf.signature_key().as_slice()).into();
+
+    let mut leaves = Vec::new();
+    for (leaf_index, leaf) in crate::app_components::group_tree_leaves(mls_group) {
+        let credential = BasicCredential::try_from(leaf.credential().clone())
+            .map_err(|_| EngineError::Backend("invalid member credential".into()))?;
+        leaves.push(CanonicalPushLeafV2 {
+            member: MemberId::new(credential.identity().to_vec()),
+            leaf_index: leaf_index.u32(),
+            leaf_instance_id: leaf_instance_id_of_leaf(leaf),
+            leaf_sig_key_hash: Sha256::digest(leaf.signature_key().as_slice()).into(),
+            advertises_push_v2: leaf_advertises_push_v2(leaf),
+        });
+    }
+    let all_leaves_advertise_push_v2 =
+        !leaves.is_empty() && leaves.iter().all(|leaf| leaf.advertises_push_v2);
+
+    Ok(GroupPushV2Context {
+        epoch,
+        max_rewind_commits,
+        ciphersuite_id,
+        is_pq_ciphersuite,
+        requires_account_identity_proof_v3,
+        own_leaf_index,
+        own_leaf_instance_id,
+        own_leaf_sig_key_hash,
+        all_leaves_advertise_push_v2,
+        leaves,
+    })
 }
 
 #[cfg(test)]
@@ -451,5 +549,229 @@ mod tests {
             &record,
             &vec![0_u8; PUSH_RECORD_V2_MAX_SIG_LEN + 1],
         ));
+    }
+
+    #[test]
+    fn group_push_v2_context_tracks_0x8011_and_0xf2e3_capabilities() {
+        use crate::EngineBuilder;
+        use cgka_traits::app_components::{
+            APP_COMPONENTS_COMPONENT_ID, encode_components_list, encode_leaf_instance_v1,
+        };
+        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+        use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};
+        use cgka_traits::group::ProtocolProfile;
+        use cgka_traits::push_notifications::{
+            PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE,
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+        };
+        use cgka_traits::storage::StorageProvider as _;
+        use openmls::prelude::{
+            AppDataDictionary, AppDataDictionaryExtension, Capabilities, CredentialType,
+            CredentialWithKey, Extension, ExtensionType, Extensions, MlsGroup,
+        };
+        use openmls_traits::OpenMlsProvider as _;
+        use std::collections::BTreeSet;
+        use storage_sqlite::SqliteAccountStorage;
+
+        // 1. Direct GroupContext with 0x8011 requirement (and toggleable 0xf2e3 capability).
+        for advertises_v2 in [true, false] {
+            let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+            let crypto = new_crypto();
+            let provider = crate::provider::EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+                &crypto,
+                storage.mls_storage(),
+            );
+            let kp = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+            kp.store(provider.storage()).unwrap();
+            let cred = CredentialWithKey {
+                credential: BasicCredential::new(vec![0x11; 32]).into(),
+                signature_key: kp.public().into(),
+            };
+            let signer = kp.signer(provider.crypto());
+
+            let mut gc_dict = AppDataDictionary::new();
+            let required_set = BTreeSet::from([ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID]);
+            gc_dict.insert(
+                APP_COMPONENTS_COMPONENT_ID,
+                encode_components_list(&required_set),
+            );
+            let gc_exts = Extensions::single(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(gc_dict),
+            ));
+
+            let mut leaf_dict = AppDataDictionary::new();
+            let instance_id = decode_leaf_instance_v1(&[0x44_u8; 32]).unwrap();
+            leaf_dict.insert(
+                LEAF_INSTANCE_COMPONENT_ID,
+                encode_leaf_instance_v1(&instance_id),
+            );
+            let leaf_exts = Extensions::single(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(leaf_dict),
+            ));
+
+            let custom_exts: Vec<ExtensionType> = if advertises_v2 {
+                vec![
+                    ExtensionType::AppDataDictionary,
+                    ExtensionType::Unknown(PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE),
+                ]
+            } else {
+                vec![ExtensionType::AppDataDictionary]
+            };
+            let caps = Capabilities::new(
+                None,
+                Some(&[
+                    openmls::prelude::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+                ]),
+                Some(&custom_exts),
+                None,
+                Some(&[CredentialType::Basic]),
+            );
+            let mls_group = MlsGroup::builder()
+                .with_capabilities(caps)
+                .with_group_context_extensions(gc_exts.unwrap())
+                .with_leaf_node_extensions(leaf_exts.unwrap())
+                .unwrap()
+                .build(&provider, &signer, cred)
+                .unwrap();
+
+            let ctx = group_push_v2_context_from_mls_group(&mls_group, 5).unwrap();
+            assert!(ctx.requires_account_identity_proof_v3);
+            assert!(!ctx.is_pq_ciphersuite);
+            assert_eq!(ctx.ciphersuite_id, 0x0001);
+            assert_eq!(ctx.max_rewind_commits, 5);
+            assert_eq!(ctx.own_leaf_instance_id, Some(instance_id));
+            assert_eq!(ctx.all_leaves_advertise_push_v2, advertises_v2);
+        }
+
+        // 2. Engine-level group without 0x8011 but advertising 0xf2e3.
+        let key = crate::engine::test_support::signing_key(b"push-v2-ctx-classical");
+        let mut reg = crate::feature_registry::FeatureRegistry::new();
+        reg.register(
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+            CapabilityRequirement {
+                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "marmot-push-v2",
+            },
+        );
+        let mut comps: Vec<u16> = cgka_traits::app_components::default_group_components()
+            .into_iter()
+            .collect();
+        comps.push(LEAF_INSTANCE_COMPONENT_ID);
+        let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .account_identity_proof_signer(std::sync::Arc::new(
+                crate::engine::test_support::SeedProofSigner(key),
+            ))
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(reg)
+            .supported_app_components(comps)
+            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+        let (gid, _) = engine
+            .create_group(CreateGroupRequest {
+                name: "classical ctx".into(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let ctx = engine.group_push_v2_context(&gid).unwrap();
+        assert!(!ctx.requires_account_identity_proof_v3);
+        assert!(!ctx.is_pq_ciphersuite);
+        assert_eq!(ctx.ciphersuite_id, 0x0001);
+        assert!(ctx.all_leaves_advertise_push_v2);
+        assert!(ctx.own_leaf_instance_id.is_some());
+    }
+
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    #[test]
+    fn pq_ciphersuite_reports_pq_context_and_signs_with_mldsa44() {
+        use crate::EngineBuilder;
+        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+        use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};
+        use cgka_traits::group::ProtocolProfile;
+        use cgka_traits::push_notifications::{
+            PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_FEATURE,
+        };
+        use openmls::prelude::Ciphersuite;
+        use storage_sqlite::SqliteAccountStorage;
+
+        let pq_suite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+        let key = crate::engine::test_support::signing_key(b"push-v2-ctx-pq");
+        let mut reg = crate::feature_registry::FeatureRegistry::new();
+        reg.register(
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+            CapabilityRequirement {
+                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "marmot-push-v2",
+            },
+        );
+        let mut comps: Vec<u16> = cgka_traits::app_components::default_group_components()
+            .into_iter()
+            .collect();
+        comps.push(LEAF_INSTANCE_COMPONENT_ID);
+        let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .account_identity_proof_signer(std::sync::Arc::new(
+                crate::engine::test_support::SeedProofSigner(key),
+            ))
+            .protocol_profile(ProtocolProfile::Current)
+            .ciphersuite(pq_suite)
+            .feature_registry(reg)
+            .supported_app_components(comps)
+            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+        let (gid, _) = engine
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "pq push ctx".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                pq_suite,
+            )
+            .unwrap();
+        let ctx = engine.group_push_v2_context(&gid).unwrap();
+        assert_eq!(ctx.ciphersuite_id, u16::from(pq_suite));
+        assert!(ctx.is_pq_ciphersuite);
+        assert!(ctx.own_leaf_instance_id.is_some());
+
+        let signed = engine
+            .sign_push_record_v2(
+                &gid,
+                PUSH_PLATFORM_APNS_BYTE,
+                [0x22; 32],
+                [0x33; 12],
+                1_735_680_000_000,
+                PushSignedRecordV2Payload::Removal,
+            )
+            .unwrap();
+        assert!(signed.owner_sig.len() > 64, "ML-DSA-44 signature expected");
+        let verified = engine
+            .verify_push_record_v2(
+                &gid,
+                &PushRecordV2VerificationInput {
+                    member_id: engine.self_id().as_slice().try_into().unwrap(),
+                    leaf_index: signed.leaf_index,
+                    leaf_instance_id: signed.leaf_instance_id,
+                    platform: PUSH_PLATFORM_APNS_BYTE,
+                    server_pubkey: [0x22; 32],
+                    token_fingerprint: [0x33; 12],
+                    owner_ts: 1_735_680_000_000,
+                    payload: PushSignedRecordV2Payload::Removal,
+                },
+                &signed.owner_sig,
+            )
+            .unwrap();
+        assert!(verified.is_some());
     }
 }

@@ -491,6 +491,8 @@ mod migration_0249_app_event_retention_expiry_index;
 mod migration_0250_account_groups_reinitialized;
 #[path = "migrations/0251_app_group_reinit_continuity.rs"]
 mod migration_0251_app_group_reinit_continuity;
+#[path = "migrations/0252_push_v2_state.rs"]
+mod migration_0252_push_v2_state;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1851,6 +1853,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0251_app_group_reinit_continuity",
         suspend_foreign_keys: &[],
         apply: migration_0251_app_group_reinit_continuity::apply,
+    },
+    Migration {
+        version: 252,
+        name: "0252_push_v2_state",
+        suspend_foreign_keys: &[],
+        apply: migration_0252_push_v2_state::apply,
     },
 ];
 
@@ -6548,6 +6556,99 @@ mod poll_response_edge_tests {
         conn.execute(
             "INSERT INTO app_group_reinit_detached (predecessor_group_id_hex) VALUES (?1)",
             params![&g_reinit_hex],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_0252_creates_push_v2_tables_and_enforces_checks_at_version_252() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 251).unwrap();
+        run_through(&mut conn, 252).unwrap();
+
+        let hex_32 = "aa".repeat(32);
+        let hex_32_b = "bb".repeat(32);
+        let hex_8 = "cc".repeat(8);
+        let valid_blob = vec![0x42_u8; 2_170];
+        let valid_kem = vec![0x11_u8; 1_216];
+        let valid_sig = vec![0x22_u8; 64];
+
+        // Server KEM config checks: wrong key length or uppercase pubkey/key_id rejected.
+        assert!(
+            conn.execute(
+                "INSERT INTO push_server_kem_configs (server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![&hex_32, vec![0x11_u8; 1_215], &hex_8],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO push_server_kem_configs (server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![hex_32.to_ascii_uppercase(), &valid_kem, &hex_8],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO push_server_kem_configs (server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms)
+             VALUES (?1, ?2, ?3, 1)",
+            params![&hex_32, &valid_kem, &hex_8],
+        )
+        .unwrap();
+
+        // v2 token checks: invalid blob length or empty sig rejected; valid 6-tuple inserts.
+        assert!(
+            conn.execute(
+                "INSERT INTO group_push_tokens_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                    platform, server_pubkey_hex, token_fingerprint, relay_hint, encrypted_token,
+                    owner_ts, owner_sig, record_digest, updated_at_ms, inactive_since_epoch
+                 ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', NULL, ?6, 10, ?7, ?8, 10, NULL)",
+                params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, vec![0_u8; 1084], &valid_sig, &hex_32],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO group_push_tokens_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                    platform, server_pubkey_hex, token_fingerprint, relay_hint, encrypted_token,
+                    owner_ts, owner_sig, record_digest, updated_at_ms, inactive_since_epoch
+                 ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', NULL, ?6, 10, ?7, ?8, 10, NULL)",
+                params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_blob, Vec::<u8>::new(), &hex_32],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO group_push_tokens_v2 (
+                group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                platform, server_pubkey_hex, token_fingerprint, relay_hint, encrypted_token,
+                owner_ts, owner_sig, record_digest, updated_at_ms, inactive_since_epoch
+             ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', NULL, ?6, 10, ?7, ?8, 10, 4)",
+            params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_blob, &valid_sig, &hex_32],
+        )
+        .unwrap();
+
+        // v2 tombstone checks: negative inactive_since_epoch rejected; valid inserts.
+        assert!(
+            conn.execute(
+                "INSERT INTO group_push_token_tombstones_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                    platform, server_pubkey_hex, token_fingerprint, owner_ts, owner_sig,
+                    record_digest, created_at_ms, inactive_since_epoch
+                 ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', 11, ?6, ?7, 11, -1)",
+                params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_sig, &hex_32],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO group_push_token_tombstones_v2 (
+                group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                platform, server_pubkey_hex, token_fingerprint, owner_ts, owner_sig,
+                record_digest, created_at_ms, inactive_since_epoch
+             ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', 11, ?6, ?7, 11, 4)",
+            params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_sig, &hex_32],
         )
         .unwrap();
     }

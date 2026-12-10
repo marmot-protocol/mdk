@@ -383,7 +383,7 @@ fn replay_query_work() {
             .unwrap();
         assert_eq!(remaining, count + 4);
 
-        measured(&store, "local deletion frontier", 400, || {
+        measured(&store, "local deletion frontier", 450, || {
             store.delete_local_group_data("cc").unwrap();
         });
         let frontier = store

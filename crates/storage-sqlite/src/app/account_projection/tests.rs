@@ -6567,7 +6567,10 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
     app.upsert_push_registration(registration.clone(), vec![1, 2, 3])
         .unwrap();
 
-    // Seed all four push tables for both G_active and G_old.
+    // Seed all push tables (v1 and v2) for both G_active and G_old.
+    let v2_hex = "ee".repeat(32);
+    let v2_blob = vec![0x42_u8; 2_170];
+    let v2_sig = vec![0x11_u8; 64];
     for g_hex in [&g_active, &g_old] {
         app.record_group_push_gossip_join(g_hex, 20).unwrap();
         store
@@ -6580,6 +6583,42 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
                     owner_ts, owner_sig, record_digest, updated_at_ms
                  ) VALUES (?1, 'cc', 0, 1, 'fp-1', 'bb', NULL, x'01', 1, 'sig', 'dig', 1)",
                 params![g_hex],
+            )
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO group_push_token_tombstones (
+                    group_id_hex, member_id_hex, leaf_index, platform, server_pubkey_hex,
+                    owner_ts, record_digest, created_at_ms
+                 ) VALUES (?1, 'cc', 0, 1, 'bb', 1, 'dig', 1)",
+                params![g_hex],
+            )
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO group_push_tokens_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+                    leaf_sig_key_hash_hex, platform, server_pubkey_hex, token_fingerprint,
+                    relay_hint, encrypted_token, owner_ts, owner_sig, record_digest,
+                    updated_at_ms, inactive_since_epoch
+                 ) VALUES (?1, ?2, 0, ?2, ?2, 1, ?2, 'sha256:00', NULL, ?3, 1, ?4, ?2, 1, NULL)",
+                params![g_hex, &v2_hex, &v2_blob, &v2_sig],
+            )
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO group_push_token_tombstones_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+                    leaf_sig_key_hash_hex, platform, server_pubkey_hex, token_fingerprint,
+                    owner_ts, owner_sig, record_digest, created_at_ms, inactive_since_epoch
+                 ) VALUES (?1, ?2, 1, ?2, ?2, 1, ?2, 'sha256:00', 1, ?3, ?2, 1, NULL)",
+                params![g_hex, &v2_hex, &v2_sig],
             )
             .unwrap();
         store
@@ -6610,6 +6649,9 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
         "pending_push_registration_removals",
         "group_push_gossip_state",
         "group_push_tokens",
+        "group_push_token_tombstones",
+        "group_push_tokens_v2",
+        "group_push_token_tombstones_v2",
     ] {
         let rows: Vec<String> = store
             .lock()
@@ -6843,4 +6885,337 @@ fn reinit_hidden_continuity_import_stub_excluded_from_account_list_and_preserved
     )
     .unwrap();
     assert_eq!(app.account_groups(Some(&g1_hex)).unwrap().len(), 1);
+}
+
+#[test]
+fn push_v2_records_tombstones_and_rollback_horizon_reconcile_round_trip() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g = "11".repeat(16);
+    let m = "22".repeat(32);
+    let inst_1 = "33".repeat(32);
+    let inst_2 = "44".repeat(32);
+    let sig_hash_1 = "55".repeat(32);
+    let sig_hash_2 = "66".repeat(32);
+    let server = "77".repeat(32);
+    let digest = |byte: u8| hex::encode([byte; 32]);
+
+    let make_tok = |inst: &str, sig_h: &str, owner_ts: u64, d: u8| AccountGroupPushTokenV2 {
+        group_id_hex: g.clone(),
+        member_id_hex: m.clone(),
+        leaf_index: 2,
+        leaf_instance_id_hex: inst.to_owned(),
+        leaf_sig_key_hash_hex: sig_h.to_owned(),
+        platform: 1,
+        server_pubkey_hex: server.clone(),
+        token_fingerprint: "sha256:00112233445566778899aabb".to_owned(),
+        relay_hint: Some("wss://relay.example".to_owned()),
+        encrypted_token: vec![d; 2_170],
+        owner_ts,
+        owner_sig: vec![0x99_u8; 64],
+        record_digest: digest(d),
+        updated_at_ms: owner_ts as i64,
+        inactive_since_epoch: None,
+    };
+    let make_tomb =
+        |inst: &str, sig_h: &str, owner_ts: u64, d: u8| AccountGroupPushTokenTombstoneV2 {
+            group_id_hex: g.clone(),
+            member_id_hex: m.clone(),
+            leaf_index: 2,
+            leaf_instance_id_hex: inst.to_owned(),
+            leaf_sig_key_hash_hex: sig_h.to_owned(),
+            platform: 1,
+            server_pubkey_hex: server.clone(),
+            token_fingerprint: "sha256:00112233445566778899aabb".to_owned(),
+            owner_ts,
+            owner_sig: vec![0x88_u8; 64],
+            record_digest: digest(d),
+            created_at_ms: owner_ts as i64,
+            inactive_since_epoch: None,
+        };
+
+    // 6-tuple isolation: distinct leaf_instance_id_hex and leaf_sig_key_hash_hex coexist.
+    assert!(
+        app.apply_group_push_token_v2(&make_tok(&inst_1, &sig_hash_1, 100, 0x01))
+            .unwrap()
+    );
+    assert!(
+        app.apply_group_push_token_v2(&make_tok(&inst_2, &sig_hash_1, 100, 0x02))
+            .unwrap()
+    );
+    assert!(
+        app.apply_group_push_token_v2(&make_tok(&inst_1, &sig_hash_2, 100, 0x03))
+            .unwrap()
+    );
+    assert_eq!(app.active_group_push_tokens_v2(&g).unwrap().len(), 3);
+
+    // Equal or lower stamp is rejected; strictly higher stamp (including tie-breaker) wins.
+    assert!(
+        !app.apply_group_push_token_v2(&make_tok(&inst_1, &sig_hash_1, 100, 0x01))
+            .unwrap()
+    );
+    assert!(
+        !app.apply_group_push_token_v2(&make_tok(&inst_1, &sig_hash_1, 99, 0xff))
+            .unwrap()
+    );
+    assert!(
+        app.apply_group_push_token_v2(&make_tok(&inst_1, &sig_hash_1, 100, 0x05))
+            .unwrap()
+    );
+
+    // Tombstone at 200 deletes live entry and blocks stale 150 record even if inst_2 is untouched.
+    assert!(
+        app.apply_group_push_token_v2_tombstone(&make_tomb(&inst_1, &sig_hash_1, 200, 0x10))
+            .unwrap()
+    );
+    assert_eq!(app.active_group_push_tokens_v2(&g).unwrap().len(), 2);
+    assert_eq!(
+        app.active_group_push_token_tombstones_v2(&g).unwrap().len(),
+        1
+    );
+    assert!(
+        !app.apply_group_push_token_v2(&make_tok(&inst_1, &sig_hash_1, 150, 0xff))
+            .unwrap()
+    );
+
+    // Reconcile at epoch 10 removing (inst_1, sig_hash_1) and (inst_1, sig_hash_2) -> inactive.
+    let active_inst2 = vec![AccountPushLeafBindingV2 {
+        member_id_hex: m.clone(),
+        leaf_index: 2,
+        leaf_instance_id_hex: inst_2.clone(),
+        leaf_sig_key_hash_hex: sig_hash_1.clone(),
+    }];
+    let out = app
+        .reconcile_group_push_v2_leaves(&g, &active_inst2, 10, 5)
+        .unwrap();
+    assert_eq!(
+        out,
+        PushV2ReconcileOutcome {
+            deactivated: 2,
+            reactivated: 0,
+            purged: 0
+        }
+    );
+    assert_eq!(app.active_group_push_tokens_v2(&g).unwrap().len(), 1);
+    assert!(
+        app.active_group_push_token_tombstones_v2(&g)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Within rollback horizon at epoch 15 (10 + 5 >= 15): retained inactive; switching back to branch
+    // with (inst_1, sig_hash_1) reactivates BOTH ordering evidence / tombstone intact!
+    let out = app
+        .reconcile_group_push_v2_leaves(&g, &active_inst2, 15, 5)
+        .unwrap();
+    assert_eq!(
+        out,
+        PushV2ReconcileOutcome {
+            deactivated: 0,
+            reactivated: 0,
+            purged: 0
+        }
+    );
+    let both = vec![
+        active_inst2[0].clone(),
+        AccountPushLeafBindingV2 {
+            member_id_hex: m.clone(),
+            leaf_index: 2,
+            leaf_instance_id_hex: inst_1.clone(),
+            leaf_sig_key_hash_hex: sig_hash_1.clone(),
+        },
+    ];
+    let out = app
+        .reconcile_group_push_v2_leaves(&g, &both, 15, 5)
+        .unwrap();
+    assert_eq!(
+        out,
+        PushV2ReconcileOutcome {
+            deactivated: 0,
+            reactivated: 1,
+            purged: 0
+        }
+    );
+    assert_eq!(
+        app.active_group_push_token_tombstones_v2(&g).unwrap().len(),
+        1
+    );
+    assert!(
+        !app.apply_group_push_token_v2(&make_tok(&inst_1, &sig_hash_1, 180, 0xff))
+            .unwrap(),
+        "reactivated tombstone continues suppressing stale relay records"
+    );
+
+    // Past rollback horizon at epoch 16: retired (inst_1, sig_hash_2) token row (`inactive_since_epoch = 10`) is purged!
+    let out = app
+        .reconcile_group_push_v2_leaves(&g, &both, 16, 5)
+        .unwrap();
+    assert_eq!(
+        out,
+        PushV2ReconcileOutcome {
+            deactivated: 0,
+            reactivated: 0,
+            purged: 1
+        }
+    );
+    assert_eq!(
+        app.max_own_push_v2_owner_ts(
+            &g,
+            &AccountPushLeafBindingV2 {
+                member_id_hex: m,
+                leaf_index: 2,
+                leaf_instance_id_hex: inst_1,
+                leaf_sig_key_hash_hex: sig_hash_2,
+            },
+            1,
+            &server,
+        )
+        .unwrap(),
+        None
+    );
+
+    // Server KEM config auto-queues shares ONLY when key changes and registration targets server.
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![group(&g, "PushV2Group")],
+            ..Default::default()
+        },
+        16,
+        MAX_FUTURE_SKEW_SECS,
+    )
+    .unwrap();
+    app.set_native_push_enabled("alice", &"aa".repeat(32), true)
+        .unwrap();
+    let reg = AccountPushRegistration {
+        account_label: "alice".to_owned(),
+        account_id_hex: "aa".repeat(32),
+        platform: 1,
+        token_fingerprint: "fp-v2".to_owned(),
+        server_pubkey_hex: server.clone(),
+        relay_hint: None,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        last_shared_at_ms: None,
+    };
+    app.upsert_push_registration(reg, vec![1, 2, 3]).unwrap();
+    app.complete_push_registration_share(&g, "fp-v2", 10)
+        .unwrap();
+    assert!(
+        app.pending_push_registration_shares("fp-v2", 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    let cfg = AccountPushServerKemConfig {
+        server_pubkey_hex: server.clone(),
+        server_kem_pk: vec![0x42_u8; 1_216],
+        server_key_id_hex: "0011223344556677".to_owned(),
+        updated_at_ms: 50,
+    };
+    let (_, changed) = app.upsert_push_server_kem_config(&cfg).unwrap();
+    assert!(changed);
+    assert_eq!(
+        app.pending_push_registration_shares("fp-v2", 10).unwrap(),
+        vec![g.clone()]
+    );
+    app.complete_push_registration_share(&g, "fp-v2", 10)
+        .unwrap();
+    let (_, changed_again) = app.upsert_push_server_kem_config(&cfg).unwrap();
+    assert!(!changed_again);
+    assert!(
+        app.pending_push_registration_shares("fp-v2", 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Wipe + ReInit retire v2 state completely.
+    store.delete_local_group_data(&g).unwrap();
+    assert!(app.active_group_push_tokens_v2(&g).unwrap().is_empty());
+    assert!(
+        app.active_group_push_token_tombstones_v2(&g)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn push_v2_token_apply_takes_immediate_write_lock_under_wal_contention() {
+    use crate::protocol::storage::write_contention::{Release, SharedDatabase};
+
+    let db = SharedDatabase::new();
+    let store = db.open();
+    let writer = store.app_storage();
+    let group_id = "aa".repeat(16);
+    let member_id = "bb".repeat(32);
+    let inst_id = "cc".repeat(32);
+    let sig_hash = "dd".repeat(32);
+    let server = "ee".repeat(32);
+
+    let tok = AccountGroupPushTokenV2 {
+        group_id_hex: group_id.clone(),
+        member_id_hex: member_id.clone(),
+        leaf_index: 1,
+        leaf_instance_id_hex: inst_id.clone(),
+        leaf_sig_key_hash_hex: sig_hash.clone(),
+        platform: 1,
+        server_pubkey_hex: server.clone(),
+        token_fingerprint: "sha256:00112233445566778899aabb".to_owned(),
+        relay_hint: None,
+        encrypted_token: vec![0x11_u8; 2_170],
+        owner_ts: 100,
+        owner_sig: vec![0x99_u8; 64],
+        record_digest: hex::encode([0x11_u8; 32]),
+        updated_at_ms: 100,
+        inactive_since_epoch: None,
+    };
+    let tomb = AccountGroupPushTokenTombstoneV2 {
+        group_id_hex: group_id,
+        member_id_hex: member_id,
+        leaf_index: 1,
+        leaf_instance_id_hex: inst_id,
+        leaf_sig_key_hash_hex: sig_hash,
+        platform: 1,
+        server_pubkey_hex: server,
+        token_fingerprint: "sha256:00112233445566778899aabb".to_owned(),
+        owner_ts: 200,
+        owner_sig: vec![0x88_u8; 64],
+        record_digest: hex::encode([0x22_u8; 32]),
+        created_at_ms: 200,
+        inactive_since_epoch: None,
+    };
+
+    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, |holder| {
+        holder
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES('cc', '', 1)",
+                [],
+            )
+            .unwrap();
+    });
+    assert!(
+        writer
+            .apply_group_push_token_v2(&tok)
+            .expect("BEGIN IMMEDIATE waits via busy handler")
+    );
+    hold.join();
+
+    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, |holder| {
+        holder
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE account_groups SET updated_at = 2 WHERE group_id_hex = 'cc'",
+                [],
+            )
+            .unwrap();
+    });
+    assert!(
+        writer
+            .apply_group_push_token_v2_tombstone(&tomb)
+            .expect("BEGIN IMMEDIATE waits via busy handler")
+    );
+    hold.join();
 }

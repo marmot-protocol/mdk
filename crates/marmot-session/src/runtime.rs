@@ -75,11 +75,13 @@ use crate::routing::{
 };
 use crate::session::{
     AccountDeviceSession, CanonicalGroupMembership, CreateGroupEffects, DetachedWelcomeHolds,
-    FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress, IngestEffects,
-    KeyPackageMetadata, KeyPackageRequirements, PublishWork, QueuedIntentRef,
-    RatchetTreeCustodyReconcileSummary, RatchetTreeFetchInspection, RejoinRatchetTreeResolution,
-    SessionConfig, SessionEffects, SessionError, SessionOpenTimings, SessionPreparedFoundingCreate,
-    SessionResult, WelcomeHold, WelcomeWithdrawal, key_package_recipients,
+    FoundingInlineMeasurement, GroupAuthorityView, GroupPushV2Context, HydrationProgress,
+    IngestEffects, KeyPackageMetadata, KeyPackageRequirements, PublishWork,
+    PushRecordV2VerificationInput, QueuedIntentRef, RatchetTreeCustodyReconcileSummary,
+    RatchetTreeFetchInspection, RejoinRatchetTreeResolution, SessionConfig, SessionEffects,
+    SessionError, SessionOpenTimings, SessionPreparedFoundingCreate, SessionResult,
+    SignedPushRecordV2, VerifiedPushRecordV2, WelcomeHold, WelcomeWithdrawal,
+    key_package_recipients,
 };
 use crate::time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,
@@ -1991,6 +1993,39 @@ where
         group_id: &GroupId,
     ) -> SessionResult<CanonicalGroupMembership> {
         self.session.canonical_group_membership(group_id)
+    }
+
+    pub fn group_push_v2_context(&self, group_id: &GroupId) -> SessionResult<GroupPushV2Context> {
+        self.session.group_push_v2_context(group_id)
+    }
+
+    pub fn sign_push_record_v2(
+        &self,
+        group_id: &GroupId,
+        platform: u8,
+        server_pubkey: [u8; 32],
+        token_fingerprint: [u8; 12],
+        owner_ts: u64,
+        payload: cgka_traits::PushSignedRecordV2Payload<'_>,
+    ) -> SessionResult<SignedPushRecordV2> {
+        self.session.sign_push_record_v2(
+            group_id,
+            platform,
+            server_pubkey,
+            token_fingerprint,
+            owner_ts,
+            payload,
+        )
+    }
+
+    pub fn verify_push_record_v2(
+        &self,
+        group_id: &GroupId,
+        input: &PushRecordV2VerificationInput<'_>,
+        signature: &[u8],
+    ) -> SessionResult<Option<VerifiedPushRecordV2>> {
+        self.session
+            .verify_push_record_v2(group_id, input, signature)
     }
 
     pub fn leave_in_progress(&self, group_id: &GroupId) -> Result<bool, EngineError> {

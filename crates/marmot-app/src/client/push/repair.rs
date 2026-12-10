@@ -18,7 +18,7 @@ use super::PushGossipGate;
 use crate::AppError;
 use crate::client::AppClient;
 use crate::messages::AppMessageIntent;
-use crate::notifications::{self, PushHave, PushPlatform};
+use crate::notifications::{self, PushGossipVersion, PushHave, PushPlatform};
 
 /// How many ranked leaves reply to one announce.
 const PUSH_REPAIR_RESPONDERS: usize = 3;
@@ -27,14 +27,30 @@ const PUSH_REPAIR_RESPONDERS: usize = 3;
 /// announcer's leaf in one group.
 const PUSH_REPAIR_RATE_LIMIT_MS: i64 = 24 * 60 * 60 * 1_000;
 
-/// A record key: member, leaf, platform and server.
-type PushRecordKey = (String, u32, PushPlatform, String);
+/// A record key: 4-tuple for `marmot-push-v1` or 6-tuple for `marmot-push-v2`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PushRecordKey {
+    V1(String, u32, PushPlatform, String),
+    V2(String, u32, String, String, PushPlatform, String),
+}
 
 /// An ordering stamp: `owner_ts`, then the record digest as lowercase hex.
-type PushStamp = (i64, String);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PushStamp {
+    V1(i64, String),
+    V2(u64, String),
+}
 
-/// One announcer's leaf in one group.
-type PushRepairPeer = (GroupId, u32);
+impl PushStamp {
+    fn digest(&self) -> &str {
+        match self {
+            Self::V1(_, digest) | Self::V2(_, digest) => digest,
+        }
+    }
+}
+
+/// One announcer's leaf and payload version in one group.
+type PushRepairPeer = (GroupId, u32, PushGossipVersion);
 
 /// The repair work this device has with each announcer's leaf, and when it
 /// last replied to each.
@@ -94,19 +110,19 @@ impl PushRepairAsk {
 impl PushRepairs {
     /// Forget the repair work and rate limits of `group_id`.
     pub(crate) fn forget_group(&mut self, group_id: &GroupId) {
-        self.asks.retain(|(group, _), _| group != group_id);
-        self.replied_at_ms.retain(|(group, _), _| group != group_id);
+        self.asks.retain(|(group, _, _), _| group != group_id);
+        self.replied_at_ms
+            .retain(|(group, _, _), _| group != group_id);
     }
 
     /// Forget the repair work and rate limit of each of `leaves`, which left
     /// `group_id`: a member that later takes the same leaf is another
     /// announcer.
     pub(crate) fn forget_leaves(&mut self, group_id: &GroupId, leaves: &[u32]) {
-        for leaf in leaves {
-            let peer = (group_id.clone(), *leaf);
-            self.asks.remove(&peer);
-            self.replied_at_ms.remove(&peer);
-        }
+        self.asks
+            .retain(|(group, leaf, _), _| !(group == group_id && leaves.contains(leaf)));
+        self.replied_at_ms
+            .retain(|(group, leaf, _), _| !(group == group_id && leaves.contains(leaf)));
     }
 
     fn rate_limited(&self, peer: &PushRepairPeer, now_ms: i64) -> bool {
@@ -133,28 +149,55 @@ impl PushRepairs {
     }
 }
 
-/// The relayable entries `group_id_hex` holds: each record whose stored
-/// digest its fields reproduce, and each tombstone that kept its
-/// owner-signed removal, by record key, with its stamp.
-struct PushRelayable {
-    records: Vec<(
-        PushRecordKey,
-        PushStamp,
-        notifications::StoredGroupPushToken,
-    )>,
-    tombstones: Vec<(
-        PushRecordKey,
-        PushStamp,
-        notifications::StoredPushTokenTombstone,
-    )>,
+/// The relayable entries `group_id_hex` holds for one wire version: each record
+/// matching its eligibility/digest invariants and each relayable tombstone.
+enum PushRelayable {
+    V1 {
+        records: Vec<(
+            PushRecordKey,
+            PushStamp,
+            notifications::StoredGroupPushToken,
+        )>,
+        tombstones: Vec<(
+            PushRecordKey,
+            PushStamp,
+            notifications::StoredPushTokenTombstone,
+        )>,
+    },
+    V2 {
+        records: Vec<(
+            PushRecordKey,
+            PushStamp,
+            notifications::StoredGroupPushTokenV2,
+        )>,
+        tombstones: Vec<(
+            PushRecordKey,
+            PushStamp,
+            notifications::StoredPushTokenTombstoneV2,
+        )>,
+    },
 }
 
 impl PushRelayable {
-    fn entries(&self) -> impl Iterator<Item = (&PushRecordKey, &PushStamp)> {
-        self.records
-            .iter()
-            .map(|(key, stamp, _)| (key, stamp))
-            .chain(self.tombstones.iter().map(|(key, stamp, _)| (key, stamp)))
+    fn entries(&self) -> Vec<(&PushRecordKey, &PushStamp)> {
+        match self {
+            Self::V1 {
+                records,
+                tombstones,
+            } => records
+                .iter()
+                .map(|(key, stamp, _)| (key, stamp))
+                .chain(tombstones.iter().map(|(key, stamp, _)| (key, stamp)))
+                .collect(),
+            Self::V2 {
+                records,
+                tombstones,
+            } => records
+                .iter()
+                .map(|(key, stamp, _)| (key, stamp))
+                .chain(tombstones.iter().map(|(key, stamp, _)| (key, stamp)))
+                .collect(),
+        }
     }
 }
 
@@ -193,12 +236,19 @@ impl AppClient {
         &mut self,
         message: &crate::ReceivedMessage,
         sender_leaf: Option<u32>,
+        version: PushGossipVersion,
         leaves: &[cgka_traits::engine::GroupMemberLeaf],
     ) {
         if message.kind != notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE {
             return;
         }
-        let Some(have) = notifications::parse_push_repair_ask(&message.plaintext) else {
+        let have = match version {
+            PushGossipVersion::V1 => notifications::parse_push_repair_ask(&message.plaintext),
+            PushGossipVersion::V2 => {
+                notifications::push_v2::parse_push_repair_ask_v2(&message.plaintext)
+            }
+        };
+        let Some(have) = have else {
             return;
         };
         let Some(announcer_leaf) = sender_leaf else {
@@ -210,29 +260,25 @@ impl AppClient {
             return;
         };
         self.note_push_repair_ask(
-            &message.group_id,
+            (message.group_id.clone(), announcer_leaf, version),
             &message.message_id_hex,
             message.source_epoch,
-            announcer_leaf,
             leaves.iter().map(|leaf| leaf.leaf_index),
             have,
         );
     }
 
-    /// The 447 `announce_id_hex` that `announcer_leaf` sent in `group_id` at
-    /// `epoch` asks for what `have` lacks. It replaces any earlier ask of that
-    /// leaf there. When this device's leaf ranks in the top three among
-    /// `leaves`, it decides once it has processed what it was catching up on.
-    pub(crate) fn note_push_repair_ask(
+    fn note_push_repair_ask(
         &mut self,
-        group_id: &GroupId,
+        peer: PushRepairPeer,
         announce_id_hex: &str,
         epoch: u64,
-        announcer_leaf: u32,
         leaves: impl IntoIterator<Item = u32>,
         have: PushHave,
     ) {
-        let peer = (group_id.clone(), announcer_leaf);
+        let (group_id, announcer_leaf, _) = &peer;
+        let group_id = group_id.clone();
+        let announcer_leaf = *announcer_leaf;
         self.push_repairs.asks.remove(&peer);
         let Some(announce_id) = hex::decode(announce_id_hex)
             .ok()
@@ -240,7 +286,7 @@ impl AppClient {
         else {
             return;
         };
-        let own_leaf = match self.runtime.own_leaf_index(group_id) {
+        let own_leaf = match self.runtime.own_leaf_index(&group_id) {
             Ok(own_leaf) => own_leaf,
             Err(error) => {
                 tracing::debug!(
@@ -270,21 +316,15 @@ impl AppClient {
         self.push_registration_share_queued = true;
     }
 
-    /// Note the verified entries of a kind 448 or 449 carried in `group_id`
-    /// at `epoch`: each covers, in every ask there from `epoch` or earlier,
-    /// the items with its record key and a stamp no greater than its own.
+    /// Note the verified v1 entries of a kind 448 or 449 carried in `group_id`
+    /// at `epoch`.
     pub(crate) fn note_push_repair_cover(
         &mut self,
         group_id: &GroupId,
         epoch: u64,
         action: &notifications::PushGossipAction,
     ) {
-        if !self
-            .push_repairs
-            .asks
-            .iter()
-            .any(|((group, _), ask)| group == group_id && ask.epoch <= epoch)
-        {
+        if !self.has_matching_push_repair_ask(group_id, epoch, PushGossipVersion::V1) {
             return;
         }
         let group_id_hex = hex::encode(group_id.as_slice());
@@ -294,13 +334,13 @@ impl AppClient {
                 .filter_map(|record| {
                     let digest = record.record_digest().ok()?;
                     Some((
-                        (
+                        PushRecordKey::V1(
                             record.member_id_hex.clone(),
                             record.leaf_index,
                             record.platform,
                             record.server_pubkey_hex.clone(),
                         ),
-                        (record.owner_ts, digest),
+                        PushStamp::V1(record.owner_ts, digest),
                     ))
                 })
                 .collect::<Vec<_>>(),
@@ -309,22 +349,92 @@ impl AppClient {
                 .filter_map(|removal| {
                     let digest = removal.record_digest(&group_id_hex).ok()?;
                     Some((
-                        (
+                        PushRecordKey::V1(
                             removal.member_id_hex.clone(),
                             removal.leaf_index,
                             removal.platform,
                             removal.server_pubkey_hex.clone(),
                         ),
-                        (removal.owner_ts, digest),
+                        PushStamp::V1(removal.owner_ts, digest),
                     ))
                 })
                 .collect(),
         };
-        for ((group, _), ask) in &mut self.push_repairs.asks {
-            if group != group_id || ask.epoch > epoch {
+        self.apply_push_repair_cover(group_id, epoch, PushGossipVersion::V1, &entries);
+    }
+
+    /// Note the verified `marmot-push-v2` entries of a kind 448 or 449 carried
+    /// in `group_id` at `epoch`.
+    pub(crate) fn note_push_repair_cover_v2(
+        &mut self,
+        group_id: &GroupId,
+        epoch: u64,
+        tokens: &[notifications::StoredGroupPushTokenV2],
+        tombstones: &[notifications::StoredPushTokenTombstoneV2],
+    ) {
+        if !self.has_matching_push_repair_ask(group_id, epoch, PushGossipVersion::V2) {
+            return;
+        }
+        let entries = tokens
+            .iter()
+            .map(|stored| {
+                let record = &stored.record;
+                (
+                    PushRecordKey::V2(
+                        record.member_id_hex.clone(),
+                        record.leaf_index,
+                        record.leaf_instance_id_hex.clone(),
+                        stored.leaf_sig_key_hash_hex.clone(),
+                        record.platform,
+                        record.server_pubkey_hex.clone(),
+                    ),
+                    PushStamp::V2(record.owner_ts, stored.record_digest.clone()),
+                )
+            })
+            .chain(tombstones.iter().map(|tombstone| {
+                let removal = &tombstone.removal;
+                (
+                    PushRecordKey::V2(
+                        removal.member_id_hex.clone(),
+                        removal.leaf_index,
+                        removal.leaf_instance_id_hex.clone(),
+                        tombstone.leaf_sig_key_hash_hex.clone(),
+                        removal.platform,
+                        removal.server_pubkey_hex.clone(),
+                    ),
+                    PushStamp::V2(removal.owner_ts, tombstone.record_digest.clone()),
+                )
+            }))
+            .collect::<Vec<_>>();
+        self.apply_push_repair_cover(group_id, epoch, PushGossipVersion::V2, &entries);
+    }
+
+    fn has_matching_push_repair_ask(
+        &self,
+        group_id: &GroupId,
+        epoch: u64,
+        version: PushGossipVersion,
+    ) -> bool {
+        self.push_repairs
+            .asks
+            .iter()
+            .any(|((group, _, ask_version), ask)| {
+                group == group_id && *ask_version == version && ask.epoch <= epoch
+            })
+    }
+
+    fn apply_push_repair_cover(
+        &mut self,
+        group_id: &GroupId,
+        epoch: u64,
+        version: PushGossipVersion,
+        entries: &[(PushRecordKey, PushStamp)],
+    ) {
+        for ((group, _, ask_version), ask) in &mut self.push_repairs.asks {
+            if group != group_id || *ask_version != version || ask.epoch > epoch {
                 continue;
             }
-            for (key, stamp) in &entries {
+            for (key, stamp) in entries {
                 let covered = ask
                     .covered
                     .entry(key.clone())
@@ -350,16 +460,19 @@ impl AppClient {
             self.push_now_ms(),
         );
         let now_ms = notifications::unix_now_ms();
-        self.push_repairs.asks.iter().any(|((group_id, _), ask)| {
-            let due = match &ask.reply {
-                None => settled,
-                Some(reply) => reply.due_at_ms <= now_ms,
-            };
-            due && !matches!(
-                self.push_gossip_gate(&hex::encode(group_id.as_slice()), None),
-                PushGossipGate::NotYet
-            )
-        })
+        self.push_repairs
+            .asks
+            .iter()
+            .any(|((group_id, _, _), ask)| {
+                let due = match &ask.reply {
+                    None => settled,
+                    Some(reply) => reply.due_at_ms <= now_ms,
+                };
+                due && !matches!(
+                    self.push_gossip_gate(&hex::encode(group_id.as_slice()), None),
+                    PushGossipGate::NotYet
+                )
+            })
     }
 
     /// Decide every ask received since this device last could, then send
@@ -464,7 +577,7 @@ impl AppClient {
         &self,
         peer: &PushRepairPeer,
     ) -> Result<Option<PushRepairReply>, AppError> {
-        let (group_id, announcer_leaf) = peer;
+        let (group_id, announcer_leaf, version) = peer;
         let Some(ask) = self.push_repairs.asks.get(peer) else {
             return Ok(None);
         };
@@ -472,18 +585,24 @@ impl AppClient {
         if self.push_repairs.rate_limited(peer, now_ms) {
             return Ok(None);
         }
-        let membership = self.runtime.canonical_group_membership(group_id)?;
-        if !membership
-            .member_leaves
+        let ctx = self.runtime.group_push_v2_context(group_id)?;
+        if *version == PushGossipVersion::V1
+            && self.push_group_policy(&ctx) == super::PushGroupPolicy::V2Only
+        {
+            return Ok(None);
+        }
+        if !ctx
+            .leaves
             .iter()
             .any(|leaf| leaf.leaf_index == *announcer_leaf)
         {
             return Ok(None);
         }
-        let relayable = self.relayable_push_entries(group_id)?;
+        let relayable = self.relayable_push_entries(group_id, *version, &ctx)?;
         let lacking = relayable
             .entries()
-            .filter(|(key, stamp)| ask.lacks(&stamp.1) && !ask.covers(key, stamp))
+            .into_iter()
+            .filter(|(key, stamp)| ask.lacks(stamp.digest()) && !ask.covers(key, stamp))
             .map(|(key, stamp)| (key.clone(), stamp.clone()))
             .collect::<HashMap<_, _>>();
         if lacking.is_empty() {
@@ -504,6 +623,7 @@ impl AppClient {
     /// lacks it. Returns whether the reply failed and remains owed.
     async fn send_push_repair(&mut self, peer: &PushRepairPeer) -> bool {
         let group_id = &peer.0;
+        let version = peer.2;
         let group_id_hex = hex::encode(group_id.as_slice());
         match self.push_gossip_gate(&group_id_hex, None) {
             PushGossipGate::NotYet => return false,
@@ -545,12 +665,12 @@ impl AppClient {
         let intents = lists
             .token_lists
             .into_iter()
-            .map(|content| AppMessageIntent::PushTokenList { content })
+            .map(|content| AppMessageIntent::PushTokenList { version, content })
             .chain(
                 lists
                     .removal_lists
                     .into_iter()
-                    .map(|content| AppMessageIntent::PushTokenRemoval { content }),
+                    .map(|content| AppMessageIntent::PushTokenRemoval { version, content }),
             )
             .collect::<Vec<_>>();
         for intent in intents {
@@ -602,92 +722,188 @@ impl AppClient {
         let Some(reply) = &ask.reply else {
             return Ok(None);
         };
+        let version = peer.2;
+        let ctx = self.runtime.group_push_v2_context(&peer.0)?;
+        if version == PushGossipVersion::V1
+            && self.push_group_policy(&ctx) == super::PushGroupPolicy::V2Only
+        {
+            return Ok(None);
+        }
         // Each item is sent as this device now holds it, unless entries
         // others sent since cover what it holds: a cover of the item as
         // decided does not cover a newer entry for its key.
         let wanted = |key: &PushRecordKey, stamp: &PushStamp| {
-            reply
-                .lacking
-                .get(key)
-                .is_some_and(|item| stamp >= item && !ask.covers(key, stamp) && ask.lacks(&stamp.1))
+            reply.lacking.get(key).is_some_and(|item| {
+                stamp >= item && !ask.covers(key, stamp) && ask.lacks(stamp.digest())
+            })
         };
-        let relayable = self.relayable_push_entries(&peer.0)?;
-        let tokens = relayable
-            .records
-            .into_iter()
-            .filter(|(key, stamp, _)| wanted(key, stamp))
-            .map(|(_, _, stored)| stored)
-            .collect::<Vec<_>>();
-        let tombstones = relayable
-            .tombstones
-            .into_iter()
-            .filter(|(key, stamp, _)| wanted(key, stamp))
-            .map(|(_, _, tombstone)| tombstone)
-            .collect::<Vec<_>>();
-        if tokens.is_empty() && tombstones.is_empty() {
-            return Ok(None);
-        }
+        let relayable = self.relayable_push_entries(&peer.0, version, &ctx)?;
         let sender_hex = self
             .app
             .account_home()
             .account(&self.state.label)?
             .account_id_hex;
-        let lists = notifications::push_gossip_lists(
-            &tokens,
-            &tombstones,
-            &sender_hex,
-            peer.0.as_slice().len(),
-        )?;
+        let lists = match relayable {
+            PushRelayable::V1 {
+                records,
+                tombstones,
+            } => {
+                let tokens = records
+                    .into_iter()
+                    .filter(|(key, stamp, _)| wanted(key, stamp))
+                    .map(|(_, _, stored)| stored)
+                    .collect::<Vec<_>>();
+                let tombstones = tombstones
+                    .into_iter()
+                    .filter(|(key, stamp, _)| wanted(key, stamp))
+                    .map(|(_, _, tombstone)| tombstone)
+                    .collect::<Vec<_>>();
+                if tokens.is_empty() && tombstones.is_empty() {
+                    return Ok(None);
+                }
+                notifications::push_gossip_lists(
+                    &tokens,
+                    &tombstones,
+                    &sender_hex,
+                    peer.0.as_slice().len(),
+                )?
+            }
+            PushRelayable::V2 {
+                records,
+                tombstones,
+            } => {
+                let tokens = records
+                    .into_iter()
+                    .filter(|(key, stamp, _)| wanted(key, stamp))
+                    .map(|(_, _, stored)| stored)
+                    .collect::<Vec<_>>();
+                let tombstones = tombstones
+                    .into_iter()
+                    .filter(|(key, stamp, _)| wanted(key, stamp))
+                    .map(|(_, _, tombstone)| tombstone)
+                    .collect::<Vec<_>>();
+                if tokens.is_empty() && tombstones.is_empty() {
+                    return Ok(None);
+                }
+                notifications::push_gossip_lists_v2(
+                    &tokens,
+                    &tombstones,
+                    &sender_hex,
+                    peer.0.as_slice().len(),
+                )?
+            }
+        };
         if lists.token_lists.is_empty() && lists.removal_lists.is_empty() {
             return Ok(None);
         }
         Ok(Some(lists))
     }
 
-    /// Every entry this device holds in `group_id` and can relay.
-    fn relayable_push_entries(&self, group_id: &GroupId) -> Result<PushRelayable, AppError> {
+    /// Every entry this device holds in `group_id` for `version` and can relay
+    /// under `ctx`'s current canonical ratchet tree.
+    fn relayable_push_entries(
+        &self,
+        group_id: &GroupId,
+        version: PushGossipVersion,
+        ctx: &marmot_session::GroupPushV2Context,
+    ) -> Result<PushRelayable, AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
-        let records = self
-            .app
-            .stored_group_push_tokens(&self.state.label, &group_id_hex)?
-            .into_iter()
-            .filter_map(|stored| {
-                let digest = stored.record_digest.clone()?;
-                let record = &stored.record;
-                Some((
-                    (
-                        record.member_id_hex.clone(),
-                        record.leaf_index,
-                        record.platform,
-                        record.server_pubkey_hex.clone(),
-                    ),
-                    (record.owner_ts, digest),
-                    stored,
-                ))
-            })
-            .collect();
-        let tombstones = self
-            .app
-            .group_push_token_tombstones(&self.state.label, &group_id_hex)?
-            .into_iter()
-            .filter_map(|tombstone| {
-                let removal = tombstone.removal.as_ref()?;
-                Some((
-                    (
-                        removal.member_id_hex.clone(),
-                        removal.leaf_index,
-                        removal.platform,
-                        removal.server_pubkey_hex.clone(),
-                    ),
-                    (removal.owner_ts, tombstone.record_digest.clone()),
-                    tombstone,
-                ))
-            })
-            .collect();
-        Ok(PushRelayable {
-            records,
-            tombstones,
-        })
+        match version {
+            PushGossipVersion::V1 => {
+                let records = self
+                    .app
+                    .stored_group_push_tokens(&self.state.label, &group_id_hex)?
+                    .into_iter()
+                    .filter_map(|stored| {
+                        let digest = stored.record_digest.clone()?;
+                        let record = &stored.record;
+                        Some((
+                            PushRecordKey::V1(
+                                record.member_id_hex.clone(),
+                                record.leaf_index,
+                                record.platform,
+                                record.server_pubkey_hex.clone(),
+                            ),
+                            PushStamp::V1(record.owner_ts, digest),
+                            stored,
+                        ))
+                    })
+                    .collect();
+                let tombstones = self
+                    .app
+                    .group_push_token_tombstones(&self.state.label, &group_id_hex)?
+                    .into_iter()
+                    .filter_map(|tombstone| {
+                        let removal = tombstone.removal.as_ref()?;
+                        Some((
+                            PushRecordKey::V1(
+                                removal.member_id_hex.clone(),
+                                removal.leaf_index,
+                                removal.platform,
+                                removal.server_pubkey_hex.clone(),
+                            ),
+                            PushStamp::V1(removal.owner_ts, tombstone.record_digest.clone()),
+                            tombstone,
+                        ))
+                    })
+                    .collect();
+                Ok(PushRelayable::V1 {
+                    records,
+                    tombstones,
+                })
+            }
+            PushGossipVersion::V2 => {
+                let canonical = super::canonical_push_binding_set(ctx);
+                let records = self
+                    .app
+                    .active_group_push_tokens_v2(&self.state.label, &group_id_hex)?
+                    .into_iter()
+                    .filter(|stored| super::push_v2_token_matches_canonical(stored, &canonical))
+                    .map(|stored| {
+                        let record = &stored.record;
+                        (
+                            PushRecordKey::V2(
+                                record.member_id_hex.clone(),
+                                record.leaf_index,
+                                record.leaf_instance_id_hex.clone(),
+                                stored.leaf_sig_key_hash_hex.clone(),
+                                record.platform,
+                                record.server_pubkey_hex.clone(),
+                            ),
+                            PushStamp::V2(record.owner_ts, stored.record_digest.clone()),
+                            stored,
+                        )
+                    })
+                    .collect();
+                let tombstones = self
+                    .app
+                    .active_group_push_token_tombstones_v2(&self.state.label, &group_id_hex)?
+                    .into_iter()
+                    .filter(|tombstone| {
+                        super::push_v2_tombstone_matches_canonical(tombstone, &canonical)
+                    })
+                    .map(|tombstone| {
+                        let removal = &tombstone.removal;
+                        (
+                            PushRecordKey::V2(
+                                removal.member_id_hex.clone(),
+                                removal.leaf_index,
+                                removal.leaf_instance_id_hex.clone(),
+                                tombstone.leaf_sig_key_hash_hex.clone(),
+                                removal.platform,
+                                removal.server_pubkey_hex.clone(),
+                            ),
+                            PushStamp::V2(removal.owner_ts, tombstone.record_digest.clone()),
+                            tombstone,
+                        )
+                    })
+                    .collect();
+                Ok(PushRelayable::V2 {
+                    records,
+                    tombstones,
+                })
+            }
+        }
     }
 }
 

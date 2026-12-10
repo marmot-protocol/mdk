@@ -245,6 +245,11 @@ pub struct MarmotAppConfig {
     /// Defaults to [`cgka_traits::peeler::WelcomeReceivePolicy::Transitional`]
     /// (accept both `kind 442` and `kind 444`).
     pub welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy,
+    /// Post-quantum / v2 push policy: fail closed against `marmot-push-v1`
+    /// fallback and reject inbound `marmot-push-v1` gossip in all groups.
+    /// Groups requiring `0x8011` or using a PQ ciphersuite already enforce
+    /// this policy unconditionally.
+    pub require_push_v2_only: bool,
 }
 
 /// Compiled or app-level default collector URLs for product analytics and
@@ -297,6 +302,7 @@ impl Default for MarmotAppConfig {
             directory_search_fallback_seeds: Vec::new(),
             supported_ciphersuites: Vec::new(),
             welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy::Transitional,
+            require_push_v2_only: false,
         }
     }
 }
@@ -540,6 +546,13 @@ impl MarmotAppConfig {
     /// test-policy builds. Normal builds ignore this field.
     pub fn with_dev_fail_published_app_message_acknowledgement(mut self) -> Self {
         self.dev_fail_published_app_message_acknowledgement = true;
+        self
+    }
+
+    /// Reject `marmot-push-v1` fallback and inbound `marmot-push-v1` gossip
+    /// across every group opened under this configuration.
+    pub fn with_require_push_v2_only(mut self, enabled: bool) -> Self {
+        self.require_push_v2_only = enabled;
         self
     }
 }

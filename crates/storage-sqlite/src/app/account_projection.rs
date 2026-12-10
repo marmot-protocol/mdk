@@ -4,7 +4,8 @@ use crate::base::connection::{
 use crate::{
     SQLITE_BIND_PARAMETER_CHUNK, SqliteAppStorage, SqliteResultExt,
     base::connection::retry_on_busy, bool_i64, i64_to_u64, i64_to_usize, in_placeholders,
-    u64_to_i64, unix_now_ms, unix_now_seconds, unix_now_seconds_i64, usize_to_i64,
+    optional_u64_to_i64, u64_to_i64, unix_now_ms, unix_now_seconds, unix_now_seconds_i64,
+    usize_to_i64,
 };
 use cgka_traits::storage::{StorageError, StorageResult};
 use cgka_traits::types::MessageId;
@@ -551,6 +552,72 @@ pub struct AccountGroupPushGossipState {
     /// this one: a Commit it published from this epoch adds leaves. `None`
     /// when nothing is owed.
     pub snapshot_owed_after_epoch: Option<u64>,
+}
+
+/// Authenticated `0x647a` (`MLKEM768-X25519`) server KEM public key config bound
+/// to `server_pubkey_hex`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountPushServerKemConfig {
+    pub server_pubkey_hex: String,
+    pub server_kem_pk: Vec<u8>,
+    pub server_key_id_hex: String,
+    pub updated_at_ms: i64,
+}
+
+/// Stored `marmot-push-v2` token record keyed by the canonical 6-tuple per group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountGroupPushTokenV2 {
+    pub group_id_hex: String,
+    pub member_id_hex: String,
+    pub leaf_index: u32,
+    pub leaf_instance_id_hex: String,
+    pub leaf_sig_key_hash_hex: String,
+    pub platform: u8,
+    pub server_pubkey_hex: String,
+    pub token_fingerprint: String,
+    pub relay_hint: Option<String>,
+    pub encrypted_token: Vec<u8>,
+    pub owner_ts: u64,
+    pub owner_sig: Vec<u8>,
+    pub record_digest: String,
+    pub updated_at_ms: i64,
+    pub inactive_since_epoch: Option<u64>,
+}
+
+/// Stored `marmot-push-v2` removal tombstone keyed by the canonical 6-tuple per group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountGroupPushTokenTombstoneV2 {
+    pub group_id_hex: String,
+    pub member_id_hex: String,
+    pub leaf_index: u32,
+    pub leaf_instance_id_hex: String,
+    pub leaf_sig_key_hash_hex: String,
+    pub platform: u8,
+    pub server_pubkey_hex: String,
+    pub token_fingerprint: String,
+    pub owner_ts: u64,
+    pub owner_sig: Vec<u8>,
+    pub record_digest: String,
+    pub created_at_ms: i64,
+    pub inactive_since_epoch: Option<u64>,
+}
+
+/// Canonical `(member_id, leaf_index, leaf_instance_id, leaf_sig_key_hash)`
+/// binding present in a group's live ratchet tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountPushLeafBindingV2 {
+    pub member_id_hex: String,
+    pub leaf_index: u32,
+    pub leaf_instance_id_hex: String,
+    pub leaf_sig_key_hash_hex: String,
+}
+
+/// Summary of rollback-horizon v2 record and tombstone reconciliation for one group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PushV2ReconcileOutcome {
+    pub deactivated: usize,
+    pub reactivated: usize,
+    pub purged: usize,
 }
 
 struct RawStoredAccountGroup {
@@ -1803,6 +1870,9 @@ impl SqliteAppStorage {
                 "pending_push_registration_removals",
                 "group_push_gossip_state",
                 "group_push_tokens",
+                "group_push_token_tombstones",
+                "group_push_tokens_v2",
+                "group_push_token_tombstones_v2",
             ] {
                 conn.execute_cached(
                     &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
@@ -2606,6 +2676,121 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Atomically persist an optional authenticated server KEM key alongside
+    /// `registration`, queueing fresh group shares when either changes.
+    pub fn upsert_push_registration_with_kem(
+        &self,
+        registration: AccountPushRegistration,
+        token_bytes: Vec<u8>,
+        server_kem_config: Option<&AccountPushServerKemConfig>,
+    ) -> StorageResult<AccountStoredPushRegistration> {
+        self.connection.with_transaction(|| {
+            let account_label = registration.account_label.clone();
+            let stored = self.upsert_push_registration(registration, token_bytes)?;
+            if let Some(config) = server_kem_config {
+                let _ = self.upsert_push_server_kem_config(config)?;
+                return self.push_registration(&account_label)?.ok_or_else(|| {
+                    StorageError::Backend("push registration was not stored".to_owned())
+                });
+            }
+            Ok(stored)
+        })
+    }
+
+    pub fn push_server_kem_config(
+        &self,
+        server_pubkey_hex: &str,
+    ) -> StorageResult<Option<AccountPushServerKemConfig>> {
+        let server_pubkey_hex = server_pubkey_hex.trim().to_ascii_lowercase();
+        self.lock()?
+            .query_row_cached(
+                "SELECT server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms
+                 FROM push_server_kem_configs
+                 WHERE server_pubkey_hex = ?1",
+                params![server_pubkey_hex],
+                push_server_kem_config_from_row,
+            )
+            .optional()
+            .storage()
+    }
+
+    /// Persist or rotate an authenticated server KEM public key. Returns `(stored,
+    /// changed)`. When `changed` and the active local push registration targets the
+    /// same `server_pubkey_hex`, atomically queues fresh group shares so every
+    /// joined group re-encrypts under the new `server_key_id`.
+    pub fn upsert_push_server_kem_config(
+        &self,
+        config: &AccountPushServerKemConfig,
+    ) -> StorageResult<(AccountPushServerKemConfig, bool)> {
+        let server_pubkey_hex = config.server_pubkey_hex.trim().to_ascii_lowercase();
+        let server_key_id_hex = config.server_key_id_hex.trim().to_ascii_lowercase();
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let existing = conn
+                .query_row_cached(
+                    "SELECT server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms
+                     FROM push_server_kem_configs
+                     WHERE server_pubkey_hex = ?1",
+                    params![&server_pubkey_hex],
+                    push_server_kem_config_from_row,
+                )
+                .optional()
+                .storage()?;
+            if let Some(existing) = existing
+                && existing.server_kem_pk == config.server_kem_pk
+                && existing.server_key_id_hex == server_key_id_hex
+            {
+                return Ok((existing, false));
+            }
+            conn.execute_cached(
+                "INSERT INTO push_server_kem_configs (
+                    server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms
+                 )
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(server_pubkey_hex) DO UPDATE SET
+                    server_kem_pk = excluded.server_kem_pk,
+                    server_key_id_hex = excluded.server_key_id_hex,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    &server_pubkey_hex,
+                    &config.server_kem_pk,
+                    &server_key_id_hex,
+                    config.updated_at_ms,
+                ],
+            )
+            .storage()?;
+            let stored = conn
+                .query_row_cached(
+                    "SELECT server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms
+                     FROM push_server_kem_configs
+                     WHERE server_pubkey_hex = ?1",
+                    params![&server_pubkey_hex],
+                    push_server_kem_config_from_row,
+                )
+                .storage()?;
+            let reg_stamp = conn
+                .query_row_cached(
+                    "SELECT token_fingerprint, updated_at_ms
+                     FROM push_registration
+                     WHERE lower(server_pubkey_hex) = ?1
+                     LIMIT 1",
+                    params![&server_pubkey_hex],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .storage()?;
+            if let Some((token_fingerprint, updated_at_ms)) = reg_stamp {
+                queue_push_registration_shares_with_conn(
+                    &conn,
+                    &token_fingerprint,
+                    updated_at_ms,
+                    unix_now_ms(),
+                )?;
+            }
+            Ok((stored, true))
+        })
+    }
+
     /// Reconcile durable gossip intent to the currently joined group set and
     /// queue every joined group for the supplied registration version.
     pub fn queue_push_registration_shares(
@@ -2616,45 +2801,12 @@ impl SqliteAppStorage {
     ) -> StorageResult<usize> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            conn.execute_cached(
-                "DELETE FROM pending_push_registration_shares
-                 WHERE group_id_hex NOT IN (
-                    SELECT group_id_hex FROM account_groups WHERE self_membership = 'member' AND reinitialized = 0
-                 )",
-                [],
+            queue_push_registration_shares_with_conn(
+                &conn,
+                token_fingerprint,
+                registration_updated_at_ms,
+                queued_at_ms,
             )
-            .storage()?;
-            conn.execute_cached(
-                "INSERT INTO pending_push_registration_shares (
-                    group_id_hex, token_fingerprint, registration_updated_at_ms,
-                    queued_at_ms, last_attempted_at_ms
-                 )
-                 SELECT group_id_hex, ?1, ?2, ?3, NULL
-                 FROM account_groups
-                 WHERE self_membership = 'member' AND reinitialized = 0
-                 ON CONFLICT(group_id_hex) DO UPDATE SET
-                    token_fingerprint = excluded.token_fingerprint,
-                    registration_updated_at_ms = excluded.registration_updated_at_ms,
-                    queued_at_ms = excluded.queued_at_ms,
-                    last_attempted_at_ms = NULL",
-                params![token_fingerprint, registration_updated_at_ms, queued_at_ms],
-            )
-            .storage()?;
-            let count = conn
-                .query_row_cached(
-                    "SELECT COUNT(*) FROM pending_push_registration_shares
-                     WHERE token_fingerprint = ?1
-                       AND registration_updated_at_ms = ?2",
-                    params![token_fingerprint, registration_updated_at_ms],
-                    |row| row.get::<_, i64>(0),
-                )
-                .storage()?;
-            let count = i64_to_usize(count)?;
-            if count > 0 {
-                conn.execute_cached("UPDATE push_registration SET last_shared_at_ms = NULL", [])
-                    .storage()?;
-            }
-            Ok(count)
         })
     }
 
@@ -3624,6 +3776,18 @@ impl SqliteAppStorage {
                     .map(String::as_str)
                     .collect::<std::collections::HashSet<_>>();
                 let scope = [Value::Text(group_id_hex.as_ref().to_owned())];
+                if active_members.is_empty() {
+                    conn.execute_cached(
+                        "DELETE FROM group_push_token_tombstones_v2 WHERE group_id_hex = ?1",
+                        params![group_id_hex.as_ref()],
+                    )
+                    .storage()?;
+                    conn.execute_cached(
+                        "DELETE FROM group_push_tokens_v2 WHERE group_id_hex = ?1",
+                        params![group_id_hex.as_ref()],
+                    )
+                    .storage()?;
+                }
                 // Clear tombstones for departed members too: once a member is gone, no
                 // relayed record for them can verify against current membership, so their
                 // tombstones are no longer load-bearing.
@@ -3650,6 +3814,367 @@ impl SqliteAppStorage {
                     &active_members,
                 )
             })
+    }
+
+    /// Apply a verified inbound `marmot-push-v2` token record under strict
+    /// `(owner_ts, record_digest)` ordering across both live and tombstone
+    /// tables (including inactive rollback-horizon entries). Clears any matching
+    /// tombstone and marks the live entry active (`inactive_since_epoch = NULL`).
+    pub fn apply_group_push_token_v2(
+        &self,
+        token: &AccountGroupPushTokenV2,
+    ) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(&token.group_id_hex);
+        let owner_ts_i64 = u64_to_i64(token.owner_ts)?;
+        let inactive_since_epoch_i64 = optional_u64_to_i64(token.inactive_since_epoch)?;
+        retry_on_busy(|| {
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .storage()?;
+            let key = PushTokenV2Key {
+                group_id_hex: group_id_hex.as_ref(),
+                member_id_hex: &token.member_id_hex,
+                leaf_index: token.leaf_index,
+                leaf_instance_id_hex: &token.leaf_instance_id_hex,
+                leaf_sig_key_hash_hex: &token.leaf_sig_key_hash_hex,
+                platform: token.platform,
+                server_pubkey_hex: &token.server_pubkey_hex,
+            };
+            let incoming = (owner_ts_i64, token.record_digest.as_str());
+            let tombstone = read_push_v2_stamp(&tx, true, key)?;
+            let live = read_push_v2_stamp(&tx, false, key)?;
+            let strictly_newer = |stored: &Option<(i64, String)>| {
+                push_stamp_strictly_newer(incoming, stored.as_ref().map(|(t, d)| (*t, d.as_str())))
+            };
+            if !strictly_newer(&tombstone) || !strictly_newer(&live) {
+                return Ok(false);
+            }
+            tx.execute_cached(
+                "INSERT INTO group_push_tokens_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+                    leaf_sig_key_hash_hex, platform, server_pubkey_hex, token_fingerprint,
+                    relay_hint, encrypted_token, owner_ts, owner_sig, record_digest,
+                    updated_at_ms, inactive_since_epoch
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+                    leaf_sig_key_hash_hex, platform, server_pubkey_hex
+                 ) DO UPDATE SET
+                    token_fingerprint = excluded.token_fingerprint,
+                    relay_hint = excluded.relay_hint,
+                    encrypted_token = excluded.encrypted_token,
+                    owner_ts = excluded.owner_ts,
+                    owner_sig = excluded.owner_sig,
+                    record_digest = excluded.record_digest,
+                    updated_at_ms = excluded.updated_at_ms,
+                    inactive_since_epoch = excluded.inactive_since_epoch",
+                params![
+                    group_id_hex.as_ref(),
+                    &token.member_id_hex,
+                    u32_to_i64(token.leaf_index),
+                    &token.leaf_instance_id_hex,
+                    &token.leaf_sig_key_hash_hex,
+                    i64::from(token.platform),
+                    &token.server_pubkey_hex,
+                    &token.token_fingerprint,
+                    &token.relay_hint,
+                    &token.encrypted_token,
+                    owner_ts_i64,
+                    &token.owner_sig,
+                    &token.record_digest,
+                    token.updated_at_ms,
+                    inactive_since_epoch_i64,
+                ],
+            )
+            .storage()?;
+            delete_push_v2_row(&tx, true, key)?;
+            tx.commit().storage()?;
+            Ok(true)
+        })
+    }
+
+    /// Apply a verified `marmot-push-v2` removal under strict `(owner_ts,
+    /// record_digest)` ordering across both live and tombstone tables.
+    pub fn apply_group_push_token_v2_tombstone(
+        &self,
+        tombstone: &AccountGroupPushTokenTombstoneV2,
+    ) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(&tombstone.group_id_hex);
+        let owner_ts_i64 = u64_to_i64(tombstone.owner_ts)?;
+        let inactive_since_epoch_i64 = optional_u64_to_i64(tombstone.inactive_since_epoch)?;
+        retry_on_busy(|| {
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .storage()?;
+            let key = PushTokenV2Key {
+                group_id_hex: group_id_hex.as_ref(),
+                member_id_hex: &tombstone.member_id_hex,
+                leaf_index: tombstone.leaf_index,
+                leaf_instance_id_hex: &tombstone.leaf_instance_id_hex,
+                leaf_sig_key_hash_hex: &tombstone.leaf_sig_key_hash_hex,
+                platform: tombstone.platform,
+                server_pubkey_hex: &tombstone.server_pubkey_hex,
+            };
+            let incoming = (owner_ts_i64, tombstone.record_digest.as_str());
+            let existing = read_push_v2_stamp(&tx, true, key)?;
+            let live = read_push_v2_stamp(&tx, false, key)?;
+            let strictly_newer = |stored: &Option<(i64, String)>| {
+                push_stamp_strictly_newer(incoming, stored.as_ref().map(|(t, d)| (*t, d.as_str())))
+            };
+            if !strictly_newer(&existing) || !strictly_newer(&live) {
+                return Ok(false);
+            }
+            delete_push_v2_row(&tx, false, key)?;
+            tx.execute_cached(
+                "INSERT INTO group_push_token_tombstones_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+                    leaf_sig_key_hash_hex, platform, server_pubkey_hex, token_fingerprint,
+                    owner_ts, owner_sig, record_digest, created_at_ms, inactive_since_epoch
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+                    leaf_sig_key_hash_hex, platform, server_pubkey_hex
+                 ) DO UPDATE SET
+                    token_fingerprint = excluded.token_fingerprint,
+                    owner_ts = excluded.owner_ts,
+                    owner_sig = excluded.owner_sig,
+                    record_digest = excluded.record_digest,
+                    created_at_ms = excluded.created_at_ms,
+                    inactive_since_epoch = excluded.inactive_since_epoch",
+                params![
+                    group_id_hex.as_ref(),
+                    &tombstone.member_id_hex,
+                    u32_to_i64(tombstone.leaf_index),
+                    &tombstone.leaf_instance_id_hex,
+                    &tombstone.leaf_sig_key_hash_hex,
+                    i64::from(tombstone.platform),
+                    &tombstone.server_pubkey_hex,
+                    &tombstone.token_fingerprint,
+                    owner_ts_i64,
+                    &tombstone.owner_sig,
+                    &tombstone.record_digest,
+                    tombstone.created_at_ms,
+                    inactive_since_epoch_i64,
+                ],
+            )
+            .storage()?;
+            tx.commit().storage()?;
+            Ok(true)
+        })
+    }
+
+    /// Every active (`inactive_since_epoch IS NULL`) v2 record in `group_id_hex`,
+    /// ordered deterministically by its 6-tuple key.
+    pub fn active_group_push_tokens_v2(
+        &self,
+        group_id_hex: &str,
+    ) -> StorageResult<Vec<AccountGroupPushTokenV2>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+                        leaf_sig_key_hash_hex, platform, server_pubkey_hex, token_fingerprint,
+                        relay_hint, encrypted_token, owner_ts, owner_sig, record_digest,
+                        updated_at_ms, inactive_since_epoch
+                 FROM group_push_tokens_v2
+                 WHERE group_id_hex = ?1 AND inactive_since_epoch IS NULL
+                 ORDER BY member_id_hex, leaf_index, leaf_instance_id_hex,
+                          leaf_sig_key_hash_hex, platform, server_pubkey_hex",
+            )
+            .storage()?;
+        statement
+            .query_map(params![group_id_hex.as_ref()], group_push_token_v2_from_row)
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()
+    }
+
+    /// Every active (`inactive_since_epoch IS NULL`) v2 tombstone in `group_id_hex`,
+    /// ordered deterministically by its 6-tuple key.
+    pub fn active_group_push_token_tombstones_v2(
+        &self,
+        group_id_hex: &str,
+    ) -> StorageResult<Vec<AccountGroupPushTokenTombstoneV2>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+                        leaf_sig_key_hash_hex, platform, server_pubkey_hex, token_fingerprint,
+                        owner_ts, owner_sig, record_digest, created_at_ms, inactive_since_epoch
+                 FROM group_push_token_tombstones_v2
+                 WHERE group_id_hex = ?1 AND inactive_since_epoch IS NULL
+                 ORDER BY member_id_hex, leaf_index, leaf_instance_id_hex,
+                          leaf_sig_key_hash_hex, platform, server_pubkey_hex",
+            )
+            .storage()?;
+        statement
+            .query_map(
+                params![group_id_hex.as_ref()],
+                group_push_token_tombstone_v2_from_row,
+            )
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()
+    }
+
+    /// Highest stored `owner_ts` (across both active and inactive live/tombstone
+    /// rows) for one exact v2 6-tuple key, used to keep local signing strictly
+    /// monotonic within sub-millisecond updates.
+    pub fn max_own_push_v2_owner_ts(
+        &self,
+        group_id_hex: &str,
+        binding: &AccountPushLeafBindingV2,
+        platform: u8,
+        server_pubkey_hex: &str,
+    ) -> StorageResult<Option<u64>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let max_ts: Option<i64> = self
+            .lock()?
+            .query_row_cached(
+                "SELECT MAX(ts) FROM (
+                    SELECT MAX(owner_ts) AS ts FROM group_push_tokens_v2
+                    WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
+                      AND leaf_instance_id_hex = ?4 AND leaf_sig_key_hash_hex = ?5
+                      AND platform = ?6 AND server_pubkey_hex = ?7
+                    UNION ALL
+                    SELECT MAX(owner_ts) AS ts FROM group_push_token_tombstones_v2
+                    WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
+                      AND leaf_instance_id_hex = ?4 AND leaf_sig_key_hash_hex = ?5
+                      AND platform = ?6 AND server_pubkey_hex = ?7
+                )",
+                params![
+                    group_id_hex.as_ref(),
+                    &binding.member_id_hex,
+                    u32_to_i64(binding.leaf_index),
+                    &binding.leaf_instance_id_hex,
+                    &binding.leaf_sig_key_hash_hex,
+                    i64::from(platform),
+                    server_pubkey_hex,
+                ],
+                |row| row.get(0),
+            )
+            .storage()?;
+        max_ts.map(i64_to_u64).transpose()
+    }
+
+    /// Reconcile stored `marmot-push-v2` records and tombstones against the
+    /// current canonical ratchet tree with rollback-horizon retention (`marmot#460`).
+    pub fn reconcile_group_push_v2_leaves(
+        &self,
+        group_id_hex: &str,
+        active_bindings: &[AccountPushLeafBindingV2],
+        current_epoch: u64,
+        max_rewind_commits: u64,
+    ) -> StorageResult<PushV2ReconcileOutcome> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        // Most commits land in groups with no v2 state; skip the write lock.
+        let has_v2_rows: bool = self
+            .lock()?
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM group_push_tokens_v2 WHERE group_id_hex = ?1)
+                     OR EXISTS(SELECT 1 FROM group_push_token_tombstones_v2 WHERE group_id_hex = ?1)",
+                params![group_id_hex.as_ref()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !has_v2_rows {
+            return Ok(PushV2ReconcileOutcome::default());
+        }
+        let current_epoch_i64 = u64_to_i64(current_epoch)?;
+        let purge_before_i64 = current_epoch
+            .checked_sub(max_rewind_commits)
+            .map(u64_to_i64)
+            .transpose()?;
+        let binding_keys: Vec<String> = active_bindings
+            .iter()
+            .map(|binding| {
+                format!(
+                    "{}:{}:{}:{}",
+                    binding.member_id_hex,
+                    binding.leaf_index,
+                    binding.leaf_instance_id_hex,
+                    binding.leaf_sig_key_hash_hex
+                )
+            })
+            .collect();
+        let bindings_json = serde_json::to_string(&binding_keys)
+            .map_err(|error| StorageError::Serialization(error.to_string()))?;
+
+        retry_on_busy(|| {
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .storage()?;
+            let mut outcome = PushV2ReconcileOutcome::default();
+            for table in ["group_push_tokens_v2", "group_push_token_tombstones_v2"] {
+                let reactivated = tx
+                    .execute_cached(
+                        &format!(
+                            "UPDATE {table}
+                             SET inactive_since_epoch = NULL
+                             WHERE group_id_hex = ?1
+                               AND inactive_since_epoch IS NOT NULL
+                               AND (member_id_hex || ':' || leaf_index || ':' ||
+                                    leaf_instance_id_hex || ':' || leaf_sig_key_hash_hex) IN (
+                                    SELECT value FROM json_each(?2)
+                               )"
+                        ),
+                        params![group_id_hex.as_ref(), &bindings_json],
+                    )
+                    .storage()?;
+                tx.execute_cached(
+                    &format!(
+                        "UPDATE {table}
+                         SET inactive_since_epoch = ?2
+                         WHERE group_id_hex = ?1
+                           AND inactive_since_epoch IS NOT NULL
+                           AND inactive_since_epoch > ?2"
+                    ),
+                    params![group_id_hex.as_ref(), current_epoch_i64],
+                )
+                .storage()?;
+                let deactivated = tx
+                    .execute_cached(
+                        &format!(
+                            "UPDATE {table}
+                             SET inactive_since_epoch = ?2
+                             WHERE group_id_hex = ?1
+                               AND inactive_since_epoch IS NULL
+                               AND (member_id_hex || ':' || leaf_index || ':' ||
+                                    leaf_instance_id_hex || ':' || leaf_sig_key_hash_hex) NOT IN (
+                                    SELECT value FROM json_each(?3)
+                               )"
+                        ),
+                        params![group_id_hex.as_ref(), current_epoch_i64, &bindings_json],
+                    )
+                    .storage()?;
+                let purged = if let Some(threshold) = purge_before_i64 {
+                    tx.execute_cached(
+                        &format!(
+                            "DELETE FROM {table}
+                             WHERE group_id_hex = ?1
+                               AND inactive_since_epoch IS NOT NULL
+                               AND inactive_since_epoch < ?2"
+                        ),
+                        params![group_id_hex.as_ref(), threshold],
+                    )
+                    .storage()?
+                } else {
+                    0
+                };
+                outcome.reactivated = outcome.reactivated.saturating_add(reactivated);
+                outcome.deactivated = outcome.deactivated.saturating_add(deactivated);
+                outcome.purged = outcome.purged.saturating_add(purged);
+            }
+            tx.commit().storage()?;
+            Ok(outcome)
+        })
     }
 
     fn ensure_notification_settings(
@@ -3701,6 +4226,53 @@ fn read_notice_settings(
         },
     )
     .storage()
+}
+
+fn queue_push_registration_shares_with_conn(
+    conn: &Connection,
+    token_fingerprint: &str,
+    registration_updated_at_ms: i64,
+    queued_at_ms: i64,
+) -> StorageResult<usize> {
+    conn.execute_cached(
+        "DELETE FROM pending_push_registration_shares
+         WHERE group_id_hex NOT IN (
+            SELECT group_id_hex FROM account_groups WHERE self_membership = 'member' AND reinitialized = 0
+         )",
+        [],
+    )
+    .storage()?;
+    conn.execute_cached(
+        "INSERT INTO pending_push_registration_shares (
+            group_id_hex, token_fingerprint, registration_updated_at_ms,
+            queued_at_ms, last_attempted_at_ms
+         )
+         SELECT group_id_hex, ?1, ?2, ?3, NULL
+         FROM account_groups
+         WHERE self_membership = 'member' AND reinitialized = 0
+         ON CONFLICT(group_id_hex) DO UPDATE SET
+            token_fingerprint = excluded.token_fingerprint,
+            registration_updated_at_ms = excluded.registration_updated_at_ms,
+            queued_at_ms = excluded.queued_at_ms,
+            last_attempted_at_ms = NULL",
+        params![token_fingerprint, registration_updated_at_ms, queued_at_ms],
+    )
+    .storage()?;
+    let count = conn
+        .query_row_cached(
+            "SELECT COUNT(*) FROM pending_push_registration_shares
+             WHERE token_fingerprint = ?1
+               AND registration_updated_at_ms = ?2",
+            params![token_fingerprint, registration_updated_at_ms],
+            |row| row.get::<_, i64>(0),
+        )
+        .storage()?;
+    let count = i64_to_usize(count)?;
+    if count > 0 {
+        conn.execute_cached("UPDATE push_registration SET last_shared_at_ms = NULL", [])
+            .storage()?;
+    }
+    Ok(count)
 }
 
 fn queue_push_registration_removals_with_conn(
@@ -4444,6 +5016,145 @@ fn delete_push_tombstone(
     )
     .storage()?;
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PushTokenV2Key<'a> {
+    group_id_hex: &'a str,
+    member_id_hex: &'a str,
+    leaf_index: u32,
+    leaf_instance_id_hex: &'a str,
+    leaf_sig_key_hash_hex: &'a str,
+    platform: u8,
+    server_pubkey_hex: &'a str,
+}
+
+fn push_v2_table(is_tombstone: bool) -> &'static str {
+    if is_tombstone {
+        "group_push_token_tombstones_v2"
+    } else {
+        "group_push_tokens_v2"
+    }
+}
+
+fn read_push_v2_stamp(
+    tx: &rusqlite::Transaction<'_>,
+    is_tombstone: bool,
+    key: PushTokenV2Key<'_>,
+) -> StorageResult<Option<(i64, String)>> {
+    let table = push_v2_table(is_tombstone);
+    tx.query_row_cached(
+        &format!(
+            "SELECT owner_ts, record_digest FROM {table}
+             WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
+               AND leaf_instance_id_hex = ?4 AND leaf_sig_key_hash_hex = ?5
+               AND platform = ?6 AND server_pubkey_hex = ?7"
+        ),
+        params![
+            key.group_id_hex,
+            key.member_id_hex,
+            u32_to_i64(key.leaf_index),
+            key.leaf_instance_id_hex,
+            key.leaf_sig_key_hash_hex,
+            i64::from(key.platform),
+            key.server_pubkey_hex,
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .storage()
+}
+
+fn delete_push_v2_row(
+    tx: &rusqlite::Transaction<'_>,
+    is_tombstone: bool,
+    key: PushTokenV2Key<'_>,
+) -> StorageResult<()> {
+    let table = push_v2_table(is_tombstone);
+    tx.execute_cached(
+        &format!(
+            "DELETE FROM {table}
+             WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
+               AND leaf_instance_id_hex = ?4 AND leaf_sig_key_hash_hex = ?5
+               AND platform = ?6 AND server_pubkey_hex = ?7"
+        ),
+        params![
+            key.group_id_hex,
+            key.member_id_hex,
+            u32_to_i64(key.leaf_index),
+            key.leaf_instance_id_hex,
+            key.leaf_sig_key_hash_hex,
+            i64::from(key.platform),
+            key.server_pubkey_hex,
+        ],
+    )
+    .storage()?;
+    Ok(())
+}
+
+fn push_server_kem_config_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AccountPushServerKemConfig> {
+    Ok(AccountPushServerKemConfig {
+        server_pubkey_hex: row.get(0)?,
+        server_kem_pk: row.get(1)?,
+        server_key_id_hex: row.get(2)?,
+        updated_at_ms: row.get(3)?,
+    })
+}
+
+fn group_push_token_v2_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AccountGroupPushTokenV2> {
+    let inactive: Option<i64> = row.get(14)?;
+    Ok(AccountGroupPushTokenV2 {
+        group_id_hex: row.get(0)?,
+        member_id_hex: row.get(1)?,
+        leaf_index: i64_to_u32(row.get(2)?, 2)?,
+        leaf_instance_id_hex: row.get(3)?,
+        leaf_sig_key_hash_hex: row.get(4)?,
+        platform: i64_to_u8(row.get(5)?, 5)?,
+        server_pubkey_hex: row.get(6)?,
+        token_fingerprint: row.get(7)?,
+        relay_hint: row.get(8)?,
+        encrypted_token: row.get(9)?,
+        owner_ts: i64_to_u64_col(row.get(10)?, 10)?,
+        owner_sig: row.get(11)?,
+        record_digest: row.get(12)?,
+        updated_at_ms: row.get(13)?,
+        inactive_since_epoch: optional_i64_to_u64_col(inactive, 14)?,
+    })
+}
+
+fn group_push_token_tombstone_v2_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AccountGroupPushTokenTombstoneV2> {
+    let inactive: Option<i64> = row.get(12)?;
+    Ok(AccountGroupPushTokenTombstoneV2 {
+        group_id_hex: row.get(0)?,
+        member_id_hex: row.get(1)?,
+        leaf_index: i64_to_u32(row.get(2)?, 2)?,
+        leaf_instance_id_hex: row.get(3)?,
+        leaf_sig_key_hash_hex: row.get(4)?,
+        platform: i64_to_u8(row.get(5)?, 5)?,
+        server_pubkey_hex: row.get(6)?,
+        token_fingerprint: row.get(7)?,
+        owner_ts: i64_to_u64_col(row.get(8)?, 8)?,
+        owner_sig: row.get(9)?,
+        record_digest: row.get(10)?,
+        created_at_ms: row.get(11)?,
+        inactive_since_epoch: optional_i64_to_u64_col(inactive, 12)?,
+    })
+}
+
+fn i64_to_u64_col(value: i64, column: usize) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Integer, Box::new(err))
+    })
+}
+
+fn optional_i64_to_u64_col(value: Option<i64>, column: usize) -> rusqlite::Result<Option<u64>> {
+    value.map(|val| i64_to_u64_col(val, column)).transpose()
 }
 
 fn u32_to_i64(value: u32) -> i64 {

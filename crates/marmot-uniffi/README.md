@@ -42,7 +42,8 @@ Read the documentation at the tag matching your binaries; `master` can describe 
   [moderation reports to the operator](#moderation-reports-to-the-operator),
   [stickers](#stickers), [emoji sets](#emoji-sets),
   [history may be incomplete notices](#history-may-be-incomplete-notices),
-  [ReInit lifecycle and sibling auto-accept](#reinit-lifecycle-and-sibling-auto-accept)
+  [ReInit lifecycle and sibling auto-accept](#reinit-lifecycle-and-sibling-auto-accept),
+  [Push v2 server KEM configuration](#push-v2-server-kem-configuration)
 - Media: [file-backed media upload](#file-backed-media-upload),
   [account attachment history](#account-attachment-history),
   [bounded attachment history](#bounded-attachment-history), [local attachment access](#local-attachment-access)
@@ -2591,3 +2592,7 @@ When a non-device group settles into MLS `ReInit`, terminal projection and push 
 - `AppGroupRecordFfi::reinitialized` and `GroupLifecycleStateFfi::Reinitialized` mark a superseded group terminally unavailable: hosts hide the message composer and disable ordinary and admin group actions permanently (matching `disbanded`).
 - Push registration queues, per-group push gossip state, and cached tokens for a reinitialized predecessor are retired atomically on transition and excluded from subsequent push registration sharing; joining a verified `ReInit` successor schedules a fresh `SignedRecord` share for the new group's rotated `nostr_group_id`.
 - When an already accepted non-device group is followed by a cryptographically verified `ReInit` Welcome (`0x8010` matching the stored `cgka_group_reinit_lineage` transition) that has not been declined or locally deleted, the successor clears `pending_confirmation` automatically while preserving explicit `archived` standing; pending, declined, or locally deleted predecessors and ordinary non-`ReInit` invites remain `pending_confirmation = true`.
+
+## Push v2 server KEM configuration
+
+To publish `marmot-push-v2` token records (`0x647a` `MLKEM768-X25519` encrypted tokens signed under `LeafNode.signature_key`), hosts supply an application-authenticated `1,216`-byte `server_kem_pk` bound to `server_pubkey_hex` via `set_push_server_kem_public_key` or inline via `upsert_push_registration_v2`. MDK derives and persists `server_key_id_hex`, fails closed on unauthenticated/malformed key lengths, re-queues group shares automatically on key rotation, and falls back to `marmot-push-v1` only in coexistence groups that do not require `0x8011` or post-quantum ciphersuites. Never supply peer- or relay-supplied KEM keys that have not been authenticated to `server_pubkey_hex`.
