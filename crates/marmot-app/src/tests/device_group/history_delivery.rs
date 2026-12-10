@@ -712,6 +712,80 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
     );
 }
 
+/// The ids of the messages the chat `chat_hex` shows, oldest first: one
+/// conversation across every group a `ReInit` replaced on the way to it.
+pub(in crate::tests) fn conversation(app: &MarmotApp, chat_hex: &str) -> Vec<String> {
+    app.timeline_messages_with_query(
+        "alice",
+        TimelineMessageQuery {
+            group_id_hex: Some(chat_hex.to_owned()),
+            ..TimelineMessageQuery::default()
+        },
+    )
+    .unwrap()
+    .messages
+    .into_iter()
+    .map(|message| message.message_id_hex)
+    .collect()
+}
+
+/// After an MLS `ReInit`, the device that adds a sibling to the new group
+/// sends it the replaced group's history too, and the sibling, which never
+/// held that group, shows both groups' history as one conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_added_after_a_reinit_gets_the_replaced_groups_history_in_the_same_chat() {
+    use crate::tests::reinit_continuity::{record_and_stitch_reinit, record_reinit_origin};
+    let (mut devices, _group, old, before) = history_devices().await;
+    let new = devices
+        .phone
+        .create_group("team, upgraded", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let after = send_text(&mut devices.phone, &new, "after the upgrade").await;
+    record_and_stitch_reinit(&mut devices.phone, &old, &new, 0x0021);
+    let old_epoch = storage(&devices.phone_app)
+        .list_reinit_continuity_edges()
+        .unwrap()[0]
+        .old_group_epoch;
+    add_laptop(&mut devices, &new).await;
+    record_reinit_origin(&devices.laptop, &new, &old, old_epoch);
+    let (old_hex, new_hex) = (hex::encode(old.as_slice()), hex::encode(new.as_slice()));
+
+    let sent = published_count(&devices.relay);
+    devices.phone.drive_history_deliveries().await;
+    assert_eq!(
+        published_count(&devices.relay),
+        sent + 2,
+        "one delivery for each group's history"
+    );
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+
+    let laptop = storage(&devices.laptop_app);
+    assert_eq!(
+        laptop.reinit_lineage_chain_hex(&new_hex).unwrap(),
+        vec![old_hex.clone(), new_hex.clone()]
+    );
+    assert_eq!(
+        conversation(&devices.laptop_app, &new_hex),
+        vec![before.clone(), after]
+    );
+    assert_eq!(
+        laptop.app_event_import_source(&old_hex, &before).unwrap(),
+        Some(slot_of(&devices.phone))
+    );
+    assert!(
+        devices
+            .laptop_app
+            .groups("alice")
+            .unwrap()
+            .iter()
+            .all(|group| group.group_id_hex != old_hex),
+        "the replaced group is no chat of its own"
+    );
+}
+
 /// A genuine history delivery whose import write fails stays in the retained
 /// projection and imports once ordinary projection replay can write again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1668,16 +1742,17 @@ async fn a_history_longer_than_the_cap_sends_its_newest_bundles() {
             &account,
             &chat,
             &chat_hex,
+            &[],
             INLINE_BUNDLE_MAX_PLAINTEXT,
             cap,
             true,
         )
         .unwrap()
     };
-    assert_eq!(start(2), Some(ends[1].clone()));
-    assert_eq!(start(3), Some(ends[0].clone()));
-    assert_eq!(start(4), None);
-    assert_eq!(start(16), None);
+    assert_eq!(start(2), (Some(ends[1].clone()), 2));
+    assert_eq!(start(3), (Some(ends[0].clone()), 3));
+    assert_eq!(start(4), (None, 4));
+    assert_eq!(start(16), (None, 4));
 }
 
 /// A storage failure while the history is exported is no refusal: the

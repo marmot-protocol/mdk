@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::history_bundle::{
-    BundledEvent, ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, seal_history_bundle,
+    BundledEvent, ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, ReInitLink,
+    seal_history_bundle,
 };
 use crate::messages::AppMessageIntent;
 use cgka_traits::MarmotAppEvent;
@@ -192,6 +193,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     );
     let mut reaction_only = HistoryBundle::new(
         chat.as_slice(),
+        &[],
         ChatPosition::of(&orphan, 0),
         ChatPosition::of(&orphan, 0),
     );
@@ -278,6 +280,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     });
     let mut bundle = HistoryBundle::new(
         chat.as_slice(),
+        &[],
         ChatPosition::of(&honest, 0),
         ChatPosition::of(&device_group_control, 0),
     );
@@ -721,6 +724,7 @@ async fn a_device_group_never_gives_or_takes_history() {
     let position = ChatPosition::of(&event, 0);
     let bundle = sealed(&HistoryBundle::new(
         device_group.as_slice(),
+        &[],
         position.clone(),
         position,
     ));
@@ -740,4 +744,157 @@ async fn a_device_group_never_gives_or_takes_history() {
         Err(AppError::UnknownGroup(_)) => {}
         other => panic!("expected an unknown group, got {other:?}"),
     }
+}
+
+/// A bundle of a `ReInit` predecessor links into the chat's conversation only
+/// along the `ReInit` the chat's MLS group context names, and only when no
+/// link this device holds contradicts it. A refused bundle writes nothing:
+/// neither its rows nor any of its links.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = device_group_app_at(&dir, Arc::new(ScriptedPushRelayClient::default()));
+    let mut alice = app.client("alice").await.unwrap();
+    let chat = alice
+        .create_group("upgraded", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let chat_hex = hex::encode(chat.as_slice());
+    let (old, older, stray) = ("a1".repeat(16), "b2".repeat(16), "c3".repeat(16));
+    crate::tests::reinit_continuity::record_reinit_origin(
+        &alice,
+        &chat,
+        &GroupId::new(hex::decode(&old).unwrap()),
+        4,
+    );
+    let link = |predecessor: &str, successor: &str, old_epoch| ReInitLink {
+        predecessor: predecessor.into(),
+        successor: successor.into(),
+        old_epoch,
+        ciphersuite: 0x0021,
+    };
+    let bundle_of = |group: &str, lineage: Vec<ReInitLink>| {
+        let event = MarmotAppEvent::new(
+            "bb".repeat(32),
+            10,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            Vec::new(),
+            format!("in {group}"),
+        );
+        let position = ChatPosition::of(&event, 1);
+        let mut bundle = HistoryBundle::new(
+            &hex::decode(group).unwrap(),
+            &lineage,
+            position.clone(),
+            position,
+        );
+        bundle.events.push(BundledEvent {
+            event: event.clone(),
+            epoch: 1,
+            retention: None,
+            grant: None,
+            keys: None,
+        });
+        (sealed(&bundle), event.id)
+    };
+    let storage = app.account_storage("alice").unwrap().app_storage();
+    let wrote_nothing = |group: &str, id: &str, chain: &[&String]| {
+        assert!(storage.timeline_message(group, id).unwrap().is_none());
+        assert!(storage.account_groups(Some(group)).unwrap().is_empty());
+        assert_eq!(
+            storage.reinit_lineage_chain_hex(&chat_hex).unwrap(),
+            chain
+                .iter()
+                .map(|group| (*group).clone())
+                .collect::<Vec<_>>()
+        );
+    };
+
+    // MLS says the chat replaced `old` at its epoch 4: neither another group
+    // nor another epoch of `old` links in.
+    for (group, lineage) in [
+        (&older, vec![link(&older, &chat_hex, 4)]),
+        (&old, vec![link(&old, &chat_hex, 5)]),
+    ] {
+        let (bundle, id) = bundle_of(group, lineage);
+        assert_eq!(
+            refusal(alice.dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)),
+            "history_bundle_lineage"
+        );
+        wrote_nothing(group, &id, &[&chat_hex]);
+    }
+    // A bundle of `old` sent without its lineage names another chat.
+    let (bundle, id) = bundle_of(&old, Vec::new());
+    assert_eq!(
+        refusal(alice.dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)),
+        "history_bundle_chat"
+    );
+    wrote_nothing(&old, &id, &[&chat_hex]);
+
+    // Two `ReInit`s back: `older` links in through `old`.
+    let (bundle, older_id) = bundle_of(
+        &older,
+        vec![link(&older, &old, 2), link(&old, &chat_hex, 4)],
+    );
+    alice
+        .dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)
+        .unwrap()
+        .expect("the history is new");
+    assert!(
+        storage
+            .timeline_message(&older, &older_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        storage.reinit_lineage_chain_hex(&chat_hex).unwrap(),
+        vec![older.clone(), old.clone(), chat_hex.clone()]
+    );
+
+    // `stray` also claims to have become `old`, which `older` did: the link
+    // the bundle shares with the held chain changes nothing, and its own
+    // conflicting link refuses the whole import.
+    let (bundle, stray_id) = bundle_of(
+        &stray,
+        vec![link(&stray, &old, 2), link(&old, &chat_hex, 4)],
+    );
+    assert!(
+        alice
+            .dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)
+            .is_err()
+    );
+    wrote_nothing(&stray, &stray_id, &[&older, &old, &chat_hex]);
+
+    // A group this device is in never takes rows through a link it does
+    // not hold itself.
+    let other = alice
+        .create_group("other", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let other_hex = hex::encode(other.as_slice());
+    let (bundle, other_id) = bundle_of(
+        &other_hex,
+        vec![link(&other_hex, &old, 3), link(&old, &chat_hex, 4)],
+    );
+    assert_eq!(
+        refusal(alice.dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)),
+        "history_bundle_lineage"
+    );
+    assert!(
+        storage
+            .timeline_message(&other_hex, &other_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage.reinit_lineage_chain_hex(&chat_hex).unwrap(),
+        vec![older.clone(), old.clone(), chat_hex.clone()]
+    );
 }

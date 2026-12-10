@@ -1,6 +1,15 @@
 //! Manual history-only backup restore (mdk#2628 4.4c, D49/D71/D93).
 //! Archive metadata never creates membership. Secrets belong to one ephemeral
 //! operation; every content fetch/application checks the current own leaf.
+//!
+//! A chat an MLS `ReInit` replaced (mdk#3976) restores through the chat that
+//! replaced it: when the `ReInit`s the index lists, or those this device
+//! holds, lead from an archived chat it is not a member of to one it is, its
+//! blobs are fetched and
+//! imported into that chat's conversation, with the membership check and the
+//! `ReInit` check made on that chat. Each blob's links and rows commit in one
+//! transaction, so a restore that stops between blobs leaves whole blobs and
+//! a later restore adds the rest.
 
 use crate::AppError;
 use bip39::{Language, Mnemonic};
@@ -202,10 +211,10 @@ use crate::backup_archive::{
     ArchiveKey, BackupHead, BackupIndex, BlobLocator, IndexBlob, IndexChat, PointerEntry,
     open_backup_bundle,
 };
-use crate::history_bundle::HistoryBundle;
+use crate::history_bundle::{HistoryBundle, ReInitLink};
 use crate::media::{BlossomHttpTransport, fetch_history_blob};
 use cgka_traits::{GroupId, TransportEndpoint};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use storage_sqlite::{BackupHistorySource, BackupRestoreArchive, HistoryImportProvenance};
 use tokio::sync::watch;
 
@@ -272,27 +281,60 @@ struct RestoreArchive {
 
 struct RestoreBlob {
     number: u32,
+    /// The held chat the blob restores into: its own chat, or the chat its
+    /// `lineage` leads to.
     chat: GroupId,
     chat_hex: String,
+    /// The `ReInit`s from the blob's chat to `chat`, oldest first.
+    lineage: Vec<ReInitLink>,
     blob: IndexBlob,
 }
 
 /// Number before filtering: a later eligible chat never becomes blob zero.
-fn plan_blobs(index: &BackupIndex, members: &HashSet<GroupId>, now: u64) -> VecDeque<RestoreBlob> {
+/// `members` maps each archived chat this restore imports to the held chat
+/// it restores into and the `ReInit`s leading there.
+fn plan_blobs(
+    index: &BackupIndex,
+    members: &BTreeMap<String, (GroupId, Vec<ReInitLink>)>,
+    now: u64,
+) -> VecDeque<RestoreBlob> {
     index
         .blobs()
         .filter_map(|(number, chat, blob)| {
-            let group = GroupId::new(hex::decode(&chat.chat).ok()?);
-            (members.contains(&group) && blob.expires.is_none_or(|at| at > now)).then(|| {
-                RestoreBlob {
-                    number,
-                    chat: group,
-                    chat_hex: chat.chat.clone(),
-                    blob: blob.clone(),
-                }
+            let (target, lineage) = members.get(&chat.chat)?;
+            blob.expires.is_none_or(|at| at > now).then(|| RestoreBlob {
+                number,
+                chat: target.clone(),
+                chat_hex: chat.chat.clone(),
+                lineage: lineage.clone(),
+                blob: blob.clone(),
             })
         })
         .collect()
+}
+
+/// The `ReInit`s of `lineage` from the group `chat` on, oldest first, ending
+/// at the first group `is_member` holds; none when no such group follows.
+fn lineage_to_member(
+    lineage: &[ReInitLink],
+    chat: &str,
+    mut is_member: impl FnMut(&GroupId) -> bool,
+) -> Option<(GroupId, Vec<ReInitLink>)> {
+    let mut path = Vec::new();
+    let mut at = chat;
+    while let Some(link) = lineage.iter().find(|link| link.predecessor == at) {
+        // Links from two sources can close a cycle neither has alone.
+        if path.len() == lineage.len() {
+            return None;
+        }
+        path.push(link.clone());
+        let successor = GroupId::new(hex::decode(&link.successor).ok()?);
+        if is_member(&successor) {
+            return Some((successor, path));
+        }
+        at = &link.successor;
+    }
+    None
 }
 
 pub(crate) struct BackupRestoreWork {
@@ -780,6 +822,7 @@ impl AppClient {
                             &item.chat,
                             &HistoryImportProvenance::Backup(source),
                             bundle,
+                            &item.lineage,
                         )
                     })
                 } else {
@@ -867,6 +910,15 @@ impl AppClient {
             .iter()
             .map(|chat| hex::decode(&chat.chat).map(GroupId::new))
             .collect::<Result<Vec<_>, _>>()?;
+        // A chat whose predecessor the archive holds may have history here
+        // even when it has no blob of its own.
+        let mut catalog = chats.clone();
+        for link in head.index.lineage() {
+            let successor = GroupId::new(hex::decode(&link.successor)?);
+            if !catalog.contains(&successor) {
+                catalog.push(successor);
+            }
+        }
         self.app
             .account_storage(&self.state.label)?
             .app_storage()
@@ -876,14 +928,37 @@ impl AppClient {
                     head_server: entry.head.server.clone(),
                     head_size: entry.head.size,
                 },
-                &chats,
+                &catalog,
             )?;
         self.backup_restore.availability_changed = true;
         let now = crate::unix_now_seconds();
-        let mut members = HashSet::new();
+        // The links this device holds, then the index's for groups it has not
+        // linked: a group it already linked restores through its own link,
+        // whatever archive the group's history is in and whatever it says.
+        let mut lineage = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .list_reinit_continuity_edges()?
+            .into_iter()
+            .map(ReInitLink::from)
+            .collect::<Vec<_>>();
+        for link in head.index.lineage() {
+            if !lineage
+                .iter()
+                .any(|held| held.predecessor == link.predecessor)
+            {
+                lineage.push(link.clone());
+            }
+        }
+        let mut members = BTreeMap::new();
         for (chat, entry) in chats.into_iter().zip(&head.index.chats) {
             if self.restore_chat_is_member(&chat) {
-                members.insert(chat);
+                members.insert(entry.chat.clone(), (chat, Vec::new()));
+            } else if let Some(target) = lineage_to_member(&lineage, &entry.chat, |group| {
+                self.restore_chat_is_member(group)
+            }) {
+                members.insert(entry.chat.clone(), target);
             } else if self.state.groups.get_hex(&entry.chat).is_some() {
                 // Unknown catalog-only chats are outside this history-only
                 // operation. A held candidate we cannot read/admit is a skip,
@@ -1063,7 +1138,8 @@ mod tests {
                     format!("history {number}"),
                 );
                 let position = ChatPosition::of(&event, 0);
-                let mut bundle = HistoryBundle::new(chat.as_slice(), position.clone(), position);
+                let mut bundle =
+                    HistoryBundle::new(chat.as_slice(), &[], position.clone(), position);
                 bundle.events.push(BundledEvent {
                     event,
                     epoch: 0,
@@ -1080,11 +1156,16 @@ mod tests {
                     .unwrap();
                 ciphertexts.push(sealed.ciphertext);
             }
-            let selected_membership = plan_blobs(&index, &HashSet::from([chats[1].clone()]), 0);
+            let members = |held: &[&GroupId]| {
+                held.iter()
+                    .map(|chat| (hex::encode(chat.as_slice()), ((*chat).clone(), Vec::new())))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let selected_membership = plan_blobs(&index, &members(&[&chats[1]]), 0);
             assert_eq!(selected_membership.len(), 1);
             assert_eq!(selected_membership[0].number, 1);
             index.chats[0].blobs[0].expires = Some(50);
-            let mut selected = plan_blobs(&index, &HashSet::from(chats.clone()), 50);
+            let mut selected = plan_blobs(&index, &members(&[&chats[0], &chats[1]]), 50);
             assert_eq!(selected.len(), 1, "an all-expired blob is not fetched");
             let item = selected.pop_front().unwrap();
             let opened = open_backup_bundle(
