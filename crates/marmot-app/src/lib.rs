@@ -753,6 +753,8 @@ pub(crate) struct MarmotAppInner {
     /// place of about 30 seconds.
     #[cfg(test)]
     pub(crate) test_sign_out_leaving_wait: Arc<Mutex<Option<Duration>>>,
+    #[cfg(test)]
+    pub(crate) extra_supported_app_components: Vec<u16>,
     pub(crate) shared_storage: Arc<Mutex<Option<SqliteSharedStorage>>>,
     pub(crate) presentation_signals: Arc<chat_presentation::signals::PresentationSignals>,
     /// Live KeyPackages of this app's accounts that their clients have not
@@ -2090,6 +2092,8 @@ impl MarmotApp {
                 test_fail_runner_preparation: Arc::default(),
                 #[cfg(test)]
                 test_sign_out_leaving_wait: Arc::default(),
+                #[cfg(test)]
+                extra_supported_app_components: Vec::new(),
                 shared_storage: Arc::new(Mutex::new(None)),
                 presentation_signals: Arc::new(Default::default()),
                 sign_in_nudges: Arc::new(Default::default()),
@@ -2223,6 +2227,8 @@ impl MarmotApp {
                 test_fail_runner_preparation: Arc::default(),
                 #[cfg(test)]
                 test_sign_out_leaving_wait: Arc::default(),
+                #[cfg(test)]
+                extra_supported_app_components: Vec::new(),
                 shared_storage: Arc::new(Mutex::new(None)),
                 presentation_signals: Arc::new(Default::default()),
                 sign_in_nudges: Arc::new(Default::default()),
@@ -8970,6 +8976,17 @@ impl MarmotApp {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_extra_supported_app_components_for_test(
+        mut self,
+        components: impl IntoIterator<Item = u16>,
+    ) -> Self {
+        self.inner_mut()
+            .extra_supported_app_components
+            .extend(components);
+        self
+    }
+
     /// Replace the relay plane and directory fetcher with an in-memory no-op
     /// client that performs zero DNS lookups and opens zero sockets, for
     /// offline boundary tests and fuzz harnesses.
@@ -9104,6 +9121,8 @@ impl MarmotApp {
         if self.device_groups_enabled() {
             components.insert(DEVICE_ROSTER_COMPONENT_ID);
         }
+        #[cfg(test)]
+        components.extend(self.inner.extra_supported_app_components.iter().copied());
         components.into_iter().collect()
     }
 

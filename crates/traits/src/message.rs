@@ -2952,4 +2952,58 @@ mod stored_payload_codec_tests {
         assert_eq!(encoded_pq[7], 23);
         assert_eq!(StoredMessagePayload::decode(&encoded_pq).unwrap(), with_pq);
     }
+
+    #[test]
+    fn v2_unsealed_reinit_welcome_pq_wrap_round_trips_inline_and_external() {
+        let kp_ref = vec![0x44; 48];
+        let base_reinit = WelcomeMetadata::reinit_offer(
+            kp_ref.clone(),
+            vec![TransportEndpoint("wss://relay.example".to_owned())],
+        );
+        let pq_target = PqWelcomeWrapTarget {
+            kem_id: crate::app_components::NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+            wrap_pk: vec![0x02; 1216],
+            key_package_ref: kp_ref.clone(),
+            delivery_kind: crate::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT,
+        };
+        let rt_ref = RatchetTreeReference {
+            version: crate::ratchet_tree_reference::RATCHET_TREE_REFERENCE_VERSION,
+            blob_sha256: [0x7a; 32],
+            blob_size: 512,
+            available_until: 1_900_000_000,
+            locators: vec![
+                crate::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
+                    "https://blossom.example",
+                    &[0x7a; 32],
+                )
+                .unwrap(),
+            ],
+        };
+        for ratchet_tree_reference in [None, Some(rt_ref)] {
+            let mut meta = base_reinit.clone();
+            meta.ratchet_tree_reference = ratchet_tree_reference;
+            meta.pq_wrap = Some(pq_target.clone());
+            let record = StoredMessagePayload::UnsealedWelcome {
+                welcome: OutboundWelcome {
+                    local_id: MessageId::new([0x71; 32]),
+                    recipient: MemberId::new([0x72; 32]),
+                    payload: EncryptedPayload {
+                        ciphertext: vec![0x73; 96],
+                        aad: Vec::new(),
+                    },
+                    metadata: Some(meta),
+                },
+                origin: UnsealedWelcomeOrigin::Founding,
+                key_package_ref: Some(kp_ref.clone()),
+                deliver_until: Some(Timestamp(1_700_000_900)),
+                key_package_event_id: None,
+                expiry: None,
+                ratchet_tree_pending: None,
+            };
+            let encoded = record.encode().unwrap();
+            assert_eq!(encoded[7], 23);
+            let decoded = StoredMessagePayload::decode(&encoded).unwrap();
+            assert_eq!(decoded, record);
+        }
+    }
 }

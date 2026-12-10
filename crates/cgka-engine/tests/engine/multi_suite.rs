@@ -3295,6 +3295,17 @@ mod pq {
         extra_app_components: &[u16],
         clock: FixedWallClock,
     ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+        open_reinit_client_with_block_checker(path, seed, suites, extra_app_components, clock, None)
+    }
+
+    fn open_reinit_client_with_block_checker(
+        path: Option<&Path>,
+        seed: &[u8],
+        suites: &[Ciphersuite],
+        extra_app_components: &[u16],
+        clock: FixedWallClock,
+        block_checker: Option<Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>>,
+    ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
         let storage = match path {
             Some(db_path) => SqliteAccountStorage::open_encrypted(db_path, &db_key()).unwrap(),
             None => SqliteAccountStorage::in_memory_for_test().unwrap(),
@@ -3304,7 +3315,7 @@ mod pq {
         components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
         components.insert(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID);
         components.extend(extra_app_components.iter().copied());
-        let engine = EngineBuilder::new(storage.clone())
+        let mut builder = EngineBuilder::new(storage.clone())
             .identity(valid_identity(seed))
             .account_identity_proof_signer(proof_signer)
             .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
@@ -3314,10 +3325,11 @@ mod pq {
                 Arc::new(cgka_traits::maintenance::OsEntropy),
             )
             .peeler(Box::new(MockPeeler))
-            .supported_ciphersuites(suites.iter().copied())
-            .build()
-            .unwrap();
-        (engine, storage)
+            .supported_ciphersuites(suites.iter().copied());
+        if let Some(checker) = block_checker {
+            builder = builder.welcome_author_block_checker(checker);
+        }
+        (builder.build().unwrap(), storage)
     }
 
     fn extract_latest_reinit_request(
@@ -3354,25 +3366,49 @@ mod pq {
             .into_iter()
             .next()
             .unwrap();
-        sealed.timestamp = created_at;
-        let kp_ref = outbound
+        let meta = outbound
             .metadata
             .as_ref()
-            .and_then(|m| m.key_package_ref.clone())
-            .expect("reinit OutboundWelcome carries i-tag key_package_ref");
-        let peeled = cgka_traits::ingest::PeeledMessage {
-            id: sealed.id.clone(),
-            group_id: None,
-            sender: Some(creator.self_id()),
-            content: cgka_traits::ingest::PeeledContent::Welcome {
-                created_at: Some(created_at),
-                bytes: sealed.payload.clone(),
-                key_package_event_id: None,
-                key_package_ref: Some(kp_ref),
-                ratchet_tree_reference: None,
-                pq_welcome: None,
-            },
-            origin: sealed.clone(),
+            .expect("reinit OutboundWelcome carries metadata");
+        let peeled = if let Some(pq_wrap) = meta.pq_wrap.as_ref() {
+            sealed.timestamp = created_at;
+            cgka_traits::ingest::PeeledMessage {
+                id: sealed.id.clone(),
+                group_id: None,
+                sender: None,
+                content: cgka_traits::ingest::PeeledContent::Welcome {
+                    created_at: None,
+                    bytes: sealed.payload.clone(),
+                    key_package_event_id: None,
+                    key_package_ref: None,
+                    ratchet_tree_reference: None,
+                    pq_welcome: Some(cgka_traits::ingest::PqWelcomeProvenance {
+                        delivery_kind: pq_wrap.delivery_kind,
+                        key_package_ref: pq_wrap.key_package_ref.clone(),
+                    }),
+                },
+                origin: sealed.clone(),
+            }
+        } else {
+            sealed.timestamp = created_at;
+            let kp_ref = meta
+                .key_package_ref
+                .clone()
+                .expect("legacy reinit OutboundWelcome carries i-tag key_package_ref");
+            cgka_traits::ingest::PeeledMessage {
+                id: sealed.id.clone(),
+                group_id: None,
+                sender: Some(creator.self_id()),
+                content: cgka_traits::ingest::PeeledContent::Welcome {
+                    created_at: Some(created_at),
+                    bytes: sealed.payload.clone(),
+                    key_package_event_id: None,
+                    key_package_ref: Some(kp_ref),
+                    ratchet_tree_reference: None,
+                    pq_welcome: None,
+                },
+                origin: sealed.clone(),
+            }
         };
         (sealed, peeled)
     }
@@ -7698,6 +7734,1207 @@ mod pq {
         // Control proves an otherwise identical ReInit settles cleanly before adding 0xf2e3.
         run_case("ctrl", false);
         run_case("bad", true);
+    }
+
+    #[test]
+    fn reinit_kind_463_0x8014_wrap_key_regeneration_and_fail_closed_validation() {
+        use cgka_engine::key_package::key_package_metadata;
+        use cgka_engine::reinit::{
+            KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST,
+            ReInitKeyPackageOfferV1, ReInitKeyPackageRequestV1,
+        };
+        use cgka_traits::app_components::{
+            APP_COMPONENTS_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+            NOSTR_WELCOME_WRAP_KEY_MLKEM768_X25519_PK_LEN, ReInitLeafProofContentV1,
+            ReInitLeafProofV1, decode_components_list, encode_reinit_leaf_proof_v1,
+            reinit_leaf_proof_sign_content,
+        };
+        use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
+        use cgka_traits::storage::{GroupStorage as _, KeyPackageBundleStorage as _};
+        use openmls::extensions::{
+            AppDataDictionary, AppDataDictionaryExtension, Extension, Extensions,
+        };
+        use openmls::prelude::{
+            CredentialWithKey, KeyPackage as MlsKeyPackage, Lifetime, MlsMessageBodyIn,
+            MlsMessageIn, MlsMessageOut, OpenMlsProvider as _, ProtocolVersion,
+        };
+        use openmls_basic_credential::SignatureKeyPair;
+        use openmls_traits::signatures::Signer as _;
+        use tls_codec::{Deserialize as _, Serialize as _};
+
+        let now_secs = SystemWallClock.now().0;
+        let clock = FixedWallClock::at(now_secs);
+        let dir = tempfile::tempdir().unwrap();
+        let bob_db = dir.path().join("bob-upgrade.sqlite3");
+
+        let (mut alice, _alice_storage) = open_reinit_client(
+            None,
+            b"463-0x8014-alice",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+            clock.clone(),
+        );
+        // Bob starts WITHOUT 0x8014 support; Carol starts WITH 0x8014 support.
+        let (mut bob, bob_storage) = open_reinit_client(
+            Some(&bob_db),
+            b"463-0x8014-bob",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock.clone(),
+        );
+        let (mut carol, carol_storage) = open_reinit_client(
+            None,
+            b"463-0x8014-carol",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+            clock.clone(),
+        );
+
+        let bob_kp = bob.fresh_key_package().unwrap();
+        let carol_published_kp = carol.fresh_key_package().unwrap();
+        let carol_pub_wrap = key_package_metadata(&carol_published_kp)
+            .unwrap()
+            .welcome_wrap_key
+            .expect("Carol published KP carries 0x8014");
+
+        let (gid, created) = alice
+            .create_group(CreateGroupRequest {
+                name: "0x8014 Offers".into(),
+                description: String::new(),
+                members: vec![bob_kp, carol_published_kp],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated");
+        };
+        let wires = seal_and_bind(&mut alice, &welcomes);
+        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), gid);
+        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), gid);
+
+        // 1. Exchange kind 462 -> 463: Carol emits 0x8014 + delivery_kind=2 wrap_sk; Bob omits 0x8014.
+        let req1_id = "1".repeat(64);
+        exchange_kind_462_463(
+            &mut alice,
+            &gid,
+            Some(req1_id.clone()),
+            &mut [&mut bob, &mut carol],
+        );
+
+        let carol_offers = carol_storage
+            .private_key_package_storage()
+            .unwrap()
+            .list_issued_private_key_packages()
+            .unwrap();
+        assert_eq!(carol_offers.len(), 1);
+        let carol_wrap = carol_storage
+            .welcome_wrap_key(&carol_offers[0].key_package_ref)
+            .unwrap()
+            .expect("Carol ReInit offer must persist LocalWelcomeWrapKey");
+        assert_eq!(carol_wrap.delivery_kind, PQ_WELCOME_DELIVERY_KIND_REINIT);
+        assert_eq!(
+            carol_wrap.kem_id,
+            NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519
+        );
+        assert_eq!(
+            carol_wrap.wrap_pk.len(),
+            NOSTR_WELCOME_WRAP_KEY_MLKEM768_X25519_PK_LEN
+        );
+        assert_eq!(
+            carol_wrap.not_after,
+            Some(Timestamp(carol_offers[0].not_after))
+        );
+        assert_ne!(
+            carol_wrap.wrap_pk, carol_pub_wrap.public_key,
+            "kind 463 offer must generate an independent 0x8014 keypair"
+        );
+        let carol_offer_kp = KeyPackage::new(carol_offers[0].key_package.clone())
+            .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
+        let carol_decoded = cgka_engine::provider::new_crypto();
+        let MlsMessageBodyIn::KeyPackage(carol_kp_in) =
+            MlsMessageIn::tls_deserialize_exact(carol_offer_kp.bytes())
+                .unwrap()
+                .extract()
+        else {
+            panic!("expected KeyPackage");
+        };
+        let carol_mls_kp = carol_kp_in
+            .validate_with_lifetime_policy(
+                &carol_decoded,
+                ProtocolVersion::Mls10,
+                openmls::prelude::LeafNodeLifetimePolicy::VerifyAt(now_secs),
+            )
+            .unwrap();
+        assert!(
+            carol_mls_kp
+                .leaf_node()
+                .extensions()
+                .app_data_dictionary()
+                .is_none_or(|d| !d
+                    .dictionary()
+                    .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)),
+            "0x8014 must never appear inside LeafNode.extensions"
+        );
+        let carol_leaf_comps = carol_mls_kp
+            .leaf_node()
+            .extensions()
+            .app_data_dictionary()
+            .and_then(|d| d.dictionary().get(&APP_COMPONENTS_COMPONENT_ID))
+            .map(|b| decode_components_list(b).unwrap())
+            .unwrap_or_default();
+        assert!(carol_leaf_comps.contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID));
+        assert!(
+            carol_mls_kp
+                .extensions()
+                .app_data_dictionary()
+                .is_some_and(|d| d
+                    .dictionary()
+                    .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID))
+        );
+
+        let bob_offers_before = bob_storage
+            .private_key_package_storage()
+            .unwrap()
+            .list_issued_private_key_packages()
+            .unwrap();
+        assert_eq!(bob_offers_before.len(), 1);
+        let bob_old_offer_ref = bob_offers_before[0].key_package_ref.clone();
+        assert!(
+            bob_storage
+                .welcome_wrap_key(&bob_old_offer_ref)
+                .unwrap()
+                .is_none(),
+            "non-0x8014 offer must not persist wrap_sk"
+        );
+
+        // 2. Bob upgrades to 0x8014 support while holding pre-upgrade offer:
+        //    - Next kind 462 mints ONE fresh 0x8014 offer while retaining prior unexpired offer.
+        //    - Third kind 462 reuses the new 0x8014 offer O(1).
+        drop(bob);
+        drop(bob_storage);
+        clock.set(now_secs + 5);
+        let (mut bob_upgraded, bob_up_storage) = open_reinit_client(
+            Some(&bob_db),
+            b"463-0x8014-bob",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+            clock.clone(),
+        );
+        bob_upgraded.hydrate_all_stored_groups().unwrap();
+
+        let SendResult::ApplicationMessage { msg: req2_msg, .. } = alice
+            .send_reinit_key_package_request(&gid, PQ_SUITE, Some("2".repeat(64)))
+            .unwrap()
+        else {
+            panic!("expected ApplicationMessage");
+        };
+        assert_eq!(
+            bob_upgraded.ingest(req2_msg.clone()).unwrap(),
+            IngestOutcome::Processed
+        );
+        let (sender2, sender_leaf2, ev2) = extract_latest_reinit_request(&mut bob_upgraded, &gid);
+        let plan2 = bob_upgraded
+            .handle_inbound_reinit_request(&gid, sender_leaf2, &sender2, &ev2)
+            .unwrap()
+            .expect("upgrade to 0x8014 must mint fresh offer");
+        assert!(!plan2.reused_retained_key_package);
+        assert_ne!(plan2.key_package_ref, bob_old_offer_ref);
+        let bob_up_offers = bob_up_storage
+            .private_key_package_storage()
+            .unwrap()
+            .list_issued_private_key_packages()
+            .unwrap();
+        assert_eq!(
+            bob_up_offers.len(),
+            2,
+            "prior unexpired pre-upgrade offer must stay retained alongside new 0x8014 offer"
+        );
+        let bob_new_wrap = bob_up_storage
+            .welcome_wrap_key(&plan2.key_package_ref)
+            .unwrap()
+            .expect("regenerated 0x8014 offer must persist wrap_sk");
+        assert_eq!(bob_new_wrap.delivery_kind, PQ_WELCOME_DELIVERY_KIND_REINIT);
+        // Look the bundle up by the exact reference a Welcome will use.
+        let old_offer_ref =
+            key_package_ref_of(&KeyPackage::new(bob_offers_before[0].key_package.clone()));
+        assert_eq!(old_offer_ref.as_slice(), bob_old_offer_ref.as_slice());
+        let old_offer_bundle = openmls_traits::storage::StorageProvider::key_package::<
+            KeyPackageRef,
+            openmls::prelude::KeyPackageBundle,
+        >(bob_up_storage.mls_storage(), &old_offer_ref)
+        .unwrap()
+        .expect("pre-upgrade offer OpenMLS private bundle must stay intact for in-flight Welcomes");
+        assert_eq!(
+            old_offer_bundle
+                .key_package()
+                .hash_ref(&carol_decoded)
+                .unwrap()
+                .as_slice(),
+            bob_old_offer_ref.as_slice()
+        );
+
+        let ev3 = cgka_traits::MarmotAppEvent::new(
+            hex::encode(alice.self_id().as_slice()),
+            now_secs + 10,
+            KIND_REINIT_KEY_PACKAGE_REQUEST,
+            vec![],
+            ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "3".repeat(64))
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let plan3 = bob_upgraded
+            .handle_inbound_reinit_request(&gid, sender_leaf2, &sender2, &ev3)
+            .unwrap()
+            .expect("subsequent request must reuse regenerated 0x8014 offer O(1)");
+        assert!(plan3.reused_retained_key_package);
+        assert_eq!(plan3.key_package_ref, plan2.key_package_ref);
+
+        // Missing local wrap_sk forces fresh 0x8014 mint rather than reusing unusable bundle.
+        bob_up_storage
+            .delete_welcome_wrap_key(&plan2.key_package_ref)
+            .unwrap();
+        let ev4 = cgka_traits::MarmotAppEvent::new(
+            hex::encode(alice.self_id().as_slice()),
+            now_secs + 15,
+            KIND_REINIT_KEY_PACKAGE_REQUEST,
+            vec![],
+            ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "4".repeat(64))
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let plan4 = bob_upgraded
+            .handle_inbound_reinit_request(&gid, sender_leaf2, &sender2, &ev4)
+            .unwrap()
+            .expect("missing wrap_sk must mint fresh 0x8014 offer");
+        assert!(!plan4.reused_retained_key_package);
+        assert_ne!(plan4.key_package_ref, plan2.key_package_ref);
+        assert_eq!(
+            bob_up_storage
+                .welcome_wrap_key(&plan4.key_package_ref)
+                .unwrap()
+                .unwrap()
+                .delivery_kind,
+            PQ_WELCOME_DELIVERY_KIND_REINIT
+        );
+
+        // 3. Fail-closed validation & downgrade protection on Alice ingest, readiness, and prepare_reinit_commit.
+        let carol_provider: cgka_engine::provider::EngineOpenMlsProvider<'_, SqliteAccountStorage> =
+            cgka_engine::provider::EngineOpenMlsProvider::new(
+                &carol_decoded,
+                carol_storage.mls_storage(),
+            );
+        let old_alice_mls = load_mls_group(&carol_storage, &gid);
+        let carol_old_leaf = old_alice_mls.own_leaf_node().unwrap();
+        let carol_old_signer = SignatureKeyPair::read(
+            carol_storage.mls_storage(),
+            carol_old_leaf.signature_key().as_slice(),
+            DEFAULT_CIPHERSUITE.signature_algorithm(),
+        )
+        .unwrap();
+        let carol_new_signer = SignatureKeyPair::read(
+            carol_storage.mls_storage(),
+            carol_mls_kp.leaf_node().signature_key().as_slice(),
+            PQ_SUITE.signature_algorithm(),
+        )
+        .unwrap();
+        let carol_new_signer_ref = carol_new_signer.signer(carol_provider.crypto());
+        let proof_sig = carol_old_signer
+            .sign(
+                &reinit_leaf_proof_sign_content(&ReInitLeafProofContentV1 {
+                    old_group_id: gid.as_slice().to_vec(),
+                    old_leaf_index: old_alice_mls.own_leaf_index().u32(),
+                    old_leaf_signature_key: carol_old_leaf.signature_key().as_slice().to_vec(),
+                    new_leaf_signature_key: carol_new_signer.public().to_vec(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let valid_proof = encode_reinit_leaf_proof_v1(&ReInitLeafProofV1 {
+            old_leaf_index: old_alice_mls.own_leaf_index().u32(),
+            predecessor_signature: proof_sig.as_slice().to_vec(),
+        })
+        .unwrap();
+
+        let base_leaf_dict = carol_mls_kp
+            .leaf_node()
+            .extensions()
+            .app_data_dictionary()
+            .unwrap()
+            .dictionary();
+        let valid_0x8014_ext = carol_mls_kp
+            .extensions()
+            .app_data_dictionary()
+            .unwrap()
+            .dictionary()
+            .get(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+            .unwrap()
+            .to_vec();
+        let carol_leaf_idx = old_alice_mls.own_leaf_index().u32();
+        let carol_epoch = old_alice_mls.epoch().as_u64();
+
+        let build_crafted_offer_bytes =
+            |put_0x8014_in_leaf_ext: bool, kp_0x8014_ext: Option<Vec<u8>>| {
+                let mut ldict = AppDataDictionary::new();
+                for entry in base_leaf_dict.entries() {
+                    let k = entry.id();
+                    let v = entry.data();
+                    if k == cgka_traits::app_components::APP_COMPONENTS_COMPONENT_ID {
+                        let mut ids = decode_components_list(v).unwrap();
+                        ids.insert(GROUP_REINIT_COMPONENT_ID);
+                        ids.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+                        ldict.insert(k, cgka_traits::app_components::encode_components_list(&ids));
+                    } else if k == GROUP_REINIT_COMPONENT_ID {
+                        ldict.insert(k, valid_proof.clone());
+                    } else {
+                        ldict.insert(k, v.to_vec());
+                    }
+                }
+                if put_0x8014_in_leaf_ext {
+                    ldict.insert(
+                        NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+                        valid_0x8014_ext.clone(),
+                    );
+                }
+                let leaf_exts = Extensions::single(Extension::AppDataDictionary(
+                    AppDataDictionaryExtension::new(ldict),
+                ))
+                .unwrap();
+                let mut builder = MlsKeyPackage::builder()
+                    .key_package_lifetime(Lifetime::init(
+                        now_secs.saturating_sub(60),
+                        now_secs + 1_000_000,
+                    ))
+                    .leaf_node_capabilities(carol_mls_kp.leaf_node().capabilities().clone())
+                    .leaf_node_extensions(leaf_exts);
+                if let Some(ext_bytes) = kp_0x8014_ext {
+                    let mut kd = AppDataDictionary::new();
+                    kd.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, ext_bytes);
+                    builder = builder.key_package_extensions(
+                        Extensions::single(Extension::AppDataDictionary(
+                            AppDataDictionaryExtension::new(kd),
+                        ))
+                        .unwrap(),
+                    );
+                }
+                let built = builder
+                    .build(
+                        PQ_SUITE,
+                        &carol_provider,
+                        &carol_new_signer_ref,
+                        CredentialWithKey {
+                            credential: carol_mls_kp.leaf_node().credential().clone(),
+                            signature_key: carol_mls_kp.leaf_node().signature_key().clone(),
+                        },
+                    )
+                    .unwrap();
+                let kp_out: MlsMessageOut = built.key_package().clone().into();
+                let b64 = ReInitKeyPackageOfferV1 {
+                    target_ciphersuite: u16::from(PQ_SUITE),
+                    sender_leaf_index: carol_leaf_idx,
+                    sending_epoch: carol_epoch,
+                    key_package: kp_out.tls_serialize_detached().unwrap(),
+                }
+                .encode_base64()
+                .unwrap();
+                (b64, kp_out.tls_serialize_detached().unwrap())
+            };
+
+        let mut bad_mod = valid_0x8014_ext.clone();
+        bad_mod[4] = 0xff;
+        bad_mod[5] = 0xff;
+        let mut bad_kem = valid_0x8014_ext.clone();
+        bad_kem[0] = 0x00;
+        bad_kem[1] = 0x01;
+        let mut bad_x25519 = valid_0x8014_ext.clone();
+        let len_pk = bad_x25519.len();
+        bad_x25519[len_pk - 32..].fill(0);
+
+        // Encrypt & send a valid crafted control first (confirming our crafted builder satisfies
+        // all non-0x8014 checks), then assert each 0x8014 violation rejects fail-closed.
+        let mut carol_raw = old_alice_mls;
+        for (idx, (case_label, expect_ok, in_leaf_ext, kp_ext)) in [
+            ("valid_control", true, false, Some(valid_0x8014_ext.clone())),
+            (
+                "leaf_ext_0x8014",
+                false,
+                true,
+                Some(valid_0x8014_ext.clone()),
+            ),
+            ("missing_kp_ext_downgrade", false, false, None),
+            ("bad_fips_modulus", false, false, Some(bad_mod)),
+            ("bad_kem_id", false, false, Some(bad_kem)),
+            ("low_order_x25519", false, false, Some(bad_x25519)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (offer_b64, _) = build_crafted_offer_bytes(in_leaf_ext, kp_ext);
+            let app_ev = cgka_traits::MarmotAppEvent::new(
+                hex::encode(carol.self_id().as_slice()),
+                now_secs + 20 + idx as u64,
+                KIND_REINIT_KEY_PACKAGE_OFFER,
+                vec![],
+                offer_b64,
+            );
+            let encoded_app = app_ev.encode().unwrap();
+            let carol_prov: cgka_engine::provider::EngineOpenMlsProvider<'_, SqliteAccountStorage> =
+                cgka_engine::provider::EngineOpenMlsProvider::new(
+                    &carol_decoded,
+                    carol_storage.mls_storage(),
+                );
+            let msg_out = carol_raw
+                .create_message(
+                    &carol_prov,
+                    &carol_old_signer.signer(carol_prov.crypto()),
+                    &encoded_app,
+                )
+                .unwrap();
+            let msg_bytes = msg_out.tls_serialize_detached().unwrap();
+            let route = alice
+                .group_context(&gid)
+                .unwrap()
+                .transport_group_id()
+                .unwrap()
+                .to_vec();
+            let outcome = alice
+                .ingest(TransportMessage {
+                    id: sha256_id(format!("{case_label}-{}", now_secs).as_bytes()),
+                    payload: msg_bytes,
+                    timestamp: Timestamp(now_secs + 20 + idx as u64),
+                    causal_deps: vec![],
+                    source: TransportSource(format!("bad-463-{case_label}")),
+                    envelope: TransportEnvelope::GroupMessage {
+                        transport_group_id: route,
+                    },
+                })
+                .unwrap();
+            if expect_ok {
+                assert_eq!(outcome, IngestOutcome::Processed);
+            } else {
+                assert!(
+                    matches!(
+                        outcome,
+                        IngestOutcome::Ignored {
+                            category: cgka_traits::ingest::InputRejectionCategory::InvalidEncoding
+                        }
+                    ),
+                    "{case_label} must reject invalid 0x8014 kind 463 offer as InvalidEncoding, got {outcome:?}"
+                );
+                // Valid stored offer for Carol must remain intact.
+                assert!(
+                    _alice_storage
+                        .get_group(&gid)
+                        .unwrap()
+                        .reinit_offers
+                        .iter()
+                        .any(|o| o.sender_leaf_index == carol_leaf_idx),
+                    "{case_label}: valid stored offer must not be deleted or overwritten"
+                );
+            }
+        }
+
+        // Tampering stored offer into a downgrade (advertising 0x8014 without KeyPackage ext)
+        // must make BOTH `reinit_readiness().all_offers_ready == false` AND `prepare_reinit_commit`
+        // fail closed without omitting Carol.
+        let (_, downgrade_kp_bytes) = build_crafted_offer_bytes(false, None);
+        let mut stored_group = _alice_storage.get_group(&gid).unwrap();
+        let carol_stored_offer = stored_group
+            .reinit_offers
+            .iter_mut()
+            .find(|o| o.sender_leaf_index == carol_leaf_idx)
+            .unwrap();
+        let saved_valid_kp = carol_stored_offer.key_package_bytes.clone();
+        carol_stored_offer.key_package_bytes = downgrade_kp_bytes;
+        carol_stored_offer.created_at += 100;
+        _alice_storage.put_group(&stored_group).unwrap();
+
+        let readiness_tampered = alice.reinit_readiness(&gid, PQ_SUITE).unwrap();
+        assert!(
+            !readiness_tampered.all_offers_ready,
+            "tampered downgrade offer must make all_offers_ready == false"
+        );
+        assert!(
+            alice.prepare_reinit_commit(&gid, PQ_SUITE, None).is_err(),
+            "prepare_reinit_commit must abort fail-closed rather than downgrading or omitting Carol"
+        );
+
+        // Restoring valid offer restores readiness.
+        let mut restored_group = _alice_storage.get_group(&gid).unwrap();
+        restored_group
+            .reinit_offers
+            .iter_mut()
+            .find(|o| o.sender_leaf_index == carol_leaf_idx)
+            .unwrap()
+            .key_package_bytes = saved_valid_kp;
+        _alice_storage.put_group(&restored_group).unwrap();
+        assert!(
+            alice
+                .reinit_readiness(&gid, PQ_SUITE)
+                .unwrap()
+                .all_offers_ready
+        );
+    }
+
+    #[test]
+    fn reinit_pq_welcome_kind_442_mixed_fallback_early_defer_reset_cutoff_and_atomic_cleanup() {
+        use cgka_traits::StorageProvider as _;
+        use cgka_traits::app_components::{
+            AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            NostrRoutingV1, encode_nostr_routing_v1,
+        };
+        use cgka_traits::ingest::PqWelcomeProvenance;
+        use cgka_traits::peeler::{
+            PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PQ_WELCOME_DELIVERY_KIND_REINIT,
+        };
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+
+        for inline_ratchet_tree in [true, false] {
+            let now_secs = SystemWallClock.now().0;
+            let clock = FixedWallClock::at(now_secs);
+            let dir = tempfile::tempdir().unwrap();
+            let alice_db = dir.path().join("mixed-alice.sqlite3");
+            let bob_db = dir.path().join("mixed-bob.sqlite3");
+            let carol_db = dir.path().join("mixed-carol.sqlite3");
+
+            let (mut alice, _alice_storage) = open_reinit_client(
+                Some(&alice_db),
+                b"mixed-alice",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+                clock.clone(),
+            );
+            // Bob starts without 0x8014, mints a pre-upgrade offer, then upgrades to 0x8014.
+            // Carol stays without 0x8014 to test per-recipient fallback without group downgrade!
+            let (mut bob, _) = open_reinit_client(
+                Some(&bob_db),
+                b"mixed-bob",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[],
+                clock.clone(),
+            );
+            let (mut carol, carol_storage) = open_reinit_client(
+                Some(&carol_db),
+                b"mixed-carol",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[],
+                clock.clone(),
+            );
+
+            let bob_kp = bob.fresh_key_package().unwrap();
+            let carol_kp = carol.fresh_key_package().unwrap();
+            let routing_data = encode_nostr_routing_v1(
+                &NostrRoutingV1::new([0x71; 32], vec!["wss://relay.mixed.example".into()]).unwrap(),
+            )
+            .unwrap();
+            let (old_gid, created) = alice
+                .create_group(CreateGroupRequest {
+                    name: "Mixed 0x8014 ReInit".into(),
+                    description: String::new(),
+                    members: vec![bob_kp, carol_kp],
+                    required_features: vec![],
+                    app_components: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: routing_data,
+                    }],
+                    initial_admins: vec![],
+                })
+                .unwrap();
+            let SendResult::FoundingGroupCreated { welcomes } = created else {
+                panic!("expected FoundingGroupCreated");
+            };
+            let wires = seal_and_bind(&mut alice, &welcomes);
+            assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+            assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), old_gid);
+
+            // Round 1: Bob emits pre-upgrade non-0x8014 offer.
+            exchange_kind_462_463(
+                &mut alice,
+                &old_gid,
+                Some("a".repeat(64)),
+                &mut [&mut bob, &mut carol],
+            );
+            drop(bob);
+            clock.set(now_secs + 5);
+            let (mut bob, bob_storage) = open_reinit_client(
+                Some(&bob_db),
+                b"mixed-bob",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+                clock.clone(),
+            );
+            bob.hydrate_all_stored_groups().unwrap();
+
+            // Round 2: upgraded Bob emits fresh 0x8014 offer while retaining prior offer.
+            exchange_kind_462_463(
+                &mut alice,
+                &old_gid,
+                Some("b".repeat(64)),
+                &mut [&mut bob, &mut carol],
+            );
+            assert_eq!(
+                bob_storage
+                    .private_key_package_storage()
+                    .unwrap()
+                    .list_issued_private_key_packages()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(bob_storage.list_welcome_wrap_keys().unwrap().len(), 1);
+            assert_eq!(
+                bob_storage.list_welcome_wrap_keys().unwrap()[0].delivery_kind,
+                PQ_WELCOME_DELIVERY_KIND_REINIT
+            );
+
+            // Phase 1 & Phase 2 on Alice.
+            let SendResult::GroupEvolution {
+                msg: p1_msg,
+                pending: p1_pending,
+                ..
+            } = alice
+                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+                .unwrap()
+            else {
+                panic!("expected GroupEvolution");
+            };
+            alice.confirm_published(p1_pending).unwrap();
+            assert_eq!(
+                alice
+                    .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+                    .unwrap()
+                    .convergence_status,
+                ConvergenceStatus::Settled
+            );
+            let phase2 = alice
+                .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
+                .unwrap();
+            let new_gid = phase2.new_group_id.clone();
+
+            // Bob's OutboundWelcome MUST carry pq_wrap (delivery_kind=2); Carol's MUST fall back to None.
+            let w_bob = phase2
+                .welcomes
+                .iter()
+                .find(|w| w.recipient == bob.self_id())
+                .unwrap();
+            let bob_pq = w_bob
+                .metadata
+                .as_ref()
+                .and_then(|m| m.pq_wrap.as_ref())
+                .expect("Bob's 0x8014 offer must emit pq_wrap on Phase-2 Welcome");
+            assert_eq!(bob_pq.delivery_kind, PQ_WELCOME_DELIVERY_KIND_REINIT);
+            let w_carol = phase2
+                .welcomes
+                .iter()
+                .find(|w| w.recipient == carol.self_id())
+                .unwrap();
+            assert!(
+                w_carol
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.pq_wrap.as_ref())
+                    .is_none(),
+                "Carol's non-0x8014 offer must fall back cleanly without downgrading Bob"
+            );
+
+            // Idempotent Phase-2 recovery across restart must preserve pq_wrap on Bob's Welcome.
+            drop(alice);
+            let (mut alice, _) = open_reinit_client(
+                Some(&alice_db),
+                b"mixed-alice",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+                clock.clone(),
+            );
+            alice.hydrate_all_stored_groups().unwrap();
+            let phase2_rec = alice
+                .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
+                .unwrap();
+            assert_eq!(phase2_rec.welcomes, phase2.welcomes);
+
+            let (bob_wire, bob_peeled) =
+                seal_reinit_welcome_bundle(&mut alice, w_bob, Timestamp(now_secs + 10));
+            let (carol_wire, carol_peeled) =
+                seal_reinit_welcome_bundle(&mut alice, w_carol, Timestamp(now_secs + 10));
+            let ext_tree = phase2.external_ratchet_tree.as_deref();
+
+            // Verify cross-delivery_kind guard rejects delivery_kind=1 targeting a ReInitOffer ref
+            // while preserving Bob's wrap_sk and retained offers for the real delivery_kind=2 Welcome.
+            let mut wrong_kind_msg = bob_wire.clone();
+            wrong_kind_msg.id = sha256_id(b"wrong-delivery-kind");
+            let mut wrong_kind_peeled = bob_peeled.clone();
+            wrong_kind_peeled.id = wrong_kind_msg.id.clone();
+            wrong_kind_peeled.origin = wrong_kind_msg.clone();
+            if let PeeledContent::Welcome { pq_welcome, .. } = &mut wrong_kind_peeled.content {
+                *pq_welcome = Some(PqWelcomeProvenance {
+                    delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                    key_package_ref: bob_pq.key_package_ref.clone(),
+                });
+            }
+            assert!(matches!(
+                bob.join_welcome_with_ratchet_tree(wrong_kind_msg, wrong_kind_peeled, ext_tree),
+                Err(EngineError::ReInitPredecessorMismatch)
+            ));
+
+            // Deliver Bob's kind 442 ReInit Welcome BEFORE Phase-1 settles -> deferred cleanly;
+            // BOTH retained ReInit offers and wrap_sk must stay intact!
+            let bob_deferred =
+                deliver_reinit_welcome(&mut bob, bob_wire.clone(), bob_peeled.clone(), ext_tree);
+            assert!(
+                matches!(bob_deferred, IngestOutcome::Buffered { ref group_id, .. } if group_id == &old_gid),
+                "early kind 442 ReInit Welcome must defer: {bob_deferred:?}"
+            );
+            assert_eq!(bob_storage.list_welcome_wrap_keys().unwrap().len(), 1);
+            assert_eq!(
+                bob_storage
+                    .private_key_package_storage()
+                    .unwrap()
+                    .list_issued_private_key_packages()
+                    .unwrap()
+                    .len(),
+                2
+            );
+
+            // Settle Phase-1 on Bob -> deferred kind 442 auto-joins G_new AND atomically deletes
+            // BOTH retained ReInit offers + wrap_sk!
+            deliver_and_settle_commit(&mut bob, &old_gid, p1_msg.clone());
+            assert_eq!(bob.group_context(&new_gid).unwrap().epoch().0, 1);
+            assert!(
+                bob_storage.list_welcome_wrap_keys().unwrap().is_empty(),
+                "joining G_new must atomically delete delivery_kind=2 wrap_sk"
+            );
+            assert!(
+                bob_storage
+                    .private_key_package_storage()
+                    .unwrap()
+                    .list_issued_private_key_packages()
+                    .unwrap()
+                    .is_empty(),
+                "joining G_new must delete ALL retained G_old ReInit offers (pre-upgrade + upgraded)"
+            );
+            assert!(
+                bob.group_record(&new_gid)
+                    .unwrap()
+                    .local_copy_welcome_created_at_is_lower_bound,
+                "kind 442 ReInit Welcome join must set lower-bound timestamp flag"
+            );
+
+            // Settle Carol and verify legacy i-tagged kind 444 joins G_new cleanly.
+            deliver_and_settle_commit(&mut carol, &old_gid, p1_msg);
+            assert_eq!(
+                deliver_reinit_welcome(&mut carol, carol_wire, carol_peeled, ext_tree),
+                IngestOutcome::Processed
+            );
+            assert!(
+                carol_storage
+                    .private_key_package_storage()
+                    .unwrap()
+                    .list_issued_private_key_packages()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Message exchange on 0x0020 G_new confirms full convergence.
+            let SendResult::ApplicationMessage { msg: chat_msg, .. } = alice
+                .send(SendIntent::AppMessage {
+                    group_id: new_gid.clone(),
+                    payload: chat_payload(&alice.self_id(), "mixed-pq-reinit-ok", now_secs + 20),
+                    expected_epoch: None,
+                    only_to_members: None,
+                })
+                .unwrap()
+            else {
+                panic!("expected ApplicationMessage");
+            };
+            assert_eq!(
+                bob.ingest(chat_msg.clone()).unwrap(),
+                IngestOutcome::Processed
+            );
+            assert_eq!(carol.ingest(chat_msg).unwrap(), IngestOutcome::Processed);
+        }
+    }
+
+    #[test]
+    fn reinit_kind_442_welcome_from_blocked_creator_is_refused_preserving_offer_and_wrap_key() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use cgka_traits::app_components::{
+            AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            NostrRoutingV1, encode_nostr_routing_v1,
+        };
+        use cgka_traits::peeler::{PQ_WELCOME_DELIVERY_KIND_REINIT, WelcomeAuthorBlockChecker};
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+
+        struct ToggleBlock(AtomicBool);
+        impl WelcomeAuthorBlockChecker for ToggleBlock {
+            fn is_welcome_author_blocked(
+                &self,
+                _author: &cgka_traits::MemberId,
+            ) -> cgka_traits::storage::StorageResult<bool> {
+                Ok(self.0.load(Ordering::Relaxed))
+            }
+        }
+
+        let now_secs = SystemWallClock.now().0;
+        let clock = FixedWallClock::at(now_secs);
+        let (mut alice, _) = open_reinit_client(
+            None,
+            b"blocked-reinit-alice",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+            clock.clone(),
+        );
+        let block = Arc::new(ToggleBlock(AtomicBool::new(false)));
+        let (mut bob, bob_storage) = open_reinit_client_with_block_checker(
+            None,
+            b"blocked-reinit-bob",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+            clock.clone(),
+            Some(block.clone()),
+        );
+
+        let reinit_wrap_keys = |storage: &SqliteAccountStorage| {
+            storage
+                .list_welcome_wrap_keys()
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                .count()
+        };
+        let bob_kp = bob.fresh_key_package().unwrap();
+        let routing_data = encode_nostr_routing_v1(
+            &NostrRoutingV1::new([0x72; 32], vec!["wss://relay.blocked.example".into()]).unwrap(),
+        )
+        .unwrap();
+        let (old_gid, created) = alice
+            .create_group(CreateGroupRequest {
+                name: "Blocked ReInit".into(),
+                description: String::new(),
+                members: vec![bob_kp],
+                required_features: vec![],
+                app_components: vec![AppComponentData {
+                    component_id: NOSTR_ROUTING_COMPONENT_ID,
+                    data: routing_data,
+                }],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated");
+        };
+        let wires = seal_and_bind(&mut alice, &welcomes);
+        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+
+        exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
+        let SendResult::GroupEvolution {
+            msg: p1_msg,
+            pending: p1_pending,
+            ..
+        } = alice
+            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution");
+        };
+        alice.confirm_published(p1_pending).unwrap();
+        alice
+            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+            .unwrap();
+        let phase2 = alice
+            .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, true)
+            .unwrap();
+        let new_gid = phase2.new_group_id.clone();
+        let w_bob = phase2
+            .welcomes
+            .iter()
+            .find(|w| w.recipient == bob.self_id())
+            .unwrap();
+        assert!(
+            w_bob
+                .metadata
+                .as_ref()
+                .and_then(|m| m.pq_wrap.as_ref())
+                .is_some(),
+            "Bob's 0x8014 offer must get a kind 442 ReInit Welcome"
+        );
+        let (bob_wire, bob_peeled) =
+            seal_reinit_welcome_bundle(&mut alice, w_bob, Timestamp(now_secs + 10));
+        deliver_and_settle_commit(&mut bob, &old_gid, p1_msg);
+
+        // Bob blocks Alice: the anonymous kind 442 ReInit Welcome must be
+        // refused after MLS names its author, keeping the offer and wrap key.
+        block.0.store(true, Ordering::Relaxed);
+        let mut blocked_msg = bob_wire.clone();
+        blocked_msg.id = sha256_id(b"blocked-reinit-delivery");
+        let mut blocked_peeled = bob_peeled.clone();
+        blocked_peeled.id = blocked_msg.id.clone();
+        blocked_peeled.origin = blocked_msg.clone();
+        assert!(matches!(
+            bob.join_welcome_with_ratchet_tree(blocked_msg, blocked_peeled, None),
+            Err(EngineError::WelcomeAuthorBlocked)
+        ));
+        assert!(bob.group_context(&new_gid).is_err());
+        assert_eq!(reinit_wrap_keys(&bob_storage), 1);
+        assert_eq!(
+            bob_storage
+                .private_key_package_storage()
+                .unwrap()
+                .list_issued_private_key_packages()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Unblocking proves the refusal consumed nothing: another delivery of
+        // the same Welcome joins.
+        block.0.store(false, Ordering::Relaxed);
+        bob.join_welcome_with_ratchet_tree(bob_wire, bob_peeled, None)
+            .unwrap();
+        assert_eq!(bob.group_context(&new_gid).unwrap().epoch().0, 1);
+        assert_eq!(reinit_wrap_keys(&bob_storage), 0);
+    }
+
+    #[test]
+    fn reinit_wrap_sk_atomic_cleanup_across_removal_lapse_sweep_dismiss_and_forget() {
+        use cgka_traits::StorageProvider as _;
+        use cgka_traits::app_components::{
+            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, REINIT_MAX_OFFER_LIFETIME_SECS,
+        };
+        use cgka_traits::peeler::{
+            PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PQ_WELCOME_DELIVERY_KIND_REINIT,
+        };
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+
+        let now_secs = SystemWallClock.now().0;
+        let clock = FixedWallClock::at(now_secs);
+
+        // Path A: Local removal from G_old deletes local 0x8014 ReInit offer + wrap_sk atomically.
+        {
+            let (mut alice, _) = open_reinit_client(
+                None,
+                b"rm-alice",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+                clock.clone(),
+            );
+            let (mut bob, bob_storage) = open_reinit_client(
+                None,
+                b"rm-bob",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+                clock.clone(),
+            );
+            let bob_kp = bob.fresh_key_package().unwrap();
+            let (gid, created) = alice
+                .create_group(CreateGroupRequest {
+                    name: "Removal Cleanup".into(),
+                    description: String::new(),
+                    members: vec![bob_kp],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                })
+                .unwrap();
+            let SendResult::FoundingGroupCreated { welcomes } = created else {
+                panic!("expected FoundingGroupCreated");
+            };
+            let wires = seal_and_bind(&mut alice, &welcomes);
+            join_raw(&mut bob, wires[0].clone()).unwrap();
+            exchange_kind_462_463(&mut alice, &gid, None, &mut [&mut bob]);
+            let reinit_wrap_keys = bob_storage
+                .list_welcome_wrap_keys()
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                .count();
+            let pub_wrap_keys = bob_storage
+                .list_welcome_wrap_keys()
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_PUBLISHED)
+                .count();
+            assert_eq!(reinit_wrap_keys, 1);
+            assert_eq!(pub_wrap_keys, 1);
+
+            let bob_id = bob.self_id();
+            let SendResult::GroupEvolution {
+                msg: rm_msg,
+                pending: rm_pending,
+                ..
+            } = alice
+                .send(SendIntent::RemoveMembers {
+                    group_id: gid.clone(),
+                    members: vec![bob_id],
+                })
+                .unwrap()
+            else {
+                panic!("expected RemoveMembers");
+            };
+            alice.confirm_published(rm_pending).unwrap();
+            deliver_and_settle_commit(&mut bob, &gid, rm_msg);
+            assert_eq!(
+                bob_storage
+                    .list_welcome_wrap_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                    .count(),
+                0,
+                "local removal from G_old must delete ReInit offer wrap_sk"
+            );
+            assert_eq!(
+                bob_storage
+                    .list_welcome_wrap_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_PUBLISHED)
+                    .count(),
+                1,
+                "local removal from G_old must preserve published delivery_kind=1 wrap_sk"
+            );
+            assert!(
+                bob_storage
+                    .private_key_package_storage()
+                    .unwrap()
+                    .list_issued_private_key_packages()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // Paths B & C: Phase-2 lapse, sweep, explicit dismiss, and forget_group_local all clean wrap_sk.
+        for cleanup_mode in ["sweep_lapse", "dismiss", "forget_local"] {
+            let clock_case = FixedWallClock::at(now_secs);
+            let (mut alice, _) = open_reinit_client(
+                None,
+                b"clean-alice",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+                clock_case.clone(),
+            );
+            let (mut bob, bob_storage) = open_reinit_client(
+                None,
+                b"clean-bob",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+                clock_case.clone(),
+            );
+            let (mut carol, carol_storage) = open_reinit_client(
+                None,
+                b"clean-carol",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+                clock_case.clone(),
+            );
+            let bob_kp = bob.fresh_key_package().unwrap();
+            let bob_pub_ref = key_package_ref_of(&bob_kp);
+            let carol_kp = carol.fresh_key_package().unwrap();
+            let (old_gid, created) = alice
+                .create_group(CreateGroupRequest {
+                    name: format!("Cleanup {cleanup_mode}"),
+                    description: String::new(),
+                    members: vec![bob_kp, carol_kp],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                })
+                .unwrap();
+            let SendResult::FoundingGroupCreated { welcomes } = created else {
+                panic!("expected FoundingGroupCreated");
+            };
+            let wires = seal_and_bind(&mut alice, &welcomes);
+            join_raw(&mut bob, wires[0].clone()).unwrap();
+            join_raw(&mut carol, wires[1].clone()).unwrap();
+            exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
+            assert_eq!(
+                bob_storage
+                    .list_welcome_wrap_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                carol_storage
+                    .list_welcome_wrap_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                    .count(),
+                1
+            );
+
+            let SendResult::GroupEvolution {
+                msg: p1_msg,
+                pending: p1_pending,
+                ..
+            } = alice
+                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+                .unwrap()
+            else {
+                panic!("expected GroupEvolution");
+            };
+            alice.confirm_published(p1_pending).unwrap();
+            alice
+                .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+                .unwrap();
+            deliver_and_settle_commit(&mut bob, &old_gid, p1_msg.clone());
+            deliver_and_settle_commit(&mut carol, &old_gid, p1_msg);
+
+            match cleanup_mode {
+                "sweep_lapse" => {
+                    clock_case.set(now_secs + REINIT_MAX_OFFER_LIFETIME_SECS + 10);
+                    assert!(matches!(
+                        alice.complete_reinit_phase2(&old_gid),
+                        Err(EngineError::ReInitOfferLapsed)
+                    ));
+                    assert!(!bob.sweep_expired_reinit_predecessors().unwrap().is_empty());
+                }
+                "dismiss" => {
+                    bob.dismiss_reinit_predecessor(&old_gid).unwrap();
+                }
+                "forget_local" => {
+                    assert!(bob.forget_group_local(&old_gid).unwrap());
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                bob_storage
+                    .list_welcome_wrap_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                    .count(),
+                0,
+                "{cleanup_mode}: bob's delivery_kind=2 wrap_sk must be deleted"
+            );
+            assert_eq!(
+                bob_storage
+                    .list_welcome_wrap_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_PUBLISHED)
+                    .count(),
+                1,
+                "{cleanup_mode}: bob's published delivery_kind=1 wrap_sk must remain intact"
+            );
+            assert!(
+                bob_storage
+                    .private_key_package_storage()
+                    .unwrap()
+                    .list_issued_private_key_packages()
+                    .unwrap()
+                    .is_empty(),
+                "{cleanup_mode}: bob's ReInit offer record must be deleted"
+            );
+            let _ = bob_pub_ref;
+        }
     }
 }
 

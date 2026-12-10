@@ -266,6 +266,7 @@ async fn serve_local_blossom(
 #[derive(Debug, Default)]
 struct SignerCounters {
     sign_event_kinds: Mutex<Vec<u16>>,
+    get_public_keys: AtomicUsize,
     nip44_encrypts: AtomicUsize,
     nip44_decrypts: AtomicUsize,
     nip04_encrypts: AtomicUsize,
@@ -275,6 +276,7 @@ struct SignerCounters {
 impl SignerCounters {
     fn reset(&self) {
         self.sign_event_kinds.lock().unwrap().clear();
+        self.get_public_keys.store(0, Ordering::SeqCst);
         self.nip44_encrypts.store(0, Ordering::SeqCst);
         self.nip44_decrypts.store(0, Ordering::SeqCst);
         self.nip04_encrypts.store(0, Ordering::SeqCst);
@@ -290,6 +292,7 @@ struct CountingExternalSigner {
 
 impl MarmotNostrSigner for CountingExternalSigner {
     fn get_public_key(&self) -> SignerFuture<'_, Result<PublicKey, MarmotSignerError>> {
+        self.counters.get_public_keys.fetch_add(1, Ordering::SeqCst);
         MarmotNostrSigner::get_public_key(&self.keys)
     }
 
@@ -1578,7 +1581,7 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
                     pq_wrap: Some(cgka_traits::peeler::PqWelcomeWrapTarget {
                         kem_id: wrap.kem_id,
                         wrap_pk: wrap.public_key.clone(),
-                        key_package_ref: kp_ref.clone(),
+                        key_package_ref: kp_ref.to_vec(),
                         delivery_kind: cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
                     }),
                 }),
@@ -2370,4 +2373,887 @@ async fn select_key_packages_fails_closed_on_mls_signed_0x8014_modulus_violation
         .is_err(),
         "MLS-signed newer KeyPackage failing 0x8014 modulus validation must fail closed without falling back to older legacy candidate"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_delivery_kind_2() {
+    use cgka_engine::{EngineBuilder, OsEntropy};
+    use cgka_traits::CgkaEngine as _;
+    use cgka_traits::app_components::{
+        GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, default_group_components,
+    };
+    use cgka_traits::engine::{CreateGroupRequest, OutboundWelcome, WelcomeMetadata};
+    use cgka_traits::group::ProtocolProfile;
+    use cgka_traits::ingest::PqWelcomeProvenance;
+    use cgka_traits::peeler::{
+        LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_REINIT, PqWelcomeWrapTarget,
+    };
+    use cgka_traits::storage::{
+        GroupStorage as _, IssuedPrivateKeyPackage, PrivateKeyPackageKind,
+        PrivateKeyPackageStorage as _,
+    };
+    use cgka_traits::{EncryptedPayload, SystemWallClock};
+    use openmls::prelude::{KeyPackage as MlsKeyPackage, MlsMessageBodyIn, MlsMessageIn};
+    use tls_codec::Deserialize as _;
+    use transport_nostr_peeler::NostrMlsPeeler;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let alice_home = AccountHome::open(alice_dir.path());
+    let alice_acc = alice_home.create_account("alice").unwrap();
+    let alice_keys = alice_home.load_signing_keys("alice").unwrap();
+    let alice_counters = Arc::new(SignerCounters::default());
+    let alice_ext_signer = Arc::new(CountingExternalSigner {
+        keys: alice_keys,
+        counters: Arc::clone(&alice_counters),
+    });
+    let alice_sealer = NostrInboxSealer::new(alice_ext_signer, Arc::new(SystemWallClock));
+
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob_home = AccountHome::open(bob_dir.path());
+    let bob_acc = bob_home.create_account("bob").unwrap();
+    let bob_keys = bob_home.load_signing_keys("bob").unwrap();
+    let bob_strict_app = app_with_shared_plane(
+        &bob_dir,
+        relay.clone(),
+        fetcher.clone(),
+        MarmotDeployment::white_noise(),
+        WelcomeReceivePolicy::StrictPqOnly,
+    );
+
+    let mut bob = crate::client::boxed(|| bob_strict_app.client("bob"))
+        .await
+        .unwrap();
+    let bob_pub_kp = bob.publish_key_package().await.unwrap();
+    let bob_pub_ref = key_package_ref_bytes(&bob_pub_kp);
+    let bob_storage = bob_strict_app.account_storage("bob").unwrap();
+    let pub_wrap = bob_storage
+        .welcome_wrap_key(&bob_pub_ref)
+        .unwrap()
+        .expect("published 0x8014 KeyPackage persists wrap_sk");
+
+    let offer_ref = vec![0x42; 32];
+    let old_gid = GroupId::new(vec![0x11; 16]);
+    let now_secs = unix_now_seconds();
+    bob_storage
+        .put_issued_private_key_package(&IssuedPrivateKeyPackage {
+            key_package_ref: offer_ref.clone(),
+            recipient_slot: [0u8; 32],
+            not_before: now_secs.saturating_sub(60),
+            not_after: now_secs + 1_800_000,
+            key_package: bob_pub_kp.bytes().to_vec(),
+            issued_at: now_secs,
+            hand_off_queued: false,
+            counted: false,
+            request_id: None,
+            kind: PrivateKeyPackageKind::ReInitOffer {
+                old_group_id: old_gid.clone(),
+                old_leaf_index: 0,
+                old_leaf_signature_key: vec![0u8; 32],
+                target_ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                answered_request_ids: vec![],
+            },
+        })
+        .unwrap();
+    bob_storage
+        .put_welcome_wrap_key(&LocalWelcomeWrapKey {
+            key_package_ref: offer_ref.clone(),
+            kem_id: pub_wrap.kem_id,
+            wrap_pk: pub_wrap.wrap_pk.clone(),
+            wrap_sk: pub_wrap.wrap_sk.clone(),
+            created_at: Timestamp(now_secs),
+            not_after: Some(Timestamp(now_secs + 1_800_000)),
+            delivery_kind: PQ_WELCOME_DELIVERY_KIND_REINIT,
+        })
+        .unwrap();
+
+    // Part 1: Sealing a `delivery_kind = 2` kind 442 ReInit Welcome uses zero external-signer calls,
+    // `StrictPqOnly` unseals it cleanly with `delivery_kind = 2`, and `StrictPqOnly` rejects
+    // an `i`-tagged legacy kind 444 ReInit Welcome while leaving `ReInitOffer` + `wrap_sk` intact.
+    let mut reinit_meta = WelcomeMetadata::reinit_offer(
+        offer_ref.clone(),
+        vec![TransportEndpoint("wss://relay.example".into())],
+    );
+    reinit_meta.pq_wrap = Some(PqWelcomeWrapTarget {
+        kem_id: pub_wrap.kem_id,
+        wrap_pk: pub_wrap.wrap_pk.clone(),
+        key_package_ref: offer_ref.clone(),
+        delivery_kind: PQ_WELCOME_DELIVERY_KIND_REINIT,
+    });
+    let reinit_outbound = OutboundWelcome {
+        local_id: MessageId::new(vec![0x51; 32]),
+        recipient: MemberId::new(hex::decode(&bob_acc.account_id_hex).unwrap()),
+        payload: EncryptedPayload {
+            ciphertext: vec![0xaa, 0xbb, 0xcc, 0xdd],
+            aad: vec![],
+        },
+        metadata: Some(reinit_meta),
+    };
+    alice_counters.reset();
+    let pq_442_msg = alice_sealer.seal_welcome(&reinit_outbound).await.unwrap();
+    assert_eq!(alice_counters.get_public_keys.load(Ordering::SeqCst), 0);
+    assert_eq!(alice_counters.nip44_encrypts.load(Ordering::SeqCst), 0);
+    assert_eq!(alice_counters.nip04_encrypts.load(Ordering::SeqCst), 0);
+    assert!(
+        alice_counters.sign_event_kinds.lock().unwrap().is_empty(),
+        "sealing kind 442 delivery_kind=2 ReInit Welcome must make zero signer calls"
+    );
+
+    let mut legacy_outbound = reinit_outbound.clone();
+    legacy_outbound.local_id = MessageId::new(vec![0x52; 32]);
+    if let Some(meta) = &mut legacy_outbound.metadata {
+        meta.pq_wrap = None;
+    }
+    let legacy_444_msg = alice_sealer.seal_welcome(&legacy_outbound).await.unwrap();
+    let legacy_444_ev = NostrTransportEvent::from_transport_message(&legacy_444_msg).unwrap();
+
+    let bob_strict_sealer = NostrInboxSealer::new(Arc::new(bob_keys), Arc::new(SystemWallClock))
+        .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly)
+        .with_welcome_wrap_key_source(Arc::new(bob_storage.clone()));
+    assert!(
+        matches!(
+            bob_strict_sealer.unseal(&legacy_444_msg).await,
+            Err(cgka_traits::error::PeelerError::LegacyWelcomeRejected)
+        ),
+        "StrictPqOnly must reject legacy i-tagged kind 444 ReInit Welcome"
+    );
+    let peeled_442 = bob_strict_sealer
+        .unseal(&pq_442_msg)
+        .await
+        .expect("StrictPqOnly must accept kind 442 delivery_kind=2 ReInit Welcome");
+    assert!(matches!(
+        peeled_442.content,
+        cgka_traits::ingest::PeeledContent::Welcome {
+            pq_welcome: Some(PqWelcomeProvenance {
+                delivery_kind: PQ_WELCOME_DELIVERY_KIND_REINIT,
+                ref key_package_ref,
+            }),
+            ..
+        } if key_package_ref == &offer_ref
+    ));
+
+    // Runtime `AppClient` under `StrictPqOnly`: a refused `i`-tagged kind 444 joins nothing and
+    // leaves `offer_ref` + `wrap_sk` intact. Its dummy MLS body cannot prove which layer refused
+    // it; the sealer check above owns the policy routing.
+    deliver_event_at(&mut bob, &legacy_444_ev, Timestamp(now_secs)).await;
+    bob.sync().await.unwrap();
+    assert!(bob_strict_app.groups("bob").unwrap().is_empty());
+    assert!(
+        bob_storage
+            .issued_private_key_package(&offer_ref)
+            .unwrap()
+            .is_some()
+    );
+    assert!(bob_storage.welcome_wrap_key(&offer_ref).unwrap().is_some());
+    drop(bob);
+
+    // Part 2: Workerless `MarmotAppRuntime::forget_group_local` (external-signing account without
+    // a registered external signer -> `write_without_worker`) atomically deletes the forgotten
+    // group's ReInit offers, OpenMLS private bundles, and `delivery_kind = 2` `wrap_sk`,
+    // while leaving unrelated groups' ReInit offers and published `delivery_kind = 1` wrap keys intact.
+    let wl_dir = tempfile::tempdir().unwrap();
+    let wl_home = AccountHome::open(wl_dir.path());
+    let wl_keys = Keys::generate();
+    let wl_id_hex = wl_keys.public_key().to_hex();
+    let _wl_acc = wl_home.add_external_signer_account(&wl_id_hex).unwrap();
+    let wl_app = MarmotApp::with_relay_and_config(
+        wl_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+    )
+    .with_test_relay_client(relay.clone())
+    .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
+    assert!(
+        wl_app
+            .supported_app_component_ids()
+            .contains(&GROUP_REINIT_COMPONENT_ID)
+    );
+    let relay_wl_clone = relay;
+    let wl_storage = wl_app.account_storage(&wl_id_hex).unwrap();
+    let wl_signer = Arc::new(CountingExternalSigner {
+        keys: wl_keys,
+        counters: Arc::new(SignerCounters::default()),
+    });
+
+    let wl_crypto = new_crypto();
+    let mut wl_components = default_group_components();
+    wl_components.extend([
+        GROUP_REINIT_COMPONENT_ID,
+        NOSTR_ROUTING_COMPONENT_ID,
+        NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    ]);
+    let mut tmp_engine = EngineBuilder::new(wl_storage.clone())
+        .identity(hex::decode(&wl_id_hex).unwrap())
+        .account_identity_proof_signer(wl_signer)
+        .protocol_profile(ProtocolProfile::Current)
+        .supported_app_components(wl_components)
+        .peeler(Box::new(NostrMlsPeeler::new(
+            Arc::new(OsEntropy),
+            Arc::new(SystemWallClock),
+        )))
+        .build()
+        .unwrap();
+    let (gid_a, _) = tmp_engine
+        .create_group(CreateGroupRequest {
+            name: "wl-a".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let (gid_b, _) = tmp_engine
+        .create_group(CreateGroupRequest {
+            name: "wl-b".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let kp_a = tmp_engine.fresh_key_package().unwrap();
+    let kp_b = tmp_engine.fresh_key_package().unwrap();
+    let kp_pub = tmp_engine.fresh_key_package().unwrap();
+    drop(tmp_engine);
+
+    let decode_mls_ref = |wire: &KeyPackage| -> Vec<u8> {
+        let msg = MlsMessageIn::tls_deserialize_exact(wire.bytes()).unwrap();
+        let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract() else {
+            panic!("expected KeyPackage");
+        };
+        let kp: MlsKeyPackage = kp_in
+            .validate(&wl_crypto, openmls::prelude::ProtocolVersion::Mls10)
+            .unwrap();
+        kp.hash_ref(&wl_crypto).unwrap().as_slice().to_vec()
+    };
+    let ref_a = decode_mls_ref(&kp_a);
+    let ref_b = decode_mls_ref(&kp_b);
+    let ref_pub = decode_mls_ref(&kp_pub);
+
+    for (kp_wire, kp_ref, gid) in [(&kp_a, &ref_a, &gid_a), (&kp_b, &ref_b, &gid_b)] {
+        let meta = key_package_metadata(kp_wire).unwrap();
+        let wrap = wl_storage.welcome_wrap_key(kp_ref).unwrap().unwrap();
+        wl_storage
+            .put_issued_private_key_package(&IssuedPrivateKeyPackage {
+                key_package_ref: kp_ref.to_vec(),
+                recipient_slot: [0u8; 32],
+                not_before: meta.not_before,
+                not_after: meta.not_after,
+                key_package: kp_wire.bytes().to_vec(),
+                issued_at: now_secs,
+                hand_off_queued: false,
+                counted: false,
+                request_id: None,
+                kind: PrivateKeyPackageKind::ReInitOffer {
+                    old_group_id: gid.clone(),
+                    old_leaf_index: 0,
+                    old_leaf_signature_key: meta.leaf_signature_key.clone(),
+                    target_ciphersuite: meta.ciphersuite,
+                    answered_request_ids: vec![],
+                },
+            })
+            .unwrap();
+        wl_storage
+            .put_welcome_wrap_key(&LocalWelcomeWrapKey {
+                delivery_kind: PQ_WELCOME_DELIVERY_KIND_REINIT,
+                ..wrap
+            })
+            .unwrap();
+    }
+    let _ = alice_acc;
+    assert_eq!(wl_storage.stored_key_package_bundles().unwrap().len(), 3);
+
+    let runtime = wl_app.runtime();
+    runtime.start().await.unwrap();
+    assert!(
+        runtime
+            .forget_group_local(&wl_id_hex, &gid_a)
+            .await
+            .unwrap()
+    );
+    runtime.shutdown_and_close().await.unwrap();
+    drop(wl_storage);
+
+    let wl_app_reopened = MarmotApp::with_relay_and_config(
+        wl_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+    )
+    .with_test_relay_client(relay_wl_clone);
+    let wl_storage = wl_app_reopened.account_storage(&wl_id_hex).unwrap();
+
+    let has_bundle = |target_ref: &[u8]| -> bool {
+        wl_storage
+            .stored_key_package_bundles()
+            .unwrap()
+            .into_iter()
+            .any(|row| {
+                serde_json::from_slice::<openmls::prelude::KeyPackageBundle>(&row.value)
+                    .ok()
+                    .and_then(|b| b.key_package().hash_ref(&wl_crypto).ok())
+                    .is_some_and(|r| r.as_slice() == target_ref)
+            })
+    };
+
+    assert!(wl_storage.get_group(&gid_a).is_err());
+    assert!(wl_storage.is_group_forgotten(&gid_a).unwrap());
+    assert!(
+        wl_storage
+            .issued_private_key_package(&ref_a)
+            .unwrap()
+            .is_none()
+    );
+    assert!(wl_storage.welcome_wrap_key(&ref_a).unwrap().is_none());
+    assert!(!has_bundle(&ref_a));
+
+    assert!(wl_storage.get_group(&gid_b).is_ok());
+    assert!(
+        wl_storage
+            .issued_private_key_package(&ref_b)
+            .unwrap()
+            .is_some()
+    );
+    assert!(wl_storage.welcome_wrap_key(&ref_b).unwrap().is_some());
+    assert!(has_bundle(&ref_b));
+
+    assert!(wl_storage.welcome_wrap_key(&ref_pub).unwrap().is_some());
+    assert!(has_bundle(&ref_pub));
+    // `has_bundle` decodes rows, so it cannot tell a deleted row from an
+    // unreadable one; the count pins that `ref_a`'s row is gone.
+    assert_eq!(wl_storage.stored_key_package_bundles().unwrap().len(), 2);
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
+    use cgka_engine::{EngineBuilder, OsEntropy};
+    use cgka_traits::CgkaEngine as _;
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    use cgka_traits::SystemWallClock;
+    use cgka_traits::app_components::{
+        AppComponentData, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
+        default_group_components, encode_nostr_routing_v1,
+    };
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
+    use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult};
+    use cgka_traits::group::ProtocolProfile;
+    use cgka_traits::ingest::IngestOutcome;
+    use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
+    use cgka_traits::ratchet_tree_reference::{
+        RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL, RATCHET_TREE_REFERENCE_VERSION,
+        RatchetTreeReference,
+    };
+    use sha2::{Digest, Sha256};
+    use transport_nostr_peeler::{KIND_MARMOT_PQ_WELCOME_RUMOR, NostrMlsPeeler};
+
+    const PQ_SUITE_ID: u16 = 0x0020;
+
+    for inline_ratchet_tree in [true, false] {
+        let blossom = LocalBlossomServer::start().await;
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+
+        // Alice (creator/initiator with 0x8014 + 0x0020).
+        let alice_dir = tempfile::tempdir().unwrap();
+        let alice_home = AccountHome::open(alice_dir.path());
+        let alice_acc = alice_home.create_account("alice").unwrap();
+        let alice_keys = alice_home.load_signing_keys("alice").unwrap();
+        let alice_id = alice_acc.account_id_hex.clone();
+        let alice_member = MemberId::new(hex::decode(&alice_id).unwrap());
+        let alice_counters = Arc::new(SignerCounters::default());
+        let alice_signer = Arc::new(CountingExternalSigner {
+            keys: alice_keys.clone(),
+            counters: Arc::clone(&alice_counters),
+        });
+        let alice_sealer = NostrInboxSealer::new(
+            Arc::clone(&alice_signer) as Arc<dyn MarmotNostrSigner>,
+            Arc::new(SystemWallClock),
+        );
+        let mut pq_components = default_group_components();
+        pq_components.extend([
+            GROUP_REINIT_COMPONENT_ID,
+            NOSTR_ROUTING_COMPONENT_ID,
+            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+        ]);
+        let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let mut alice = EngineBuilder::new(alice_storage.clone())
+            .identity(alice_member.as_slice().to_vec())
+            .account_identity_proof_signer(
+                Arc::clone(&alice_signer) as Arc<dyn AccountIdentityProofSigner>
+            )
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(app_feature_registry())
+            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
+            .supported_app_components(pq_components)
+            .peeler(Box::new(NostrMlsPeeler::new(
+                Arc::new(OsEntropy),
+                Arc::new(SystemWallClock),
+            )))
+            .build()
+            .unwrap();
+
+        // Bob (MarmotApp client upgraded with StrictPqOnly, loopback Blossom, 0x0020 + 0x8014).
+        let bob_dir = tempfile::tempdir().unwrap();
+        let bob_home = AccountHome::open(bob_dir.path());
+        let bob_acc = bob_home.create_account("bob").unwrap();
+        let bob_keys = bob_home.load_signing_keys("bob").unwrap();
+        let bob_id = bob_acc.account_id_hex.clone();
+        let bob_member = MemberId::new(hex::decode(&bob_id).unwrap());
+        let bob_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
+        let mut bob_app =
+            MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", bob_cfg)
+                .with_test_relay_client(relay.clone())
+                .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
+        bob_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            None,
+            relay.clone(),
+            fetcher.clone(),
+            false,
+        );
+        remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
+
+        // Carol (pre-0x8014 legacy peer supporting 0x0020 ReInit without 0x8014 wrap key).
+        let carol_dir = tempfile::tempdir().unwrap();
+        let carol_home = AccountHome::open(carol_dir.path());
+        let carol_acc = carol_home.create_account("carol").unwrap();
+        let carol_keys = carol_home.load_signing_keys("carol").unwrap();
+        let carol_id = carol_acc.account_id_hex.clone();
+        let carol_member = MemberId::new(hex::decode(&carol_id).unwrap());
+        let carol_signer = Arc::new(CountingExternalSigner {
+            keys: carol_keys.clone(),
+            counters: Arc::new(SignerCounters::default()),
+        });
+        let mut legacy_components = default_group_components();
+        legacy_components.extend([GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID]);
+        let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let mut carol = EngineBuilder::new(carol_storage.clone())
+            .identity(carol_member.as_slice().to_vec())
+            .account_identity_proof_signer(carol_signer)
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(app_feature_registry())
+            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
+            .supported_app_components(legacy_components)
+            .peeler(Box::new(NostrMlsPeeler::new(
+                Arc::new(OsEntropy),
+                Arc::new(SystemWallClock),
+            )))
+            .build()
+            .unwrap();
+        let carol_sealer = NostrInboxSealer::new(Arc::new(carol_keys), Arc::new(SystemWallClock));
+
+        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
+            .await
+            .unwrap();
+        let bob_kp = bob.publish_key_package().await.unwrap();
+        let mut carol_kp = carol.fresh_key_package().unwrap();
+        carol_kp.source = Some(cgka_traits::engine::KeyPackageSource {
+            event_id: MessageId::new(vec![0xCC; 32]),
+        });
+
+        let routing_data = encode_nostr_routing_v1(
+            &NostrRoutingV1::new([0x99; 32], vec!["wss://relay.example".into()]).unwrap(),
+        )
+        .unwrap();
+        let (old_gid, created) = alice
+            .create_group(CreateGroupRequest {
+                name: format!("app-pq-reinit-{inline_ratchet_tree}"),
+                description: String::new(),
+                members: vec![bob_kp, carol_kp],
+                required_features: vec![],
+                app_components: vec![AppComponentData {
+                    component_id: NOSTR_ROUTING_COMPONENT_ID,
+                    data: routing_data,
+                }],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated");
+        };
+        let w_bob_founding = welcomes
+            .iter()
+            .find(|w| w.recipient == bob_member)
+            .unwrap()
+            .clone();
+        let w_carol_founding = welcomes
+            .iter()
+            .find(|w| w.recipient == carol_member)
+            .unwrap()
+            .clone();
+        let bob_founding_msg = alice_sealer.seal_welcome(&w_bob_founding).await.unwrap();
+        let bob_founding_ev =
+            NostrTransportEvent::from_transport_message(&bob_founding_msg).unwrap();
+        deliver_event_at(&mut bob, &bob_founding_ev, Timestamp(unix_now_seconds())).await;
+        bob.sync().await.unwrap();
+        bob.accept_group_invite(&old_gid).unwrap();
+
+        let carol_founding_msg = alice_sealer.seal_welcome(&w_carol_founding).await.unwrap();
+        let carol_founding_peeled = carol_sealer.unseal(&carol_founding_msg).await.unwrap();
+        assert_eq!(
+            carol
+                .join_welcome(carol_founding_msg, carol_founding_peeled)
+                .unwrap(),
+            old_gid
+        );
+        drop(bob);
+
+        // Exchange kind 462 -> kind 463 (0x8014 for Bob, non-0x8014 for Carol).
+        let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
+        let req_id = "ab".repeat(32);
+        let req_ts = unix_now_seconds();
+        let SendResult::ApplicationMessage { msg: req_msg, .. } = alice
+            .send_reinit_key_package_request(&old_gid, pq_suite, Some(req_id.clone()))
+            .unwrap()
+        else {
+            panic!("expected kind 462 ApplicationMessage");
+        };
+
+        let alice_mls_old = openmls::group::MlsGroup::load(
+            alice_storage.mls_storage(),
+            &openmls::group::GroupId::from_slice(old_gid.as_slice()),
+        )
+        .unwrap()
+        .unwrap();
+        let alice_leaf_idx = alice_mls_old.own_leaf_index().u32();
+        let req_app_ev = MarmotAppEvent::new(
+            alice_id.clone(),
+            req_ts,
+            cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
+            Vec::new(),
+            cgka_engine::reinit::ReInitKeyPackageRequestV1::new(PQ_SUITE_ID, req_id)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+
+        let bob_storage = bob_app.account_storage("bob").unwrap();
+        let bob_signer = Arc::new(CountingExternalSigner {
+            keys: bob_keys.clone(),
+            counters: Arc::new(SignerCounters::default()),
+        });
+        let mut bob_tmp = EngineBuilder::new(bob_storage.clone())
+            .identity(bob_member.as_slice().to_vec())
+            .account_identity_proof_signer(bob_signer)
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(app_feature_registry())
+            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
+            .supported_app_components(bob_app.supported_app_component_ids())
+            .peeler(Box::new(NostrMlsPeeler::new(
+                Arc::new(OsEntropy),
+                Arc::new(SystemWallClock),
+            )))
+            .build()
+            .unwrap();
+        bob_tmp.hydrate_all_stored_groups().unwrap();
+        assert_eq!(
+            bob_tmp.ingest(req_msg.clone()).unwrap(),
+            IngestOutcome::Processed
+        );
+        let Some(SendResult::ApplicationMessage {
+            msg: bob_offer_msg, ..
+        }) = bob_tmp
+            .respond_to_reinit_request(&old_gid, alice_leaf_idx, &alice_member, &req_app_ev)
+            .unwrap()
+        else {
+            panic!("expected kind 463 ApplicationMessage from Bob");
+        };
+        drop(bob_tmp);
+
+        assert_eq!(carol.ingest(req_msg).unwrap(), IngestOutcome::Processed);
+        let Some(SendResult::ApplicationMessage {
+            msg: carol_offer_msg,
+            ..
+        }) = carol
+            .respond_to_reinit_request(&old_gid, alice_leaf_idx, &alice_member, &req_app_ev)
+            .unwrap()
+        else {
+            panic!("expected kind 463 ApplicationMessage from Carol");
+        };
+
+        assert_eq!(
+            alice.ingest(bob_offer_msg).unwrap(),
+            IngestOutcome::Processed
+        );
+        assert_eq!(
+            alice.ingest(carol_offer_msg).unwrap(),
+            IngestOutcome::Processed
+        );
+        assert_eq!(
+            bob_storage
+                .list_welcome_wrap_keys()
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                .count(),
+            1
+        );
+
+        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
+            .await
+            .unwrap();
+
+        // Phase 1 & Phase 2 on Alice.
+        let SendResult::GroupEvolution {
+            msg: p1_msg,
+            pending: p1_pending,
+            ..
+        } = alice
+            .prepare_reinit_commit(&old_gid, pq_suite, None)
+            .unwrap()
+        else {
+            panic!("expected Phase 1 ReInit Commit");
+        };
+        alice.confirm_published(p1_pending).unwrap();
+        alice
+            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+            .unwrap();
+        let mut phase2 = alice
+            .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
+            .unwrap();
+        assert_eq!(
+            phase2.external_ratchet_tree.is_none(),
+            inline_ratchet_tree,
+            "the external-tree iteration must exercise the hold and fetch path"
+        );
+        let new_gid = phase2.new_group_id.clone();
+
+        let ext_tree_opt = phase2.external_ratchet_tree.clone();
+        let ext_blob_sha256 = if let Some(tree_bytes) = ext_tree_opt.as_deref() {
+            let new_mls = openmls::group::MlsGroup::load(
+                alice_storage.mls_storage(),
+                &openmls::group::GroupId::from_slice(new_gid.as_slice()),
+            )
+            .unwrap()
+            .unwrap();
+            let c = new_crypto();
+            let secret = new_mls
+                .export_secret(
+                    &c,
+                    RATCHET_TREE_EXPORTER_LABEL,
+                    RATCHET_TREE_EXPORTER_CONTEXT,
+                    32,
+                )
+                .unwrap();
+            let tree_key = RatchetTreeBlobKey::try_from_slice(secret.as_slice()).unwrap();
+            let blob = encrypt_ratchet_tree_blob(tree_bytes, &tree_key, [0x77; 12]).unwrap();
+            let sha256: [u8; 32] = Sha256::digest(&blob).into();
+            blossom.set_bytes(&sha256, blob.clone());
+            let reference = RatchetTreeReference {
+                version: RATCHET_TREE_REFERENCE_VERSION,
+                blob_sha256: sha256,
+                blob_size: blob.len() as u32,
+                available_until: unix_now_seconds() + 86_400,
+                locators: vec![blossom.locator(&sha256)],
+            };
+            for w in &mut phase2.welcomes {
+                if let Some(meta) = &mut w.metadata {
+                    meta.ratchet_tree_reference = Some(reference.clone());
+                }
+            }
+            Some(sha256)
+        } else {
+            None
+        };
+
+        let w_bob = phase2
+            .welcomes
+            .iter()
+            .find(|w| w.recipient == bob_member)
+            .unwrap();
+        assert_eq!(
+            w_bob
+                .metadata
+                .as_ref()
+                .and_then(|m| m.pq_wrap.as_ref())
+                .map(|p| p.delivery_kind),
+            Some(PQ_WELCOME_DELIVERY_KIND_REINIT)
+        );
+        let w_carol = phase2
+            .welcomes
+            .iter()
+            .find(|w| w.recipient == carol_member)
+            .unwrap();
+        assert!(
+            w_carol
+                .metadata
+                .as_ref()
+                .and_then(|m| m.pq_wrap.as_ref())
+                .is_none(),
+            "non-0x8014 peer Carol must fall back to legacy kind 444"
+        );
+
+        alice_counters.reset();
+        let bob_welcome_msg = alice_sealer.seal_welcome(w_bob).await.unwrap();
+        assert_eq!(alice_counters.get_public_keys.load(Ordering::SeqCst), 0);
+        assert_eq!(alice_counters.nip44_encrypts.load(Ordering::SeqCst), 0);
+        assert_eq!(alice_counters.nip04_encrypts.load(Ordering::SeqCst), 0);
+        assert!(alice_counters.sign_event_kinds.lock().unwrap().is_empty());
+
+        let bob_wrap_ev = NostrTransportEvent::from_transport_message(&bob_welcome_msg).unwrap();
+        let bob_wrap_sdk =
+            NostrEvent::from_json(serde_json::to_string(&bob_wrap_ev).unwrap()).unwrap();
+        let bob_seal = NostrEvent::from_json(
+            nostr::nips::nip44::decrypt(
+                bob_keys.secret_key(),
+                &bob_wrap_sdk.pubkey,
+                &bob_wrap_sdk.content,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bob_seal.kind, Kind::Seal);
+        let bob_rumor: serde_json::Value = serde_json::from_str(
+            &nostr::nips::nip44::decrypt(
+                bob_keys.secret_key(),
+                &bob_seal.pubkey,
+                &bob_seal.content,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bob_rumor["kind"].as_u64(),
+            Some(u64::from(KIND_MARMOT_PQ_WELCOME_RUMOR))
+        );
+        assert!(bob_rumor.get("sig").is_none());
+
+        let carol_welcome_msg = alice_sealer.seal_welcome(w_carol).await.unwrap();
+
+        // Deliver Bob's kind 442 ReInit Welcome BEFORE Phase-1 settles on Bob.
+        deliver_event_at(&mut bob, &bob_wrap_ev, Timestamp(unix_now_seconds())).await;
+        bob.sync().await.unwrap();
+        if let Some(sha) = ext_blob_sha256 {
+            // Held external ReInit Welcome defers via DeferredReInit WITHOUT burning attempts or hitting Blossom.
+            assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+            assert_eq!(blossom.gets_for(&sha), 0);
+            let held = bob_storage
+                .app_storage()
+                .list_held_ratchet_tree_welcomes()
+                .unwrap();
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].attempts, 0);
+        }
+        assert_eq!(
+            bob_storage
+                .list_welcome_wrap_keys()
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                .count(),
+            1
+        );
+
+        // Settle Phase-1 on Bob -> wakes external fetch (if any) & auto-accepts G_new.
+        let p1_ev = NostrTransportEvent::from_transport_message(&p1_msg).unwrap();
+        deliver_event_at(&mut bob, &p1_ev, Timestamp(unix_now_seconds())).await;
+        bob.sync().await.unwrap();
+        // Phase 1 settles on the engine's own convergence clock (pass opened
+        // at ingest + the pinned v1 quiescence window), not on the delivery's
+        // `received_at`, and `MarmotApp` exposes no clock seam: default-feature
+        // builds cannot shorten the window, so wait it out for real.
+        tokio::time::sleep(Duration::from_millis(
+            marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 50,
+        ))
+        .await;
+        bob.retry_group_convergence(&old_gid).await.unwrap();
+        if let Some(sha) = ext_blob_sha256 {
+            assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+            assert_eq!(blossom.gets_for(&sha), 1);
+            assert!(
+                bob_storage
+                    .app_storage()
+                    .list_held_ratchet_tree_welcomes()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let new_gid_hex = hex::encode(new_gid.as_slice());
+        let bob_new_group = bob_app
+            .group("bob", &new_gid_hex)
+            .unwrap()
+            .expect("Bob joined G_new automatically after Phase-1 settled");
+        assert!(
+            !bob_new_group.pending_confirmation,
+            "ReInit successor Welcome must auto-accept (pending_confirmation == false)"
+        );
+        assert_eq!(
+            bob_storage
+                .list_welcome_wrap_keys()
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+                .count(),
+            0,
+            "joining G_new must delete delivery_kind=2 wrap_sk"
+        );
+        assert!(
+            bob_storage
+                .private_key_package_storage()
+                .unwrap()
+                .list_issued_private_key_packages()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Settle Carol and join via legacy i-tagged kind 444.
+        assert!(matches!(
+            carol.ingest(p1_msg).unwrap(),
+            IngestOutcome::Buffered { .. } | IngestOutcome::Processed
+        ));
+        carol
+            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+            .unwrap();
+        let carol_peeled = carol_sealer.unseal(&carol_welcome_msg).await.unwrap();
+        assert_eq!(
+            carol
+                .join_welcome_with_ratchet_tree(
+                    carol_welcome_msg,
+                    carol_peeled,
+                    phase2.external_ratchet_tree.as_deref(),
+                )
+                .unwrap(),
+            new_gid
+        );
+
+        // Exchange 0x0020 application message on G_new end-to-end into MarmotApp.
+        let chat_payload = MarmotAppEvent::new(
+            alice_id.clone(),
+            unix_now_seconds(),
+            MARMOT_APP_EVENT_KIND_CHAT,
+            vec![],
+            "app-pq-reinit-ok",
+        )
+        .encode()
+        .unwrap();
+        let SendResult::ApplicationMessage { msg: chat_msg, .. } = alice
+            .send(SendIntent::AppMessage {
+                group_id: new_gid.clone(),
+                payload: chat_payload,
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected G_new AppMessage");
+        };
+        let chat_ev = NostrTransportEvent::from_transport_message(&chat_msg).unwrap();
+        deliver_event_at(&mut bob, &chat_ev, Timestamp(unix_now_seconds())).await;
+        bob.sync().await.unwrap();
+        assert!(
+            bob_app
+                .messages("bob")
+                .unwrap()
+                .iter()
+                .any(|m| m.group_id_hex == new_gid_hex && m.plaintext == "app-pq-reinit-ok"),
+            "Bob must decrypt post-ReInit 0x0020 messages through MarmotApp"
+        );
+    }
 }

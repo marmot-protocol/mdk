@@ -743,4 +743,182 @@ mod pq_simulator {
                 .any(|p| p == b"hello-from-reinit-nip59-defer")
         );
     }
+
+    #[tokio::test]
+    async fn reinit_multi_client_0x0001_to_0x0020_pq_welcome_442_and_mixed_fallback() {
+        use cgka_traits::StorageProvider as _;
+        use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+
+        for inline_ratchet_tree in [true, false] {
+            let bus = TransportBus::ordered();
+            let mut alice = ClientBuilder::new(pad32(b"sim-442-alice"))
+                .protocol_profile(ProtocolProfile::Current)
+                .reinit_supported(true)
+                .welcome_wrap_key_supported(true)
+                .supported_ciphersuites(vec![DEFAULT_CIPHERSUITE, PQ_SUITE])
+                .attach(&bus);
+            let mut bob = ClientBuilder::new(pad32(b"sim-442-bob"))
+                .protocol_profile(ProtocolProfile::Current)
+                .reinit_supported(true)
+                .welcome_wrap_key_supported(true)
+                .supported_ciphersuites(vec![DEFAULT_CIPHERSUITE, PQ_SUITE])
+                .attach(&bus);
+            // Carol omits 0x8014 to exercise per-recipient legacy kind 444 fallback alongside kind 442.
+            let mut carol = ClientBuilder::new(pad32(b"sim-442-carol"))
+                .protocol_profile(ProtocolProfile::Current)
+                .reinit_supported(true)
+                .welcome_wrap_key_supported(false)
+                .supported_ciphersuites(vec![DEFAULT_CIPHERSUITE, PQ_SUITE])
+                .attach(&bus);
+
+            let bob_kp = bob.fresh_key_package().await;
+            let carol_kp = carol.fresh_key_package().await;
+            let (old_gid, pending) = alice
+                .create_group_with_admins_maybe_pending(
+                    "Sim 442 Mixed ReInit",
+                    vec![bob_kp, carol_kp],
+                    vec![],
+                    vec![],
+                )
+                .await;
+            assert!(pending.is_none());
+            bus.deliver_all();
+            assert!(bob.tick().await.iter().all(Result::is_ok));
+            assert!(carol.tick().await.iter().all(Result::is_ok));
+            bob.select_default_group(old_gid.clone());
+            carol.select_default_group(old_gid.clone());
+
+            exchange_offers_over_bus(&mut alice, &old_gid, &mut [&mut bob, &mut carol], &bus).await;
+            assert_eq!(bob.storage().list_welcome_wrap_keys().unwrap().len(), 2);
+            assert!(
+                bob.storage()
+                    .list_welcome_wrap_keys()
+                    .unwrap()
+                    .iter()
+                    .any(|k| k.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
+            );
+            assert_eq!(carol.storage().list_welcome_wrap_keys().unwrap().len(), 0);
+
+            let SendResult::GroupEvolution {
+                msg: phase1_msg,
+                pending: phase1_pending,
+                ..
+            } = alice
+                .engine_mut()
+                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+                .expect("prepare Phase-1 ReInit commit")
+            else {
+                panic!("expected GroupEvolution from prepare_reinit_commit");
+            };
+            alice
+                .engine_mut()
+                .confirm_published(phase1_pending)
+                .expect("confirm Phase-1 publish");
+            alice.broadcast_transport(phase1_msg);
+            bus.deliver_all();
+
+            for peer in [&mut alice, &mut bob, &mut carol] {
+                let outcomes = peer.tick().await;
+                assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+                peer.engine_mut()
+                    .advance_convergence_inputs_until_settled(&old_gid, u64::MAX)
+                    .expect("settle Phase-1 convergence");
+            }
+
+            let phase2 = alice
+                .engine_mut()
+                .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
+                .expect("complete Phase-2 G_new creation");
+            let new_gid = phase2.new_group_id.clone();
+
+            let w_bob = phase2
+                .welcomes
+                .iter()
+                .find(|w| w.recipient == bob.member_id())
+                .unwrap();
+            assert_eq!(
+                w_bob
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.pq_wrap.as_ref())
+                    .map(|p| p.delivery_kind),
+                Some(PQ_WELCOME_DELIVERY_KIND_REINIT)
+            );
+            let w_carol = phase2
+                .welcomes
+                .iter()
+                .find(|w| w.recipient == carol.member_id())
+                .unwrap();
+            assert!(
+                w_carol
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.pq_wrap.as_ref())
+                    .is_none()
+            );
+
+            alice
+                .publish_reinit_welcomes(&phase2.welcomes)
+                .await
+                .expect("seal & publish kind 442 + fallback kind 444 ReInit Welcomes");
+            bus.deliver_all();
+
+            let ext_tree = phase2.external_ratchet_tree.as_deref();
+            for peer in [&mut bob, &mut carol] {
+                let outcomes = peer.tick_ingest_only_with_ratchet_tree(ext_tree).await;
+                assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+                peer.select_default_group(new_gid.clone());
+                assert_eq!(peer.epoch(), EpochId(1));
+                assert_eq!(peer.engine().group_ciphersuite(&new_gid).unwrap(), PQ_SUITE);
+            }
+
+            // Bob's delivery_kind=2 wrap_sk + ReInit offer bundle are atomically deleted upon join.
+            assert!(
+                !bob.storage()
+                    .list_welcome_wrap_keys()
+                    .unwrap()
+                    .iter()
+                    .any(|k| k.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT),
+                "delivery_kind=2 wrap_sk must be atomically cleaned after G_new join"
+            );
+            assert!(
+                bob.storage()
+                    .private_key_package_storage()
+                    .unwrap()
+                    .list_issued_private_key_packages()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            alice.select_default_group(new_gid.clone());
+            let upd = bob.self_update().await;
+            bob.confirm(upd).await;
+            bus.deliver_all();
+            assert!(alice.tick().await.iter().all(Result::is_ok));
+            assert!(carol.tick().await.iter().all(Result::is_ok));
+            alice.send_app("sim-442-ok").await;
+            bus.deliver_all();
+            assert!(bob.tick().await.iter().all(Result::is_ok));
+            assert!(carol.tick().await.iter().all(Result::is_ok));
+            assert!(
+                bob.received_app_payloads()
+                    .iter()
+                    .any(|p| p == b"sim-442-ok")
+            );
+            assert!(
+                carol
+                    .received_app_payloads()
+                    .iter()
+                    .any(|p| p == b"sim-442-ok")
+            );
+
+            alice.restart();
+            bob.restart();
+            carol.restart();
+            for peer in [&alice, &bob, &carol] {
+                assert_eq!(peer.engine().epoch(&new_gid).unwrap(), EpochId(2));
+            }
+        }
+    }
 }

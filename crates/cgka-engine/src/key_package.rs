@@ -18,7 +18,8 @@ use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::maintenance::EntropySource;
 use cgka_traits::peeler::{
-    LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PqWelcomeWrapTarget,
+    LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PQ_WELCOME_DELIVERY_KIND_REINIT,
+    PqWelcomeWrapTarget,
 };
 use cgka_traits::storage::StorageProvider;
 use hpke_rs::{Hpke, Mode};
@@ -391,10 +392,24 @@ pub(crate) fn welcome_wrap_key_of_key_package(
     Ok(Some(wrap_key))
 }
 
-pub(crate) fn welcome_wrap_target_for_published_key_package(
+fn welcome_wrap_target_for_key_package(
     key_package: &MlsKeyPackage,
     key_package_ref: &[u8],
+    delivery_kind: u8,
 ) -> Result<Option<PqWelcomeWrapTarget>, EngineError> {
+    if key_package
+        .leaf_node()
+        .extensions()
+        .app_data_dictionary()
+        .is_some_and(|dict| {
+            dict.dictionary()
+                .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        })
+    {
+        return Err(EngineError::Serialize(
+            "KeyPackage LeafNode app_data_dictionary cannot carry 0x8014".into(),
+        ));
+    }
     let capabilities =
         crate::capabilities::advertised_capabilities_of_leaf(key_package.leaf_node());
     let wrap_key = welcome_wrap_key_of_key_package(key_package)?;
@@ -411,8 +426,30 @@ pub(crate) fn welcome_wrap_target_for_published_key_package(
         kem_id: key.kem_id,
         wrap_pk: key.public_key,
         key_package_ref: key_package_ref.to_vec(),
-        delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+        delivery_kind,
     }))
+}
+
+pub(crate) fn welcome_wrap_target_for_published_key_package(
+    key_package: &MlsKeyPackage,
+    key_package_ref: &[u8],
+) -> Result<Option<PqWelcomeWrapTarget>, EngineError> {
+    welcome_wrap_target_for_key_package(
+        key_package,
+        key_package_ref,
+        PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+    )
+}
+
+pub(crate) fn welcome_wrap_target_for_reinit_key_package(
+    key_package: &MlsKeyPackage,
+    key_package_ref: &[u8],
+) -> Result<Option<PqWelcomeWrapTarget>, EngineError> {
+    welcome_wrap_target_for_key_package(
+        key_package,
+        key_package_ref,
+        PQ_WELCOME_DELIVERY_KIND_REINIT,
+    )
 }
 
 fn decoded_key_package_metadata_inner(
@@ -614,6 +651,13 @@ impl KeyPackageRequirements {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WelcomeWrapKeyMode {
+    Omit,
+    Published,
+    ReInitOffer,
 }
 
 impl<S: StorageProvider> Engine<S> {
@@ -1053,7 +1097,7 @@ impl<S: StorageProvider> Engine<S> {
             None,
             None,
             None,
-            true,
+            WelcomeWrapKeyMode::Published,
         )
     }
 
@@ -1072,7 +1116,7 @@ impl<S: StorageProvider> Engine<S> {
             None,
             None,
             None,
-            false,
+            WelcomeWrapKeyMode::Omit,
         )
     }
 
@@ -1091,7 +1135,7 @@ impl<S: StorageProvider> Engine<S> {
             Some(supported_app_components),
             Some(lifetime),
             Some(reinit_leaf_proof),
-            false,
+            WelcomeWrapKeyMode::ReInitOffer,
         )
     }
 
@@ -1107,7 +1151,7 @@ impl<S: StorageProvider> Engine<S> {
         supported_override: Option<cgka_traits::app_components::AppComponentSet>,
         lifetime_override: Option<Lifetime>,
         reinit_leaf_proof: Option<Vec<u8>>,
-        include_welcome_wrap_key: bool,
+        wrap_key_mode: WelcomeWrapKeyMode,
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.ensure_ciphersuite_supported(ciphersuite)?;
         let caps = leaf_capabilities(
@@ -1142,7 +1186,12 @@ impl<S: StorageProvider> Engine<S> {
             )
             .leaf_node_capabilities(caps)
             .leaf_node_extensions(leaf_extensions);
-        let wrap_pair = if include_welcome_wrap_key
+        let wrap_delivery_kind = match wrap_key_mode {
+            WelcomeWrapKeyMode::Omit => None,
+            WelcomeWrapKeyMode::Published => Some(PQ_WELCOME_DELIVERY_KIND_PUBLISHED),
+            WelcomeWrapKeyMode::ReInitOffer => Some(PQ_WELCOME_DELIVERY_KIND_REINIT),
+        };
+        let wrap_pair = if let Some(delivery_kind) = wrap_delivery_kind
             && supported.contains(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
         {
             // Resolve cutoff before building/persisting the OpenMLS bundle so a
@@ -1167,7 +1216,7 @@ impl<S: StorageProvider> Engine<S> {
             ))
             .map_err(|e| EngineError::Backend(format!("key_package 0x8014 extension: {e:?}")))?;
             builder = builder.key_package_extensions(kp_extensions);
-            Some((wrap_key, wrap_sk, wrap_created_at))
+            Some((wrap_key, wrap_sk, wrap_created_at, delivery_kind))
         } else {
             None
         };
@@ -1182,7 +1231,7 @@ impl<S: StorageProvider> Engine<S> {
             .key_package()
             .hash_ref(provider.crypto())
             .map_err(|e| EngineError::Backend(format!("key_package ref: {e:?}")))?;
-        if let Some((wrap_key, wrap_sk, wrap_created_at)) = wrap_pair {
+        if let Some((wrap_key, wrap_sk, wrap_created_at, delivery_kind)) = wrap_pair {
             let local_wrap = LocalWelcomeWrapKey {
                 key_package_ref: kp_ref.as_slice().to_vec(),
                 kem_id: wrap_key.kem_id,
@@ -1190,7 +1239,7 @@ impl<S: StorageProvider> Engine<S> {
                 wrap_sk,
                 created_at: wrap_created_at,
                 not_after: Some(Timestamp(bundle.key_package().life_time().not_after())),
-                delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                delivery_kind,
             };
             if let Err(err) = storage.put_welcome_wrap_key(&local_wrap) {
                 let _ = OpenMlsStorageProvider::delete_key_package(provider.storage(), &kp_ref);
@@ -1246,6 +1295,16 @@ impl<S: StorageProvider> Engine<S> {
         use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
         OpenMlsStorageProvider::delete_key_package(provider.storage(), &hash_ref)
             .map_err(|e| EngineError::Backend(format!("key_package delete: {e:?}")))?;
+        // SQLite drops the wrap key in the same transaction as the bundle; a
+        // read keeps that path free of a second write transaction, while
+        // providers that keep the two apart still get the cleanup.
+        if self
+            .storage
+            .welcome_wrap_key(hash_ref.as_slice())?
+            .is_some()
+        {
+            self.storage.delete_welcome_wrap_key(hash_ref.as_slice())?;
+        }
         Ok(())
     }
 
@@ -2355,7 +2414,7 @@ mod tests {
                 None,
                 None,
                 None,
-                false,
+                WelcomeWrapKeyMode::Omit,
             )
             .unwrap();
         assert!(key_package_metadata(&no_ext_wire).is_err());

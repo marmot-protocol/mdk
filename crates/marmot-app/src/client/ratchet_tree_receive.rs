@@ -458,6 +458,7 @@ enum HeldPayloadInspection {
         group_id: GroupId,
     },
     DeferredSibling,
+    DeferredReInit,
     RejectedExternal {
         err: EngineError,
     },
@@ -625,23 +626,23 @@ impl AppClient {
             }
         };
 
-        let inspection = self
+        let tree_key_opt = match self
             .runtime
-            .inspect_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)?;
-        let tree_key = match inspection {
-            RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
-            RatchetTreeFetchInspection::AlreadyProcessed {
+            .inspect_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)
+        {
+            Ok(RatchetTreeFetchInspection::Ready { tree_key, .. }) => Some(tree_key),
+            Ok(RatchetTreeFetchInspection::AlreadyProcessed {
                 not_addressed_to_this_device,
-            } => {
+            }) => {
                 if not_addressed_to_this_device {
                     self.nudge_sign_in_if_not_addressed();
                 }
                 return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
             }
-            RatchetTreeFetchInspection::SiblingHeld { .. } => {
+            Ok(RatchetTreeFetchInspection::SiblingHeld { .. }) => {
                 return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
             }
-            RatchetTreeFetchInspection::Rejected(err) => {
+            Ok(RatchetTreeFetchInspection::Rejected(err)) => {
                 if matches!(err, EngineError::WelcomeNotAddressedToThisDevice) {
                     self.nudge_sign_in_if_not_addressed();
                 }
@@ -653,6 +654,10 @@ impl AppClient {
                     effects,
                 )));
             }
+            Err(marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                EngineError::ReInitDeferred,
+            ))) => None,
+            Err(err) => return Err(err.into()),
         };
 
         if is_deadline_expired(
@@ -660,45 +665,49 @@ impl AppClient {
             now,
             self.ratchet_tree_receive.budgets.clock_skew_secs,
         ) {
-            self.record_expired_ratchet_tree_notice(
-                &storage,
-                &delivery_id_hex,
-                HeldRatchetTreeWelcomeKind::External,
-                &sender_hex,
-                reference.available_until,
-                now,
-            )?;
+            if tree_key_opt.is_some() {
+                self.record_expired_ratchet_tree_notice(
+                    &storage,
+                    &delivery_id_hex,
+                    HeldRatchetTreeWelcomeKind::External,
+                    &sender_hex,
+                    reference.available_until,
+                    now,
+                )?;
+            }
             return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
         }
 
-        match lookup_cached_decrypted_tree(&storage, &reference, &tree_key, now)? {
-            CachedBlobLookup::Decrypted(tree_bytes) => {
-                let effects = self
-                    .runtime
-                    .ingest_unsealed_welcome_with_ratchet_tree(
-                        transport_message,
-                        peeled,
-                        Some(&tree_bytes),
-                    )
-                    .await?;
-                return Ok(DeferredRatchetTreeWelcomeResult::Immediate(Box::new(
-                    effects,
-                )));
+        if let Some(tree_key) = tree_key_opt {
+            match lookup_cached_decrypted_tree(&storage, &reference, &tree_key, now)? {
+                CachedBlobLookup::Decrypted(tree_bytes) => {
+                    let effects = self
+                        .runtime
+                        .ingest_unsealed_welcome_with_ratchet_tree(
+                            transport_message,
+                            peeled,
+                            Some(&tree_bytes),
+                        )
+                        .await?;
+                    return Ok(DeferredRatchetTreeWelcomeResult::Immediate(Box::new(
+                        effects,
+                    )));
+                }
+                CachedBlobLookup::InvalidBlob => {
+                    let effects = self
+                        .runtime
+                        .settle_rejected_welcome_delivery(
+                            &transport_message,
+                            Some(&peeled),
+                            EngineError::InvalidWelcome,
+                        )
+                        .await?;
+                    return Ok(DeferredRatchetTreeWelcomeResult::Immediate(Box::new(
+                        effects,
+                    )));
+                }
+                CachedBlobLookup::MissOrCorrupt => {}
             }
-            CachedBlobLookup::InvalidBlob => {
-                let effects = self
-                    .runtime
-                    .settle_rejected_welcome_delivery(
-                        &transport_message,
-                        Some(&peeled),
-                        EngineError::InvalidWelcome,
-                    )
-                    .await?;
-                return Ok(DeferredRatchetTreeWelcomeResult::Immediate(Box::new(
-                    effects,
-                )));
-            }
-            CachedBlobLookup::MissOrCorrupt => {}
         }
 
         // Oversize blobs and unsupported locator schemes reflect local receiver
@@ -974,25 +983,29 @@ impl AppClient {
                 };
                 match self
                     .runtime
-                    .inspect_welcome_for_ratchet_tree_fetch(transport_message, peeled)?
+                    .inspect_welcome_for_ratchet_tree_fetch(transport_message, peeled)
                 {
-                    RatchetTreeFetchInspection::Ready { tree_key, .. } => {
+                    Ok(RatchetTreeFetchInspection::Ready { tree_key, .. }) => {
                         Ok(HeldPayloadInspection::Ready {
                             reference: reference.clone(),
                             tree_key,
                         })
                     }
-                    RatchetTreeFetchInspection::AlreadyProcessed {
+                    Ok(RatchetTreeFetchInspection::AlreadyProcessed {
                         not_addressed_to_this_device,
-                    } => Ok(HeldPayloadInspection::AlreadyProcessed {
+                    }) => Ok(HeldPayloadInspection::AlreadyProcessed {
                         not_addressed_to_this_device,
                     }),
-                    RatchetTreeFetchInspection::SiblingHeld { .. } => {
+                    Ok(RatchetTreeFetchInspection::SiblingHeld { .. }) => {
                         Ok(HeldPayloadInspection::DropHeld)
                     }
-                    RatchetTreeFetchInspection::Rejected(err) => {
+                    Ok(RatchetTreeFetchInspection::Rejected(err)) => {
                         Ok(HeldPayloadInspection::RejectedExternal { err })
                     }
+                    Err(marmot_session::AccountError::Session(
+                        marmot_session::SessionError::Engine(EngineError::ReInitDeferred),
+                    )) => Ok(HeldPayloadInspection::DeferredReInit),
+                    Err(err) => Err(err.into()),
                 }
             }
             HeldRatchetTreePayload::Sibling {
@@ -1105,7 +1118,7 @@ impl AppClient {
             HeldPayloadInspection::SiblingHeld { group_id } => {
                 self.transfer_held_sibling_to_stash(storage, row, payload, &group_id, now)?;
             }
-            HeldPayloadInspection::DeferredSibling => {
+            HeldPayloadInspection::DeferredSibling | HeldPayloadInspection::DeferredReInit => {
                 storage.record_held_ratchet_tree_attempt(
                     &row.delivery_id_hex,
                     row.attempts,
@@ -1215,7 +1228,8 @@ impl AppClient {
                         progress_made = true;
                         continue;
                     }
-                    HeldPayloadInspection::DeferredSibling => {
+                    HeldPayloadInspection::DeferredSibling
+                    | HeldPayloadInspection::DeferredReInit => {
                         storage.record_held_ratchet_tree_attempt(
                             &row.delivery_id_hex,
                             row.attempts,
@@ -2166,6 +2180,28 @@ impl AppClient {
         self.history_recovery.clear_recovered_group(&group_id);
         self.mark_group_projection_dirty_hex(hex::encode(group_id.as_slice()));
         self.group_recovery_status(&group_id)
+    }
+
+    pub(crate) fn wake_held_external_ratchet_tree_welcomes(&self) -> Result<(), AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let now = unix_now_seconds();
+        let mut has_external = false;
+        for row in storage.list_held_ratchet_tree_welcomes()? {
+            if row.kind == HeldRatchetTreeWelcomeKind::External {
+                has_external = true;
+                if row.next_attempt_at > now {
+                    let _ = storage.record_held_ratchet_tree_attempt(
+                        &row.delivery_id_hex,
+                        row.attempts,
+                        now,
+                    )?;
+                }
+            }
+        }
+        if has_external {
+            self.note_ratchet_tree_fetch_changed();
+        }
+        Ok(())
     }
 
     #[cfg(test)]
