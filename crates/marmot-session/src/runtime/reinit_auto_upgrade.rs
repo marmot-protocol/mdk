@@ -36,7 +36,7 @@ use std::collections::HashSet;
 
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::maintenance::{
-    ReInitAutoUpgrade, ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep,
+    GroupMaintenanceState, ReInitAutoUpgrade, ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep,
 };
 use cgka_traits::{EngineError, EpochId, GroupId, MemberId, Timestamp, TransportAdapter};
 
@@ -253,14 +253,28 @@ where
     }
 
     /// Write `next` as `group_id`'s schedule, read back first so a write the
-    /// engine made since is kept.
+    /// engine made since is kept. A group from before enrollment rows gets
+    /// one that enrolls it in nothing else.
     fn store_reinit_auto_upgrade(
         &self,
         group_id: &GroupId,
         next: Option<ReInitAutoUpgrade>,
     ) -> AccountResult<()> {
-        let Some(mut state) = self.session.group_maintenance(group_id)? else {
-            return Ok(());
+        let mut state = match self.session.group_maintenance(group_id)? {
+            Some(state) => state,
+            None if next.is_some() => GroupMaintenanceState {
+                group_id: group_id.clone(),
+                enrolled_at: None,
+                periodic_enrolled: false,
+                last_own_leaf_rotation_at: None,
+                next_periodic_rotation_at: None,
+                leaf_refresh_due_at: None,
+                post_join_history: None,
+                reinit_request: None,
+                reinit_candidates: Vec::new(),
+                reinit_auto_upgrade: None,
+            },
+            None => return Ok(()),
         };
         if state.reinit_auto_upgrade != next {
             state.reinit_auto_upgrade = next;
@@ -270,8 +284,7 @@ where
     }
 
     /// Bring `group_id`'s schedule up to date: on the component recheck
-    /// (`recheck`), or on every pass once it has one. A group with no
-    /// maintenance record is never scheduled.
+    /// (`recheck`), or on every pass once it has one.
     pub(super) fn schedule_reinit_auto_upgrade(
         &mut self,
         group_id: &GroupId,
@@ -281,16 +294,14 @@ where
         if !self.reinit_auto_upgrade_tiers.any() {
             return Ok(());
         }
-        let Some(Some(state)) = skips_group_this_tick(self.session.group_maintenance(group_id))?
-        else {
+        let Some(state) = skips_group_this_tick(self.session.group_maintenance(group_id))? else {
             return Ok(());
         };
-        if !recheck && state.reinit_auto_upgrade.is_none() {
+        let current = state.and_then(|state| state.reinit_auto_upgrade);
+        if !recheck && current.is_none() {
             return Ok(());
         }
-        let Ok(next) =
-            self.reinit_auto_upgrade_read(group_id, state.reinit_auto_upgrade.as_ref(), now)?
-        else {
+        let Ok(next) = self.reinit_auto_upgrade_read(group_id, current.as_ref(), now)? else {
             return Ok(());
         };
         self.store_reinit_auto_upgrade(group_id, next)

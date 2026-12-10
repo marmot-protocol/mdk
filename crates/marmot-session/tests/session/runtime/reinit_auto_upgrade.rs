@@ -317,8 +317,10 @@ mod reinit_auto_upgrade {
             }
         }
 
-        /// Close Alice's device and open it again from its database.
-        fn restart_alice(self) -> Self {
+        /// Close Alice's device and open it again from its database, first
+        /// deleting the group's maintenance row when `forget_maintenance` (a
+        /// group from before enrollment rows).
+        fn restart_alice(self, forget_maintenance: bool) -> Self {
             let Self {
                 _dir,
                 key,
@@ -333,6 +335,12 @@ mod reinit_auto_upgrade {
             } = self;
             let convergence = alice.convergence.clone();
             drop(alice);
+            if forget_maintenance {
+                SqliteAccountStorage::open_encrypted(_dir.path().join("alice.sqlite"), &key)
+                    .unwrap()
+                    .delete_group_maintenance(&group_id)
+                    .unwrap();
+            }
             let session = AccountDeviceSession::open(reinit_config(
                 _dir.path().join("alice.sqlite"),
                 &key,
@@ -594,7 +602,7 @@ mod reinit_auto_upgrade {
         fixture.recheck_at(noticed).await;
         let due = fixture.alice.schedule(&group_id).expect("scheduled").due_at;
 
-        let mut fixture = fixture.restart_alice();
+        let mut fixture = fixture.restart_alice(false);
         fixture.recheck_at(due.0 - 1).await;
         assert_eq!(
             fixture.alice.schedule(&group_id).map(|schedule| schedule.due_at),
@@ -677,5 +685,36 @@ mod reinit_auto_upgrade {
         let (to_bob, _) = fixture.exchange().await;
         assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
         let _ = &fixture.key;
+    }
+
+    /// A group from before enrollment rows has no maintenance record; its
+    /// upgrade is scheduled all the same.
+    #[tokio::test]
+    async fn a_group_without_a_maintenance_row_is_scheduled() {
+        let fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let mut fixture = fixture.restart_alice(true);
+        assert_eq!(
+            fixture.alice.runtime.session().group_maintenance(&group_id).unwrap(),
+            None
+        );
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        let state = fixture
+            .alice
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .expect("the schedule wrote a row");
+        assert!(!state.periodic_enrolled, "and enrolled it in nothing else");
+        let schedule = state.reinit_auto_upgrade.expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
+        assert_eq!(schedule.due_at, Timestamp(noticed + REINIT_DELAY_SECS));
     }
 }
