@@ -418,7 +418,7 @@ sent through the original ids reach every member. Its first run found the device
 predecessor chat, and then left the successor unsubscribed, until it reopened.
 
 It needs `pq-ciphersuites-experimental` and `test-policy-overrides`: `just simulator-pq-auto-upgrade`, also part of
-`just convergence-nightly-lane`. Evidence (`before-upgrades.json`, `dm-upgraded.json`, `group-upgraded.json`,
+`just convergence-nightly-lane`. Evidence (`before-upgrades.json`, `direct-upgraded.json`, `group-upgraded.json`,
 `after-upgrades.json`) is kept only when the journey fails.
 
 ## Running and preserving evidence

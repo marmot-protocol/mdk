@@ -224,7 +224,7 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     // both chats are created on 0x0001.
     subject.reopen_post_quantum("alice", default_tiers).await?;
     subject.reopen_post_quantum("carol", default_tiers).await?;
-    let dm = create_group(subject, "dm", &labels(&["bob"]), &labels(&["alice"])).await?;
+    let direct = create_group(subject, "direct", &labels(&["bob"]), &labels(&["alice"])).await?;
     let group = create_group(
         subject,
         "group",
@@ -232,19 +232,19 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         &labels(&["alice", "carol"]),
     )
     .await?;
-    send(subject, "dm", "alice", "dm before the upgrade").await?;
+    send(subject, "direct", "alice", "direct before the upgrade").await?;
     send(subject, "group", "carol", "group before the upgrade").await?;
 
     // Bob turns the gate on: his leaves refresh to advertise 0x0020 and
     // 0x8010 in both chats.
-    let dm_epoch = states(subject, &dm, &pair).await?[0].epoch;
+    let direct_epoch = states(subject, &direct, &pair).await?[0].epoch;
     let group_epoch = states(subject, &group, &everyone).await?[0].epoch;
     subject.reopen_post_quantum("bob", default_tiers).await?;
     let deadline = tokio::time::Instant::now() + STEP_BUDGET;
     loop {
         subject.run_due_maintenance(&everyone).await?;
         subject.catch_up(&everyone).await?;
-        if leaves_settled(subject, &dm, &pair, dm_epoch).await?
+        if leaves_settled(subject, &direct, &pair, direct_epoch).await?
             && leaves_settled(subject, &group, &everyone, group_epoch).await?
         {
             break;
@@ -260,7 +260,8 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     // Alice reopens with MDK's default tiers and notices both chats ready:
     // the direct message upgrades, the multi-member group does not.
     subject.reopen_post_quantum("alice", default_tiers).await?;
-    let dm_head = until_upgraded(subject, &dm, &pair, &[], out, "dm-upgraded.json").await?;
+    let direct_head =
+        until_upgraded(subject, &direct, &pair, &[], out, "direct-upgraded.json").await?;
     let group_states = states(subject, &group, &everyone).await?;
     assert!(
         group_states
@@ -288,8 +289,8 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     )
     .await?;
     assert_eq!(
-        successor(&states(subject, &dm, &pair).await?, &dm),
-        Some(dm_head.clone()),
+        successor(&states(subject, &direct, &pair).await?, &direct),
+        Some(direct_head.clone()),
         "the upgraded direct message is not upgraded again"
     );
 
@@ -308,7 +309,7 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         let expected = if member == "carol" {
             BTreeSet::from([group_head.clone()])
         } else {
-            BTreeSet::from([dm_head.clone(), group_head.clone()])
+            BTreeSet::from([direct_head.clone(), group_head.clone()])
         };
         assert_eq!(ids, expected, "{member}'s chat list");
         let strip = |rows: &serde_json::Value| {
@@ -331,8 +332,8 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
             strip(&before[member]),
             "{member}'s previews and unread counts"
         );
-        for (chat, original) in [("dm", &dm), ("group", &group)] {
-            if chat == "dm" && member == "carol" {
+        for (chat, original) in [("direct", &direct), ("group", &group)] {
+            if chat == "direct" && member == "carol" {
                 continue;
             }
             let kinds = subject.probe(member)?.message_kinds(original).await?;
@@ -345,13 +346,14 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     }
 
     // Both chats carry on in their successors.
-    send(subject, "dm", "bob", "dm after the upgrade").await?;
+    send(subject, "direct", "bob", "direct after the upgrade").await?;
     send(subject, "group", "bob", "group after the upgrade").await?;
     let deadline = tokio::time::Instant::now() + SETTLEMENT;
     loop {
         subject.catch_up(&everyone).await?;
         let mut delivered = true;
-        for (chat, original, members) in [("dm", &dm, &pair), ("group", &group, &everyone)] {
+        for (chat, original, members) in [("direct", &direct, &pair), ("group", &group, &everyone)]
+        {
             for member in members.iter() {
                 let (_, texts) = subject.probe(member)?.chat_view(original, None).await?;
                 delivered &= texts.contains(&format!("{chat} after the upgrade"));
