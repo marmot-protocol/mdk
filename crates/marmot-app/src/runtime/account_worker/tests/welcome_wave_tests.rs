@@ -1521,7 +1521,7 @@ async fn an_expiry_recorded_at_startup_is_announced_with_no_wave() {
             announced.as_slice(),
             [cgka_traits::maintenance::WelcomeDeliveryState::Undeliverable { .. }]
         ),
-        "announced before the worker's first turn: {announced:?}"
+        "announced before the first turn after startup retry: {announced:?}"
     );
     assert_eq!(gift_wraps_published(&relay), sent_before);
     close(&runtime).await;

@@ -55,7 +55,7 @@ use crate::client::history_recovery::recovery_runner::host::{
 };
 use crate::client::read_state::{ReadStateReader, ReadStateSender, UploadsInFlight};
 use crate::client::{
-    CommittedSyncProgress, DrainCompletion, EncryptedMediaUploadFinish, OrdinaryDrainQuantum,
+    CommittedSyncProgress, DrainCompletion, EncryptedMediaUploadFinish,
     PreparedGroupImageUploadStart, RetainedSendWake,
 };
 use crate::messages::AppMessageIntent;
@@ -1565,15 +1565,10 @@ async fn run_app_runtime_account_worker(
         return;
     }
 
-    // Group reads answer from A while the initial sync holds `&mut client`
-    // (mdk#3273 PR 4): publish what they will see, and keep a receiver for
-    // the hydration requests the sync acknowledges without hydrating.
+    // Keep the writer through transport preparation. The initial live drain
+    // then runs as a normal catch-up on the worker scheduler.
     client.publish_read_state();
     let published = client.subscribe_read_state();
-
-    // The sync future holds the client. Group reads answer from A, invite
-    // acceptance reports busy, and deferred commands replay in order when
-    // catch-up ends.
     let mut local_submission_wakeups = shared.local_submission_wakeups.subscribe();
     let mut local_submission_due = true;
     let mut local_submission_retry_at = TokioInstant::now();
@@ -1646,55 +1641,17 @@ async fn run_app_runtime_account_worker(
                 .prepare_startup_recovery()
                 .await
                 .map_err(state_persist)?;
-            let mut summary = SyncSummary::default();
-            let mut first_wait = true;
-            loop {
-                let slice = client
-                    .sync_sdk_relay_bounded(
-                        Some(&publish_startup_progress),
-                        OrdinaryDrainQuantum::for_slice(first_wait),
-                        None,
-                    )
-                    .await;
-                let slice = match slice {
-                    Ok(slice) => slice,
-                    Err(mut failure) => {
-                        summary.merge(failure.partial_summary);
-                        failure.partial_summary = summary;
-                        return Err(failure);
-                    }
-                };
-                summary.merge(slice.summary);
-                // Settle media between checkpoints, never during ingest.
-                for _ in 0..media_http_rx.len() {
-                    if client.device_unlinked() {
-                        break;
-                    }
-                    let Ok(done) = media_http_rx.try_recv() else {
-                        break;
-                    };
-                    settle_startup_media(
-                        &mut client,
-                        done,
-                        &shared,
-                        &media_http,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                    )
-                    .await;
-                }
-                if slice.completion != DrainCompletion::Yielded {
-                    break;
-                }
-                first_wait = false;
+            if app.cursor_persistence() != crate::CursorPersistence::Frozen {
+                return Ok(None);
             }
-            let summary = client.finish_deferred_comparison_sync(summary).await?;
+            let summary = client
+                .drain_frozen_startup(&publish_startup_progress)
+                .await?;
             if !client.device_unlinked() {
                 app.finish_client_open_network_maintenance(&mut client)
                     .await;
             }
-            Ok::<_, ClassifiedSyncFailure>(summary)
+            Ok::<_, ClassifiedSyncFailure>(Some(summary))
         });
         loop {
             let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
@@ -1738,16 +1695,19 @@ async fn run_app_runtime_account_worker(
     if let Err(failure) = &mut startup_sync_result {
         client.drain_epoch_stall_escalations(&mut failure.partial_summary);
     }
-    shared.observer.performance().record_classified_result(
-        AppPerformanceOperation::AccountSync,
-        sync_started_at.elapsed(),
-        startup_sync_result
-            .as_ref()
-            .err()
-            .map(ClassifiedSyncFailure::classification),
-    );
+    if !matches!(startup_sync_result, Ok(None)) {
+        shared.observer.performance().record_classified_result(
+            AppPerformanceOperation::AccountSync,
+            sync_started_at.elapsed(),
+            startup_sync_result
+                .as_ref()
+                .err()
+                .map(ClassifiedSyncFailure::classification),
+        );
+    }
     let catch_up_result = match startup_sync_result {
-        Ok(summary) => {
+        Ok(None) => None,
+        Ok(Some(summary)) => {
             publish_app_runtime_summary_with_v5(
                 &mut client,
                 &events,
@@ -1772,7 +1732,7 @@ async fn run_app_runtime_account_worker(
             if sync_summary_triggers_audit_tracker_update(&summary) {
                 shared.schedule_audit_log_tracker_update("startup_sync");
             }
-            Ok(())
+            Some(Ok(()))
         }
         Err(failure) => {
             publish_sync_summary_with_audit(
@@ -1802,81 +1762,45 @@ async fn run_app_runtime_account_worker(
                 &account_label,
                 message.clone(),
             );
-            // Hydration may have restored queued intents before activation
-            // failed. Project those engine events without waiting for relay ACKs.
-            match client.drain_worker_open_events().await {
-                Ok(summary) => {
-                    publish_app_runtime_summary_with_v5(
-                        &mut client,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                        &summary,
-                    );
-                    publish_client_pending_projection_updates(
-                        &mut client,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                    );
-                    start_post_join_history_after_visibility(
-                        &mut client,
-                        &summary,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                    )
-                    .await;
-                }
-                Err(drain_error) => {
-                    publish_app_runtime_account_error(
-                        Emit::Quiescent(&client),
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                        account_error_message(
-                            "runtime startup queued-work wake failed",
-                            &drain_error,
-                        ),
-                    );
-                }
-            }
-            Err(AccountCatchUpFailure::new(
+            project_startup_open_events(&mut client, &events, &account_id_hex, &account_label)
+                .await;
+            Some(Err(AccountCatchUpFailure::new(
                 message,
                 failure.classification(),
-            ))
+            )))
         }
     };
-    // A removal from the device group that the catch-up applied stops the
-    // account before the deferred commands replay (mdk#2628 D67).
+    // Follow a stored removal even if transport preparation failed (mdk#2628 D67).
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
-    wake_retained_sends_after_transport_start(
-        &mut client,
-        &mut scheduled_convergence,
-        if catch_up_result.is_ok() {
-            RetainedSendWake::BelowQuorum
-        } else {
-            RetainedSendWake::AtDeadline
-        },
-        "startup_retained_send_wake",
-    );
-    // Replay commands deferred during the initial catch-up in arrival order, now
-    // on live state. Coalesced `CatchUp` waiters are fulfilled at their position
-    // with the initial catch-up's result. Replay uses the live command queue so
-    // later commands can land while a deferred create/invite still owns
-    // Welcome fanout.
+    let mut active_catch_up = match &catch_up_result {
+        None => Some(ActiveCatchUp::startup(sync_started_at)),
+        Some(result) => {
+            wake_retained_sends_after_transport_start(
+                &mut client,
+                &mut scheduled_convergence,
+                if result.is_ok() {
+                    RetainedSendWake::BelowQuorum
+                } else {
+                    RetainedSendWake::AtDeadline
+                },
+                "startup_retained_send_wake",
+            );
+            None
+        }
+    };
     let mut backup_condition_updates = client
         .app
         .device_groups_enabled()
         .then(|| shared.backup_background_conditions.subscribe());
-    // The account's recovery runner (mdk#2660 phase 4). Spawned before the
-    // deferred commands replay, so a repair among them goes through it; its
-    // turns wait until a repair or the loop below serves them.
-    let mut recovery_runner = client.spawn_recovery_runner().await;
+    let mut recovery_runner = if active_catch_up.is_none() {
+        client.spawn_recovery_runner().await
+    } else {
+        None
+    };
     // What the runner's survey finds catching up; only a runner changes it.
     // Each client has its own, so a reconnect subscribes again.
     let mut recovery_catching_up = client.routing.subscribe_recovery_runner_catching_up();
@@ -1891,142 +1815,17 @@ async fn run_app_runtime_account_worker(
             .into_iter()
             .map(|deferred_command| match deferred_command {
                 DeferredStartupCommand::CatchUp(respond) => {
-                    QueuedCommand::unobserved(AccountWorkerCommand::StartupCatchUpResult {
-                        result: catch_up_result.clone(),
-                        respond,
+                    QueuedCommand::unobserved(match &catch_up_result {
+                        Some(result) => AccountWorkerCommand::StartupCatchUpResult {
+                            result: result.clone(),
+                            respond,
+                        },
+                        None => AccountWorkerCommand::CatchUp { respond },
                     })
                 }
                 DeferredStartupCommand::Command(command) => *command,
             }),
     );
-    let mut active_catch_up: Option<ActiveCatchUp> = None;
-    let mut deferred_worker_stopped: Option<Result<(), oneshot::error::RecvError>> = None;
-    // Skip only media waiting for capacity; retain FIFO order among the rest.
-    while let Some(index) =
-        ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), false)
-    {
-        let (command, wait) = pending
-            .remove(index)
-            .expect("selected pending command exists")
-            .into_parts();
-        match command {
-            AccountWorkerCommand::CatchUp { respond } => {
-                wait.take_up();
-                if let Some(active) = active_catch_up.as_mut() {
-                    active.coalesce(respond, shared.observer.performance());
-                } else {
-                    let active = ActiveCatchUp::start(respond, shared.observer.performance());
-                    let outcome = crate::client::boxed(|| {
-                        run_account_worker_catch_up_slice(
-                            &mut client,
-                            active,
-                            &mut commands,
-                            &mut pending,
-                            Some(&mut shutdown),
-                            AccountWorkerCatchUpContext {
-                                app: &app,
-                                lifecycle: &lifecycle,
-                                events: &events,
-                                account_id_hex: &account_id_hex,
-                                account_label: &account_label,
-                                shared: &shared,
-                                unit: &unit,
-                                media_http: &media_http,
-                                sign_in_held: sign_in_reads.holds_place(),
-                                local_submission_due,
-                                local_submission_service_owed: false,
-                                local_submission_retry_at,
-                            },
-                        )
-                    })
-                    .await;
-                    active_catch_up = outcome.active;
-                    // `outcome.local_submission_woke` is harmless to ignore during
-                    // startup deferred replay because `local_submission_due` starts
-                    // `true` at `now` before the steady `'worker` loop begins.
-                    if outcome.worker_stopped.is_some() {
-                        deferred_worker_stopped = outcome.worker_stopped;
-                        break;
-                    }
-                    if client.device_unlinked() {
-                        break;
-                    }
-                }
-            }
-            AccountWorkerCommand::CheckRelays { respond } => {
-                wait.take_up();
-                take_relay_check_request(
-                    &mut relay_checks,
-                    &client,
-                    &account_label,
-                    respond,
-                    &relay_check_state,
-                );
-            }
-            AccountWorkerCommand::CheckSignIns { respond } => {
-                wait.take_up();
-                if let Some(settled) = sign_in_reads.check_now(&mut client, respond) {
-                    finish_sign_in_check(
-                        &mut client,
-                        settled,
-                        &shared,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                    );
-                }
-            }
-            AccountWorkerCommand::PublishSetupKeyPackage { respond }
-                if setup_key_package_result.is_some() =>
-            {
-                // The durable setup lane may publish before background setup
-                // sends its worker command. Return that exact result even if
-                // the initial catch-up has already finished.
-                wait.take_up();
-                let _ = reply(
-                    respond,
-                    setup_key_package_result
-                        .take()
-                        .expect("cached setup result"),
-                    &client,
-                );
-            }
-            command => {
-                handle_account_worker_command(
-                    &mut client,
-                    QueuedCommand::from_parts(command, wait),
-                    AccountWorkerCommandContext {
-                        commands: &mut commands,
-                        pending: &mut pending,
-                        app: &app,
-                        events: &events,
-                        account_id_hex: &account_id_hex,
-                        account_label: &account_label,
-                        shared: &shared,
-                        media_http: &media_http,
-                        scheduled_convergence: &mut scheduled_convergence,
-                        recovery_runner: recovery_runner.as_mut(),
-                        unit: &unit,
-                        sign_in_held: sign_in_reads.holds_place(),
-                    },
-                )
-                .await;
-            }
-        }
-        schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
-    }
-    if let Some(stop) = deferred_worker_stopped {
-        if stop.is_ok() {
-            client.finish_audit_recording();
-        }
-        stop_recovery_runner(&mut recovery_runner, &mut client).await;
-        return;
-    }
-    if client.device_unlinked() {
-        stop_recovery_runner(&mut recovery_runner, &mut client).await;
-        stop_unlinked_worker(&mut client, unlinked).await;
-        return;
-    }
     scheduled_runtime_group_subscription_refresh.observe_pending(
         client.has_pending_runtime_group_subscription_refresh(),
         &command_tx,
@@ -2043,13 +1842,7 @@ async fn run_app_runtime_account_worker(
     );
     publish_client_pending_applied_summary(&mut client, &events, &account_id_hex, &account_label);
 
-    // #637: mutations replayed during deferred startup (e.g. a queued SendMessage
-    // / InviteMembers) can buffer convergence groups. The steady-state arms below
-    // drain `take_pending_convergence_groups()` after every command/event, but the
-    // deferred-replay loop above does not — so schedule them here before entering
-    // the loop, otherwise buffered groups stay stranded until the next unrelated
-    // command/event (a liveness gap). `schedule_groups` is an idempotent set
-    // insert, so this is safe even when the loop buffered nothing.
+    // Restore the deadlines of groups touched by hydration or early commands.
     schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
 
     let mut reconnect_backoff = AccountWorkerReconnectBackoff::default();
@@ -2088,14 +1881,10 @@ async fn run_app_runtime_account_worker(
     let mut avatar_resumed = false;
     let mut avatar_identities = super::avatar::IdentityAvatarMaintenance::default();
 
-    // From here on every detachable Welcome wave runs beside the writer
-    // (mdk#3466); the deferred commands above published theirs inline. The
-    // writer prepares each wave and settles it below, so the worker stays
-    // available for deliveries, maintenance, media completions, timers and
-    // commands while a degraded relay is slow. The startup retry is the
-    // first wave.
+    // Detach Welcome waves before serving the ordinary command queue. Start
+    // the background retry only once initial catch-up has finished.
     client.detach_welcome_waves();
-    if app.cursor_persistence() != crate::CursorPersistence::Frozen {
+    if active_catch_up.is_none() && app.cursor_persistence() != crate::CursorPersistence::Frozen {
         client.start_startup_welcome_retry();
     }
     let mut welcome_runs = welcome_runs::WelcomeRuns::default();
@@ -2109,6 +1898,9 @@ async fn run_app_runtime_account_worker(
     let mut replay_changes = client.adapter.replay_changes().await;
     let mut admission_retry = ReplayAdmissionRetry::default();
     'worker: loop {
+        let startup_draining = active_catch_up
+            .as_ref()
+            .is_some_and(|active| active.startup);
         // The previous unit has ended: publish what it wrote (mdk#3273).
         // Its marks go with this publish (mdk#3805); a turn whose work could
         // write opens a unit again, at the step that runs it or the select
@@ -2127,7 +1919,9 @@ async fn run_app_runtime_account_worker(
             &mut client,
         );
         #[cfg(test)]
-        tests::welcome_wave_tests::held_after_notice_drain(&account_id_hex).await;
+        if !startup_draining {
+            tests::welcome_wave_tests::held_after_notice_drain(&account_id_hex).await;
+        }
         // And run beside the writer the Welcome waves and secondary fanout tails it started.
         welcome_runs.adopt(&mut client);
         fanout_tail_runs.adopt(&mut client);
@@ -2244,7 +2038,7 @@ async fn run_app_runtime_account_worker(
         if !schedule.pending(schedule::Job::DevicePairing) && client.device_pairing_owed() {
             schedule.wake(schedule::Job::DevicePairing);
         }
-        if recovery_runner.is_none() && client.recovery_runner_due() {
+        if !startup_draining && recovery_runner.is_none() && client.recovery_runner_due() {
             client.open_read_state_unit();
             // A successful paced preparation retry starts the runner here,
             // even when that refresh failed afterwards. A failure re-arms
@@ -2425,6 +2219,11 @@ async fn run_app_runtime_account_worker(
         // A changes with no write when a time-bound answer in it expires: wake
         // then, and the loop top publishes it (mdk#3273).
         let read_state_deadline = client.read_state_deadline();
+        if active_catch_up.is_some() && local_submission_wakeups.has_changed().unwrap_or(false) {
+            local_submission_wakeups.borrow_and_update();
+            local_submission_due = true;
+            commands.owe_submission_turn(&mut pending);
+        }
         let local_submission_service_owed = commands.submission_owed();
         let local_submission_ready =
             local_submission_due && TokioInstant::now() >= local_submission_retry_at;
@@ -2437,6 +2236,7 @@ async fn run_app_runtime_account_worker(
             &media_http,
             sign_in_reads.holds_place(),
             predecessors_only,
+            startup_draining,
         );
         // Commands parked behind a waiting host check are not waiting
         // commands: group commands and the worker's own work go ahead of them.
@@ -2451,7 +2251,16 @@ async fn run_app_runtime_account_worker(
         } else {
             0
         };
-        let admit_account_commands = parked < sign_in_reads::PARKED_LIMIT;
+        // A startup fence cannot run until the drain finishes. Bound the
+        // number parked on it even when the relay keeps delivering.
+        let admit_group_commands = !startup_draining
+            || pending
+                .iter()
+                .filter(|queued| waits_for_startup_drain(queued.command()))
+                .take(DEFERRED_COMMAND_LIMIT)
+                .count()
+                < DEFERRED_COMMAND_LIMIT;
+        let admit_account_commands = admit_group_commands && parked < sign_in_reads::PARKED_LIMIT;
         let buffered_predecessor = commands.has_buffered_predecessor(admit_account_commands);
         let local_submission_can_run_now = local_submission_ready
             && (!local_submission_service_owed
@@ -2877,7 +2686,7 @@ async fn run_app_runtime_account_worker(
                 match ready_command.and_then(|index| pending.remove(index)) {
                     Some(command) => Some(command),
                     None if predecessors_only => commands.try_recv_predecessor(admit_account_commands),
-                    None => commands.recv_admitting(true, admit_account_commands).await,
+                    None => commands.recv_admitting(admit_group_commands, admit_account_commands).await,
                 }
             }, if (!predecessors_only || ready_command.is_some() || buffered_predecessor)
                 && (!yield_to_convergence || !scheduled_convergence.has_ready() || scheduled_convergence_held_for_test(&account_id_hex)) => {
@@ -2899,7 +2708,9 @@ async fn run_app_runtime_account_worker(
                         // A host check waits: a command that names no group
                         // keeps its order behind it. Parked commands are not
                         // ready until the check is answered.
-                        if sign_in_reads.holds_place() && command.waits_behind_sign_in_check() {
+                        if (sign_in_reads.holds_place() && command.waits_behind_sign_in_check())
+                            || (startup_draining && waits_for_startup_drain(&command))
+                        {
                             pending.push_back(QueuedCommand::from_parts(command, wait));
                             continue;
                         }
@@ -3072,7 +2883,7 @@ async fn run_app_runtime_account_worker(
                 client.open_read_state_unit();
                 // A media permit can become available while the timer is polled.
                 // No newly enqueued command can join the captured prefix.
-                if ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true).is_some()
+                if ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true, startup_draining).is_some()
                 {
                     continue 'worker;
                 }
@@ -3342,6 +3153,18 @@ async fn run_app_runtime_account_worker(
                         local_submission_due = true;
                         local_submission_retry_at = TokioInstant::now();
                     }
+                }
+                if let Some(succeeded) = outcome.startup_finished
+                    && !client.device_unlinked()
+                    && !lifecycle.is_stopping()
+                    && outcome.worker_stopped.is_none()
+                {
+                    wake_retained_sends_after_transport_start(
+                        &mut client, &mut scheduled_convergence,
+                        if succeeded { RetainedSendWake::BelowQuorum } else { RetainedSendWake::AtDeadline },
+                        "startup_retained_send_wake",
+                    );
+                    client.start_startup_welcome_retry();
                 }
                 schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
                 scheduled_runtime_group_subscription_refresh.observe_pending(
@@ -5190,6 +5013,7 @@ struct ActiveCatchUp {
     observation: Option<marmot_observability::Observation>,
     activated: bool,
     first_wait: bool,
+    startup: bool,
 }
 
 impl ActiveCatchUp {
@@ -5203,6 +5027,18 @@ impl ActiveCatchUp {
             observation: Some(telemetry.observe(RuntimeOp::WorkerCatchUp)),
             activated: false,
             first_wait: true,
+            startup: false,
+        }
+    }
+
+    fn startup(started_at: Instant) -> Self {
+        Self {
+            responders: Vec::new(),
+            started_at,
+            observation: None,
+            activated: true,
+            first_wait: true,
+            startup: true,
         }
     }
 
@@ -5222,6 +5058,7 @@ impl ActiveCatchUp {
 
 struct CatchUpSliceOutcome {
     active: Option<ActiveCatchUp>,
+    startup_finished: Option<bool>,
     local_submission_woke: bool,
     worker_stopped: Option<Result<(), oneshot::error::RecvError>>,
 }
@@ -5234,7 +5071,16 @@ async fn run_account_worker_catch_up_slice(
     mut shutdown: Option<&mut oneshot::Receiver<()>>,
     context: AccountWorkerCatchUpContext<'_>,
 ) -> CatchUpSliceOutcome {
-    let _unit = context.unit.enter(WorkerUnit::CatchUp);
+    let _unit = context.unit.enter(if active.startup {
+        WorkerUnit::StartupSync
+    } else {
+        WorkerUnit::CatchUp
+    });
+    let method = if active.startup {
+        "startup_sync"
+    } else {
+        "catch_up"
+    };
     let telemetry = context.shared.observer.performance().clone();
     // Group reads answer from A while the sync holds the client (mdk#3273
     // PR 4): publish what they will see first.
@@ -5404,8 +5250,9 @@ async fn run_account_worker_catch_up_slice(
             }) else {
                 continue;
             };
-            let should_yield_for_command =
-                command_is_ready(command.command(), context.media_http, context.sign_in_held);
+            let should_yield_for_command = !(active.startup
+                && waits_for_startup_drain(command.command()))
+                && command_is_ready(command.command(), context.media_http, context.sign_in_held);
             deferred.push_back(command);
             if should_yield_for_command {
                 yield_signal.trigger();
@@ -5413,7 +5260,7 @@ async fn run_account_worker_catch_up_slice(
         }
     };
     if let Ok(slice) = &sync_result
-        && slice.completion == crate::client::DrainCompletion::Yielded
+        && slice.completion == DrainCompletion::Yielded
     {
         publish_app_runtime_summary_with_v5(
             client,
@@ -5437,7 +5284,7 @@ async fn run_account_worker_catch_up_slice(
         )
         .await;
         if sync_summary_triggers_audit_tracker_update(&slice.summary) {
-            context.shared.schedule_audit_log_tracker_update("catch_up");
+            context.shared.schedule_audit_log_tracker_update(method);
         }
         publish_account_level_changes(
             client,
@@ -5450,6 +5297,7 @@ async fn run_account_worker_catch_up_slice(
         pending.append(&mut deferred);
         return CatchUpSliceOutcome {
             active: Some(active),
+            startup_finished: None,
             local_submission_woke,
             worker_stopped,
         };
@@ -5479,7 +5327,7 @@ async fn run_account_worker_catch_up_slice(
             )
             .await;
             if sync_summary_triggers_audit_tracker_update(&slice.summary) {
-                context.shared.schedule_audit_log_tracker_update("catch_up");
+                context.shared.schedule_audit_log_tracker_update(method);
             }
             Ok(())
         }
@@ -5491,7 +5339,7 @@ async fn run_account_worker_catch_up_slice(
                 context.account_label,
                 &failure.partial_summary,
                 context.shared,
-                "catch_up",
+                method,
             );
             start_post_join_history_after_visibility(
                 client,
@@ -5501,7 +5349,12 @@ async fn run_account_worker_catch_up_slice(
                 context.account_label,
             )
             .await;
-            let message = account_error_message("runtime catch-up failed", &failure.source);
+            let operation = if active.startup {
+                "runtime startup receive failed"
+            } else {
+                "runtime catch-up failed"
+            };
+            let message = account_error_message(operation, &failure.source);
             publish_app_runtime_account_error(
                 Emit::Quiescent(client),
                 context.events,
@@ -5527,6 +5380,26 @@ async fn run_account_worker_catch_up_slice(
                 .err()
                 .map(AccountCatchUpFailure::classification),
         );
+    let stopped = *lifecycle_shutdown.borrow() || worker_stopped.is_some();
+    if active.startup && !stopped && !client.device_unlinked() {
+        client.follow_device_group_removal().await;
+        if !client.device_unlinked() {
+            if result.is_ok() {
+                context
+                    .app
+                    .finish_client_open_network_maintenance(client)
+                    .await;
+            } else {
+                project_startup_open_events(
+                    client,
+                    context.events,
+                    context.account_id_hex,
+                    context.account_label,
+                )
+                .await;
+            }
+        }
+    }
     let retry_after_response = result.is_ok();
     if let Some(observation) = active.observation.take() {
         observation.finish(if result.is_ok() {
@@ -5543,17 +5416,20 @@ async fn run_account_worker_catch_up_slice(
         context.account_id_hex,
         context.account_label,
     );
-    for respond in active.responders {
-        let _ = reply(respond, result.clone(), client);
+    if !active.startup || !client.device_unlinked() {
+        for respond in active.responders {
+            let _ = reply(respond, result.clone(), client);
+        }
     }
     pending.append(&mut deferred);
-    if retry_after_response && !*lifecycle_shutdown.borrow() && worker_stopped.is_none() {
+    if !active.startup && retry_after_response && !stopped {
         client
             .retry_pending_push_registration_shares_best_effort()
             .await;
     }
     CatchUpSliceOutcome {
         active: None,
+        startup_finished: active.startup.then_some(result.is_ok()),
         local_submission_woke,
         worker_stopped,
     }
@@ -5813,6 +5689,10 @@ async fn run_startup_hydration_pipeline(
         let predecessors_only = can_submit && next_submission.is_some_and(|at| at <= now);
         if predecessors_only {
             context.commands.owe_submission_turn(context.pending);
+        } else {
+            // A deferred transfer can make a previously owed turn ineligible.
+            // A later wake owes the new queue prefix, not that stale cutoff.
+            context.commands.took_submission_turn();
         }
         let media_activates_transport = matches!(deferred.first(), Some(DeferredStartupCommand::Command(queued))
             if matches!(queued.command(), AccountWorkerCommand::UploadMedia { .. }));
@@ -6014,6 +5894,46 @@ async fn run_startup_hydration_pipeline(
     finish_deferred_hydration_reconciliation(client);
     client.publish_read_state();
     StartupHydrationOutcome::Completed
+}
+
+async fn project_startup_open_events(
+    client: &mut AppClient,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    match client.drain_worker_open_events().await {
+        Ok(summary) => {
+            publish_app_runtime_summary_with_v5(
+                client,
+                events,
+                account_id_hex,
+                account_label,
+                &summary,
+            );
+            publish_client_pending_projection_updates(
+                client,
+                events,
+                account_id_hex,
+                account_label,
+            );
+            start_post_join_history_after_visibility(
+                client,
+                &summary,
+                events,
+                account_id_hex,
+                account_label,
+            )
+            .await;
+        }
+        Err(error) => publish_app_runtime_account_error(
+            Emit::Quiescent(client),
+            events,
+            account_id_hex,
+            account_label,
+            account_error_message("runtime startup queued-work wake failed", &error),
+        ),
+    }
 }
 
 async fn settle_startup_media(
@@ -6960,22 +6880,35 @@ fn command_is_ready(
         && !(sign_in_held && command.waits_behind_sign_in_check())
 }
 
+// Recovery must see the initial live inventory before it takes a repair
+// bound; the Welcome fence observes the retry started once that drain ends.
+fn waits_for_startup_drain(command: &AccountWorkerCommand) -> bool {
+    match command {
+        AccountWorkerCommand::PendingWelcomeDeliveries { .. }
+        | AccountWorkerCommand::RepairFullHistory { .. } => true,
+        #[cfg(test)]
+        AccountWorkerCommand::RecoveryRunnerPassForTest { .. } => true,
+        _ => false,
+    }
+}
+
 fn ready_command_index(
     pending: &VecDeque<QueuedCommand>,
     media_http: &MediaHttpContext,
     sign_in_held: bool,
     predecessors_only: bool,
+    startup_draining: bool,
 ) -> Option<usize> {
     pending.iter().position(|queued| {
         (!predecessors_only || queued.precedes_submission())
+            && !(startup_draining && waits_for_startup_drain(queued.command()))
             && command_is_ready(queued.command(), media_http, sign_in_held)
     })
 }
 
 fn reserve_media_http(media_http: &MediaHttpContext) -> OwnedSemaphorePermit {
-    // Startup replay and the steady loop use ready_command_index; fresh
-    // commands pass handle_account_worker_command. All three gate capacity,
-    // and this worker alone acquires permits without yielding between gates.
+    // The queue and command handler gate capacity; only this worker acquires
+    // permits, without yielding between admission and reservation.
     debug_assert!(media_http.permits.available_permits() != 0);
     media_http
         .permits

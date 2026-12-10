@@ -561,6 +561,91 @@ impl PacedNovelDeliveryStream {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_drain_services_a_durable_send_before_going_quiet() {
+    let (_dir, _, relay, app, group, events, texts) =
+        setup_continuous_delivery_catch_up_fixture(128).await;
+    let group_id_hex = hex::encode(group.as_slice());
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut updates = runtime.subscribe_events();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(barrier.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), barrier.wait())
+        .await
+        .unwrap();
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    let (respond, mut caught_up) = oneshot::channel();
+    commands
+        .try_send(AccountWorkerCommand::CatchUp { respond })
+        .unwrap();
+    crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
+        .await
+        .unwrap();
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while !relay
+            .accepted_subscriptions()
+            .iter()
+            .any(|subscription| subscription.carries_group(&group))
+        {
+            tick.tick().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (endpoint, subscription_id) = active_group_subscription(&relay, &group);
+    let total = events.len();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let producer = PacedNovelDeliveryStream::spawn(PacedNovelDeliveryConfig {
+        app: app.clone(),
+        relay: relay.clone(),
+        endpoint,
+        subscription_id,
+        group_id_hex: group_id_hex.clone(),
+        events,
+        batch_texts: texts.into_iter().collect(),
+        initial_sent: 0,
+        first_sent: Some(started.clone()),
+    });
+    let sent_during_startup = timeout(Duration::from_secs(5), async {
+        started.notified().await;
+        let send = runtime
+            .submit_text(
+                "alice",
+                &group,
+                "send during initial drain".into(),
+                "startup-drain".into(),
+            )
+            .await
+            .unwrap();
+        loop {
+            if let Some(source) = app
+                .timeline_message("alice", &group_id_hex, &send.message_id_hex)
+                .unwrap()
+                .and_then(|row| row.source_message_id_hex)
+            {
+                assert!(relay.published_event_ids().contains(&source));
+                break matches!(
+                    caught_up.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ) && producer.sent_count() < total;
+            }
+            updates.recv().await.unwrap();
+        }
+    })
+    .await;
+    producer.stop().await;
+    runtime.shutdown_and_close().await.unwrap();
+    assert!(
+        sent_during_startup.expect("send did not publish"),
+        "send waited for the initial drain"
+    );
+}
+
 /// Continuous deliveries arriving faster than `EOSE_QUIET_WAIT` (100ms) must
 /// yield between bounded catch-up slices so queued mutations, snapshot reads,
 /// and shutdown all stay responsive without dropping any taken delivery.

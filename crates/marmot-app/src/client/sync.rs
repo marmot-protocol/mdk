@@ -1907,16 +1907,14 @@ impl AppClient {
         (live_error, history_error)
     }
 
-    /// Settle the engine events after the worker's final startup drain slice.
-    pub(crate) async fn finish_deferred_comparison_sync(
+    /// Frozen opens keep their one-shot drain and do not enter the live
+    /// startup scheduler.
+    pub(crate) async fn drain_frozen_startup(
         &mut self,
-        summary: SyncSummary,
+        progress: &CommittedSyncProgress<'_>,
     ) -> Result<SyncSummary, ClassifiedSyncFailure> {
-        self.finish_prepared_sync_summary_inner(
-            summary,
-            self.app.cursor_persistence() == CursorPersistence::Frozen,
-        )
-        .await
+        let summary = self.sync_sdk_relay_to_completion(Some(progress)).await?;
+        self.finish_prepared_sync_summary(summary).await
     }
 
     pub(crate) async fn finish_prepared_sync_summary(

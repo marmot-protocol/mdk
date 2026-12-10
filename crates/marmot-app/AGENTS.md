@@ -1085,8 +1085,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   events without redelivering them on the open live REQ. Its request-local `PassBound::repair_until` changes debt
   reads only for that repair, including admission and the verdict; cancellation/drop leaves normal tail authority
   unchanged. Ordinary passes still subtract healthy live tails. The
-  worker spawns its runner after initial startup catch-up and before replaying deferred commands, and hands its
-  `SpawnedRunner` through the command context. A later successful paced preparation retry seats it at a loop boundary.
+  worker uses its normal scheduler for the initial catch-up, so commands and durable sends get turns between drain
+  slices. It seats its recovery runner before serving queued repairs, which wait for that initial drain.
+  A later successful paced preparation retry seats the runner at a loop boundary.
   Only the caller's cancel trips the bound's stop, which only preempts: the caller decides `Cancelled` first, as
   today (`serve_repair`). Verdicts are today's, never `Ok`, leave a suspended group's routes out, and need something
   judged: no covered window without a non-suspended route, each with a required relay. A verdict waits for a re-check
