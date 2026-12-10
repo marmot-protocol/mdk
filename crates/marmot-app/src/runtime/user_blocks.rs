@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::{MarmotAppRuntime, wait_for_runtime_shutdown};
 use crate::{AppError, BlockListSnapshot, BlockedUser, MarmotApp};
 use tokio::sync::watch;
@@ -7,7 +9,7 @@ pub struct RuntimeBlockListSubscription {
     app: MarmotApp,
     label: String,
     revision: u64,
-    changes: watch::Receiver<u64>,
+    changes: watch::Receiver<HashMap<String, u64>>,
     stopping: watch::Receiver<bool>,
 }
 impl RuntimeBlockListSubscription {

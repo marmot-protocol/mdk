@@ -670,7 +670,7 @@ const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<us
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
-    pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<u64>>,
+    pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<String, u64>>>,
     /// The Welcome waves whose relay tasks run, across this app's clients:
     /// runtime shutdown keeps the relay plane up for them (mdk#3466 L3).
     pub(crate) welcome_waves_in_flight: client::welcome_waves::WelcomeWavesInFlight,
@@ -2073,7 +2073,7 @@ impl MarmotApp {
                 config,
                 block_list_locks: Arc::default(),
                 moderation_reports: Arc::default(),
-                block_list_updates: Arc::new(tokio::sync::watch::channel(0).0),
+                block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
                 account_storages: Arc::new(Mutex::new(HashMap::new())),
                 account_open_progress: Arc::default(),
@@ -2209,7 +2209,7 @@ impl MarmotApp {
                 config,
                 block_list_locks: Arc::default(),
                 moderation_reports: Arc::default(),
-                block_list_updates: Arc::new(tokio::sync::watch::channel(0).0),
+                block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
                 account_storages: Arc::new(Mutex::new(HashMap::new())),
                 account_open_progress: Arc::default(),

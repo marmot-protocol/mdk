@@ -14,6 +14,7 @@ use cgka_traits::{GroupId, storage::StorageError};
 use serde::{Deserialize, Serialize};
 use storage_sqlite::AppEventReplayCursor;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::{JoinHandle, spawn_blocking};
 
 use super::event_routing::{
     chat_list_event_route, chat_list_trigger_from_event, projection_update_from_event,
@@ -84,24 +85,52 @@ pub enum RuntimeTimelineMessageUpdate {
     Projection(RuntimeProjectionUpdate),
 }
 
+pub(super) struct TimelineProjectionPolicy {
+    records: HashMap<String, TimelineMessageRecord>,
+    chat_list_row: Option<ChatListRow>,
+}
+
+impl TimelineProjectionPolicy {
+    fn apply(self, update: &mut AppProjectionUpdate) {
+        update.timeline_messages.retain_mut(|message| {
+            let Some(current) = self.records.get(&message.message_id_hex) else {
+                return false;
+            };
+            *message = current.clone();
+            true
+        });
+        for change in &mut update.timeline_changes {
+            if let TimelineMessageChange::Upsert { message, .. } = change {
+                if let Some(current) = self.records.get(&message.message_id_hex) {
+                    **message = current.clone();
+                } else {
+                    *change = TimelineMessageChange::Remove {
+                        message_id_hex: message.message_id_hex.clone(),
+                        reason: storage_sqlite::TimelineRemoveReason::NoLongerMatchesQuery,
+                    };
+                }
+            }
+        }
+        update.chat_list_row = self.chat_list_row;
+    }
+}
+
 /// Rehydrate a queued delta by id, retaining incremental window updates even
 /// when another conversation has a blocked participant.
-fn filter_projection_for_block_policy(
+fn read_timeline_projection_policy(
     storage: &storage_sqlite::SqliteAppStorage,
-    mut update: RuntimeProjectionUpdate,
-) -> Result<RuntimeProjectionUpdate, AppError> {
+    update: &AppProjectionUpdate,
+) -> Result<Option<Box<TimelineProjectionPolicy>>, AppError> {
     if !storage.has_blocked_users()? {
-        return Ok(update);
+        return Ok(None);
     }
     let mut records = HashMap::new();
     let ids = update
-        .update
         .timeline_messages
         .iter()
         .map(|m| m.message_id_hex.clone())
         .chain(
             update
-                .update
                 .timeline_changes
                 .iter()
                 .filter_map(|change| match change {
@@ -113,30 +142,14 @@ fn filter_projection_for_block_policy(
         )
         .collect::<HashSet<_>>();
     for id in ids {
-        if let Some(message) = storage.timeline_message(&update.update.group_id_hex, &id)? {
+        if let Some(message) = storage.timeline_message(&update.group_id_hex, &id)? {
             records.insert(id, message);
         }
     }
-    update.update.timeline_messages = update
-        .update
-        .timeline_messages
-        .iter()
-        .filter_map(|m| records.get(&m.message_id_hex).cloned())
-        .collect();
-    for change in &mut update.update.timeline_changes {
-        if let TimelineMessageChange::Upsert { message, .. } = change {
-            if let Some(current) = records.get(&message.message_id_hex) {
-                **message = current.clone();
-            } else {
-                *change = TimelineMessageChange::Remove {
-                    message_id_hex: message.message_id_hex.clone(),
-                    reason: storage_sqlite::TimelineRemoveReason::NoLongerMatchesQuery,
-                };
-            }
-        }
-    }
-    update.update.chat_list_row = storage.chat_list_row(&update.update.group_id_hex)?;
-    Ok(update)
+    Ok(Some(Box::new(TimelineProjectionPolicy {
+        records,
+        chat_list_row: storage.chat_list_row(&update.group_id_hex)?,
+    })))
 }
 
 /// Maximum number of messages a timeline subscription keeps materialized at
@@ -273,17 +286,15 @@ impl TimelineWindow {
     }
 }
 
-async fn query_timeline_page_with_cursor_refresh(
+fn query_timeline_page_with_cursor_refresh(
     query_fn: Arc<TimelineQueryFn>,
     query: TimelineMessageQuery,
     head_query: TimelineMessageQuery,
 ) -> Result<(TimelinePage, bool), AppError> {
-    let first_query_fn = query_fn.clone();
-    match blocking_app_task(move || first_query_fn(query)).await {
+    match query_fn(query) {
         Ok(page) => Ok((page, false)),
         Err(AppError::Storage(StorageError::TimelineCursorExpired)) => {
-            let page = blocking_app_task(move || query_fn(head_query)).await?;
-            Ok((page, true))
+            query_fn(head_query).map(|page| (page, true))
         }
         Err(error) => Err(error),
     }
@@ -344,8 +355,10 @@ impl TimelineWindowHandle {
                 window.generation,
             )
         };
-        let (older, refreshed) =
-            query_timeline_page_with_cursor_refresh(query_fn, query, head_query).await?;
+        let (older, refreshed) = blocking_app_task(move || {
+            query_timeline_page_with_cursor_refresh(query_fn, query, head_query)
+        })
+        .await?;
         if refreshed {
             return Ok(self.install_refresh(older, generation));
         }
@@ -391,8 +404,10 @@ impl TimelineWindowHandle {
                 window.generation,
             )
         };
-        let (newer, refreshed) =
-            query_timeline_page_with_cursor_refresh(query_fn, query, head_query).await?;
+        let (newer, refreshed) = blocking_app_task(move || {
+            query_timeline_page_with_cursor_refresh(query_fn, query, head_query)
+        })
+        .await?;
         if refreshed {
             return Ok(self.install_refresh(newer, generation));
         }
@@ -455,6 +470,38 @@ impl TimelineWindowHandle {
     }
 }
 
+type TimelineProjectionRead = (
+    Box<RuntimeProjectionUpdate>,
+    Option<Box<TimelineProjectionPolicy>>,
+);
+
+pub(super) enum TimelineRead {
+    Projection(JoinHandle<Result<TimelineProjectionRead, AppError>>),
+    Refresh(JoinHandle<Result<(TimelinePage, bool), AppError>>, u64),
+}
+
+enum TimelineReadResult {
+    Projection(TimelineProjectionRead),
+    Refresh(TimelinePage, u64),
+    ProjectionFailed,
+    RefreshFailed,
+}
+
+impl TimelineRead {
+    async fn finish(&mut self) -> TimelineReadResult {
+        match self {
+            Self::Projection(task) => match task.await {
+                Ok(Ok(projection)) => TimelineReadResult::Projection(projection),
+                _ => TimelineReadResult::ProjectionFailed,
+            },
+            Self::Refresh(task, generation) => match task.await {
+                Ok(Ok((page, _))) => TimelineReadResult::Refresh(page, *generation),
+                _ => TimelineReadResult::RefreshFailed,
+            },
+        }
+    }
+}
+
 /// A live subscription over one conversation's materialized timeline.
 ///
 /// Holds the loaded window (via a shared [`TimelineWindowHandle`]) and a live
@@ -467,6 +514,10 @@ pub struct RuntimeTimelineMessagesSubscription {
     pub(crate) window: TimelineWindowHandle,
     pub(crate) updates: mpsc::Receiver<TimelineSubscriptionSignal>,
     pub(crate) stopping: watch::Receiver<bool>,
+    pub(crate) block_changes: watch::Receiver<HashMap<String, u64>>,
+    pub(crate) policy_account: String,
+    pub(crate) read_policy_revision: u64,
+    pub(super) pending_read: Option<TimelineRead>,
 }
 
 impl RuntimeTimelineMessagesSubscription {
@@ -494,62 +545,95 @@ impl RuntimeTimelineMessagesSubscription {
         self.window.paginate_forwards(count).await
     }
 
+    fn block_revision(&self) -> u64 {
+        self.block_changes
+            .borrow()
+            .get(&self.policy_account)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Await the next live update, applying it to the window before returning.
     /// While parked waiting for an update no window lock is held, so concurrent
     /// pagination through [`window_handle`](Self::window_handle) is never blocked.
+    /// Timing out does not discard an update whose storage read is in flight.
     pub async fn recv(&mut self) -> Option<RuntimeTimelineMessageUpdate> {
         loop {
-            let signal = tokio::select! {
-                signal = self.updates.recv() => signal?,
-                _ = wait_for_runtime_shutdown(&mut self.stopping) => return None,
-            };
-            self.policy_window_size = self.policy_window_size.max(self.window.message_count());
-            // Refresh only the affected records under current policy, including
-            // quotes and reactions in payloads queued before a block committed.
-            // An unrelated block must not turn every delta into a full page read.
-            let signal = if let TimelineSubscriptionSignal::Projection(update) = signal {
-                let storage = self.policy_storage.clone();
-                match blocking_app_task(move || {
-                    filter_projection_for_block_policy(&storage.app_storage(), *update)
-                })
-                .await
-                {
-                    Ok(update) => TimelineSubscriptionSignal::Projection(Box::new(update)),
-                    Err(_) => {
+            let signal = if let Some(read) = &mut self.pending_read {
+                let result = tokio::select! {
+                    biased;
+                    _ = wait_for_runtime_shutdown(&mut self.stopping) => {
+                        self.pending_read = None;
+                        return None;
+                    }
+                    result = read.finish() => result,
+                };
+                self.pending_read = None;
+                let policy_changed = self.block_revision() != self.read_policy_revision;
+                match result {
+                    // Recheck the same delta if the policy changed after it
+                    // was read. A bounded page refresh could drop loaded rows.
+                    TimelineReadResult::Projection((original, _)) if policy_changed => {
+                        TimelineSubscriptionSignal::Projection(original)
+                    }
+                    TimelineReadResult::Projection((mut update, policy)) => {
+                        if let Some(policy) = policy {
+                            policy.apply(&mut update.update);
+                        }
+                        let update = *update;
+                        self.window.apply_projection(&update.update);
+                        return Some(RuntimeTimelineMessageUpdate::Projection(update));
+                    }
+                    TimelineReadResult::Refresh(..) if policy_changed => {
+                        TimelineSubscriptionSignal::PolicyRefresh
+                    }
+                    TimelineReadResult::Refresh(page, generation) => {
+                        let page = self.window.install_refresh(page, generation);
+                        return Some(RuntimeTimelineMessageUpdate::Page { page });
+                    }
+                    TimelineReadResult::RefreshFailed => continue,
+                    TimelineReadResult::ProjectionFailed => {
                         tracing::warn!(target: "marmot_app::runtime", method = "timeline_subscription_recv", "timeline policy read failed; closing subscription");
                         return None;
                     }
                 }
             } else {
-                signal
+                tokio::select! {
+                    biased;
+                    _ = wait_for_runtime_shutdown(&mut self.stopping) => return None,
+                    signal = self.updates.recv() => signal?,
+                }
             };
-            let policy_refresh = matches!(signal, TimelineSubscriptionSignal::PolicyRefresh);
-            match signal {
+            self.read_policy_revision = self.block_revision();
+            self.policy_window_size = self.policy_window_size.max(self.window.message_count());
+            // Keep the task on the subscription so canceling recv() cannot
+            // drop a signal that was already removed from the queue.
+            self.pending_read = Some(match signal {
                 TimelineSubscriptionSignal::Projection(update) => {
-                    self.window.apply_projection(&update.update);
-                    return Some(RuntimeTimelineMessageUpdate::Projection(*update));
+                    // A block may have committed since the projection was queued.
+                    let storage = self.policy_storage.clone();
+                    TimelineRead::Projection(spawn_blocking(move || {
+                        let policy = read_timeline_projection_policy(
+                            &storage.app_storage(),
+                            &update.update,
+                        )?;
+                        Ok((update, policy))
+                    }))
                 }
                 TimelineSubscriptionSignal::Refresh | TimelineSubscriptionSignal::PolicyRefresh => {
                     let (query_fn, mut query, mut head_query, generation) =
                         self.window.refresh_request();
-                    if policy_refresh {
+                    if matches!(signal, TimelineSubscriptionSignal::PolicyRefresh) {
                         // Hidden rows must not permanently shrink a loaded page.
                         query.pagination.limit = Some(self.policy_window_size);
                         head_query.pagination.limit = Some(self.policy_window_size);
                     }
-                    match query_timeline_page_with_cursor_refresh(query_fn, query, head_query).await
-                    {
-                        Ok((page, _)) => {
-                            let page = self.window.install_refresh(page, generation);
-                            return Some(RuntimeTimelineMessageUpdate::Page { page });
-                        }
-                        // Transient store error on refresh: keep the existing
-                        // window and wait for the next signal rather than
-                        // surfacing a spurious empty page.
-                        Err(_) => continue,
-                    }
+                    let task = spawn_blocking(move || {
+                        query_timeline_page_with_cursor_refresh(query_fn, query, head_query)
+                    });
+                    TimelineRead::Refresh(task, generation)
                 }
-            }
+            });
         }
     }
 }
@@ -1232,6 +1316,8 @@ impl MarmotAppRuntime {
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
         let mut block_changes = app.inner.block_list_updates.subscribe();
+        let subscription_block_changes = block_changes.clone();
+        let policy_account = account_id_hex.clone();
         let open_permit = self
             .shared
             .lifecycle()
@@ -1475,6 +1561,10 @@ impl MarmotAppRuntime {
             window,
             updates: updates_rx,
             stopping: self.shared.lifecycle().subscribe_shutdown(),
+            block_changes: subscription_block_changes,
+            policy_account,
+            read_policy_revision: 0,
+            pending_read: None,
         })
     }
 

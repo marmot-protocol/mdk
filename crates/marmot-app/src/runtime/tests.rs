@@ -1976,7 +1976,180 @@ fn timeline_subscription_with(
         window: timeline_window_handle(store, window, window_limit),
         updates,
         stopping,
+        block_changes: watch::channel(HashMap::new()).1,
+        policy_account: "alice".into(),
+        read_policy_revision: 0,
+        pending_read: None,
     }
+}
+
+#[test]
+fn timeline_subscription_receive_timeout() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AfterTimeout {
+        Deliver,
+        Shutdown,
+        BlockSender,
+        BlockUnrelatedUser,
+        OtherAccountBlock,
+    }
+
+    // Paused Tokio time and one blocking thread make the deadline deterministic.
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let projection = || {
+                TimelineSubscriptionSignal::Projection(Box::new(RuntimeProjectionUpdate {
+                    account_id_hex: "alice".into(),
+                    account_label: "alice".into(),
+                    update: projection_for(vec![timeline_test_record("new", 2)]),
+                }))
+            };
+            for (signal, after_timeout) in [
+                (projection(), AfterTimeout::Deliver),
+                (TimelineSubscriptionSignal::Refresh, AfterTimeout::Deliver),
+                (
+                    TimelineSubscriptionSignal::PolicyRefresh,
+                    AfterTimeout::Deliver,
+                ),
+                (projection(), AfterTimeout::Shutdown),
+                (projection(), AfterTimeout::BlockSender),
+                (projection(), AfterTimeout::BlockUnrelatedUser),
+                (projection(), AfterTimeout::OtherAccountBlock),
+            ] {
+                let lifecycle = RuntimeLifecycle::new();
+                let visible = [("old", 1), ("new", 2)];
+                let other_account = after_timeout == AfterTimeout::OtherAccountBlock;
+                let mut pages = Vec::new();
+                if other_account {
+                    pages.push(timeline_test_page(&[("earlier", 0)], false, true));
+                }
+                pages.push(timeline_test_page(&visible, false, false));
+                let store = ScriptedTimelineStore::new(pages);
+                let (tx, updates) = mpsc::channel(1);
+                assert!(tx.send(signal).await.is_ok());
+                drop(tx);
+                let mut subscription = timeline_subscription_with(
+                    &store,
+                    timeline_test_page(&[("old", 1)], other_account, false),
+                    TIMELINE_WINDOW_LIMIT,
+                    updates,
+                    lifecycle.subscribe_shutdown(),
+                );
+                let (block_policy, block_changes) = watch::channel(HashMap::new());
+                subscription.block_changes = block_changes;
+                // Occupy the only blocking thread so recv() dequeues the
+                // signal but cannot finish its storage read before timeout.
+                let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+                for _ in 0..2 {
+                    let deadline = Duration::from_millis(100);
+                    let mut receive = std::pin::pin!(timeout(deadline, subscription.recv()));
+                    assert!(futures::poll!(&mut receive).is_pending());
+                    tokio::time::advance(deadline * 2).await;
+                    assert!(receive.await.is_err());
+                }
+                assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old"]);
+                if after_timeout == AfterTimeout::Shutdown {
+                    lifecycle.begin_shutdown();
+                    let mut receive = std::pin::pin!(subscription.recv());
+                    assert!(matches!(
+                        futures::poll!(&mut receive),
+                        std::task::Poll::Ready(None)
+                    ));
+                }
+
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                match after_timeout {
+                    AfterTimeout::Deliver => {
+                        subscription.recv().await.expect("update lost at timeout");
+                        assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old", "new"]);
+                    }
+                    AfterTimeout::BlockSender | AfterTimeout::BlockUnrelatedUser => {
+                        // The only blocking thread finishes the pending read
+                        // before it can run this queued task.
+                        tokio::task::spawn_blocking(|| {}).await.unwrap();
+                        let storage = subscription.policy_storage.app_storage();
+                        storage
+                            .record_app_event(&storage_sqlite::StoredAppEvent {
+                                group_id_hex: "group-1".into(),
+                                message_id_hex: "new".into(),
+                                source_message_id_hex: None,
+                                source_epoch: None,
+                                direction: "received".into(),
+                                sender: "sender-1".into(),
+                                plaintext: "new".into(),
+                                kind: 9,
+                                tags: Vec::new(),
+                                recorded_at: 2,
+                                received_at: 2,
+                                origin_commit_id: None,
+                                moderation_grant: false,
+                            })
+                            .unwrap();
+                        let blocked = if after_timeout == AfterTimeout::BlockSender {
+                            "sender-1"
+                        } else {
+                            "sender-2"
+                        };
+                        assert!(
+                            storage
+                                .adopt_block_list(
+                                    &storage_sqlite::StoredBlockList {
+                                        event_id: "block".into(),
+                                        event_created_at: 3,
+                                        ..Default::default()
+                                    },
+                                    &[(blocked.into(), false)],
+                                    3,
+                                    "alice",
+                                    &MarmotApp::chat_list_mention_classifier("alice"),
+                                )
+                                .unwrap()
+                        );
+                        block_policy.send_modify(|revisions| {
+                            revisions.insert("alice".into(), 1);
+                        });
+                        assert!(matches!(
+                            subscription.recv().await,
+                            Some(RuntimeTimelineMessageUpdate::Projection(_))
+                        ));
+                        let expected: &[&str] = if after_timeout == AfterTimeout::BlockSender {
+                            &["old"]
+                        } else {
+                            &["old", "new"]
+                        };
+                        assert_eq!(
+                            timeline_ids(&subscription.take_snapshot()).as_slice(),
+                            expected
+                        );
+                    }
+                    AfterTimeout::Shutdown => {
+                        assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old"]);
+                    }
+                    AfterTimeout::OtherAccountBlock => {
+                        block_policy.send_modify(|revisions| {
+                            revisions.insert("bob".into(), 1);
+                        });
+                        subscription.paginate_backwards(1).await.unwrap();
+                        assert!(matches!(
+                            subscription.recv().await,
+                            Some(RuntimeTimelineMessageUpdate::Projection(_))
+                        ));
+                        assert_eq!(
+                            timeline_ids(&subscription.take_snapshot()),
+                            ["earlier", "old", "new"]
+                        );
+                    }
+                }
+                assert!(subscription.recv().await.is_none());
+            }
+        });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6883,7 +7056,8 @@ async fn broadcast_traffic_does_not_starve_block_list_refresh_or_mute_expiry() {
         )
         .unwrap();
     assert!(adopted, "block list update must be adopted");
-    app.inner.block_list_updates.send_modify(|revision| {
+    app.inner.block_list_updates.send_modify(|revisions| {
+        let revision = revisions.entry(alice.account_id_hex.clone()).or_default();
         *revision = revision.wrapping_add(1);
     });
     for i in 0..BURST {

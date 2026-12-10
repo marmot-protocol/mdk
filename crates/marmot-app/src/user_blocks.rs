@@ -172,9 +172,10 @@ impl MarmotApp {
                         },
                     );
                 }
-                app.inner
-                    .block_list_updates
-                    .send_modify(|revision| *revision = revision.wrapping_add(1));
+                app.inner.block_list_updates.send_modify(|revisions| {
+                    let revision = revisions.entry(local_account_id).or_default();
+                    *revision = revision.wrapping_add(1);
+                });
             }
             Ok(())
         })
