@@ -90,13 +90,13 @@ pub enum Nip46Error {
 }
 impl Nip46Error {
     fn signer_message(&self) -> String {
-        if matches!(self, Self::Rejected | Self::Cancelled) {
-            crate::EXTERNAL_SIGNER_REJECTED.to_owned()
-        } else {
-            self.to_string()
+        match self {
+            Self::Rejected | Self::Cancelled => crate::EXTERNAL_SIGNER_REJECTED.to_owned(),
+            Self::Timeout => format!("{self}: {}", crate::EXTERNAL_SIGNER_UNANSWERED),
+            _ => self.to_string(),
         }
     }
-    fn signer_error(self) -> MarmotSignerError {
+    pub(crate) fn signer_error(self) -> MarmotSignerError {
         MarmotSignerError::new(self.signer_message())
     }
 }

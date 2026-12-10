@@ -302,6 +302,15 @@ pub enum AppError {
     IdentityKeyMismatch,
     #[error("external signer unavailable for account")]
     ExternalSignerUnavailable(String),
+    /// The account's registered signer did not answer a Blossom upload or
+    /// delete authorization in time: its NIP-46 request timed out, a host
+    /// signer took longer than the Blossom signing limit or reported its own
+    /// timeout, or the host still owes callbacks MDK stopped waiting for. Only
+    /// Blossom authorization returns it. The signer is still registered, so a
+    /// host asks the user to check it and retries later instead of registering
+    /// it again (mdk#4141).
+    #[error("external signer did not answer for account")]
+    ExternalSignerUnanswered(String),
     #[error("external signer public key does not match account")]
     ExternalSignerMismatch,
     #[error("external signer request was rejected or cancelled by the user")]
@@ -682,6 +691,18 @@ impl AppError {
         )
     }
 
+    /// Whether a Blossom attempt failed because the account's signer refused
+    /// or never answered: the next server would ask the same signer again, so
+    /// an ordered server fallback stops here.
+    pub(crate) fn stops_server_fallback(&self) -> bool {
+        matches!(
+            self,
+            Self::ExternalSignerRejected
+                | Self::ExternalSignerUnavailable(_)
+                | Self::ExternalSignerUnanswered(_)
+        )
+    }
+
     /// Whether a live-receive ingest or receipt-check failure is transient and
     /// safe to isolate via durable delivery spill / deferred projection retry
     /// rather than tearing down `AppClient` (mdk#4018).
@@ -812,6 +833,7 @@ impl AppError {
             Self::UnexpectedPrivateKey => "unexpected_private_key",
             Self::IdentityKeyMismatch => "identity_key_mismatch",
             Self::ExternalSignerUnavailable(_) => "external_signer_unavailable",
+            Self::ExternalSignerUnanswered(_) => "external_signer_unanswered",
             Self::ExternalSignerMismatch => "external_signer_mismatch",
             Self::ExternalSignerRejected => "external_signer_rejected",
             Self::Nip46(_) => "nip46",
@@ -920,7 +942,9 @@ impl AppError {
                 | FullHistoryRepairIncompleteReason::NoRelayEose => SyncErrorClass::Timeout,
                 _ => SyncErrorClass::Unknown,
             },
-            Self::AccountWorkerResponseTimedOut => SyncErrorClass::Timeout,
+            Self::AccountWorkerResponseTimedOut | Self::ExternalSignerUnanswered(_) => {
+                SyncErrorClass::Timeout
+            }
             Self::TransportClosed => SyncErrorClass::TransportClosed,
             Self::RuntimeStopping | Self::ExternalSignerRejected => SyncErrorClass::Cancelled,
             Self::Json(_)

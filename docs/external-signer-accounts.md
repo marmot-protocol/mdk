@@ -269,6 +269,17 @@ MDK exposes typed errors for the client-significant external signer states:
 
 - `ExternalSignerUnavailable`: the account requires an external signer callback
   but none is registered in this runtime process.
+- `ExternalSignerUnanswered`: the registered signer did not answer a Blossom
+  upload or delete authorization in time. A Blossom authorization waits at most
+  three minutes, longer than a signer's own approval prompt; a NIP-46 request
+  that times out, a host adapter that refuses a Blossom authorization because
+  the host still owes eight callbacks MDK stopped waiting for, and a host
+  callback that returns `ExternalSignerUnanswered` count the same way. The
+  signer is still registered, so check it and retry later instead of asking the
+  user to register it again. Other signing paths, such as relay AUTH and
+  KeyPackage signing, report a signer that does not answer as before, and
+  onboarding repair reports `OnboardingIssue::SignerUnavailable` after 60
+  seconds.
 - `ExternalSignerMismatch`: the registered signer returned a different public
   key than the account being opened.
 - `ExternalSignerRejected`: the user rejected/cancelled an external signer

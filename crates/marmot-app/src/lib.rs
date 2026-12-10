@@ -185,7 +185,9 @@ pub use emoji_sets::{
     parse_emoji_set_input,
 };
 use external_signer::{AccountSigner, RegisteredExternalSigner};
-pub use external_signer::{EXTERNAL_SIGNER_REJECTED, ExternalAccountSigner};
+pub use external_signer::{
+    EXTERNAL_SIGNER_REJECTED, EXTERNAL_SIGNER_UNANSWERED, ExternalAccountSigner,
+};
 pub(crate) use groups::AppGroupImageInput;
 pub use marmot_session::{
     AccountError, AccountIdentityProofRequest, AccountIdentityProofSigner, MaintenanceTiming,

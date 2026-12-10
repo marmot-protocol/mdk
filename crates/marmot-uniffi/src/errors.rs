@@ -457,6 +457,8 @@ pub enum MarmotKitError {
     /// reconnect Amber instead of surfacing a generic runtime failure.
     #[error("external signer unavailable for account {account}")]
     ExternalSignerUnavailable { account: String },
+    #[error("external signer did not answer for account {account}")]
+    ExternalSignerUnanswered { account: String },
     /// The external signer returned a different public key than the account it
     /// was registered for. Typed so clients can treat this as a hard account
     /// mismatch rather than a retryable runtime error.
@@ -875,6 +877,9 @@ impl From<&AppError> for MarmotKitError {
             AppError::ExternalSignerUnavailable(account) => Self::ExternalSignerUnavailable {
                 account: account.clone(),
             },
+            AppError::ExternalSignerUnanswered(account) => Self::ExternalSignerUnanswered {
+                account: account.clone(),
+            },
             AppError::ExternalSignerMismatch => Self::ExternalSignerMismatch,
             AppError::Nip46(error) => Self::Nip46 {
                 reason: error.clone().into(),
@@ -1128,7 +1133,7 @@ mod tests {
     #[test]
     fn account_and_runtime_refusals_keep_distinct_host_actions() {
         type Expected = fn(&MarmotKitError) -> bool;
-        let cases: [(AppError, Expected); 9] = [
+        let cases: [(AppError, Expected); 10] = [
             (
                 AppError::AccountHome(AccountHomeError::AccountUnlinked("alice".into())),
                 |e| matches!(e, MarmotKitError::AccountUnlinked { account_ref } if account_ref == "alice"),
@@ -1138,6 +1143,12 @@ mod tests {
                     "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into(),
                 ),
                 |e| matches!(e, MarmotKitError::ExternalSignerUnavailable { account } if account == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"),
+            ),
+            (
+                AppError::ExternalSignerUnanswered(
+                    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into(),
+                ),
+                |e| matches!(e, MarmotKitError::ExternalSignerUnanswered { account } if account == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"),
             ),
             (AppError::ExternalSignerMismatch, |e| {
                 matches!(e, MarmotKitError::ExternalSignerMismatch)

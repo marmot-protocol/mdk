@@ -292,6 +292,7 @@ fn safe_failure_category(input: &str) -> String {
         | "duplicate"
         | "external_signer_mismatch"
         | "external_signer_rejected"
+        | "external_signer_unanswered"
         | "external_signer_unavailable"
         | "follow_list_too_large"
         | "follow_list_unavailable"

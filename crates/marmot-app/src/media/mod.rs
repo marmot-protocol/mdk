@@ -951,7 +951,7 @@ async fn upload_blossom_blob_with_fallback(
         .await
         {
             Ok(url) => return Ok(url),
-            Err(AppError::ExternalSignerRejected) => return Err(AppError::ExternalSignerRejected),
+            Err(err) if err.stops_server_fallback() => return Err(err),
             Err(err) => {
                 timed_out |= matches!(err, AppError::MediaUploadTimedOut);
                 failures.push(format!(
@@ -987,7 +987,7 @@ pub(crate) async fn upload_history_blob(
     for server in servers {
         match upload_blossom_blob(server, ciphertext.clone(), hash_hex, signer, transport).await {
             Ok(_) => return Ok(server.clone()),
-            Err(AppError::ExternalSignerRejected) => return Err(AppError::ExternalSignerRejected),
+            Err(error) if error.stops_server_fallback() => return Err(error),
             Err(error) => timed_out |= matches!(error, AppError::MediaUploadTimedOut),
         }
     }
