@@ -7550,13 +7550,10 @@ where
             let publications = &publications[group_id];
             for fanout in self.session.outbound_fanouts_for_group(group_id)? {
                 let outcome = fanout.outcome();
-                let matches_publication = fanout.application_message().is_some_and(|application| {
-                    publications.contains(&(application.app_event_id.as_str(), &outcome.message_id))
-                });
-                if matches_publication
-                    && outcome.accepted_targets > 0
-                    && outcome.fanout_complete
-                    && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
+                if let FanoutRetirement::AwaitProjection(application) =
+                    fanout_retirement(&fanout, &outcome)
+                    && publications
+                        .contains(&(application.app_event_id.as_str(), &outcome.message_id))
                     && !self.names_unretired_queued_intent(&fanout)?
                 {
                     self.session.delete_outbound_fanout(fanout.message_id())?;
@@ -7717,8 +7714,8 @@ where
                 continue;
             }
             let outcome = fanout.outcome();
-            if outcome.outstanding_targets > 0
-                || matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
+            let retirement = fanout_retirement(&fanout, &outcome);
+            if matches!(retirement, FanoutRetirement::Keep)
                 || !fanout.pending_post_confirmation_welcomes().is_empty()
             {
                 let fanout_group = fanout.group_id().cloned();
@@ -7747,7 +7744,7 @@ where
                     // on to wait on later fanouts' stalled relays instead.
                     blocked_groups.insert(fanout_group);
                 }
-            } else if outcome.accepted_targets > 0 && fanout.application_message().is_some() {
+            } else if matches!(retirement, FanoutRetirement::AwaitProjection(_)) {
                 // A crash after the accepting result was saved, before its
                 // intent was retired (mdk#2332).
                 self.retire_drained_queued_intent(&fanout);
@@ -9395,25 +9392,29 @@ where
         if fanout.end_size_refused_targets() {
             self.session.put_outbound_fanout(&fanout)?;
         }
-        let outcome = fanout.outcome();
-        // A receipt persisted before cancellation can still be below quorum.
-        // Finish that pass before releasing its Welcome continuation. Once a
-        // pass settles, the existing exposure rule still prevents rollback of
-        // a commit that reached peers even if its acknowledgement goal failed.
-        if !outcome.mls_confirmation_required
-            || outcome.accepted_targets >= fanout.request().required_acks.max(1)
-            || outcome.fanout_complete
-        {
-            self.resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
-                .await?;
-        }
+        self.resolve_outbound_fanout_mls(
+            &mut fanout,
+            output,
+            queue,
+            context.clone(),
+            pass,
+            MlsSettlementPoint::BeforeSend,
+        )
+        .await?;
         let now_ms = self.wall_clock.now_ms();
         if self
             .read_back_pending_commit(&mut fanout, now_ms, context.clone())
             .await?
         {
-            self.resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
-                .await?;
+            self.resolve_outbound_fanout_mls(
+                &mut fanout,
+                output,
+                queue,
+                context.clone(),
+                pass,
+                MlsSettlementPoint::AfterReadBack,
+            )
+            .await?;
         }
         // Bounded retention TTL for secondary catch-up relays on already-confirmed
         // commits and already-accepted application messages. NEVER runs for
@@ -9429,29 +9430,25 @@ where
                 self.session.put_outbound_fanout(&fanout)?;
             }
         }
-        let secondary_retry_yield = (fanout.outcome().accepted_targets
-            >= fanout.request().required_acks.max(1)
-            && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_)))
-        .then(|| {
-            self.publication_progress
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .as_ref()
-                .map(|progress| progress.secondary_retry_yield.clone())
-        })
-        .flatten();
+        let secondary_retry_yield = is_secondary_retention_eligible(&fanout)
+            .then(|| {
+                self.publication_progress
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|progress| progress.secondary_retry_yield.clone())
+            })
+            .flatten();
         let yield_before_attempt = secondary_retry_yield
             .as_ref()
             .is_some_and(|signal| signal.clone().now_or_never().is_some());
-        let due = fanout
-            .outstanding_target_indexes()
-            .into_iter()
-            .filter(|&index| {
-                !yield_before_attempt
-                    && !self.outbound_fanout_target_detached(fanout.message_id(), index)
-                    && frozen_fanout_target_retry_due(&fanout, index, now_ms)
-            })
-            .collect::<Vec<_>>();
+        let due = if yield_before_attempt {
+            Vec::new()
+        } else {
+            due_fanout_targets(&fanout, now_ms)
+                .filter(|&index| !self.outbound_fanout_target_detached(fanout.message_id(), index))
+                .collect::<Vec<_>>()
+        };
         let attempted_any = !due.is_empty();
         if !due.is_empty() {
             // A commit too large for a relay is refused there before that
@@ -9726,7 +9723,14 @@ where
             );
             output.reports.push(report);
             let resolve_result = self
-                .resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
+                .resolve_outbound_fanout_mls(
+                    &mut fanout,
+                    output,
+                    queue,
+                    context.clone(),
+                    pass,
+                    MlsSettlementPoint::PassFinished,
+                )
                 .await;
             // Only detach remaining secondary sends once MLS is no longer
             // pending (matching OutboundFanout.tla::DetachedOnlyAfterQuorum).
@@ -9898,8 +9902,9 @@ where
     /// [`PENDING_COMMIT_READ_BACK_AFTER_MS`] old (mdk#2332). A relay that
     /// returns the exact event holds it, so it acknowledges the commit by
     /// read-back. Any other answer changes nothing: the relay is resent to as
-    /// before, and nothing rolls back. Returns whether the acknowledgements
-    /// met the commit's goal, for the caller to confirm it.
+    /// before, and nothing rolls back. Returns whether it saved a new acceptance.
+    ///
+    /// The caller checks the quorum gate against the updated fanout.
     ///
     /// The first read while no relay has acknowledged the commit, the state
     /// [`PendingCommitState::Stuck`] reports, audits that it went stuck
@@ -9920,13 +9925,8 @@ where
         {
             return Ok(false);
         }
-        let read = fanout
-            .outstanding_target_indexes()
-            .into_iter()
-            .filter(|&index| {
-                fanout.target_may_hold_event(index)
-                    && frozen_fanout_target_retry_due(fanout, index, now_ms)
-            })
+        let read = due_fanout_targets(fanout, now_ms)
+            .filter(|&index| fanout.target_may_hold_event(index))
             .collect::<Vec<_>>();
         if read.is_empty() {
             return Ok(false);
@@ -9968,7 +9968,7 @@ where
         // The acceptance is observed when the read answered.
         self.session
             .put_observed_outbound_fanout(fanout, self.wall_clock.now_ms())?;
-        Ok(fanout.outcome().accepted_targets >= fanout.request().required_acks.max(1))
+        Ok(true)
     }
 
     /// Give up a pending commit that reached no relay (mdk#2332). Past the
@@ -9992,88 +9992,66 @@ where
         pass: RollbackPass,
     ) -> AccountResult<()> {
         let now_ms = self.wall_clock.now_ms();
-        let outcome = fanout.outcome();
-        let Some(bound_at) = fanout
-            .first_attempt_at_ms()
-            .map(|first| first.saturating_add(PENDING_COMMIT_READ_BACK_AFTER_MS))
-        else {
-            return Ok(());
-        };
-        if !is_group_commit(fanout)
-            || !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
-            || now_ms < bound_at
-            || outcome.accepted_targets != 0
-            || outcome.outstanding_targets == 0
-            || fanout.possible_exposure()
-        {
-            return Ok(());
-        }
         let targets = fanout.request().target.endpoints().len();
-        let refused_since_bound = (0..targets).any(|index| {
-            fanout.target_status(index) == Some(cgka_traits::FanoutTargetStatus::Failed)
-                && fanout.target_failure(index).is_some_and(|failure| {
-                    failure.kind == TransportEndpointFailureKind::TerminalRejected
-                })
-                && fanout
-                    .target_last_attempt_at_ms(index)
-                    .is_some_and(|attempted| attempted >= bound_at)
-        });
-        let online = if refused_since_bound {
-            true
-        } else if fanout.reachability_read_at_ms().is_some_and(|read| {
-            now_ms.saturating_sub(read) < PENDING_COMMIT_REACHABILITY_READ_INTERVAL_MS
-        }) {
-            return Ok(());
-        } else {
-            // Record the read before it is sent, so a restart while it is in
-            // flight does not read again within the hour.
-            fanout.record_reachability_read(now_ms);
-            self.session.put_outbound_fanout(fanout)?;
-            let answers = self
-                .adapter
-                .read_back(
-                    &fanout.request().account_id,
-                    &fanout.request().message,
-                    fanout.request().target.endpoints(),
-                )
-                .await;
-            let mut found = 0_usize;
-            let mut answered = 0_usize;
-            for (index, answer) in answers.into_iter().enumerate().take(targets) {
-                match answer {
-                    TransportReadBack::Found => {
-                        answered += 1;
-                        found += usize::from(
-                            fanout.acknowledge_target(index, FanoutAcknowledgement::ReadBack)?,
-                        );
-                    }
-                    TransportReadBack::NotFound => answered += 1,
-                    TransportReadBack::NoAnswer => {}
-                }
-            }
-            tracing::debug!(
-                target: TRACE_TARGET,
-                method = "abandon_unsent_pending_commit",
-                read = targets,
-                answered,
-                found,
-                "read an unsent pending commit back to learn whether the device is online"
-            );
-            if found > 0 {
-                // The acceptance is observed when the read answered.
-                self.session
-                    .put_observed_outbound_fanout(fanout, self.wall_clock.now_ms())?;
-                return self
-                    .resolve_outbound_fanout_mls(fanout, output, queue, context, pass)
+        let pending = match unsent_commit_recovery(fanout, now_ms) {
+            UnsentCommitRecovery::Wait => return Ok(()),
+            UnsentCommitRecovery::RollBack(pending) => pending,
+            UnsentCommitRecovery::ReadForReachability(pending) => {
+                // Record the read before it is sent, so a restart while it is in
+                // flight does not read again within the hour.
+                fanout.record_reachability_read(now_ms);
+                self.session.put_outbound_fanout(fanout)?;
+                let answers = self
+                    .adapter
+                    .read_back(
+                        &fanout.request().account_id,
+                        &fanout.request().message,
+                        fanout.request().target.endpoints(),
+                    )
                     .await;
+                let mut found = 0_usize;
+                let mut answered = 0_usize;
+                for (index, answer) in answers.into_iter().enumerate().take(targets) {
+                    match answer {
+                        TransportReadBack::Found => {
+                            answered += 1;
+                            found += usize::from(
+                                fanout
+                                    .acknowledge_target(index, FanoutAcknowledgement::ReadBack)?,
+                            );
+                        }
+                        TransportReadBack::NotFound => answered += 1,
+                        TransportReadBack::NoAnswer => {}
+                    }
+                }
+                tracing::debug!(
+                    target: TRACE_TARGET,
+                    method = "abandon_unsent_pending_commit",
+                    read = targets,
+                    answered,
+                    found,
+                    "read an unsent pending commit back to learn whether the device is online"
+                );
+                if found > 0 {
+                    // The acceptance is observed when the read answered.
+                    self.session
+                        .put_observed_outbound_fanout(fanout, self.wall_clock.now_ms())?;
+                    return self
+                        .resolve_outbound_fanout_mls(
+                            fanout,
+                            output,
+                            queue,
+                            context,
+                            pass,
+                            MlsSettlementPoint::PassFinished,
+                        )
+                        .await;
+                }
+                if answered == 0 {
+                    return Ok(());
+                }
+                pending
             }
-            answered > 0
-        };
-        if !online {
-            return Ok(());
-        }
-        let Some(pending) = fanout.pending_ref() else {
-            return Ok(());
         };
         let mut abandoned = fanout.clone();
         let count = abandoned.abandon_unsent_targets()?;
@@ -10102,57 +10080,54 @@ where
         queue: &mut VecDeque<PublishWork>,
         context: Option<AuditEventContext>,
         pass: RollbackPass,
+        point: MlsSettlementPoint,
     ) -> AccountResult<()> {
-        let outcome = fanout.outcome();
-        if outcome.mls_confirmation_required {
-            let Some(pending) = fanout.pending_ref() else {
-                return Err(AccountError::Transport(TransportAdapterError::Other(
-                    "confirmation-required fanout missing pending ref".into(),
-                )));
-            };
-            let effects = self
-                .confirm_published_fanout_retrying(pending, fanout)
-                .await?;
-            // A commit no relay's `OK` confirmed is audited once, as it
-            // confirms, however a restart split its acknowledgement from
-            // this confirmation (mdk#3460).
-            if let Some(change) = confirmed_without_ok(fanout) {
-                self.record_pending_commit_change(
-                    fanout,
-                    context.clone(),
-                    change,
-                    self.wall_clock.now_ms(),
-                );
+        match mls_settlement(fanout, point) {
+            MlsSettlement::Confirm(pending) => {
+                let effects = self
+                    .confirm_published_fanout_retrying(pending, fanout)
+                    .await?;
+                // A commit no relay's `OK` confirmed is audited once, as it
+                // confirms, however a restart split its acknowledgement from
+                // this confirmation (mdk#3460).
+                if let Some(change) = confirmed_without_ok(fanout) {
+                    self.record_pending_commit_change(
+                        fanout,
+                        context.clone(),
+                        change,
+                        self.wall_clock.now_ms(),
+                    );
+                }
+                output
+                    .pending
+                    .push(PendingResolution::Confirmed { pending });
+                output.absorb_session_effects(effects, queue);
             }
-            output
-                .pending
-                .push(PendingResolution::Confirmed { pending });
-            output.absorb_session_effects(effects, queue);
-        } else if outcome.fanout_complete
-            && outcome.accepted_targets == 0
-            && !fanout.possible_exposure()
-            && let Some(pending) = fanout.pending_ref()
-        {
-            let oversized = OversizedEvent::of_fanout(fanout);
-            // The commit's staged Welcomes, which a host's invite does not
-            // carry on the fanout.
-            let unretired =
-                oversized.map(|_| self.unretired_welcomes(self.staged_welcomes_of_fanout(fanout)));
-            let effects = roll_back_failed_fanout(&mut self.session, pending, fanout, pass).await;
-            // Recorded even when the rollback fails after it committed.
-            if let (Some(oversized), Some(unretired)) = (oversized, unretired) {
-                let retired = self.retired_welcomes(unretired);
-                self.record_v5_welcomes_refused(&retired, &InviteRefusal::from(oversized));
+            MlsSettlement::RollBack(pending) => {
+                let oversized = OversizedEvent::of_fanout(fanout);
+                // The commit's staged Welcomes, which a host's invite does not
+                // carry on the fanout.
+                let unretired = oversized
+                    .map(|_| self.unretired_welcomes(self.staged_welcomes_of_fanout(fanout)));
+                let effects =
+                    roll_back_failed_fanout(&mut self.session, pending, fanout, pass).await;
+                // Recorded even when the rollback fails after it committed.
+                if let (Some(oversized), Some(unretired)) = (oversized, unretired) {
+                    let retired = self.retired_welcomes(unretired);
+                    self.record_v5_welcomes_refused(&retired, &InviteRefusal::from(oversized));
+                }
+                let effects = effects?;
+                output
+                    .pending
+                    .push(PendingResolution::RolledBack { pending });
+                output.absorb_session_effects(effects, queue);
             }
-            let effects = effects?;
-            output
-                .pending
-                .push(PendingResolution::RolledBack { pending });
-            output.absorb_session_effects(effects, queue);
+            MlsSettlement::Keep => {}
         }
-        if matches!(fanout.mls_state(), FanoutMlsState::Confirmed)
-            && !fanout.pending_post_confirmation_welcomes().is_empty()
-        {
+        if fanout.mls_state() != FanoutMlsState::Confirmed {
+            return Ok(());
+        }
+        if !fanout.pending_post_confirmation_welcomes().is_empty() {
             let welcomes = fanout.pending_post_confirmation_welcomes().to_vec();
             let group_id = fanout.group_id().cloned();
             self.publish_welcome_fanout(welcomes, group_id, output, context)
@@ -10160,15 +10135,13 @@ where
             if fanout.mark_post_confirmation_welcomes_released() {
                 self.session.put_outbound_fanout(fanout)?;
             }
-        } else if matches!(fanout.mls_state(), FanoutMlsState::Confirmed)
-            && fanout.group_id().is_some_and(|gid| {
-                self.session
-                    .outbound_ratchet_tree_blob_for_commit(gid, fanout.message_id())
-                    .ok()
-                    .flatten()
-                    .is_some()
-            })
-            && self.seal_owed_welcomes().await?
+        } else if fanout.group_id().is_some_and(|gid| {
+            self.session
+                .outbound_ratchet_tree_blob_for_commit(gid, fanout.message_id())
+                .ok()
+                .flatten()
+                .is_some()
+        }) && self.seal_owed_welcomes().await?
         {
             self.drive_watched_welcomes(output).await?;
         }
@@ -11085,6 +11058,109 @@ fn is_group_commit(fanout: &OutboundFanout) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+enum MlsSettlementPoint {
+    BeforeSend,
+    AfterReadBack,
+    PassFinished,
+}
+
+enum MlsSettlement {
+    Keep,
+    Confirm(PendingStateRef),
+    RollBack(PendingStateRef),
+}
+
+fn mls_settlement(fanout: &OutboundFanout, point: MlsSettlementPoint) -> MlsSettlement {
+    let Some(pending) = fanout.pending_ref() else {
+        return MlsSettlement::Keep;
+    };
+    let outcome = fanout.outcome();
+    if outcome.accepted_targets > 0 {
+        // Do not let a receipt saved mid-pass skip the remaining quorum
+        // attempts on restart. A finished pass can merge below quorum.
+        let confirm = match point {
+            MlsSettlementPoint::BeforeSend => {
+                outcome.fanout_complete || fanout_met_quorum(fanout, &outcome)
+            }
+            MlsSettlementPoint::AfterReadBack => fanout_met_quorum(fanout, &outcome),
+            MlsSettlementPoint::PassFinished => true,
+        };
+        if confirm {
+            return MlsSettlement::Confirm(pending);
+        }
+    } else if outcome.fanout_complete && !fanout.possible_exposure() {
+        return MlsSettlement::RollBack(pending);
+    }
+    MlsSettlement::Keep
+}
+
+enum UnsentCommitRecovery {
+    Wait,
+    ReadForReachability(PendingStateRef),
+    RollBack(PendingStateRef),
+}
+
+fn unsent_commit_recovery(fanout: &OutboundFanout, now_ms: u64) -> UnsentCommitRecovery {
+    let Some(pending) = fanout.pending_ref().filter(|_| is_group_commit(fanout)) else {
+        return UnsentCommitRecovery::Wait;
+    };
+    let Some(bound_at) = fanout
+        .first_attempt_at_ms()
+        .map(|first| first.saturating_add(PENDING_COMMIT_READ_BACK_AFTER_MS))
+        .filter(|&bound| now_ms >= bound)
+    else {
+        return UnsentCommitRecovery::Wait;
+    };
+    let outcome = fanout.outcome();
+    if outcome.accepted_targets != 0 || outcome.fanout_complete || fanout.possible_exposure() {
+        return UnsentCommitRecovery::Wait;
+    }
+    let refused_since_bound = (0..fanout.request().target.endpoints().len()).any(|index| {
+        fanout.target_status(index) == Some(cgka_traits::FanoutTargetStatus::Failed)
+            && fanout.target_failure(index).is_some_and(|failure| {
+                failure.kind == TransportEndpointFailureKind::TerminalRejected
+            })
+            && fanout
+                .target_last_attempt_at_ms(index)
+                .is_some_and(|attempted| attempted >= bound_at)
+    });
+    if refused_since_bound {
+        UnsentCommitRecovery::RollBack(pending)
+    } else if fanout.reachability_read_at_ms().is_some_and(|read| {
+        now_ms.saturating_sub(read) < PENDING_COMMIT_REACHABILITY_READ_INTERVAL_MS
+    }) {
+        UnsentCommitRecovery::Wait
+    } else {
+        UnsentCommitRecovery::ReadForReachability(pending)
+    }
+}
+
+enum FanoutRetirement<'a> {
+    Keep,
+    AwaitProjection(&'a OutboundApplicationMessage),
+    Retire,
+}
+
+fn fanout_retirement<'a>(
+    fanout: &'a OutboundFanout,
+    outcome: &OutboundFanoutOutcome,
+) -> FanoutRetirement<'a> {
+    if !outcome.fanout_complete || fanout.pending_ref().is_some() {
+        FanoutRetirement::Keep
+    } else if outcome.accepted_targets > 0
+        && let Some(application) = fanout.application_message()
+    {
+        FanoutRetirement::AwaitProjection(application)
+    } else {
+        FanoutRetirement::Retire
+    }
+}
+
+fn fanout_met_quorum(fanout: &OutboundFanout, outcome: &OutboundFanoutOutcome) -> bool {
+    outcome.accepted_targets >= fanout.request().required_acks.max(1)
+}
+
 fn exponential_retry_delay_ms(base_ms: u64, max_ms: u64, attempt_count: u32) -> u64 {
     let shift = attempt_count.saturating_sub(1).min(31);
     base_ms
@@ -11097,7 +11173,7 @@ fn exponential_retry_delay_ms(base_ms: u64, max_ms: u64, attempt_count: u32) -> 
 /// met. Unconfirmed (`Pending`) commits NEVER qualify.
 pub(super) fn is_secondary_retention_eligible(fanout: &OutboundFanout) -> bool {
     !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
-        && fanout.outcome().accepted_targets >= fanout.request().required_acks.max(1)
+        && fanout_met_quorum(fanout, &fanout.outcome())
 }
 
 /// When `fanout`'s secondary catch-up relays expire (in Unix milliseconds),
@@ -11126,8 +11202,9 @@ pub(super) fn is_secondary_retention_expired(fanout: &OutboundFanout, now_ms: u6
     secondary_retention_deadline_ms(fanout).is_some_and(|deadline| now_ms >= deadline)
 }
 
-fn frozen_fanout_target_retry_due(fanout: &OutboundFanout, index: usize, now_ms: u64) -> bool {
-    frozen_fanout_target_retry_delay_ms(fanout, index, now_ms) == Some(0)
+fn due_fanout_targets(fanout: &OutboundFanout, now_ms: u64) -> impl Iterator<Item = usize> + '_ {
+    (0..fanout.target_statuses().len())
+        .filter(move |&index| frozen_fanout_target_retry_delay_ms(fanout, index, now_ms) == Some(0))
 }
 
 fn frozen_fanout_target_retry_delay_ms(
@@ -12578,12 +12655,14 @@ mod tests {
                     fanout.record_target_failure(0, result.clone()).unwrap();
                 }
                 assert_eq!(fanout.possible_exposure(), exposed, "{publication}, {case}");
-                assert!(
-                    !frozen_fanout_target_retry_due(&fanout, 0, due_at_ms - 1),
+                assert_eq!(
+                    due_fanout_targets(&fanout, due_at_ms - 1).next(),
+                    None,
                     "{publication}, {case}: not due before {due_at_ms} ms"
                 );
-                assert!(
-                    frozen_fanout_target_retry_due(&fanout, 0, due_at_ms),
+                assert_eq!(
+                    due_fanout_targets(&fanout, due_at_ms).next(),
+                    Some(0),
                     "{publication}, {case}: due at {due_at_ms} ms"
                 );
             }

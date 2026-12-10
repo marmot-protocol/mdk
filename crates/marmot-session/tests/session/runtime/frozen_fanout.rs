@@ -959,8 +959,24 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         .await
         .unwrap();
 
+    let unrelated = alice
+        .create_group(CreateGroupRequest {
+            name: "unrelated fanout".into(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: Vec::new(),
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let [PublishWork::GroupCreated { pending, .. }] = unrelated.effects.publish.as_slice() else {
+        panic!("expected founding group publication");
+    };
+    alice.confirm_published(*pending).await.unwrap();
+
     let endpoint = TransportEndpoint("wss://ordered-fanout.example".into());
-    let make_request = |id: u8| TransportPublishRequest {
+    let make_request = |group_id: &GroupId, id: u8| TransportPublishRequest {
         account_id: alice.self_id(),
         message: TransportMessage {
             id: MessageId::new(vec![id; 32]),
@@ -979,7 +995,7 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         },
         required_acks: 1,
     };
-    let mut older = OutboundFanout::stage(make_request(1), None, None, 100_000).unwrap();
+    let mut older = OutboundFanout::stage(make_request(&group_id, 1), None, None, 100_000).unwrap();
     older.mark_attempt_started_at(0, 100_000).unwrap();
     older
         .record_target_failure(
@@ -995,9 +1011,12 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
             },
         )
         .unwrap();
-    let newer = OutboundFanout::stage(make_request(2), None, None, 100_001).unwrap();
+    let newer = OutboundFanout::stage(make_request(&group_id, 2), None, None, 100_001).unwrap();
+    let other =
+        OutboundFanout::stage(make_request(&unrelated.group_id, 3), None, None, 100_002).unwrap();
     alice.put_outbound_fanout(&older).unwrap();
     alice.put_outbound_fanout(&newer).unwrap();
+    alice.put_outbound_fanout(&other).unwrap();
     let convergence_delay = alice
         .prepare_convergence_cutoff_delay_ms(&group_id)
         .unwrap()
@@ -1051,6 +1070,12 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         runtime.has_queued_outbound_intents(&group_id).unwrap(),
         "newer queued outbound work must remain behind the older durable fanout"
     );
+
+    runtime.resume_outbound_fanouts().await.unwrap();
+    let attempts = adapter.publishes();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(&attempts[0].message, &other.request().message);
+    assert_eq!(attempts[0].target, other.request().target);
 }
 
 #[tokio::test]
