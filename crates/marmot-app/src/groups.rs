@@ -2603,6 +2603,12 @@ pub(crate) fn observe_event(
                 );
                 return None;
             }
+            // A `ReInit` KeyPackage request or offer (kinds 462 and 463) is
+            // protocol traffic the session runtime answers: no host summary,
+            // no stored row, no unread count, no notification.
+            if crate::messages::is_reinit_kind(message.kind) {
+                return None;
+            }
             // Gossip remains available to native ingestion, but must never enter
             // the host message summary, including a partially applied batch.
             if !crate::notifications::is_push_gossip_kind(message.kind) {
@@ -3519,7 +3525,7 @@ mod group_roster_api_tests {
     }
 
     #[test]
-    fn observe_event_omits_rejected_and_device_group_messages_from_summary_events() {
+    fn observe_event_omits_rejected_and_protocol_messages_from_summary_events() {
         let group_id = GroupId::new(vec![0x42; 16]);
         let sender = MemberId::new(vec![0x11; 32]);
         let sender_hex = hex::encode(sender.as_slice());
@@ -3565,46 +3571,58 @@ mod group_roster_api_tests {
             "rejected messages must not be pushed to SyncSummary.events"
         );
 
-        // 2. Validly signed/canonical device-group kind received outside a device group.
-        let inner = cgka_traits::app_event::MarmotAppEvent::new(
-            sender_hex,
-            100,
+        // 2. Validly signed/canonical protocol kinds: a device-group kind
+        // received outside a device group, and a `ReInit` KeyPackage request
+        // or offer. None is a message: no summary, no row, no unread count.
+        for (index, kind) in [
             crate::client::device_group::KIND_DEVICE_HEARTBEAT,
-            Vec::new(),
-            "{}",
-        );
-        let device_kind_event = GroupEvent::MessageReceived {
-            group_id,
-            message_id: cgka_traits::MessageId::new(vec![0xbb; 32]),
-            sender,
-            sender_leaf_index: Some(1),
-            epoch: cgka_traits::EpochId(1),
-            payload: inner.encode().unwrap(),
-            retention: None,
-            authority: None,
-            encrypted_media_secret: None,
-        };
-        let mut summary = SyncSummary::default();
-        let source_b = "bb".repeat(32);
-        assert!(
-            observe_event(
-                &mut state,
-                &display_names,
-                &mut summary,
-                &device_kind_event,
-                None,
-                &source_b,
+            cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
+            cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_OFFER,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let inner = cgka_traits::app_event::MarmotAppEvent::new(
+                sender_hex.clone(),
                 100,
-                None,
-                false,
-            )
-            .is_none()
-        );
-        assert!(summary.messages.is_empty());
-        assert!(
-            summary.events.is_empty(),
-            "device-group kinds in non-device chats must not reach SyncSummary.events"
-        );
+                kind,
+                Vec::new(),
+                "{}",
+            );
+            let protocol_event = GroupEvent::MessageReceived {
+                group_id: group_id.clone(),
+                message_id: cgka_traits::MessageId::new(vec![0xb0 + index as u8; 32]),
+                sender: sender.clone(),
+                sender_leaf_index: Some(1),
+                epoch: cgka_traits::EpochId(1),
+                payload: inner.encode().unwrap(),
+                retention: None,
+                authority: None,
+                encrypted_media_secret: None,
+            };
+            let mut summary = SyncSummary::default();
+            let source = format!("{:02x}", 0xb0 + index).repeat(32);
+            assert!(
+                observe_event(
+                    &mut state,
+                    &display_names,
+                    &mut summary,
+                    &protocol_event,
+                    None,
+                    &source,
+                    100,
+                    None,
+                    false,
+                )
+                .is_none(),
+                "kind {kind}"
+            );
+            assert!(summary.messages.is_empty(), "kind {kind}");
+            assert!(
+                summary.events.is_empty(),
+                "kind {kind} must not reach SyncSummary.events"
+            );
+        }
     }
 
     #[test]

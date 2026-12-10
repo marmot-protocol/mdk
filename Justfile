@@ -471,6 +471,11 @@ simulator-full: simulator-filter-contract
 simulator-fast-maintenance:
     cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_runtime_interaction_journeys::public_app_11_manual_self_update_advances_every_member)'
 
+# A direct message and a group, two co-admins firing together, upgrade to the
+# post-quantum suite through the public app runtime (mdk#3976).
+simulator-pq-auto-upgrade:
+    cargo nextest run -p cgka-conformance-simulator --features pq-ciphersuites-experimental,test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor)'
+
 # Production-policy public app catalog, including explicitly ignored journeys.
 app-stack-campaign out *args:
     python3 scripts/app_stack_campaign.py {{quote(out)}} {{args}}
@@ -548,7 +553,7 @@ focused-convergence-regressions:
 
 # Capability-level entry points used by the scheduled workflows. PR checks
 # remain split into separately named steps for useful failure attribution.
-convergence-nightly-lane: convergence-lane-policy convergence-failure-corpus simulator-full simulator-fast-maintenance adversarial-reliability-ci convergence-verification-ci
+convergence-nightly-lane: convergence-lane-policy convergence-failure-corpus simulator-full simulator-fast-maintenance simulator-pq-auto-upgrade adversarial-reliability-ci convergence-verification-ci
     cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked
     cargo nextest run -p convergence-campaign-runner --locked
 

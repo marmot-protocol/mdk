@@ -191,7 +191,7 @@ pub use external_signer::{
 pub(crate) use groups::AppGroupImageInput;
 pub use marmot_session::{
     AccountError, AccountIdentityProofRequest, AccountIdentityProofSigner, MaintenanceTiming,
-    OversizedArtifact, OversizedEvent, SessionError,
+    OversizedArtifact, OversizedEvent, ReInitAutoUpgradeTiers, SessionError,
 };
 pub use root_runtime_lease::{MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease};
 use runtime::account_worker::{AccountOpenProgress, AccountStartupProgress, AccountStartupStage};
@@ -6391,6 +6391,10 @@ impl MarmotApp {
         // take it, unasked, while this device uses several devices per account
         // (account-devices-v1.md, "Activation in an existing group").
         runtime.set_account_devices_auto_activation(self.device_groups_enabled());
+        // An admin's device upgrades the groups of the configured tiers to the
+        // strongest configured ciphersuite (mdk#3976); with only `0x0001`
+        // configured there is nothing to upgrade to.
+        runtime.set_reinit_auto_upgrade_tiers(self.inner.config.reinit_auto_upgrade_tiers);
         Ok(OpenAppAccount {
             runtime: Box::new(runtime),
             engine_storage,
@@ -9551,15 +9555,30 @@ impl MarmotApp {
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
         components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         components.insert(LEAF_INSTANCE_COMPONENT_ID);
-        // Advertise 0x8010 so leaves are eligible for ReInit upgrades; founding
-        // 0x0001 groups do not require 0x8010 until an upgrade commits it.
-        components.insert(GROUP_REINIT_COMPONENT_ID);
+        // Advertise 0x8010 so leaves are eligible for ReInit upgrades, only
+        // behind the post-quantum gate: a device with nothing to upgrade to
+        // advertises nothing new. Founding 0x0001 groups do not require 0x8010
+        // until an upgrade commits it.
+        if self.reinit_upgrades_configured() {
+            components.insert(GROUP_REINIT_COMPONENT_ID);
+        }
         if self.device_groups_enabled() {
             components.insert(DEVICE_ROSTER_COMPONENT_ID);
         }
         #[cfg(test)]
         components.extend(self.inner.extra_supported_app_components.iter().copied());
         components.into_iter().collect()
+    }
+
+    /// Whether this device is configured for a ciphersuite a `ReInit` can
+    /// upgrade the classical default to: the post-quantum rollout gate
+    /// (#3973), off by default.
+    fn reinit_upgrades_configured(&self) -> bool {
+        marmot_session::reinit_upgrade_target(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &self.inner.config.supported_ciphersuites,
+        )
+        .is_some()
     }
 
     pub(crate) fn require_push_v2_only(&self) -> bool {

@@ -103,7 +103,9 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     `GroupMaintenanceState::reinit_auto_upgrade`, written before the `kind 462` goes out, and survives restart.
     The pure `next_reinit_auto_upgrade` owns the state machine: request offers a random delay after every leaf
     advertises the target, commit a new delay after every other leaf holds an offer, and restart or cancel when
-    either changes. Each send reads readiness again. Members answer a `kind 462` from `note_reinit_events`
+    either changes. Each send reads readiness again. A Commit its publish rolls back leaves no staged request, so the
+    send reads the group again and it keeps a countdown; a group held for an epoch gap is due when its hold ends.
+    `reinit_upgrade_target` is the same target rule for the app's capability gate. Members answer a `kind 462` from `note_reinit_events`
     (in memory: a lost answer is asked again). Phase 2 is ungated: the primary creator of any settled `ReInit`
     completes it from the engine tombstone (`reinit_phase2_owed_group_ids`). The runtime reads that list when it is
     built, so a Phase 2 owed across a restart wakes maintenance, and an idle device with none stays quiet.

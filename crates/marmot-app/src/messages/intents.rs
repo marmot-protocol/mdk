@@ -752,12 +752,24 @@ const RESERVED_APP_EVENT_KINDS: &[u64] = &[
 ];
 
 /// True when `kind` is one MDK owns (chat, reactions, edits, group system,
-/// push token, device group). Custom sends must use any other kind. Agent
-/// items (1201) and answers and controls (1202) are not reserved: a program
-/// sends them through the custom-event path, which checks their shape.
+/// push token, device group, `ReInit` request and offer). Custom sends must
+/// use any other kind. Agent items (1201) and answers and controls (1202) are
+/// not reserved: a program sends them through the custom-event path, which
+/// checks their shape.
 pub fn is_reserved_app_event_kind(kind: u64) -> bool {
     RESERVED_APP_EVENT_KINDS.contains(&kind)
         || crate::client::device_group::is_device_group_kind(kind)
+        || is_reinit_kind(kind)
+}
+
+/// The in-group `ReInit` KeyPackage request and offer (kinds 462 and 463):
+/// protocol traffic the session runtime answers, never a message.
+pub(crate) fn is_reinit_kind(kind: u64) -> bool {
+    matches!(
+        kind,
+        marmot_session::KIND_REINIT_KEY_PACKAGE_REQUEST
+            | marmot_session::KIND_REINIT_KEY_PACKAGE_OFFER
+    )
 }
 
 /// Append caller tags after the tags an event structure owns. `owned` names

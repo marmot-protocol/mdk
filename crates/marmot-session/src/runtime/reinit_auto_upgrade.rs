@@ -166,19 +166,7 @@ where
     /// The strongest configured ciphersuite `group_ciphersuite` may upgrade
     /// to, if any.
     fn reinit_auto_upgrade_target(&self, group_ciphersuite: u16) -> Option<u16> {
-        use cgka_engine::reinit::{ciphersuite_security_rank, is_allowed_reinit_upgrade};
-        let current = cgka_engine::Ciphersuite::try_from(group_ciphersuite).ok()?;
-        self.session
-            .supported_ciphersuite_ids()
-            .into_iter()
-            .filter_map(|id| {
-                let suite = cgka_engine::Ciphersuite::try_from(id).ok()?;
-                is_allowed_reinit_upgrade(current, suite)
-                    .then(|| ciphersuite_security_rank(suite).map(|rank| (rank, id)))
-                    .flatten()
-            })
-            .max()
-            .map(|(_, id)| id)
+        reinit_upgrade_target(group_ciphersuite, &self.session.supported_ciphersuite_ids())
     }
 
     /// The schedule `group_id` should have now, or `None` when this device
@@ -371,7 +359,23 @@ where
                             .session
                             .prepare_reinit_commit(&group_id, target)
                             .await?;
-                        self.publish_session_effects(effects).await
+                        let effects = self.publish_session_effects(effects).await?;
+                        // A publish that rolled the Commit back returns no
+                        // error and leaves no staged request: read the group
+                        // again so it keeps a countdown, after a new delay.
+                        // The Commit's effects stand whatever this read does.
+                        if let Err(error) = self.schedule_reinit_auto_upgrade(&group_id, now, true)
+                        {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "send_due_reinit_auto_upgrades",
+                                error_kind = error
+                                    .as_engine_error()
+                                    .map_or("other", EngineError::privacy_safe_kind),
+                                "ReInit schedule was not read after the Commit; the recheck reads it"
+                            );
+                        }
+                        Ok(effects)
                     })
                     .await
                     .map_err(|error| (error, schedule))
@@ -623,16 +627,24 @@ where
         self.reinit_phase2_owed || !self.reinit_offers_owed.is_empty()
     }
 
-    /// The stored due time of `schedule`, for [`Self::maintenance_due`],
-    /// while any tier is on.
+    /// The stored due time of `group_id`'s `schedule`, for
+    /// [`Self::maintenance_due`], while any tier is on. A group the caller
+    /// holds (`held`) takes no Commit until its hold ends, so its step is due
+    /// no earlier than that.
     pub(super) fn reinit_auto_upgrade_due_at(
         &self,
+        group_id: &GroupId,
         schedule: Option<&ReInitAutoUpgrade>,
+        held: &[(GroupId, Timestamp)],
     ) -> Option<Timestamp> {
         if !self.reinit_auto_upgrade_tiers.any() {
             return None;
         }
-        schedule.map(|schedule| schedule.due_at)
+        let hold = held
+            .iter()
+            .find(|(held, _)| held == group_id)
+            .map(|(_, until)| *until);
+        schedule.map(|schedule| hold.map_or(schedule.due_at, |until| until.max(schedule.due_at)))
     }
 }
 
@@ -640,6 +652,24 @@ impl MaintenanceTiming {
     fn reinit_auto_upgrade_delay_max_ms(self) -> u64 {
         u64::try_from(self.reinit_auto_upgrade_delay_max.as_millis()).unwrap_or(u64::MAX)
     }
+}
+
+/// The strongest of the `supported` ciphersuite ids a `ReInit` may upgrade a
+/// group on `group_ciphersuite` to, if any. A device whose configured suites
+/// give the classical default no target never upgrades a group (#3973).
+pub fn reinit_upgrade_target(group_ciphersuite: u16, supported: &[u16]) -> Option<u16> {
+    use cgka_engine::reinit::{ciphersuite_security_rank, is_allowed_reinit_upgrade};
+    let current = cgka_engine::Ciphersuite::try_from(group_ciphersuite).ok()?;
+    supported
+        .iter()
+        .filter_map(|&id| {
+            let suite = cgka_engine::Ciphersuite::try_from(id).ok()?;
+            is_allowed_reinit_upgrade(current, suite)
+                .then(|| ciphersuite_security_rank(suite).map(|rank| (rank, id)))
+                .flatten()
+        })
+        .max()
+        .map(|(_, id)| id)
 }
 
 #[cfg(test)]
