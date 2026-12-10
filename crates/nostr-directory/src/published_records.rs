@@ -14,7 +14,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cgka_engine::key_package::{KeyPackageMetadata, KeyPackageRequirements, key_package_metadata};
 use cgka_traits::DEFAULT_CIPHERSUITE_ID;
-use cgka_traits::app_components::{DeviceSlotId, PRIVATE_USE_APP_COMPONENT_ID_START};
+use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, DeviceSlotId,
+    PRIVATE_USE_APP_COMPONENT_ID_START,
+};
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::{MessageId, TransportEndpoint, derive_suite_slot, parse_canonical_slot_id};
@@ -680,6 +683,8 @@ struct CheckedKeyPackage {
     last_resort: bool,
     ciphersuite: u16,
     advertised_ciphersuites: Vec<u16>,
+    carries_v2: bool,
+    carries_v3: bool,
     signature_key: Vec<u8>,
     key_package_ref: Vec<u8>,
     lifetime: Range<u64>,
@@ -877,6 +882,12 @@ fn validate_candidate(
         last_resort: metadata.last_resort,
         ciphersuite: metadata.ciphersuite,
         advertised_ciphersuites: metadata.advertised_ciphersuites,
+        carries_v2: metadata
+            .app_components
+            .contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+        carries_v3: metadata
+            .app_components
+            .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
         signature_key: metadata.leaf_signature_key,
         key_package_ref,
         lifetime: metadata.not_before..metadata.not_after,
@@ -1213,6 +1224,8 @@ pub(crate) fn has_recovery_package(
 pub(crate) struct FoundingCandidate {
     pub(crate) fetched: FetchedKeyPackage,
     pub(crate) ciphersuite: u16,
+    pub(crate) carries_v2: bool,
+    pub(crate) carries_v3: bool,
     pub(crate) logical_device_key: String,
     pub(crate) fresh: bool,
 }
@@ -1225,6 +1238,8 @@ pub(crate) struct FoundingCandidateSelection {
 
 struct FoundingCandidateMeta {
     ciphersuite: u16,
+    carries_v2: bool,
+    carries_v3: bool,
     logical_device_key: String,
     fresh: bool,
 }
@@ -1281,23 +1296,40 @@ fn rank_founding_candidates<'a>(
     // Pair derived secondary slots with primary slots BEFORE freshness or suite
     // filtering so stale `0x0001` primary slots still link fresh secondary slots.
     let derived_to_primary = derived_primary_map(&candidates, checks);
-    let mut seen_suite_device = BTreeSet::new();
-    let mut seen_suite_sig = BTreeSet::new();
+    // One leaf signing key is one device in that suite, whatever slots it was
+    // published in: packages sharing it map to the first one's device, so the
+    // founding selection can never add the same signing key twice. Its
+    // packages with different proof sets stay as alternatives for that device.
+    let mut device_of_suite_sig: BTreeMap<(u16, Vec<u8>), String> = BTreeMap::new();
+    let mut seen_device_proofs = BTreeSet::new();
     let mut kept = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let checked = checks.get(&candidate);
         let ciphersuite = checked.ciphersuite;
-        let logical_device_key =
-            founding_device_key_label(logical_device_key(&candidate, checked, &derived_to_primary));
-        let sig_key = (ciphersuite, checked.signature_key.clone());
-        let dev_key = (ciphersuite, logical_device_key.clone());
-        if seen_suite_sig.contains(&sig_key) || seen_suite_device.contains(&dev_key) {
+        let carries_v2 = checked.carries_v2;
+        let carries_v3 = checked.carries_v3;
+        let logical_device_key = device_of_suite_sig
+            .entry((ciphersuite, checked.signature_key.clone()))
+            .or_insert_with(|| {
+                founding_device_key_label(logical_device_key(
+                    &candidate,
+                    checked,
+                    &derived_to_primary,
+                ))
+            })
+            .clone();
+        if !seen_device_proofs.insert((
+            ciphersuite,
+            carries_v2,
+            carries_v3,
+            logical_device_key.clone(),
+        )) {
             continue;
         }
-        seen_suite_sig.insert(sig_key);
-        seen_suite_device.insert(dev_key);
         let meta = FoundingCandidateMeta {
             ciphersuite,
+            carries_v2,
+            carries_v3,
             logical_device_key,
             fresh: freshness.is_fresh_key_package(candidate.record.event.created_at),
         };
@@ -1342,6 +1374,8 @@ pub(crate) fn select_fenced_founding_candidates_or_reject(
         .map(|(candidate, meta)| FoundingCandidate {
             fetched: checks.fetch(candidate),
             ciphersuite: meta.ciphersuite,
+            carries_v2: meta.carries_v2,
+            carries_v3: meta.carries_v3,
             logical_device_key: meta.logical_device_key,
             fresh: meta.fresh,
         })
@@ -3081,6 +3115,8 @@ mod tests {
                         last_resort: false,
                         ciphersuite,
                         advertised_ciphersuites,
+                        carries_v2: true,
+                        carries_v3: false,
                         signature_key: vec![tag + 0x10; 32],
                         key_package_ref,
                         lifetime: 0..u64::MAX,
@@ -3154,6 +3190,81 @@ mod tests {
         let top_device_slots: Vec<String> =
             top_device_targets.into_iter().map(|t| t.slot).collect();
         assert_eq!(top_device_slots, vec![slot_d1_pq, slot_d1_hex]);
+    }
+
+    #[test]
+    fn founding_ranking_treats_one_signing_key_in_two_slots_as_one_device() {
+        use nostr::prelude::Timestamp as NostrTimestamp;
+
+        let keys = Keys::generate();
+        let account = keys.public_key().to_hex();
+        let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let mut memo =
+            KeyPackageValidation::for_ciphersuites(None, Some(&[DEFAULT_CIPHERSUITE_ID]));
+        // The same device's signing key, published V2-only in one slot and
+        // dual-proof in another.
+        let mut insert = |slot: &str, created_at: u64, carries_v3: bool, tag: u8| {
+            let signed = EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), "")
+                .tags([Tag::parse(["d", slot]).unwrap()])
+                .custom_created_at(NostrTimestamp::from_secs(created_at))
+                .finalize(&keys)
+                .unwrap();
+            let record = RelayEventRecord {
+                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+            };
+            memo.checked.insert(
+                record.event.id.clone(),
+                MemoEntry {
+                    event: record.event.clone(),
+                    checked: CheckedKeyPackage {
+                        fetched: FetchedKeyPackage {
+                            account_id_hex: account.clone(),
+                            key_package: KeyPackage {
+                                bytes: vec![tag; 32],
+                                source: None,
+                                protocol_profile: ProtocolProfile::Current,
+                            },
+                            key_package_id: slot.to_owned(),
+                            key_package_ref_hex: hex::encode([tag; 32]),
+                            key_package_event_id: record.event.id.clone(),
+                            created_at,
+                            source_relays: vec!["wss://relay.example".to_owned()],
+                            relay_lists: AccountRelayListStatus::empty(),
+                        },
+                        last_resort: false,
+                        ciphersuite: DEFAULT_CIPHERSUITE_ID,
+                        advertised_ciphersuites: vec![DEFAULT_CIPHERSUITE_ID],
+                        carries_v2: true,
+                        carries_v3,
+                        signature_key: vec![0x77; 32],
+                        key_package_ref: vec![tag; 32],
+                        lifetime: 0..u64::MAX,
+                    },
+                },
+            );
+            record
+        };
+        let records = vec![
+            insert(&hex::encode([0x51_u8; 32]), now - 60, false, 0x51),
+            insert(&hex::encode([0x52_u8; 32]), now - 120, true, 0x52),
+        ];
+        let freshness = DirectoryFreshness::at(now, std::time::Duration::from_secs(300));
+
+        let Ok(selection) = select_fenced_founding_candidates_or_reject(
+            &account,
+            &records,
+            freshness,
+            KeyPackageChecks::Final(&mut memo),
+            None,
+        ) else {
+            panic!("founding selection failed");
+        };
+        assert_eq!(selection.candidates.len(), 2, "both proof variants stay");
+        assert_eq!(
+            selection.candidates[0].logical_device_key, selection.candidates[1].logical_device_key,
+            "one signing key must be one device, or a V2 selection adds it twice"
+        );
     }
 
     #[test]

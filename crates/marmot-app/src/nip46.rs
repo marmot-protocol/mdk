@@ -7,7 +7,10 @@ mod transport;
 
 use crate::MarmotApp;
 use marmot_account::{AccountHome, Nip46Removal, Nip46SessionRecord, Nip46SessionWrite};
-use marmot_session::{AccountIdentityProofRequest, AccountIdentityProofSigner};
+use marmot_session::{
+    AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,
+    AccountIdentityProofV3Request,
+};
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,13 +33,15 @@ const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_READY_WAIT: Duration = Duration::from_secs(5);
 const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
 const MAX_PENDING: usize = 32;
-const PERMISSION_VERSION: u32 = 1;
-// Proofs (450), KeyPackages (30443), NIP-59 seals (13), relay AUTH (22242),
-// relay lists (10002/10050), deletions (5), profiles/follows (0/3), mute lists
-// (10000), Blossom authorization (24242), push-owner proofs (451), and backup
-// pointers (30078). NIP-44 serves seals, mute lists, and backup pointers.
+const PERMISSION_VERSION: u32 = 2;
+// V2 proofs (450), V3 hybrid proofs (490), KeyPackages (30443), NIP-59 seals
+// (13), relay AUTH (22242), relay lists (10002/10050), deletions (5),
+// profiles/follows (0/3), mute lists (10000), Blossom authorization (24242),
+// push-owner proofs (451), and backup pointers (30078). NIP-44 serves seals,
+// mute lists, and backup pointers.
 const GRANTS: &[&str] = &[
     "sign_event:450",
+    "sign_event:490",
     "sign_event:30443",
     "sign_event:13",
     "sign_event:22242",
@@ -1026,6 +1031,22 @@ impl AccountIdentityProofSigner for Nip46Session {
     fn sign_account_identity_proof(
         &self,
         request: &AccountIdentityProofRequest,
+    ) -> std::result::Result<[u8; 64], String> {
+        let unsigned = request
+            .proof_event()
+            .map_err(|_| Nip46Error::Invalid.to_string())?;
+        let event = self
+            .sign(unsigned)
+            .map_err(|error| error.signer_message())?;
+        request
+            .signature_from_signed_event(event)
+            .map_err(|_| Nip46Error::Mismatch.to_string())
+    }
+}
+impl AccountIdentityProofV3ClassicalSigner for Nip46Session {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &AccountIdentityProofV3Request,
     ) -> std::result::Result<[u8; 64], String> {
         let unsigned = request
             .proof_event()

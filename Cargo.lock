@@ -3336,6 +3336,7 @@ dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
  "fs-private",
+ "getrandom 0.4.3",
  "hex",
  "keyring-core",
  "libc",

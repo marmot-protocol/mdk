@@ -1,7 +1,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use marmot_app::{AccountIdentityProofRequest, AccountIdentityProofSigner};
+use marmot_app::{
+    AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,
+    AccountIdentityProofV3Request,
+};
 use nostr::prelude::{Event, PublicKey, UnsignedEvent};
 use transport_nostr_peeler::{MarmotNostrSigner, MarmotSignerError, SignerFuture};
 
@@ -15,7 +18,9 @@ pub trait ExternalAccountSignerFfi: Send + Sync {
     /// Sign a serialized unsigned Nostr event and return the signed event JSON.
     ///
     /// MDK uses this for normal Nostr publishing, relay auth, push ownership,
-    /// Blossom upload auth, and account identity proofs.
+    /// Blossom upload auth, and account identity proofs. Identity proofs are
+    /// local, never-published `kind 450` (`0x8009`) and `kind 490` (`0x8011`)
+    /// events; a signer that allowlists kinds must allow both.
     fn sign_event(&self, unsigned_event_json: String) -> Result<String, MarmotKitError>;
 
     /// NIP-04 encrypt/decrypt support for legacy Nostr surfaces.
@@ -313,6 +318,21 @@ impl AccountIdentityProofSigner for ExternalAccountSignerAdapter {
         // map it to the `EXTERNAL_SIGNER_REJECTED` sentinel — mirroring
         // `callback_signer_error` — so the app layer can recover
         // `AppError::ExternalSignerRejected` end to end.
+        let unsigned_event_json = request.proof_event_json()?;
+        let signed_event_json = self
+            .signer
+            .sign_event(unsigned_event_json)
+            .map_err(callback_proof_signer_error)?;
+        let signed_event = Event::from_json(signed_event_json).map_err(|err| err.to_string())?;
+        request.signature_from_signed_event(signed_event)
+    }
+}
+
+impl AccountIdentityProofV3ClassicalSigner for ExternalAccountSignerAdapter {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
         let unsigned_event_json = request.proof_event_json()?;
         let signed_event_json = self
             .signer
@@ -834,5 +854,35 @@ mod tests {
         // Free a thread the host still holds if the queued callback got through.
         let _ = release.send(());
         runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn foreign_v3_proof_signer_preserves_requested_json_signature_and_rejection() {
+        let keys = Keys::parse(&"03".repeat(32)).unwrap();
+        let request = AccountIdentityProofV3Request {
+            account_identity: keys.public_key().to_bytes().to_vec(),
+            mls_signature_public_key: vec![7; 32],
+            ciphersuite: 1,
+            signature_scheme: 0x0807,
+            created_at: 1_796_000_000,
+            pq_pubkey: [0x44; 1312],
+        };
+        let unsigned = request.proof_event().unwrap();
+        let signed = unsigned.clone().finalize(&keys).unwrap();
+        let host = host(&keys, signed.as_json());
+        let adapter = ExternalAccountSignerAdapter::new(host.clone());
+        assert_eq!(
+            adapter.sign_account_identity_proof_v3(&request).unwrap(),
+            signed.sig.to_bytes()
+        );
+        host.assert_call("sign_event", None, &unsigned.as_json(), None);
+        *host.reply.lock().unwrap() = Reply::Rejected;
+        assert_eq!(
+            adapter
+                .sign_account_identity_proof_v3(&request)
+                .unwrap_err(),
+            marmot_app::EXTERNAL_SIGNER_REJECTED
+        );
+        host.assert_call("sign_event", None, &unsigned.as_json(), None);
     }
 }

@@ -261,6 +261,37 @@ mod tests {
                 nostr::prelude::Keys::parse(&secret).map_err(|_| AccountHomeError::InvalidSecretKey)
             }
 
+            fn write_raw_secret(
+                &self,
+                account: &AccountSummary,
+                secret: &[u8; 32],
+            ) -> AccountHomeResult<()> {
+                self.keys
+                    .lock()
+                    .unwrap()
+                    .insert(account.account_id_hex.clone(), hex::encode(secret));
+                Ok(())
+            }
+
+            fn load_raw_secret(
+                &self,
+                account: &AccountSummary,
+            ) -> AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
+                let secret = self
+                    .keys
+                    .lock()
+                    .unwrap()
+                    .get(&account.account_id_hex)
+                    .ok_or_else(|| {
+                        AccountHomeError::SecretNotFound(account.account_id_hex.clone())
+                    })?
+                    .clone();
+                let mut raw = zeroize::Zeroizing::new([0_u8; 32]);
+                hex::decode_to_slice(secret.trim(), &mut *raw)
+                    .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+                Ok(raw)
+            }
+
             fn remove_secret(&self, account: &AccountSummary) -> AccountHomeResult<()> {
                 self.remove_calls.fetch_add(1, Ordering::SeqCst);
                 if self.fail_remove.load(Ordering::SeqCst) {

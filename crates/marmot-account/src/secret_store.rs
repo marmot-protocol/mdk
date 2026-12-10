@@ -24,6 +24,16 @@ struct StoredAccountSecret {
     secret_key_hex: StoredSecretKeyHex,
 }
 
+fn parse_raw_secret_hex(secret_hex: &str) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
+    let secret_hex = secret_hex.trim();
+    if secret_hex.len() != 64 {
+        return Err(AccountHomeError::InvalidSecretKey);
+    }
+    let mut raw = Zeroizing::new([0_u8; 32]);
+    hex::decode_to_slice(secret_hex, &mut *raw).map_err(|_| AccountHomeError::InvalidSecretKey)?;
+    Ok(raw)
+}
+
 /// Zeroizing wrapper for the `secret_key_hex` JSON string field.
 ///
 /// The custom serde impls intentionally preserve the old on-disk wire format:
@@ -73,6 +83,25 @@ pub trait AccountSecretStore: Send + Sync {
         keys: &nostr::prelude::Keys,
     ) -> AccountHomeResult<()>;
     fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<nostr::prelude::Keys>;
+    fn write_raw_secret(
+        &self,
+        account: &AccountSummary,
+        secret: &[u8; 32],
+    ) -> AccountHomeResult<()> {
+        let secret_key = nostr::prelude::SecretKey::from_slice(secret)
+            .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        let keys = nostr::prelude::Keys::new(secret_key);
+        self.write_secret(account, &keys)
+    }
+    fn load_raw_secret(&self, account: &AccountSummary) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
+        let keys = self.load_secret(account)?;
+        let raw: [u8; 32] = keys
+            .secret_key()
+            .as_secret_bytes()
+            .try_into()
+            .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        Ok(Zeroizing::new(raw))
+    }
     fn remove_secret(&self, account: &AccountSummary) -> AccountHomeResult<()>;
 }
 
@@ -127,6 +156,31 @@ impl AccountSecretStore for LocalFileSecretStore {
         }
         nostr::prelude::Keys::parse(secret.secret_key_hex.as_str())
             .map_err(|_| AccountHomeError::InvalidSecretKey)
+    }
+
+    fn write_raw_secret(
+        &self,
+        account: &AccountSummary,
+        secret: &[u8; 32],
+    ) -> AccountHomeResult<()> {
+        write_secret_json(
+            self.secret_path(&account.label),
+            &StoredAccountSecret {
+                version: stored_secret_version(),
+                backend: stored_secret_backend(),
+                secret_key_hex: StoredSecretKeyHex::new(hex::encode(secret)),
+            },
+        )
+    }
+
+    fn load_raw_secret(&self, account: &AccountSummary) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
+        let secret: StoredAccountSecret = read_secret_json(self.secret_path(&account.label))?;
+        if secret.backend != LOCAL_FILE_SECRET_BACKEND {
+            return Err(AccountHomeError::UnsupportedSecretBackend(
+                secret.backend.clone(),
+            ));
+        }
+        parse_raw_secret_hex(secret.secret_key_hex.as_str())
     }
 
     fn remove_secret(&self, account: &AccountSummary) -> AccountHomeResult<()> {
@@ -304,6 +358,36 @@ impl AccountSecretStore for KeychainSecretStore {
             #[cfg(target_os = "ios")]
             Err(keyring_core::Error::NoEntry) => self.migrate_legacy_ios_secret(account),
             #[cfg(not(target_os = "ios"))]
+            Err(keyring_core::Error::NoEntry) => Err(AccountHomeError::SecretNotFound(
+                account.account_id_hex.clone(),
+            )),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+
+    fn write_raw_secret(
+        &self,
+        account: &AccountSummary,
+        secret: &[u8; 32],
+    ) -> AccountHomeResult<()> {
+        let secret_hex = Zeroizing::new(hex::encode(secret));
+        write_keyring_secret(
+            &self.service_name,
+            &account.account_id_hex,
+            secret_hex.as_str(),
+        )?;
+        Ok(())
+    }
+
+    fn load_raw_secret(&self, account: &AccountSummary) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
+        match self
+            .entry_for_account(&account.account_id_hex)?
+            .get_password()
+        {
+            Ok(secret_hex) => {
+                let secret_hex = Zeroizing::new(secret_hex);
+                parse_raw_secret_hex(secret_hex.as_str())
+            }
             Err(keyring_core::Error::NoEntry) => Err(AccountHomeError::SecretNotFound(
                 account.account_id_hex.clone(),
             )),

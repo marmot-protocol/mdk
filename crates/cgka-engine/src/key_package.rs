@@ -10,8 +10,10 @@ use crate::engine::Engine;
 use crate::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use cgka_traits::Timestamp;
 use cgka_traits::app_components::{
-    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
-    NostrWelcomeWrapKeyV1, decode_nostr_welcome_wrap_key_v1, encode_nostr_welcome_wrap_key_v1,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519, NostrWelcomeWrapKeyV1,
+    decode_account_identity_proof_v3, decode_nostr_welcome_wrap_key_v1,
+    encode_nostr_welcome_wrap_key_v1,
 };
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::error::EngineError;
@@ -89,6 +91,10 @@ pub struct KeyPackageMetadata {
     /// Validated `0x8014` (`marmot.transport.nostr.welcome-wrap-key.v1`) HPKE
     /// encapsulation public key carried in `KeyPackage.extensions`, when present.
     pub welcome_wrap_key: Option<NostrWelcomeWrapKeyV1>,
+    /// `ML-DSA-44` public key carried in validated `LeafNode[0x8011]`, when present.
+    pub pq_pubkey: Option<Vec<u8>>,
+    /// Whether `LeafNode.capabilities` advertises `marmot-push-v2` (`0xf2e3`).
+    pub push_v2_advertised: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -489,6 +495,17 @@ fn decoded_key_package_metadata_inner(
             "KeyPackage advertises 0x8014 in LeafNode.app_components without KeyPackage.extensions 0x8014 wrap key".into(),
         ));
     }
+    let pq_pubkey = key_package
+        .leaf_node()
+        .extensions()
+        .app_data_dictionary()
+        .and_then(|dict| {
+            dict.dictionary()
+                .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+        })
+        .and_then(|raw| decode_account_identity_proof_v3(raw).ok())
+        .map(|proof| proof.pq_pubkey.to_vec());
+    let push_v2_advertised = crate::push_v2::leaf_advertises_push_v2(key_package.leaf_node());
     let key_package_ref = validation_crypto::hash_ref(&key_package)?;
     let metadata = KeyPackageMetadata {
         key_package_ref_hex: hex::encode(key_package_ref.as_slice()),
@@ -504,6 +521,8 @@ fn decoded_key_package_metadata_inner(
         leaf_signature_key: key_package.leaf_node().signature_key().as_slice().to_vec(),
         last_resort: key_package.last_resort(),
         welcome_wrap_key,
+        pq_pubkey,
+        push_v2_advertised,
     };
     Ok((key_package, metadata))
 }
@@ -545,6 +564,16 @@ impl KeyPackageRequirements {
     /// Target MLS ciphersuite required of candidate KeyPackages.
     pub fn ciphersuite(&self) -> openmls_traits::types::Ciphersuite {
         self.ciphersuite
+    }
+
+    /// Target protocol profile required of candidate KeyPackages.
+    pub fn protocol_profile(&self) -> ProtocolProfile {
+        self.profile
+    }
+
+    /// Required application-data components enforced by this admission snapshot.
+    pub fn required_app_components(&self) -> &cgka_traits::app_components::AppComponentSet {
+        &self.required.app_components
     }
 
     /// Cheap, time-independent rejection using authenticated publication
@@ -711,8 +740,8 @@ impl<S: StorageProvider> Engine<S> {
         // Only require an account-proof version up-front when explicit policy/features
         // require it or when the creator cannot issue the other version. Dual v2+v3
         // creators accept either v2 or v3 invitees here (absent an explicit proof
-        // requirement) and negotiate `{0x8011}` vs `{0x8009}` in `create_group`;
-        // multi-proof-set directory selection for mixed V2+V3 invitees belongs to PR 3.1b.
+        // requirement) and negotiate `{0x8011}` vs `{0x8009}` in `create_group`; the
+        // directory picks one coherent proof set for the founding KeyPackages.
         if self.new_protocol_profile == ProtocolProfile::Current {
             let effective_proofs = if explicit_account_proofs.any() {
                 explicit_account_proofs
@@ -1042,6 +1071,21 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             metadata.welcome_wrap_key.is_none()
         };
+        let v3_proof_matches = if self.new_protocol_profile == ProtocolProfile::Current {
+            decoded
+                .leaf_node()
+                .extensions()
+                .app_data_dictionary()
+                .and_then(|dict| {
+                    dict.dictionary()
+                        .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                })
+                == self
+                    .identity
+                    .account_identity_proof_v3_for_ciphersuite(ciphersuite)
+        } else {
+            true
+        };
         Ok(metadata.protocol_profile == self.new_protocol_profile
             && metadata.advertised_ciphersuites == advertised_ciphersuites
             && metadata
@@ -1059,7 +1103,8 @@ impl<S: StorageProvider> Engine<S> {
                 .iter()
                 .copied()
                 .eq(app_components.ids)
-            && wrap_key_matches)
+            && wrap_key_matches
+            && v3_proof_matches)
     }
 
     /// Build + persist a fresh KeyPackage under `ciphersuite` using the

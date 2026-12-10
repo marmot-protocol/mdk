@@ -1521,6 +1521,23 @@ impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestExt
     }
 }
 
+impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner
+    for TestExternalAccountSigner
+{
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
+            return Err("request account identity does not match test signer".into());
+        }
+        let event = request
+            .proof_event()
+            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+}
+
 async fn publish_nostr_event_at(
     home: &AccountHome,
     label: &str,

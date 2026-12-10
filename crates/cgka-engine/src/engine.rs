@@ -65,6 +65,19 @@ pub type UnsealedOwedWelcome = (
     Option<PendingRatchetTreeRef>,
 );
 
+/// Live ratchet-tree leaf summary for `0x8011` PQ key pinning and readiness
+/// inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupLeafPqKeyInfo {
+    pub leaf_index: u32,
+    pub member_id: MemberId,
+    pub device_slot: Option<cgka_traits::app_components::DeviceSlotId>,
+    pub pq_pubkey: Option<Vec<u8>>,
+    pub carries_v2: bool,
+    pub carries_v3: bool,
+    pub advertises_push_v2: bool,
+}
+
 /// Default ciphersuite. MLS-1.0 mandatory-to-implement; TLS-ish naming.
 pub const DEFAULT_CIPHERSUITE: Ciphersuite =
     Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -966,6 +979,13 @@ impl<S: StorageProvider> EngineBuilder<S> {
                 .ids
                 .remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
         }
+        // `0x8011` advertisement and its proof entry must match on every leaf,
+        // so an engine with no signer to produce the proof never advertises it.
+        if self.account_identity_proof_v3_signer.is_none() {
+            self.supported_app_components
+                .ids
+                .remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        }
         crate::app_components::validate_supported_app_components(&self.supported_app_components)?;
         let identity_bytes = self
             .identity_bytes
@@ -1331,6 +1351,100 @@ impl<S: StorageProvider> Engine<S> {
             .to_public_vec())
     }
 
+    /// Account-level `ML-DSA-44` public key encoded in the active `0x8011`
+    /// proof for `ciphersuite`, when present.
+    pub fn own_account_pq_pubkey(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Option<[u8; cgka_traits::app_components::ML_DSA_44_PUBLIC_KEY_LEN]> {
+        let raw = self
+            .identity
+            .account_identity_proof_v3_for_ciphersuite(ciphersuite)?;
+        cgka_traits::app_components::decode_account_identity_proof_v3(raw)
+            .ok()
+            .map(|proof| proof.pq_pubkey)
+    }
+
+    /// Whether the local engine currently holds valid `(0x8009, 0x8011)` account
+    /// proof material for `ciphersuite`.
+    pub fn own_account_proof_set(&self, ciphersuite: Ciphersuite) -> (bool, bool) {
+        let proof_set = self.identity.account_proof_set_for_ciphersuite(ciphersuite);
+        (proof_set.v2, proof_set.v3)
+    }
+
+    /// Whether freshly minted KeyPackages and replacement leaves advertise
+    /// `marmot-push-v2` (`0xf2e3`).
+    pub fn advertises_push_v2(&self) -> bool {
+        let caps = crate::capabilities::leaf_capabilities(
+            &self.registry,
+            &self.supported_ciphersuites,
+            self.ciphersuite,
+            self.new_protocol_profile,
+        );
+        crate::capabilities::advertised_capabilities_from_caps(&caps)
+            .contains(&cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY)
+    }
+
+    /// Summarize non-blank leaves in `group_id`'s canonical ratchet tree for
+    /// PQ key consistency, proof carriage, and `0xf2e3` push-v2 readiness.
+    pub fn group_member_pq_keys(
+        &self,
+        group_id: &GroupId,
+        roster: Option<&DeviceRosterV1>,
+    ) -> Result<Vec<GroupLeafPqKeyInfo>, EngineError> {
+        self.ensure_group_live(group_id)?;
+        let named_scheme = roster.and_then(|_| self.device_tag_group_signature_scheme(group_id));
+        self.with_mls_group(group_id, |mls_group| {
+            let tag_scheme =
+                roster.and_then(|_| Self::tag_signature_scheme_for_group(mls_group, named_scheme));
+            let mut leaves = Vec::new();
+            for (leaf_index, leaf) in crate::app_components::group_tree_leaves(mls_group) {
+                let member_id = crate::identity::validated_member_id_of_leaf(leaf)?;
+                let device_slot = match (roster, tag_scheme) {
+                    (Some(roster), Some(scheme))
+                        if member_id.as_slice() == self.identity.self_id().as_slice() =>
+                    {
+                        match crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme) {
+                            DeviceTagClaim::Device(slot) => Some(slot),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let dict = leaf
+                    .extensions()
+                    .app_data_dictionary()
+                    .map(|ext| ext.dictionary());
+                let carries_v2 = dict.is_some_and(|d| {
+                    d.contains(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+                }) || leaf
+                    .extensions()
+                    .unknown(crate::account_identity_proof::ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE)
+                    .is_some();
+                let pq_pubkey = dict
+                    .and_then(|d| {
+                        d.get(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                    })
+                    .and_then(|raw| {
+                        cgka_traits::app_components::decode_account_identity_proof_v3(raw).ok()
+                    })
+                    .map(|proof| proof.pq_pubkey.to_vec());
+                let carries_v3 = pq_pubkey.is_some();
+                let advertises_push_v2 = crate::push_v2::leaf_advertises_push_v2(leaf);
+                leaves.push(GroupLeafPqKeyInfo {
+                    leaf_index: leaf_index.u32(),
+                    member_id,
+                    device_slot,
+                    pq_pubkey,
+                    carries_v2,
+                    carries_v3,
+                    advertises_push_v2,
+                });
+            }
+            Ok(leaves)
+        })
+    }
+
     /// Activate `marmot.member.account-identity-proof.v3` (`0x8011`) on an existing
     /// current-profile group once every surviving member leaf carries a valid
     /// `LeafNode[0x8011]`. When `drop_v2` is `true`, also removes `0x8009` from
@@ -1351,6 +1465,15 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         group_id: &GroupId,
         drop_v2: bool,
+    ) -> Result<SendResult, EngineError> {
+        self.enable_account_identity_proof_v3_with_audit_context(group_id, drop_v2, None)
+    }
+
+    pub fn enable_account_identity_proof_v3_with_audit_context(
+        &mut self,
+        group_id: &GroupId,
+        drop_v2: bool,
+        audit_context: Option<AuditEventContext>,
     ) -> Result<SendResult, EngineError> {
         self.preflight_settled_outbound_for_activation(group_id)?;
         let mls_group = self.load_mls_group(group_id)?;
@@ -1397,7 +1520,7 @@ impl<S: StorageProvider> Engine<S> {
                 group_id: group_id.clone(),
                 updates: vec![update],
             },
-            None,
+            audit_context,
             SendAcceptance::PrepareWithoutQueueingAtState {
                 expected_epoch,
                 expected_confirmation_tag,

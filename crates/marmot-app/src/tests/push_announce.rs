@@ -981,7 +981,9 @@ async fn a_change_whose_announce_debt_cannot_be_recorded_waits_for_its_retry() {
 /// a synchronized burst across all joiners at `join_window_counted_ms == 120_000`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_group_join_window_spreads_announces_past_base_window() {
-    let mut fx = Fixture::new().await;
+    // The 10-member invite's Welcome (~130 KB with `0x8011` proofs) is over
+    // the 128 KiB unknown-relay floor, so its ratchet tree goes on Blossom.
+    let mut fx = Fixture::with_blossom().await;
     let relay = fx.relay.clone();
     let group = fx.group.clone();
     let app = fx.alice.client.app.clone();

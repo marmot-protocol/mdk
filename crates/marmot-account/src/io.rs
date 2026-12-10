@@ -597,6 +597,21 @@ pub(crate) fn validate_existing_account_label(label: &str) -> AccountHomeResult<
 /// Windows-forbidden filename characters.
 pub(crate) fn validate_account_label(label: &str) -> AccountHomeResult<()> {
     validate_existing_account_label(label)?;
+    // The local-file secret store keeps synthetic credentials under these
+    // names in `accounts/`; an account with one of them would share, and on
+    // removal delete, every account's credentials of that kind. Compare
+    // without case: macOS and Windows volumes usually ignore it.
+    let reserved = [
+        crate::home::EXTERNAL_DATABASE_CREDENTIAL_PREFIX,
+        crate::home::NIP46_CREDENTIAL_PREFIX,
+        crate::home::ACCOUNT_PQ_IDENTITY_CREDENTIAL_PREFIX,
+    ];
+    if reserved
+        .iter()
+        .any(|prefix| prefix.trim_end_matches('/').eq_ignore_ascii_case(label))
+    {
+        return Err(AccountHomeError::InvalidAccountLabel(label.to_owned()));
+    }
     #[cfg(not(windows))]
     if is_non_portable_account_label(label) {
         return Err(AccountHomeError::InvalidAccountLabel(label.to_owned()));

@@ -302,12 +302,12 @@ fn review_is_explicit() {
         client_public_key: keys(1).public_key().to_hex(),
         relays: vec!["wss://relay.example".into()],
         name: "Marmot".into(),
-        permission_version: 2,
+        permission_version: 3,
         permissions: vec!["nip44_encrypt".into()],
     };
     let restored = protocol::restore_data(keys(1), unknown, &RelaySafetyPolicy::default()).unwrap();
     assert_eq!(restored.status.state, Nip46State::PermissionApproval);
-    assert_eq!(restored.approved.unwrap().version, 2);
+    assert_eq!(restored.approved.unwrap().version, 3);
     session.cancel();
     assert_eq!(session.connect(), Err(Nip46Error::Cancelled));
 }
@@ -733,6 +733,30 @@ async fn live_session_isolation() {
     assert_eq!(
         proof.signature_from_signed_event(signed_proof).unwrap(),
         proof_signature
+    );
+
+    let v3_proof = crate::AccountIdentityProofV3Request::new(
+        user_a.public_key().to_bytes(),
+        vec![7; 32],
+        openmls::prelude::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+        openmls::prelude::SignatureScheme::ED25519,
+        1_796_000_000,
+        [0x55; 1312],
+    );
+    let v3_signature = a.sign_account_identity_proof_v3(&v3_proof).unwrap();
+    let v3_sig = Signature::from_slice(&v3_signature).unwrap();
+    let signed_v3_proof = v3_proof
+        .proof_event()
+        .unwrap()
+        .add_signature(v3_sig)
+        .unwrap();
+    assert_eq!(signed_v3_proof.kind, Kind::Custom(490));
+    assert_eq!(signed_v3_proof.pubkey, user_a.public_key());
+    assert_eq!(
+        v3_proof
+            .signature_from_signed_event(signed_v3_proof)
+            .unwrap(),
+        v3_signature
     );
     let b_copy = b.clone();
     tokio::task::spawn_blocking(move || b_copy.ping())

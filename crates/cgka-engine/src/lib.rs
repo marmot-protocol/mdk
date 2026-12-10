@@ -99,16 +99,16 @@ mod welcome_split;
 pub mod wire_format;
 
 pub use account_identity_proof::{
-    ACCOUNT_IDENTITY_PROOF_V3_EVENT_KIND, AccountIdentityProofV3Request,
-    AccountIdentityProofV3Signer, MlDsa44ProofKeyPair, account_identity_proof_v3_component,
-    validate_v3_proof_for_key, verify_ml_dsa_44_v3_signature,
+    ACCOUNT_IDENTITY_PROOF_V3_EVENT_KIND, AccountIdentityProofV3ClassicalSigner,
+    AccountIdentityProofV3Request, AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
+    account_identity_proof_v3_component, validate_v3_proof_for_key, verify_ml_dsa_44_v3_signature,
 };
 pub use convergence_clock::{
     ConvergenceClock, ConvergenceTime, ManualConvergenceClock, SystemConvergenceClock,
 };
 pub use engine::{
-    Ciphersuite, DEFAULT_CIPHERSUITE, Engine, EngineBuilder, OsEntropy, OwedSiblingWelcome,
-    SiblingWelcomeResendOutcome, SystemMonotonicClock, SystemWallClock,
+    Ciphersuite, DEFAULT_CIPHERSUITE, Engine, EngineBuilder, GroupLeafPqKeyInfo, OsEntropy,
+    OwedSiblingWelcome, SiblingWelcomeResendOutcome, SystemMonotonicClock, SystemWallClock,
 };
 pub use engine_metrics::{
     EngineMetrics, EngineMetricsSnapshot, HistogramBucket, HistogramSnapshot,

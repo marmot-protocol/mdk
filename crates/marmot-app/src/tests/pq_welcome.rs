@@ -66,7 +66,7 @@ struct LocalBlossomState {
     gets: Vec<String>,
 }
 
-struct LocalBlossomServer {
+pub(super) struct LocalBlossomServer {
     base_url: String,
     state: Arc<Mutex<LocalBlossomState>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -81,7 +81,7 @@ impl Drop for LocalBlossomServer {
 }
 
 impl LocalBlossomServer {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(LocalBlossomState::default()));
@@ -106,7 +106,7 @@ impl LocalBlossomServer {
         }
     }
 
-    fn base_url(&self) -> String {
+    pub(super) fn base_url(&self) -> String {
         self.base_url.clone()
     }
 
@@ -357,6 +357,18 @@ impl AccountIdentityProofSigner for CountingExternalSigner {
     }
 }
 
+impl crate::AccountIdentityProofV3ClassicalSigner for CountingExternalSigner {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &crate::AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        let event = request
+            .proof_event()
+            .and_then(|ev| ev.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+}
+
 fn app_with_shared_plane(
     dir: &tempfile::TempDir,
     relay: Arc<ScriptedPushRelayClient>,
@@ -375,7 +387,8 @@ fn app_with_shared_plane(
             .with_allow_loopback_relay_endpoints(true)
             .with_welcome_receive_policy(welcome_receive_policy),
     )
-    .with_test_relay_client(relay.clone());
+    .with_test_relay_client(relay.clone())
+    .with_ratchet_tree_inline_threshold_for_test(65_536);
     app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay,
@@ -3245,7 +3258,8 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
 /// the other members and only answer the `kind 462`.
 #[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pq_reinit_phase2_over_64_kib_uploads_the_tree_to_blossom_and_a_member_joins() {
+async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_blossom_and_a_member_joins()
+ {
     use cgka_engine::{EngineBuilder, OsEntropy};
     use cgka_traits::CgkaEngine as _;
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -3258,8 +3272,10 @@ async fn pq_reinit_phase2_over_64_kib_uploads_the_tree_to_blossom_and_a_member_j
     use cgka_traits::engine::{CreateGroupRequest, SendResult};
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::ingest::IngestOutcome;
-    use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
     use transport_nostr_peeler::NostrMlsPeeler;
+
+    use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
+    use transport_nostr::COMMIT_SIZE_FLOOR_BYTES;
 
     const PQ_SUITE_ID: u16 = 0x0020;
     const SYNTHETIC_MEMBERS: usize = 24;
@@ -3480,13 +3496,18 @@ async fn pq_reinit_phase2_over_64_kib_uploads_the_tree_to_blossom_and_a_member_j
         .measure_reinit_phase2_inline_welcomes(&old_gid)
         .unwrap()
         .expect("Phase 2 is owed");
+    // Bob's inbox relay has no known limit, so a Welcome under the 1 MiB
+    // inline threshold but over the 128 KiB unknown-relay floor still goes
+    // by reference.
+    let largest = inline
+        .welcomes
+        .iter()
+        .map(|welcome| alice.runtime.sealed_welcome_len(welcome))
+        .max()
+        .unwrap();
     assert!(
-        inline
-            .welcomes
-            .iter()
-            .any(|welcome| alice.runtime.sealed_welcome_len(welcome)
-                > RATCHET_TREE_INLINE_THRESHOLD_BYTES),
-        "the inline Phase 2 Welcome must pass 64 KiB"
+        (COMMIT_SIZE_FLOOR_BYTES..=RATCHET_TREE_INLINE_THRESHOLD_BYTES).contains(&largest),
+        "the inline Phase 2 Welcome ({largest} bytes) must sit between 128 KiB and 1 MiB"
     );
     alice.run_due_maintenance().await.unwrap();
     assert_eq!(

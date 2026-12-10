@@ -1394,6 +1394,19 @@ impl AccountSecretStore for RemovalFailureStore {
     fn load_secret(&self, account: &marmot_account::AccountSummary) -> AccountHomeResult<Keys> {
         self.inner.load_secret(account)
     }
+    fn write_raw_secret(
+        &self,
+        account: &marmot_account::AccountSummary,
+        secret: &[u8; 32],
+    ) -> AccountHomeResult<()> {
+        self.inner.write_raw_secret(account, secret)
+    }
+    fn load_raw_secret(
+        &self,
+        account: &marmot_account::AccountSummary,
+    ) -> AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.load_raw_secret(account)
+    }
     fn remove_secret(&self, account: &marmot_account::AccountSummary) -> AccountHomeResult<()> {
         if account.label.starts_with(".nip46-client/")
             && self.refuse.load(std::sync::atomic::Ordering::SeqCst)
@@ -1510,6 +1523,19 @@ impl AccountSecretStore for BindingHoldStore {
     }
     fn load_secret(&self, account: &marmot_account::AccountSummary) -> AccountHomeResult<Keys> {
         self.inner.load_secret(account)
+    }
+    fn write_raw_secret(
+        &self,
+        account: &marmot_account::AccountSummary,
+        secret: &[u8; 32],
+    ) -> AccountHomeResult<()> {
+        self.inner.write_raw_secret(account, secret)
+    }
+    fn load_raw_secret(
+        &self,
+        account: &marmot_account::AccountSummary,
+    ) -> AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.load_raw_secret(account)
     }
     fn remove_secret(&self, account: &marmot_account::AccountSummary) -> AccountHomeResult<()> {
         self.inner.remove_secret(account)

@@ -550,7 +550,7 @@ impl Fixture {
                             "connect" => {
                                 assert_eq!(params.first(), Some(&remote.public_key().to_hex()), "connect must target the bunker key");
                                 let permissions = params.get(2).ok_or("connect without permissions")?;
-                                for required in ["sign_event:450", "sign_event:30443", "nip44_encrypt", "nip44_decrypt"] {
+                                for required in ["sign_event:450", "sign_event:490", "sign_event:30443", "nip44_encrypt", "nip44_decrypt"] {
                                     assert!(permissions.split(',').any(|permission| permission == required), "missing signer permission {required}");
                                 }
                                 let metadata: Value = serde_json::from_str(params.get(3).ok_or("connect without client metadata")?)?;
@@ -1216,6 +1216,13 @@ fn main() -> Result<()> {
                 .iter()
                 .any(|event| event.kind == Kind::from(450)),
             "native account identity proof must cross NIP46"
+        );
+        assert!(
+            evidence
+                .signed
+                .iter()
+                .any(|event| event.kind == Kind::from(490)),
+            "native hybrid v3 account identity proof must cross NIP46"
         );
         assert!(
             evidence

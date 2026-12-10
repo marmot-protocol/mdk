@@ -114,7 +114,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - The app, not the session runtime, completes owed `ReInit` Phase 2s (`src/client/reinit_phase2.rs`, mdk#4191):
   `set_reinit_phase2_by_host(true)` at open, then `run_due_maintenance` drives them after session maintenance. It
   picks the ratchet-tree mode the way a founding create does: inline unless the inline Welcomes pass
-  `RATCHET_TREE_INLINE_THRESHOLD_BYTES` or a relay's limit, every offer advertises `0xF2E1`, and a Blossom endpoint
+  `inline_welcome_threshold_for` (1 MiB, 128 KiB when a recipient's inbox limit is unknown) or a relay's limit, every
+  offer advertises `0xF2E1`, and a Blossom endpoint
   exists; by reference it prepares, uploads, attaches locators, then commits, and aborts (condemning the blob) on
   upload failure, falling back to inline only when inline fits the relays. A failure leaves the Phase 2 owed.
 - Never project the account's device group (mdk#2628 item 3.1, `src/client/device_group.rs`). A group is one when

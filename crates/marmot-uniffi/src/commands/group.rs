@@ -2643,7 +2643,7 @@ mod tests {
             relay_event_limits: vec![
                 marmot_app::RelayEventLimit {
                     relay: open_url.clone(),
-                    max_event_bytes: 65_536,
+                    max_event_bytes: 262_144,
                 },
                 marmot_app::RelayEventLimit {
                     relay: tiny_url.clone(),
@@ -2700,6 +2700,8 @@ mod tests {
             )
             .await
             .expect_err("legacy invite_members must refuse mixed-limit invite atomically");
+        // The inline Welcome does not fit Tiny's inbox, so the invite tries
+        // a referenced tree; that smaller Welcome does not fit either.
         assert!(matches!(
             legacy_err,
             MarmotKitError::EventTooLarge {

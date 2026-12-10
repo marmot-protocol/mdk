@@ -3,6 +3,7 @@
 //! with a registration shares again once it merges the add.
 
 use super::canonical_membership::{app_at, deliver_new, published_key_package};
+use super::pq_welcome::LocalBlossomServer;
 use super::*;
 use base64::Engine as _;
 use cgka_traits::engine::SendIntent;
@@ -58,6 +59,11 @@ impl Device {
 
     pub(super) async fn join(&mut self, relay: &ScriptedPushRelayClient, group: &GroupId) {
         self.receive(relay).await;
+        // A Welcome too large to go inline names its ratchet tree on Blossom.
+        self.client
+            .drive_ratchet_tree_fetches_for_test()
+            .await
+            .unwrap();
         self.client.accept_group_invite(group).unwrap();
     }
 
@@ -196,6 +202,7 @@ pub(super) struct Fixture {
     pub(super) bob: Device,
     pub(super) carol: Device,
     pub(super) dave: Device,
+    _blossom: Option<LocalBlossomServer>,
 }
 
 impl Fixture {
@@ -217,6 +224,32 @@ impl Fixture {
             .with_test_relay_client(relay)
         })
         .await
+    }
+
+    /// The fixture whose devices put a ratchet tree too large for an inline
+    /// Welcome on a loopback Blossom server, as White Noise's media servers
+    /// hold it, and fetch it before joining.
+    pub(super) async fn with_blossom() -> Self {
+        let blossom = LocalBlossomServer::start().await;
+        let deployment = MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.base_url()],
+            ..MarmotDeployment::white_noise()
+        };
+        let mut fx = Self::with_app(|dir, relay| {
+            MarmotApp::with_relay_and_config(
+                dir.path(),
+                RELAY,
+                MarmotAppConfig::white_noise()
+                    .with_deployment(deployment)
+                    .with_allow_loopback_blob_endpoints(true)
+                    .with_dev_settlement_quiescence_ms(0)
+                    .with_dev_scheduled_convergence_delay_ms(0),
+            )
+            .with_test_relay_client(relay)
+        })
+        .await;
+        fx._blossom = Some(blossom);
+        fx
     }
 
     async fn with_app(
@@ -259,6 +292,7 @@ impl Fixture {
             bob,
             carol,
             dave,
+            _blossom: None,
         }
     }
 

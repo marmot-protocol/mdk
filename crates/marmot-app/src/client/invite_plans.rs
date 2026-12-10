@@ -12,9 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cgka_traits::engine::{KeyPackage, SendIntent};
-use cgka_traits::ratchet_tree_reference::{
-    OutboundRatchetTreeMode, RATCHET_TREE_INLINE_THRESHOLD_BYTES,
-};
+use cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode;
 use cgka_traits::storage::MessageStorage as _;
 use cgka_traits::{
     EngineError, EventSizeClass, EventSizeLimits, FanoutMlsState, GroupId, MemberId, MessageId,
@@ -129,6 +127,10 @@ pub(crate) fn nip44_payload_len(plaintext_len: usize) -> usize {
     (1 + 32 + prefix + padded + 32).div_ceil(3) * 4
 }
 
+/// MLS bytes an `account-identity-proof-v3` (`0x8011`) entry adds to a leaf:
+/// the 3,836-byte proof and its app-data dictionary framing, rounded up.
+const V3_PROOF_LEAF_BYTES: usize = 3_900;
+
 /// Conservative Nostr kind-445 event JSON byte bound for an MLS `Add` Commit
 /// covering `batch_kp_lens` appended onto a tree with `existing_leaves` leaves.
 pub(crate) fn estimate_add_commit_json_bytes(
@@ -147,15 +149,20 @@ pub(crate) fn estimate_add_commit_json_bytes(
     let mls_bytes = 640_usize
         .saturating_add(kp_bytes)
         .saturating_add(update_path_bytes)
+        // The committer's UpdatePath leaf carries this client's `0x8011` proof.
+        .saturating_add(V3_PROOF_LEAF_BYTES)
         .saturating_add(extension_bytes);
     group_event_json_len_bound(mls_bytes)
 }
 
 /// Conservative kind-1059 gift-wrap JSON byte estimate for an inline Welcome
 /// accompanying a Commit that produces `existing_leaves + batch_kp_lens.len()`
-/// total leaves, calibrated against `founding_welcome_sizes.json`.
+/// total leaves, `existing_v3_leaves` of the existing ones carrying a `0x8011`
+/// proof, calibrated against `founding_welcome_sizes.json`. An invitee's
+/// KeyPackage length already counts its own leaf's proofs.
 pub(crate) fn estimate_inline_welcome_json_bytes(
     existing_leaves: usize,
+    existing_v3_leaves: usize,
     batch_kp_lens: &[usize],
 ) -> usize {
     let batch_kp_count = batch_kp_lens.len();
@@ -167,7 +174,8 @@ pub(crate) fn estimate_inline_welcome_json_bytes(
     let mls_welcome_bytes = 750_usize
         .saturating_add(total_leaves.saturating_mul(280))
         .saturating_add(batch_kp_count.saturating_mul(120))
-        .saturating_add(extra_kp);
+        .saturating_add(extra_kp)
+        .saturating_add(existing_v3_leaves.saturating_mul(V3_PROOF_LEAF_BYTES));
     let rumor_len = 320_usize.saturating_add(mls_welcome_bytes.div_ceil(3).saturating_mul(4));
     let seal_len = SEAL_JSON_OVERHEAD.saturating_add(nip44_payload_len(rumor_len));
     WRAP_JSON_OVERHEAD.saturating_add(nip44_payload_len(seal_len))
@@ -197,12 +205,14 @@ pub(crate) fn estimate_reference_welcome_json_bytes(batch_kp_lens: &[usize]) -> 
 /// refused as `EventTooLarge`, without blocking valid invitees.
 pub(crate) fn plan_inline_invite_batches(
     existing_leaves: usize,
+    existing_v3_leaves: usize,
     group_target_commit_bytes: usize,
     group_known_max_commit_bytes: Option<usize>,
     invitees: &[InviteeSizingInput],
 ) -> Vec<Vec<String>> {
     plan_invite_batches_with_welcome_check(
         existing_leaves,
+        existing_v3_leaves,
         group_target_commit_bytes,
         group_known_max_commit_bytes,
         invitees,
@@ -215,12 +225,14 @@ pub(crate) fn plan_inline_invite_batches(
 /// limits.
 pub(crate) fn plan_reference_invite_batches(
     existing_leaves: usize,
+    existing_v3_leaves: usize,
     group_target_commit_bytes: usize,
     group_known_max_commit_bytes: Option<usize>,
     invitees: &[InviteeSizingInput],
 ) -> Vec<Vec<String>> {
     plan_invite_batches_with_welcome_check(
         existing_leaves,
+        existing_v3_leaves,
         group_target_commit_bytes,
         group_known_max_commit_bytes,
         invitees,
@@ -230,6 +242,7 @@ pub(crate) fn plan_reference_invite_batches(
 
 fn plan_invite_batches_with_welcome_check(
     existing_leaves: usize,
+    existing_v3_leaves: usize,
     group_target_commit_bytes: usize,
     group_known_max_commit_bytes: Option<usize>,
     invitees: &[InviteeSizingInput],
@@ -237,6 +250,9 @@ fn plan_invite_batches_with_welcome_check(
 ) -> Vec<Vec<String>> {
     let mut batches: Vec<Vec<String>> = Vec::new();
     let mut completed_leaves = existing_leaves;
+    // Leaves an earlier batch added count as carrying `0x8011`: an estimate
+    // may run high, never low.
+    let mut completed_v3_leaves = existing_v3_leaves;
     let mut current: Vec<&InviteeSizingInput> = Vec::new();
     let mut current_kps: Vec<usize> = Vec::new();
     let mut current_has_admin = false;
@@ -251,7 +267,11 @@ fn plan_invite_batches_with_welcome_check(
         let tentative_commit =
             estimate_add_commit_json_bytes(completed_leaves, &tentative_kps, tentative_has_admin);
         let tentative_welcome = if include_inline_welcome_limits {
-            estimate_inline_welcome_json_bytes(completed_leaves, &tentative_kps)
+            estimate_inline_welcome_json_bytes(
+                completed_leaves,
+                completed_v3_leaves,
+                &tentative_kps,
+            )
         } else {
             estimate_reference_welcome_json_bytes(&tentative_kps)
         };
@@ -284,6 +304,7 @@ fn plan_invite_batches_with_welcome_check(
 
         if !current.is_empty() {
             completed_leaves = completed_leaves.saturating_add(current_kps.len());
+            completed_v3_leaves = completed_v3_leaves.saturating_add(current_kps.len());
             batches.push(
                 current
                     .iter()
@@ -301,7 +322,11 @@ fn plan_invite_batches_with_welcome_check(
             invitee.initial_admin,
         );
         let single_welcome = if include_inline_welcome_limits {
-            estimate_inline_welcome_json_bytes(completed_leaves, &invitee.kp_lens)
+            estimate_inline_welcome_json_bytes(
+                completed_leaves,
+                completed_v3_leaves,
+                &invitee.kp_lens,
+            )
         } else {
             estimate_reference_welcome_json_bytes(&invitee.kp_lens)
         };
@@ -311,6 +336,7 @@ fn plan_invite_batches_with_welcome_check(
             .max(invitee.inbox_target_welcome_bytes);
         if single_commit > group_max || single_welcome > inbox_max {
             completed_leaves = completed_leaves.saturating_add(invitee.kp_lens.len());
+            completed_v3_leaves = completed_v3_leaves.saturating_add(invitee.kp_lens.len());
             batches.push(vec![invitee.account_id_hex.clone()]);
             continue;
         }
@@ -808,9 +834,32 @@ impl AppClient {
         Ok(true)
     }
 
+    /// The inline-Welcome size above which an invite to `recipients` uses a
+    /// referenced ratchet tree: the app's inline threshold, capped at the
+    /// unknown-relay floor when any recipient's inbox relay limit is unknown,
+    /// the size above which a commit there is refused.
+    pub(crate) fn inline_welcome_threshold_for(&self, recipients: &[MemberId]) -> usize {
+        let threshold = self.app.ratchet_tree_inline_threshold_bytes();
+        let limits = self.adapter.event_size_limits();
+        let any_unknown = recipients.iter().any(|recipient| {
+            self.routing.inbox_target(recipient).map_or(true, |target| {
+                let endpoints = limits.publish_endpoints(&target);
+                limit_bounds_for_endpoints(limits.as_ref(), &endpoints)
+                    .known_max_bytes
+                    .is_none()
+            })
+        });
+        if any_unknown {
+            threshold.min(COMMIT_SIZE_FLOOR_BYTES)
+        } else {
+            threshold
+        }
+    }
+
     /// Check whether inline Welcomes for `key_packages` into `group_id` would
-    /// exceed the 64 KiB external-tree threshold or any invitee's known inbox
-    /// relay limit, and whether inline delivery still fits known relay limits.
+    /// exceed the inline threshold (see [`Self::inline_welcome_threshold_for`])
+    /// or any invitee's known inbox relay limit, and whether inline delivery
+    /// still fits known relay limits.
     ///
     /// Returns `(exceeds_threshold_or_limit, fits_relay_limits)`.
     pub(crate) async fn inline_invite_needs_reference_mode(
@@ -845,14 +894,16 @@ impl AppClient {
                 .welcome_oversized_for_relays(&recipients, &welcomes)
                 .await
                 .is_some();
-            let exceeds = max_sealed_len > RATCHET_TREE_INLINE_THRESHOLD_BYTES;
-            return Ok((exceeds, !relay_oversized));
+            let exceeds = max_sealed_len > self.inline_welcome_threshold_for(&recipients);
+            return Ok((exceeds || relay_oversized, !relay_oversized));
         }
 
         // Fallback estimate when the engine cannot stage a dry Add momentarily.
         let existing_leaves = self.runtime.members(group_id)?.len();
+        let existing_v3_leaves = self.existing_v3_leaves(group_id, existing_leaves);
         let kp_lens: Vec<usize> = key_packages.iter().map(|kp| kp.bytes.len()).collect();
-        let est_welcome = estimate_inline_welcome_json_bytes(existing_leaves, &kp_lens);
+        let est_welcome =
+            estimate_inline_welcome_json_bytes(existing_leaves, existing_v3_leaves, &kp_lens);
         let limits = self.adapter.event_size_limits();
         let mut relay_oversized = false;
         for recipient in &recipients {
@@ -869,8 +920,8 @@ impl AppClient {
                 }
             }
         }
-        let exceeds = est_welcome > RATCHET_TREE_INLINE_THRESHOLD_BYTES;
-        Ok((exceeds, !relay_oversized))
+        let exceeds = est_welcome > self.inline_welcome_threshold_for(&recipients);
+        Ok((exceeds || relay_oversized, !relay_oversized))
     }
 
     /// Decide whether a validated `invite_members` call should execute as a
@@ -970,8 +1021,10 @@ impl AppClient {
             && !capable_outcomes.is_empty()
             && (exceeds_threshold || inline_batches.len() > 1)
         {
-            // Mixed-capability invites exceeding 64 KiB or relay limits split by
-            // capability into sequential Commits, inline ones first (R7).
+            // Mixed-capability invites whose inline Welcome needs a reference
+            // (`inline_invite_needs_reference_mode`), or that need several
+            // inline batches, split by capability into sequential Commits,
+            // inline ones first (R7).
             let mut batches = Vec::new();
             for members in self.build_inline_invite_batches(
                 group_id,
@@ -3229,6 +3282,19 @@ impl AppClient {
         )
     }
 
+    /// How many of `group_id`'s leaves will carry a `0x8011` proof in the
+    /// Welcome, for size estimates: those that carry one now, plus the
+    /// committer's, whose UpdatePath leaf gains one if it lacks it. When the
+    /// tree cannot be read, every leaf counts.
+    fn existing_v3_leaves(&self, group_id: &GroupId, existing_leaves: usize) -> usize {
+        self.runtime
+            .group_member_pq_keys(group_id, None)
+            .map_or(existing_leaves, |leaves| {
+                let carrying = leaves.iter().filter(|leaf| leaf.carries_v3).count();
+                carrying.saturating_add(1).min(existing_leaves)
+            })
+    }
+
     fn build_batches_with_mode(
         &self,
         group_id: &GroupId,
@@ -3239,6 +3305,7 @@ impl AppClient {
     ) -> Result<Vec<Vec<String>>, AppError> {
         let limits = self.adapter.event_size_limits();
         let existing_leaves = self.runtime.members(group_id)?.len();
+        let existing_v3_leaves = self.existing_v3_leaves(group_id, existing_leaves);
         let admin_set: HashSet<String> = initial_admins
             .iter()
             .map(|admin| hex::encode(admin.as_slice()))
@@ -3299,6 +3366,7 @@ impl AppClient {
         if include_inline_welcome_limits {
             Ok(plan_inline_invite_batches(
                 existing_leaves,
+                existing_v3_leaves,
                 group_bounds.target_bytes,
                 group_bounds.known_max_bytes,
                 &sizing_inputs,
@@ -3306,6 +3374,7 @@ impl AppClient {
         } else {
             Ok(plan_reference_invite_batches(
                 existing_leaves,
+                existing_v3_leaves,
                 group_bounds.target_bytes,
                 group_bounds.known_max_bytes,
                 &sizing_inputs,
@@ -3393,25 +3462,69 @@ mod unit_tests {
 
     #[test]
     fn estimate_inline_welcome_aligns_with_founding_welcome_boundary() {
-        let two_members = estimate_inline_welcome_json_bytes(1, &[380]);
+        let two_members = estimate_inline_welcome_json_bytes(1, 0, &[380]);
         assert!(
             two_members < 10_000,
             "unexpected 2-member estimate: {two_members}"
         );
 
         let fifty_kps = vec![380; 50];
-        let fifty_one = estimate_inline_welcome_json_bytes(1, &fifty_kps);
+        let fifty_one = estimate_inline_welcome_json_bytes(1, 0, &fifty_kps);
         assert!(
-            fifty_one <= COMMIT_SIZE_FLOOR_BYTES,
-            "expected ~51 members to stay <= 64 KiB floor, got {fifty_one}"
+            fifty_one <= SIXTY_FOUR_KIB,
+            "expected ~51 members to stay <= 64 KiB, got {fifty_one}"
         );
 
         let fifty_six_kps = vec![380; 56];
-        let fifty_seven = estimate_inline_welcome_json_bytes(1, &fifty_six_kps);
+        let fifty_seven = estimate_inline_welcome_json_bytes(1, 0, &fifty_six_kps);
         assert!(
-            fifty_seven > COMMIT_SIZE_FLOOR_BYTES,
-            "expected 57 members to exceed 64 KiB floor, got {fifty_seven}"
+            fifty_seven > SIXTY_FOUR_KIB,
+            "expected 57 members to exceed 64 KiB, got {fifty_seven}"
         );
+    }
+
+    /// The 64 KiB relay limit `founding_welcome_sizes.json` measures against.
+    const SIXTY_FOUR_KIB: usize = 65_536;
+
+    /// A White Noise KeyPackage carrying both account-identity proofs
+    /// (`0x8009` and `0x8011`), measured by
+    /// `tests::invite_plans::conservative_estimate_above_limit_still_attempts_and_admits_fitting_singleton`.
+    const DUAL_PROOF_KP_LEN: usize = 5_543;
+
+    /// Every leaf of a dual-proof group carries the 3,836-byte `0x8011` proof,
+    /// the committer's UpdatePath leaf and the founder's leaf included. The
+    /// Welcome estimate must put each measured founding roster on the same side
+    /// of 64 KiB, and the Commit estimate must not run under what is sent.
+    #[test]
+    fn estimates_track_dual_proof_leaves() {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            members: usize,
+            gift_wrap_json_bytes: usize,
+        }
+        #[derive(serde::Deserialize)]
+        struct Sizes {
+            device_groups_on: Vec<Row>,
+        }
+        let sizes: Sizes = serde_json::from_str(include_str!(
+            "../../tests/fixtures/founding_welcome_sizes.json"
+        ))
+        .unwrap();
+        for row in sizes.device_groups_on {
+            let estimate =
+                estimate_inline_welcome_json_bytes(1, 1, &vec![DUAL_PROOF_KP_LEN; row.members - 1]);
+            assert_eq!(
+                estimate <= SIXTY_FOUR_KIB,
+                row.gift_wrap_json_bytes <= SIXTY_FOUR_KIB,
+                "{} members: estimate {estimate}, measured {}",
+                row.members,
+                row.gift_wrap_json_bytes
+            );
+        }
+        // A one-member Add Commit whose UpdatePath carries the committer's
+        // dual-proof leaf measures 13,744 bytes.
+        let commit = estimate_add_commit_json_bytes(1, &[DUAL_PROOF_KP_LEN], false);
+        assert!(commit >= 13_744, "Commit estimate {commit}");
     }
 
     #[test]
@@ -3420,7 +3533,7 @@ mod unit_tests {
             sized_invitee("aa", COMMIT_SIZE_FLOOR_BYTES, None),
             sized_invitee("bb", COMMIT_SIZE_FLOOR_BYTES, None),
         ];
-        let batches = plan_inline_invite_batches(1, COMMIT_SIZE_FLOOR_BYTES, None, &small);
+        let batches = plan_inline_invite_batches(1, 0, COMMIT_SIZE_FLOOR_BYTES, None, &small);
         assert_eq!(batches, vec![vec!["aa".to_owned(), "bb".to_owned()]]);
 
         // Tighten group relay limit to force multi-batch splitting across 6 invitees.
@@ -3435,6 +3548,7 @@ mod unit_tests {
         let single_commit = estimate_add_commit_json_bytes(1, &[380], false);
         let split = plan_inline_invite_batches(
             1,
+            0,
             single_commit.saturating_add(400),
             Some(single_commit.saturating_add(400)),
             &six,
@@ -3452,7 +3566,7 @@ mod unit_tests {
             sized_invitee("valid-2", COMMIT_SIZE_FLOOR_BYTES, None),
         ];
         inputs[2].initial_admin = true;
-        let batches = plan_inline_invite_batches(1, COMMIT_SIZE_FLOOR_BYTES, None, &inputs);
+        let batches = plan_inline_invite_batches(1, 0, COMMIT_SIZE_FLOOR_BYTES, None, &inputs);
         assert_eq!(
             batches,
             vec![
