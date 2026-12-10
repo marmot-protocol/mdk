@@ -28,8 +28,8 @@ use crate::{
     CreatedGroup, GroupInviteDeclineResult, GroupPushDebugInfo, MaintenanceRunSummary,
     MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
     NotificationSettings, PendingWelcomeDelivery, PushPlatform, PushRegistration,
-    PushRegistrationShareOutcome, PushRegistrationSyncResult, RetentionSweepReport,
-    SecureDeleteExpiredResult, SendSummary,
+    PushRegistrationShareOutcome, PushRegistrationSyncResult, PushServerKemConfig,
+    RetentionSweepReport, SecureDeleteExpiredResult, SendSummary,
 };
 use marmot_observability::AppPerformanceOperation;
 
@@ -2748,6 +2748,25 @@ impl AccountManager {
         Ok(outcome)
     }
 
+    pub(crate) async fn set_push_server_kem_public_key(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<PushServerKemConfig, AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::SetPushServerKemPublicKey {
+                server_pubkey_hex: server_pubkey_hex.to_owned(),
+                server_kem_pk: server_kem_pk.to_vec(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
     pub(crate) async fn upsert_push_registration(
         &self,
         account_ref: &str,
@@ -2756,13 +2775,34 @@ impl AccountManager {
         server_pubkey_hex: &str,
         relay_hint: Option<String>,
     ) -> Result<PushRegistrationSyncResult, AppError> {
+        self.upsert_push_registration_v2(
+            account_ref,
+            platform,
+            raw_token,
+            server_pubkey_hex,
+            None,
+            relay_hint,
+        )
+        .await
+    }
+
+    pub(crate) async fn upsert_push_registration_v2(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: Option<&[u8]>,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistrationSyncResult, AppError> {
         let command = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         command
-            .send(AccountWorkerCommand::UpsertPushRegistration {
+            .send(AccountWorkerCommand::UpsertPushRegistrationV2 {
                 platform,
                 raw_token: Zeroizing::new(raw_token.to_owned()),
                 server_pubkey_hex: server_pubkey_hex.to_owned(),
+                server_kem_pk: server_kem_pk.map(<[u8]>::to_vec),
                 relay_hint,
                 respond,
             })

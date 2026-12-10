@@ -73,11 +73,12 @@ pub fn validate_received_private_key_package_for_ciphersuite(
     )
 }
 pub use cgka_engine::recovery_key::{RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN};
-use cgka_engine::{Engine, EngineBuilder, RollbackPass};
 pub use cgka_engine::{
-    RatchetTreeBlobError, RatchetTreeBlobKey, RatchetTreeFetchInspection,
+    CanonicalPushLeafV2, GroupPushV2Context, PushRecordV2VerificationInput, RatchetTreeBlobError,
+    RatchetTreeBlobKey, RatchetTreeFetchInspection, SignedPushRecordV2, VerifiedPushRecordV2,
     decrypt_and_verify_ratchet_tree_blob, encrypt_ratchet_tree_blob, padded_len,
 };
+use cgka_engine::{Engine, EngineBuilder, RollbackPass};
 use cgka_traits::app_components::{
     AppComponentId, AppComponentSet, DeviceRosterV1, DeviceSlotId, DeviceTagClaim,
     default_group_components,
@@ -3322,6 +3323,43 @@ impl AccountDeviceSession {
         group_id: &GroupId,
     ) -> SessionResult<cgka_engine::group_authority::CanonicalGroupMembership> {
         Ok(self.engine.canonical_group_membership(group_id)?)
+    }
+
+    /// Canonical ratchet-tree and convergence-policy snapshot for `marmot-push-v2`.
+    pub fn group_push_v2_context(&self, group_id: &GroupId) -> SessionResult<GroupPushV2Context> {
+        Ok(self.engine.group_push_v2_context(group_id)?)
+    }
+
+    /// Sign a `PushSignedRecordV2` under the active own MLS leaf signing key.
+    pub fn sign_push_record_v2(
+        &self,
+        group_id: &GroupId,
+        platform: u8,
+        server_pubkey: [u8; 32],
+        token_fingerprint: [u8; 12],
+        owner_ts: u64,
+        payload: cgka_traits::PushSignedRecordV2Payload<'_>,
+    ) -> SessionResult<SignedPushRecordV2> {
+        Ok(self.engine.sign_push_record_v2(
+            group_id,
+            platform,
+            server_pubkey,
+            token_fingerprint,
+            owner_ts,
+            payload,
+        )?)
+    }
+
+    /// Evaluate an inbound `PushSignedRecordV2` against the current canonical ratchet tree.
+    pub fn verify_push_record_v2(
+        &self,
+        group_id: &GroupId,
+        input: &PushRecordV2VerificationInput<'_>,
+        signature: &[u8],
+    ) -> SessionResult<Option<VerifiedPushRecordV2>> {
+        Ok(self
+            .engine
+            .verify_push_record_v2(group_id, input, signature)?)
     }
 
     /// Compose host-owned persisted reads with compact live authority using

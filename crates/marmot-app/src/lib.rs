@@ -19,7 +19,8 @@ use cgka_traits::agent_text_stream::{
 };
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID,
-    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, default_group_components,
+    LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
+    default_group_components,
 };
 #[expect(
     deprecated,
@@ -170,6 +171,10 @@ pub use cgka_traits::engine::{
     SupersededIntentKind, SupersededIntentOutcome, SupersededIntentReport,
 };
 pub use cgka_traits::peeler::WelcomeReceivePolicy;
+pub use cgka_traits::push_notifications::{
+    PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_CAPABILITY,
+    PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE, PUSH_NOTIFICATIONS_V2_FEATURE, PUSH_V2_KEM_ID,
+};
 pub use emoji_sets::{
     AppEmojiSet, AppEmojiSetAsset, AppEmojiSetCover, AppEmojiSetEmoji, AppEmojiSetInstallResult,
     AppEmojiSetSyncResult, AppEmojiSkip, AppEmojiSkipReason, AppInstalledCustomEmoji,
@@ -396,6 +401,11 @@ pub(crate) use nostr_directory::{
 };
 pub use nostr_secret::is_nostr_secret;
 pub use nostr_verification::verify_public_nostr_event_json;
+pub use notifications::push_v2::{
+    PUSH_V2_SERVER_KEM_PK_LEN, PUSH_V2_SERVER_KEY_ID_LEN, PUSH_VERSION_V2,
+    build_notification_gift_wrap_v2, build_notification_rumor_content_v2, encrypted_push_token_v2,
+    push_v2_server_key_id,
+};
 pub use notifications::{
     BackgroundNotificationCollection, ChatNotificationSettings, GroupPushDebugInfo,
     GroupPushTokenDebugEntry, GroupPushTokenRecord, KIND_MARMOT_NOTIFICATION_RUMOR,
@@ -405,8 +415,8 @@ pub use notifications::{
     NotificationTrafficClass, NotificationTrigger, NotificationUpdate, NotificationUser,
     NotificationWakeSource, PUSH_ENCRYPTED_TOKEN_LEN, PUSH_VERSION, PushPlatform, PushRegistration,
     PushRegistrationShareOutcome, PushRegistrationShareStatus, PushRegistrationSyncResult,
-    build_notification_gift_wrap, build_notification_rumor_content, encrypted_push_token,
-    parse_provider_token, push_token_fingerprint,
+    PushServerKemConfig, build_notification_gift_wrap, build_notification_rumor_content,
+    encrypted_push_token, parse_provider_token, push_token_fingerprint,
 };
 pub use profile_pseudonyms::{default_profile_pseudonym, random_profile_pseudonym};
 pub use relay_health::{
@@ -492,14 +502,17 @@ fn chat_pin_error_from_storage(error: storage_sqlite::ChatPinError) -> AppError 
 }
 
 use conversions::{
-    account_group_push_token_from_app, account_push_registration_from_app,
-    account_state_from_stored, app_group_from_stored_group, app_message_record_from_stored,
+    account_group_push_token_from_app, account_group_push_token_v2_from_app,
+    account_push_registration_from_app, account_push_server_kem_config_from_app,
+    account_push_token_tombstone_v2_from_app, account_state_from_stored,
+    app_group_from_stored_group, app_message_record_from_stored,
     chat_notification_settings_from_account, group_push_token_from_account,
     normalize_relay_telemetry_settings, notification_settings_from_account,
-    pending_push_registration_removal_from_account, relay_telemetry_settings_from_storage,
-    relay_telemetry_settings_to_storage, stored_app_event_from_message_record,
-    stored_app_event_from_projection, stored_push_registration_from_account,
-    stored_state_from_account_state,
+    pending_push_registration_removal_from_account, push_server_kem_config_from_account,
+    relay_telemetry_settings_from_storage, relay_telemetry_settings_to_storage,
+    stored_app_event_from_message_record, stored_app_event_from_projection,
+    stored_group_push_token_v2_from_account, stored_push_registration_from_account,
+    stored_push_token_tombstone_v2_from_account, stored_state_from_account_state,
 };
 use ids::parse_account_id_hex;
 use key_package_records::{
@@ -2675,6 +2688,7 @@ impl MarmotApp {
             retained_projection_failures: 0,
             pending_resumed_message_notifications: Default::default(),
             pending_push_leaf_reconciliations: Default::default(),
+            pending_push_v2_leaf_reconciliations: Default::default(),
             push_registration_share_queued: false,
             pending_member_add_push_shares: Default::default(),
             pending_own_add_push_snapshots: Default::default(),
@@ -4699,14 +4713,14 @@ impl MarmotApp {
             .transpose()
     }
 
-    pub fn upsert_push_registration(
+    fn prepare_push_registration(
         &self,
         account_ref: &str,
         platform: PushPlatform,
         raw_token: &str,
         server_pubkey_hex: &str,
         relay_hint: Option<String>,
-    ) -> Result<PushRegistration, AppError> {
+    ) -> Result<(String, PushRegistration, Vec<u8>), AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
         let token_bytes = parse_provider_token(platform, raw_token)?;
@@ -4727,14 +4741,117 @@ impl MarmotApp {
             updated_at_ms: now,
             last_shared_at_ms: None,
         };
+        Ok((account.label, registration, token_bytes))
+    }
+
+    pub fn upsert_push_registration(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistration, AppError> {
+        let (label, registration, token_bytes) = self.prepare_push_registration(
+            account_ref,
+            platform,
+            raw_token,
+            server_pubkey_hex,
+            relay_hint,
+        )?;
         let stored = self
-            .account_storage(&account.label)?
+            .account_storage(&label)?
             .app_storage()
             .upsert_push_registration(
                 account_push_registration_from_app(registration),
                 token_bytes,
             )?;
         Ok(stored_push_registration_from_account(stored)?.registration)
+    }
+
+    pub fn upsert_push_registration_v2(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: Option<&[u8]>,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistration, AppError> {
+        let (label, registration, token_bytes) = self.prepare_push_registration(
+            account_ref,
+            platform,
+            raw_token,
+            server_pubkey_hex,
+            relay_hint,
+        )?;
+        let kem_config = match server_kem_pk {
+            Some(pk) => {
+                let (normalized_server, key_id) =
+                    notifications::push_v2::validate_server_kem_public_key(
+                        &registration.server_pubkey_hex,
+                        pk,
+                    )?;
+                Some(storage_sqlite::AccountPushServerKemConfig {
+                    server_pubkey_hex: normalized_server,
+                    server_kem_pk: pk.to_vec(),
+                    server_key_id_hex: hex::encode(key_id),
+                    updated_at_ms: registration.updated_at_ms,
+                })
+            }
+            None => None,
+        };
+        let stored = self
+            .account_storage(&label)?
+            .app_storage()
+            .upsert_push_registration_with_kem(
+                account_push_registration_from_app(registration),
+                token_bytes,
+                kem_config.as_ref(),
+            )?;
+        Ok(stored_push_registration_from_account(stored)?.registration)
+    }
+
+    pub fn push_server_kem_config(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+    ) -> Result<Option<PushServerKemConfig>, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        let normalized = PublicKey::parse(server_pubkey_hex)
+            .map_err(|_| AppError::InvalidPushServer("server pubkey must be valid".into()))?
+            .to_hex();
+        let config = self
+            .account_storage(&account.label)?
+            .app_storage()
+            .push_server_kem_config(&normalized)?;
+        Ok(config.map(push_server_kem_config_from_account))
+    }
+
+    pub fn set_push_server_kem_public_key(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<PushServerKemConfig, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        let (normalized_server, key_id) = notifications::push_v2::validate_server_kem_public_key(
+            server_pubkey_hex,
+            server_kem_pk,
+        )?;
+        let config = PushServerKemConfig {
+            server_pubkey_hex: normalized_server,
+            server_kem_pk: server_kem_pk.to_vec(),
+            server_key_id_hex: hex::encode(key_id),
+            updated_at_ms: notifications::unix_now_ms(),
+        };
+        let (stored, _changed) = self
+            .account_storage(&account.label)?
+            .app_storage()
+            .upsert_push_server_kem_config(&account_push_server_kem_config_from_app(&config))?;
+        Ok(push_server_kem_config_from_account(stored))
     }
 
     pub fn clear_push_registration(&self, account_ref: &str) -> Result<(), AppError> {
@@ -5305,6 +5422,111 @@ impl MarmotApp {
         Ok(())
     }
 
+    pub(crate) fn active_group_push_tokens_v2(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+    ) -> Result<Vec<notifications::StoredGroupPushTokenV2>, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        self.account_storage(&account.label)?
+            .app_storage()
+            .active_group_push_tokens_v2(group_id_hex)?
+            .into_iter()
+            .map(stored_group_push_token_v2_from_account)
+            .collect()
+    }
+
+    pub(crate) fn active_group_push_token_tombstones_v2(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+    ) -> Result<Vec<notifications::StoredPushTokenTombstoneV2>, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        self.account_storage(&account.label)?
+            .app_storage()
+            .active_group_push_token_tombstones_v2(group_id_hex)?
+            .into_iter()
+            .map(stored_push_token_tombstone_v2_from_account)
+            .collect()
+    }
+
+    pub(crate) fn apply_group_push_token_v2(
+        &self,
+        account_ref: &str,
+        token: &notifications::StoredGroupPushTokenV2,
+    ) -> Result<bool, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        let row = account_group_push_token_v2_from_app(token, notifications::unix_now_ms());
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .apply_group_push_token_v2(&row)?)
+    }
+
+    pub(crate) fn apply_group_push_token_v2_tombstone(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        tombstone: &notifications::StoredPushTokenTombstoneV2,
+    ) -> Result<bool, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        let row = account_push_token_tombstone_v2_from_app(
+            group_id_hex,
+            tombstone,
+            notifications::unix_now_ms(),
+        );
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .apply_group_push_token_v2_tombstone(&row)?)
+    }
+
+    pub(crate) fn max_own_push_v2_owner_ts(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        binding: &storage_sqlite::AccountPushLeafBindingV2,
+        platform: PushPlatform,
+        server_pubkey_hex: &str,
+    ) -> Result<Option<u64>, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .max_own_push_v2_owner_ts(
+                group_id_hex,
+                binding,
+                platform.platform_byte(),
+                server_pubkey_hex,
+            )?)
+    }
+
+    pub(crate) fn reconcile_group_push_v2_leaves(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        active_bindings: &[storage_sqlite::AccountPushLeafBindingV2],
+        current_epoch: u64,
+        max_rewind_commits: u64,
+    ) -> Result<storage_sqlite::PushV2ReconcileOutcome, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .reconcile_group_push_v2_leaves(
+                group_id_hex,
+                active_bindings,
+                current_epoch,
+                max_rewind_commits,
+            )?)
+    }
+
     pub(crate) fn set_group_self_membership(
         &self,
         account_ref: &str,
@@ -5495,11 +5717,51 @@ impl MarmotApp {
             .push_registration(&account.label)?
             .map(stored_push_registration_from_account)
             .transpose()?;
-        let tokens = storage
+        let v1_tokens = storage
             .group_push_tokens(group_id_hex)?
             .into_iter()
             .map(|token| group_push_token_from_account(token).map(|stored| stored.record))
             .collect::<Result<Vec<_>, _>>()?;
+        let v2_tokens = storage
+            .active_group_push_tokens_v2(group_id_hex)?
+            .into_iter()
+            .map(stored_group_push_token_v2_from_account)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tokens = Vec::with_capacity(v2_tokens.len() + v1_tokens.len());
+        let mut covered = std::collections::HashSet::with_capacity(v2_tokens.len());
+        for stored in v2_tokens {
+            let record = stored.record;
+            covered.insert((
+                record.member_id_hex.clone(),
+                record.leaf_index,
+                record.platform,
+                record.server_pubkey_hex.clone(),
+            ));
+            tokens.push(GroupPushTokenRecord {
+                group_id_hex: record.group_id_hex,
+                member_id_hex: record.member_id_hex,
+                leaf_index: record.leaf_index,
+                platform: record.platform,
+                token_fingerprint: record.token_fingerprint,
+                server_pubkey_hex: record.server_pubkey_hex,
+                relay_hint: record.relay_hint,
+                encrypted_token: Vec::new(),
+                owner_ts: i64::try_from(record.owner_ts).unwrap_or(i64::MAX),
+                owner_sig: String::new(),
+                updated_at_ms: i64::try_from(record.owner_ts).unwrap_or(i64::MAX),
+            });
+        }
+        for token in v1_tokens {
+            let key = (
+                token.member_id_hex.clone(),
+                token.leaf_index,
+                token.platform,
+                token.server_pubkey_hex.clone(),
+            );
+            if !covered.contains(&key) {
+                tokens.push(token);
+            }
+        }
         let member_leaves = member_leaves
             .iter()
             .map(|leaf| (hex::encode(leaf.member.as_slice()), leaf.leaf_index))
@@ -9118,12 +9380,17 @@ impl MarmotApp {
         // leaves eligible and lets this device join groups that require it.
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
         components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+        components.insert(LEAF_INSTANCE_COMPONENT_ID);
         if self.device_groups_enabled() {
             components.insert(DEVICE_ROSTER_COMPONENT_ID);
         }
         #[cfg(test)]
         components.extend(self.inner.extra_supported_app_components.iter().copied());
         components.into_iter().collect()
+    }
+
+    pub(crate) fn require_push_v2_only(&self) -> bool {
+        self.inner.config.require_push_v2_only
     }
 
     /// Whether this device advertises the device roster and so can create and
@@ -9341,6 +9608,14 @@ fn app_feature_registry() -> FeatureRegistry {
             requires: cgka_traits::RATCHET_TREE_REFERENCE_CAPABILITY,
             level: RequirementLevel::Optional,
             description: "external ratchet-tree reference receive support",
+        },
+    );
+    registry.register(
+        PUSH_NOTIFICATIONS_V2_FEATURE,
+        CapabilityRequirement {
+            requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+            level: RequirementLevel::Optional,
+            description: "marmot-push-v2 leaf-authenticated PQ notification gossip",
         },
     );
     registry

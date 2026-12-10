@@ -121,9 +121,9 @@ pub use key_package::{
 };
 pub use publish::RollbackPass;
 pub use push_v2::{
-    PushRecordV2VerificationInput, SignedPushRecordV2, VerifiedPushRecordV2,
-    leaf_advertises_push_v2, leaf_instance_id_of_leaf, sign_push_record_v2, verify_push_record_v2,
-    verify_push_record_v2_in_tree,
+    CanonicalPushLeafV2, GroupPushV2Context, PushRecordV2VerificationInput, SignedPushRecordV2,
+    VerifiedPushRecordV2, leaf_advertises_push_v2, leaf_instance_id_of_leaf, sign_push_record_v2,
+    verify_push_record_v2, verify_push_record_v2_in_tree,
 };
 pub use ratchet_tree_blob::{
     RatchetTreeBlobError, RatchetTreeBlobKey, decrypt_and_verify_ratchet_tree_blob,

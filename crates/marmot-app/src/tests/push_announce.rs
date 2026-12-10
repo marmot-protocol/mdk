@@ -2,8 +2,8 @@
 //! counted since its join completed, naming in `have` every record and
 //! tombstone it holds; only time during which it could fetch counts. Inside
 //! that window it shares in plain self-updates. After the window, a share is
-//! an announce, and the first group message sent once the interval has passed
-//! brings one along.
+//! a plain self-update followed by an announce, and the first group message
+//! sent once the interval has passed brings one along.
 
 use super::push_token_reshare::{Device, Fixture};
 use super::*;
@@ -11,13 +11,15 @@ use crate::client::{AcceptedPushAnnounce, PushAnnounceTiming};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// Contents of the kind 447 events `device` sent from its `from`th gossip
-/// event on.
+/// Contents of the `marmot-push-v1` kind 447 events `device` sent from its
+/// `from`th gossip event on. Coexistence groups whose peers advertise `0xf2e3`
+/// also carry v2 asks, which `tests::push_v2` covers.
 fn sent_updates(device: &Device, from: usize) -> Vec<serde_json::Value> {
     device.client.test_sent_push_gossip[from..]
         .iter()
         .filter(|(_, event)| event.kind == notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE)
-        .map(|(_, event)| serde_json::from_str(&event.content).unwrap())
+        .map(|(_, event)| serde_json::from_str::<serde_json::Value>(&event.content).unwrap())
+        .filter(|content| content["v"] == notifications::PUSH_VERSION)
         .collect()
 }
 
@@ -108,18 +110,19 @@ async fn retry(device: &mut Device) -> bool {
         .await
 }
 
-/// The creator has no join window and announces with its first share; a
-/// joiner shares in a plain self-update while its window lasts.
+/// The creator has no join window and announces right after its first share;
+/// a joiner shares in a plain self-update while its window lasts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn creator_announces_at_once_and_a_joiner_waits_for_its_window() {
     let fx = Fixture::new().await;
     let group_hex = fx.group_hex();
 
     let alice_sent = sent_updates(&fx.alice, 0);
-    assert_eq!(alice_sent.len(), 1);
-    let alice_have = have(&alice_sent[0]).expect("the creator's share is an announce");
+    assert_eq!(alice_sent.len(), 2);
+    assert_eq!(have(&alice_sent[0]), None, "the share itself is plain");
+    let alice_have = have(&alice_sent[1]).expect("the creator announces at once");
     assert!(alice_have.is_subset(&held(&fx.alice, &group_hex)));
-    assert_eq!(token_leaves(&alice_sent[0]), vec![fx.alice.leaf(&fx.group)]);
+    assert_eq!(token_leaves(&alice_sent[1]), vec![fx.alice.leaf(&fx.group)]);
     let alice_state = gossip_state(&fx.alice, &group_hex);
     assert_eq!(alice_state.joining_since_ms, None);
     assert!(alice_state.last_announced_at_ms.is_some());
@@ -336,7 +339,7 @@ async fn only_time_the_device_could_fetch_counts_toward_the_window() {
 /// the new record and not the one it replaces. Re-sharing the same record,
 /// as after a member add, stays a plain self-update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn token_change_after_the_window_is_shared_in_an_announce() {
+async fn token_change_after_the_window_is_shared_then_announced() {
     let mut fx = Fixture::new().await;
     let relay = fx.relay.clone();
     let group = fx.group.clone();
@@ -365,10 +368,12 @@ async fn token_change_after_the_window_is_shared_in_an_announce() {
     let from = gossip_sent(&fx.bob);
     assert_eq!(fx.bob.share().await.succeeded_groups, 1);
     let shared = sent_updates(&fx.bob, from);
-    assert_eq!(shared.len(), 1);
+    assert_eq!(shared.len(), 2);
     let bob_held = held(&fx.bob, &group_hex);
-    assert_eq!(have(&shared[0]), Some(bob_held.clone()));
+    assert_eq!(have(&shared[0]), None, "the share itself is plain");
     assert_eq!(token_leaves(&shared[0]), vec![fx.bob.leaf(&group)]);
+    assert_eq!(have(&shared[1]), Some(bob_held.clone()));
+    assert_eq!(token_leaves(&shared[1]), vec![fx.bob.leaf(&group)]);
     assert_eq!(
         replaced.difference(&bob_held).count(),
         1,
@@ -385,10 +390,12 @@ async fn token_change_after_the_window_is_shared_in_an_announce() {
     assert_eq!(held(&fx.alice, &group_hex), bob_held);
 }
 
-/// A changed record whose announce is left in the group's outbox is shared
-/// again in a plain self-update: this client queues no other announce there.
+/// A changed record whose share is left in the group's outbox is shared again
+/// in a plain self-update. The announce owed goes out meanwhile with the
+/// record already projected, so the retried share, once published, owes one
+/// more naming the new record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn changed_record_left_in_the_outbox_is_reshared_without_an_announce() {
+async fn changed_record_left_in_the_outbox_is_reshared_and_announced_again() {
     let mut fx = Fixture::new().await;
     let relay = fx.relay.clone();
     let group = fx.group.clone();
@@ -403,18 +410,22 @@ async fn changed_record_left_in_the_outbox_is_reshared_without_an_announce() {
     let from = gossip_sent(&fx.bob);
     relay.zero_ack_next_publish();
     assert_eq!(fx.bob.share().await.succeeded_groups, 0);
-    let announced = gossip_state(&fx.bob, &group_hex).last_announced_at_ms;
+    let first_announce = gossip_state(&fx.bob, &group_hex).last_announced_at_ms;
+    assert!(first_announce.is_some(), "the owed announce still goes out");
+
+    // The announce carried the record Bob already had projected; the retried
+    // share is the change's first published record, so it owes another.
     assert_eq!(fx.bob.share().await.succeeded_groups, 1);
     let shared = sent_updates(&fx.bob, from);
-    assert_eq!(shared.len(), 2);
-    assert!(have(&shared[0]).is_some(), "the change is announced");
-    assert_eq!(have(&shared[1]), None, "the retry is a plain self-update");
-    assert_eq!(token_leaves(&shared[1]), vec![fx.bob.leaf(&group)]);
-    assert_eq!(
-        gossip_state(&fx.bob, &group_hex).last_announced_at_ms,
-        announced,
-        "the unpublished announce does not count"
-    );
+    assert_eq!(shared.len(), 4);
+    assert_eq!(have(&shared[0]), None, "the share is plain");
+    assert!(have(&shared[1]).is_some(), "the owed announce");
+    assert_eq!(have(&shared[2]), None, "the retry is a plain self-update");
+    assert_eq!(token_leaves(&shared[2]), vec![fx.bob.leaf(&group)]);
+    assert_eq!(have(&shared[3]), Some(held(&fx.bob, &group_hex)));
+    let state = gossip_state(&fx.bob, &group_hex);
+    assert!(state.last_announced_at_ms >= first_announce);
+    assert_eq!(state.announce_owed_at_ms, None);
 }
 
 /// A changed record shared before this client's catch-up has run goes out at
@@ -707,7 +718,7 @@ async fn a_new_join_window_owes_its_own_announce() {
         group.clone(),
         AcceptedPushAnnounce {
             joining_since_ms: Some(window.joining_since_ms.unwrap() - 1),
-            app_event_id: "an announce from the old window".to_owned(),
+            app_event_ids: vec!["an announce from the old window".to_owned()],
             settles_owed: None,
         },
     );
@@ -955,9 +966,10 @@ async fn a_change_whose_announce_debt_cannot_be_recorded_waits_for_its_retry() {
     fx.alice.client.test_fail_push_announce_owed_write = false;
     assert!(!retry(&mut fx.alice).await);
     let sent = sent_updates(&fx.alice, from);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(have(&sent[0]), Some(held(&fx.alice, &group_hex)));
-    assert_eq!(token_leaves(&sent[0]), vec![fx.alice.leaf(&fx.group)]);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(have(&sent[0]), None, "the share itself is plain");
+    assert_eq!(have(&sent[1]), Some(held(&fx.alice, &group_hex)));
+    assert_eq!(token_leaves(&sent[1]), vec![fx.alice.leaf(&fx.group)]);
     let state = gossip_state(&fx.alice, &group_hex);
     assert!(state.last_announced_at_ms > before.last_announced_at_ms);
     assert_eq!(state.announce_owed_at_ms, None);

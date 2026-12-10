@@ -794,6 +794,7 @@ impl AppClient {
         self.pending_member_add_push_shares.remove(group_id);
         self.pending_own_add_push_snapshots.remove(group_id);
         self.pending_push_leaf_reconciliations.remove(group_id);
+        self.pending_push_v2_leaf_reconciliations.remove(group_id);
         if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex)
             && !group.reinitialized
         {

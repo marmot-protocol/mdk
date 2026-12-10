@@ -44,6 +44,8 @@ mod push_repair;
 mod push_snapshot;
 #[cfg(feature = "test-policy-overrides")]
 mod push_token_reshare;
+#[cfg(feature = "test-policy-overrides")]
+mod push_v2;
 mod quarantine_receive;
 mod ratchet_tree_reference;
 mod ratchet_tree_send;

@@ -543,6 +543,8 @@ fn wipe_hop_app_tables_tx(
         "account_group_app_components",
         "group_push_tokens",
         "group_push_token_tombstones",
+        "group_push_tokens_v2",
+        "group_push_token_tombstones_v2",
         "pending_push_registration_shares",
         "group_push_gossip_state",
         "chat_notification_settings",
@@ -559,7 +561,7 @@ fn wipe_hop_app_tables_tx(
     }
     // Skip the redundant DELETE when the preceding `SELECT` already proved no
     // `account_groups` row exists so local wipes stay within `replay_query_work`'s
-    // 400-VM-step budget.
+    // 450-VM-step budget.
     if include_account_groups {
         deleted = deleted.saturating_add(
             tx.execute_cached(

@@ -1128,8 +1128,10 @@ pub struct AppClient {
     /// Publication wake ownership through source finalization and durable fanout cleanup.
     pub(super) pending_resumed_message_notifications:
         HashMap<(GroupId, String), sync::PendingMessageNotification>,
-    /// Hydrated groups whose canonical push cleanup needs a bounded retry.
+    /// Hydrated groups whose full canonical push cleanup needs a bounded retry.
     pub(super) pending_push_leaf_reconciliations: std::collections::HashSet<GroupId>,
+    /// Hydrated groups whose `marmot-push-v2` canonical push cleanup needs a bounded retry.
+    pub(super) pending_push_v2_leaf_reconciliations: std::collections::HashSet<GroupId>,
     /// Set when an observed member add queued a push-token share, so the
     /// account worker arms its push retry timer.
     pub(super) push_registration_share_queued: bool,
@@ -4701,6 +4703,7 @@ impl AppClient {
         self.pending_convergence_groups.remove(group_id);
         self.forget_pending_effect_projections(group_id);
         self.pending_push_leaf_reconciliations.remove(group_id);
+        self.pending_push_v2_leaf_reconciliations.remove(group_id);
         self.pending_member_add_push_shares.remove(group_id);
         self.pending_own_add_push_snapshots.remove(group_id);
         self.accepted_push_announces.remove(group_id);
