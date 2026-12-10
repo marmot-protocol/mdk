@@ -71,10 +71,11 @@ yield a scheduled secondary retry that is already waiting on a relay. Direct com
 only after required acknowledgements and MLS confirmation are complete. Unfinished attempts remain conservatively
 recorded as possibly exposed and retry their exact saved bytes after backoff. The
 worker finishes its current local effects before servicing the new send; required publication and confirmation work
-is not cancelled. After a yielded pass, one durable submission receives service ahead of overdue secondary retry
-passes once the finite backlog of deferred and buffered worker commands has drained. Earlier blocked commands keep
-their ordering, and a temporarily unavailable submission keeps its existing retry deadline. This does not prioritize
-durable sends over an indefinitely replenished command stream.
+is not cancelled. After a yielded pass or a catch-up slice, one durable submission receives service ahead of overdue secondary retry
+passes once the worker commands queued before it have run: commands that arrive later wait behind it, so a steady
+stream of reads cannot hold it back. Earlier blocked commands keep their ordering and do not delay it, and a
+temporarily unavailable submission keeps its existing retry deadline. Further submissions after that turn take the
+ordinary drain, which still waits for an empty command queue.
 
 For new durable admissions in the current runtime, `send_queue` and `outbound_message_queue_wait` measure the interval
 from the committed admission to its first worker execution. Execution and publication remain separate measurements.
