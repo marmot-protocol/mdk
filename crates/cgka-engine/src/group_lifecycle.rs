@@ -3701,8 +3701,18 @@ impl<S: StorageProvider> Engine<S> {
                         .map_err(|_| EngineError::InvalidWelcome)?;
                     let welcome_sender_id =
                         crate::identity::validated_member_id_of_leaf(welcome_sender)?;
+                    // A kind 442 Welcome hides its author from the transport,
+                    // so the sealer cannot apply the block list; check it here.
+                    if pq_welcome.is_some()
+                        && let Some(checker) = &self.welcome_author_block_checker
+                        && checker.is_welcome_author_blocked(&welcome_sender_id)?
+                    {
+                        return Err(EngineError::WelcomeAuthorBlocked);
+                    }
                     let welcome_sender_key = welcome_sender.signature_key().as_slice().to_vec();
-                    if reset_cutoff.is_some() && peeled.sender.as_ref() != Some(&welcome_sender_id)
+                    if reset_cutoff.is_some()
+                        && pq_welcome.is_none()
+                        && peeled.sender.as_ref() != Some(&welcome_sender_id)
                     {
                         return Err(EngineError::InvalidWelcome);
                     }

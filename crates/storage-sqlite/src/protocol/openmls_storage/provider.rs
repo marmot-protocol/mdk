@@ -1472,4 +1472,183 @@ mod tests {
         );
         assert!(reopened.list_welcome_wrap_keys().unwrap().is_empty());
     }
+
+    #[test]
+    fn forget_group_local_atomically_deletes_reinit_offers_bundles_and_wrap_keys_for_group_only() {
+        use cgka_traits::GroupId;
+        use cgka_traits::peeler::{
+            LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+            PQ_WELCOME_DELIVERY_KIND_REINIT,
+        };
+        use cgka_traits::storage::{
+            GroupStorage as _, IssuedPrivateKeyPackage, KeyPackageBundleStorage as _,
+            PrivateKeyPackageKind, PrivateKeyPackageStorage as _, StorageProvider as _,
+        };
+        use cgka_traits::transport::Timestamp;
+        use zeroize::Zeroizing;
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let gid_a = GroupId::new(vec![0xa1; 16]);
+        let gid_b = GroupId::new(vec![0xb2; 16]);
+        store
+            .put_group(&crate::base::test_support::sample_group(
+                gid_a.clone(),
+                1,
+                2,
+            ))
+            .unwrap();
+        store
+            .put_group(&crate::base::test_support::sample_group(
+                gid_b.clone(),
+                1,
+                2,
+            ))
+            .unwrap();
+
+        let ref_a: openmls::prelude::KeyPackageRef =
+            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xAAu8; 32] } }))
+                .unwrap();
+        let ref_b: openmls::prelude::KeyPackageRef =
+            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xBBu8; 32] } }))
+                .unwrap();
+        let ref_sibling: openmls::prelude::KeyPackageRef =
+            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xCCu8; 32] } }))
+                .unwrap();
+        let ref_published: openmls::prelude::KeyPackageRef =
+            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xDDu8; 32] } }))
+                .unwrap();
+
+        for (kp_ref, val) in [
+            (&ref_a, 0x10_u8),
+            (&ref_b, 0x20_u8),
+            (&ref_sibling, 0x30_u8),
+            (&ref_published, 0x40_u8),
+        ] {
+            store
+                .openmls
+                .write_key_package(kp_ref, &TestKeyPackage(vec![val]))
+                .unwrap();
+        }
+        store
+            .put_welcome_wrap_key(&LocalWelcomeWrapKey {
+                key_package_ref: ref_a.as_slice().to_vec(),
+                kem_id: 0x647a,
+                wrap_pk: vec![0x01; 1216],
+                wrap_sk: Zeroizing::new(vec![0x11; 64]),
+                created_at: Timestamp(1_700_000_001),
+                not_after: Some(Timestamp(1_800_000_000)),
+                delivery_kind: PQ_WELCOME_DELIVERY_KIND_REINIT,
+            })
+            .unwrap();
+        store
+            .put_welcome_wrap_key(&LocalWelcomeWrapKey {
+                key_package_ref: ref_b.as_slice().to_vec(),
+                kem_id: 0x647a,
+                wrap_pk: vec![0x02; 1216],
+                wrap_sk: Zeroizing::new(vec![0x22; 64]),
+                created_at: Timestamp(1_700_000_002),
+                not_after: Some(Timestamp(1_800_000_000)),
+                delivery_kind: PQ_WELCOME_DELIVERY_KIND_REINIT,
+            })
+            .unwrap();
+        store
+            .put_welcome_wrap_key(&LocalWelcomeWrapKey {
+                key_package_ref: ref_published.as_slice().to_vec(),
+                kem_id: 0x647a,
+                wrap_pk: vec![0x03; 1216],
+                wrap_sk: Zeroizing::new(vec![0x33; 64]),
+                created_at: Timestamp(1_700_000_003),
+                not_after: Some(Timestamp(1_800_000_000)),
+                delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+            })
+            .unwrap();
+
+        for (kp_ref, kind) in [
+            (
+                ref_a.as_slice().to_vec(),
+                PrivateKeyPackageKind::ReInitOffer {
+                    old_group_id: gid_a.clone(),
+                    old_leaf_index: 1,
+                    old_leaf_signature_key: vec![0x51; 32],
+                    target_ciphersuite: 0x0020,
+                    answered_request_ids: vec![],
+                },
+            ),
+            (
+                ref_b.as_slice().to_vec(),
+                PrivateKeyPackageKind::ReInitOffer {
+                    old_group_id: gid_b.clone(),
+                    old_leaf_index: 1,
+                    old_leaf_signature_key: vec![0x52; 32],
+                    target_ciphersuite: 0x0020,
+                    answered_request_ids: vec![],
+                },
+            ),
+            (
+                ref_sibling.as_slice().to_vec(),
+                PrivateKeyPackageKind::Sibling,
+            ),
+        ] {
+            store
+                .put_issued_private_key_package(&IssuedPrivateKeyPackage {
+                    key_package_ref: kp_ref,
+                    recipient_slot: [7; 32],
+                    not_before: 10,
+                    not_after: 1_800_000_000,
+                    key_package: vec![1, 2, 3],
+                    issued_at: 100,
+                    hand_off_queued: false,
+                    counted: true,
+                    request_id: None,
+                    kind,
+                })
+                .unwrap();
+        }
+
+        assert!(
+            store
+                .forget_group_local(&gid_a, Timestamp(1_700_000_050))
+                .unwrap()
+        );
+
+        assert!(
+            store
+                .issued_private_key_package(ref_a.as_slice())
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.welcome_wrap_key(ref_a.as_slice()).unwrap().is_none());
+        let bundle_deleted: Option<TestKeyPackage> =
+            store.mls_storage().key_package(&ref_a).unwrap();
+        assert!(bundle_deleted.is_none());
+
+        assert!(
+            store
+                .issued_private_key_package(ref_b.as_slice())
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.welcome_wrap_key(ref_b.as_slice()).unwrap().is_some());
+        let bundle_b: Option<TestKeyPackage> = store.mls_storage().key_package(&ref_b).unwrap();
+        assert!(bundle_b.is_some());
+
+        assert!(
+            store
+                .issued_private_key_package(ref_sibling.as_slice())
+                .unwrap()
+                .is_some()
+        );
+        let bundle_sib: Option<TestKeyPackage> =
+            store.mls_storage().key_package(&ref_sibling).unwrap();
+        assert!(bundle_sib.is_some());
+
+        assert!(
+            store
+                .welcome_wrap_key(ref_published.as_slice())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.list_welcome_wrap_keys().unwrap().len(), 2);
+        assert_eq!(store.stored_key_package_bundles().unwrap().len(), 3);
+    }
 }

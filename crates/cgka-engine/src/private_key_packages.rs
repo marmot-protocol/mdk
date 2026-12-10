@@ -691,6 +691,7 @@ pub(crate) fn delete_issued<S: StorageProvider>(
     .map_err(|error| EngineError::Serialize(format!("key_package ref: {error:?}")))?;
     OpenMlsStorageProvider::delete_key_package(storage.mls_storage(), &reference)
         .map_err(|error| EngineError::Backend(format!("key_package delete: {error:?}")))?;
+    storage.delete_welcome_wrap_key(&record.key_package_ref)?;
     private_storage(storage)?.delete_issued_private_key_package(&record.key_package_ref)?;
     Ok(())
 }

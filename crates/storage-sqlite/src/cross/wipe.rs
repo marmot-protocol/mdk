@@ -660,10 +660,14 @@ fn forget_single_hop_tx(
             params![hop_bytes, u64_to_i64(at.0)?],
         )
         .storage()?;
-    crate::protocol::storage::groups::delete_group_tx(
-        tx,
-        &cgka_traits::GroupId::new(hop_bytes.to_vec()),
-    )?;
+    let hop_group_id = cgka_traits::GroupId::new(hop_bytes.to_vec());
+    crate::protocol::storage::groups::delete_group_tx(tx, &hop_group_id)?;
+    deleted = deleted.saturating_add(
+        crate::protocol::storage::private_key_packages::delete_reinit_offers_for_group_tx(
+            tx,
+            &hop_group_id,
+        )?,
+    );
     for table in ["cgka_welcomes", "cgka_disband_tombstones"] {
         tx.execute_cached(
             &format!("DELETE FROM {table} WHERE group_id = ?1"),

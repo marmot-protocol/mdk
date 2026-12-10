@@ -2700,4 +2700,217 @@ mod tests {
             Ok(AccountGiftWrap::Other(_))
         ));
     }
+
+    #[tokio::test]
+    async fn pq_welcome_442_reinit_delivery_kind_2_cross_binding_fallback_and_strict_policy() {
+        #[derive(Debug)]
+        struct UnreachableSenderSigner;
+
+        impl crate::MarmotNostrSigner for UnreachableSenderSigner {
+            fn get_public_key(
+                &self,
+            ) -> crate::SignerFuture<'_, Result<PublicKey, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn sign_event(
+                &self,
+                _unsigned: UnsignedEvent,
+            ) -> crate::SignerFuture<'_, Result<Event, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn nip04_encrypt<'a>(
+                &'a self,
+                _public_key: &'a PublicKey,
+                _content: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn nip04_decrypt<'a>(
+                &'a self,
+                _public_key: &'a PublicKey,
+                _payload: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn nip44_encrypt<'a>(
+                &'a self,
+                _recipient: &'a PublicKey,
+                _plaintext: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+
+            fn nip44_decrypt<'a>(
+                &'a self,
+                _sender: &'a PublicKey,
+                _ciphertext: &'a str,
+            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+            }
+        }
+
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let receiver_member = MemberId::new(receiver.public_key().to_bytes().to_vec());
+        let kp_ref = vec![0xd2; 48];
+        let (target_reinit, local_reinit) = test_wrap_keypair(
+            [0x31; 32],
+            kp_ref.clone(),
+            cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT,
+        );
+        let (target_published_same_key, local_published_same_key) = test_wrap_keypair(
+            [0x31; 32],
+            kp_ref.clone(),
+            cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+        );
+
+        let pq_sender_sealer = NostrInboxSealer::new(
+            Arc::new(UnreachableSenderSigner),
+            Arc::new(FixedClock(FIXED_CREATED_AT)),
+        );
+        let legacy_sender_sealer = sealer(&sender);
+        let reinit_receiver =
+            sealer(&receiver).with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![
+                local_reinit.clone(),
+            ])));
+        let strict_reinit_receiver = sealer(&receiver)
+            .with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![
+                local_reinit.clone(),
+            ])))
+            .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly);
+        let wrong_kind_1_receiver =
+            sealer(&receiver).with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![
+                local_published_same_key,
+            ])));
+
+        let sha = [0x99; 32];
+        let reference = RatchetTreeReference {
+            version: 1,
+            blob_sha256: sha,
+            blob_size: 512,
+            available_until: 1_900_000_000,
+            locators: vec![
+                RatchetTreeLocator::canonical_blossom_v1("https://b1.example", &sha).unwrap(),
+            ],
+        };
+
+        for rt_ref in [None, Some(reference.clone())] {
+            let mut metadata = WelcomeMetadata::reinit_offer(
+                kp_ref.clone(),
+                vec![TransportEndpoint("wss://relay.example".into())],
+            );
+            metadata.ratchet_tree_reference = rt_ref.clone();
+            metadata.pq_wrap = Some(target_reinit.clone());
+            let welcome = outbound(&receiver_member, b"reinit-pq-welcome".to_vec(), metadata);
+
+            let (sealed, rewrap_material) = pq_sender_sealer
+                .seal_welcome_for_pow(&welcome, 0)
+                .await
+                .expect("ReInit 442 seal must succeed with zero signer calls");
+            assert_eq!(sealed.payload.len(), sealed_welcome_event_len(&welcome));
+
+            let (peeled, prov) = reinit_receiver
+                .unseal_with_provenance(&sealed)
+                .await
+                .expect("delivery_kind=2 ReInit 442 must unseal");
+            assert_eq!(peeled.sender, None);
+            assert_eq!(
+                peeled.content,
+                PeeledContent::Welcome {
+                    created_at: None,
+                    bytes: b"reinit-pq-welcome".to_vec(),
+                    key_package_event_id: None,
+                    key_package_ref: None,
+                    ratchet_tree_reference: rt_ref.clone(),
+                    pq_welcome: Some(PqWelcomeProvenance {
+                        delivery_kind: cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT,
+                        key_package_ref: kp_ref.clone(),
+                    }),
+                }
+            );
+            let prov = prov.expect("provenance");
+            assert_eq!(prov.key_package_event_id, None);
+            assert_eq!(prov.key_package_ref, Some(kp_ref.clone()));
+
+            // StrictPqOnly accepts delivery_kind=2 kind 442 ReInit Welcomes.
+            assert!(strict_reinit_receiver.unseal(&sealed).await.is_ok());
+
+            // PoW rewrap also makes zero signer calls and preserves delivery_kind=2.
+            let rewrapped = pq_sender_sealer
+                .rewrap_welcome_with_pow(&sealed, rewrap_material.as_deref(), 8)
+                .await
+                .unwrap()
+                .expect("rewrap produces fresh wrap");
+            assert!(pq_sender_sealer.message_pow_difficulty(&rewrapped) >= 8);
+            assert_eq!(
+                reinit_receiver.unseal(&rewrapped).await.unwrap().content,
+                peeled.content
+            );
+
+            // Cross-delivery_kind binding: local key with delivery_kind=1 must reject delivery_kind=2.
+            assert!(matches!(
+                wrong_kind_1_receiver.unseal(&sealed).await,
+                Err(PeelerError::NotAddressedToThisDevice)
+            ));
+        }
+
+        // Cross-delivery_kind reverse check: delivery_kind=1 envelope fails against delivery_kind=2 local key.
+        let mut published_meta = WelcomeMetadata::published(
+            MessageId::new([0x55; 32]),
+            vec![TransportEndpoint("wss://relay.example".into())],
+        );
+        published_meta.pq_wrap = Some(target_published_same_key);
+        let published_pq = pq_sender_sealer
+            .seal_welcome(&outbound(
+                &receiver_member,
+                b"published-pq-welcome".to_vec(),
+                published_meta,
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reinit_receiver.unseal(&published_pq).await,
+            Err(PeelerError::NotAddressedToThisDevice)
+        ));
+
+        // Legacy fallback: ReInit Welcome with pq_wrap=None emits i-tagged kind 444, unseals under
+        // Transitional, and is rejected under StrictPqOnly.
+        let mut legacy_reinit_meta = WelcomeMetadata::reinit_offer(
+            kp_ref.clone(),
+            vec![TransportEndpoint("wss://relay.example".into())],
+        );
+        legacy_reinit_meta.ratchet_tree_reference = Some(reference.clone());
+        let legacy_reinit_msg = legacy_sender_sealer
+            .seal_welcome(&outbound(
+                &receiver_member,
+                b"legacy-reinit-444".to_vec(),
+                legacy_reinit_meta,
+            ))
+            .await
+            .unwrap();
+        let (legacy_peeled, legacy_prov) = reinit_receiver
+            .unseal_with_provenance(&legacy_reinit_msg)
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy_peeled.content,
+            PeeledContent::Welcome {
+                created_at: Some(FIXED_CREATED_AT),
+                bytes: b"legacy-reinit-444".to_vec(),
+                key_package_event_id: None,
+                key_package_ref: Some(kp_ref.clone()),
+                ratchet_tree_reference: Some(reference),
+                pq_welcome: None,
+            }
+        );
+        assert_eq!(legacy_prov.unwrap().key_package_ref, Some(kp_ref));
+        assert!(matches!(
+            strict_reinit_receiver.unseal(&legacy_reinit_msg).await,
+            Err(PeelerError::LegacyWelcomeRejected)
+        ));
+    }
 }

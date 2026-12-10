@@ -5982,6 +5982,7 @@ impl AppClient {
                 cgka_traits::engine::GroupStateChange::GroupReinitialized { .. } => {
                     routes_dirty = true;
                     self.retire_reinitialized_group_push_and_state(group_id)?;
+                    self.wake_held_external_ratchet_tree_welcomes()?;
                 }
                 _ => {}
             }

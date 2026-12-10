@@ -169,6 +169,61 @@ impl SqliteOpenMlsStorage {
         self.delete_value(labels::WELCOME_WRAP_KEY_LABEL, key_package_ref.to_vec())
             .map_err(map_openmls_storage_error)
     }
+
+    pub(crate) fn delete_key_packages_and_wrap_keys_by_raw_refs_tx(
+        conn: &rusqlite::Connection,
+        raw_refs: &std::collections::BTreeSet<Vec<u8>>,
+    ) -> StorageResult<()> {
+        use openmls_traits::storage::CURRENT_VERSION;
+        use rusqlite::params;
+
+        if raw_refs.is_empty() {
+            return Ok(());
+        }
+        let kp_keys = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT storage_key
+                     FROM openmls_values
+                     WHERE provider_version = ?1 AND label = ?2",
+                )
+                .map_err(crate::base::codec::map_sqlite_error)?;
+            stmt.query_map(
+                params![CURRENT_VERSION, labels::KEY_PACKAGE_LABEL.as_bytes()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(crate::base::codec::map_sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(crate::base::codec::map_sqlite_error)?
+        };
+        for storage_key in kp_keys {
+            if extract_raw_kp_ref_from_storage_key(&storage_key)
+                .is_some_and(|raw| raw_refs.contains(&raw))
+            {
+                conn.execute_cached(
+                    "DELETE FROM openmls_values WHERE provider_version = ?1 AND storage_key = ?2",
+                    params![CURRENT_VERSION, storage_key],
+                )
+                .map_err(crate::base::codec::map_sqlite_error)?;
+            }
+        }
+        for raw_ref in raw_refs {
+            for storage_key in [
+                labels::build_key(labels::WELCOME_WRAP_KEY_LABEL.as_bytes(), raw_ref.to_vec()),
+                labels::build_key_legacy(
+                    labels::WELCOME_WRAP_KEY_LABEL.as_bytes(),
+                    raw_ref.to_vec(),
+                ),
+            ] {
+                conn.execute_cached(
+                    "DELETE FROM openmls_values WHERE provider_version = ?1 AND storage_key = ?2",
+                    params![CURRENT_VERSION, storage_key],
+                )
+                .map_err(crate::base::codec::map_sqlite_error)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]

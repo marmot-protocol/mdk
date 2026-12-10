@@ -1,0 +1,4 @@
+### Added
+
+- Extended `0x8014` (`marmot.transport.nostr.welcome-wrap-key.v1`, `MLKEM768-X25519`) wrap-key support to `kind 463` `ReInit` offers and Epoch-1 `ReInit` Welcomes over standard NIP-59 `kind 442` (`delivery_kind = 2`), with automatic fresh offer regeneration upon `0x8014` upgrade while retaining prior unexpired offers, fail-closed `0x8014` anti-downgrade validation on `kind 463` offers and Phase-1 `ReInit` Commits, clean `i`-tagged `kind 444` fallback when a peer offer omits `0x8014`, and atomic `wrap_sk` cleanup across `G_new` install, lapse, abandonment, dismissal, removal, and local forget (#4158).
+- Held early-arriving external-ratchet-tree `ReInit` Welcomes cleanly through `ReInitDeferred` in `marmot-app` until Phase-1 settlement completes and wakes pending external-tree fetches (#4158).

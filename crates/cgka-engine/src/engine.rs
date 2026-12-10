@@ -5846,6 +5846,11 @@ impl<S: StorageProvider> Engine<S> {
                 group_id: group, ..
             } => group != group_id,
         });
+        // SQLite already dropped this group's ReInit offers inside the forget
+        // transaction; this sweep covers other providers. It runs after the
+        // in-memory cleanup so a failing scan cannot leave runtime state for
+        // a group whose rows are gone.
+        crate::reinit::delete_local_reinit_offers_for_group(self.storage.as_ref(), group_id)?;
         Ok(changed)
     }
 
