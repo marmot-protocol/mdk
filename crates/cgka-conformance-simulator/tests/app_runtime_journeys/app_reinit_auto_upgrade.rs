@@ -42,7 +42,7 @@ fn labels(clients: &[&str]) -> Vec<String> {
 }
 
 fn save(out: &Path, name: &str, value: &impl serde::Serialize) -> TestResult {
-    std::fs::write(out.join(name), serde_json::to_vec_pretty(value)?)?;
+    fs_private::write_private(&out.join(name), &serde_json::to_vec_pretty(value)?)?;
     Ok(())
 }
 
