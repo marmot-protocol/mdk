@@ -2580,9 +2580,6 @@ async fn run_app_runtime_account_worker(
                         // media slots ahead of background work.
                         dispatch_pending_confirm_rejoins(&media_http);
                         dispatch_backup_restore(&mut client, &media_http);
-                        dispatch_backup_pass(&mut client, &media_http);
-                        dispatch_ratchet_tree_fetches(&mut client, &media_http);
-                        dispatch_ratchet_tree_custody(&mut client, &media_http);
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
                         // maintenance pass.
@@ -2621,30 +2618,10 @@ async fn run_app_runtime_account_worker(
                             schedule.wake(schedule::Job::PostJoin);
                             schedule.wake(schedule::Job::Recovery);
                         }
-                        if settled.ratchet_tree_completed
-                            || client
-                                .ratchet_tree_fetch_changed
-                                .swap(false, std::sync::atomic::Ordering::AcqRel)
-                        {
-                            schedule.arm_wall(
-                                schedule::Job::RatchetTreeFetch,
-                                client.ratchet_tree_fetch_next_at(),
-                                crate::unix_now_seconds(),
-                                TokioInstant::now(),
-                            );
-                        }
-                        if settled.ratchet_tree_custody_completed
-                            || client
-                                .ratchet_tree_custody_changed
-                                .swap(false, std::sync::atomic::Ordering::AcqRel)
-                        {
-                            schedule.arm_wall(
-                                schedule::Job::RatchetTreeCustody,
-                                client.ratchet_tree_custody_next_at(),
-                                crate::unix_now_seconds(),
-                                TokioInstant::now(),
-                            );
-                        }
+                        // A freed slot wakes background admission. The schedule
+                        // keeps these jobs pending until the initial relay drain ends.
+                        schedule.wake(schedule::Job::RatchetTreeFetch);
+                        schedule.wake(schedule::Job::RatchetTreeCustody);
                         // A slot freed, and a history transfer may have
                         // finished or backed off. One that failed and could
                         // not record its deferral is still due now: retry it
@@ -2671,6 +2648,7 @@ async fn run_app_runtime_account_worker(
                 }
             }
             // Settle ready media before a platform wake admits more work.
+            // Platform readiness wakes the same admission job as a freed slot.
             _ = async {
                 backup_condition_updates
                     .as_mut()
@@ -2678,8 +2656,7 @@ async fn run_app_runtime_account_worker(
                     .changed()
                     .await
             }, if backup_condition_updates.is_some() => {
-                client.open_read_state_unit();
-                dispatch_backup_pass(&mut client, &media_http);
+                schedule.wake(schedule::Job::HistoryDispatch);
             }
             // Alternate a command and a ready recovery quantum. A permanently
             // nonempty command channel must not starve group convergence.
@@ -6927,7 +6904,8 @@ fn waits_for_startup_drain(command: &AccountWorkerCommand) -> bool {
         AccountWorkerCommand::NetworkStartupSettled { .. }
         | AccountWorkerCommand::PendingWelcomeDeliveries { .. }
         | AccountWorkerCommand::RepairFullHistory { .. }
-        | AccountWorkerCommand::RunDueMaintenance { .. } => true,
+        | AccountWorkerCommand::RunDueMaintenance { .. }
+        | AccountWorkerCommand::RunDueBackupPass { .. } => true,
         #[cfg(test)]
         AccountWorkerCommand::RecoveryRunnerPassForTest { .. } => true,
         _ => false,
@@ -6998,9 +6976,7 @@ type ConfirmRejoinReply = (
 #[derive(Default)]
 struct MediaHttpSettled {
     history_unsettled: bool,
-    ratchet_tree_completed: bool,
     ratchet_tree_joined: bool,
-    ratchet_tree_custody_completed: bool,
     confirm_rejoin_reply: Option<ConfirmRejoinReply>,
 }
 
@@ -7028,11 +7004,6 @@ async fn complete_media_http(
                 .history_blobs
                 .upload
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            // A failure waits for the retry the caller arms, so a deferral
-            // that could not be written never turns into a tight retry loop.
-            if settled {
-                dispatch_history_blobs(client, media_http);
-            }
             return MediaHttpSettled {
                 history_unsettled: !settled,
                 ..Default::default()
@@ -7045,11 +7016,6 @@ async fn complete_media_http(
                 .history_blobs
                 .fetch
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            // A failure waits for the retry the caller arms, so a deferral
-            // that could not be written never turns into a tight retry loop.
-            if settled {
-                dispatch_history_blobs(client, media_http);
-            }
             return MediaHttpSettled {
                 history_unsettled: !settled,
                 ..Default::default()
@@ -7077,9 +7043,7 @@ async fn complete_media_http(
         MediaHttpCompletion::RatchetTreeFetch(outcome) => {
             let joined = client.finish_ratchet_tree_fetch(outcome).await;
             drop(permit);
-            dispatch_ratchet_tree_fetches(client, media_http);
             return MediaHttpSettled {
-                ratchet_tree_completed: true,
                 ratchet_tree_joined: joined,
                 ..Default::default()
             };
@@ -7094,11 +7058,7 @@ async fn complete_media_http(
                 );
             }
             drop(permit);
-            dispatch_ratchet_tree_custody(client, media_http);
-            return MediaHttpSettled {
-                ratchet_tree_custody_completed: true,
-                ..Default::default()
-            };
+            return MediaHttpSettled::default();
         }
         MediaHttpCompletion::ConfirmRejoinFetch {
             state,
@@ -7111,7 +7071,6 @@ async fn complete_media_http(
             drop(permit);
             let joined = result.is_ok();
             return MediaHttpSettled {
-                ratchet_tree_completed: true,
                 ratchet_tree_joined: joined,
                 confirm_rejoin_reply: Some((respond, result)),
                 ..Default::default()

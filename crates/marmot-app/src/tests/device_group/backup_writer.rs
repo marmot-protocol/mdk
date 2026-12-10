@@ -1718,7 +1718,7 @@ async fn the_archive_key_never_reaches_storage() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_due_backup_request_waits_through_startup() {
     let blossom = local_blossom();
-    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (devices, chat, words) = lone_writer(&blossom).await;
     let Devices {
         _dirs,
         phone_app,
@@ -1727,10 +1727,15 @@ async fn a_due_backup_request_waits_through_startup() {
         ..
     } = devices;
     drop(phone);
-    let runtime = MarmotAppRuntime::new(phone_app);
-    runtime
-        .set_runtime_backup_background_conditions(true, true)
+    let ledger = storage(&phone_app);
+    let unfinished_run = [0xe1; 16];
+    ledger
+        .begin_backup_run(&unfinished_run, &words.public, 1)
         .unwrap();
+    relay.hold_replies(Some(|_, _| true));
+    let delivery = last_chat_delivery(&relay);
+    let previous_subscriptions = relay.subscription_count();
+    let runtime = MarmotAppRuntime::new(phone_app);
     let startup = Arc::new(tokio::sync::Barrier::new(2));
     runtime
         .shared_services()
@@ -1750,12 +1755,52 @@ async fn a_due_backup_request_waits_through_startup() {
     tokio::time::advance(crate::APP_RUNTIME_LOCAL_WORKER_RESPONSE_WAIT + Duration::from_millis(1))
         .await;
     let after_admission_bound = futures::poll!(&mut completion);
-    tokio::time::resume();
+    let clock = hold_paused_clock();
+    let mut catch_up = Box::pin(runtime.catch_up_accounts());
+    assert!(futures::poll!(&mut catch_up).is_pending());
+    // Start this command's normal response budget after advancing the clock.
+    let accounts = runtime.accounts();
+    let mut first = Box::pin(accounts.set_group_archived("alice", &chat, true));
+    assert!(futures::poll!(&mut first).is_pending());
     startup.wait().await;
     if after_admission_bound.is_ready() {
+        tokio::time::resume();
+        drop(clock);
         upload.release();
         runtime.shutdown().await;
         panic!("backup request must keep waiting through held startup: {after_admission_bound:?}");
+    }
+    first.await.unwrap();
+    let admission_pending = futures::poll!(&mut completion).is_pending();
+    runtime
+        .set_runtime_backup_background_conditions(true, true)
+        .unwrap();
+    let mut later = Box::pin(accounts.set_group_archived("alice", &chat, false));
+    assert!(futures::poll!(&mut later).is_pending());
+    deliver_startup_replay(&relay, &chat, previous_subscriptions, &delivery);
+    later.await.unwrap();
+    let run_present_before_settlement = ledger
+        .backup_runs()
+        .unwrap()
+        .iter()
+        .any(|run| run.backup_id == unfinished_run);
+    let still_draining = futures::poll!(&mut catch_up).is_pending();
+    tokio::time::resume();
+    resume_clock(clock).await;
+    relay.hold_replies(None);
+    relay.answer_held_replies().await;
+    if !still_draining || !admission_pending || !run_present_before_settlement {
+        upload.release();
+        runtime.shutdown().await;
+        assert!(
+            still_draining,
+            "the held relay must keep the initial drain active"
+        );
+        assert!(
+            admission_pending,
+            "the due backup request answered during the initial drain"
+        );
+        panic!("platform readiness admitted a backup during the initial drain");
     }
     tokio::time::timeout(Duration::from_secs(10), upload.entered())
         .await
@@ -1771,6 +1816,155 @@ async fn a_due_backup_request_waits_through_startup() {
         crate::BackgroundBackupOutcome::FinishedAttempt
     );
     assert_eq!(pointer(&relay, &words.public).len(), 1);
+    assert!(
+        !ledger
+            .backup_runs()
+            .unwrap()
+            .iter()
+            .any(|run| run.backup_id == unfinished_run)
+    );
+}
+
+fn hold_paused_clock() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    // Running a blocking task prevents Tokio's current-thread clock from
+    // auto-advancing past the relay receive while the test waits on I/O.
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let task = tokio::task::spawn_blocking(move || {
+        let _ = hold.recv_timeout(Duration::from_secs(10));
+    });
+    (release, task)
+}
+
+async fn resume_clock((release, hold): (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>)) {
+    release.send(()).unwrap();
+    hold.await.unwrap();
+}
+
+fn last_chat_delivery(relay: &ScriptedPushRelayClient) -> NostrTransportEvent {
+    relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
+        .unwrap()
+        .clone()
+}
+
+fn deliver_startup_replay(
+    relay: &ScriptedPushRelayClient,
+    chat: &GroupId,
+    previous_subscriptions: usize,
+    delivery: &NostrTransportEvent,
+) {
+    let route = relay
+        .accepted_subscriptions()
+        .into_iter()
+        .skip(previous_subscriptions)
+        .find(|sub| sub.carries_group(chat))
+        .expect("startup installed the chat route");
+    relay.deliver_relay_event(&route.endpoints()[0], &route.subscription_id(), delivery);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn startup_media_completion_does_not_admit_background_backup() {
+    let blossom = local_blossom();
+    let (mut devices, chat, words) = lone_writer(&blossom).await;
+    let media = devices
+        .phone
+        .upload_media(
+            &chat,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "foreground.txt".into(),
+                    media_type: "text/plain".into(),
+                    plaintext: b"foreground transfer".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: false,
+                blossom_server: Some(blossom.url.clone()),
+                message_tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let Devices {
+        _dirs,
+        phone_app,
+        phone,
+        relay,
+        ..
+    } = devices;
+    drop(phone);
+    let ledger = storage(&phone_app);
+    let unfinished_run = [0xe1; 16];
+    ledger
+        .begin_backup_run(&unfinished_run, &words.public, 1)
+        .unwrap();
+    relay.hold_replies(Some(|_, _| true));
+    let delivery = last_chat_delivery(&relay);
+    let previous_subscriptions = relay.subscription_count();
+    let runtime = MarmotAppRuntime::new(phone_app);
+    // Set conditions before the worker subscribes: no later platform wake
+    // can account for an early admission.
+    runtime
+        .set_runtime_backup_background_conditions(true, true)
+        .unwrap();
+    let startup = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(startup.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), startup.wait())
+        .await
+        .unwrap();
+    let mut catch_up = Box::pin(runtime.catch_up_accounts());
+    assert!(futures::poll!(&mut catch_up).is_pending());
+    let mut download =
+        Box::pin(runtime.download_media("alice", &chat, media.attachments[0].reference.clone()));
+    assert!(futures::poll!(&mut download).is_pending());
+    crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let clock = hold_paused_clock();
+    startup.wait().await;
+    let downloaded = tokio::time::timeout(Duration::from_secs(5), download)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(downloaded.plaintext, b"foreground transfer");
+    // This round trip runs after the worker has finished settling the media.
+    let accounts = runtime.accounts();
+    let mut archived = Box::pin(accounts.set_group_archived("alice", &chat, false));
+    assert!(futures::poll!(&mut archived).is_pending());
+    deliver_startup_replay(&relay, &chat, previous_subscriptions, &delivery);
+    archived.await.unwrap();
+    let before_catch_up = futures::poll!(&mut catch_up).is_pending();
+    let run_preserved = ledger
+        .backup_runs()
+        .unwrap()
+        .iter()
+        .any(|run| run.backup_id == unfinished_run);
+    tokio::time::resume();
+    resume_clock(clock).await;
+    relay.hold_replies(None);
+    relay.answer_held_replies().await;
+    if before_catch_up {
+        catch_up.await.unwrap();
+    }
+    runtime.shutdown().await;
+    assert!(
+        before_catch_up,
+        "foreground transfer must settle while the initial drain is active"
+    );
+    assert!(
+        run_preserved,
+        "foreground media completion admitted a backup during the drain"
+    );
 }
 
 /// Through the runtime, the account worker's maintenance pass runs a due
