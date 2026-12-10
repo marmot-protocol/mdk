@@ -987,6 +987,157 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     runtime.shutdown_and_close().await.unwrap();
 }
 
+/// A durable send that came in while catch-up held the client runs once the
+/// commands queued ahead of it have, in order, even while newer commands keep
+/// the queue from ever emptying (a conversation window re-reading after every
+/// delivery does this on a loaded device).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owed_durable_send_runs_while_newer_commands_keep_the_queue_full() {
+    const READERS: usize = 8;
+    let (_dir, alice, _relay, app, group, _events, _texts) =
+        setup_continuous_delivery_catch_up_fixture(1).await;
+    let probe_guard = ProbeGuard(alice.clone());
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    let mut window = runtime
+        .open_conversation_window("alice", &group, Default::default())
+        .await
+        .unwrap();
+    while window.snapshot.presentation.header.epoch.is_none() {
+        window.snapshot = timeout(Duration::from_secs(15), window.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    let probe = Arc::new(Probe {
+        observations: Mutex::new(Vec::new()),
+        tail_barrier: Mutex::new(None),
+        tail_delay: Duration::ZERO,
+    });
+    PROBES.lock().unwrap().insert(alice.clone(), probe.clone());
+
+    let pin = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_catch_up_barrier(&alice, pin.clone());
+    let catch_up = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.catch_up_accounts().await }
+    });
+    timeout(Duration::from_secs(15), pin.wait())
+        .await
+        .expect("catch-up enters its hold");
+    let accepted = runtime
+        .submit_text(
+            "alice",
+            &group,
+            "durable behind a full queue".into(),
+            "owed-durable-full-queue".into(),
+        )
+        .await
+        .unwrap();
+    let (respond, predecessor) = oneshot::channel();
+    commands
+        .try_send(AccountWorkerCommand::SetGroupArchived {
+            group_id: group.clone(),
+            archived: true,
+            respond,
+        })
+        .unwrap();
+
+    // Each reader keeps one read queued, so the worker always finds others
+    // waiting when it finishes one.
+    let reading = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (served, mut served_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut readers = Vec::with_capacity(READERS);
+    for _ in 0..READERS {
+        let (respond, mut reply) = ReadReply::unobserved();
+        // The held catch-up takes queued commands as the lane fills.
+        commands
+            .send(AccountWorkerCommand::GroupMlsState {
+                group_id: group.clone(),
+                respond,
+            })
+            .await
+            .unwrap();
+        readers.push(tokio::spawn({
+            let commands = commands.clone();
+            let group = group.clone();
+            let reading = reading.clone();
+            let served = served.clone();
+            async move {
+                loop {
+                    reply.await.unwrap().unwrap();
+                    let _ = served.send(());
+                    if !reading.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let (respond, next) = ReadReply::unobserved();
+                    commands
+                        .send(AccountWorkerCommand::GroupMlsState {
+                            group_id: group.clone(),
+                            respond,
+                        })
+                        .await
+                        .unwrap();
+                    reply = next;
+                }
+            }
+        }));
+    }
+    held_unit_took_queued_commands(&commands).await;
+    pin.wait().await;
+
+    let published = timeout(Duration::from_secs(10), async {
+        while !window.snapshot.page.page().messages.iter().any(|row| {
+            row.message_id_hex == accepted.message_id_hex && row.source_message_id_hex.is_some()
+        }) {
+            window.snapshot = window.recv().await.unwrap().unwrap();
+        }
+    })
+    .await;
+    // Reads still being served afterwards show the queue never emptied.
+    while served_rx.try_recv().is_ok() {}
+    let still_served = timeout(Duration::from_secs(5), async {
+        for _ in 0..READERS {
+            served_rx.recv().await.unwrap();
+        }
+    })
+    .await;
+    reading.store(false, std::sync::atomic::Ordering::Release);
+    for reader in readers {
+        timeout(Duration::from_secs(10), reader)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    timeout(Duration::from_secs(15), catch_up)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let observations = probe.observations.lock().unwrap().clone();
+    drop(probe_guard);
+    runtime.shutdown_and_close().await.unwrap();
+
+    published.expect("the owed durable send publishes while newer reads keep arriving");
+    predecessor.await.unwrap().unwrap();
+    let first_drain = observations
+        .iter()
+        .position(|event| matches!(event, Observation::Drain(_)))
+        .expect("the durable drain ran");
+    assert!(
+        observations[..first_drain]
+            .iter()
+            .any(|event| matches!(event, Observation::Command(true))),
+        "the command queued ahead of the durable send runs first"
+    );
+    still_served.expect("the reads kept the queue full after the durable send");
+}
+
 /// Regression test: an active catch-up with exhausted media HTTP permits
 /// (media commands parked in `pending`) and a due durable local submission
 /// must not spin zero-work catch-up slices, must still publish the durable
