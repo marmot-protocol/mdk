@@ -469,7 +469,7 @@ where
 
     /// Note what the published `events` owe this module: a received
     /// `kind 462` this device can answer, and a group that settled
-    /// `Reinitialized`, whose Phase 2 this device may owe.
+    /// `Reinitialized` or left quarantine, whose Phase 2 this device may owe.
     pub(super) fn note_reinit_events(&mut self, events: &[GroupEvent]) {
         for event in events {
             match event {
@@ -510,7 +510,8 @@ where
                 GroupEvent::GroupStateChanged {
                     change: cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
                     ..
-                } => self.reinit_phase2_owed = true,
+                }
+                | GroupEvent::GroupHydrationRecovered { .. } => self.reinit_phase2_owed = true,
                 _ => {}
             }
         }
