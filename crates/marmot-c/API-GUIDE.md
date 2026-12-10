@@ -433,6 +433,16 @@ Import an identity and persist its onboarding gate without publishing, configure
 
 Import an identity and persist its onboarding gate without publishing (`flags = 0`, delegating to `marmot_begin_onboarding_with_options`). Free the returned snapshot with `marmot_onboarding_snapshot_free`.
 
+### `marmot_begin_encrypted_onboarding_with_options`
+
+Import the identity behind a NIP-49 `ncryptsec` backup plus `passphrase` and persist its onboarding gate without publishing, configured by the same bitmask `flags` as `marmot_begin_onboarding_with_options`. Unknown flag bits return `MARMOT_STATUS_INVALID_ARGUMENT` after clearing `*out`; a bad backup or passphrase reports the typed status for that failure. Free the returned snapshot with `marmot_onboarding_snapshot_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotbegin_encrypted_onboarding)
+
+### `marmot_begin_encrypted_onboarding`
+
+Import the identity behind a NIP-49 `ncryptsec` backup plus `passphrase` and persist its onboarding gate without publishing (`flags = 0`, delegating to `marmot_begin_encrypted_onboarding_with_options`). Free the returned snapshot with `marmot_onboarding_snapshot_free`.
+
 Snapshot findings include typed context, purpose, outcome, declared capability,
 owned actions and optional observation revision. The snapshot free releases
 those nested arrays and any `created_inbox_list`. See [C diagnostic ownership](README.md#onboarding-relay-repair)
@@ -1543,6 +1553,12 @@ Stored media records for the group, capped by `limit` when `has_limit`. Free wit
 Sign in and finish a setup that was interrupted partway. Free with `marmot_account_summary_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotlogin_recovering_incomplete_setup)
+
+### `marmot_login_recovering_incomplete_setup_encrypted`
+
+`marmot_login_recovering_incomplete_setup` for an identity supplied as a NIP-49 `ncryptsec` backup plus `passphrase`. Free with `marmot_account_summary_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotlogin_recovering_incomplete_setup_encrypted)
 
 ### `marmot_linked_devices`
 

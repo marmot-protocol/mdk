@@ -1025,6 +1025,11 @@ fn account_home_error_kind(error: &AccountHomeError) -> &'static str {
         AccountHomeError::UnknownAccount(_) => "account_home_unknown_account",
         AccountHomeError::AccountUnlinked(_) => "account_home_account_unlinked",
         AccountHomeError::InvalidSecretKey => "account_home_invalid_secret_key",
+        AccountHomeError::InvalidEncryptedSecret => "account_home_invalid_encrypted_secret",
+        AccountHomeError::WrongPassphrase => "account_home_wrong_passphrase",
+        AccountHomeError::UnsupportedEncryptionCost(_) => {
+            "account_home_unsupported_encryption_cost"
+        }
         AccountHomeError::InvalidPublicKey => "account_home_invalid_public_key",
         AccountHomeError::InvalidAccountLabel(_) => "account_home_invalid_account_label",
         AccountHomeError::AccountIdMismatch => "account_home_account_id_mismatch",

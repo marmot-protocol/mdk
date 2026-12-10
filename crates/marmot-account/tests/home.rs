@@ -3538,3 +3538,548 @@ fn reconcile_pending_credential_cleanup_removes_orphaned_secrets_after_public_re
         );
     }
 }
+
+/// Cheap scrypt cost so building and opening test backups stays fast.
+const TEST_NCRYPTSEC_LOG_N: u8 = 4;
+
+fn test_ncryptsec(keys: &nostr::prelude::Keys, passphrase: &str, security: KeySecurity) -> String {
+    use nostr::nips::nip19::ToBech32;
+
+    EncryptedSecretKey::new(
+        keys.secret_key(),
+        passphrase,
+        TEST_NCRYPTSEC_LOG_N,
+        security,
+    )
+    .unwrap()
+    .to_bech32()
+    .unwrap()
+}
+
+/// Rewrite the advertised scrypt cost without ever running scrypt at that cost.
+fn ncryptsec_with_log_n(ncryptsec: &str, log_n: u8) -> String {
+    use nostr::nips::nip19::ToBech32;
+
+    let mut bytes = EncryptedSecretKey::from_bech32(ncryptsec).unwrap().as_vec();
+    bytes[1] = log_n;
+    EncryptedSecretKey::from_slice(&bytes)
+        .unwrap()
+        .to_bech32()
+        .unwrap()
+}
+
+fn assert_no_account_left_behind(home: &AccountHome, keys: &nostr::prelude::Keys) {
+    let account_id = keys.public_key().to_hex();
+    assert!(home.accounts().unwrap().is_empty());
+    assert!(!home.account_dir(&account_id).exists());
+}
+
+#[test]
+fn account_home_nip49_import_creates_same_account_as_plain_onboarding_import() {
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain_home = AccountHome::open(plain_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Unknown);
+
+    let plain = plain_home
+        .import_nostr_account_for_onboarding(&keys.secret_key().to_secret_hex())
+        .unwrap();
+    let imported = home
+        .import_encrypted_account_for_onboarding(&ncryptsec, "test123")
+        .unwrap();
+
+    assert_eq!(imported, plain);
+    assert_eq!(
+        imported.account().account_id_hex,
+        keys.public_key().to_hex()
+    );
+    assert!(imported.account().local_signing);
+    let label = &imported.account().label;
+    let setup = home.account_setup_state(label).unwrap().unwrap();
+    assert_eq!(setup.kind, AccountSetupKind::InteractiveIdentity);
+    assert_eq!(Some(setup), plain_home.account_setup_state(label).unwrap());
+
+    let reopened = AccountHome::open(dir.path());
+    assert_eq!(
+        reopened.accounts().unwrap(),
+        vec![imported.account().clone()]
+    );
+    assert_eq!(
+        reopened
+            .load_signing_keys(label)
+            .unwrap()
+            .secret_key()
+            .to_secret_hex(),
+        keys.secret_key().to_secret_hex()
+    );
+}
+
+#[test]
+fn account_home_nip49_import_accepts_nfkc_equivalent_passphrase() {
+    let keys = nostr::prelude::Keys::generate();
+    // Precomposed versus combining-accent spellings, and fullwidth versus ASCII.
+    for (encrypted_with, typed) in [
+        ("caf\u{e9}", "cafe\u{301}"),
+        ("cafe\u{301}", "caf\u{e9}"),
+        (
+            "test123",
+            "\u{ff54}\u{ff45}\u{ff53}\u{ff54}\u{ff11}\u{ff12}\u{ff13}",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let ncryptsec = test_ncryptsec(&keys, encrypted_with, KeySecurity::Unknown);
+
+        let imported = home
+            .import_encrypted_account_for_onboarding(&ncryptsec, typed)
+            .unwrap();
+
+        assert_eq!(
+            imported.account().account_id_hex,
+            keys.public_key().to_hex()
+        );
+    }
+}
+
+#[test]
+fn account_home_nip49_import_rejects_wrong_passphrase_without_leaving_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Weak);
+
+    assert!(matches!(
+        home.import_encrypted_account_for_onboarding(&ncryptsec, "not-test123"),
+        Err(AccountHomeError::WrongPassphrase)
+    ));
+    assert_no_account_left_behind(&home, &keys);
+
+    // The failed attempt must not block a corrected retry.
+    home.import_encrypted_account_for_onboarding(&ncryptsec, "test123")
+        .unwrap();
+}
+
+#[test]
+fn account_home_nip49_import_rejects_empty_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Unknown);
+
+    assert!(matches!(
+        home.import_encrypted_account_for_onboarding(&ncryptsec, ""),
+        Err(AccountHomeError::EmptyPassphrase)
+    ));
+    assert_no_account_left_behind(&home, &keys);
+}
+
+#[test]
+fn account_home_nip49_import_rejects_input_that_is_not_ncryptsec() {
+    use nostr::nips::nip19::ToBech32;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let nsec = keys.secret_key().to_bech32().unwrap();
+    let valid = test_ncryptsec(&keys, "test123", KeySecurity::Unknown);
+    let truncated = &valid[..valid.len() - 8];
+
+    for input in ["", "garbage", "ncryptsec1garbage", truncated, nsec.as_str()] {
+        assert!(matches!(
+            home.import_encrypted_account_for_onboarding(input, "test123"),
+            Err(AccountHomeError::InvalidEncryptedSecret)
+        ));
+    }
+    assert_no_account_left_behind(&home, &keys);
+}
+
+#[test]
+fn account_home_nip49_import_rejects_excessive_scrypt_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Unknown);
+
+    // 64 and 255 are not computable, so they only pass if the cost is checked
+    // before key derivation.
+    for log_n in [19, 64, u8::MAX] {
+        let expensive = ncryptsec_with_log_n(&ncryptsec, log_n);
+        assert!(matches!(
+            home.import_encrypted_account_for_onboarding(&expensive, "test123"),
+            Err(AccountHomeError::UnsupportedEncryptionCost(value)) if value == log_n
+        ));
+    }
+    assert_no_account_left_behind(&home, &keys);
+}
+
+#[test]
+fn account_home_nip49_import_preserves_weak_key_security_only_for_weak_backups() {
+    for (security, expect_weak) in [
+        (KeySecurity::Weak, true),
+        (KeySecurity::Medium, false),
+        (KeySecurity::Unknown, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let keys = nostr::prelude::Keys::generate();
+        let ncryptsec = test_ncryptsec(&keys, "test123", security);
+
+        let imported = home
+            .import_encrypted_account_for_onboarding(&ncryptsec, "test123")
+            .unwrap();
+
+        let reopened = AccountHome::open(dir.path());
+        let stored = reopened
+            .key_security_byte(&imported.account().label)
+            .unwrap();
+        assert_eq!(stored == 0x00, expect_weak, "backup marked {security:?}");
+    }
+}
+
+#[test]
+fn account_home_nip49_import_errors_do_not_echo_secrets() {
+    use nostr::nips::nip19::ToBech32;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let passphrase = "correct-horse-battery-staple";
+    let wrong_passphrase = "incorrect-donkey-capacitor";
+    let ncryptsec = test_ncryptsec(&keys, passphrase, KeySecurity::Unknown);
+    let expensive = ncryptsec_with_log_n(&ncryptsec, 19);
+    let nsec = keys.secret_key().to_bech32().unwrap();
+
+    for (input, typed, expected) in [
+        (
+            ncryptsec.as_str(),
+            wrong_passphrase,
+            AccountHomeError::WrongPassphrase,
+        ),
+        (ncryptsec.as_str(), "", AccountHomeError::EmptyPassphrase),
+        (
+            nsec.as_str(),
+            passphrase,
+            AccountHomeError::InvalidEncryptedSecret,
+        ),
+        (
+            expensive.as_str(),
+            passphrase,
+            AccountHomeError::UnsupportedEncryptionCost(19),
+        ),
+    ] {
+        let error = home
+            .import_encrypted_account_for_onboarding(input, typed)
+            .unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&error),
+            std::mem::discriminant(&expected)
+        );
+        let message = error.to_string();
+        assert!(!message.contains(input));
+        assert!(!message.contains(passphrase));
+        assert!(!message.contains(wrong_passphrase));
+    }
+}
+
+#[test]
+fn account_home_nip49_export_imports_into_empty_home() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = AccountHome::open(source_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = source.create_nostr_account().unwrap();
+    let ncryptsec = source
+        .export_encrypted_secret_key(&created.account_id_hex, "test123")
+        .unwrap();
+
+    let imported = home
+        .import_encrypted_account_for_onboarding(&ncryptsec, "test123")
+        .unwrap();
+
+    assert_eq!(imported.account().account_id_hex, created.account_id_hex);
+}
+
+#[test]
+fn account_home_nip49_export_import_round_trip_keeps_weak_key_security() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = AccountHome::open(source_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = source.create_nostr_account().unwrap();
+    source
+        .mark_key_handled_insecurely(&created.account_id_hex)
+        .unwrap();
+    let ncryptsec = source
+        .export_encrypted_secret_key(&created.account_id_hex, "test123")
+        .unwrap();
+
+    let imported = home
+        .import_encrypted_account_for_onboarding(&ncryptsec, "test123")
+        .unwrap();
+
+    assert_eq!(imported.account().account_id_hex, created.account_id_hex);
+    assert_eq!(
+        home.key_security_byte(&imported.account().label).unwrap(),
+        0x00
+    );
+}
+
+#[test]
+fn account_home_nip49_import_leaves_no_account_when_weak_mark_cannot_be_written() {
+    install_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let service = "com.marmot.test.nip49-weak-mark-rollback";
+    let home = AccountHome::open_with_keychain(dir.path(), service).unwrap();
+    let store = KeychainSecretStore::new(service).unwrap();
+    let keys = nostr::prelude::Keys::generate();
+    let account_id = keys.public_key().to_hex();
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Weak);
+    // A directory at the marker's path makes writing the marker fail.
+    let obstacle = home.account_dir(&account_id).join("key-security.json");
+    std::fs::create_dir_all(&obstacle).unwrap();
+
+    assert!(
+        home.import_encrypted_account_for_onboarding(&ncryptsec, "test123")
+            .is_err()
+    );
+    assert!(home.accounts().unwrap().is_empty());
+    assert!(
+        AccountHome::open_with_keychain(dir.path(), service)
+            .unwrap()
+            .accounts()
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(
+        !store.has_secret_for_account_id(&account_id).unwrap(),
+        "failed import must remove the secret it wrote"
+    );
+
+    // Rollback may already have removed the whole account directory.
+    if obstacle.exists() {
+        std::fs::remove_dir(&obstacle).unwrap();
+    }
+    let imported = home
+        .import_encrypted_account_for_onboarding(&ncryptsec, "test123")
+        .unwrap();
+    assert_eq!(imported.account().account_id_hex, account_id);
+    assert_eq!(
+        home.key_security_byte(&imported.account().label).unwrap(),
+        0x00
+    );
+}
+
+#[test]
+fn account_home_nip49_import_rejects_completed_account_without_changing_key_security() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let existing = home
+        .import_nostr_account_for_onboarding(&keys.secret_key().to_secret_hex())
+        .unwrap();
+    let label = &existing.account().label;
+    home.complete_account_setup(label).unwrap();
+    let before = home.key_security_byte(label).unwrap();
+    assert_ne!(before, 0x00);
+    // A weak backup, so any write to the existing account would be visible.
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Weak);
+
+    assert!(matches!(
+        home.import_encrypted_account_for_onboarding(&ncryptsec, "test123"),
+        Err(AccountHomeError::AccountExists(account))
+            if account == existing.account().account_id_hex
+    ));
+    assert_eq!(home.key_security_byte(label).unwrap(), before);
+    assert_eq!(home.accounts().unwrap(), vec![existing.account().clone()]);
+}
+
+#[test]
+fn account_home_decrypted_backup_import_matches_idempotent_nsec_import() {
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain_home = AccountHome::open(plain_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Unknown);
+    let backup = AccountHome::decrypt_ncryptsec(&ncryptsec, "test123").unwrap();
+
+    let plain = plain_home
+        .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
+        .unwrap();
+    let imported = home.import_decrypted_ncryptsec_idempotent(&backup).unwrap();
+
+    assert_eq!(imported, plain);
+    let label = &imported.account().label;
+    let setup = home.account_setup_state(label).unwrap().unwrap();
+    assert_eq!(setup.kind, AccountSetupKind::ImportedIdentity);
+    assert_eq!(Some(setup), plain_home.account_setup_state(label).unwrap());
+    assert_eq!(
+        home.load_signing_keys(label)
+            .unwrap()
+            .secret_key()
+            .to_secret_hex(),
+        keys.secret_key().to_secret_hex()
+    );
+}
+
+#[test]
+fn account_home_decrypted_backup_import_marks_only_weak_backups_through_retries() {
+    for (security, expect_weak) in [
+        (KeySecurity::Weak, true),
+        (KeySecurity::Medium, false),
+        (KeySecurity::Unknown, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let keys = nostr::prelude::Keys::generate();
+        let ncryptsec = test_ncryptsec(&keys, "test123", security);
+        let backup = AccountHome::decrypt_ncryptsec(&ncryptsec, "test123").unwrap();
+
+        // The second call resumes the setup the first left unfinished.
+        for attempt in 1..=2 {
+            let imported = home.import_decrypted_ncryptsec_idempotent(&backup).unwrap();
+            let stored = home.key_security_byte(&imported.account().label).unwrap();
+            assert_eq!(
+                stored == 0x00,
+                expect_weak,
+                "backup marked {security:?}, attempt {attempt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn account_home_decrypted_backup_import_leaves_no_account_when_weak_mark_cannot_be_written() {
+    install_mock_keyring();
+    let dir = tempfile::tempdir().unwrap();
+    let service = "com.marmot.test.nip49-decrypted-weak-mark-rollback";
+    let home = AccountHome::open_with_keychain(dir.path(), service).unwrap();
+    let store = KeychainSecretStore::new(service).unwrap();
+    let keys = nostr::prelude::Keys::generate();
+    let account_id = keys.public_key().to_hex();
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Weak);
+    let backup = AccountHome::decrypt_ncryptsec(&ncryptsec, "test123").unwrap();
+    // A directory at the marker's path makes writing the marker fail.
+    let obstacle = home.account_dir(&account_id).join("key-security.json");
+    std::fs::create_dir_all(&obstacle).unwrap();
+
+    assert!(home.import_decrypted_ncryptsec_idempotent(&backup).is_err());
+    assert!(home.accounts().unwrap().is_empty());
+    assert!(
+        !store.has_secret_for_account_id(&account_id).unwrap(),
+        "failed import must remove the secret it wrote"
+    );
+
+    // Rollback may already have removed the whole account directory.
+    if obstacle.exists() {
+        std::fs::remove_dir(&obstacle).unwrap();
+    }
+    let imported = home.import_decrypted_ncryptsec_idempotent(&backup).unwrap();
+    assert_eq!(
+        home.key_security_byte(&imported.account().label).unwrap(),
+        0x00
+    );
+}
+
+#[test]
+fn account_home_decrypted_label_import_records_weak_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Weak);
+    let backup = AccountHome::decrypt_ncryptsec(&ncryptsec, "test123").unwrap();
+
+    let account = home
+        .import_decrypted_account_idempotent("restored", &backup)
+        .unwrap();
+
+    assert_eq!(account.account_id_hex, keys.public_key().to_hex());
+    assert_eq!(home.key_security_byte("restored").unwrap(), 0x00);
+    assert_eq!(
+        AccountHome::open(dir.path())
+            .key_security_byte("restored")
+            .unwrap(),
+        0x00
+    );
+}
+
+#[test]
+fn account_home_decrypted_label_import_never_raises_weak_key_security() {
+    for security in [KeySecurity::Medium, KeySecurity::Unknown] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let keys = nostr::prelude::Keys::generate();
+        home.import_account_idempotent("restored", &keys.secret_key().to_secret_hex())
+            .unwrap();
+        home.mark_key_handled_insecurely("restored").unwrap();
+        let ncryptsec = test_ncryptsec(&keys, "test123", security);
+        let backup = AccountHome::decrypt_ncryptsec(&ncryptsec, "test123").unwrap();
+
+        home.import_decrypted_account_idempotent("restored", &backup)
+            .unwrap();
+
+        assert_eq!(
+            home.key_security_byte("restored").unwrap(),
+            0x00,
+            "backup marked {security:?}"
+        );
+    }
+}
+
+/// A crash after the weak marker is written must not lose it: the marker
+/// outlives a failed secret write, and a plain-nsec retry keeps it.
+#[test]
+fn account_home_weak_marker_outlives_failed_secret_write() {
+    type Import = fn(&AccountHome, &str) -> AccountHomeResult<()>;
+    let encrypted: [(&str, Import); 2] = [
+        ("decrypted", |home, ncryptsec| {
+            let backup = AccountHome::decrypt_ncryptsec(ncryptsec, "test123")?;
+            home.import_decrypted_ncryptsec_idempotent(&backup)
+                .map(|_| ())
+        }),
+        ("onboarding", |home, ncryptsec| {
+            home.import_encrypted_account_for_onboarding(ncryptsec, "test123")
+                .map(|_| ())
+        }),
+    ];
+    let plain: [(&str, Import); 2] = [
+        ("idempotent", |home, secret| {
+            home.import_nostr_account_idempotent(secret).map(|_| ())
+        }),
+        ("onboarding", |home, secret| {
+            home.import_nostr_account_for_onboarding(secret).map(|_| ())
+        }),
+    ];
+    for (name, import) in encrypted {
+        for (plain_name, plain_import) in plain {
+            let case = format!("{name} then plain {plain_name}");
+            let dir = tempfile::tempdir().unwrap();
+            let home = AccountHome::open(dir.path());
+            let keys = nostr::prelude::Keys::generate();
+            let account_id = keys.public_key().to_hex();
+            let ncryptsec = test_ncryptsec(&keys, "test123", KeySecurity::Weak);
+            // A directory at the secret's path makes writing the secret fail.
+            let obstacle = home.account_dir(&account_id).join("secret.json");
+            std::fs::create_dir_all(&obstacle).unwrap();
+
+            assert!(import(&home, &ncryptsec).is_err(), "{case}");
+
+            // No account record exists, so read the marker file itself.
+            let marker = home.account_dir(&account_id).join("key-security.json");
+            let stored: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&marker).unwrap_or_default())
+                    .unwrap_or_default();
+            assert_eq!(
+                stored["key_security_byte"], 0,
+                "{case}: the weak marker must survive the failed import"
+            );
+
+            std::fs::remove_dir(&obstacle).unwrap();
+            plain_import(&home, &keys.secret_key().to_secret_hex()).unwrap();
+            assert_eq!(home.key_security_byte(&account_id).unwrap(), 0x00, "{case}");
+        }
+    }
+}

@@ -360,6 +360,42 @@ impl NostrAccountImport {
     }
 }
 
+/// A decrypted NIP-49 `ncryptsec1...` backup, ready to import once and drop.
+///
+/// Deliberately neither `Clone` nor `Debug`: the signing key is zeroized on
+/// drop, and it must never reach a log or a formatted error.
+pub struct DecryptedNcryptsec {
+    secret_key: nostr::prelude::SecretKey,
+    key_handled_insecurely: bool,
+}
+
+impl DecryptedNcryptsec {
+    /// Nostr public key hex this backup signs for, the imported account id.
+    pub fn account_id_hex(&self) -> String {
+        self.keys().public_key().to_hex()
+    }
+
+    /// The backup advertises NIP-49 KEY_SECURITY_BYTE 0x00 (weak handling).
+    pub fn key_handled_insecurely(&self) -> bool {
+        self.key_handled_insecurely
+    }
+
+    /// Transient canonical `nsec1...` form, for APIs that only accept one.
+    /// Zeroized on drop; keep it alive no longer than the call that needs it.
+    pub fn secret_nsec(&self) -> Zeroizing<String> {
+        use nostr::nips::nip19::ToBech32;
+        Zeroizing::new(
+            self.secret_key
+                .to_bech32()
+                .expect("nsec bech32 encode is infallible"),
+        )
+    }
+
+    fn keys(&self) -> nostr::prelude::Keys {
+        nostr::prelude::Keys::new(self.secret_key.clone())
+    }
+}
+
 impl AccountSummary {
     pub fn can_sign(&self) -> bool {
         self.local_signing || self.external_signing
@@ -670,6 +706,28 @@ impl AccountHome {
     ) -> AccountHomeResult<AccountSummary> {
         let keys = nostr::prelude::Keys::parse(secret_key)
             .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        self.import_account_idempotent_keys(label, &keys, false)
+    }
+
+    /// [`Self::import_account_idempotent`] for an already decrypted backup.
+    ///
+    /// A backup that advertises weak (0x00) key handling records that byte
+    /// before the account is created or reactivated. It only ever lowers the
+    /// byte: an existing 0x00 stays 0x00.
+    pub fn import_decrypted_account_idempotent(
+        &self,
+        label: &str,
+        backup: &DecryptedNcryptsec,
+    ) -> AccountHomeResult<AccountSummary> {
+        self.import_account_idempotent_keys(label, &backup.keys(), backup.key_handled_insecurely())
+    }
+
+    fn import_account_idempotent_keys(
+        &self,
+        label: &str,
+        keys: &nostr::prelude::Keys,
+        mark_weak: bool,
+    ) -> AccountHomeResult<AccountSummary> {
         let _guard = self
             .mutation_lock
             .lock()
@@ -683,7 +741,10 @@ impl AccountHome {
             if account.account_id_hex != account_id_hex || !account.local_signing {
                 return Err(AccountHomeError::AccountExists(label.to_owned()));
             }
-            return self.reuse_or_repair_signing_account(account, &keys);
+            if mark_weak {
+                self.write_weak_key_security(label)?;
+            }
+            return self.reuse_or_repair_signing_account(account, keys);
         }
 
         if let Some(account) = self
@@ -691,10 +752,18 @@ impl AccountHome {
             .into_iter()
             .find(|account| account.local_signing && account.account_id_hex == account_id_hex)
         {
-            return self.reuse_or_repair_signing_account(account, &keys);
+            if mark_weak {
+                self.write_weak_key_security(&account.label)?;
+            }
+            return self.reuse_or_repair_signing_account(account, keys);
         }
 
         validate_account_label(label)?;
+        // Before the record or secret, so a retry — even a plain-nsec one —
+        // keeps 0x00 instead of falling back to the unknown default.
+        if mark_weak {
+            self.write_weak_key_security(label)?;
+        }
 
         let account = AccountSummary {
             label: label.to_owned(),
@@ -722,7 +791,7 @@ impl AccountHome {
             return Ok(account);
         }
 
-        self.write_new_signing_account(&account, &keys)
+        self.write_new_signing_account(&account, keys)
     }
 
     pub fn import_nostr_account(&self, secret_key: &str) -> AccountHomeResult<AccountSummary> {
@@ -755,6 +824,55 @@ impl AccountHome {
         self.import_nostr_account_with_setup_kind(secret_key, AccountSetupKind::InteractiveIdentity)
     }
 
+    /// Decrypt a NIP-49 `ncryptsec1...` backup without touching the account home.
+    pub fn decrypt_ncryptsec(
+        ncryptsec: &str,
+        passphrase: &str,
+    ) -> AccountHomeResult<DecryptedNcryptsec> {
+        let (secret_key, key_security) =
+            crate::nip49_export::decrypt_ncryptsec(ncryptsec, passphrase)?;
+        Ok(DecryptedNcryptsec {
+            secret_key,
+            key_handled_insecurely: key_security == nostr::nips::nip49::KeySecurity::Weak,
+        })
+    }
+
+    /// Import a decrypted backup for runtime account setup.
+    pub fn import_decrypted_account_for_onboarding(
+        &self,
+        backup: &DecryptedNcryptsec,
+    ) -> AccountHomeResult<NostrAccountImport> {
+        self.import_keys_with_setup_kind(
+            backup.keys(),
+            AccountSetupKind::InteractiveIdentity,
+            // A backup that advertises weak handling stays weak; never upgrade.
+            backup.key_handled_insecurely(),
+        )
+    }
+
+    /// Import a NIP-49 `ncryptsec` plus passphrase for runtime account setup.
+    pub fn import_encrypted_account_for_onboarding(
+        &self,
+        ncryptsec: &str,
+        passphrase: &str,
+    ) -> AccountHomeResult<NostrAccountImport> {
+        let backup = Self::decrypt_ncryptsec(ncryptsec, passphrase)?;
+        self.import_decrypted_account_for_onboarding(&backup)
+    }
+
+    /// Encrypted counterpart of [`Self::import_nostr_account_idempotent`].
+    pub fn import_decrypted_ncryptsec_idempotent(
+        &self,
+        backup: &DecryptedNcryptsec,
+    ) -> AccountHomeResult<NostrAccountImport> {
+        self.import_keys_with_setup_kind(
+            backup.keys(),
+            AccountSetupKind::ImportedIdentity,
+            // A backup that advertises weak handling stays weak; never upgrade.
+            backup.key_handled_insecurely(),
+        )
+    }
+
     fn import_nostr_account_with_setup_kind(
         &self,
         secret_key: &str,
@@ -762,6 +880,19 @@ impl AccountHome {
     ) -> AccountHomeResult<NostrAccountImport> {
         let keys = nostr::prelude::Keys::parse(secret_key)
             .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        self.import_keys_with_setup_kind(keys, kind, false)
+    }
+
+    /// `mark_weak` records a NIP-49 0x00 key-security byte under the mutation
+    /// lock before this import can write or reject anything, so a crash or a
+    /// failure anywhere in it still leaves 0x00 for a later retry — including a
+    /// plain-nsec one, which never writes that byte itself.
+    fn import_keys_with_setup_kind(
+        &self,
+        keys: nostr::prelude::Keys,
+        kind: AccountSetupKind,
+        mark_weak: bool,
+    ) -> AccountHomeResult<NostrAccountImport> {
         let account_id_hex = keys.public_key().to_hex();
         let _guard = self
             .mutation_lock
@@ -782,6 +913,9 @@ impl AccountHome {
             if stored_keys.public_key() != keys.public_key() {
                 return Err(AccountHomeError::AccountIdMismatch);
             }
+            if mark_weak {
+                self.mark_key_handled_insecurely(&account.label)?;
+            }
             return Ok(NostrAccountImport {
                 account,
                 reused_account_id_credential: setup.reused_account_id_credential,
@@ -799,6 +933,9 @@ impl AccountHome {
             if setup.account_id_hex != account.account_id_hex || setup.kind != kind {
                 return Err(AccountHomeError::AccountExists(account.label));
             }
+            if mark_weak {
+                self.write_weak_key_security(&account.label)?;
+            }
             match self.secret_store.load_secret(&account) {
                 Ok(stored_keys) if stored_keys.public_key() == keys.public_key() => {}
                 Ok(_) => return Err(AccountHomeError::AccountIdMismatch),
@@ -815,6 +952,13 @@ impl AccountHome {
                 account,
                 reused_account_id_credential: setup.reused_account_id_credential,
             });
+        }
+        // First, before anything that can fail below: a rejected or interrupted
+        // import must still leave the marker that says this key was handled
+        // weakly, so a later retry — even a plain-nsec one, which never writes
+        // that byte — keeps 0x00 instead of the unknown default.
+        if mark_weak {
+            self.write_weak_key_security(&account.label)?;
         }
         if self.secret_store.has_secret_for_label(&account.label)? {
             return Err(AccountHomeError::AccountExists(account.label));
@@ -840,16 +984,15 @@ impl AccountHome {
                 return Err(AccountHomeError::AccountIdMismatch);
             }
         } else if let Err(err) = self.secret_store.write_secret(&account, &keys) {
-            let _ = fs::remove_dir_all(self.account_dir(&account.label));
-            self.invalidate_accounts_cache();
+            let _ = self.secret_store.remove_secret(&account);
+            self.roll_back_import_locked(&account);
             return Err(err);
         }
         if let Err(err) = self.write_account_record(&account) {
             if !reused_account_id_credential {
                 let _ = self.secret_store.remove_secret(&account);
             }
-            let _ = fs::remove_dir_all(self.account_dir(&account.label));
-            self.invalidate_accounts_cache();
+            self.roll_back_import_locked(&account);
             return Err(err);
         }
 
@@ -2404,6 +2547,30 @@ impl AccountHome {
             .join(ACCOUNT_KEY_SECURITY_FILE);
         write_private_json(
             &path,
+            &StoredKeySecurity {
+                key_security_byte: 0x00,
+            },
+        )
+    }
+
+    /// Rollback for an import that failed after it began writing, under the
+    /// mutation lock: no account record and no setup journal survive, so nothing
+    /// claims the account exists. The caller removes any secret it wrote.
+    /// `key-security.json` stays: it records the key, not the account, and a
+    /// retry must keep 0x00 rather than fall back to the unknown default.
+    fn roll_back_import_locked(&self, account: &AccountSummary) {
+        let _ = fs::remove_file(self.account_setup_state_path(&account.label));
+        let _ = fs::remove_file(self.account_setup_context_path(&account.label));
+        let _ = fs::remove_file(self.account_record_path(&account.label));
+        let _ = sync_directory(&self.account_dir(&account.label));
+        self.invalidate_accounts_cache();
+    }
+
+    /// Same 0x00 mark, for imports that must persist it before the account
+    /// record becomes visible.
+    fn write_weak_key_security(&self, label: &str) -> AccountHomeResult<()> {
+        write_private_json(
+            self.account_dir(label).join(ACCOUNT_KEY_SECURITY_FILE),
             &StoredKeySecurity {
                 key_security_byte: 0x00,
             },
