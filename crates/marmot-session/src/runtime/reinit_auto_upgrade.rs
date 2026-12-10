@@ -510,7 +510,7 @@ where
                 GroupEvent::GroupStateChanged {
                     change: cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
                     ..
-                } => self.reinit_phase2_checked = false,
+                } => self.reinit_phase2_owed = true,
                 _ => {}
             }
         }
@@ -575,11 +575,25 @@ where
         &mut self,
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
-        if self.reinit_phase2_checked {
+        if self.reinit_phase2_checked && !self.reinit_phase2_owed {
             return Ok(());
         }
-        let owed = self.session.reinit_phase2_owed_group_ids()?;
+        // A failed read is tried again on the next pass; it does not stop
+        // the rest of maintenance.
+        let owed = match self.session.reinit_phase2_owed_group_ids() {
+            Ok(owed) => owed,
+            Err(error) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "complete_owed_reinit_phase2",
+                    error_kind = error.as_engine_error().privacy_safe_kind(),
+                    "owed ReInit Phase 2s could not be read"
+                );
+                return Ok(());
+            }
+        };
         self.reinit_phase2_checked = true;
+        self.reinit_phase2_owed = false;
         for group_id in owed {
             let completed = boxed(|| async {
                 let effects = self.session.complete_reinit_phase2(&group_id).await?;
@@ -590,7 +604,7 @@ where
             match completed {
                 Ok(effects) => output.absorb_account_effects(effects),
                 Err(error) => {
-                    self.reinit_phase2_checked = false;
+                    self.reinit_phase2_owed = true;
                     tracing::warn!(
                         target: TRACE_TARGET,
                         method = "complete_owed_reinit_phase2",
@@ -606,9 +620,11 @@ where
     }
 
     /// Whether this module owes work with no stored time, for
-    /// [`Self::maintenance_due`]: an answer, or a Phase 2 read.
+    /// [`Self::maintenance_due`]: an answer, or a Phase 2 that came due or
+    /// failed. The first pass's read is not owed work: with no `ReInit`
+    /// settled it would keep an idle device's maintenance due.
     pub(super) fn reinit_work_owed(&self) -> bool {
-        !self.reinit_phase2_checked || !self.reinit_offers_owed.is_empty()
+        self.reinit_phase2_owed || !self.reinit_offers_owed.is_empty()
     }
 
     /// The stored due time of `schedule`, for [`Self::maintenance_due`],
