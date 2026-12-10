@@ -453,6 +453,12 @@ impl QueuedCommand {
         &self.command
     }
 
+    /// Its place in the host queue's arrival order. The worker's own
+    /// commands and ones it queued again carry 0, ahead of every host one.
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
     pub(crate) fn into_parts(self) -> (AccountWorkerCommand, QueueWait) {
         (self.command, self.wait)
     }
@@ -563,6 +569,26 @@ impl SharedHostQueue {
         drop(state);
         self.notify.notify_one();
         Ok(())
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_seq
+    }
+
+    /// Whether a lane the worker admits holds a command that arrived before
+    /// `cutoff`. Each lane is in arrival order, so its head decides.
+    fn holds_before(&self, cutoff: u64, admit_group: bool, admit_account: bool) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = |lane: &VecDeque<(QueuedCommand, OwnedSemaphorePermit)>| {
+            lane.front().is_some_and(|(cmd, _)| cmd.seq < cutoff)
+        };
+        (admit_group && before(&state.group)) || (admit_account && before(&state.account))
     }
 
     fn try_pop(
@@ -812,6 +838,38 @@ impl WorkerInbox {
             + match &self.host {
                 HostInbox::Split(receivers) => receivers.queue.len(),
                 HostInbox::Single(host) => host.len(),
+            }
+    }
+
+    /// The arrival number the next host command gets. Every queued command
+    /// arrived before it.
+    pub(crate) fn next_seq(&self) -> u64 {
+        match &self.host {
+            HostInbox::Split(receivers) => receivers.queue.next_seq(),
+            // A single channel numbers nothing: every command counts as
+            // earlier.
+            #[cfg(test)]
+            HostInbox::Single(_) => u64::MAX,
+        }
+    }
+
+    /// Whether a command the worker would take now arrived before `cutoff`:
+    /// any of its own (they carry 0), or a host lane head it admits.
+    pub(crate) fn holds_admitted_before(
+        &self,
+        cutoff: u64,
+        admit_group: bool,
+        admit_account: bool,
+    ) -> bool {
+        !self.own.is_empty()
+            || match &self.host {
+                HostInbox::Split(receivers) => {
+                    receivers
+                        .queue
+                        .holds_before(cutoff, admit_group, admit_account)
+                }
+                #[cfg(test)]
+                HostInbox::Single(host) => admit_group && !host.is_empty(),
             }
     }
 
