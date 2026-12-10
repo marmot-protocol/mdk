@@ -24,7 +24,7 @@
 use super::AppClient;
 use crate::history_bundle::{
     BundledEvent, ChatPosition, FileKey, HistoryBundle, HistoryBundleBuilder, ReInitLink,
-    links_lead, open_history_bundle,
+    links_form_chains, links_lead, open_history_bundle,
 };
 use crate::media::{
     EncryptedMediaVersion, MediaAttachmentReference, media_attachment_from_imeta_tag,
@@ -193,22 +193,28 @@ impl AppClient {
         // A predecessor this device holds is its own: its rows import as they
         // are, only through the `ReInit` link it already holds, so a bundle
         // never puts rows into a group this device has not seen replaced.
+        // The links it adds must form chains with those held: one that
+        // contradicts them is refused, not retried.
         let (held, links): (Vec<_>, Vec<_>) = lineage
             .iter()
             .cloned()
             .partition(|link| self.state.groups.get_hex(&link.predecessor).is_some());
-        if !held.is_empty() {
-            let edges = self
+        if !lineage.is_empty() {
+            let mut chains = self
                 .app
                 .account_storage(&self.state.label)?
                 .app_storage()
-                .list_reinit_continuity_edges()?;
-            if !held.iter().all(|link| {
-                edges.iter().any(|edge| {
-                    edge.predecessor_group_id_hex == link.predecessor
-                        && edge.successor_group_id_hex == link.successor
-                })
-            }) {
+                .list_reinit_continuity_edges()?
+                .into_iter()
+                .map(ReInitLink::from)
+                .collect::<Vec<_>>();
+            let held_ok = held.iter().all(|link| chains.contains(link));
+            for link in &links {
+                if !chains.contains(link) {
+                    chains.push(link.clone());
+                }
+            }
+            if !held_ok || !links_form_chains(&chains) {
                 return Err(AppError::DeviceGroupRefused("history_bundle_lineage"));
             }
         }

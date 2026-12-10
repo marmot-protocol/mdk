@@ -1145,6 +1145,17 @@ async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversatio
             .unwrap()
             .is_some()
     );
+    // The laptop's own backup, written before it opens again, carries the
+    // group it just linked and that link.
+    let laptop_words = confirm_words(&mut devices.laptop).await;
+    write_backup(&mut devices.laptop).await;
+    let (_, laptop_index) = read_backup(
+        &blossom,
+        &pointer(&devices.relay, &laptop_words.public)[0],
+        &laptop_words.public,
+    );
+    assert!(laptop_index.chats.iter().any(|chat| chat.chat == old_hex));
+    assert_eq!(laptop_index.lineage(), linked.lineage());
 
     drop(devices.laptop);
     devices.laptop_app.close_storage().unwrap();

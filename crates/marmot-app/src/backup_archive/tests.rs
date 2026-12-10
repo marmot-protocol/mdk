@@ -700,11 +700,16 @@ fn an_index_carries_reinit_lineage_only_as_v2_and_refuses_broken_chains() {
         index
     );
 
-    let broken: [(&str, u64, Option<Vec<ReInitLink>>); 7] = [
+    let broken: [(&str, u64, Option<Vec<ReInitLink>>); 8] = [
         ("v1 with lineage", 1, Some(vec![link(&g1, &g2)])),
         ("v2 without lineage", 2, None),
         ("v2 with no links", 2, Some(Vec::new())),
         ("cycle", 2, Some(vec![link(&g1, &g2), link(&g2, &g1)])),
+        (
+            "a chain into a cycle",
+            2,
+            Some(vec![link(&g1, &g2), link(&g2, &g3), link(&g3, &g2)]),
+        ),
         (
             "a group replaced twice",
             2,

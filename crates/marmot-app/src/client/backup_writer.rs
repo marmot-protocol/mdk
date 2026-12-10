@@ -132,6 +132,38 @@ fn canonical_endpoint_key(endpoint: &TransportEndpoint) -> String {
         .unwrap_or_else(|_| trimmed.to_owned())
 }
 
+/// `chats` and every group a `ReInit` chain leads from to one of them: a
+/// predecessor a history import linked is stored but not held until the
+/// client opens again.
+fn with_reinit_predecessors(
+    storage: &storage_sqlite::SqliteAppStorage,
+    mut chats: Vec<GroupId>,
+) -> Result<Vec<GroupId>, AppError> {
+    let mut held = chats
+        .iter()
+        .map(|chat| hex::encode(chat.as_slice()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let edges = storage.list_reinit_continuity_edges()?;
+    // Each pass adds a hop back; the ledger is acyclic, so they end.
+    loop {
+        let found = edges
+            .iter()
+            .filter(|edge| {
+                held.contains(&edge.successor_group_id_hex)
+                    && !held.contains(&edge.predecessor_group_id_hex)
+            })
+            .map(|edge| edge.predecessor_group_id_hex.clone())
+            .collect::<Vec<_>>();
+        if found.is_empty() {
+            return Ok(chats);
+        }
+        for predecessor in found {
+            chats.push(GroupId::new(hex::decode(&predecessor)?));
+            held.insert(predecessor);
+        }
+    }
+}
+
 /// The `ReInit`s whose groups are both among `chats`.
 fn backup_lineage(
     storage: &storage_sqlite::SqliteAppStorage,
@@ -942,7 +974,7 @@ impl AppClient {
             );
             None
         } else {
-            let chats = self.backup_chats()?;
+            let chats = with_reinit_predecessors(&storage, self.backup_chats()?)?;
             Some(BackupWrite {
                 writer: self.own_slot()?,
                 lineage: backup_lineage(&storage, &chats)?,

@@ -858,15 +858,14 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
 
     // `stray` also claims to have become `old`, which `older` did: the link
     // the bundle shares with the held chain changes nothing, and its own
-    // conflicting link refuses the whole import.
+    // conflicting link refuses the whole import, once and for all.
     let (bundle, stray_id) = bundle_of(
         &stray,
         vec![link(&stray, &old, 2), link(&old, &chat_hex, 4)],
     );
-    assert!(
-        alice
-            .dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)
-            .is_err()
+    assert_eq!(
+        refusal(alice.dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)),
+        "history_bundle_lineage"
     );
     wrote_nothing(&stray, &stray_id, &[&older, &old, &chat_hex]);
 
