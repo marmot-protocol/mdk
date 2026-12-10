@@ -43,11 +43,16 @@ tracing.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 hex.workspace = true
+base64.workspace = true
 marmot-forensics.workspace = true
 nostr.workspace = true
 sha2.workspace = true
 web-time.workspace = true
 chacha20poly1305.workspace = true
+ml-dsa.workspace = true
+ed25519-dalek.workspace = true
+p256.workspace = true
+p384.workspace = true
 zeroize.workspace = true
 # Pure-Rust secp256k1 used only to validate that a Marmot credential identity
 # is a well-formed BIP-340 x-only public key (foundation/identity.md) via the

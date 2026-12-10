@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use agent_control::{AgentControlAttachmentState, AgentControlResponse};
 use sha2::{Digest, Sha256};
@@ -95,6 +100,7 @@ fn seed_with_epoch(
                     nostr_routing_last_epoch: 0,
                     prior_nostr_routes: vec![],
                     self_membership: Default::default(),
+                    reinitialized: false,
                     components: vec![],
                 }],
                 ..Default::default()

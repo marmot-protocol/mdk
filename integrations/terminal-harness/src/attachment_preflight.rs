@@ -67,6 +67,10 @@ pub fn is_utf8_text(bytes: &[u8]) -> bool {
 }
 
 #[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStringExt;

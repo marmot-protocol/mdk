@@ -22,6 +22,7 @@ pub mod maintenance;
 pub mod message;
 pub mod peeler;
 pub mod polls;
+pub mod push_notifications;
 pub mod ratchet_tree_reference;
 pub mod storage;
 pub mod threads;
@@ -49,15 +50,20 @@ pub use app_components::{
     GROUP_ADMIN_POLICY_COMPONENT, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_BLOSSOM_IMAGE_COMPONENT,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID, GROUP_MESSAGE_RETENTION_COMPONENT,
     GROUP_MESSAGE_RETENTION_COMPONENT_ID, GROUP_PROFILE_COMPONENT, GROUP_PROFILE_COMPONENT_ID,
-    NOSTR_ROUTING_COMPONENT, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, SAFE_AAD_COMPONENT_ID,
-    SUITE_SLOT_DERIVATION_DOMAIN, decode_components_list, decode_nostr_routing_v1,
+    GROUP_REINIT_COMPONENT, GROUP_REINIT_COMPONENT_ID, LEAF_INSTANCE_COMPONENT,
+    LEAF_INSTANCE_COMPONENT_ID, LEAF_INSTANCE_ID_LEN, LeafInstanceV1, NOSTR_ROUTING_COMPONENT,
+    NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, NostrWelcomeWrapKeyV1,
+    SAFE_AAD_COMPONENT_ID, SUITE_SLOT_DERIVATION_DOMAIN, decode_components_list,
+    decode_leaf_instance_v1, decode_nostr_routing_v1, decode_nostr_welcome_wrap_key_v1,
     decode_quic_varint, default_group_components, derive_suite_slot, derive_suite_slot_hex,
-    encode_component_vectors, encode_components_list, encode_nostr_routing_v1,
-    parse_canonical_slot_id,
+    encode_component_vectors, encode_components_list, encode_leaf_instance_v1,
+    encode_nostr_routing_v1, encode_nostr_welcome_wrap_key_v1, parse_canonical_slot_id,
 };
 pub use app_event::{
     AppMessageRetentionDecision, EVENT_REF_TAG, GROUP_SYSTEM_TYPE_GROUP_DISBANDED,
-    GROUP_SYSTEM_TYPE_TAG, MARMOT_APP_EVENT_KIND_AGENT_STREAM_START, MARMOT_APP_EVENT_KIND_CHAT,
+    GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED, GROUP_SYSTEM_TYPE_TAG,
+    MARMOT_APP_EVENT_KIND_AGENT_STREAM_START, MARMOT_APP_EVENT_KIND_CHAT,
     MARMOT_APP_EVENT_KIND_DELETE, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
     MARMOT_APP_EVENT_KIND_REACTION, MarmotAppEvent, MarmotAppEventError, MarmotAppEventJsonError,
     QUOTE_REF_TAG, canonical_event_id, group_system_canonical_id, group_system_event_material,
@@ -77,10 +83,13 @@ pub use engine::{
 };
 pub use engine_state::{
     Disbanded, EpochState, GroupLifecycleState, InvalidTransition, Merging, PendingPublish,
-    PendingStateRef, PendingWelcomeState, Recovering, StagedCommitHandle, WelcomeState,
+    PendingStateRef, PendingWelcomeState, Recovering, Reinitialized, StagedCommitHandle,
+    WelcomeState,
 };
 pub use error::{EngineError, PeelerError};
-pub use group::{DisbandTombstone, Group, Member};
+pub use group::{
+    DisbandTombstone, Group, GroupReInitLineage, GroupReInitLineageEdge, Member, ReInitTombstone,
+};
 pub use group_context::{GroupContext, GroupContextSnapshot, SecretBytes};
 pub use group_recovery::{
     AuthenticatedGroupRecovery, GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage,
@@ -90,7 +99,8 @@ pub use group_recovery::{
 };
 pub use ingest::{
     DeferredStallEvidence, DeferredStallRow, IngestOutcome, InputRejectionCategory,
-    LocalIngestState, PeeledContent, PeeledMessage, ProposalRejectionCategory, StaleReason,
+    LocalIngestState, PeeledContent, PeeledMessage, PqWelcomeProvenance, ProposalRejectionCategory,
+    StaleReason,
 };
 pub use maintenance::{
     DurableGroupEvolution, DurableTransportFanout, EntropySource, GroupEvolutionPhase,
@@ -106,19 +116,39 @@ pub use message::{
     MessageRecord, MessageState, OwnApplicationConvergenceStamp, OwnCommitConvergenceStamp,
     StoredMessagePayload,
 };
-pub use peeler::{GroupMessageMetadata, InboxSealer, TransportPeeler};
+pub use peeler::{
+    GroupMessageMetadata, InboxSealer, LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+    PQ_WELCOME_DELIVERY_KIND_REINIT, PqWelcomeWrapTarget, TransportPeeler,
+    WelcomeAuthorBlockChecker, WelcomeReceivePolicy, WelcomeWrapKeySource,
+};
 pub use polls::{
     MARMOT_APP_EVENT_KIND_POLL, MARMOT_APP_EVENT_KIND_POLL_RESPONSE, PollDefinition, PollError,
     PollOptionDefinition, PollOptionResult, PollProjection, PollType, PollVote, PollVotePage,
     parse_poll, parse_poll_response, poll_response_tags, poll_tags, validate_poll_response,
     validate_poll_selection,
 };
+pub use push_notifications::{
+    PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_CAPABILITY,
+    PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE, PUSH_NOTIFICATIONS_V2_FEATURE, PUSH_PLATFORM_APNS_BYTE,
+    PUSH_PLATFORM_FCM_BYTE, PUSH_RECORD_DIGEST_V2_DOMAIN, PUSH_RECORD_V2_MAX_GROUP_ID_LEN,
+    PUSH_RECORD_V2_MAX_OWNER_TS, PUSH_RECORD_V2_MAX_RELAY_HINT_LEN, PUSH_RECORD_V2_MAX_SIG_KEY_LEN,
+    PUSH_RECORD_V2_MAX_SIG_LEN, PUSH_RECORD_V2_MIN_GROUP_ID_LEN, PUSH_RECORD_V2_MIN_SIG_KEY_LEN,
+    PUSH_RECORD_V2_MLS_SIGN_LABEL, PUSH_RECORD_V2_SIGN_LABEL, PUSH_V2_KEM_ID, PushRecordTypeV2,
+    PushSignedRecordV2, PushSignedRecordV2Payload, encode_push_signed_record_v2,
+    push_record_v2_sign_content, push_v2_have_prefix, record_digest_v2,
+};
 pub use ratchet_tree_reference::{
-    RATCHET_TREE_AEAD_AAD, RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
-    RATCHET_TREE_MAX_LOCATOR_KIND_LEN, RATCHET_TREE_MAX_LOCATOR_VALUE_LEN,
-    RATCHET_TREE_MAX_LOCATORS, RATCHET_TREE_MIN_BLOB_SIZE, RATCHET_TREE_REFERENCE_CAPABILITY,
-    RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RATCHET_TREE_REFERENCE_FEATURE,
-    RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator, RatchetTreeReference,
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    OutboundRatchetTreeMode, PendingRatchetTreeRef, RATCHET_TREE_AEAD_AAD,
+    RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS, RATCHET_TREE_CUSTODY_RETENTION_SECS,
+    RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
+    RATCHET_TREE_INLINE_THRESHOLD_BYTES, RATCHET_TREE_MAX_LOCATOR_KIND_LEN,
+    RATCHET_TREE_MAX_LOCATOR_VALUE_LEN, RATCHET_TREE_MAX_LOCATORS,
+    RATCHET_TREE_MAX_UPLOAD_ENDPOINTS, RATCHET_TREE_MIN_BLOB_SIZE,
+    RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
+    RATCHET_TREE_REFERENCE_FEATURE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeCustodyPolicy,
+    RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+    RatchetTreeReference,
 };
 pub use storage::{
     CapabilityStorage, CommittedMembers, CommittedRoster, CommittedRosterStorage,
@@ -127,8 +157,8 @@ pub use storage::{
     DisbandRequestStorage, DisbandTombstoneStorage, ED25519_SIGNATURE_SCHEME_ID, GroupStorage,
     KNOWN_SECONDARY_CIPHERSUITE_IDS, LeaveRequest, LeaveRequestStorage, MaintenanceStorage,
     MessageStorage, OpenMlsContentFilter, OutboundFanoutStorage, OutboundIntentStorage,
-    QueuedOutboundIntent, RosterRevision, StorageError, StorageProvider, StorageResult,
-    WelcomeStorage,
+    QueuedOutboundIntent, RatchetTreeCustodyStorage, RosterRevision, StorageError, StorageProvider,
+    StorageResult, WelcomeStorage,
 };
 pub use threads::{
     NIP22_COMMENT_KIND, is_chat_message, is_nip22_comment, thread_message_parent, thread_root_tag,

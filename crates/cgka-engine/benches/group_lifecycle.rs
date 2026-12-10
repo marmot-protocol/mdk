@@ -125,6 +125,8 @@ fn raw_unseal(msg: &TransportMessage) -> PeeledMessage {
             bytes: msg.payload.clone(),
             key_package_event_id: None,
             ratchet_tree_reference: None,
+            key_package_ref: None,
+            pq_welcome: None,
         },
         origin: msg.clone(),
     }
@@ -138,6 +140,7 @@ fn seal_and_bind(
         .iter()
         .map(|welcome| SealedWelcome {
             local_id: welcome.local_id.clone(),
+            rewrap_material: None,
             message: raw_seal(welcome),
         })
         .collect();

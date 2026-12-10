@@ -4,6 +4,7 @@
 //! Declining stores durable transport and content deduplication markers.
 
 use crate::ingest::IngestOutcome;
+use crate::transport::Timestamp;
 use crate::types::{EpochId, GroupId, MemberId, MessageId};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,41 @@ pub struct PendingWelcome {
     /// Present only for a validated replacement awaiting explicit local consent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejoin: Option<RejoinWelcome>,
+    /// Present only for an Epoch-1 `ReInit` Welcome or concurrent non-`ReInit`
+    /// successor Welcome deferred while `G_old` converges (`protocol-core/reinit.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinit_deferred: Option<DeferredReInitWelcome>,
+}
+
+/// Metadata retained alongside a deferred `ReInit` (Epoch 1) or concurrent
+/// external non-`ReInit` Welcome awaiting settlement of predecessor `G_old`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredReInitWelcome {
+    pub old_group_id: GroupId,
+    pub is_reinit_welcome: bool,
+    pub psk_epoch: Option<EpochId>,
+    pub key_package_not_after: u64,
+    /// Unsealed TLS-serialized MLS `Welcome` bytes peeled from the NIP-59 kind
+    /// `444` rumor (`PeeledContent::Welcome.bytes`). Retained alongside the
+    /// original transport envelope (`PendingWelcome.welcome_bytes`) so engine
+    /// retries after settlement or restart do not misparse sealed GiftWrap
+    /// ciphertexts as MLS bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsealed_welcome_bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<MemberId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_package_event_id: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_package_ref: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratchet_tree: Option<Vec<u8>>,
+    /// Cryptographic provenance when a `kind 442` (`MarmotPqWelcomeV1`) outer
+    /// envelope was deferred across a `ReInit` settlement boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_welcome: Option<crate::ingest::PqWelcomeProvenance>,
 }
 
 /// Authenticated replacement identity plus a revision of the local branch the

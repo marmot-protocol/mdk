@@ -8,12 +8,13 @@ use crate::protocol::storage::disband_requests::{
     disband_request_tx, has_disband_candidates_tx, has_disband_tombstone_tx,
 };
 use crate::protocol::storage::leave_requests::leave_request_tx;
+use crate::protocol::storage::reinit_lineage::has_reinitialized_state_tx;
 use crate::{SqliteAppStorage, StoredAccountGroup};
 use cgka_traits::storage::{DisbandRequest, LeaveRequest, StorageResult};
 use cgka_traits::types::GroupId;
 
-/// One projected app group row paired with its engine-owned leave and disband
-/// state, captured from one consistent WAL read-only snapshot.
+/// One projected app group row paired with its engine-owned leave, disband,
+/// and reinit state, captured from one consistent WAL read-only snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredAccountGroupState {
     pub group: StoredAccountGroup,
@@ -21,11 +22,12 @@ pub struct StoredAccountGroupState {
     pub disband_request: Option<DisbandRequest>,
     pub has_disband_candidates: bool,
     pub disbanded: bool,
+    pub reinitialized: bool,
 }
 
 impl SqliteAppStorage {
-    /// Read one projected group row and its engine-owned leave/disband state
-    /// under one deferred WAL read-only snapshot.
+    /// Read one projected group row and its engine-owned leave/disband/reinit
+    /// state under one deferred WAL read-only snapshot.
     ///
     /// Preserves list-overlay parity for noncanonical persisted ids: engine
     /// overlays only match canonical lowercase hex keys equal to the persisted
@@ -38,7 +40,7 @@ impl SqliteAppStorage {
             let Some(group) = load_account_groups(conn, Some(group_id_hex))?.pop() else {
                 return Ok(None);
             };
-            let (leave_request, disband_request, has_disband_candidates, disbanded) =
+            let (leave_request, disband_request, has_disband_candidates, disbanded, reinitialized) =
                 match hex::decode(&group.group_id_hex) {
                     Ok(bytes) if hex::encode(&bytes) == group.group_id_hex => {
                         let group_id = GroupId::new(bytes);
@@ -47,11 +49,13 @@ impl SqliteAppStorage {
                             disband_request_tx(conn, &group_id)?,
                             has_disband_candidates_tx(conn, &group_id)?,
                             has_disband_tombstone_tx(conn, &group_id)?,
+                            has_reinitialized_state_tx(conn, &group_id)?,
                         )
                     }
-                    _ => (None, None, false, false),
+                    _ => (None, None, false, false, false),
                 };
             Ok(Some(StoredAccountGroupState {
+                reinitialized: group.reinitialized || reinitialized,
                 group,
                 leave_request,
                 disband_request,

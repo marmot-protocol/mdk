@@ -185,6 +185,41 @@ impl KeyPackageBundleStorage for SqliteAccountStorage {
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
         self.openmls.delete_stored_key_package_bundle(storage_key)
     }
+
+    fn put_welcome_wrap_key(
+        &self,
+        key: &cgka_traits::peeler::LocalWelcomeWrapKey,
+    ) -> StorageResult<()> {
+        self.openmls.put_welcome_wrap_key(key)
+    }
+
+    fn welcome_wrap_key(
+        &self,
+        key_package_ref: &[u8],
+    ) -> StorageResult<Option<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.openmls.welcome_wrap_key(key_package_ref)
+    }
+
+    fn list_welcome_wrap_keys(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.openmls.list_welcome_wrap_keys()
+    }
+
+    fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
+        self.openmls.delete_welcome_wrap_key(key_package_ref)
+    }
+}
+
+impl cgka_traits::peeler::WelcomeWrapKeySource for SqliteAccountStorage {
+    fn local_welcome_wrap_keys(
+        &self,
+    ) -> Result<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>, cgka_traits::error::PeelerError>
+    {
+        self.openmls
+            .list_welcome_wrap_keys()
+            .map_err(cgka_traits::error::PeelerError::Storage)
+    }
 }
 
 /// Install this connection's TEMP counter and trigger for

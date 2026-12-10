@@ -1722,6 +1722,10 @@ fn checked_bodies(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::audit::{

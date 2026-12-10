@@ -280,6 +280,12 @@ pub struct PeeledMessage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqWelcomeProvenance {
+    pub delivery_kind: u8,
+    pub key_package_ref: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeeledContent {
     /// Authenticated private account control, not MLS or a Welcome.
     GroupRecovery {
@@ -308,5 +314,14 @@ pub enum PeeledContent {
         /// carried inside `GroupInfo`, and never includes decryption key material.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ratchet_tree_reference: Option<crate::ratchet_tree_reference::RatchetTreeReference>,
+        /// The unpublished `ReInit` KeyPackageRef the delivery names as
+        /// consumed: on Nostr, the kind 444 rumor's `i` tag (mutually exclusive
+        /// with `key_package_event_id`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_package_ref: Option<Vec<u8>>,
+        /// Cryptographic provenance proven by trial-decapsulating a `kind 442`
+        /// (`MarmotPqWelcomeV1`) outer envelope against a local `0x8014` wrap key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq_welcome: Option<PqWelcomeProvenance>,
     },
 }

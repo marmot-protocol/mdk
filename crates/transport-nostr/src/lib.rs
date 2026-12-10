@@ -4357,6 +4357,7 @@ impl MarmotRelayPlaneAccountAdapter {
         let unknown = |endpoint: &TransportEndpoint| TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: endpoint.clone(),
             reason: "publish acknowledgement unknown".to_owned(),
             kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -5361,6 +5362,18 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
             limits: self.event_limits.clone(),
             relay_safety: self.relay_plane.inner.relay_safety.clone(),
         })
+    }
+
+    fn cached_relay_pow_difficulty(&self, endpoint: &TransportEndpoint) -> Option<u8> {
+        self.event_limits
+            .as_deref()?
+            .cached_min_pow_difficulty(endpoint)
+    }
+
+    fn note_relay_pow_difficulty(&self, endpoint: &TransportEndpoint, difficulty: u8) {
+        if let Some(limits) = self.event_limits.as_deref() {
+            limits.note_min_pow_difficulty(endpoint, difficulty);
+        }
     }
 }
 

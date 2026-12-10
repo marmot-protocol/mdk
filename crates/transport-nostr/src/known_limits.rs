@@ -44,6 +44,17 @@ pub trait RelayEventLimits: Send + Sync {
     /// The endpoint's limit as [`Self::max_event_bytes`] last found it, read
     /// without I/O (mdk#3499); `None` when unknown, or not looked up yet.
     fn cached_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize>;
+
+    /// The endpoint's minimum NIP-13 proof-of-work difficulty as cached from
+    /// its NIP-11 document or learned from a prior `pow:` refusal, read without
+    /// I/O. `None` when unknown or zero.
+    fn cached_min_pow_difficulty(&self, _endpoint: &TransportEndpoint) -> Option<u8> {
+        None
+    }
+
+    /// Remember a minimum NIP-13 proof-of-work difficulty learned from a
+    /// relay's `pow:` refusal.
+    fn note_min_pow_difficulty(&self, _endpoint: &TransportEndpoint, _difficulty: u8) {}
 }
 
 /// An account adapter's cached limits, judged on the endpoints its publish
@@ -219,6 +230,7 @@ pub(crate) async fn commit_size_verdict(
                 kind: TransportEndpointFailureKind::RetryableUnavailable,
                 rejection_category: None,
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: true,
             }),
         },

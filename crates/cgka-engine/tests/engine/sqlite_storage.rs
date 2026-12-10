@@ -843,6 +843,7 @@ fn an_offer_left_out_on_a_failed_load_leaves_the_listing_incomplete() {
             welcomer: MemberId::new(pad32(b"bob-rejoin-offers")),
             local_state_token: Vec::new(),
         }),
+        reinit_deferred: None,
     };
     let no_state = GroupId::new(vec![0xa5; 16]);
     let token = Sha256::digest(

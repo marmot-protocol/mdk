@@ -62,18 +62,19 @@ use crate::types::follow_availability::{
     MarmotFollowAvailabilityPage, MarmotFollowAvailabilityRefreshStatus,
 };
 use crate::types::group::{
-    MarmotAccountDevicesReadiness, MarmotAppBlobEndpoint, MarmotAppGroupMemberIdsList,
-    MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState, MarmotAppGroupRecord,
-    MarmotAppInvitePlan, MarmotAppInvitePlanList, MarmotAppQuarantinedGroupList,
-    MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult, MarmotDirectConversationOptions,
-    MarmotDisbandRequest, MarmotGroupAppComponent, MarmotGroupChangeNotDeliveredList,
-    MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot, MarmotGroupCreationResult,
-    MarmotGroupDetails, MarmotGroupInviteDeclineResult, MarmotGroupInviteResult,
-    MarmotGroupManagementState, MarmotGroupMutationResult, MarmotGroupPendingCommit,
-    MarmotGroupRecoveryStatus, MarmotGroupRoster, MarmotInitialGroupImage,
-    MarmotInviteDeliveryList, MarmotInviteMembersResult, MarmotInviteMembersWithPlanResult,
-    MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingWelcomeDeliveryList,
-    MarmotPreparedGroupImageUpload, MarmotPreparedGroupImageUploadList,
+    MarmotAccountDevicesReadiness, MarmotAppBlobEndpoint, MarmotAppExpiredInvitationList,
+    MarmotAppGroupMemberIdsList, MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState,
+    MarmotAppGroupRecord, MarmotAppInvitePlan, MarmotAppInvitePlanList,
+    MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult,
+    MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotGroupAppComponent,
+    MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot,
+    MarmotGroupCreationResult, MarmotGroupDetails, MarmotGroupInviteDeclineResult,
+    MarmotGroupInviteResult, MarmotGroupManagementState, MarmotGroupMutationResult,
+    MarmotGroupPendingCommit, MarmotGroupRecoveryStatus, MarmotGroupRoster,
+    MarmotInitialGroupImage, MarmotInviteDeliveryList, MarmotInviteMembersResult,
+    MarmotInviteMembersWithPlanResult, MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef,
+    MarmotPendingWelcomeDeliveryList, MarmotPreparedGroupImageUpload,
+    MarmotPreparedGroupImageUploadList,
 };
 use crate::types::history_import::MarmotChatHistoryImportList;
 use crate::types::history_notice::{MarmotAccountRecoveryStatus, MarmotHistoryNoticeList};
@@ -91,8 +92,8 @@ use crate::types::media::{
     MarmotMediaUploadRequest, MarmotMediaUploadResult,
 };
 use crate::types::message::{
-    MarmotAppMessageRecordList, MarmotDiscardFailedSendResult, MarmotRetentionSweepReport,
-    MarmotSecureDeleteExpiredResult,
+    MarmotAppMessageRecordList, MarmotDiscardFailedSendResult, MarmotRetentionSweepDue,
+    MarmotRetentionSweepReport, MarmotSecureDeleteExpiredResult,
 };
 use crate::types::notification::{
     MarmotBackgroundNotificationCollection, MarmotNotificationSettings,
@@ -102,6 +103,7 @@ use crate::types::public_event_preview::{MarmotPublicEventPreview, MarmotPublicE
 use crate::types::push::{
     MarmotGroupPushDebugInfo, MarmotPushPlatform, MarmotPushRegistration,
     MarmotPushRegistrationShareOutcome, MarmotPushRegistrationSyncResult,
+    MarmotPushServerKemConfig,
 };
 use crate::types::relay::{
     MarmotAccountRelayHealth, MarmotAccountRelayLists, MarmotRelayEndpointClassificationList,
@@ -1218,6 +1220,12 @@ c_cmd! {
     /// `marmot_group_push_debug_info_free`.
     async fn marmot_group_push_debug_info(account_ref: str, group_id_hex: str) -> rec(MarmotGroupPushDebugInfo) = group_push_debug_info;
 
+    /// Read the stored `marmot-push-v2` authenticated server KEM
+    /// configuration for `server_pubkey_hex`; writes NULL with
+    /// `MARMOT_STATUS_OK` when unset. Free with
+    /// `marmot_push_server_kem_config_free`.
+    sync fn marmot_push_server_kem_config(account_ref: str, server_pubkey_hex: str) -> opt_rec(MarmotPushServerKemConfig) = push_server_kem_config;
+
     /// The account's full relay-list state. Free with
     /// `marmot_account_relay_lists_free`.
     sync fn marmot_account_relay_lists(account_ref: str) -> rec(MarmotAccountRelayLists) = account_relay_lists;
@@ -1467,6 +1475,14 @@ c_cmd! {
     /// `MARMOT_STATUS_OK` when absent. Free with `marmot_app_invite_plan_free`.
     async fn marmot_invite_plan(account_ref: str, plan_id: str) -> opt_rec(MarmotAppInvitePlan) = invite_plan;
 
+    /// List durable unresolved expired-invitation observations for `group_id_hex`,
+    /// or across all groups of the account when `group_id_hex` is NULL.
+    /// Free with `marmot_app_expired_invitation_list_free`.
+    async fn marmot_expired_invitations(account_ref: str, group_id_hex: opt_str) -> rec(MarmotAppExpiredInvitationList) = expired_invitations;
+
+    /// Dismiss one durable expired-invitation observation locally by `custody_id`.
+    async fn marmot_dismiss_expired_invitation(account_ref: str, custody_id: str) -> unit = dismiss_expired_invitation;
+
     /// `marmot_invite_members_with_initial_admins` plus refreshed details
     /// and management state in one round trip. Free with
     /// `marmot_group_invite_free`.
@@ -1605,6 +1621,16 @@ c_cmd! {
     /// `now_ms` is the caller's wall clock. Free with
     /// `marmot_retention_sweep_report_free`.
     async fn marmot_sweep_expired_retention(account_ref: str, now_ms: val u64) -> rec(MarmotRetentionSweepReport) = sweep_expired_retention;
+
+    /// When `marmot_sweep_expired_retention` next has work to do, given the
+    /// caller's wall clock `now_ms`. Sweep now when `due_at_ms` is at or
+    /// before `now_ms`; stop waking when it is unset. Expired rows the sweep
+    /// defers as unread are left out until they are read. Ask again after a
+    /// sweep, a sync, a sent or recorded message, a retention change, a read or
+    /// a block-list change. Back off when a prune fails, keep a minimum gap
+    /// between wakes, and fall back to a timer if this call fails. Free with
+    /// `marmot_retention_sweep_due_free`.
+    async fn marmot_next_retention_sweep_due(account_ref: str, now_ms: val u64) -> rec(MarmotRetentionSweepDue) = next_retention_sweep_due;
 }
 
 /// Answer the unrecognized sign-in in `slot_id_hex`. `response` is a
@@ -2255,6 +2281,56 @@ pub unsafe extern "C" fn marmot_send_tagged_media(
     })
 }
 
+/// Durably admit a kind-9 message with uploaded attachments and app tags
+/// under `marmot_send_tagged_media`'s rules. Free the local acceptance with
+/// `marmot_local_send_acceptance_free`.
+///
+/// # Safety
+/// `client` must be live, strings must be valid NUL-terminated UTF-8
+/// (`caption` may be NULL), and `out` must be writable. Attachment and tag
+/// arrays must contain their stated number of valid entries, with valid
+/// string pointers in each tag row. NULL arrays require length 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_submit_tagged_media(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    attachments: *const MarmotMediaAttachmentReference,
+    attachments_len: usize,
+    tags: *const MarmotStringArray,
+    tags_len: usize,
+    caption: *const c_char,
+    client_token: *const c_char,
+    out: *mut *mut MarmotLocalSendAcceptance,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let client_token = try_arg!(unsafe { required_str(client_token) });
+        let attachments =
+            try_arg!(unsafe { struct_array(attachments, attachments_len, |a| a.to_ffi()) });
+        let tags = try_arg!(unsafe {
+            struct_array(tags, tags_len, |row| str_array(row.values, row.values_len))
+        });
+        let caption = try_arg!(unsafe { crate::memory::optional_str(caption) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.submit_tagged_media(
+                    account_ref,
+                    group_id_hex,
+                    attachments,
+                    caption,
+                    tags,
+                    client_token,
+                )),
+                out,
+            )
+        }
+    })
+}
+
 /// Send a NIP-22 thread message (kind 1111) answering `parent_message_id`:
 /// `text`, previously uploaded `attachments`, or both, plus application
 /// `tags` (for example NIP-30 `emoji`), each row a `(char **, len)` pair.
@@ -2634,6 +2710,94 @@ pub unsafe extern "C" fn marmot_upsert_push_registration(
                     platform.into(),
                     raw_token,
                     server_pubkey_hex,
+                    relay_hint,
+                )),
+                out,
+            )
+        }
+    })
+}
+
+/// Persist or rotate an authenticated `1,216`-byte `MLKEM768-X25519` (`0x647a`)
+/// server KEM public key for `server_pubkey_hex` and retry pending push
+/// shares. Fails closed on invalid server public keys or malformed KEM lengths.
+/// Free with `marmot_push_server_kem_config_free`.
+///
+/// # Safety
+/// `client` must be a live handle; strings valid; `server_kem_pk` must point
+/// to `server_kem_pk_len` valid bytes (or be NULL with length 0); `out`
+/// valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_set_push_server_kem_public_key(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    server_pubkey_hex: *const c_char,
+    server_kem_pk: *const u8,
+    server_kem_pk_len: usize,
+    out: *mut *mut MarmotPushServerKemConfig,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let server_pubkey_hex = try_arg!(unsafe { required_str(server_pubkey_hex) });
+        let server_kem_pk = try_arg!(unsafe { byte_array(server_kem_pk, server_kem_pk_len) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.set_push_server_kem_public_key(
+                    account_ref,
+                    server_pubkey_hex,
+                    server_kem_pk,
+                )),
+                out,
+            )
+        }
+    })
+}
+
+/// Register (or update) the account's native push token with an optional
+/// authenticated `marmot-push-v2` server KEM public key (`MLKEM768-X25519`,
+/// `1,216` bytes) and share it. Pass `server_kem_pk == NULL` with
+/// `server_kem_pk_len == 0` when omitting an inline KEM key. `platform` is a
+/// `MarmotPushPlatform` discriminant; out-of-range values are rejected with
+/// `MARMOT_STATUS_INVALID_ARGUMENT`. Free with
+/// `marmot_push_registration_sync_result_free`.
+///
+/// # Safety
+/// `client` must be a live handle; `account_ref`, `raw_token`, and
+/// `server_pubkey_hex` valid; `relay_hint` nullable; `server_kem_pk` must
+/// be NULL with `server_kem_pk_len == 0` or point to `server_kem_pk_len`
+/// valid bytes; `out` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_upsert_push_registration_v2(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    platform: u32,
+    raw_token: *const c_char,
+    server_pubkey_hex: *const c_char,
+    server_kem_pk: *const u8,
+    server_kem_pk_len: usize,
+    relay_hint: *const c_char,
+    out: *mut *mut MarmotPushRegistrationSyncResult,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let platform = try_arg!(MarmotPushPlatform::from_c(platform));
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let raw_token = try_arg!(unsafe { required_str(raw_token) });
+        let server_pubkey_hex = try_arg!(unsafe { required_str(server_pubkey_hex) });
+        let server_kem_pk =
+            try_arg!(unsafe { optional_byte_array(server_kem_pk, server_kem_pk_len) });
+        let relay_hint = try_arg!(unsafe { crate::memory::optional_str(relay_hint) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.upsert_push_registration_v2(
+                    account_ref,
+                    platform.into(),
+                    raw_token,
+                    server_pubkey_hex,
+                    server_kem_pk,
                     relay_hint,
                 )),
                 out,
@@ -3695,6 +3859,21 @@ unsafe fn byte_array(ptr: *const u8, len: usize) -> Result<Vec<u8>, MarmotStatus
         return Err(MarmotStatus::NullPointer);
     }
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+}
+
+/// Copy an optional borrowed `(ptr, len)` byte buffer. `(NULL, 0)` is `None`;
+/// NULL with a nonzero length is an error; non-NULL returns `Some(...)`.
+unsafe fn optional_byte_array(ptr: *const u8, len: usize) -> Result<Option<Vec<u8>>, MarmotStatus> {
+    if ptr.is_null() {
+        if len == 0 {
+            return Ok(None);
+        }
+        crate::status::set_last_error("byte buffer was NULL with nonzero length");
+        return Err(MarmotStatus::NullPointer);
+    }
+    Ok(Some(
+        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec(),
+    ))
 }
 
 /// Borrow-check a required input-struct pointer.

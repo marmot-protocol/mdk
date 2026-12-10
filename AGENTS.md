@@ -153,7 +153,8 @@ no merge queue. The shipping flow is:
   `docs/marmot-architecture/overview/observability.md`.
 - Create local files, sockets, and databases restrictive-by-construction via `crates/fs-private` (or equivalent
   posture with an on-disk mode test), and release their file locks explicitly before a host suspends
-  (`MarmotAppRuntime::shutdown_and_close`); see `docs/marmot-architecture/overview/local-artifact-safety.md`.
+  (`MarmotAppRuntime::shutdown_and_close`); see `docs/marmot-architecture/overview/local-artifact-safety.md`. The
+  root `clippy.toml` bans the std/tokio creation calls outside `fs-private`; a crate's own `clippy.toml` repeats them.
 - Route every outbound connection through the host-safety dial discipline: validate each resolved address with
   `cgka_traits::app_components::reject_non_public_ip`, pin the validated address, choose TLS trust from config (never a
   resolved IP), apply a connect timeout, and gate loopback behind an explicit dev flag. See
@@ -169,8 +170,12 @@ no merge queue. The shipping flow is:
   the lint, and the escape fails once the code no longer trips it, so delete it then. Only a module whose builds
   disagree, such as test support shared by several test binaries that each use part of it, takes a module-wide
   `#![allow(lint, reason = "...")]`. Every workspace member, new crates included, opts in with
-  `[lints] workspace = true`. Escapes from a crate's `clippy.toml` bans (`clippy::disallowed_methods`/`disallowed_types`)
-  only shrink: `just lint-escape-gate` checks both. Call the API the ban names instead of adding one.
+  `[lints] workspace = true`. Escapes from `clippy.toml` bans (`clippy::disallowed_methods`/`disallowed_types`) in
+  production code only shrink: `just lint-escape-gate` checks both. Call the API the ban names instead of adding one.
+- Turn a correction you would add here as prose into a check where a program can see it: a `clippy.toml` ban, a
+  type or API that makes the mistake impossible, or a rule module in `scripts/agent_rules/` (`check(root)` returning
+  `path:line: message [rule-id]`, with a `test_*.py` beside it). `just agent-rules-gate` runs them;
+  `scripts/agent_rules_baseline.json` holds the violations that predate a rule and only shrinks.
 - Treat workspace and conformance-fixture version bumps as manual release operations. Never change the root workspace
   version, workspace package versions in `Cargo.lock`, or vector `conformance_version` values during feature, fix,
   binding, or review-feedback work unless the user explicitly requests that version bump. The post-release move of

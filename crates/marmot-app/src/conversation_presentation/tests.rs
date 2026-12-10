@@ -87,6 +87,7 @@ fn message(group: &str, sender: &str) -> TimelineMessageRecord {
         history_import_provenance: None,
         agent_item: None,
         timeline_order_seq: 0,
+        lineage_hop_index: 0,
         agent_item_first_event_missing: false,
     }
 }
@@ -209,6 +210,13 @@ fn conversation_capabilities_follow_membership_and_lifecycle_without_profiles() 
             false,
             AppGroupLifecycleState::Disbanded,
             ConversationParticipation::Disbanded,
+        ),
+        (
+            SelfMembership::Member,
+            false,
+            false,
+            AppGroupLifecycleState::Reinitialized,
+            ConversationParticipation::Unavailable,
         ),
     ] {
         let a = ConversationAuthority {

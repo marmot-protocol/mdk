@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "build output under Cargo's OUT_DIR, not a Marmot artifact"
+)]
+
 use std::{
     collections::BTreeSet,
     env,

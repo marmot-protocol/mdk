@@ -470,7 +470,8 @@ pub(super) fn record_pass(
         record.attempts = record.attempts.saturating_add(1);
         record.last_attempt_at = Some(now);
     }
-    record.last_problem = relay_problem(relays, fanout.required_acks);
+    let all_refused_pow = all_refused_for_pow(fanout, pass.attempted, pass.report);
+    record.last_problem = relay_problem(relays, fanout.required_acks, all_refused_pow);
     record.relays = relays;
     if relays.accepted > 0 && record.accepted_at.is_none() {
         record.accepted_at = Some(now);
@@ -520,18 +521,53 @@ fn relay_refused(failure: &cgka_traits::TransportEndpointFailure) -> bool {
             .is_some_and(|category| category != TransportEndpointRejectionCategory::Error)
 }
 
+/// Whether at least one relay refused this pass and every refusing relay
+/// specifically rejected the Welcome for insufficient proof of work (`pow:`).
+fn all_refused_for_pow(
+    fanout: &DurableTransportFanout,
+    attempted: &[TransportEndpoint],
+    report: Option<&TransportPublishReport>,
+) -> bool {
+    let mut saw_refusal = false;
+    for target in &fanout.targets {
+        if target.state == TransportFanoutAttemptState::Accepted
+            || !attempted.contains(&target.endpoint)
+        {
+            continue;
+        }
+        let Some(failure) = report.and_then(|report| {
+            report
+                .failed
+                .iter()
+                .find(|failure| failure.endpoint == target.endpoint)
+        }) else {
+            continue;
+        };
+        if !relay_refused(failure) {
+            continue;
+        }
+        saw_refusal = true;
+        if failure.rejection_category != Some(TransportEndpointRejectionCategory::Pow) {
+            return false;
+        }
+    }
+    saw_refusal
+}
+
 /// Why a pass whose relays answered `counts` fell short of `required_acks`;
 /// `None` when enough relays stored the Welcome or none was refused or
 /// unreachable.
 fn relay_problem(
     counts: WelcomeRelayCounts,
     required_acks: usize,
+    all_refused_pow: bool,
 ) -> Option<WelcomeDeliveryProblem> {
     if usize::try_from(counts.accepted).unwrap_or(usize::MAX) >= required_acks.max(1) {
         return None;
     }
     match (counts.refused > 0, counts.unreachable > 0) {
         (true, true) => Some(WelcomeDeliveryProblem::Mixed),
+        (true, false) if all_refused_pow => Some(WelcomeDeliveryProblem::ProofOfWorkRequired),
         (true, false) => Some(WelcomeDeliveryProblem::RefusedByRelays),
         (false, true) => Some(WelcomeDeliveryProblem::RelaysUnreachable),
         (false, false) => None,
@@ -610,9 +646,14 @@ mod tests {
             ..WelcomeRelayCounts::default()
         };
         assert_eq!(
-            relay_problem(counts, 2),
+            relay_problem(counts, 2, false),
             Some(WelcomeDeliveryProblem::RefusedByRelays)
         );
-        assert_eq!(relay_problem(counts, 1), None);
+        assert_eq!(
+            relay_problem(counts, 2, true),
+            Some(WelcomeDeliveryProblem::ProofOfWorkRequired)
+        );
+        assert_eq!(relay_problem(counts, 1, false), None);
+        assert_eq!(relay_problem(counts, 1, true), None);
     }
 }

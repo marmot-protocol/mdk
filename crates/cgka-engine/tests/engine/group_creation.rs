@@ -1698,6 +1698,7 @@ fn current_group_rejects_colliding_founding_welcome_delivery_ids_atomically() {
             message.id = colliding_id.clone();
             SealedWelcome {
                 local_id: welcome.local_id.clone(),
+                rewrap_material: None,
                 message,
             }
         })
@@ -1968,6 +1969,162 @@ fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
         ),
         "full group metadata is optional after the user deletes local history"
     );
+}
+
+#[test]
+fn reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::StorageError;
+
+    let clock = ManualConvergenceClock::new(0, 10_000);
+    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+
+    let mut alice = EngineBuilder::new(alice_storage)
+        .identity(pad32(b"reinit-wipe-default-alice"))
+        .account_identity_proof_signer(proof_signer(b"reinit-wipe-default-alice"))
+        .protocol_profile(ProtocolProfile::Current)
+        .peeler(Box::new(MockPeeler))
+        .convergence_clock(Arc::new(clock.clone()))
+        .build()
+        .expect("build alice");
+    let mut bob = EngineBuilder::new(bob_storage.clone())
+        .identity(pad32(b"reinit-wipe-default-bob"))
+        .account_identity_proof_signer(proof_signer(b"reinit-wipe-default-bob"))
+        .protocol_profile(ProtocolProfile::Current)
+        .peeler(Box::new(MockPeeler))
+        .convergence_clock(Arc::new(clock.clone()))
+        .build()
+        .expect("build bob");
+
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let (old_gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "reinit default wipe guard".into(),
+            description: String::new(),
+            members: vec![bob_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    let wires = seal_and_bind(&mut alice, &welcomes);
+    assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+
+    // Record authenticated ReInit lineage edge G_old -> G_new on Bob, wipe local
+    // history for G_old, and reopen Bob.
+    let new_gid = GroupId::new(vec![0x77; 16]);
+    bob_storage
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: old_gid.clone(),
+            successor_group_id: new_gid.clone(),
+            old_group_epoch: cgka_traits::types::EpochId(0),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(10),
+        })
+        .unwrap();
+
+    drop(bob);
+    assert!(
+        bob_storage
+            .delete_local_group_data(&hex::encode(old_gid.as_slice()))
+            .unwrap()
+            .did_delete()
+    );
+    assert!(matches!(
+        bob_storage.get_group(&old_gid),
+        Err(StorageError::NotFound)
+    ));
+    assert!(bob_storage.reinit_successor(&old_gid).unwrap().is_some());
+
+    let mut reopened = build_profile_client_on_storage(
+        b"reinit-wipe-default-bob",
+        bob_storage.clone(),
+        ProtocolProfile::Current,
+    );
+    reopened.hydrate_all_stored_groups().unwrap();
+    assert!(matches!(
+        reopened.epoch_state(&old_gid),
+        Some(cgka_traits::EpochState::Reinitialized(_))
+    ));
+    assert!(reopened.live_group_ids().unwrap().is_empty());
+    assert!(reopened.quarantined_groups().is_empty());
+    assert!(matches!(
+        reopened.group_record(&old_gid),
+        Err(EngineError::Storage(StorageError::NotFound))
+    ));
+
+    // Alice removes Bob and sends a valid fresh Welcome into G_old; durable guard must reject it.
+    let SendResult::GroupEvolution {
+        pending: rm_pending,
+        ..
+    } = alice
+        .send(SendIntent::RemoveMembers {
+            group_id: old_gid.clone(),
+            members: vec![reopened.self_id()],
+        })
+        .unwrap()
+    else {
+        panic!("expected RemoveMembers");
+    };
+    alice.confirm_published(rm_pending).unwrap();
+    assert!(alice.advance_convergence(&old_gid).unwrap().is_empty());
+    clock.advance_ms(1_000);
+    assert!(alice.advance_convergence(&old_gid).unwrap().is_empty());
+
+    let fresh_bob_kp = reopened.fresh_key_package().unwrap();
+    let SendResult::GroupEvolution {
+        pending: inv_pending,
+        welcomes: old_welcomes,
+        ..
+    } = alice
+        .send(SendIntent::Invite {
+            group_id: old_gid.clone(),
+            key_packages: vec![fresh_bob_kp],
+            initial_admins: vec![],
+        })
+        .unwrap()
+    else {
+        panic!("expected Invite");
+    };
+    alice.confirm_published(inv_pending).unwrap();
+    let old_wires = seal_and_bind(&mut alice, &old_welcomes);
+    assert!(matches!(
+        join_raw(&mut reopened, old_wires[0].clone()),
+        Err(EngineError::InvalidWelcome)
+    ));
+    assert!(matches!(
+        reopened.group_record(&old_gid),
+        Err(EngineError::Storage(StorageError::NotFound))
+    ));
+
+    // Forgetting successor G_new must NOT erase wiped G_old's anti-rollback guard.
+    assert!(reopened.forget_group_local(&new_gid).unwrap());
+    assert!(bob_storage.reinit_successor(&old_gid).unwrap().is_some());
+    drop(reopened);
+
+    let mut after_forget_new = build_profile_client_on_storage(
+        b"reinit-wipe-default-bob",
+        bob_storage.clone(),
+        ProtocolProfile::Current,
+    );
+    after_forget_new.hydrate_all_stored_groups().unwrap();
+    assert!(matches!(
+        after_forget_new.epoch_state(&old_gid),
+        Some(cgka_traits::EpochState::Reinitialized(_))
+    ));
+    let mut redelivered = old_wires[0].clone();
+    redelivered.id = MessageId::new(b"old-branch-welcome-after-forget-new".to_vec());
+    assert!(matches!(
+        join_raw(&mut after_forget_new, redelivered),
+        Err(EngineError::InvalidWelcome)
+    ));
+
+    assert!(after_forget_new.forget_group_local(&old_gid).unwrap());
+    assert!(bob_storage.reinit_successor(&old_gid).unwrap().is_none());
 }
 
 /// The convergence pass that settles a device's own disband has no rival

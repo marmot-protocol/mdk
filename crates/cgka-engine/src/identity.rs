@@ -39,6 +39,13 @@ pub struct Identity {
     signers: BTreeMap<u16, SignatureKeyPair>,
     account_identity_proofs:
         BTreeMap<u16, crate::account_identity_proof::AccountIdentityProofMaterial>,
+    account_identity_proofs_v3: BTreeMap<u16, Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+enum StoredProofSlot {
+    V2,
+    V3,
 }
 
 impl Identity {
@@ -91,10 +98,52 @@ impl Identity {
     where
         S: CgkaStorageProvider,
     {
+        Self::load_or_generate_for_ciphersuites_with_v3(
+            default_ciphersuite,
+            extra_ciphersuites,
+            identity_bytes,
+            storage,
+            crypto,
+            protocol_profile,
+            created_at,
+            Some(proof_signer),
+            None,
+        )
+    }
+
+    /// Load or create an identity initializing `default_ciphersuite` plus each
+    /// suite in `extra_ciphersuites`, optionally including hybrid post-quantum
+    /// `0x8011` (`AccountIdentityProofV3Signer`) proofs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor; pairs optional classical v2 and hybrid v3 account-proof signers"
+    )]
+    pub(crate) fn load_or_generate_for_ciphersuites_with_v3<S>(
+        default_ciphersuite: Ciphersuite,
+        extra_ciphersuites: &[Ciphersuite],
+        identity_bytes: Vec<u8>,
+        storage: &S,
+        crypto: &impl OpenMlsCrypto,
+        protocol_profile: ProtocolProfile,
+        created_at: Timestamp,
+        proof_signer: Option<&dyn crate::account_identity_proof::AccountIdentityProofSigner>,
+        v3_signer: Option<&dyn crate::account_identity_proof::AccountIdentityProofV3Signer>,
+    ) -> Result<Self, String>
+    where
+        S: CgkaStorageProvider,
+    {
         // foundation/identity.md: the local Marmot identity is a 32-byte x-only
         // secp256k1 public key. Reject anything else before it can become a
         // credential other clients would also reject.
         validate_credential_identity(&identity_bytes).map_err(|e| e.to_string())?;
+        if protocol_profile == ProtocolProfile::Legacy && proof_signer.is_none() {
+            return Err(
+                "legacy protocol profile requires an account identity proof v2 signer".into(),
+            );
+        }
+        if proof_signer.is_none() && v3_signer.is_none() {
+            return Err("at least one account identity proof signer (v2 or v3) is required".into());
+        }
         let self_id = MemberId::new(identity_bytes);
         let mut identity = Self {
             default_ciphersuite,
@@ -102,16 +151,25 @@ impl Identity {
             self_id,
             signers: BTreeMap::new(),
             account_identity_proofs: BTreeMap::new(),
+            account_identity_proofs_v3: BTreeMap::new(),
         };
-        identity.ensure_ciphersuite(
+        identity.ensure_ciphersuite_with_v3(
             default_ciphersuite,
             storage,
             crypto,
             created_at,
             proof_signer,
+            v3_signer,
         )?;
         for &suite in extra_ciphersuites {
-            identity.ensure_ciphersuite(suite, storage, crypto, created_at, proof_signer)?;
+            identity.ensure_ciphersuite_with_v3(
+                suite,
+                storage,
+                crypto,
+                created_at,
+                proof_signer,
+                v3_signer,
+            )?;
         }
         Ok(identity)
     }
@@ -133,55 +191,133 @@ impl Identity {
     where
         S: CgkaStorageProvider,
     {
+        self.ensure_ciphersuite_with_v3(
+            ciphersuite,
+            storage,
+            crypto,
+            created_at,
+            Some(proof_signer),
+            None,
+        )
+    }
+
+    pub(crate) fn ensure_ciphersuite_with_v3<S>(
+        &mut self,
+        ciphersuite: Ciphersuite,
+        storage: &S,
+        crypto: &impl OpenMlsCrypto,
+        created_at: Timestamp,
+        proof_signer: Option<&dyn crate::account_identity_proof::AccountIdentityProofSigner>,
+        v3_signer: Option<&dyn crate::account_identity_proof::AccountIdentityProofV3Signer>,
+    ) -> Result<(), String>
+    where
+        S: CgkaStorageProvider,
+    {
         let scheme: SignatureScheme = ciphersuite.signature_algorithm();
         let scheme_id = scheme as u16;
         let suite_id = u16::from(ciphersuite);
+        let want_v2 = proof_signer.is_some();
+        let want_v3 = self.protocol_profile == ProtocolProfile::Current && v3_signer.is_some();
         if self.signers.contains_key(&scheme_id)
-            && self.account_identity_proofs.contains_key(&suite_id)
+            && (!want_v2 || self.account_identity_proofs.contains_key(&suite_id))
+            && (!want_v3 || self.account_identity_proofs_v3.contains_key(&suite_id))
         {
             return Ok(());
         }
 
+        let expected_pq_pubkey = v3_signer.map(|signer| signer.pq_public_key());
         let LoadedSchemeSigner {
             public_key,
             new_signer,
             existing_proof,
-        } = self.load_or_create_scheme_signer(ciphersuite, scheme, storage, crypto)?;
+            existing_proof_v3,
+        } = self.load_or_create_scheme_signer(
+            ciphersuite,
+            scheme,
+            storage,
+            crypto,
+            want_v2,
+            expected_pq_pubkey.as_ref(),
+        )?;
 
-        let account_identity_proof = if let Some(proof) = existing_proof {
-            proof
-        } else {
-            let proof = crate::account_identity_proof::account_identity_proof_material(
-                self.self_id.as_slice(),
-                &public_key,
-                ciphersuite,
-                scheme,
-                self.protocol_profile,
-                created_at.0,
-                proof_signer,
-            )
-            .map_err(|e| e.to_string())?;
-            if let crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
-                raw,
-            ) = &proof
-            {
-                crate::account_identity_proof::validate_current_proof_for_key(
-                    raw,
+        let account_identity_proof = if let Some(signer) = proof_signer {
+            if let Some(proof) = existing_proof {
+                Some(proof)
+            } else {
+                let proof = crate::account_identity_proof::account_identity_proof_material(
                     self.self_id.as_slice(),
                     &public_key,
                     ciphersuite,
+                    scheme,
+                    self.protocol_profile,
+                    created_at.0,
+                    signer,
                 )
                 .map_err(|e| e.to_string())?;
-                self.persist_current_proof(scheme_id, suite_id, &public_key, raw, storage)?;
+                if let crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
+                    raw,
+                ) = &proof
+                {
+                    crate::account_identity_proof::validate_current_proof_for_key(
+                        raw,
+                        self.self_id.as_slice(),
+                        &public_key,
+                        ciphersuite,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.persist_current_proof(
+                        scheme_id,
+                        suite_id,
+                        &public_key,
+                        raw,
+                        StoredProofSlot::V2,
+                        storage,
+                    )?;
+                }
+                Some(proof)
             }
-            proof
+        } else {
+            None
+        };
+
+        let account_identity_proof_v3 = if self.protocol_profile == ProtocolProfile::Current
+            && let Some(signer) = v3_signer
+        {
+            if let Some(proof_v3) = existing_proof_v3 {
+                Some(proof_v3)
+            } else {
+                let raw_v3 = crate::account_identity_proof::account_identity_proof_v3_component(
+                    self.self_id.as_slice(),
+                    &public_key,
+                    ciphersuite,
+                    scheme,
+                    created_at.0,
+                    signer,
+                )
+                .map_err(|e| e.to_string())?;
+                self.persist_current_proof(
+                    scheme_id,
+                    suite_id,
+                    &public_key,
+                    &raw_v3,
+                    StoredProofSlot::V3,
+                    storage,
+                )?;
+                Some(raw_v3)
+            }
+        } else {
+            None
         };
 
         if let Some(signer) = new_signer {
             self.signers.insert(scheme_id, signer);
         }
-        self.account_identity_proofs
-            .insert(suite_id, account_identity_proof);
+        if let Some(proof) = account_identity_proof {
+            self.account_identity_proofs.insert(suite_id, proof);
+        }
+        if let Some(proof_v3) = account_identity_proof_v3 {
+            self.account_identity_proofs_v3.insert(suite_id, proof_v3);
+        }
         Ok(())
     }
 
@@ -191,6 +327,8 @@ impl Identity {
         scheme: SignatureScheme,
         storage: &S,
         crypto: &impl OpenMlsCrypto,
+        load_v2: bool,
+        expected_pq_pubkey: Option<&[u8; cgka_traits::app_components::ML_DSA_44_PUBLIC_KEY_LEN]>,
     ) -> Result<LoadedSchemeSigner, String> {
         let scheme_id = scheme as u16;
         let suite_id = u16::from(ciphersuite);
@@ -242,27 +380,49 @@ impl Identity {
                     (public_key, Some(signer))
                 };
 
-                let retained = binding
-                    .account_identity_proof(suite_id)
-                    .filter(|proof| {
-                        self.protocol_profile == ProtocolProfile::Current
-                            && crate::account_identity_proof::validate_current_proof_for_key(
-                                proof,
-                                self.self_id.as_slice(),
-                                &public_key,
-                                ciphersuite,
+                let retained = if load_v2 {
+                    binding
+                        .account_identity_proof(suite_id)
+                        .filter(|proof| {
+                            self.protocol_profile == ProtocolProfile::Current
+                                && crate::account_identity_proof::validate_current_proof_for_key(
+                                    proof,
+                                    self.self_id.as_slice(),
+                                    &public_key,
+                                    ciphersuite,
+                                )
+                                .is_ok()
+                        })
+                        .map(|proof| {
+                            crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
+                                proof.to_vec(),
                             )
-                            .is_ok()
-                    })
-                    .map(|proof| {
-                        crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
-                            proof.to_vec(),
-                        )
-                    });
+                        })
+                } else {
+                    None
+                };
+                let retained_v3 = if let Some(expected_pq) = expected_pq_pubkey {
+                    binding
+                        .account_identity_proof_v3(suite_id)
+                        .filter(|proof| {
+                            self.protocol_profile == ProtocolProfile::Current
+                                && crate::account_identity_proof::validate_v3_proof_for_key(
+                                    proof,
+                                    self.self_id.as_slice(),
+                                    &public_key,
+                                    ciphersuite,
+                                )
+                                .is_ok_and(|decoded| &decoded.pq_pubkey == expected_pq)
+                        })
+                        .map(|proof| proof.to_vec())
+                } else {
+                    None
+                };
                 Ok(LoadedSchemeSigner {
                     public_key,
                     new_signer,
                     existing_proof: retained,
+                    existing_proof_v3: retained_v3,
                 })
             })
             .map_err(|err| err.0)
@@ -274,6 +434,7 @@ impl Identity {
         suite_id: u16,
         public_key: &[u8],
         raw_proof: &[u8],
+        slot: StoredProofSlot,
         storage: &S,
     ) -> Result<(), String> {
         storage
@@ -291,7 +452,14 @@ impl Identity {
                     None => binding.set_signature_public_key(scheme_id, public_key.to_vec()),
                     Some(_) => {}
                 }
-                binding.set_account_identity_proof(suite_id, raw_proof.to_vec());
+                match slot {
+                    StoredProofSlot::V2 => {
+                        binding.set_account_identity_proof(suite_id, raw_proof.to_vec());
+                    }
+                    StoredProofSlot::V3 => {
+                        binding.set_account_identity_proof_v3(suite_id, raw_proof.to_vec());
+                    }
+                }
                 tx.put_account_device_signer(&binding)?;
                 Ok(())
             })
@@ -351,6 +519,28 @@ impl Identity {
         self.account_identity_proofs.get(&u16::from(ciphersuite))
     }
 
+    pub(crate) fn account_identity_proof_v3_for_ciphersuite(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Option<&[u8]> {
+        self.account_identity_proofs_v3
+            .get(&u16::from(ciphersuite))
+            .map(Vec::as_slice)
+    }
+
+    pub(crate) fn account_proof_set_for_ciphersuite(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> crate::account_identity_proof::AccountProofSet {
+        let suite_id = u16::from(ciphersuite);
+        let v2 = matches!(
+            self.account_identity_proofs.get(&suite_id),
+            Some(crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(_))
+        );
+        let v3 = self.account_identity_proofs_v3.contains_key(&suite_id);
+        crate::account_identity_proof::AccountProofSet { v2, v3 }
+    }
+
     pub(crate) fn signer(&self) -> &SignatureKeyPair {
         self.signer_for_ciphersuite(self.default_ciphersuite)
             .expect("default ciphersuite signer is initialized during Identity construction")
@@ -372,32 +562,86 @@ impl Identity {
         supported_app_components: &cgka_traits::app_components::AppComponentSet,
         device_tag: Option<Vec<u8>>,
     ) -> Result<Extensions<LeafNode>, EngineError> {
-        let proof = self
-            .account_identity_proof_for(ciphersuite)
-            .ok_or_else(|| {
-                EngineError::Other(format!(
-                    "missing account identity proof for ciphersuite 0x{:04x}",
-                    u16::from(ciphersuite)
-                ))
-            })?;
-        let extensions = match proof {
-            crate::account_identity_proof::AccountIdentityProofMaterial::LegacyExtension(
-                extension,
-            ) => vec![
-                crate::app_components::leaf_app_components_extension(
-                    supported_app_components,
-                    None,
-                    device_tag,
-                )?,
-                extension.clone(),
-            ],
-            crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
-                component,
-            ) => vec![crate::app_components::leaf_app_components_extension(
-                supported_app_components,
-                Some(component),
-                device_tag,
-            )?],
+        self.leaf_extensions_for_with_options(
+            ciphersuite,
+            supported_app_components,
+            device_tag,
+            None,
+            None,
+        )
+    }
+
+    /// Extensions for a new own `LeafNode` for `ciphersuite`, optionally
+    /// embedding `LeafNode[0x8010]` and/or `LeafNode[0x8013]` (`LeafInstanceV1`).
+    pub(crate) fn leaf_extensions_for_with_options(
+        &self,
+        ciphersuite: Ciphersuite,
+        supported_app_components: &cgka_traits::app_components::AppComponentSet,
+        device_tag: Option<Vec<u8>>,
+        reinit_leaf_proof: Option<Vec<u8>>,
+        leaf_instance: Option<cgka_traits::app_components::LeafInstanceV1>,
+    ) -> Result<Extensions<LeafNode>, EngineError> {
+        let extensions = match self.protocol_profile {
+            ProtocolProfile::Legacy => {
+                let Some(
+                    crate::account_identity_proof::AccountIdentityProofMaterial::LegacyExtension(
+                        extension,
+                    ),
+                ) = self.account_identity_proof_for(ciphersuite)
+                else {
+                    return Err(EngineError::Other(format!(
+                        "missing legacy account identity proof for ciphersuite 0x{:04x}",
+                        u16::from(ciphersuite)
+                    )));
+                };
+                vec![
+                    crate::app_components::leaf_app_components_extension_with_options(
+                        supported_app_components,
+                        None,
+                        None,
+                        device_tag,
+                        reinit_leaf_proof,
+                        leaf_instance,
+                    )?,
+                    extension.clone(),
+                ]
+            }
+            ProtocolProfile::Current => {
+                let v2_component = match self.account_identity_proof_for(ciphersuite) {
+                    Some(
+                        crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
+                            raw,
+                        ),
+                    ) => Some(raw.as_slice()),
+                    Some(
+                        crate::account_identity_proof::AccountIdentityProofMaterial::LegacyExtension(
+                            _,
+                        ),
+                    ) => {
+                        return Err(EngineError::Other(
+                            "legacy proof material cannot back current-profile leaf".into(),
+                        ));
+                    }
+                    None => None,
+                };
+                let v3_component = self.account_identity_proof_v3_for_ciphersuite(ciphersuite);
+                if v2_component.is_none() && v3_component.is_none() {
+                    return Err(EngineError::Other(format!(
+                        "missing account identity proof for ciphersuite 0x{:04x}",
+                        u16::from(ciphersuite)
+                    )));
+                }
+                vec![
+                    crate::app_components::leaf_app_components_extension_with_options(
+                        supported_app_components,
+                        v2_component,
+                        v3_component,
+                        device_tag,
+                        reinit_leaf_proof,
+                        leaf_instance,
+                    )?,
+                ]
+            }
         };
         Extensions::from_vec(extensions)
             .map_err(|error| EngineError::Backend(format!("leaf extensions: {error:?}")))
@@ -408,6 +652,7 @@ struct LoadedSchemeSigner {
     public_key: Vec<u8>,
     new_signer: Option<SignatureKeyPair>,
     existing_proof: Option<crate::account_identity_proof::AccountIdentityProofMaterial>,
+    existing_proof_v3: Option<Vec<u8>>,
 }
 
 struct IdentityTxError(String);

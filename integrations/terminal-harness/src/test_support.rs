@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use std::env;
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;

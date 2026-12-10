@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use crate::runtime::attachment_controls::TransferWaitForTest;
 use crate::{AttachmentMigrationState, MarmotApp};
@@ -28,6 +33,7 @@ fn group(pending: bool) -> StoredAccountGroup {
         nostr_routing_last_epoch: 0,
         prior_nostr_routes: vec![],
         self_membership: Default::default(),
+        reinitialized: false,
         components: vec![storage_sqlite::StoredAccountGroupComponent {
             component_id: crate::NOSTR_ROUTING_COMPONENT_ID,
             component_name: "marmot.group.nostr.routing.v1".into(),

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use async_trait::async_trait;
 use cgka_traits::{MemberId, TransportAdapterError};
@@ -11496,6 +11501,7 @@ async fn definitive_repair_refusal_surfaces_findings_and_offers_escape_hatch() {
             kind: Kind::TerminalRejected,
             rejection_category: Some(Cat::Blocked),
             size_class: None,
+            required_pow_difficulty: None,
             pre_send: false,
         },
     );
@@ -11507,6 +11513,7 @@ async fn definitive_repair_refusal_surfaces_findings_and_offers_escape_hatch() {
             kind: Kind::RetryableUnavailable,
             rejection_category: Some(Cat::RateLimited),
             size_class: None,
+            required_pow_difficulty: None,
             pre_send: false,
         },
     );
@@ -11563,6 +11570,7 @@ async fn definitive_repair_refusal_surfaces_findings_and_offers_escape_hatch() {
             kind: Kind::PossiblyExposed,
             rejection_category: None,
             size_class: None,
+            required_pow_difficulty: None,
             pre_send: false,
         },
     );
@@ -11574,6 +11582,7 @@ async fn definitive_repair_refusal_surfaces_findings_and_offers_escape_hatch() {
             kind: Kind::PossiblyExposed,
             rejection_category: None,
             size_class: None,
+            required_pow_difficulty: None,
             pre_send: false,
         },
     );
@@ -11602,6 +11611,7 @@ async fn definitive_repair_refusal_surfaces_findings_and_offers_escape_hatch() {
                 kind: Kind::TerminalRejected,
                 rejection_category: Some(Cat::Blocked),
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: false,
             },
         );
@@ -11651,6 +11661,7 @@ async fn write_refused_key_package_surfaces_findings_and_recovers_after_relay_ed
             kind: Kind::TerminalRejected,
             rejection_category: Some(Cat::Blocked),
             size_class: None,
+            required_pow_difficulty: None,
             pre_send: false,
         },
     );
@@ -11834,6 +11845,7 @@ async fn interrupted_repair_publish_stays_exposed_even_if_retry_is_blocked() {
             rejection_category: Some(Cat::Blocked),
             reason: "blocked: no".into(),
             size_class: None,
+            required_pow_difficulty: None,
             pre_send: false,
         },
     );
@@ -12079,6 +12091,7 @@ async fn legacy_signed_checking_repair_stays_exposed_on_blocked_retry() {
             rejection_category: Some(Cat::Blocked),
             reason: "blocked: no".into(),
             size_class: None,
+            required_pow_difficulty: None,
             pre_send: false,
         },
     );
@@ -14035,6 +14048,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
                 rejection_category: Some(Cat::Blocked),
                 reason: "blocked: policy".into(),
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: false,
             },
         );
@@ -14197,6 +14211,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
                 rejection_category: Some(Cat::Blocked),
                 reason: "blocked: policy".into(),
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: false,
             },
         );
@@ -14304,6 +14319,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
                 rejection_category: Some(Cat::Blocked),
                 reason: "blocked: policy".into(),
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: false,
             },
         );
@@ -14365,6 +14381,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
                 rejection_category: Some(Cat::Blocked),
                 reason: "blocked: policy".into(),
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: false,
             },
         );

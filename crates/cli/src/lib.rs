@@ -38,7 +38,7 @@ const PRIVATE_DIR_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
 pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
+    create_missing_dirs_private(path)?;
     #[cfg(unix)]
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
     Ok(())
@@ -82,7 +82,13 @@ pub(crate) fn write_private_output_file(
 
 /// `create_dir_all` whose newly created directories are `0700`. Directories
 /// that already exist are left exactly as found: `DirBuilder::recursive` does
-/// not revisit them, so no existing mode is changed.
+/// not revisit them, so no existing mode is changed. Unlike
+/// `fs_private::create_missing_dirs_private`, it follows symlinks: an
+/// `--output` or `--logs-dir` the caller chose may go through one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "caller-chosen paths may traverse symlinks; DirBuilderExt::mode creates each new directory 0700"
+)]
 fn create_missing_dirs_private(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -91,6 +97,10 @@ fn create_missing_dirs_private(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "caller-chosen output paths may be symlinks; OpenOptionsExt::mode creates the file 0600"
+)]
 fn write_private_file_contents(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -103,6 +113,10 @@ fn write_private_file_contents(path: &Path, bytes: impl AsRef<[u8]>) -> std::io:
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a caller-chosen --logs-dir may traverse symlinks; OpenOptionsExt::mode creates the log 0600"
+)]
 pub(crate) fn open_private_append_file(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = private_parent_dir(path) {
         create_private_dir_all(parent)?;
@@ -1646,6 +1660,10 @@ pub(crate) fn usage_diagnostics_command(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};

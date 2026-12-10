@@ -9,13 +9,38 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use cgka_traits::GroupId;
+use sha2::{Digest, Sha256};
 use storage_sqlite::AccountGroupPushGossipState;
+
+/// Above this member count, join-window push announces add a deterministic
+/// per-member spread so large-group joiners do not fire simultaneously at the
+/// end of the 2-minute base window (mdk#2102).
+const PUSH_JOIN_WINDOW_JITTER_THRESHOLD: usize = 10;
+const PUSH_JOIN_WINDOW_JITTER_PER_MEMBER_MS: u64 = 3_000;
+const PUSH_JOIN_WINDOW_JITTER_CAP_MS: u64 = 15 * 60 * 1_000;
 
 use super::PushGossipGate;
 use crate::AppError;
 use crate::client::AppClient;
 use crate::messages::AppMessageIntent;
 use crate::notifications;
+
+pub(super) enum PushShareTarget<'a> {
+    V1(&'a notifications::GroupPushTokenRecord),
+    V2 {
+        stored: &'a notifications::StoredGroupPushTokenV2,
+        server_key_id: [u8; 8],
+    },
+}
+
+impl<'a> PushShareTarget<'a> {
+    fn group_id_hex(&self) -> &'a str {
+        match self {
+            Self::V1(record) => &record.group_id_hex,
+            Self::V2 { stored, .. } => &stored.record.group_id_hex,
+        }
+    }
+}
 
 /// How long a device's push join window lasts once its join completes, how
 /// long it may go without announcing in a group it sends to, how it tells
@@ -214,11 +239,46 @@ enum PushJoinWindow {
 }
 
 impl PushAnnounceTiming {
-    fn join_window(&self, state: Option<&AccountGroupPushGossipState>) -> PushJoinWindow {
+    fn effective_join_window_ms(
+        &self,
+        member_count: usize,
+        group_id: &[u8],
+        self_id: &[u8],
+    ) -> i64 {
+        let base_ms = millis(self.join_window);
+        if self.join_window.is_zero() || member_count <= PUSH_JOIN_WINDOW_JITTER_THRESHOLD {
+            return base_ms;
+        }
+        let max_jitter_ms = (member_count as u64)
+            .saturating_mul(PUSH_JOIN_WINDOW_JITTER_PER_MEMBER_MS)
+            .min(PUSH_JOIN_WINDOW_JITTER_CAP_MS);
+        let mut hasher = Sha256::new();
+        hasher.update(b"marmot-push-join-window-jitter-v1");
+        hasher.update((group_id.len() as u64).to_be_bytes());
+        hasher.update(group_id);
+        hasher.update((self_id.len() as u64).to_be_bytes());
+        hasher.update(self_id);
+        let digest = hasher.finalize();
+        let raw = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let jitter_ms = raw % max_jitter_ms.saturating_add(1);
+        base_ms.saturating_add(i64::try_from(jitter_ms).unwrap_or(i64::MAX))
+    }
+
+    fn join_window(
+        &self,
+        state: Option<&AccountGroupPushGossipState>,
+        member_count: usize,
+        group_id: &[u8],
+        self_id: &[u8],
+    ) -> PushJoinWindow {
         let Some(state) = state.filter(|state| state.joining_since_ms.is_some()) else {
             return PushJoinWindow::Closed;
         };
-        if state.joined_at_ms.is_some() && state.join_window_counted_ms >= millis(self.join_window)
+        if state.joined_at_ms.is_some()
+            && state.join_window_counted_ms
+                >= self.effective_join_window_ms(member_count, group_id, self_id)
         {
             PushJoinWindow::Ended
         } else {
@@ -229,34 +289,28 @@ impl PushAnnounceTiming {
     /// Whether a group message sent now owes the group the periodic announce:
     /// the join window is over and the device has not announced there within
     /// the interval, or ever.
-    fn periodic_due(&self, state: Option<&AccountGroupPushGossipState>, now_ms: i64) -> bool {
-        self.join_window(state) != PushJoinWindow::Open
+    fn periodic_due(
+        &self,
+        join_window: PushJoinWindow,
+        state: Option<&AccountGroupPushGossipState>,
+        now_ms: i64,
+    ) -> bool {
+        join_window != PushJoinWindow::Open
             && state
                 .and_then(|state| state.last_announced_at_ms)
                 .is_none_or(|announced| now_ms.saturating_sub(announced) >= millis(self.interval))
     }
 }
 
-/// How a device shares its push record in a group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PushShareForm {
-    /// A plain self-update, with no `have`.
-    Plain,
-    /// An announce. Once published, it settles the owed announce stored as
-    /// `settles_owed`, unless another was owed since.
-    Announce { settles_owed: i64 },
-    /// Not now: what the choice needs could not be read, or the announce owed
-    /// could not be recorded. The share stays pending for its retry.
-    Defer,
-}
-
 /// An announce the runtime accepted into a group's outbox without publishing
-/// it.
+/// it. A coexistence announce goes out as a v2 ask and a v1 announce, and
+/// counts as published only once every part the outbox holds is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AcceptedPushAnnounce {
     /// The join window it was sent in.
     pub(crate) joining_since_ms: Option<i64>,
-    pub(crate) app_event_id: String,
+    /// The app events of its parts still in the outbox.
+    pub(crate) app_event_ids: Vec<String>,
     /// The owed announce it was built under: once published, it settles that
     /// debt if nothing was owed since.
     pub(crate) settles_owed: Option<i64>,
@@ -267,61 +321,78 @@ fn millis(duration: Duration) -> i64 {
 }
 
 impl AppClient {
-    /// How this device shares `record` in `group_id`. A new or changed record
-    /// after the join window, or with none opened, owes the group an
-    /// announce, recorded before anything is sent. It goes in this share
-    /// unless an announce of this device's waits in the group's outbox or the
-    /// device has not been able to fetch for the settle time; then the share
-    /// is a plain self-update, which is always valid, and the announce owed
-    /// is sent once it can be. Inside the window, and when re-sharing a record
-    /// members may have, the share is a plain self-update too. When what the
-    /// decision needs cannot be read, or the debt cannot be recorded, the
-    /// share waits, so its retry decides again.
-    pub(super) fn push_share_form(
+    /// Evaluate `group_id`'s push join window, reading the group's live member
+    /// count only while a join window is actually open (`joining_since_ms` is
+    /// set). Join-window announces — including `tokens: []` — carry `have` so
+    /// ranked peers can repair missing push tokens for this joiner.
+    fn push_join_window(
         &self,
         group_id: &GroupId,
-        record: &notifications::GroupPushTokenRecord,
-    ) -> PushShareForm {
+        state: Option<&AccountGroupPushGossipState>,
+    ) -> PushJoinWindow {
+        if state.is_none_or(|state| state.joining_since_ms.is_none()) {
+            return PushJoinWindow::Closed;
+        }
+        let member_count = self
+            .runtime
+            .group_record(group_id)
+            .map(|group| group.members.len())
+            .unwrap_or_else(|_| {
+                self.stored_group(group_id)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |group| group.members.len())
+            });
+        let self_id = self.runtime.self_id();
+        self.push_announce_timing.join_window(
+            state,
+            member_count,
+            group_id.as_slice(),
+            self_id.as_slice(),
+        )
+    }
+
+    /// Whether this device can share `target` in `group_id` now, as a plain
+    /// self-update. A new or changed record after the join window, or with
+    /// none opened, owes the group an announce, recorded here before anything
+    /// is sent; `send_push_announce` sends it once it can, as the only path
+    /// that builds announces. When what the decision needs cannot be read, or
+    /// the debt cannot be recorded, the share waits, so its retry decides
+    /// again.
+    pub(super) fn push_share_ready(&self, group_id: &GroupId, target: PushShareTarget<'_>) -> bool {
+        let group_id_hex = target.group_id_hex();
         let state = match self
             .app
-            .group_push_gossip_state(&self.state.label, &record.group_id_hex)
+            .group_push_gossip_state(&self.state.label, group_id_hex)
         {
             Ok(state) => state,
             Err(error) => {
                 tracing::warn!(
                     target: "marmot_app::notifications",
-                    method = "push_share_form",
+                    method = "push_share_ready",
                     error_kind = error.privacy_safe_kind(),
                     "push join window read failed",
                 );
-                return PushShareForm::Defer;
+                return false;
             }
         };
-        if self.push_announce_timing.join_window(state.as_ref()) == PushJoinWindow::Open {
-            return PushShareForm::Plain;
+        if self.push_join_window(group_id, state.as_ref()) == PushJoinWindow::Open {
+            return true;
         }
-        match self.is_new_own_push_record(record) {
-            Some(true) => {}
-            Some(false) => return PushShareForm::Plain,
-            None => return PushShareForm::Defer,
-        }
-        let Ok(owed) = self.record_push_announce_owed(group_id, notifications::unix_now_ms())
-        else {
-            return PushShareForm::Defer;
+        let is_new = match target {
+            PushShareTarget::V1(record) => self.is_new_own_push_record(record),
+            PushShareTarget::V2 {
+                stored,
+                server_key_id,
+            } => self.is_new_own_push_record_v2(stored, server_key_id),
         };
-        // No debt without a projected membership; the send decides the rest.
-        let Some(settles_owed) = owed else {
-            return PushShareForm::Plain;
-        };
-        if self.announce_left_in_outbox(group_id, state.as_ref())
-            || !self.push_fetch_clock.settled(
-                self.push_announce_timing.catch_up_settle,
-                self.push_now_ms(),
-            )
-        {
-            return PushShareForm::Plain;
+        match is_new {
+            Some(true) => self
+                .record_push_announce_owed(group_id, notifications::unix_now_ms())
+                .is_ok(),
+            Some(false) => true,
+            None => false,
         }
-        PushShareForm::Announce { settles_owed }
     }
 
     /// Record that this device owes `group_id` an announce as of
@@ -501,9 +572,10 @@ impl AppClient {
             }
         };
         let now_ms = notifications::unix_now_ms();
+        let join_window = self.push_join_window(group_id, state.as_ref());
         if self
             .push_announce_timing
-            .periodic_due(state.as_ref(), now_ms)
+            .periodic_due(join_window, state.as_ref(), now_ms)
             && !self.announce_left_in_outbox(group_id, state.as_ref())
             && matches!(
                 self.record_push_announce_owed(group_id, now_ms),
@@ -536,7 +608,7 @@ impl AppClient {
             let Ok(group_id) = hex::decode(&state.group_id_hex).map(GroupId::new) else {
                 continue;
             };
-            if self.push_announce_timing.join_window(Some(&state)) == PushJoinWindow::Ended
+            if self.push_join_window(&group_id, Some(&state)) == PushJoinWindow::Ended
                 && !self.announce_left_in_outbox(&group_id, Some(&state))
             {
                 owed.insert(state.group_id_hex, state.announce_owed_at_ms);
@@ -549,7 +621,7 @@ impl AppClient {
             let Ok(group_id) = hex::decode(&state.group_id_hex).map(GroupId::new) else {
                 continue;
             };
-            if self.push_announce_timing.join_window(Some(&state)) != PushJoinWindow::Open
+            if self.push_join_window(&group_id, Some(&state)) != PushJoinWindow::Open
                 && !self.announce_left_in_outbox(&group_id, Some(&state))
             {
                 owed.insert(state.group_id_hex, state.announce_owed_at_ms);
@@ -573,14 +645,14 @@ impl AppClient {
             })
     }
 
-    /// The runtime accepted the announce `app_event_id` in `group_id`, built
-    /// under the owed announce `settles_owed`, into the outbox without
-    /// publishing it: send no other there in this join window until the
-    /// outbox publishes or drops it.
-    pub(super) fn note_push_announce_left_in_outbox(
+    /// The runtime accepted the announce whose parts are `app_event_ids` in
+    /// `group_id`, built under the owed announce `settles_owed`, into the
+    /// outbox without publishing them: send no other there in this join
+    /// window until the outbox publishes them all or drops one.
+    fn note_push_announce_left_in_outbox(
         &mut self,
         group_id: &GroupId,
-        app_event_id: String,
+        app_event_ids: Vec<String>,
         settles_owed: Option<i64>,
     ) {
         let joining_since_ms = match self
@@ -602,17 +674,17 @@ impl AppClient {
             group_id.clone(),
             AcceptedPushAnnounce {
                 joining_since_ms,
-                app_event_id,
+                app_event_ids,
                 settles_owed,
             },
         );
     }
 
     /// Settle the announces this client left in an outbox that `effects`
-    /// report published or dropped. A published one counts as an announce
-    /// published at once, unless a Welcome has opened a new join window
-    /// since, which owes its own. A dropped one lifts the hold, and the
-    /// announce it was sent for, still owed, is sent again.
+    /// report published or dropped. One whose parts have all published counts
+    /// as an announce published at once, unless a Welcome has opened a new
+    /// join window since, which owes its own. A dropped part lifts the hold,
+    /// and the announce it was sent for, still owed, is sent again.
     pub(crate) fn settle_accepted_push_announces(
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
@@ -629,20 +701,28 @@ impl AppClient {
             .iter()
             .map(|failed| (&failed.group_id, &failed.app_event_id, false));
         for (group_id, app_event_id, was_published) in published.chain(dropped) {
-            if self
-                .accepted_push_announces
-                .get(group_id)
-                .is_none_or(|accepted| accepted.app_event_id != *app_event_id)
-            {
+            let Some(accepted) = self.accepted_push_announces.get_mut(group_id) else {
+                continue;
+            };
+            let Some(part) = accepted
+                .app_event_ids
+                .iter()
+                .position(|id| id == app_event_id)
+            else {
+                continue;
+            };
+            if !was_published {
+                self.accepted_push_announces.remove(group_id);
+                self.push_registration_share_queued = true;
+                continue;
+            }
+            accepted.app_event_ids.swap_remove(part);
+            if !accepted.app_event_ids.is_empty() {
                 continue;
             }
             let Some(accepted) = self.accepted_push_announces.remove(group_id) else {
                 continue;
             };
-            if !was_published {
-                self.push_registration_share_queued = true;
-                continue;
-            }
             match self
                 .app
                 .group_push_gossip_state(&self.state.label, &hex::encode(group_id.as_slice()))
@@ -722,11 +802,11 @@ impl AppClient {
                 continue;
             }
             match self.send_push_announce(&group_id).await {
-                Ok((cgka_traits::SendAcceptDisposition::Published, _)) => {
+                Ok(left_in_outbox) if left_in_outbox.is_empty() => {
                     pending |= !self.record_push_announce(&group_id, settles_owed);
                 }
-                Ok((_, app_event_id)) => {
-                    self.note_push_announce_left_in_outbox(&group_id, app_event_id, settles_owed);
+                Ok(left_in_outbox) => {
+                    self.note_push_announce_left_in_outbox(&group_id, left_in_outbox, settles_owed);
                 }
                 // The group's state changed since it was checked; the next
                 // check sends the announce or finds the group gone.
@@ -779,29 +859,163 @@ impl AppClient {
     }
 
     /// Send an announce carrying this device's own stored records in
-    /// `group_id`, or `tokens: []` when it has none. Returns how the runtime
-    /// accepted it, and its app event id.
-    async fn send_push_announce(
+    /// `group_id`, or `tokens: []` when it has none. This is the only path that
+    /// builds announces: a registration share sends records only. In a
+    /// coexistence group the announce has a v2 part and a v1 part, each asking
+    /// the peers that hold only that version. Returns the app event ids of the
+    /// parts the runtime left in the outbox, empty when all published.
+    async fn send_push_announce(&mut self, group_id: &GroupId) -> Result<Vec<String>, AppError> {
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let ctx = self.runtime.group_push_v2_context(group_id)?;
+        let policy = self.push_group_policy(&ctx);
+        let account = self.app.account_home().account(&self.state.label)?;
+        let member_id_hex = account.account_id_hex;
+        let canonical = super::canonical_push_binding_set(&ctx);
+
+        let held_v2 = self
+            .app
+            .active_group_push_tokens_v2(&self.state.label, &group_id_hex)?
+            .into_iter()
+            .filter(|stored| super::push_v2_token_matches_canonical(stored, &canonical))
+            .collect::<Vec<_>>();
+        let tombstones_v2 = self
+            .app
+            .active_group_push_token_tombstones_v2(&self.state.label, &group_id_hex)?
+            .into_iter()
+            .filter(|tombstone| super::push_v2_tombstone_matches_canonical(tombstone, &canonical))
+            .collect::<Vec<_>>();
+        // Ask in v2 whenever an upgraded peer could hold v2 records, even with no
+        // local server KEM or held records: peers may have retired their v1
+        // records, so a v1-only ask from an empty device would never reach them.
+        let group_has_v2_peer = super::group_has_push_v2_peer(&ctx);
+        let send_v2 = policy == super::PushGroupPolicy::V2Only
+            || group_has_v2_peer
+            || !held_v2.is_empty()
+            || !tombstones_v2.is_empty();
+
+        // Coexistence keeps a v1 part too: an upgraded peer whose server lacks
+        // `0x647a` still publishes only a v1 record.
+        let send_v1 = policy == super::PushGroupPolicy::Coexistence;
+
+        if !send_v2 && !send_v1 {
+            return Err(AppError::InvalidPushGossip(
+                "no push announce version selected".into(),
+            ));
+        }
+        let mut left_in_outbox = Vec::new();
+
+        if send_v2 {
+            let own_binding = super::PushV2LeafBinding::own(&member_id_hex, &ctx);
+            let own_v2 = held_v2
+                .iter()
+                .filter(|stored| {
+                    own_binding
+                        .as_ref()
+                        .is_some_and(|own| own.holds_token(stored))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let content =
+                self.build_push_announce_v2(group_id, &own_v2, &held_v2, &tombstones_v2)?;
+            let (event, summary) = self
+                .send_app_event(
+                    group_id,
+                    AppMessageIntent::PushTokenUpdate {
+                        version: notifications::PushGossipVersion::V2,
+                        content,
+                    },
+                )
+                .await?;
+            if summary.accept_disposition != cgka_traits::SendAcceptDisposition::Published {
+                left_in_outbox.push(event.id);
+            }
+        }
+
+        if send_v1 && let Some(event_id) = self.send_push_announce_v1_part(group_id, &ctx).await? {
+            left_in_outbox.push(event_id);
+        }
+
+        Ok(left_in_outbox)
+    }
+
+    /// The `marmot-push-v1` part of an announce in a coexistence group: this
+    /// device's own v1 records and a `have` of every v1 record and tombstone
+    /// it holds. Returns its app event id when the runtime left it in the
+    /// outbox. Goes away with `marmot-push-v1`.
+    async fn send_push_announce_v1_part(
         &mut self,
         group_id: &GroupId,
-    ) -> Result<(cgka_traits::SendAcceptDisposition, String), AppError> {
-        let (member_id_hex, leaf_index) = self.local_member_leaf(group_id)?;
-        let own = self
+        ctx: &marmot_session::GroupPushV2Context,
+    ) -> Result<Option<String>, AppError> {
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let member_id_hex = self
             .app
-            .stored_group_push_tokens(&self.state.label, &hex::encode(group_id.as_slice()))?
-            .into_iter()
+            .account_home()
+            .account(&self.state.label)?
+            .account_id_hex;
+        let held = self
+            .app
+            .stored_group_push_tokens(&self.state.label, &group_id_hex)?;
+        let tombstones = self
+            .app
+            .group_push_token_tombstones(&self.state.label, &group_id_hex)?;
+        let own = held
+            .iter()
             .filter(|stored| {
                 stored.record_digest.is_some()
                     && stored.record.member_id_hex == member_id_hex
-                    && stored.record.leaf_index == leaf_index
+                    && stored.record.leaf_index == ctx.own_leaf_index
             })
-            .map(|stored| stored.record)
+            .map(|stored| stored.record.clone())
             .collect::<Vec<_>>();
-        let content = self.build_push_announce(group_id, &own)?;
+        let content = self.build_push_announce_with(group_id, &own, &held, &tombstones)?;
         let (event, summary) = self
-            .send_app_event(group_id, AppMessageIntent::PushTokenUpdate { content })
+            .send_app_event(
+                group_id,
+                AppMessageIntent::PushTokenUpdate {
+                    version: notifications::PushGossipVersion::V1,
+                    content,
+                },
+            )
             .await?;
-        Ok((summary.accept_disposition, event.id))
+        Ok(
+            (summary.accept_disposition != cgka_traits::SendAcceptDisposition::Published)
+                .then_some(event.id),
+        )
+    }
+
+    fn is_new_own_push_record_v2(
+        &self,
+        stored_target: &notifications::StoredGroupPushTokenV2,
+        server_key_id: [u8; 8],
+    ) -> Option<bool> {
+        let target = &stored_target.record;
+        let binding = super::PushV2LeafBinding::of_token(stored_target);
+        let server_key_id_hex = hex::encode(server_key_id);
+        match self
+            .app
+            .active_group_push_tokens_v2(&self.state.label, &target.group_id_hex)
+        {
+            Ok(stored) => Some(!stored.iter().any(|existing| {
+                binding.holds_share(
+                    existing,
+                    target.platform,
+                    &target.server_pubkey_hex,
+                    &target.token_fingerprint,
+                    &target.relay_hint,
+                    &server_key_id_hex,
+                )
+            })),
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::notifications",
+                    method = "is_new_own_push_record_v2",
+                    error_kind = error.privacy_safe_kind(),
+                    "stored push v2 token read failed",
+                );
+                None
+            }
+        }
     }
 
     /// Whether sharing `record` shares a new or changed record of this
@@ -833,21 +1047,16 @@ impl AppClient {
         }
     }
 
-    /// The content of an announce in `group_id` carrying `own`, this device's
-    /// current records there, and naming every record and tombstone it holds
-    /// there that fits.
-    pub(super) fn build_push_announce(
+    /// The content of a `marmot-push-v1` announce in `group_id` carrying
+    /// `own`, this device's current records there, and naming every record
+    /// and tombstone in `held` and `tombstones` that fits.
+    fn build_push_announce_with(
         &self,
         group_id: &GroupId,
         own: &[notifications::GroupPushTokenRecord],
+        held: &[notifications::StoredGroupPushToken],
+        tombstones: &[notifications::StoredPushTokenTombstone],
     ) -> Result<String, AppError> {
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let held = self
-            .app
-            .stored_group_push_tokens(&self.state.label, &group_id_hex)?;
-        let tombstones = self
-            .app
-            .group_push_token_tombstones(&self.state.label, &group_id_hex)?;
         let sender_hex = self
             .app
             .account_home()
@@ -855,8 +1064,8 @@ impl AppClient {
             .account_id_hex;
         let announce = notifications::push_announce(
             own,
-            &held,
-            &tombstones,
+            held,
+            tombstones,
             &sender_hex,
             group_id.as_slice().len(),
         )?;
@@ -868,6 +1077,37 @@ impl AppClient {
             unlisted = announce.unlisted,
             unknown_digests = announce.unknown_digests,
             "push announce prepared",
+        );
+        Ok(announce.content)
+    }
+
+    pub(super) fn build_push_announce_v2(
+        &self,
+        group_id: &GroupId,
+        own: &[notifications::StoredGroupPushTokenV2],
+        held: &[notifications::StoredGroupPushTokenV2],
+        tombstones: &[notifications::StoredPushTokenTombstoneV2],
+    ) -> Result<String, AppError> {
+        let sender_hex = self
+            .app
+            .account_home()
+            .account(&self.state.label)?
+            .account_id_hex;
+        let announce = notifications::push_announce_v2(
+            own,
+            held,
+            tombstones,
+            &sender_hex,
+            group_id.as_slice().len(),
+        )?;
+        tracing::debug!(
+            target: "marmot_app::notifications",
+            method = "build_push_announce_v2",
+            own_records = own.len(),
+            listed = announce.listed,
+            unlisted = announce.unlisted,
+            unknown_digests = announce.unknown_digests,
+            "push v2 announce prepared",
         );
         Ok(announce.content)
     }

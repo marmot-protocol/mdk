@@ -1766,6 +1766,7 @@ fn timeline_test_record(message_id_hex: &str, timeline_at: u64) -> TimelineMessa
         reactions: Default::default(),
         agent_item: None,
         timeline_order_seq: 0,
+        lineage_hop_index: 0,
         agent_item_first_event_missing: false,
     }
 }
@@ -5725,6 +5726,7 @@ fn key_package_deletion_relay_failures_dedupe_privacy_safe_publish_endpoint_cate
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint("wss://relay-a.example".into()),
                     reason: hostile_reason.to_owned(),
                     kind: TransportEndpointFailureKind::TerminalRejected,
@@ -5733,6 +5735,7 @@ fn key_package_deletion_relay_failures_dedupe_privacy_safe_publish_endpoint_cate
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint("wss://relay-b.example".into()),
                     reason: hostile_reason.to_owned(),
                     kind: TransportEndpointFailureKind::TerminalRejected,

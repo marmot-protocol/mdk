@@ -253,6 +253,22 @@ impl SqliteAppStorage {
     }
 }
 
+impl cgka_traits::peeler::WelcomeAuthorBlockChecker for SqliteAppStorage {
+    fn is_welcome_author_blocked(
+        &self,
+        author: &cgka_traits::types::MemberId,
+    ) -> StorageResult<bool> {
+        self.is_user_blocked(&hex::encode(author.as_slice()))
+    }
+
+    fn record_blocked_welcome_dismissed(
+        &self,
+        welcome_message_id: &cgka_traits::types::MessageId,
+    ) -> StorageResult<()> {
+        self.dismiss_blocked_welcome(&hex::encode(welcome_message_id.as_slice()))
+    }
+}
+
 fn json_error(_: serde_json::Error) -> cgka_traits::storage::StorageError {
     cgka_traits::storage::StorageError::Serialization("invalid block-list state".into())
 }

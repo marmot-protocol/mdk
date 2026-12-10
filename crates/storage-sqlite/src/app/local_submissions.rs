@@ -56,7 +56,36 @@ impl SqliteAppStorage {
         token: &str,
     ) -> StorageResult<Option<LocalSubmission>> {
         let group = canonical_group_id_hex(group);
-        self.lock()?.query_row_cached(&format!("SELECT {COLUMNS} FROM local_message_submissions WHERE group_id_hex=?1 AND client_token=?2"), params![group.as_ref(), token], from_row).optional().storage()
+        let conn = self.lock()?;
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group.as_ref())?;
+        if chain.len() <= 1 {
+            return conn
+                .query_row_cached(
+                    &format!(
+                        "SELECT {COLUMNS} FROM local_message_submissions WHERE group_id_hex=?1 AND client_token=?2"
+                    ),
+                    params![group.as_ref(), token],
+                    from_row,
+                )
+                .optional()
+                .storage();
+        }
+        let placeholders = crate::in_placeholders(chain.len());
+        let mut values: Vec<rusqlite::types::Value> = chain
+            .into_iter()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        values.push(rusqlite::types::Value::Text(token.to_owned()));
+        conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM local_message_submissions
+             WHERE group_id_hex IN ({placeholders}) AND client_token=?
+             ORDER BY rowid DESC
+             LIMIT 1"
+        ))
+        .storage()?
+        .query_row(rusqlite::params_from_iter(values), from_row)
+        .optional()
+        .storage()
     }
 
     /// Check both retained admissions and source rows, including legacy sends.
@@ -278,5 +307,72 @@ mod tests {
         assert!(app.local_submission("aa", "over").unwrap().is_none());
         app.insert_local_submission(&submission("exact", 0))
             .unwrap();
+    }
+
+    #[test]
+    fn local_submission_resolves_across_stitched_reinit_lineage_and_prefers_latest_rowid() {
+        use cgka_traits::group::GroupReInitLineageEdge;
+        use cgka_traits::storage::GroupStorage;
+        use cgka_traits::transport::Timestamp;
+        use cgka_traits::types::{EpochId, GroupId};
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let g1 = "11".repeat(16);
+        let g2 = "22".repeat(16);
+        let g3 = "33".repeat(16);
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('{g1}', '', 10), ('{g2}', '', 20), ('{g3}', '', 30);"
+            ))
+            .unwrap();
+
+        let mut s1 = submission("tok-g1", 2);
+        s1.group_id_hex = g1.clone();
+        s1.message_id_hex = "msg-g1".to_owned();
+        app.insert_local_submission(&s1).unwrap();
+
+        // Also verify same-token collisions across hops pick the newest row deterministically.
+        let mut s_old = submission("shared-tok", 2);
+        s_old.group_id_hex = g1.clone();
+        s_old.message_id_hex = "msg-old".to_owned();
+        app.insert_local_submission(&s_old).unwrap();
+
+        let mut s_new = submission("shared-tok", 2);
+        s_new.group_id_hex = g3.clone();
+        s_new.message_id_hex = "msg-new".to_owned();
+        app.insert_local_submission(&s_new).unwrap();
+
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+                old_group_epoch: EpochId(1),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(40),
+            })
+            .unwrap();
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(&g3).unwrap()),
+                old_group_epoch: EpochId(2),
+                new_ciphersuite: 0x0022,
+                authenticated_at: Timestamp(50),
+            })
+            .unwrap();
+        store.stitch_all_pending_reinit_continuity(60).unwrap();
+
+        // Querying via head g3 or intermediate g2 resolves g1's submission.
+        let found_from_g3 = app.local_submission(&g3, "tok-g1").unwrap().unwrap();
+        assert_eq!(found_from_g3.message_id_hex, "msg-g1");
+        let found_from_g2 = app.local_submission(&g2, "tok-g1").unwrap().unwrap();
+        assert_eq!(found_from_g2.message_id_hex, "msg-g1");
+
+        // Same-token collision returns the latest row (rowid DESC).
+        let shared = app.local_submission(&g1, "shared-tok").unwrap().unwrap();
+        assert_eq!(shared.message_id_hex, "msg-new");
     }
 }

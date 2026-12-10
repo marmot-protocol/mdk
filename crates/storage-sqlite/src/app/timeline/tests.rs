@@ -52,7 +52,8 @@ fn modifier_lookup_bounds() {
             MARMOT_APP_EVENT_KIND_EDIT,
         ] {
             let events =
-                app_events_targeting_message_tx(&conn, &"11".repeat(32), kind, target).unwrap();
+                app_events_targeting_message_chain_tx(&conn, &["11".repeat(32)], kind, target)
+                    .unwrap();
             let ids = events
                 .iter()
                 .map(|event| event.message_id_hex.as_str())
@@ -632,6 +633,106 @@ fn poll_votes_list_each_effective_selection_and_match_the_tally() {
             .votes
             .is_empty()
     );
+}
+
+#[test]
+fn poll_votes_and_tallies_agree_across_stitched_reinit_lineage() {
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let g1 = "11".repeat(16);
+    let g2 = "22".repeat(16);
+    let store = account.app_storage();
+    store
+        .ensure_account_projection_with_identity("local", "alice")
+        .unwrap();
+    account
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES ('{g1}', '{g2}', 3, 32, 999);"
+        ))
+        .unwrap();
+
+    let poll_g1 = "a1".repeat(32);
+    let mut poll_1 = poll(&poll_g1, "creator", 100);
+    poll_1.group_id_hex = g1.clone();
+    store.record_app_event(&poll_1).unwrap();
+
+    let mut alice_vote = poll_response(&"b1".repeat(32), "alice", &poll_g1, 110, "0", "sent");
+    alice_vote.group_id_hex = g1.clone();
+    store.record_app_event(&alice_vote).unwrap();
+
+    let mut bob_vote_g1 = poll_response(&"b2".repeat(32), "bob", &poll_g1, 120, "0", "received");
+    bob_vote_g1.group_id_hex = g1.clone();
+    store.record_app_event(&bob_vote_g1).unwrap();
+
+    let mut bob_vote_g2 = poll_response(&"b3".repeat(32), "bob", &poll_g1, 130, "1", "received");
+    bob_vote_g2.group_id_hex = g2.clone();
+    store.record_app_event(&bob_vote_g2).unwrap();
+
+    let erin_vote_id = "b4".repeat(32);
+    let mut erin_vote_g1 = poll_response(&erin_vote_id, "erin", &poll_g1, 115, "1", "received");
+    erin_vote_g1.group_id_hex = g1.clone();
+    store.record_app_event(&erin_vote_g1).unwrap();
+
+    let mut erin_del_g2 = delete(&"b5".repeat(32), "erin", &erin_vote_id, 140);
+    erin_del_g2.group_id_hex = g2.clone();
+    store.record_app_event(&erin_del_g2).unwrap();
+
+    let poll_g2 = "a2".repeat(32);
+    let mut poll_2 = poll(&poll_g2, "creator", 200);
+    poll_2.group_id_hex = g2.clone();
+    store.record_app_event(&poll_2).unwrap();
+
+    let mut alice_vote_2 = poll_response(&"c1".repeat(32), "alice", &poll_g2, 210, "1", "sent");
+    alice_vote_2.group_id_hex = g2.clone();
+    store.record_app_event(&alice_vote_2).unwrap();
+
+    let assert_votes_match_tally = |query_group: &str, poll_id: &str, expected: &[PollVote]| {
+        let votes = store
+            .poll_votes(query_group, poll_id, None, 100)
+            .unwrap()
+            .votes;
+        assert_eq!(votes.as_slice(), expected);
+        let projected = store
+            .timeline_message(query_group, poll_id)
+            .unwrap()
+            .unwrap()
+            .poll
+            .unwrap();
+        assert_eq!(votes.len() as u64, projected.participants);
+        for option in &projected.options {
+            let voters = votes
+                .iter()
+                .filter(|vote| vote.option_ids.contains(&option.id))
+                .count() as u64;
+            assert_eq!(voters, option.votes, "option {}", option.id);
+        }
+    };
+
+    let expected_poll_1 = [
+        PollVote {
+            voter: "alice".into(),
+            option_ids: vec!["0".into()],
+            voted_at: 110,
+        },
+        PollVote {
+            voter: "bob".into(),
+            option_ids: vec!["1".into()],
+            voted_at: 130,
+        },
+    ];
+    assert_votes_match_tally(&g2, &poll_g1, &expected_poll_1);
+    assert_votes_match_tally(&g1, &poll_g1, &expected_poll_1);
+
+    let expected_poll_2 = [PollVote {
+        voter: "alice".into(),
+        option_ids: vec!["1".into()],
+        voted_at: 210,
+    }];
+    assert_votes_match_tally(&g2, &poll_g2, &expected_poll_2);
+    assert_votes_match_tally(&g1, &poll_g2, &expected_poll_2);
 }
 
 #[test]
@@ -6392,4 +6493,564 @@ fn discarding_a_send_updates_the_replies_that_quote_it() {
         store.timeline_message(&group, "answer").unwrap().as_ref(),
         "the update carries the reply as it now reads"
     );
+}
+
+#[test]
+fn reinit_multihop_timeline_stitches_pagination_edits_moderation_deletes_and_origin() {
+    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_EDIT;
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let app = account.app_storage();
+    let g1 = "01".repeat(16);
+    let g2 = "02".repeat(16);
+    let g3 = "03".repeat(16);
+
+    for (idx, g) in [&g1, &g2, &g3].into_iter().enumerate() {
+        account
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', ?2)",
+                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
+            )
+            .unwrap();
+    }
+    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
+        account
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
+                old_group_epoch: EpochId(4),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(at),
+            })
+            .unwrap();
+    }
+    account.stitch_all_pending_reinit_continuity(350).unwrap();
+
+    let msg_in = |group_id_hex: &str, id: &str, sender: &str, at: u64, text: &str| StoredAppEvent {
+        group_id_hex: group_id_hex.to_owned(),
+        message_id_hex: id.to_owned(),
+        source_message_id_hex: Some(format!("src-{id}")),
+        direction: "received".to_owned(),
+        sender: sender.to_owned(),
+        plaintext: text.to_owned(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        source_epoch: Some(1),
+        origin_commit_id: Some(format!("c-{id}")),
+        moderation_grant: false,
+        recorded_at: at,
+        received_at: at,
+    };
+
+    app.record_app_event(&msg_in(&g1, "g1-m1", "alice", 10, "first in g1"))
+        .unwrap();
+    app.record_app_event(&msg_in(&g1, "g1-m2", "bob", 20, "to moderate in g1"))
+        .unwrap();
+    app.record_app_event(&StoredAppEvent {
+        kind: MARMOT_APP_EVENT_KIND_EDIT,
+        tags: vec![vec![EVENT_REF_TAG.to_owned(), "g1-m1".to_owned()]],
+        ..msg_in(&g2, "g2-edit", "alice", 30, "edited from g2")
+    })
+    .unwrap();
+    app.record_app_event(&msg_in(&g2, "g2-m1", "bob", 40, "second hop msg"))
+        .unwrap();
+    // Ensure the delete event lives on g2
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g2.clone(),
+        moderation_grant: true,
+        ..delete("g2-mod-del", "admin", "g1-m2", 46)
+    })
+    .unwrap();
+    app.record_app_event(&StoredAppEvent {
+        tags: vec![vec![EVENT_REF_TAG.to_owned(), "g1-m1".to_owned()]],
+        ..msg_in(&g3, "g3-reply", "carol", 50, "reply from g3 to g1")
+    })
+    .unwrap();
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: g3.clone(),
+        ..reaction("g3-rxn", "carol", "g1-m1", 55, "🔥")
+    })
+    .unwrap();
+
+    // Forward/backward pagination across all 3 hops via both G3 head and G1 legacy id.
+    let all_from_g3 = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let ids: Vec<&str> = all_from_g3
+        .messages
+        .iter()
+        .map(|row| row.message_id_hex.as_str())
+        .collect();
+    assert_eq!(ids, vec!["g1-m1", "g1-m2", "g2-m1", "g3-reply"]);
+
+    let from_g1_alias = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g1.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(from_g1_alias.messages, all_from_g3.messages);
+
+    let g1_m1 = &all_from_g3.messages[0];
+    assert_eq!(g1_m1.plaintext, "edited from g2");
+    assert!(g1_m1.edit.is_some());
+    assert_eq!(g1_m1.reactions.user_reactions.len(), 1);
+    assert_eq!(g1_m1.reactions.user_reactions[0].emoji, "🔥");
+
+    let g1_m2 = &all_from_g3.messages[1];
+    assert!(g1_m2.deleted, "G2 moderator delete must delete G1 message");
+
+    let g3_reply = &all_from_g3.messages[3];
+    assert_eq!(
+        g3_reply
+            .reply_preview
+            .as_ref()
+            .map(|p| p.plaintext.as_str()),
+        Some("edited from g2")
+    );
+
+    // Cursor pagination across hop boundary (`Before` cursor at g2-m1).
+    let before_page = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            pagination: TimelinePagination {
+                before: Some(all_from_g3.messages[2].timeline_at),
+                before_message_id: Some("g2-m1".to_owned()),
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        before_page
+            .messages
+            .iter()
+            .map(|r| r.message_id_hex.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g1-m1", "g1-m2"]
+    );
+
+    // Stored timeline rows retain their origin hop group_id_hex.
+    let origin_group = |message_id_hex: &str| -> String {
+        account
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT group_id_hex FROM message_timeline WHERE message_id_hex = ?1",
+                [message_id_hex],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(origin_group("g1-m1"), g1);
+    assert_eq!(origin_group("g2-m1"), g2);
+
+    // Rebuilding G3 rebuilds the full chain consistently.
+    app.rebuild_message_timeline_for_group(&g3).unwrap();
+    let rebuilt = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        rebuilt
+            .messages
+            .iter()
+            .map(|row| row.message_id_hex.as_str())
+            .collect::<Vec<_>>(),
+        vec!["g1-m1", "g1-m2", "g2-m1", "g3-reply"]
+    );
+    assert!(rebuilt.messages[0].edit.is_some());
+    assert!(rebuilt.messages[1].deleted);
+}
+
+#[test]
+fn reinit_lineage_hop_index_orders_canonical_key_across_epoch_reset_and_discard_failed_send() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let app = account.app_storage();
+    let g1 = "11".repeat(16);
+    let g2 = "22".repeat(16);
+    let g3 = "33".repeat(16);
+    for (idx, g) in [&g1, &g2, &g3].into_iter().enumerate() {
+        account
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', ?2)",
+                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
+            )
+            .unwrap();
+    }
+    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
+        account
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
+                old_group_epoch: EpochId(5),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(at),
+            })
+            .unwrap();
+    }
+    account.stitch_all_pending_reinit_continuity(350).unwrap();
+
+    let ev = |g: &str, id: &str, epoch: u64, at: u64| StoredAppEvent {
+        group_id_hex: g.to_owned(),
+        message_id_hex: id.to_owned(),
+        source_message_id_hex: Some(format!("src-{id}")),
+        source_epoch: Some(epoch),
+        direction: "received".to_owned(),
+        sender: "alice".to_owned(),
+        plaintext: id.to_owned(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        recorded_at: at,
+        received_at: at,
+        origin_commit_id: Some(format!("c-{id}")),
+        moderation_grant: false,
+    };
+    app.record_app_event(&ev(&g1, "m-g1-hi", 5, 10)).unwrap();
+    app.record_app_event(&ev(&g2, "m-g2-reset", 0, 20)).unwrap();
+    app.record_app_event(&ev(&g3, "m-g3-reset", 0, 30)).unwrap();
+    // Retroactive G1 arrival at higher epoch stays before G2/G3 epoch-0 hops.
+    app.record_app_event(&ev(&g1, "m-g1-retro", 6, 15)).unwrap();
+
+    let page = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let ids: Vec<&str> = page
+        .messages
+        .iter()
+        .map(|m| m.message_id_hex.as_str())
+        .collect();
+    assert_eq!(ids, ["m-g1-hi", "m-g1-retro", "m-g2-reset", "m-g3-reset"]);
+    let hops: Vec<u32> = page.messages.iter().map(|m| m.lineage_hop_index).collect();
+    assert_eq!(hops, [0, 0, 1, 2]);
+    for pair in page.messages.windows(2) {
+        assert!(pair[0].canonical_order_key() < pair[1].canonical_order_key());
+    }
+    let single = app.timeline_message(&g3, "m-g2-reset").unwrap().unwrap();
+    assert_eq!(single.lineage_hop_index, 1);
+    assert_eq!(
+        single.canonical_order_key(),
+        page.messages[2].canonical_order_key()
+    );
+
+    // Discarding a failed local send from G1 via head G3 works seamlessly.
+    let failed = StoredAppEvent {
+        group_id_hex: g1.clone(),
+        ..own_send("g1-failed", 25)
+    };
+    app.record_app_event(&failed).unwrap();
+    app.invalidate_app_event_by_message_id(&g1, "g1-failed", LOCAL_PUBLISH_FAILED_REASON)
+        .unwrap();
+    let (outcome, _) = app
+        .discard_failed_send(&g3, "g1-failed", "me", &no_mentions)
+        .unwrap()
+        .expect("failed send from predecessor G1 must discard via G3");
+    assert_eq!(outcome.pruned_messages, 1);
+    assert!(app.timeline_message(&g3, "g1-failed").unwrap().is_none());
+}
+
+#[test]
+fn reinit_account_search_paginates_stitched_hops_and_stamps_head() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let app = account.app_storage();
+    let g1 = "a1".repeat(16);
+    let g2 = "a2".repeat(16);
+    let other = "b1".repeat(16);
+    for g in [&g1, &g2, &other] {
+        account
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', 100)",
+                [g],
+            )
+            .unwrap();
+    }
+    account
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(150),
+        })
+        .unwrap();
+    account.stitch_all_pending_reinit_continuity(200).unwrap();
+
+    for (g, id, at) in [
+        (&g1, "s1", 10_u64),
+        (&g2, "s2", 20_u64),
+        (&other, "s3", 30_u64),
+        (&g1, "s4", 40_u64),
+    ] {
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: g.to_owned(),
+            message_id_hex: id.to_owned(),
+            source_message_id_hex: Some(format!("src-{id}")),
+            source_epoch: Some(1),
+            direction: "received".to_owned(),
+            sender: "alice".to_owned(),
+            plaintext: format!("lineage-needle {id}"),
+            kind: MARMOT_APP_EVENT_KIND_CHAT,
+            tags: Vec::new(),
+            recorded_at: at,
+            received_at: at,
+            origin_commit_id: Some(format!("c-{id}")),
+            moderation_grant: false,
+        })
+        .unwrap();
+    }
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<(u64, String, String)> = None;
+    loop {
+        let page = app
+            .message_timeline(TimelineMessageQuery {
+                group_id_hex: None,
+                search: Some("lineage-needle".to_owned()),
+                search_wall_clock: true,
+                cursor_group_id: cursor.as_ref().map(|c| c.2.clone()),
+                pagination: TimelinePagination {
+                    before: cursor.as_ref().map(|c| c.0),
+                    before_message_id: cursor.as_ref().map(|c| c.1.clone()),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        if page.messages.is_empty() {
+            break;
+        }
+        assert_eq!(page.messages.len(), 1);
+        let row = &page.messages[0];
+        if row.message_id_hex == "s1" || row.message_id_hex == "s4" {
+            assert_eq!(
+                row.group_id_hex, g2,
+                "search stamps predecessor hit to head"
+            );
+        }
+        seen.push(row.message_id_hex.clone());
+        if !page.has_more_before {
+            break;
+        }
+        cursor = Some((
+            row.timeline_at,
+            row.message_id_hex.clone(),
+            row.group_id_hex.clone(),
+        ));
+    }
+    assert_eq!(seen, ["s4", "s3", "s2", "s1"]);
+}
+
+#[test]
+fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let app = account.app_storage();
+    let g1 = "c1".repeat(16);
+    let g2 = "c2".repeat(16);
+    for g in [&g1, &g2] {
+        account
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', 100)",
+                [g],
+            )
+            .unwrap();
+    }
+    account
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(150),
+        })
+        .unwrap();
+    account.stitch_all_pending_reinit_continuity(200).unwrap();
+
+    let mut auth_sys = group_system("g1-sys", "member_added", 15);
+    auth_sys.group_id_hex = g1.clone();
+    auth_sys.source_epoch = Some(2);
+    auth_sys.origin_commit_id = Some("c-g1-sys".to_owned());
+    app.record_app_event(&auth_sys).unwrap();
+
+    let mut spoof_sys = auth_sys;
+    spoof_sys.message_id_hex = "g1-spoof".to_owned();
+    spoof_sys.direction = "received".to_owned();
+    spoof_sys.source_message_id_hex = Some("src-g1-spoof".to_owned());
+    app.record_app_event(&spoof_sys).unwrap();
+
+    let timeline_page = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g2.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let presentation = app.conversation_presentation_page(timeline_page).unwrap();
+    let by_id: std::collections::HashMap<_, _> = presentation
+        .page()
+        .messages
+        .iter()
+        .map(|m| (m.message_id_hex.as_str(), m))
+        .collect();
+    assert_eq!(
+        by_id["g1-sys"].group_system.as_ref().map(|g| g.provenance),
+        Some(crate::GroupSystemEventProvenance::AuthenticatedGroupState)
+    );
+    assert_eq!(
+        by_id["g1-spoof"]
+            .group_system
+            .as_ref()
+            .map(|g| g.provenance),
+        Some(crate::GroupSystemEventProvenance::MemberAuthored)
+    );
+}
+
+#[test]
+fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let app = account.app_storage();
+    let g1 = "d1".repeat(16);
+    let g2 = "d2".repeat(16);
+    for g in [&g1, &g2] {
+        account
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', 100)",
+                [g],
+            )
+            .unwrap();
+    }
+    account
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(150),
+        })
+        .unwrap();
+    account.stitch_all_pending_reinit_continuity(200).unwrap();
+
+    let root_id = "aa".repeat(32);
+    let valid_edit_id = "bb".repeat(32);
+    let invalid_edit_id = "cc".repeat(32);
+
+    let mut root = chat(&root_id, "alice", 10, "secret root plaintext");
+    root.group_id_hex = g1.clone();
+    root.source_epoch = Some(1);
+    app.record_app_event(&root).unwrap();
+
+    let mut valid_edit = edit(
+        &valid_edit_id,
+        "alice",
+        &root_id,
+        20,
+        "secret successor edit plaintext",
+    );
+    valid_edit.group_id_hex = g2.clone();
+    valid_edit.source_epoch = Some(1);
+    app.record_app_event(&valid_edit).unwrap();
+
+    // Also include an invalidated local edit in the successor hop.
+    let mut invalid_edit = edit(
+        &invalid_edit_id,
+        "alice",
+        &root_id,
+        25,
+        "secret invalidated successor edit plaintext",
+    );
+    invalid_edit.group_id_hex = g2.clone();
+    invalid_edit.source_message_id_hex = None;
+    invalid_edit.source_epoch = None;
+    invalid_edit.direction = "sent".to_owned();
+    app.record_app_event(&invalid_edit).unwrap();
+    app.invalidate_app_event_by_message_id(&g2, &invalid_edit_id, LOCAL_PUBLISH_FAILED_REASON)
+        .unwrap();
+
+    assert_eq!(
+        app.timeline_message(&g2, &root_id)
+            .unwrap()
+            .expect("edited root visible")
+            .plaintext,
+        "secret successor edit plaintext"
+    );
+
+    let prune_result = app
+        .secure_prune_app_events_before(&g1, 15, "local", &no_mentions)
+        .unwrap();
+    assert_eq!(prune_result.pruned_messages, 3);
+
+    let conn = account.lock().unwrap();
+    for id in [&root_id, &valid_edit_id, &invalid_edit_id] {
+        let raw_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM app_events WHERE message_id_hex = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let timeline_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM message_timeline WHERE message_id_hex = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let edge_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM message_modifier_edges WHERE modifier_message_id_hex = ?1 OR target_message_id_hex = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_count, 0, "app_events leftover for {id}");
+        assert_eq!(timeline_count, 0, "message_timeline leftover for {id}");
+        assert_eq!(edge_count, 0, "message_modifier_edges leftover for {id}");
+    }
 }

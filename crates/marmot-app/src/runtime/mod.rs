@@ -48,10 +48,11 @@ use crate::{
     MessageDraft, MessageDraftAttachment, MessageDraftSummary, NotificationCollectionStatus,
     NotificationSettings, NotificationUpdate, NotificationWakeSource, PendingWelcomeDelivery,
     PushPlatform, PushRegistration, PushRegistrationShareOutcome, PushRegistrationSyncResult,
-    ReceivedMessage, RecoveryWords, RelayTelemetryExportConfig, RelayTelemetryRuntimeConfig,
-    RelayTelemetrySettings, RetentionSweepReport, SecureDeleteExpiredResult, SendSummary,
-    TimelineMessageQuery, TimelineMessageRecord, TimelinePage, UserDirectoryRefresh,
-    UserProfileMetadata, WELCOME_WAVE_SHUTDOWN_WAIT, default_profile_pseudonym, unix_now_seconds,
+    PushServerKemConfig, ReceivedMessage, RecoveryWords, RelayTelemetryExportConfig,
+    RelayTelemetryRuntimeConfig, RelayTelemetrySettings, RetentionSweepReport,
+    SecureDeleteExpiredResult, SendSummary, TimelineMessageQuery, TimelineMessageRecord,
+    TimelinePage, UserDirectoryRefresh, UserProfileMetadata, WELCOME_WAVE_SHUTDOWN_WAIT,
+    default_profile_pseudonym, unix_now_seconds,
 };
 use marmot_observability::{
     AppPerformanceOperation, AppPerformanceTelemetry, SyncErrorClass, SyncFailureClassification,
@@ -1436,6 +1437,7 @@ pub(crate) fn wipe_failure_reason(err: &AppError) -> String {
         AppError::Publish(_) | AppError::EventTooLarge { .. } | AppError::NoUsableRelay => {
             "relay publish failed"
         }
+        AppError::RatchetTreeBlobUploadFailed => "ratchet tree blob upload failed",
         AppError::Storage(_) | AppError::Sqlite(_) | AppError::SqlcipherKeyDerivation(_) => {
             "local storage error"
         }
@@ -4490,6 +4492,27 @@ impl MarmotAppRuntime {
         self.accounts.app.push_registration(account_ref)
     }
 
+    pub fn push_server_kem_config(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+    ) -> Result<Option<PushServerKemConfig>, AppError> {
+        self.accounts
+            .app
+            .push_server_kem_config(account_ref, server_pubkey_hex)
+    }
+
+    pub async fn set_push_server_kem_public_key(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<PushServerKemConfig, AppError> {
+        self.accounts
+            .set_push_server_kem_public_key(account_ref, server_pubkey_hex, server_kem_pk)
+            .await
+    }
+
     pub async fn upsert_push_registration(
         &self,
         account_ref: &str,
@@ -4504,6 +4527,27 @@ impl MarmotAppRuntime {
                 platform,
                 raw_token,
                 server_pubkey_hex,
+                relay_hint,
+            )
+            .await
+    }
+
+    pub async fn upsert_push_registration_v2(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: Option<&[u8]>,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistrationSyncResult, AppError> {
+        self.accounts
+            .upsert_push_registration_v2(
+                account_ref,
+                platform,
+                raw_token,
+                server_pubkey_hex,
+                server_kem_pk,
                 relay_hint,
             )
             .await
@@ -4891,6 +4935,22 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// When the account's disappearing-message sweep next has work to do, in
+    /// Unix milliseconds, so the host can schedule the sweep rather than poll
+    /// it: `None` when nothing will expire, at or before `now_ms` when a sweep
+    /// would prune now. Expired rows the sweep defers as unread wait for a
+    /// read and are left out (mdk#3986). See
+    /// [`crate::AppClient::next_retention_sweep_due`].
+    pub async fn next_retention_sweep_due(
+        &self,
+        account_ref: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, AppError> {
+        self.accounts
+            .next_retention_sweep_due(account_ref, now_ms)
+            .await
+    }
+
     pub async fn retry_group_convergence(
         &self,
         account_ref: &str,
@@ -4911,6 +4971,29 @@ impl MarmotAppRuntime {
         account_ref: &str,
     ) -> Result<Vec<PendingWelcomeDelivery>, AppError> {
         self.accounts.pending_welcome_deliveries(account_ref).await
+    }
+
+    /// Durable sender-side expired invitation notices (`R12`, `#3516` PR 5)
+    /// for `group_id` (or across all visible groups when `group_id` is `None`).
+    pub async fn expired_invitations(
+        &self,
+        account_ref: &str,
+        group_id: Option<&GroupId>,
+    ) -> Result<Vec<crate::AppExpiredInvitation>, AppError> {
+        self.accounts
+            .expired_invitations(account_ref, group_id)
+            .await
+    }
+
+    /// Dismiss one durable sender-side expired invitation notice (`R12`).
+    pub async fn dismiss_expired_invitation(
+        &self,
+        account_ref: &str,
+        custody_id: &str,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .dismiss_expired_invitation(account_ref, custody_id)
+            .await
     }
 
     /// Whether each of this account's invites reached the invited account's
@@ -6607,7 +6690,11 @@ impl MarmotAppRuntime {
             .filter(|row| {
                 row.conversation_kind == crate::ChatConversationKind::Direct
                     && row.self_membership == crate::SelfMembership::Member
-                    && row.lifecycle_state != cgka_traits::GroupLifecycleState::Disbanded
+                    && !matches!(
+                        row.lifecycle_state,
+                        cgka_traits::GroupLifecycleState::Disbanded
+                            | cgka_traits::GroupLifecycleState::Reinitialized
+                    )
                     && !row.disbanding
                     && row.leave_requested_at_ms.is_none()
             })

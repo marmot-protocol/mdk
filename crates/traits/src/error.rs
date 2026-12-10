@@ -352,6 +352,12 @@ pub enum EngineError {
     #[error("welcome is not addressed to this device")]
     WelcomeNotAddressedToThisDevice,
 
+    /// An identity-free Welcome's MLS-authenticated `GroupInfo` signer is
+    /// locally blocked by the receiving user. Rejected post-MLS before
+    /// persisting group state, leaving KeyPackages untouched.
+    #[error("welcome author is locally blocked")]
+    WelcomeAuthorBlocked,
+
     #[error("welcome already processed")]
     WelcomeAlreadyProcessed,
 
@@ -368,6 +374,40 @@ pub enum EngineError {
     /// carrier dated after the forget still joins (mdk#2628 3.5b).
     #[error("sibling welcome carried before the chat was forgotten")]
     SiblingWelcomePredatesForget,
+
+    /// An Epoch-1 `ReInit` Welcome or external non-`ReInit` Welcome failed
+    /// predecessor validation against `G_old` / `ReInitInfo`
+    /// (`protocol-core/reinit.md`, Category `authorization_failed`).
+    #[error("reinit predecessor mismatch")]
+    ReInitPredecessorMismatch,
+
+    /// An Epoch-1 `ReInit` Welcome failed 1-to-1 leaf continuity or
+    /// `ReInitLeafProofV1` verification (`protocol-core/reinit.md`,
+    /// Category `authorization_failed`).
+    #[error("reinit leaf continuity mismatch")]
+    ReInitLeafMismatch,
+
+    /// A `ReInit` Welcome or concurrent non-`ReInit` successor-group Welcome
+    /// is deferred pending bounded predecessor `G_old` convergence.
+    /// Non-terminal: preserves KeyPackage, init_key, and `resumption_psk_secret`.
+    #[error("reinit welcome deferred pending predecessor convergence")]
+    ReInitDeferred,
+
+    /// The local deferred `ReInit` Welcome queue is at capacity; non-terminal
+    /// refusal so redelivery can retry once space frees up.
+    #[error("reinit deferred welcome queue at capacity")]
+    ReInitDeferredCapacity { group_id: GroupId },
+
+    /// A staged non-creator `kind 463` KeyPackage offer lapsed past
+    /// `Lifetime.not_after` before `primary_creator` could build `G_new` Epoch 1.
+    /// Phase 2 aborted fail-closed and erased `resumption_psk_secret`.
+    #[error("reinit staged offer lapsed past not_after")]
+    ReInitOfferLapsed,
+
+    /// A `ReInit` control or commit action violated authorization or
+    /// precondition invariants (`protocol-core/reinit.md`).
+    #[error("reinit authorization failed: {0}")]
+    ReInitAuthorizationFailed(&'static str),
 
     /// Last-resort bucket. Prefer adding a typed variant.
     #[error("backend failure: {0}")]
@@ -448,9 +488,16 @@ impl EngineError {
             EngineError::WelcomeRatchetTreeUnavailable => "welcome_ratchet_tree_unavailable",
             EngineError::MissingWelcomeKeyPackage => "missing_welcome_key_package",
             EngineError::WelcomeNotAddressedToThisDevice => "welcome_not_addressed_to_this_device",
+            EngineError::WelcomeAuthorBlocked => "welcome_author_blocked",
             EngineError::WelcomeAlreadyProcessed => "welcome_already_processed",
             EngineError::SiblingWelcomeHeld { .. } => "sibling_welcome_held",
             EngineError::SiblingWelcomePredatesForget => "sibling_welcome_predates_forget",
+            EngineError::ReInitPredecessorMismatch => "reinit_predecessor_mismatch",
+            EngineError::ReInitLeafMismatch => "reinit_leaf_mismatch",
+            EngineError::ReInitDeferred => "reinit_deferred",
+            EngineError::ReInitDeferredCapacity { .. } => "reinit_deferred_capacity",
+            EngineError::ReInitOfferLapsed => "reinit_offer_lapsed",
+            EngineError::ReInitAuthorizationFailed(_) => "reinit_authorization_failed",
             EngineError::Backend(_) => "backend",
             EngineError::Other(_) => "other",
         }
@@ -470,6 +517,7 @@ impl EngineError {
     pub fn is_transient(&self) -> bool {
         matches!(self, EngineError::GroupRecoveryUnsettled { .. })
             || matches!(self, EngineError::Storage(e) if e.is_transient())
+            || matches!(self, EngineError::Peeler(PeelerError::Storage(e)) if e.is_transient())
     }
 }
 
@@ -573,6 +621,17 @@ pub enum PeelerError {
     #[error("transport input is addressed to another recipient")]
     WrongRecipient,
 
+    /// A valid PQ Welcome (`kind 442`) did not open under any locally retained
+    /// `0x8014` wrap key (for example addressed to a sibling device or a
+    /// superseded KeyPackage), leaving local KeyPackages untouched.
+    #[error("transport input is not addressed to this device")]
+    NotAddressedToThisDevice,
+
+    /// A legacy `kind 444` Welcome delivery was rejected under an opt-in
+    /// strict PQ-only receiver policy, leaving local KeyPackages untouched.
+    #[error("legacy kind 444 welcome rejected under strict PQ policy")]
+    LegacyWelcomeRejected,
+
     #[error("decrypt failed (likely stale or wrong-epoch exporter secret)")]
     DecryptFailed,
 
@@ -588,6 +647,10 @@ pub enum PeelerError {
     /// Wrap-side failure, e.g. rumor signing failed.
     #[error("wrap failed: {0}")]
     WrapFailed(String),
+
+    /// Storage backend failure while loading peeler state (e.g. wrap keys).
+    #[error("peeler storage failure: {0}")]
+    Storage(#[from] crate::storage::StorageError),
 
     /// Last-resort bucket.
     #[error("peeler backend failure: {0}")]

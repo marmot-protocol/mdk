@@ -1479,3 +1479,755 @@ fn forget_and_terminal_delete_wipe_durable_invite_plans() {
         0
     );
 }
+
+#[test]
+fn reinit_lineage_terminal_wipe_retains_guard_and_forget_clears_edges() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let g1 = GroupId::new(vec![0x11; 16]);
+    let g2 = GroupId::new(vec![0x22; 16]);
+    let g3 = GroupId::new(vec![0x33; 16]);
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES
+                (x'11111111111111111111111111111111', 4, x'00'),
+                (x'22222222222222222222222222222222', 1, x'00'),
+                (x'33333333333333333333333333333333', 1, x'00');",
+        )
+        .unwrap();
+    let e12 = GroupReInitLineageEdge {
+        predecessor_group_id: g1.clone(),
+        successor_group_id: g2.clone(),
+        old_group_epoch: EpochId(4),
+        new_ciphersuite: 0x0021,
+        authenticated_at: Timestamp(100),
+    };
+    let e23 = GroupReInitLineageEdge {
+        predecessor_group_id: g2.clone(),
+        successor_group_id: g3.clone(),
+        old_group_epoch: EpochId(1),
+        new_ciphersuite: 0x0021,
+        authenticated_at: Timestamp(200),
+    };
+    store.record_group_reinit_lineage(&e12).unwrap();
+    store.record_group_reinit_lineage(&e23).unwrap();
+
+    // Terminal local wipe of G1 removes cgka_groups(G1) without writing a deletion
+    // frontier, while retaining G1 -> G2 as the durable ReInit anti-rollback guard.
+    assert!(
+        store
+            .delete_local_group_data(&hex::encode(g1.as_slice()))
+            .unwrap()
+            .did_delete()
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM cgka_groups WHERE id = x'11111111111111111111111111111111'"
+        ),
+        0
+    );
+    assert_eq!(
+        store.list_group_reinit_lineage().unwrap(),
+        vec![e12.clone(), e23]
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM local_group_deletion_frontiers WHERE group_id_hex = '11111111111111111111111111111111'"
+        ),
+        0
+    );
+
+    // Forgetting successor G2 removes only G2 -> G3 and preserves wiped G1 -> G2.
+    assert!(
+        store
+            .forget_group_local_data(&hex::encode(g2.as_slice()), Timestamp(250))
+            .unwrap()
+    );
+    assert_eq!(
+        store.list_group_reinit_lineage().unwrap(),
+        vec![e12.clone()]
+    );
+
+    // Forgetting terminal successor G3 likewise leaves G1 -> G2 intact.
+    assert!(
+        store
+            .forget_group_local_data(&hex::encode(g3.as_slice()), Timestamp(275))
+            .unwrap()
+    );
+    assert_eq!(store.list_group_reinit_lineage().unwrap(), vec![e12]);
+
+    // Explicit forget of G1 itself removes G1 -> G2.
+    assert!(
+        store
+            .forget_group_local_data(&hex::encode(g1.as_slice()), Timestamp(300))
+            .unwrap()
+    );
+    assert!(store.list_group_reinit_lineage().unwrap().is_empty());
+}
+
+#[test]
+fn stitched_reinit_head_wipe_clears_predecessor_and_retains_lineage_guard() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let g1 = GroupId::new(vec![0x41; 16]);
+    let g2 = GroupId::new(vec![0x42; 16]);
+    let g1_hex = hex::encode(g1.as_slice());
+    let g2_hex = hex::encode(g2.as_slice());
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES
+                (x'{g1_hex}', 4, x'00'),
+                (x'{g2_hex}', 1, x'00');
+             INSERT INTO cgka_messages(id, group_id, epoch, state, insert_order, record) VALUES
+                (x'aa', x'{g2_hex}', 1, 0, 7, x'00');
+             INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES
+                ('{g1_hex}', '', 100),
+                ('{g2_hex}', '', 200);
+             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES
+                ('{g1_hex}', 100),
+                ('{g2_hex}', 200);
+             INSERT INTO conversation_read_state(group_id_hex, initialized_at, updated_at) VALUES
+                ('{g1_hex}', 10, 100);"
+        ))
+        .unwrap();
+    let edge = GroupReInitLineageEdge {
+        predecessor_group_id: g1.clone(),
+        successor_group_id: g2.clone(),
+        old_group_epoch: EpochId(4),
+        new_ciphersuite: 0x0021,
+        authenticated_at: Timestamp(300),
+    };
+    store.record_group_reinit_lineage(&edge).unwrap();
+    store.stitch_all_pending_reinit_continuity(400).unwrap();
+
+    assert!(store.delete_local_group_data(&g2_hex).unwrap().did_delete());
+    assert_eq!(count(&store, "SELECT count(*) FROM account_groups"), 0);
+    assert_eq!(count(&store, "SELECT count(*) FROM chat_list_rows"), 0);
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM conversation_read_state"),
+        0
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_continuity"),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!("SELECT count(*) FROM cgka_groups WHERE id = x'{g1_hex}'")
+        ),
+        0,
+        "terminal predecessor cgka_groups row must be wiped"
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!(
+                "SELECT count(*) FROM local_group_deletion_frontiers WHERE group_id_hex = '{g1_hex}'"
+            )
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!(
+                "SELECT message_insert_order FROM local_group_deletion_frontiers WHERE group_id_hex = '{g2_hex}'"
+            )
+        ),
+        7
+    );
+    assert_eq!(
+        store.list_group_reinit_lineage().unwrap(),
+        vec![edge],
+        "non-forget wipe on stitched head must preserve cgka_group_reinit_lineage anti-rollback guard"
+    );
+}
+
+#[test]
+fn stitched_reinit_predecessor_wipe_detaches_prefix_and_reanchors_surviving_head() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let g1 = GroupId::new(vec![0x51; 16]);
+    let g2 = GroupId::new(vec![0x52; 16]);
+    let g3 = GroupId::new(vec![0x53; 16]);
+    let g1_hex = hex::encode(g1.as_slice());
+    let g2_hex = hex::encode(g2.as_slice());
+    let g3_hex = hex::encode(g3.as_slice());
+    let msg_g2 = "22".repeat(32);
+    let msg_g3 = "33".repeat(32);
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES
+                (x'{g1_hex}', 4, x'00'),
+                (x'{g2_hex}', 2, x'00'),
+                (x'{g3_hex}', 1, x'00');
+             INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES
+                ('{g1_hex}', '', 100),
+                ('{g2_hex}', '', 200),
+                ('{g3_hex}', '', 300);
+             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES
+                ('{g1_hex}', 100),
+                ('{g2_hex}', 200),
+                ('{g3_hex}', 300);
+             INSERT INTO app_events(group_id_hex, message_id_hex, direction, kind, sender, plaintext, tags_json, source_epoch, recorded_at, received_at) VALUES
+                ('{g2_hex}', '{msg_g2}', 'received', 9, 'peer', 'm2', '[]', 1, 200, 200),
+                ('{g3_hex}', '{msg_g3}', 'received', 9, 'peer', 'm3', '[]', 1, 300, 300);
+             INSERT INTO conversation_read_state(group_id_hex, last_read_message_id_hex, last_read_timeline_at, initialized_at, updated_at, manually_marked_unread, last_read_order_class, last_read_order_primary, last_read_order_phase, last_read_order_at) VALUES
+                ('{g3_hex}', '{msg_g3}', 300, 10, 300, 0, 9, 1, 1, 300);
+             INSERT INTO chat_list_unread_ready_groups(group_id_hex) VALUES ('{g3_hex}');"
+        ))
+        .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g1,
+            successor_group_id: g2.clone(),
+            old_group_epoch: EpochId(4),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(200),
+        })
+        .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g2,
+            successor_group_id: g3,
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0022,
+            authenticated_at: Timestamp(300),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(400).unwrap();
+
+    // Case A: wiping G1 detaches G1 -> G2 while [G2, G3] survives and shifts G3 read order class 9 -> 5.
+    assert!(store.delete_local_group_data(&g1_hex).unwrap().did_delete());
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_continuity"),
+        1
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!(
+                "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = '{g3_hex}'"
+            )
+        ),
+        5
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!(
+                "SELECT count(*) FROM chat_list_unread_ready_groups WHERE group_id_hex = '{g3_hex}'"
+            )
+        ),
+        0
+    );
+
+    // Case B: move G3's read marker onto G2's message, then wipe G2 so G3 is isolated and its
+    // read floor resets to 0.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE conversation_read_state
+             SET last_read_message_id_hex = ?2, last_read_order_class = 1
+             WHERE group_id_hex = ?1",
+            rusqlite::params![&g3_hex, &msg_g2],
+        )
+        .unwrap();
+    assert!(store.delete_local_group_data(&g2_hex).unwrap().did_delete());
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_continuity"),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!(
+                "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = '{g3_hex}'"
+            )
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!("SELECT count(*) FROM account_groups WHERE group_id_hex = '{g3_hex}'")
+        ),
+        1
+    );
+}
+
+#[test]
+fn stitched_reinit_predecessor_forget_clears_edge_forgets_pred_and_reanchors_head() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let g1 = GroupId::new(vec![0x61; 16]);
+    let g2 = GroupId::new(vec![0x62; 16]);
+    let g1_hex = hex::encode(g1.as_slice());
+    let g2_hex = hex::encode(g2.as_slice());
+    let msg_g2 = "66".repeat(32);
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES
+                (x'{g1_hex}', 4, x'00'),
+                (x'{g2_hex}', 1, x'00');
+             INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES
+                ('{g1_hex}', '', 100),
+                ('{g2_hex}', '', 200);
+             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES
+                ('{g1_hex}', 100),
+                ('{g2_hex}', 200);
+             INSERT INTO app_events(group_id_hex, message_id_hex, direction, kind, sender, plaintext, tags_json, recorded_at, received_at) VALUES
+                ('{g2_hex}', '{msg_g2}', 'received', 9, 'peer', 'm2', '[]', 200, 200);
+             INSERT INTO conversation_read_state(group_id_hex, last_read_message_id_hex, last_read_timeline_at, initialized_at, updated_at, manually_marked_unread, last_read_order_class, last_read_order_primary, last_read_order_phase, last_read_order_at) VALUES
+                ('{g2_hex}', '{msg_g2}', 200, 10, 200, 0, 5, 1, 1, 200);"
+        ))
+        .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g1.clone(),
+            successor_group_id: g2.clone(),
+            old_group_epoch: EpochId(4),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(300),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(350).unwrap();
+
+    assert!(
+        store
+            .forget_group_local_data(&g1_hex, Timestamp(400))
+            .unwrap()
+    );
+    assert!(store.is_group_forgotten(&g1).unwrap());
+    assert!(!store.is_group_forgotten(&g2).unwrap());
+    assert!(store.list_group_reinit_lineage().unwrap().is_empty());
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_continuity"),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!(
+                "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = '{g2_hex}'"
+            )
+        ),
+        1
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_detached"),
+        0
+    );
+}
+
+#[test]
+fn detached_reinit_predecessor_blocks_restitch_and_is_cleared_by_import_or_forget() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let g1 = GroupId::new(vec![0x71; 16]);
+    let g2 = GroupId::new(vec![0x72; 16]);
+    let g1_hex = hex::encode(g1.as_slice());
+    let g2_hex = hex::encode(g2.as_slice());
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES
+                (x'{g1_hex}', 4, x'00'),
+                (x'{g2_hex}', 1, x'00');
+             INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES
+                ('{g1_hex}', '', 100),
+                ('{g2_hex}', '', 200);
+             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES
+                ('{g1_hex}', 100),
+                ('{g2_hex}', 200);"
+        ))
+        .unwrap();
+    let edge = GroupReInitLineageEdge {
+        predecessor_group_id: g1.clone(),
+        successor_group_id: g2,
+        old_group_epoch: EpochId(4),
+        new_ciphersuite: 0x0021,
+        authenticated_at: Timestamp(300),
+    };
+    store.record_group_reinit_lineage(&edge).unwrap();
+    assert_eq!(
+        store
+            .stitch_all_pending_reinit_continuity(350)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Local wipe on stitched predecessor G1 detaches G1 from app continuity while retaining the
+    // durable cgka_group_reinit_lineage anti-rollback guard.
+    assert!(store.delete_local_group_data(&g1_hex).unwrap().did_delete());
+    assert_eq!(
+        store.list_group_reinit_lineage().unwrap(),
+        vec![edge.clone()]
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_continuity"),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!(
+                "SELECT count(*) FROM app_group_reinit_detached WHERE predecessor_group_id_hex = '{g1_hex}'"
+            )
+        ),
+        1
+    );
+    assert!(
+        store
+            .stitch_all_pending_reinit_continuity(400)
+            .unwrap()
+            .is_empty(),
+        "detached predecessor must not re-stitch while durable lineage guard persists"
+    );
+
+    // Explicit history/backup import clears app_group_reinit_detached and re-stitches cleanly.
+    store
+        .ensure_hidden_reinit_predecessor_for_import(&g1_hex, &g2_hex, 4, 0x0021, 450)
+        .unwrap();
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_detached"),
+        0
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_continuity"),
+        1
+    );
+
+    // Local wipe detaches again, and explicit forget clears both app_group_reinit_detached and
+    // cgka_group_reinit_lineage.
+    assert!(store.delete_local_group_data(&g1_hex).unwrap().did_delete());
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_detached"),
+        1
+    );
+    assert!(
+        store
+            .forget_group_local_data(&g1_hex, Timestamp(500))
+            .unwrap()
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM app_group_reinit_detached"),
+        0
+    );
+    assert!(store.list_group_reinit_lineage().unwrap().is_empty());
+    assert!(!store.list_group_reinit_lineage().unwrap().contains(&edge));
+}
+
+#[test]
+fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
+    use crate::base::test_support::sample_group;
+    use crate::{
+        ChatListQuery, SelfMembership, StoredAccountGroup, StoredAccountState, StoredAppEvent,
+    };
+    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT;
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage as _;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let no_mentions = |_plaintext: &str, _tags: &[Vec<String>]| false;
+    let mk_group = |group_id_hex: &str| StoredAccountGroup {
+        group_id_hex: group_id_hex.to_owned(),
+        endpoint: String::new(),
+        profile_name: String::new(),
+        profile_description: String::new(),
+        image_hash_hex: String::new(),
+        image_key_hex: String::new(),
+        image_nonce_hex: String::new(),
+        image_upload_key_hex: String::new(),
+        image_media_type: None,
+        admin_keys_hex: String::new(),
+        archived: false,
+        pending_confirmation: false,
+        member_count: None,
+        direct_member_ids_hex: None,
+        presentation_member_ids_hex: None,
+        welcomer_account_id_hex: None,
+        via_welcome_message_id_hex: None,
+        nostr_routing_last_epoch: 0,
+        prior_nostr_routes: Vec::new(),
+        self_membership: SelfMembership::Member,
+        reinitialized: false,
+        components: Vec::new(),
+    };
+    let mk_msg = |group_id_hex: &str, id: &str, epoch: u64, at: u64, text: &str| StoredAppEvent {
+        group_id_hex: group_id_hex.to_owned(),
+        message_id_hex: id.to_owned(),
+        source_message_id_hex: Some(format!("src-{id}")),
+        source_epoch: Some(epoch),
+        direction: "received".to_owned(),
+        sender: "bb".to_owned(),
+        plaintext: text.to_owned(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        recorded_at: at,
+        received_at: at,
+        origin_commit_id: Some(format!("commit-{id}")),
+        moderation_grant: false,
+    };
+
+    // Case 1: G1 -> G2 where G2's stored preview & unread row come solely from G1.
+    // Both delete_local_group_data(G1) and forget_group_local_data(G1) must scrub G1
+    // plaintext from G2's chat_list_rows and chat_list_unread_messages immediately.
+    for use_forget in [false, true] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let g1 = GroupId::new(vec![0x71; 16]);
+        let g2 = GroupId::new(vec![0x72; 16]);
+        let g1_hex = hex::encode(g1.as_slice());
+        let g2_hex = hex::encode(g2.as_slice());
+        store.put_group(&sample_group(g1.clone(), 4, 1)).unwrap();
+        store.put_group(&sample_group(g2.clone(), 1, 1)).unwrap();
+        app.save_account_projection_state(
+            &StoredAccountState {
+                label: "alice".to_owned(),
+                groups: vec![mk_group(&g1_hex), mk_group(&g2_hex)],
+                ..StoredAccountState::default()
+            },
+            256,
+            300,
+        )
+        .unwrap();
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: g1,
+                successor_group_id: g2,
+                old_group_epoch: EpochId(4),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(100),
+            })
+            .unwrap();
+        store.stitch_all_pending_reinit_continuity(120).unwrap();
+
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO conversation_read_state(group_id_hex, initialized_at, updated_at)
+                 VALUES (?1, 10, 10)",
+                params![&g2_hex],
+            )
+            .unwrap();
+        app.record_app_event(&mk_msg(
+            &g1_hex,
+            "g1-secret-msg",
+            4,
+            200,
+            "secret-g1-preview",
+        ))
+        .unwrap();
+        let before = app
+            .refresh_chat_list_row("aa", &g2_hex, &no_mentions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.unread_count, 1);
+        assert_eq!(
+            before.last_message.as_ref().map(|m| m.plaintext.as_str()),
+            Some("secret-g1-preview")
+        );
+
+        if use_forget {
+            assert!(
+                store
+                    .forget_group_local_data(&g1_hex, Timestamp(400))
+                    .unwrap()
+            );
+        } else {
+            assert!(store.delete_local_group_data(&g1_hex).unwrap().did_delete());
+        }
+
+        let (persisted_id, persisted_preview, persisted_unread, persisted_first): (
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+        ) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT last_message_id_hex, last_message_preview, unread_count, first_unread_message_id_hex
+                 FROM chat_list_rows WHERE group_id_hex = ?1",
+                params![&g2_hex],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(persisted_id, None);
+        assert_eq!(persisted_preview, None);
+        assert_eq!(persisted_unread, 0);
+        assert_eq!(persisted_first, None);
+        assert_eq!(
+            count(
+                &store,
+                &format!(
+                    "SELECT count(*) FROM chat_list_unread_messages WHERE group_id_hex = '{g2_hex}'"
+                )
+            ),
+            0
+        );
+
+        let after_row = app.chat_list_row(&g2_hex).unwrap().unwrap();
+        assert!(after_row.last_message.is_none());
+        assert_eq!(after_row.unread_count, 0);
+        assert!(after_row.first_unread_message_id_hex.is_none());
+        let rows = app.chat_list_rows(ChatListQuery::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].last_message.is_none());
+        assert_eq!(rows[0].unread_count, 0);
+    }
+
+    // Case 2: 3-hop chain G1 -> G2 -> G3 where all three hops have unread messages.
+    // Forgetting G1 purges G1's unread row from G3, shifts G2/G3 unread order classes
+    // from [5, 9] down to [1, 5], and keeps surviving G2/G3 messages intact.
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = GroupId::new(vec![0x81; 16]);
+    let g2 = GroupId::new(vec![0x82; 16]);
+    let g3 = GroupId::new(vec![0x83; 16]);
+    let g1_hex = hex::encode(g1.as_slice());
+    let g2_hex = hex::encode(g2.as_slice());
+    let g3_hex = hex::encode(g3.as_slice());
+    store.put_group(&sample_group(g1.clone(), 4, 1)).unwrap();
+    store.put_group(&sample_group(g2.clone(), 2, 1)).unwrap();
+    store.put_group(&sample_group(g3.clone(), 1, 1)).unwrap();
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "alice".to_owned(),
+            groups: vec![mk_group(&g1_hex), mk_group(&g2_hex), mk_group(&g3_hex)],
+            ..StoredAccountState::default()
+        },
+        256,
+        300,
+    )
+    .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g1.clone(),
+            successor_group_id: g2.clone(),
+            old_group_epoch: EpochId(4),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(100),
+        })
+        .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g2,
+            successor_group_id: g3,
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0022,
+            authenticated_at: Timestamp(200),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(250).unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO conversation_read_state(group_id_hex, initialized_at, updated_at)
+             VALUES (?1, 10, 10)",
+            params![&g3_hex],
+        )
+        .unwrap();
+    app.record_app_event(&mk_msg(
+        &g1_hex,
+        "msg-g1-forgot",
+        4,
+        100,
+        "secret-g1-forgotten",
+    ))
+    .unwrap();
+    app.record_app_event(&mk_msg(&g2_hex, "msg-g2-keep", 2, 200, "surviving-g2"))
+        .unwrap();
+    app.record_app_event(&mk_msg(&g3_hex, "msg-g3-keep", 1, 300, "unread-g3"))
+        .unwrap();
+    let g3_before = app
+        .refresh_chat_list_row("aa", &g3_hex, &no_mentions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(g3_before.unread_count, 3);
+
+    assert!(
+        store
+            .forget_group_local_data(&g1_hex, Timestamp(400))
+            .unwrap()
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!("SELECT count(*) FROM app_events WHERE group_id_hex = '{g1_hex}'")
+        ),
+        0
+    );
+    let unread_classes: Vec<(String, i64)> = {
+        let conn = store.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id_hex, timeline_order_class
+                 FROM chat_list_unread_messages
+                 WHERE group_id_hex = ?1
+                 ORDER BY timeline_order_class ASC, message_id_hex ASC",
+            )
+            .unwrap();
+        stmt.query_map(params![&g3_hex], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        unread_classes,
+        vec![("msg-g2-keep".to_owned(), 1), ("msg-g3-keep".to_owned(), 5),]
+    );
+    let g3_after = app.chat_list_row(&g3_hex).unwrap().unwrap();
+    assert_eq!(g3_after.unread_count, 2);
+    assert_eq!(
+        g3_after.first_unread_message_id_hex.as_deref(),
+        Some("msg-g2-keep")
+    );
+    assert_eq!(
+        g3_after.last_message.as_ref().map(|m| m.plaintext.as_str()),
+        Some("unread-g3")
+    );
+}

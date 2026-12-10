@@ -38,6 +38,7 @@ pub struct GroupAuthorityFacts {
     pub removed: bool,
     pub unrecoverable: bool,
     pub disbanded: bool,
+    pub reinitialized: bool,
     /// Whether the lifecycle component is enabled, matching the existing
     /// shared group projection; self permissions are gated separately.
     pub disbanding_enabled: bool,
@@ -102,6 +103,8 @@ impl<S: StorageProvider> Engine<S> {
             let facts = self.capture_group_authority_facts(group_id)?;
             let lifecycle = if facts.disbanded {
                 GroupLifecycleState::Disbanded
+            } else if facts.reinitialized {
+                GroupLifecycleState::Reinitialized
             } else {
                 self.epoch_manager
                     .state(group_id)
@@ -121,6 +124,8 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
     ) -> Result<GroupAuthorityFacts, EngineError> {
         let group = self.live_group_record(group_id)?;
+        let reinitialized =
+            group.reinitialized.is_some() || self.storage.reinit_successor(group_id)?.is_some();
         let account_listed = group
             .members
             .iter()
@@ -135,7 +140,9 @@ impl<S: StorageProvider> Engine<S> {
             removed: group.removed,
             unrecoverable: group.unrecoverable,
             disbanded: group.disbanded.is_some(),
+            reinitialized,
             disbanding_enabled: group.disbanded.is_none()
+                && !reinitialized
                 && group
                     .required_capabilities
                     .app_components
@@ -352,5 +359,79 @@ mod tests {
         assert!(!facts.is_admin);
         assert_eq!(facts.admin_count, 0);
         assert!(!facts.has_disbanding_blockers);
+        assert!(!facts.reinitialized);
+    }
+
+    #[test]
+    fn group_authority_tracks_reinitialized_lifecycle_and_facts() {
+        let (engine, group) = fixture();
+        let mut record = engine.storage.get_group(&group).unwrap();
+        record
+            .required_capabilities
+            .app_components
+            .insert(GROUP_LIFECYCLE_COMPONENT_ID);
+        record.reinitialized = Some(cgka_traits::group::ReInitTombstone {
+            old_group_epoch: EpochId(1),
+            old_ciphersuite: 0x0001,
+            new_group_id: GroupId::new(vec![0x99; 16]),
+            new_version: 1,
+            new_ciphersuite: 0x0021,
+            primary_creator: MemberId::new(vec![0x11; 32]),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: vec![0x22; 32],
+            local_was_committer_leaf: true,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0u8; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: true,
+            staged_creator_offers: None,
+            settled_at: 10,
+            abandonment_deadline: 100,
+            dismissed: false,
+            announced: false,
+            accepted_reinit_welcomes: Vec::new(),
+            new_extensions_tls: Vec::new(),
+        });
+        engine.storage.put_group(&record).unwrap();
+        let authority = engine.group_authority(&group).unwrap();
+        assert!(authority.facts.reinitialized);
+        assert!(!authority.facts.disbanded);
+        assert!(!authority.facts.is_member);
+        assert!(!authority.facts.disbanding_enabled);
+        assert_eq!(authority.lifecycle, GroupLifecycleState::Reinitialized);
+
+        // Multi-hop lineage persistence and successor lookups.
+        let g2 = GroupId::new(vec![0x99; 16]);
+        let g3 = GroupId::new(vec![0xaa; 16]);
+        let e12 = cgka_traits::group::GroupReInitLineageEdge {
+            predecessor_group_id: group.clone(),
+            successor_group_id: g2.clone(),
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::Timestamp(10),
+        };
+        let e23 = cgka_traits::group::GroupReInitLineageEdge {
+            predecessor_group_id: g2.clone(),
+            successor_group_id: g3.clone(),
+            old_group_epoch: EpochId(3),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::Timestamp(20),
+        };
+        engine.storage.record_group_reinit_lineage(&e12).unwrap();
+        engine.storage.record_group_reinit_lineage(&e23).unwrap();
+        assert_eq!(
+            engine.storage.reinit_successor(&group).unwrap(),
+            Some(e12.clone())
+        );
+        assert_eq!(
+            engine.storage.reinit_successor(&g2).unwrap(),
+            Some(e23.clone())
+        );
+        assert_eq!(
+            engine.storage.list_group_reinit_lineage().unwrap(),
+            vec![e12, e23]
+        );
     }
 }

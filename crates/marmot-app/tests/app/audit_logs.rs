@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use marmot_account::AccountHome;
 use marmot_app::{
     AuditLogDeleteOutcome, AuditLogSettings, MarmotApp, MarmotAppConfig, MarmotAppRuntime,

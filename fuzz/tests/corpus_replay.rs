@@ -4,6 +4,11 @@
 //! four fuzzed boundary crates (`transport-nostr-peeler`, `cgka-engine`,
 //! `marmot-app`, `marmot-uniffi`) change.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};

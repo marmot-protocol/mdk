@@ -978,6 +978,26 @@ pub fn create_dir_all_private(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Create `path` and its missing ancestors, leaving existing directories unchanged.
+/// On Unix, create directories at 0700 without following untrusted symlinks.
+/// Other platforms use recursive directory creation with the platform defaults.
+/// An empty path (the parent of a bare file name) creates nothing.
+pub fn create_missing_dirs_private(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        prepare_directory_path(path, PRIVATE_DIR_MODE, ExistingDirectoryMode::Preserve).map(|_| ())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        builder.create(path)
+    }
+}
+
 /// Write `bytes` to `path`, creating the file 0600; verifies it is a regular
 /// file and tightens a pre-existing file to 0600 before truncating and writing.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1978,6 +1998,27 @@ mod unix_tests {
         create_dir_all_private(&leaf).unwrap();
         assert_eq!(mode_of(&leaf), 0o700);
         assert_eq!(mode_of(&ancestor), 0o755);
+    }
+
+    #[test]
+    fn create_missing_dirs_private_creates_0700_and_preserves_existing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let leaf = shared.join("a").join("b");
+        create_missing_dirs_private(&leaf).unwrap();
+        assert_eq!(mode_of(&leaf), 0o700);
+        assert_eq!(mode_of(&shared.join("a")), 0o700);
+        assert_eq!(mode_of(&shared), 0o755);
+
+        create_missing_dirs_private(&shared).unwrap();
+        assert_eq!(mode_of(&shared), 0o755);
+
+        let before = mode_of(Path::new("."));
+        create_missing_dirs_private(Path::new("")).unwrap();
+        assert_eq!(mode_of(Path::new(".")), before);
     }
 
     #[test]

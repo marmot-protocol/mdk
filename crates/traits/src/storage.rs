@@ -18,6 +18,10 @@ use crate::maintenance::{
     MaintenanceObligation, PeriodicMaintenancePolicy, TransportFanoutSchedule,
 };
 use crate::message::{DeferredMessageMetadata, MessageRecord, MessageState};
+use crate::ratchet_tree_reference::{
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+};
 use crate::transport_adapter::OutboundFanout;
 use crate::types::{Backend, EpochId, GroupId, MemberId, MessageId};
 use crate::welcome::PendingWelcome;
@@ -184,6 +188,11 @@ pub trait GroupStorage {
         Ok(None)
     }
 
+    /// Maximum `forgotten_at` reset cutoff across all locally forgotten groups.
+    fn max_group_local_reset_cutoff(&self) -> StorageResult<Option<crate::Timestamp>> {
+        Ok(None)
+    }
+
     /// Permit group insertion after a fully validated fresh Welcome. The caller
     /// must include this write in the same transaction as the MLS join. The
     /// cutoff remains intact; failed joins must roll back this transition.
@@ -256,6 +265,28 @@ pub trait GroupStorage {
         let _ = group_id;
         Ok(())
     }
+
+    /// Persist one cryptographically authenticated `G_old -> G_new` ReInit
+    /// lineage edge in protocol storage.
+    ///
+    /// Callers must pass only edges authenticated by OpenMLS `ReInit` commit,
+    /// resumption PSK binding, and `0x8010` validation for non-device groups.
+    /// Implementations must be idempotent for identical `(predecessor, successor)`
+    /// facts and reject conflicting overwrites or cycles.
+    fn record_group_reinit_lineage(
+        &self,
+        edge: &crate::group::GroupReInitLineageEdge,
+    ) -> StorageResult<()>;
+
+    /// Direct authenticated `ReInit` successor of `group_id`, if recorded.
+    fn reinit_successor(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<crate::group::GroupReInitLineageEdge>>;
+
+    /// List all persisted authenticated `G_old -> G_new` ReInit lineage edges.
+    fn list_group_reinit_lineage(&self)
+    -> StorageResult<Vec<crate::group::GroupReInitLineageEdge>>;
 }
 
 // ── CommittedRosterStorage ──────────────────────────────────────────────────
@@ -1138,6 +1169,10 @@ pub struct AccountDeviceSignerBinding {
     /// canonically in `account_identity_proof` for backward compatibility.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub account_identity_proofs: BTreeMap<u16, Vec<u8>>,
+    /// Durable hybrid PQ (`0x8011`) account identity proofs keyed by MLS
+    /// `Ciphersuite` wire value (`u16`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_identity_proofs_v3: BTreeMap<u16, Vec<u8>>,
 }
 
 impl AccountDeviceSignerBinding {
@@ -1150,6 +1185,7 @@ impl AccountDeviceSignerBinding {
             account_identity_proof: None,
             signature_public_keys: BTreeMap::new(),
             account_identity_proofs: BTreeMap::new(),
+            account_identity_proofs_v3: BTreeMap::new(),
         }
     }
 
@@ -1224,6 +1260,25 @@ impl AccountDeviceSignerBinding {
         } else {
             self.account_identity_proofs.remove(&ciphersuite);
         }
+    }
+
+    /// Return the persisted hybrid PQ (`0x8011`) account identity proof
+    /// component for `ciphersuite` (`Ciphersuite` wire value), if present.
+    #[must_use]
+    pub fn account_identity_proof_v3(&self, ciphersuite: u16) -> Option<&[u8]> {
+        self.account_identity_proofs_v3
+            .get(&ciphersuite)
+            .map(Vec::as_slice)
+    }
+
+    /// Record a validated hybrid PQ (`0x8011`) proof component for `ciphersuite`.
+    pub fn set_account_identity_proof_v3(&mut self, ciphersuite: u16, proof: Vec<u8>) {
+        self.account_identity_proofs_v3.insert(ciphersuite, proof);
+    }
+
+    /// Remove any stored hybrid PQ (`0x8011`) proof component for `ciphersuite`.
+    pub fn remove_account_identity_proof_v3(&mut self, ciphersuite: u16) {
+        self.account_identity_proofs_v3.remove(&ciphersuite);
     }
 }
 
@@ -1377,19 +1432,59 @@ impl fmt::Debug for StoredKeyPackageBundle {
 pub trait KeyPackageBundleStorage {
     fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>>;
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()>;
+
+    fn put_welcome_wrap_key(&self, _key: &crate::peeler::LocalWelcomeWrapKey) -> StorageResult<()> {
+        Err(StorageError::Backend(
+            "welcome wrap key storage is not implemented by this backend".into(),
+        ))
+    }
+
+    fn welcome_wrap_key(
+        &self,
+        _key_package_ref: &[u8],
+    ) -> StorageResult<Option<crate::peeler::LocalWelcomeWrapKey>> {
+        Ok(None)
+    }
+
+    fn list_welcome_wrap_keys(&self) -> StorageResult<Vec<crate::peeler::LocalWelcomeWrapKey>> {
+        Ok(Vec::new())
+    }
+
+    fn delete_welcome_wrap_key(&self, _key_package_ref: &[u8]) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 // ── PrivateKeyPackageStorage ───────────────────────────────────────────────
 
+/// Differentiates unpublished single-use KeyPackages retained locally across
+/// `cgka_private_key_packages`: device-group sibling KeyPackages (`kind 460`) vs
+/// in-group `ReInit` KeyPackage offers (`kind 463`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateKeyPackageKind {
+    #[default]
+    Sibling,
+    ReInitOffer {
+        old_group_id: GroupId,
+        old_leaf_index: u32,
+        old_leaf_signature_key: Vec<u8>,
+        target_ciphersuite: u16,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answered_request_ids: Vec<String>,
+    },
+}
+
 /// A single-use KeyPackage this device issued to one sibling in its device
-/// group, handed over inside the device group and never published (mdk#2628
-/// item 3.4b). Its private bundle sits in OpenMLS storage under
-/// `key_package_ref`; the engine writes and deletes the two together.
+/// group (`Sibling`) or as an unpublished in-group `ReInit` offer
+/// (`ReInitOffer`), never published to public relays. Its private bundle sits
+/// in OpenMLS storage under `key_package_ref`; the engine writes and deletes
+/// the two together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuedPrivateKeyPackage {
     pub key_package_ref: Vec<u8>,
     /// The sibling's KeyPackage slot, the Nostr `d` its roster entry is keyed
-    /// by.
+    /// by (`[0; 32]` for `ReInitOffer`).
     pub recipient_slot: [u8; 32],
     pub not_before: u64,
     pub not_after: u64,
@@ -1406,6 +1501,9 @@ pub struct IssuedPrivateKeyPackage {
     /// The request this record answers, so a request is answered once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<MessageId>,
+    /// Differentiates `Sibling` private KeyPackages from `ReInitOffer` ones.
+    #[serde(default)]
+    pub kind: PrivateKeyPackageKind,
 }
 
 /// When a private KeyPackage stops counting as usable stock: halfway through
@@ -1577,6 +1675,26 @@ pub trait MaintenanceStorage {
     fn put_group_maintenance(&self, state: &GroupMaintenanceState) -> StorageResult<()>;
     fn delete_group_maintenance(&self, group_id: &GroupId) -> StorageResult<()>;
 
+    /// Group ids whose maintenance record holds an unsettled `ReInit` request or candidate.
+    ///
+    /// Implementations may return a superset of matching group IDs (for example,
+    /// returning every maintenance row carrying an unsettled `ReInit` request or
+    /// candidate without filtering by `group_ids`); callers that require exact
+    /// membership filter the returned IDs against their candidate set. Backends
+    /// should override this with a single bulk query so session-open seeding
+    /// avoids per-group maintenance reads.
+    fn list_reinit_guard_group_ids(&self, group_ids: &[GroupId]) -> StorageResult<Vec<GroupId>> {
+        let mut out = Vec::new();
+        for group_id in group_ids {
+            if let Some(state) = self.group_maintenance(group_id)?
+                && (state.reinit_request.is_some() || !state.reinit_candidates.is_empty())
+            {
+                out.push(group_id.clone());
+            }
+        }
+        Ok(out)
+    }
+
     fn put_maintenance_obligation(&self, record: &MaintenanceObligation) -> StorageResult<()>;
     fn maintenance_obligation(
         &self,
@@ -1694,6 +1812,155 @@ pub trait DeferredPeelGenerationStorage {
     fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()>;
 }
 
+// ── RatchetTreeCustodyStorage ────────────────────────────────────────────────
+
+/// Durable sender-side custody for encrypted out-of-band ratchet tree blobs
+/// and per-invitee expiry tracking (`R8`, `R12`, `#3516` PR 5).
+pub trait RatchetTreeCustodyStorage {
+    /// Persist a staged or prepared outbound ratchet-tree blob record.
+    fn put_outbound_ratchet_tree_blob(&self, blob: &OutboundRatchetTreeBlob) -> StorageResult<()>;
+
+    /// Load one outbound ratchet-tree blob record by SHA-256 hash.
+    fn get_outbound_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+    ) -> StorageResult<Option<OutboundRatchetTreeBlob>>;
+
+    /// Find the staged or active outbound blob attached to `(group_id, commit_id)`.
+    fn find_outbound_ratchet_tree_blob_by_commit(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+    ) -> StorageResult<Option<OutboundRatchetTreeBlob>>;
+
+    /// List outbound blobs filtered optionally by group and/or lifecycle state.
+    fn list_outbound_ratchet_tree_blobs(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<OutboundRatchetTreeBlobState>,
+    ) -> StorageResult<Vec<OutboundRatchetTreeBlob>>;
+
+    /// List lightweight metadata views (omitting ciphertext and upload keys)
+    /// filtered optionally by group and/or lifecycle state.
+    fn list_outbound_ratchet_tree_blob_metadata(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<OutboundRatchetTreeBlobState>,
+    ) -> StorageResult<Vec<OutboundRatchetTreeBlobMetadata>>;
+
+    /// Durably record candidate Blossom locators before issuing PUT so crash or
+    /// malformed descriptor responses still retain cleanup targets.
+    fn record_ratchet_tree_blob_attempted_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        attempted_locators: &[RatchetTreeLocator],
+    ) -> StorageResult<()>;
+
+    /// Attach verified Blossom locators and mark the blob `Uploaded` before Commit publish.
+    fn attach_ratchet_tree_blob_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        locators: &[RatchetTreeLocator],
+        uploaded_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Atomically mark a blob `Released` (keeping the latest `available_until` across all
+    /// deliveries referencing it) and promote any `Unreleased` custody rows to `Active`.
+    fn release_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+        released_at: u64,
+        available_until: u64,
+    ) -> StorageResult<()>;
+
+    /// Record a successful availability verification (`HEAD` / repair) on a `Released` blob,
+    /// resetting `repair_attempts` to zero and clearing any retry deadline.
+    fn record_ratchet_tree_blob_verification(
+        &self,
+        blob_sha256: &[u8; 32],
+        verified_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Schedule the next repair check/retry timestamp and persist the incremented
+    /// `repair_attempts` counter without claiming verification succeeded.
+    fn schedule_ratchet_tree_blob_retry(
+        &self,
+        blob_sha256: &[u8; 32],
+        repair_attempts: u32,
+        next_retry_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Atomically mark a blob `Condemned`, clear stored `ciphertext` while merging
+    /// `attempted_locators` into `locators` and retaining `upload_secret_key` for remote
+    /// BUD-02 DELETE, and transition matching `Unreleased` (and when
+    /// `cancel_active_custody`, `Active`) custody rows to `RemovedOrReplaced`.
+    fn condemn_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+        reason: &str,
+        cancel_active_custody: bool,
+        now: u64,
+    ) -> StorageResult<()>;
+
+    /// Persist remaining Blossom locators and exponential retry backoff after a
+    /// partial or transient remote DELETE pass.
+    fn update_ratchet_tree_blob_delete_progress(
+        &self,
+        blob_sha256: &[u8; 32],
+        remaining_locators: &[RatchetTreeLocator],
+        delete_attempts: u32,
+        next_retry_at: Option<u64>,
+    ) -> StorageResult<()>;
+
+    /// Purge a blob row after all remote Blossom locators have returned deleted/404.
+    fn delete_outbound_ratchet_tree_blob(&self, blob_sha256: &[u8; 32]) -> StorageResult<()>;
+
+    /// Insert or replace per-invitee custody tracking records.
+    fn put_ratchet_tree_invite_custody(
+        &self,
+        records: &[RatchetTreeInviteCustodyRecord],
+    ) -> StorageResult<()>;
+
+    /// Load one per-invitee custody record by `custody_id`.
+    fn get_ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+    ) -> StorageResult<Option<RatchetTreeInviteCustodyRecord>>;
+
+    /// List per-invitee custody records filtered optionally by group and/or state.
+    fn list_ratchet_tree_invite_custody(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<RatchetTreeInviteCustodyState>,
+    ) -> StorageResult<Vec<RatchetTreeInviteCustodyRecord>>;
+
+    /// Update one invitee's custody state and observation timestamp.
+    fn update_ratchet_tree_invite_custody_state(
+        &self,
+        custody_id: &str,
+        state: RatchetTreeInviteCustodyState,
+        observed_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Transition an `Expired` invitee custody observation to `Dismissed`;
+    /// returns `StorageError::NotFound` if missing or not currently `Expired`.
+    fn dismiss_expired_ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+        observed_at: u64,
+    ) -> StorageResult<()>;
+
+    /// Condemn unreleased outbound blobs for `group_id` (clearing `ciphertext`
+    /// while preserving deletion keys and verified/attempted locators) and clear
+    /// local custody rows, while keeping `Released` blobs intact until `available_until`.
+    fn condemn_group_ratchet_tree_blobs(
+        &self,
+        group_id: &GroupId,
+        reason: &str,
+        now: u64,
+    ) -> StorageResult<()>;
+}
+
 // ── StorageProvider aggregate ───────────────────────────────────────────────
 
 /// Where one group's durable answer inputs stand, as counted by a backend
@@ -1739,6 +2006,7 @@ pub trait StorageProvider:
     + AccountDeviceHistoryKeyStorage
     + DeviceGroupWelcomeStorage
     + KeyPackageBundleStorage
+    + RatchetTreeCustodyStorage
     + Send
     + Sync
 {
@@ -2222,6 +2490,7 @@ mod tests {
         let json = serde_json::to_string(&legacy_with_proof).unwrap();
         assert!(!json.contains("signature_public_keys"));
         assert!(!json.contains("account_identity_proofs"));
+        assert!(!json.contains("account_identity_proofs_v3"));
     }
 
     #[test]
@@ -2248,10 +2517,20 @@ mod tests {
         binding.set_account_identity_proof(0x0020, vec![0x20; 64]);
         binding.set_account_identity_proof(0x0021, vec![0x21; 64]);
         binding.set_account_identity_proof(0x0022, vec![0x22; 64]);
+        binding.set_account_identity_proof_v3(DEFAULT_CIPHERSUITE_ID, vec![0x31; 16]);
+        binding.set_account_identity_proof_v3(0x0020, vec![0x32; 16]);
 
         let encoded = serde_json::to_vec(&binding).unwrap();
         let decoded: AccountDeviceSignerBinding = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, binding);
+        assert_eq!(
+            decoded.account_identity_proof_v3(DEFAULT_CIPHERSUITE_ID),
+            Some(&[0x31; 16][..])
+        );
+        assert_eq!(
+            decoded.account_identity_proof_v3(0x0020),
+            Some(&[0x32; 16][..])
+        );
         assert_eq!(decoded.mls_signature_public_key, vec![0x01; 32]);
         assert!(
             !decoded

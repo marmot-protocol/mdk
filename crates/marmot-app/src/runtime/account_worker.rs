@@ -70,8 +70,8 @@ use crate::{
     GroupInviteDeclineResult, MaintenanceRunSummary, MarmotApp, MarmotRelayPlane,
     MediaAttachmentReference, MediaDownloadResult, MediaUploadResult, NotificationSettings,
     PendingWelcomeDelivery, PushPlatform, PushRegistration, PushRegistrationShareOutcome,
-    PushRegistrationSyncResult, RetentionSweepReport, SecureDeleteExpiredResult, SendSummary,
-    SyncSummary,
+    PushRegistrationSyncResult, PushServerKemConfig, RetentionSweepReport,
+    SecureDeleteExpiredResult, SendSummary, SyncSummary,
 };
 use marmot_observability::{AppPerformanceOperation, SyncFailureClassification, SyncFailureStage};
 
@@ -869,6 +869,10 @@ pub(crate) enum AccountWorkerCommand {
         now_ms: u64,
         respond: oneshot::Sender<Result<RetentionSweepReport, AppError>>,
     },
+    NextRetentionSweepDue {
+        now_ms: u64,
+        respond: ReadReply<Result<Option<u64>, AppError>>,
+    },
     RetryGroupConvergence {
         group_id: GroupId,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -887,6 +891,14 @@ pub(crate) enum AccountWorkerCommand {
     InvitePlan {
         plan_id: String,
         respond: ReadReply<Result<Option<crate::AppInvitePlan>, AppError>>,
+    },
+    ExpiredInvitations {
+        group_id: Option<GroupId>,
+        respond: ReadReply<Result<Vec<crate::AppExpiredInvitation>, AppError>>,
+    },
+    DismissExpiredInvitation {
+        custody_id: String,
+        respond: oneshot::Sender<Result<(), AppError>>,
     },
     RedeliverWelcome {
         message_id_hex: String,
@@ -947,10 +959,16 @@ pub(crate) enum AccountWorkerCommand {
     SharePushRegistration {
         respond: oneshot::Sender<Result<PushRegistrationShareOutcome, AppError>>,
     },
-    UpsertPushRegistration {
+    SetPushServerKemPublicKey {
+        server_pubkey_hex: String,
+        server_kem_pk: Vec<u8>,
+        respond: oneshot::Sender<Result<PushServerKemConfig, AppError>>,
+    },
+    UpsertPushRegistrationV2 {
         platform: PushPlatform,
         raw_token: Zeroizing<String>,
         server_pubkey_hex: String,
+        server_kem_pk: Option<Vec<u8>>,
         relay_hint: Option<String>,
         respond: oneshot::Sender<Result<PushRegistrationSyncResult, AppError>>,
     },
@@ -1068,10 +1086,12 @@ impl AccountWorkerCommand {
                 | Self::InviteDeliveries { .. }
                 | Self::InvitePlans { .. }
                 | Self::InvitePlan { .. }
+                | Self::ExpiredInvitations { .. }
                 | Self::KeyPackageMaintenanceStatus { .. }
                 | Self::DurablyOwnedKeyPackages { .. }
                 | Self::MaintenanceStatus { .. }
                 | Self::PeriodicMaintenancePolicy { .. }
+                | Self::NextRetentionSweepDue { .. }
                 | Self::RetryRuntimeGroupSubscriptions { .. }
         )
     }
@@ -1094,7 +1114,8 @@ impl AccountWorkerCommand {
         matches!(
             self,
             Self::SharePushRegistration { .. }
-                | Self::UpsertPushRegistration { .. }
+                | Self::SetPushServerKemPublicKey { .. }
+                | Self::UpsertPushRegistrationV2 { .. }
                 | Self::ClearPushRegistration { .. }
                 | Self::SetNativePushEnabled { .. }
                 | Self::RemovePushRegistration { .. }
@@ -2119,6 +2140,12 @@ async fn run_app_runtime_account_worker(
         {
             schedule.wake(schedule::Job::RatchetTreeFetch);
         }
+        if client
+            .ratchet_tree_custody_changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            schedule.wake(schedule::Job::RatchetTreeCustody);
+        }
         // Tests turn this wake off to show the watchdog finds owed timing.
         #[cfg(test)]
         let push_turn_wake = client.test_push_turn_wake();
@@ -2625,6 +2652,7 @@ async fn run_app_runtime_account_worker(
                         dispatch_backup_restore(&mut client, &media_http);
                         dispatch_backup_pass(&mut client, &media_http);
                         dispatch_ratchet_tree_fetches(&mut client, &media_http);
+                        dispatch_ratchet_tree_custody(&mut client, &media_http);
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
                         // maintenance pass.
@@ -2671,6 +2699,18 @@ async fn run_app_runtime_account_worker(
                             schedule.arm_wall(
                                 schedule::Job::RatchetTreeFetch,
                                 client.ratchet_tree_fetch_next_at(),
+                                crate::unix_now_seconds(),
+                                TokioInstant::now(),
+                            );
+                        }
+                        if settled.ratchet_tree_custody_completed
+                            || client
+                                .ratchet_tree_custody_changed
+                                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            schedule.arm_wall(
+                                schedule::Job::RatchetTreeCustody,
+                                client.ratchet_tree_custody_next_at(),
                                 crate::unix_now_seconds(),
                                 TokioInstant::now(),
                             );
@@ -4247,6 +4287,17 @@ async fn run_app_runtime_account_worker(
                     TokioInstant::now(),
                 );
             }
+            if schedule.due(schedule::Job::RatchetTreeCustody, now, now_wall) {
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceRatchetTreeCustody);
+                dispatch_ratchet_tree_custody(&mut client, &media_http);
+                step.finish(TelemetryOutcome::Success);
+                schedule.arm_wall(
+                    schedule::Job::RatchetTreeCustody,
+                    client.ratchet_tree_custody_next_at(),
+                    crate::unix_now_seconds(),
+                    TokioInstant::now(),
+                );
+            }
             if schedule.due(schedule::Job::RelayConfig, now, now_wall) {
                 if relay_config_work == RelayConfigWork::Retry {
                     relay_config_work = RelayConfigWork::Ready;
@@ -4593,6 +4644,9 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
         schedule::Job::RatchetTreeFetch => client
             .ratchet_tree_fetch_next_at()
             .is_some_and(|at| at <= crate::unix_now_seconds()),
+        schedule::Job::RatchetTreeCustody => client
+            .ratchet_tree_custody_next_at()
+            .is_some_and(|at| at <= crate::unix_now_seconds()),
         schedule::Job::RelayConfig => flags.relay_config_retry,
         // Its own check compares its plan with its due time (mdk#3265).
         schedule::Job::SessionMaintenance => false,
@@ -4764,6 +4818,13 @@ mod maintenance_change_tests {
             respond: ReadReply::unobserved().0,
         };
         assert!(!quarantined.may_change_maintenance());
+        // Nor does the next-sweep read a host may make after every sync
+        // (mdk#3986).
+        let next_sweep_due = AccountWorkerCommand::NextRetentionSweepDue {
+            now_ms: 0,
+            respond: ReadReply::unobserved().0,
+        };
+        assert!(!next_sweep_due.may_change_maintenance());
     }
 }
 
@@ -4922,6 +4983,7 @@ fn watchdog_missed_wake_op(job: schedule::Job) -> RuntimeOp {
         Job::Push => RuntimeOp::WatchdogMissedWakePush,
         Job::HistoryDispatch => RuntimeOp::WatchdogMissedWakeHistoryDispatch,
         Job::RatchetTreeFetch => RuntimeOp::WatchdogMissedWakeRatchetTreeFetch,
+        Job::RatchetTreeCustody => RuntimeOp::WatchdogMissedWakeRatchetTreeCustody,
         Job::SessionMaintenance => RuntimeOp::WatchdogMissedWakeSessionMaintenance,
         Job::RelayConfig => RuntimeOp::WatchdogMissedWakeRelayConfig,
     }
@@ -5561,6 +5623,29 @@ async fn run_startup_hydration_pipeline(
     lifecycle: &RuntimeLifecycle,
 ) -> StartupHydrationOutcome {
     if app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if client.runtime.has_pending_deferred_reinit_welcomes() {
+            match client.runtime.reevaluate_pending_reinit_welcomes() {
+                Ok(_) => {
+                    if let Ok(summary) = client.drain_hydrated_session_events().await {
+                        publish_app_runtime_summary_with_v5(
+                            client,
+                            events,
+                            account_id_hex,
+                            account_label,
+                            &summary,
+                        );
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        target: "marmot_app::runtime",
+                        method = "run_startup_hydration_pipeline",
+                        error_kind = "reevaluate_pending_reinit_welcomes_failed",
+                        "deferred ReInit Welcome retry on frozen open failed cleanly; retained for retry"
+                    );
+                }
+            }
+        }
         // Wake-collection runtimes (iOS NSE, notification actions) stay lazily
         // hydrated: 0 chat groups hydrate at open (the single hidden device
         // group was already prepared during open), and each user chat promotes
@@ -5568,7 +5653,9 @@ async fn run_startup_hydration_pipeline(
         client.publish_read_state();
         return StartupHydrationOutcome::Completed;
     }
-    if client.runtime.unhydrated_group_ids().is_empty() {
+    if client.runtime.unhydrated_group_ids().is_empty()
+        && !client.runtime.has_pending_deferred_reinit_welcomes()
+    {
         finish_deferred_hydration_reconciliation(client);
         return StartupHydrationOutcome::Completed;
     }
@@ -6348,6 +6435,39 @@ fn dispatch_ratchet_tree_fetches(client: &mut AppClient, media_http: &MediaHttpC
     }
 }
 
+/// Start up to available background media permits of outbound ratchet-tree
+/// custody maintenance (`HEAD` repair or `DELETE` sweep) off the worker.
+fn dispatch_ratchet_tree_custody(client: &mut AppClient, media_http: &MediaHttpContext) {
+    for _ in 0..MEDIA_HTTP_IN_FLIGHT_LIMIT {
+        if media_http.permits.available_permits() <= 1 {
+            break;
+        }
+        let Ok(permit) = media_http.permits.clone().try_acquire_owned() else {
+            break;
+        };
+        match client.prepare_ratchet_tree_custody_work() {
+            Ok(Some(work)) => {
+                spawn_media_http(
+                    media_http,
+                    permit,
+                    work.run(),
+                    MediaHttpCompletion::RatchetTreeCustody,
+                );
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::runtime",
+                    method = "dispatch_ratchet_tree_custody",
+                    error_kind = error.privacy_safe_kind(),
+                    "ratchet-tree custody preparation deferred"
+                );
+                break;
+            }
+        }
+    }
+}
+
 /// Admit new background backup work only under currently reported host
 /// facts. Once admitted, the whole pass and its settlement finish unchanged.
 fn dispatch_backup_pass(client: &mut AppClient, media_http: &MediaHttpContext) {
@@ -6524,6 +6644,7 @@ enum MediaHttpCompletion {
     BackupPass(crate::client::BackupPassOutcome),
     BackupRestore(crate::client::backup_restore::BackupRestoreOutcome),
     RatchetTreeFetch(crate::client::RatchetTreeFetchOutcome),
+    RatchetTreeCustody(crate::client::RatchetTreeCustodyOutcome),
     ConfirmRejoinFetch {
         state: Box<crate::client::PreparedConfirmRejoinFinish>,
         result: crate::media::RatchetTreeBlobFetchResult,
@@ -6714,6 +6835,7 @@ struct MediaHttpSettled {
     history_unsettled: bool,
     ratchet_tree_completed: bool,
     ratchet_tree_joined: bool,
+    ratchet_tree_custody_completed: bool,
     confirm_rejoin_reply: Option<ConfirmRejoinReply>,
 }
 
@@ -6794,6 +6916,22 @@ async fn complete_media_http(
             return MediaHttpSettled {
                 ratchet_tree_completed: true,
                 ratchet_tree_joined: joined,
+                ..Default::default()
+            };
+        }
+        MediaHttpCompletion::RatchetTreeCustody(outcome) => {
+            if let Err(error) = client.finish_ratchet_tree_custody_work(outcome) {
+                tracing::warn!(
+                    target: "marmot_app::runtime",
+                    method = "complete_media_http",
+                    error_kind = error.privacy_safe_kind(),
+                    "ratchet-tree custody settlement failed; will retry"
+                );
+            }
+            drop(permit);
+            dispatch_ratchet_tree_custody(client, media_http);
+            return MediaHttpSettled {
+                ratchet_tree_custody_completed: true,
                 ..Default::default()
             };
         }
@@ -9425,6 +9563,13 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
+        AccountWorkerCommand::NextRetentionSweepDue { now_ms, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.next_retention_sweep_due(now_ms);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::RetryGroupConvergence { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let _unit = unit.enter(WorkerUnit::Convergence);
@@ -9476,6 +9621,21 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
+        AccountWorkerCommand::ExpiredInvitations { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.expired_invitations(group_id.as_ref());
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::DismissExpiredInvitation {
+            custody_id,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let result = client.dismiss_expired_invitation(&custody_id);
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
         AccountWorkerCommand::RedeliverWelcome {
             message_id_hex,
             respond,
@@ -9657,18 +9817,31 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::UpsertPushRegistration {
+        AccountWorkerCommand::SetPushServerKemPublicKey {
+            server_pubkey_hex,
+            server_kem_pk,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let result = client
+                .set_push_server_kem_public_key(&server_pubkey_hex, &server_kem_pk)
+                .await;
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
+        AccountWorkerCommand::UpsertPushRegistrationV2 {
             platform,
             raw_token,
             server_pubkey_hex,
+            server_kem_pk,
             relay_hint,
             respond,
         } => crate::client::boxed(move || async move {
             let result = client
-                .upsert_and_share_push_registration(
+                .upsert_and_share_push_registration_v2(
                     platform,
                     &raw_token,
                     &server_pubkey_hex,
+                    server_kem_pk.as_deref(),
                     relay_hint,
                 )
                 .await;

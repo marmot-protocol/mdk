@@ -328,13 +328,16 @@ fn page_rows(
                 .is_some_and(|r| r.status == DisbandRequestStatus::Pending);
         rows.insert(row.group_id_hex.clone(), row);
     }
-    keys.iter()
+    let mut ordered_rows = keys
+        .iter()
         .map(|key| {
             rows.remove(&key.group).ok_or_else(|| {
                 StorageError::Backend("chat page row missing in read snapshot".into()).into()
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, ChatListPageError>>()?;
+    super::hydrate_lineage_preview_metadata_tx(tx, &mut ordered_rows)?;
+    Ok(ordered_rows)
 }
 
 #[cfg(test)]

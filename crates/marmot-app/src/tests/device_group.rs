@@ -2974,7 +2974,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     frozen_runtime.shutdown().await;
 }
 
-fn build_test_key_package(
+pub(super) fn build_test_key_package(
     app: &MarmotApp,
     account_label: &str,
     ciphersuite_id: u16,
@@ -3402,4 +3402,334 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         ))
     );
     assert!(link_made(&phone, &group_id, &d_primary));
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+pub(super) struct LimitAndCompletionDirectoryFetcher {
+    relay: Arc<ScriptedPushRelayClient>,
+    hidden_event_ids: std::sync::Mutex<std::collections::HashSet<String>>,
+    force_incomplete: std::sync::atomic::AtomicBool,
+    key_package_fetch_count: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+impl LimitAndCompletionDirectoryFetcher {
+    pub(super) fn new(relay: Arc<ScriptedPushRelayClient>) -> Self {
+        Self {
+            relay,
+            hidden_event_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            force_incomplete: std::sync::atomic::AtomicBool::new(false),
+            key_package_fetch_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn hide_event(&self, event_id: &str) {
+        self.hidden_event_ids
+            .lock()
+            .unwrap()
+            .insert(event_id.to_owned());
+    }
+
+    pub(super) fn unhide_event(&self, event_id: &str) {
+        self.hidden_event_ids.lock().unwrap().remove(event_id);
+    }
+
+    pub(super) fn set_force_incomplete(&self, incomplete: bool) {
+        self.force_incomplete
+            .store(incomplete, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn key_package_fetch_count(&self) -> usize {
+        self.key_package_fetch_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn fetch_paged(
+        &self,
+        request: &transport_nostr::DirectoryFetchRequest,
+    ) -> transport_nostr::DirectoryFetchOutcome {
+        if request
+            .queries
+            .iter()
+            .any(|query| query.kind == KIND_MARMOT_KEY_PACKAGE)
+        {
+            self.key_package_fetch_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let hidden = self.hidden_event_ids.lock().unwrap().clone();
+        let mut events = self
+            .relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| !hidden.contains(&event.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        events.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let mut retained = Vec::<transport_nostr::DirectoryRelayEventRecord>::new();
+        let mut complete = !self
+            .force_incomplete
+            .load(std::sync::atomic::Ordering::SeqCst);
+        for endpoint in &request.endpoints {
+            for query in &request.queries {
+                let mut seen = std::collections::BTreeSet::new();
+                let matching = events
+                    .iter()
+                    .filter(|event| query.matches(event))
+                    .filter(|event| seen.insert(event.id.clone()))
+                    .take(query.limit)
+                    .collect::<Vec<_>>();
+                complete &= matching.len() < query.limit;
+                for event in matching {
+                    if let Some(existing) = retained.iter_mut().find(|r| r.event.id == event.id) {
+                        if !existing.endpoints.contains(endpoint) {
+                            existing.endpoints.push(endpoint.clone());
+                        }
+                    } else {
+                        retained.push(transport_nostr::DirectoryRelayEventRecord {
+                            endpoints: vec![endpoint.clone()],
+                            event: event.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        transport_nostr::DirectoryFetchOutcome {
+            records: retained,
+            complete,
+            complete_endpoints: if complete {
+                request.endpoints.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[async_trait::async_trait]
+impl transport_nostr::DirectoryRelayFetcher for LimitAndCompletionDirectoryFetcher {
+    async fn fetch_directory_events(
+        &self,
+        request: transport_nostr::DirectoryFetchRequest,
+    ) -> Result<Vec<transport_nostr::DirectoryRelayEventRecord>, String> {
+        Ok(self.fetch_paged(&request).records)
+    }
+
+    async fn fetch_directory_events_with_completion(
+        &self,
+        request: transport_nostr::DirectoryFetchRequest,
+    ) -> Result<transport_nostr::DirectoryFetchOutcome, String> {
+        Ok(self.fetch_paged(&request))
+    }
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+pub(super) fn remember_test_member_relay_lists(app: &MarmotApp, account_id_hex: &str, relay: &str) {
+    let mut relay_lists = AccountRelayListStatus::empty();
+    relay_lists.nip65.created_at = 1;
+    relay_lists.nip65.relays = vec![relay.to_owned()];
+    relay_lists.inbox.created_at = 1;
+    relay_lists.inbox.relays = vec![relay.to_owned()];
+    relay_lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(account_id_hex, &relay_lists)
+        .unwrap();
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let home = AccountHome::open(dirs[0].path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    AccountHome::open(dirs[1].path())
+        .import_account("alice", &secret)
+        .unwrap();
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fetcher = Arc::new(LimitAndCompletionDirectoryFetcher::new(relay.clone()));
+    let cfg = MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_device_groups(true)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
+    let mut phone_app =
+        MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", cfg.clone())
+            .with_test_relay_client(relay.clone());
+    phone_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    let laptop_app = MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
+        .with_test_relay_client(relay.clone());
+    for app in [&phone_app, &laptop_app] {
+        remember_test_member_relay_lists(app, &alice_id, "wss://relay.example");
+    }
+
+    let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
+    let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
+    boxed(|| phone.run_due_maintenance()).await.unwrap();
+    boxed(|| laptop.run_due_maintenance()).await.unwrap();
+
+    let d_primary = slot_of(&laptop);
+    let d_primary_hex = hex::encode(d_primary);
+    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+    let d_s_hex = hex::encode(d_s);
+
+    // Move Laptop's primary 0x0001 event to an older timestamp and surround it
+    // with 15 newer dummy slots so a 12-publication fetch omits it.
+    let now = unix_now_seconds();
+    let old_primary_event = {
+        let mut events = relay.published_events.lock().unwrap();
+        let pos = events
+            .iter()
+            .position(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary KeyPackage event");
+        events.remove(pos)
+    };
+    let primary_kp =
+        nostr_directory::key_package_from_record(transport_nostr::DirectoryRelayEventRecord {
+            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            event: old_primary_event,
+        })
+        .unwrap()
+        .key_package;
+    let (_kp, aged_primary_event_id, _ref) = sign_and_publish_key_package_event(
+        &laptop_app,
+        "alice",
+        &relay,
+        primary_kp,
+        d_primary,
+        now - 120,
+    );
+    let aged_primary_event_id_hex = hex::encode(aged_primary_event_id);
+
+    for idx in 0..15u8 {
+        let filler_kp = build_test_key_package(
+            &phone_app,
+            "alice",
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+            now - 60 + u64::from(idx),
+        );
+        let _ = sign_and_publish_key_package_event(
+            &phone_app,
+            "alice",
+            &relay,
+            filler_kp,
+            [0x70 + idx; 32],
+            now - 60 + u64::from(idx),
+        );
+    }
+
+    let pq_event = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == KIND_MARMOT_KEY_PACKAGE
+                && event.pubkey == alice_id
+                && event.tag_value("d") == Some(d_s_hex.as_str())
+        })
+        .expect("laptop PQ KeyPackage event")
+        .clone();
+    let pq_kp_ref_hex = pq_event.tag_value("i").unwrap().to_owned();
+    let link = ConfirmedDeviceLink {
+        key_package_event_id_hex: pq_event.id,
+        key_package_ref_hex: pq_kp_ref_hex,
+        device_group_id: GroupId::new([0x45; 16].to_vec()),
+        welcome_sender_key: phone
+            .runtime
+            .own_signature_key_for_ciphersuite(PQ_SUITE)
+            .unwrap(),
+    };
+
+    // 1. Incomplete read with missing primary returns DirectoryLookupIncomplete without creating a row.
+    fetcher.hide_event(&aged_primary_event_id_hex);
+    fetcher.set_force_incomplete(true);
+    let incomplete_err = boxed(|| phone.dev_create_device_group(link.clone()))
+        .await
+        .expect_err("incomplete read missing primary must fail retryably");
+    assert!(
+        matches!(incomplete_err, AppError::DirectoryLookupIncomplete(_)),
+        "expected DirectoryLookupIncomplete, got {incomplete_err:?}"
+    );
+    assert_eq!(trust(&phone_app, &link.device_group_id), None);
+    assert!(
+        !phone
+            .runtime
+            .live_group_ids()
+            .unwrap()
+            .contains(&link.device_group_id)
+    );
+
+    // 2. Completed read with missing primary still refuses with slot_unavailable.
+    fetcher.set_force_incomplete(false);
+    let refused_err = boxed(|| phone.dev_create_device_group(link.clone()))
+        .await
+        .expect_err("completed read missing primary must refuse slot_unavailable");
+    assert!(
+        matches!(
+            refused_err,
+            AppError::DeviceGroupRefused("slot_unavailable")
+        ),
+        "expected DeviceGroupRefused(\"slot_unavailable\"), got {refused_err:?}"
+    );
+    assert_eq!(trust(&phone_app, &link.device_group_id), None);
+
+    // 3. Once the primary becomes visible outside a 12-event page, founding succeeds under d_primary.
+    fetcher.unhide_event(&aged_primary_event_id_hex);
+    laptop
+        .dev_record_confirmed_device_link(link.clone())
+        .unwrap();
+    let group_id = boxed(|| phone.dev_create_device_group(link.clone()))
+        .await
+        .unwrap();
+    assert_eq!(group_id, link.device_group_id);
+    assert_eq!(
+        phone.runtime.group_ciphersuite_id(&group_id).unwrap(),
+        PQ_SUITE
+    );
+    let roster_bytes = phone
+        .runtime
+        .app_component(&group_id, DEVICE_ROSTER_COMPONENT_ID)
+        .unwrap()
+        .unwrap();
+    let roster = decode_device_roster_v1(&roster_bytes).unwrap();
+    assert!(roster.devices.contains_key(&d_primary));
+    assert!(!roster.devices.contains_key(&d_s));
+
+    let mut laptop_cursor = 0;
+    boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
+    boxed(|| laptop.sync()).await.unwrap();
+    assert_eq!(
+        trust(&laptop_app, &group_id),
+        Some(DeviceGroupTrust::Linked)
+    );
+    assert_eq!(
+        laptop.runtime.group_ciphersuite_id(&group_id).unwrap(),
+        PQ_SUITE
+    );
 }

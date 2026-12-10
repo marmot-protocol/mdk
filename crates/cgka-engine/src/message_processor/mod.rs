@@ -59,6 +59,14 @@ pub(crate) use store::normalized_deferred_peel_lifecycle;
 pub(crate) use store::transition_staged_invite_welcomes;
 pub(crate) use store::welcome_local_id;
 
+pub(crate) enum SendQueuePolicy {
+    AllowQueueing,
+    RejectIfUnsettledOrStateChanged {
+        expected_epoch: u64,
+        expected_confirmation_tag: openmls::messages::ConfirmationTag,
+    },
+}
+
 use crate::convergence_input::{ClassifiedConvergenceInput, ConvergenceInputContext};
 use crate::engine::{Engine, ScheduledSelfRemoveAutoCommit};
 use crate::engine_metrics::DeferredPeelCapacityResource;
@@ -1022,7 +1030,67 @@ impl<S: StorageProvider> Engine<S> {
         Ok(outcome)
     }
 
-    pub(crate) fn do_send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
+    /// Refuse `0x8011` activation unless `group_id` is hydrated, live, `Stable`,
+    /// settled with respect to convergence inputs, and free of earlier queued
+    /// outbound work so activation reads settled state and uses normal send ordering.
+    ///
+    /// Because rejected calls do not retain a queued intent or enter `adminPending`,
+    /// convergence settlement progresses normally and callers retry once settled;
+    /// accepted calls immediately hand off to `SendIntent::UpdateAppComponents`
+    /// under `formal/liveness/ConvergenceLifecycle.tla`.
+    pub(crate) fn preflight_settled_outbound_for_activation(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<(), EngineError> {
+        let probe = SendIntent::UpdateAppComponents {
+            group_id: group_id.clone(),
+            updates: Vec::new(),
+        };
+        let group_id = self.validate_send_acceptance(&probe)?;
+        self.resume_unfinished_staging_cleanup(&group_id)?;
+        if let Some(state) = self.epoch_manager.state(&group_id)
+            && !state.is_stable()
+        {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: state.name(),
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires Stable",
+                },
+            ));
+        }
+        if self.outbound_queue_reason(&group_id, &probe)?.is_some() {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "Unsettled",
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires settled convergence with no earlier queued outbound work",
+                },
+            ));
+        }
+        // Settling inbound convergence inputs above can leave the group terminal,
+        // evicted, or non-Stable before `enable_account_identity_proof_v3` reads state.
+        let group_id = self.validate_send_acceptance(&probe)?;
+        if let Some(state) = self.epoch_manager.state(&group_id)
+            && !state.is_stable()
+        {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: state.name(),
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires Stable after convergence settlement",
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn do_send_with_ratchet_tree_mode_and_queue_policy(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+        queue_policy: SendQueuePolicy,
+    ) -> Result<SendResult, EngineError> {
         let group_id = self.validate_send_acceptance(&intent)?;
         self.resume_unfinished_staging_cleanup(&group_id)?;
         // Disband is an intent-persistence operation, not a Commit-preparation
@@ -1047,6 +1115,29 @@ impl<S: StorageProvider> Engine<S> {
             intent => intent,
         };
         if let Some(reason) = self.outbound_queue_reason(&group_id, &intent)? {
+            if matches!(
+                queue_policy,
+                SendQueuePolicy::RejectIfUnsettledOrStateChanged { .. }
+            ) {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: "EnableAccountIdentityProofV3",
+                        reason: "account identity proof v3 activation requires settled convergence without queueing",
+                    },
+                ));
+            }
+            if ratchet_tree_mode
+                == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+            {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: crate::audit_helpers::send_intent_kind_str(&intent),
+                        reason: "external ratchet tree commit requires Stable without queueing",
+                    },
+                ));
+            }
             if matches!(&intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::GroupRecoveryUnsettled { group_id });
             }
@@ -1131,8 +1222,28 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(queued);
         }
 
+        if let SendQueuePolicy::RejectIfUnsettledOrStateChanged {
+            expected_epoch,
+            expected_confirmation_tag,
+        } = queue_policy
+        {
+            let matches_snapshot = self.with_mls_group(&group_id, |current| {
+                Ok(current.epoch().as_u64() == expected_epoch
+                    && current.confirmation_tag() == &expected_confirmation_tag)
+            })?;
+            if !matches_snapshot {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: "EnableAccountIdentityProofV3",
+                        reason: "group state changed before account identity proof v3 activation staged",
+                    },
+                ));
+            }
+        }
+
         let prepare_started = self.monotonic.elapsed();
-        let result = self.do_send_ready(intent);
+        let result = self.do_send_ready_with_ratchet_tree_mode(intent, ratchet_tree_mode);
         self.engine_metrics
             .note_outbound_wire_prepare_ms(self.elapsed_ms_since(prepare_started));
         result
@@ -1188,15 +1299,26 @@ impl<S: StorageProvider> Engine<S> {
         // stage, queue, or publish anything — a confirm would set_stable and
         // silently un-quarantine it out of band (mdk#364).
         self.ensure_group_live(&group_id)?;
-        if self.storage.disband_tombstone(&group_id)?.is_some() {
+        if self.storage.disband_tombstone(&group_id)?.is_some()
+            || self.has_reinit_tombstone(&group_id)?
+        {
             if matches!(intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::NotAMember { group_id });
             }
+            let from = if self.storage.disband_tombstone(&group_id)?.is_some() {
+                "Disbanded"
+            } else {
+                "Reinitialized"
+            };
             return Err(EngineError::InvalidTransition(
                 cgka_traits::engine_state::InvalidTransition {
-                    from: "Disbanded",
+                    from,
                     to: crate::audit_helpers::send_intent_kind_str(intent),
-                    reason: "Disbanded is terminal",
+                    reason: if from == "Disbanded" {
+                        "Disbanded is terminal"
+                    } else {
+                        "Reinitialized is terminal"
+                    },
                 },
             ));
         }
@@ -1297,6 +1419,18 @@ impl<S: StorageProvider> Engine<S> {
                     from: "Disbanding",
                     to: crate::audit_helpers::send_intent_kind_str(intent),
                     reason: "disband requested or awaiting convergence",
+                },
+            ));
+        }
+        if self.reinitializing_in_progress(&group_id)? {
+            if matches!(intent, SendIntent::RecoverMembers { .. }) {
+                return Err(EngineError::GroupRecoveryUnsettled { group_id });
+            }
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "Reinitializing",
+                    to: crate::audit_helpers::send_intent_kind_str(intent),
+                    reason: "reinit staged or awaiting convergence",
                 },
             ));
         }
@@ -1736,6 +1870,42 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self
             .has_queued_intent_awaiting_preparation(group_id)?
             .then_some(OutboundQueueReason::EarlierIntentQueued))
+    }
+
+    /// Advance bounded foreground convergence before staging a standalone
+    /// `ReInit` Commit. Returns `Ok(true)` once convergence is settled and no
+    /// unresolved convergence inputs remain; `Ok(false)` while a pass or
+    /// unresolved input still awaits resolution.
+    pub(crate) fn preflight_convergence_for_staging(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<bool, EngineError> {
+        let now_ms = self.convergence_now_ms();
+        let mut budget = ForegroundPeelBudget::new(
+            self.foreground_deferred_peel_budget_ms,
+            self.foreground_deferred_peel_rows,
+        );
+        match self.advance_convergence_inputs_with_execution(
+            group_id,
+            now_ms,
+            DeferredPeelExecution::Foreground(&mut budget),
+        )? {
+            AdvanceConvergenceStatus::Settled => {
+                if self.has_pending_convergence_inputs(group_id)? {
+                    return Ok(false);
+                }
+            }
+            AdvanceConvergenceStatus::Pending
+            | AdvanceConvergenceStatus::ForegroundBudgetExhausted => {
+                return Ok(false);
+            }
+        }
+        if let Some(state) = self.epoch_manager.state(group_id)
+            && !matches!(state, EpochState::Stable { .. })
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Whether an intent queued for `group_id` still waits for the drain to
@@ -2255,7 +2425,7 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(true);
         }
-        self.disband_candidate_pending(group_id)
+        Ok(self.disband_candidate_pending(group_id)? || self.reinit_candidate_pending(group_id)?)
     }
 
     /// The convergence horizon is bounded on BOTH sides (mdk#736). The past

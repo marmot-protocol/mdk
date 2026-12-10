@@ -687,6 +687,10 @@ fn is_retained_audit_file(name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     fn age(path: &Path, time: SystemTime) {

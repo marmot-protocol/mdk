@@ -561,11 +561,12 @@ fn capture_pending_work_snapshot_from<S: StorageProvider>(
         clippy::disallowed_methods,
         reason = "the snapshot reports stored state as it is"
     )]
-    let removed = match engine.storage.get_group(group_id) {
-        Ok(group) => group.removed,
-        Err(StorageError::NotFound) => false,
+    let (removed, reinitialized) = match engine.storage.get_group(group_id) {
+        Ok(group) => (group.removed, group.reinitialized.is_some()),
+        Err(StorageError::NotFound) => (false, false),
         Err(error) => return Err(EngineError::Storage(error)),
     };
+    let terminated = disbanded || reinitialized;
     let parked_on_removed_copy = |message: &MessageRecord| {
         removed
             && StoredMessagePayload::decode(&message.payload)
@@ -597,12 +598,14 @@ fn capture_pending_work_snapshot_from<S: StorageProvider>(
     Ok(ConformancePendingWorkSnapshot {
         non_stable_epoch_state: usize::from(!matches!(
             lifecycle,
-            GroupLifecycleState::Stable | GroupLifecycleState::Disbanded
+            GroupLifecycleState::Stable
+                | GroupLifecycleState::Disbanded
+                | GroupLifecycleState::Reinitialized
         )),
         recovering_buffered_messages,
         active_convergence_passes: usize::from(active_pass.is_some()),
         active_convergence_pass_members: active_pass.map_or(0, |pass| pass.members.len()),
-        unresolved_convergence_inputs: usize::from(if disbanded {
+        unresolved_convergence_inputs: usize::from(if terminated {
             false
         } else {
             engine.has_pending_convergence_inputs(group_id)?

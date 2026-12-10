@@ -283,6 +283,7 @@ impl<S: StorageProvider> Engine<S> {
             .is_some_and(|state| !state.is_stable())
             || self.leave_in_progress(group_id)?
             || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?
             || !self.needs_replay_rotation(group_id)?
         {
             return Ok(false);
@@ -537,6 +538,7 @@ impl<S: StorageProvider> Engine<S> {
                     .map_err(|error| {
                         EngineError::Backend(format!("key_package delete: {error:?}"))
                     })?;
+                storage.delete_welcome_wrap_key(reference.as_slice())?;
             }
             storage
                 .maintenance_storage()
@@ -579,6 +581,7 @@ impl<S: StorageProvider> Engine<S> {
         }
         if self.leave_in_progress(group_id)?
             || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?
             || !self
                 .epoch_manager
                 .state(group_id)
@@ -777,7 +780,10 @@ impl<S: StorageProvider> Engine<S> {
                 group_id: group_id.clone(),
             });
         }
-        if self.leave_in_progress(group_id)? || self.disbanding_in_progress(group_id)? {
+        if self.leave_in_progress(group_id)?
+            || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?
+        {
             return Err(EngineError::GroupRecoveryUnsettled {
                 group_id: group_id.clone(),
             });
@@ -877,6 +883,8 @@ pub(crate) fn rollback_recovery_stage<S: StorageProvider>(
             source_epoch,
             None,
             cgka_traits::message::MessageState::Failed,
+            cgka_traits::transport::Timestamp(0),
+            cgka_traits::ratchet_tree_reference::RATCHET_TREE_CUSTODY_RETENTION_SECS,
         )?;
         if group.pending_commit().is_some() {
             group

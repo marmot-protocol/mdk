@@ -3,7 +3,7 @@
 use crate::Marmot;
 use crate::conversions::{
     GroupPushDebugInfoFfi, PushPlatformFfi, PushRegistrationFfi, PushRegistrationShareOutcomeFfi,
-    PushRegistrationSyncResultFfi, group_id_from_hex,
+    PushRegistrationSyncResultFfi, PushServerKemConfigFfi, group_id_from_hex,
 };
 use crate::errors::MarmotKitError;
 
@@ -36,6 +36,54 @@ impl Marmot {
                 platform.into(),
                 &raw_token,
                 &server_pubkey_hex,
+                relay_hint,
+            )
+            .await?
+            .into())
+    }
+
+    pub fn push_server_kem_config(
+        &self,
+        account_ref: String,
+        server_pubkey_hex: String,
+    ) -> Result<Option<PushServerKemConfigFfi>, MarmotKitError> {
+        Ok(self
+            .runtime
+            .push_server_kem_config(&account_ref, &server_pubkey_hex)?
+            .map(Into::into))
+    }
+
+    pub async fn set_push_server_kem_public_key(
+        &self,
+        account_ref: String,
+        server_pubkey_hex: String,
+        server_kem_pk: Vec<u8>,
+    ) -> Result<PushServerKemConfigFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .set_push_server_kem_public_key(&account_ref, &server_pubkey_hex, &server_kem_pk)
+            .await?
+            .into())
+    }
+
+    pub async fn upsert_push_registration_v2(
+        &self,
+        account_ref: String,
+        platform: PushPlatformFfi,
+        raw_token: String,
+        server_pubkey_hex: String,
+        server_kem_pk: Option<Vec<u8>>,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistrationSyncResultFfi, MarmotKitError> {
+        let raw_token = zeroize::Zeroizing::new(raw_token);
+        Ok(self
+            .runtime
+            .upsert_push_registration_v2(
+                &account_ref,
+                platform.into(),
+                &raw_token,
+                &server_pubkey_hex,
+                server_kem_pk.as_deref(),
                 relay_hint,
             )
             .await?

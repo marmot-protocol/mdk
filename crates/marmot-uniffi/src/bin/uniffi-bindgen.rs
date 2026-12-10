@@ -187,6 +187,10 @@ fn swift_out_dir(args: impl Iterator<Item = String>) -> Option<PathBuf> {
     out_dir.filter(|_| swift)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "rewrites a generated Swift binding source in place, keeping its mode"
+)]
 fn forward_cancellation_in(path: &Path) -> Result<(), String> {
     let source = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     std::fs::write(path, forward_cancellation(&source)?).map_err(|error| error.to_string())

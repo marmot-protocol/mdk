@@ -185,44 +185,86 @@ async fn devices_with_key_packages(
     for app in &apps {
         let mut client = app.client(label).await.unwrap();
         let key_package = published_key_package(&mut client, relay).await;
-        key_packages.push(hex::encode(key_package.source.unwrap().event_id.as_slice()));
+        key_packages.push(
+            marmot_session::key_package_metadata(&key_package)
+                .unwrap()
+                .key_package_ref_hex,
+        );
         client.sync().await.unwrap();
         clients.push(client);
     }
     (clients, apps, key_packages)
 }
 
-/// The KeyPackage event each Welcome rumor gift-wrapped to `label` names.
-fn welcome_rumor_key_packages(
+/// The KeyPackage reference (for `kind 442`) or event id (for legacy `kind 444`)
+/// named by each Welcome delivery gift-wrapped to `label`.
+async fn welcome_rumor_key_packages(
     home: &AccountHome,
     label: &str,
+    device_apps: &[MarmotApp],
     events: &[NostrTransportEvent],
 ) -> Vec<String> {
     let keys = home.load_signing_keys(label).unwrap();
     let account = keys.public_key().to_hex();
-    let mut named = events
+    let sealers = device_apps
         .iter()
-        .filter(|event| {
-            event.kind == 1059
-                && event
-                    .single_tag_value("p")
-                    .is_ok_and(|recipient| recipient == account)
-        })
-        .map(|wrap| {
-            let rumor =
-                nostr::nips::nip59::extract_rumor(&keys, &wrap.to_verified_nostr_event().unwrap())
-                    .unwrap()
-                    .rumor;
-            assert_eq!(rumor.kind.as_u16(), 444);
-            rumor
-                .tags
-                .iter()
-                .map(|tag| tag.as_slice().to_vec())
-                .find(|tag| tag[0] == "e")
-                .unwrap()[1]
-                .clone()
+        .map(|app| {
+            NostrInboxSealer::new(
+                Arc::new(keys.clone()),
+                Arc::new(cgka_traits::SystemWallClock),
+            )
+            .with_welcome_wrap_key_source(Arc::new(app.account_storage(label).unwrap()))
         })
         .collect::<Vec<_>>();
+    let mut named = Vec::new();
+    for event in events {
+        if event.kind != 1059
+            || !event
+                .single_tag_value("p")
+                .is_ok_and(|recipient| recipient == account)
+        {
+            continue;
+        }
+        let msg = event.to_transport_message().unwrap();
+        let mut last_wrong_device_err = None;
+        let mut inspected = false;
+        for sealer in &sealers {
+            match sealer.unseal_with_provenance(&msg).await {
+                Ok((_, Some(provenance))) => {
+                    if let Some(kp_ref) = provenance.key_package_ref {
+                        named.push(hex::encode(kp_ref));
+                    } else if let Some(ev_id) = provenance.key_package_event_id {
+                        named.push(hex::encode(ev_id.as_slice()));
+                    } else {
+                        panic!(
+                            "Welcome {} provenance missing both key_package_ref and key_package_event_id",
+                            event.id
+                        );
+                    }
+                    inspected = true;
+                    break;
+                }
+                Ok((_, None)) => {
+                    inspected = true;
+                    break;
+                }
+                Err(cgka_traits::error::PeelerError::NotAddressedToThisDevice) => {
+                    last_wrong_device_err = Some("not addressed to this device");
+                }
+                Err(err) => {
+                    panic!(
+                        "unexpected Welcome inspection failure for {} account={label}: {err:?}",
+                        event.id
+                    );
+                }
+            }
+        }
+        assert!(
+            inspected,
+            "kind 1059 gift wrap {} addressed to {label} failed inspection on every supplied device key ({last_wrong_device_err:?})",
+            event.id
+        );
+    }
     named.sort();
     named
 }
@@ -241,7 +283,7 @@ async fn invite_adds_every_device_of_the_account_in_one_commit() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let app = app_at(&dir, relay.clone());
     remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
-    let (mut bobs, _apps, key_packages) =
+    let (mut bobs, bob_apps, key_packages) =
         devices_with_key_packages(&app, &home, "bob", &device_dirs, &relay).await;
     let mut alice = app.client("alice").await.unwrap();
     let group = alice
@@ -277,7 +319,7 @@ async fn invite_adds_every_device_of_the_account_in_one_commit() {
     let mut expected_key_packages = key_packages;
     expected_key_packages.sort();
     assert_eq!(
-        welcome_rumor_key_packages(&home, "bob", &published),
+        welcome_rumor_key_packages(&home, "bob", &bob_apps, &published).await,
         expected_key_packages
     );
 
@@ -377,10 +419,12 @@ async fn reinviting_an_account_adds_only_its_device_outside_the_group() {
         "one Commit adds the device"
     );
     assert_eq!(
-        welcome_rumor_key_packages(&home, "bob", &published),
-        vec![hex::encode(
-            laptop_key_package.source.unwrap().event_id.as_slice()
-        )]
+        welcome_rumor_key_packages(&home, "bob", &[laptop_app], &published).await,
+        vec![
+            marmot_session::key_package_metadata(&laptop_key_package)
+                .unwrap()
+                .key_package_ref_hex
+        ]
     );
 
     let mut laptop_cursor = 0;
@@ -412,7 +456,7 @@ async fn direct_chat_created_with_a_two_device_account_adds_both_and_stays_direc
     let (mut bobs, bob_apps, bob_key_packages) =
         devices_with_key_packages(&app, &home, "bob", &bob_dirs, &relay).await;
     // Alice's other device has a published KeyPackage too.
-    let (mut alices, _alice_apps, _) =
+    let (mut alices, alice_apps, _) =
         devices_with_key_packages(&app, &home, "alice", &alice_dirs, &relay).await;
     let alice = &mut alices[0];
 
@@ -427,11 +471,13 @@ async fn direct_chat_created_with_a_two_device_account_adds_both_and_stays_direc
     let mut expected_key_packages = bob_key_packages;
     expected_key_packages.sort();
     assert_eq!(
-        welcome_rumor_key_packages(&home, "bob", &published),
+        welcome_rumor_key_packages(&home, "bob", &bob_apps, &published).await,
         expected_key_packages
     );
     assert!(
-        welcome_rumor_key_packages(&home, "alice", &published).is_empty(),
+        welcome_rumor_key_packages(&home, "alice", &alice_apps, &published)
+            .await
+            .is_empty(),
         "the creator's own other device stays out"
     );
 

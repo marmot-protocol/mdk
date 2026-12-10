@@ -868,6 +868,7 @@ async fn the_owned_key_package_list_is_reused_until_a_key_package_input_is_writt
             hand_off_queued: true,
             counted: true,
             request_id: None,
+            kind: Default::default(),
         })
         .unwrap();
     client.publish_read_state();
@@ -1158,6 +1159,31 @@ fn check_reused_list(
     }
 }
 
+/// Copies any `0x8014` welcome wrap key extension from `template` into a
+/// fresh `AppDataDictionary` extension list (excluding `LastResort` so callers
+/// control last-resort marking).
+pub(super) fn key_package_extensions_with_wrap_key(
+    template: &openmls::prelude::KeyPackage,
+) -> openmls::prelude::Extensions<openmls::prelude::KeyPackage> {
+    use openmls::prelude::{AppDataDictionary, AppDataDictionaryExtension, Extension, Extensions};
+    if let Some(raw) = template.extensions().app_data_dictionary().and_then(|d| {
+        d.dictionary()
+            .get(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+    }) {
+        let mut dict = AppDataDictionary::new();
+        dict.insert(
+            cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            raw.to_vec(),
+        );
+        Extensions::single(Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(dict),
+        ))
+        .unwrap()
+    } else {
+        Extensions::empty()
+    }
+}
+
 /// Stores a copy of alice's `template`, signed with her own key, that is
 /// valid for an hour from `not_before`.
 fn store_own_bundle_valid_from(app: &MarmotApp, template: &KeyPackage, not_before: u64) {
@@ -1194,6 +1220,7 @@ fn store_own_bundle_valid_from(app: &MarmotApp, template: &KeyPackage, not_befor
     MlsKeyPackage::builder()
         .leaf_node_capabilities(leaf.capabilities().clone())
         .leaf_node_extensions(leaf.extensions().clone())
+        .key_package_extensions(key_package_extensions_with_wrap_key(&template))
         .key_package_lifetime(Lifetime::init(not_before, not_before + 3_600))
         .mark_as_last_resort()
         .build(
@@ -1319,6 +1346,7 @@ async fn a_clock_moved_back_rebuilds_the_time_dependent_entry() {
                     transport_group_id: vec![0x42; 32],
                 },
             },
+            pow_message: None,
             target: cgka_traits::TransportPublishTarget::Group {
                 group_id: group.clone(),
                 transport_group_id: vec![0x42; 32],
@@ -2019,6 +2047,7 @@ async fn an_offer_hidden_by_a_failed_load_is_read_again() {
                 welcomer: client.runtime.session().self_id(),
                 local_state_token: vec![],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     client.start_read_state(read_state_channel().0, UploadsInFlight::default());
@@ -2145,6 +2174,7 @@ async fn a_live_reinvite_bounds_its_entry_and_an_expired_one_fails_as_an_exact_c
         let bundle = MlsKeyPackage::builder()
             .leaf_node_capabilities(leaf.capabilities().clone())
             .leaf_node_extensions(leaf.extensions().clone())
+            .key_package_extensions(key_package_extensions_with_wrap_key(&parsed))
             .key_package_lifetime(lifetime)
             .build(
                 suite,

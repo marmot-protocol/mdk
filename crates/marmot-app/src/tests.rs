@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 #[cfg(feature = "test-policy-overrides")]
 mod account_devices_advertising;
 mod announce_after_save;
@@ -28,6 +33,8 @@ mod nip46_restore;
 #[cfg(feature = "product-analytics-export")]
 mod observed_operations;
 mod offline_queued_sends;
+mod pq_creator_selection;
+mod pq_welcome;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
 mod push_announce;
@@ -37,9 +44,13 @@ mod push_repair;
 mod push_snapshot;
 #[cfg(feature = "test-policy-overrides")]
 mod push_token_reshare;
+#[cfg(feature = "test-policy-overrides")]
+mod push_v2;
 mod quarantine_receive;
 mod ratchet_tree_reference;
+mod ratchet_tree_send;
 mod read_state;
+mod reinit_lifecycle;
 mod relay_event_limits;
 mod relay_health_checks;
 mod relay_plane_runtime;
@@ -136,6 +147,7 @@ async fn rejoin_eviction_invalidates_both_group_projections_without_mls_reads() 
             welcomer: client.runtime.session().self_id(),
             local_state_token: vec![],
         }),
+        reinit_deferred: None,
     };
     storage.put_welcome(&old).unwrap();
     let before = client.rejoin_offer_snapshot().unwrap();
@@ -203,6 +215,7 @@ async fn rejoin_decline_does_not_require_live_mls_state() {
                 welcomer: client.runtime.session().self_id(),
                 local_state_token: vec![],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     assert!(
@@ -1707,6 +1720,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             return Err(cgka_traits::TransportEndpointFailure {
                 pre_send: true,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: endpoint.clone(),
                 reason: "relay unavailable".into(),
                 kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
@@ -1897,6 +1911,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             // read as a relay's retryable answer (mdk#2332).
                             pre_send: true,
                             size_class: None,
+                            required_pow_difficulty: None,
                             endpoint,
                             reason: "relay unavailable".into(),
                             kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
@@ -1938,6 +1953,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             size_class: (category
                                 == cgka_traits::TransportEndpointRejectionCategory::TooLarge)
                                 .then_some(class),
+                            required_pow_difficulty: None,
                             reason: format!("relay rejected event ({})", category.as_str()),
                             endpoint,
                             kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
@@ -1961,6 +1977,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                         .map(|endpoint| cgka_traits::TransportEndpointFailure {
                             pre_send: false,
                             size_class: None,
+                            required_pow_difficulty: None,
                             endpoint,
                             reason: "send event timed out".into(),
                             kind: cgka_traits::TransportEndpointFailureKind::PossiblyExposed,
@@ -2032,6 +2049,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                     .map(|endpoint| cgka_traits::TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint,
                         reason: "injected terminal rejection".into(),
                         kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
@@ -2071,6 +2089,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             cgka_traits::TransportEndpointRejectionCategory::TooLarge,
                         ),
                         size_class: Some(class),
+                        required_pow_difficulty: None,
                     })
                     .collect(),
             )
@@ -25233,6 +25252,7 @@ fn pending_group_invites_skips_malformed_rows() {
             nostr_routing_last_epoch: 0,
             prior_nostr_routes: Vec::new(),
             self_membership: storage_sqlite::SelfMembership::Member,
+            reinitialized: false,
             components: Vec::new(),
         };
     let state = storage_sqlite::StoredAccountState {
@@ -25310,6 +25330,7 @@ fn account_unread_summary_includes_badge_attention_without_session_load() {
             nostr_routing_last_epoch: 0,
             prior_nostr_routes: Vec::new(),
             self_membership: storage_sqlite::SelfMembership::Member,
+            reinitialized: false,
             components: Vec::new(),
         };
     let storage = app.account_storage("alice").unwrap().app_storage();
@@ -27153,6 +27174,7 @@ async fn parked_unrecoverable_group_and_manual_rejoin_offer_do_not_keep_maintena
                 welcomer: cgka_traits::MemberId::new(vec![0x99; 32]),
                 local_state_token: vec![0x11; 32],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     let due_manual_offer = client.maintenance_due();
@@ -28574,9 +28596,9 @@ async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitati
             .remove_members(&group, &[bob.account_id_hex.as_str()])
             .await
             .unwrap();
-        reopened.rotate_key_package().await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(unix_now_seconds() > cutoff.0);
+        reopened.rotate_key_package().await.unwrap();
         alice
             .invite_members(&group, &[bob.account_id_hex.as_str()])
             .await

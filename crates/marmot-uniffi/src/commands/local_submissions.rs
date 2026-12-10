@@ -187,6 +187,33 @@ impl Marmot {
             .into())
     }
 
+    /// Durably admit a kind-9 message carrying ordered, uploaded attachments
+    /// and application tags under [`Marmot::send_tagged_media`]'s rules.
+    /// Preserve each reference's upload epoch identity. The original payload
+    /// and token recover the same local send identity after restart.
+    pub async fn submit_tagged_media(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        attachments: Vec<MediaAttachmentReferenceFfi>,
+        caption: Option<String>,
+        tags: Vec<Vec<String>>,
+        client_token: String,
+    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .submit_tagged_media(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                attachments.into_iter().map(Into::into).collect(),
+                caption,
+                tags,
+                client_token,
+            )
+            .await?
+            .into())
+    }
+
     /// Durably admit an authorized pack sticker with context tags under [`Marmot::send_tagged_sticker`]'s rules.
     pub async fn submit_tagged_sticker(
         &self,

@@ -277,6 +277,13 @@ pub enum MarmotKitError {
     /// offer a retry: it fails the same way while those relays stay.
     #[error("no usable relay")]
     NoUsableRelay,
+    // Plain comments here (MarmotKitError UniFFI metadata nears 16 KiB limit):
+    // Uploading the encrypted external ratchet tree blob to configured Blossom
+    // media endpoints failed before publishing, and an inline Welcome did not
+    // fit relay limits. Nothing was sent or claimed; retry once media endpoints
+    // recover.
+    #[error("ratchet tree blob upload failed")]
+    RatchetTreeBlobUploadFailed,
     /// No current kind-3 event was found on the account's known outbox/default
     /// relays. Retrying after directory/relay recovery is safe; publishing from
     /// an assumed empty list is not.
@@ -825,6 +832,7 @@ impl From<&AppError> for MarmotKitError {
                 size_class: (*size_class).into(),
             },
             AppError::NoUsableRelay => Self::NoUsableRelay,
+            AppError::RatchetTreeBlobUploadFailed => Self::RatchetTreeBlobUploadFailed,
             AppError::FollowListUnavailable => Self::FollowListUnavailable,
             AppError::FollowListTooLarge => Self::FollowListTooLarge,
             AppError::TransportClosed => Self::TransportClosed,
@@ -990,19 +998,30 @@ impl MarmotKitError {
             // app-distinguishable variant rather than flattening it into the
             // untyped `Runtime` bucket. `StorageError::is_transient()` is the
             // single source of truth for which storage errors are transient.
-            EngineError::Storage(storage_err) if storage_err.is_transient() => Self::StorageBusy {
-                details: storage_err.to_string(),
-            },
-            // Engine work racing a close for suspension: an orderly end state,
-            // reported as such rather than as a runtime fault.
-            EngineError::Storage(storage_err) if storage_err.is_closed() => Self::StorageClosed {
-                details: storage_err.to_string(),
-            },
-            EngineError::Storage(storage_err @ cgka_traits::StorageError::Capacity(_)) => {
-                Self::StorageFull {
+            EngineError::Storage(storage_err)
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(storage_err))
+                if storage_err.is_transient() =>
+            {
+                Self::StorageBusy {
                     details: storage_err.to_string(),
                 }
             }
+            // Engine work racing a close for suspension: an orderly end state,
+            // reported as such rather than as a runtime fault.
+            EngineError::Storage(storage_err)
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(storage_err))
+                if storage_err.is_closed() =>
+            {
+                Self::StorageClosed {
+                    details: storage_err.to_string(),
+                }
+            }
+            EngineError::Storage(storage_err @ cgka_traits::StorageError::Capacity(_))
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(
+                storage_err @ cgka_traits::StorageError::Capacity(_),
+            )) => Self::StorageFull {
+                details: storage_err.to_string(),
+            },
             other => Self::Runtime {
                 details: other.to_string(),
             },

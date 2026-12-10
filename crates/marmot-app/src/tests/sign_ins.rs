@@ -1224,37 +1224,62 @@ async fn account_key_package_published_only_wakes_tracked_local_accounts_once_pe
     );
 }
 
-/// The deliveries published after `cursor`, with the Welcome rumors that name
-/// `own` first or last and the order otherwise kept. Advances `cursor`.
+/// The deliveries published after `cursor`, with the Welcome deliveries that
+/// address `own` first or last and the order otherwise kept. Advances `cursor`.
 async fn welcomes_ordered(
     account: &Account,
     cursor: &mut usize,
-    own: &MessageId,
+    own: &cgka_traits::KeyPackage,
     own_first: bool,
 ) -> Vec<NostrTransportEvent> {
     let events = account.relay.published_events.lock().unwrap()[*cursor..].to_vec();
     *cursor += events.len();
-    let sealer = NostrInboxSealer::new(
-        Arc::new(account.keys.clone()),
-        Arc::new(cgka_traits::SystemWallClock),
-    );
+    let own_kp_ref = hex::decode(
+        &marmot_session::key_package_metadata(own)
+            .unwrap()
+            .key_package_ref_hex,
+    )
+    .unwrap();
+    let own_event_id = own
+        .source
+        .as_ref()
+        .map(|src| src.event_id.as_slice().to_vec());
+    let sealers = account
+        .apps
+        .iter()
+        .map(|app| {
+            NostrInboxSealer::new(
+                Arc::new(account.keys.clone()),
+                Arc::new(cgka_traits::SystemWallClock),
+            )
+            .with_welcome_wrap_key_source(Arc::new(app.account_storage("alice").unwrap()))
+        })
+        .collect::<Vec<_>>();
     let (mut named, mut own_rumors, mut other_rumors) = (Vec::new(), 0, 0);
     for event in events {
-        let names_own = match sealer
-            .unseal_with_provenance(&event.to_transport_message().unwrap())
-            .await
-        {
-            Ok((_, Some(provenance))) => {
-                let names_own = provenance.key_package_event_id.as_slice() == own.as_slice();
-                if names_own {
-                    own_rumors += 1;
-                } else {
-                    other_rumors += 1;
+        let mut names_own = false;
+        if event.kind == 1059 {
+            let msg = event.to_transport_message().unwrap();
+            for sealer in &sealers {
+                if let Ok((_, Some(provenance))) = sealer.unseal_with_provenance(&msg).await {
+                    let is_own = provenance
+                        .key_package_ref
+                        .as_ref()
+                        .is_some_and(|kp_ref| kp_ref == &own_kp_ref)
+                        || provenance
+                            .key_package_event_id
+                            .as_ref()
+                            .is_some_and(|id| own_event_id.as_deref() == Some(id.as_slice()));
+                    if is_own {
+                        own_rumors += 1;
+                        names_own = true;
+                    } else {
+                        other_rumors += 1;
+                    }
+                    break;
                 }
-                names_own
             }
-            Ok((_, None)) | Err(_) => false,
-        };
+        }
         named.push((names_own != own_first, event));
     }
     assert!(own_rumors > 0 && other_rumors > 0, "both devices' rumors");
@@ -1273,11 +1298,7 @@ async fn a_welcome_naming_another_key_package_brings_the_check_forward() {
     let account = Account::new(2, true);
     let relay = &account.relay;
     let mut phone = account.open(0).await;
-    let phones = published_key_package(&mut phone, relay)
-        .await
-        .source
-        .unwrap()
-        .event_id;
+    let phones = published_key_package(&mut phone, relay).await;
     phone.drive_sign_ins().await;
     let mut laptop = account.open(1).await;
     published_key_package(&mut laptop, relay).await;

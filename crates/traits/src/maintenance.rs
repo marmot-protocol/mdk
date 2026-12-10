@@ -7,9 +7,10 @@
 
 use crate::engine::KeyPackage;
 use crate::engine_state::PendingStateRef;
+use crate::group::{Member, ReInitOldLeafKey, StagedReInitCreatorOffer};
 use crate::transport::{Timestamp, TransportMessage};
 use crate::transport_adapter::{TransportEndpoint, TransportPublishTarget};
-use crate::types::{EpochId, GroupId, MessageId};
+use crate::types::{EpochId, GroupId, MemberId, MessageId};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -165,6 +166,51 @@ pub struct GroupMaintenanceState {
     /// recorded.
     #[serde(default)]
     pub post_join_history: Option<PostJoinHistoryFetch>,
+    /// Durable `Reinitializing` local gate and staged creator offers while an
+    /// admin's in-flight `ReInit` Commit awaits publish/convergence settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinit_request: Option<ReInitRequest>,
+    /// Authenticated `ReInit` Commit candidates competing in the mandatory
+    /// bounded convergence pass before `Recovering -> Reinitialized` settles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reinit_candidates: Vec<ReInitCandidate>,
+}
+
+/// Durable `Reinitializing` intent staged by `primary_creator` when preparing a
+/// `ReInit` Commit on `G_old`. Clears cleanly if publish fails or convergence
+/// advances `G_old` onto a competing non-`ReInit` branch or `Disbanded`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReInitRequest {
+    pub target_ciphersuite: u16,
+    pub new_group_id: GroupId,
+    pub primary_creator_signature_key: Vec<u8>,
+    pub staged_offers: Vec<StagedReInitCreatorOffer>,
+    pub last_prepared_epoch: Option<EpochId>,
+    pub requested_at_ms: u64,
+}
+
+/// Authenticated `ReInit` Commit candidate awaiting bounded convergence
+/// settlement into terminal `Reinitialized` on `G_old`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReInitCandidate {
+    pub group_id: GroupId,
+    pub source_epoch: EpochId,
+    #[serde(default)]
+    pub old_ciphersuite: u16,
+    pub commit_id: MessageId,
+    pub content_commit_id: MessageId,
+    pub commit_digest: [u8; 32],
+    pub actor: MemberId,
+    pub old_creator_leaf_index: u32,
+    pub local_was_committer_leaf: bool,
+    pub proposal_tls: Vec<u8>,
+    pub new_group_id: GroupId,
+    pub new_version: u16,
+    pub new_ciphersuite: u16,
+    pub new_extensions_tls: Vec<u8>,
+    pub primary_creator_signature_key: Vec<u8>,
+    pub old_leaf_keys: Vec<ReInitOldLeafKey>,
+    pub former_members: Vec<Member>,
 }
 
 /// A joined copy's fetch of the group messages its delivery endpoints hold from
@@ -317,6 +363,12 @@ pub struct DurableTransportFanout {
     pub group_id: Option<GroupId>,
     pub evolution_id: Option<MessageId>,
     pub exact_message: TransportMessage,
+    /// Higher-PoW outer wrapper mined during a reactive Welcome retry. When
+    /// present, later retry passes publish these bytes instead of re-sending
+    /// `exact_message` or re-mining, while keeping `id` keyed to the canonical
+    /// Welcome id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow_message: Option<TransportMessage>,
     pub target: TransportPublishTarget,
     pub targets: Vec<TransportFanoutTarget>,
     pub required_acks: usize,
@@ -445,6 +497,9 @@ pub enum WelcomeDeliveryProblem {
     InboxLookupFailed,
     /// Every relay that answered refused it.
     RefusedByRelays,
+    /// Every relay that answered refused it because the Welcome did not meet
+    /// its proof-of-work requirement.
+    ProofOfWorkRequired,
     /// No relay tried acknowledged it: unreachable, timed out or no answer.
     RelaysUnreachable,
     /// Some relays refused it and the others could not be reached.

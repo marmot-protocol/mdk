@@ -478,6 +478,7 @@ mod tests {
                         transport_group_id: vec![0xcd; 32],
                     },
                 },
+                pow_message: None,
                 target: TransportPublishTarget::Group {
                     group_id: group,
                     transport_group_id: vec![0xcd; 32],
@@ -517,6 +518,8 @@ mod tests {
                     next_periodic_rotation_at: Some(Timestamp(2_073_623)),
                     leaf_refresh_due_at: None,
                     post_join_history: None,
+                    reinit_request: None,
+                    reinit_candidates: Vec::new(),
                 }),
                 (Some(11), true, Some(23), Some(2_073_623)),
             ),

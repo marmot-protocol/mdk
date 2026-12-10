@@ -42,7 +42,8 @@ use super::{
     DeviceLinkPromptState, DeviceLinkSnapshot, NewDeviceLinkState,
 };
 use crate::client::device_group::{
-    ConfirmedDeviceLink, LINK_DEADLINE_SECS, WELCOME_WAIT_SECS, device_slot,
+    CanonicalSlotResolution, ConfirmedDeviceLink, LINK_DEADLINE_SECS, WELCOME_WAIT_SECS,
+    device_slot,
 };
 use crate::client::device_renames::fresh_rename_id;
 use crate::client::{AppClient, WelcomeDelivery};
@@ -209,6 +210,12 @@ impl DevicePairing {
 struct NewDeviceLink {
     pairing: NewDevicePairing,
     key_package_event_id: KeyPackageEventId,
+    /// Lower-preference published KeyPackages ordered best-first, tried if a
+    /// peer rejects a higher-preference suite with `CancelReason::CannotLink`.
+    fallback_candidates: VecDeque<(KeyPackageEventId, KeyPackageRef)>,
+    /// Previous pairing session IDs replaced by a suite fallback, so late
+    /// echoes of our own superseded request never raise an existing-device prompt.
+    prior_session_ids: Vec<SessionId>,
     user_confirmed: bool,
     /// Once both users confirmed: the device group whose Welcome to wait
     /// for, and until when.
@@ -218,6 +225,12 @@ struct NewDeviceLink {
     cancelling: bool,
     /// How the link ended; `None` while it runs.
     outcome: Option<NewDeviceOutcome>,
+}
+
+impl NewDeviceLink {
+    fn owns_session(&self, session_id: &SessionId) -> bool {
+        self.pairing.session_id() == session_id || self.prior_session_ids.contains(session_id)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -242,6 +255,9 @@ struct Prompt {
     key_package_ref: KeyPackageRef,
     requested_at: u64,
     found: Option<FoundKeyPackage>,
+    /// Published slot and ciphersuite from a signed event refused because of an
+    /// unsupported ciphersuite, used to prune superseded prompts on fallback.
+    unsupported_ciphersuite_slot: Option<(DeviceSlotId, u16)>,
     stage: Stage,
     /// When `stage` last changed.
     updated_at: u64,
@@ -256,6 +272,9 @@ struct Prompt {
 
 struct Approval {
     link: ConfirmedLink,
+    /// Earliest timestamp for retrying this approval (used to pace directory
+    /// lookup retries without delaying `LinkDeviceUnsettled` retries).
+    retry_after: u64,
     retry_until: u64,
     /// When the new device stops waiting for its Welcome.
     wait_ends: u64,
@@ -539,12 +558,12 @@ impl AppClient {
                 let PairingMessage::Request(request) = &inbound.message else {
                     return;
                 };
-                // This device's own request, delivered after its session ended.
+                // This device's own request, delivered after its session ended or fell back.
                 if self
                     .device_pairing
                     .new_device
                     .as_ref()
-                    .is_some_and(|link| link.pairing.session_id() == &session_id)
+                    .is_some_and(|link| link.owns_session(&session_id))
                 {
                     if let Some(existing) = self.device_pairing.existing.as_mut() {
                         existing.cancel(&session_id);
@@ -558,6 +577,7 @@ impl AppClient {
                     key_package_ref: request.key_package_ref.clone(),
                     requested_at: inbound.created_at.min(now),
                     found: None,
+                    unsupported_ciphersuite_slot: None,
                     stage: Stage::Checking,
                     updated_at: now,
                     approval: None,
@@ -619,41 +639,57 @@ impl AppClient {
         {
             return Err(AppError::DeviceGroupRefused("pairing_in_progress"));
         }
-        let lifecycle = self
-            .app
-            .account_storage(&self.state.label)?
-            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
+        let storage = self.app.account_storage(&self.state.label)?;
+        let preferred_suites =
+            marmot_session::preferred_ciphersuite_ids(&self.runtime.supported_ciphersuite_ids());
+        let has_published_primary = storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
+            .is_some_and(|lifecycle| {
+                lifecycle.authored_event_id.is_some() && lifecycle.current_key_package_ref.is_some()
+            });
         // Never a KeyPackage this device already joined by: the link binds
         // its Welcome by KeyPackage alone, so a used one would also admit the
         // Welcome that installed a discarded copy of the same device group.
-        // The start waits for its replacement's publication.
-        let lifecycle = lifecycle.filter(|lifecycle| {
-            lifecycle.last_consumed_key_package_ref.is_none()
-                || lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref
-        });
-        let (Some(event_id), Some(key_package_ref)) = (
-            lifecycle
-                .as_ref()
-                .and_then(|lifecycle| lifecycle.authored_event_id.as_ref())
-                .and_then(|id| <[u8; 32]>::try_from(id.as_slice()).ok()),
-            lifecycle
-                .as_ref()
-                .and_then(|lifecycle| lifecycle.current_key_package_ref.clone())
-                .and_then(KeyPackageRef::new),
-        ) else {
+        // Secondary suites also require a published primary `0x0001` slot so
+        // the existing device can resolve the canonical roster slot.
+        let mut candidates = VecDeque::new();
+        for suite_id in preferred_suites {
+            if suite_id != cgka_traits::DEFAULT_CIPHERSUITE_ID && !has_published_primary {
+                continue;
+            }
+            let Some(lifecycle) = storage.key_package_lifecycle(suite_id)? else {
+                continue;
+            };
+            let unused = lifecycle.last_consumed_key_package_ref.is_none()
+                || lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref;
+            if !unused {
+                continue;
+            }
+            if let (Some(event_id), Some(key_package_ref)) = (
+                lifecycle
+                    .authored_event_id
+                    .as_ref()
+                    .and_then(|id| <[u8; 32]>::try_from(id.as_slice()).ok()),
+                lifecycle
+                    .current_key_package_ref
+                    .clone()
+                    .and_then(KeyPackageRef::new),
+            ) {
+                candidates.push_back((KeyPackageEventId::new(event_id), key_package_ref));
+            }
+        }
+        let Some((key_package_event_id, key_package_ref)) = candidates.pop_front() else {
             return Err(AppError::DeviceGroupRefused("key_package_not_published"));
         };
-        let key_package_event_id = KeyPackageEventId::new(event_id);
+        let account_key = self.account_key()?;
         self.device_pairing.post_restart_end = None;
-        let (pairing, request) = NewDevicePairing::start(
-            self.account_key()?,
-            key_package_event_id,
-            key_package_ref,
-            now,
-        );
+        let (pairing, request) =
+            NewDevicePairing::start(account_key, key_package_event_id, key_package_ref, now);
         self.device_pairing.new_device = Some(NewDeviceLink {
             pairing,
             key_package_event_id,
+            fallback_candidates: candidates,
+            prior_session_ids: Vec::new(),
             user_confirmed: false,
             joining: None,
             cancelling: false,
@@ -662,6 +698,34 @@ impl AppClient {
         self.device_pairing
             .send(PairingMessage::Request(request), now);
         Ok(())
+    }
+
+    fn try_fallback_new_device_link(&mut self, now: u64) -> bool {
+        let Ok(account_key) = self.account_key() else {
+            return false;
+        };
+        let Some(link) = self.device_pairing.new_device.as_mut() else {
+            return false;
+        };
+        if link.outcome.is_some()
+            || link.joining.is_some()
+            || link.user_confirmed
+            || link.pairing.existing_device_slot().is_some()
+        {
+            return false;
+        }
+        let Some((key_package_event_id, key_package_ref)) = link.fallback_candidates.pop_front()
+        else {
+            return false;
+        };
+        link.prior_session_ids.push(*link.pairing.session_id());
+        let (pairing, request) =
+            NewDevicePairing::start(account_key, key_package_event_id, key_package_ref, now);
+        link.pairing = pairing;
+        link.key_package_event_id = key_package_event_id;
+        self.device_pairing
+            .send(PairingMessage::Request(request), now);
+        true
     }
 
     fn confirm_new_device_match(&mut self, now: u64) -> Result<(), AppError> {
@@ -771,16 +835,25 @@ impl AppClient {
     fn on_new_device_event(&mut self, event: NewDeviceEvent, now: u64) {
         match event {
             NewDeviceEvent::Ignored(_) | NewDeviceEvent::PeerConfirmed => {}
-            NewDeviceEvent::Reveal(reveal) => self
-                .device_pairing
-                .send(PairingMessage::Reveal(reveal), now),
+            NewDeviceEvent::Reveal(reveal) => {
+                if let Some(link) = self.device_pairing.new_device.as_mut() {
+                    link.fallback_candidates.clear();
+                }
+                self.device_pairing
+                    .send(PairingMessage::Reveal(reveal), now);
+            }
             NewDeviceEvent::Linked { confirm, link } => {
                 self.on_new_device_linked(confirm, link, now);
             }
-            NewDeviceEvent::Ended { cancel, .. } => {
+            NewDeviceEvent::Ended { reason, cancel } => {
                 if let Some(cancel) = cancel {
                     self.device_pairing
                         .send(PairingMessage::Cancel(cancel), now);
+                }
+                if matches!(reason, EndReason::Cancelled(CancelReason::CannotLink))
+                    && self.try_fallback_new_device_link(now)
+                {
+                    return;
                 }
                 self.end_new_device_if_over(now);
             }
@@ -1008,12 +1081,12 @@ impl AppClient {
     }
 
     async fn find_requested_key_packages(&mut self, now: u64) {
-        let fetched = match self
+        let (slots, raw_records) = match self
             .app
-            .fetch_validated_account_key_packages(&self.state.label, Vec::new(), "device_pairing")
+            .read_account_key_package_slots_with_records(&self.state.label)
             .await
         {
-            Ok(fetched) => fetched,
+            Ok(result) => result,
             Err(error) => {
                 tracing::debug!(
                     target: TARGET,
@@ -1037,6 +1110,15 @@ impl AppClient {
                 return;
             }
         };
+        let own_slot = self.own_slot().ok();
+        let existing_group_ciphersuite = self
+            .trusted_device_roster()
+            .ok()
+            .flatten()
+            .and_then(|(group_id, _)| self.runtime.group_ciphersuite_id(&group_id).ok());
+        let supported_ciphersuites = self.runtime.supported_ciphersuite_ids();
+        let mut own_sessions_to_drop = Vec::new();
+        let mut unsupported_cancels = Vec::new();
         let mut missing = false;
         for prompt in &mut self.device_pairing.prompts {
             if !matches!(prompt.stage, Stage::Checking) || prompt.found.is_some() {
@@ -1044,32 +1126,143 @@ impl AppClient {
             }
             let event_id_hex = hex::encode(prompt.key_package_event_id.as_bytes());
             let ref_hex = hex::encode(prompt.key_package_ref.as_slice());
-            prompt.found = fetched
-                .iter()
-                .find(|candidate| {
-                    candidate.key_package_event_id == event_id_hex
-                        && candidate.key_package_ref_hex == ref_hex
-                })
-                .and_then(|matched| {
-                    let published_slot_id = device_slot(&matched.key_package_id).ok()?;
-                    let canonical_slot = marmot_session::key_package_metadata(&matched.key_package)
-                        .ok()
-                        .and_then(|meta| {
-                            crate::client::device_group::resolve_canonical_roster_slot(
-                                &account_id_hex,
-                                matched,
-                                &meta,
-                                &fetched,
-                            )
+            if let Some(matched) = slots.all_valid_key_packages.iter().find(|candidate| {
+                candidate.fetched.key_package_event_id == event_id_hex
+                    && candidate.fetched.key_package_ref_hex == ref_hex
+            }) && let Ok(published_slot_id) = device_slot(&matched.fetched.key_package_id)
+            {
+                let is_own = own_slot.is_some_and(|own| {
+                    published_slot_id == own
+                        || (matched.ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
+                            && published_slot_id
+                                == cgka_traits::app_components::derive_suite_slot(
+                                    &own,
+                                    matched.ciphersuite,
+                                ))
+                });
+                match crate::client::device_group::resolve_canonical_roster_slot(
+                    &account_id_hex,
+                    published_slot_id,
+                    matched.ciphersuite,
+                    &slots.all_valid_key_packages,
+                ) {
+                    CanonicalSlotResolution::Resolved(canonical_slot) => {
+                        prompt.found = Some(FoundKeyPackage {
+                            slot: canonical_slot,
+                            canonical_slot: Some(canonical_slot),
+                            published_slot: matched.fetched.key_package_id.clone(),
+                            key_package: matched.fetched.key_package.clone(),
                         });
-                    Some(FoundKeyPackage {
-                        slot: canonical_slot.unwrap_or(published_slot_id),
-                        canonical_slot,
-                        published_slot: matched.key_package_id.clone(),
-                        key_package: matched.key_package.clone(),
+                        continue;
+                    }
+                    CanonicalSlotResolution::AmbiguousPrimary => {
+                        prompt.found = Some(FoundKeyPackage {
+                            slot: published_slot_id,
+                            canonical_slot: None,
+                            published_slot: matched.fetched.key_package_id.clone(),
+                            key_package: matched.fetched.key_package.clone(),
+                        });
+                        continue;
+                    }
+                    CanonicalSlotResolution::MissingPrimary => {
+                        if is_own {
+                            own_sessions_to_drop.push(prompt.session_id);
+                        } else if missing_ciphersuite(
+                            existing_group_ciphersuite,
+                            &supported_ciphersuites,
+                            matched.ciphersuite,
+                        )
+                        .is_some()
+                        {
+                            prompt.unsupported_ciphersuite_slot =
+                                Some((published_slot_id, matched.ciphersuite));
+                            prompt.found = Some(FoundKeyPackage {
+                                slot: published_slot_id,
+                                canonical_slot: None,
+                                published_slot: matched.fetched.key_package_id.clone(),
+                                key_package: matched.fetched.key_package.clone(),
+                            });
+                        } else if slots.complete {
+                            prompt.found = Some(FoundKeyPackage {
+                                slot: published_slot_id,
+                                canonical_slot: None,
+                                published_slot: matched.fetched.key_package_id.clone(),
+                                key_package: matched.fetched.key_package.clone(),
+                            });
+                        } else {
+                            missing = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some((ciphersuite, pub_slot)) = raw_records.iter().find_map(|record| {
+                if record.event.kind == 30443
+                    && record.event.id == event_id_hex
+                    && record.event.pubkey == account_id_hex
+                    && record.event.to_verified_nostr_event().is_ok()
+                {
+                    let tags = record.event.tag_values("mls_ciphersuite");
+                    let cs = (tags.len() == 1)
+                        .then(|| parse_mls_ciphersuite_tag(tags[0]))
+                        .flatten()?;
+                    let pub_slot = record
+                        .event
+                        .tag_value("d")
+                        .and_then(|slot| device_slot(slot).ok());
+                    Some((cs, pub_slot))
+                } else {
+                    None
+                }
+            }) && let Some(missing_suite) = missing_ciphersuite(
+                existing_group_ciphersuite,
+                &supported_ciphersuites,
+                ciphersuite,
+            ) {
+                let is_own = own_slot.is_some_and(|own| {
+                    pub_slot.is_some_and(|slot| {
+                        slot == own
+                            || (ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
+                                && slot
+                                    == cgka_traits::app_components::derive_suite_slot(
+                                        &own,
+                                        ciphersuite,
+                                    ))
                     })
                 });
+                if is_own {
+                    own_sessions_to_drop.push(prompt.session_id);
+                } else {
+                    prompt.unsupported_ciphersuite_slot = pub_slot.map(|slot| (slot, ciphersuite));
+                    prompt.stage = Stage::CannotLink(vec![missing_suite]);
+                    prompt.updated_at = now;
+                    unsupported_cancels.push(prompt.session_id);
+                }
+                continue;
+            }
             missing |= prompt.found.is_none();
+        }
+        if !own_sessions_to_drop.is_empty() {
+            self.device_pairing
+                .prompts
+                .retain(|prompt| !own_sessions_to_drop.contains(&prompt.session_id));
+            for session_id in own_sessions_to_drop {
+                if let Some(existing) = self.device_pairing.existing.as_mut() {
+                    existing.cancel(&session_id);
+                }
+            }
+        }
+        for session_id in unsupported_cancels {
+            if let Some(existing) = self.device_pairing.existing.as_mut() {
+                existing.cancel(&session_id);
+            }
+            self.device_pairing.send(
+                PairingMessage::Cancel(PairingCancel {
+                    session_id,
+                    reason: CancelReason::CannotLink,
+                }),
+                now,
+            );
         }
         if missing {
             self.device_pairing.fetch_after = now.saturating_add(KEY_PACKAGE_RETRY_SECS);
@@ -1191,12 +1384,14 @@ impl AppClient {
         };
         if let Some(stage) = refusal {
             let tell_new_device = matches!(stage, Stage::CannotLink(_) | Stage::TooManyDevices);
+            let canonical_slot = found.canonical_slot;
             prompt.stage = stage;
             prompt.updated_at = now;
             if let Some(existing) = self.device_pairing.existing.as_mut() {
                 existing.cancel(session_id);
             }
             if tell_new_device {
+                self.prune_superseded_refusal_prompts(session_id, canonical_slot);
                 self.device_pairing.send(
                     PairingMessage::Cancel(PairingCancel {
                         session_id: *session_id,
@@ -1207,6 +1402,7 @@ impl AppClient {
             }
             return Ok(());
         }
+        let answered_canonical_slot = found.canonical_slot;
         let published = PublishedKeyPackage {
             event_id: prompt.key_package_event_id,
             key_package_ref: prompt.key_package_ref.clone(),
@@ -1225,6 +1421,7 @@ impl AppClient {
                 prompt.updated_at = now;
                 self.device_pairing
                     .send(PairingMessage::Answer(answer), now);
+                self.prune_superseded_refusal_prompts(session_id, answered_canonical_slot);
             }
             // Answered once the other request ends.
             Err(PairingError::CompetingRequests) => {}
@@ -1242,6 +1439,18 @@ impl AppClient {
             }
         }
         Ok(())
+    }
+
+    fn prune_superseded_refusal_prompts(
+        &mut self,
+        keep_session: &SessionId,
+        canonical_slot: Option<DeviceSlotId>,
+    ) {
+        self.device_pairing.prompts.retain(|other| {
+            &other.session_id == keep_session
+                || !matches!(other.stage, Stage::CannotLink(_) | Stage::TooManyDevices)
+                || !prompt_matches_device(other, canonical_slot)
+        });
     }
 
     fn choose_link_device(
@@ -1381,22 +1590,28 @@ impl AppClient {
         let began = sent_at.min(now);
         let approval = Approval {
             link,
+            retry_after: 0,
             retry_until: began.saturating_add(LINK_RETRY_SECS),
             wait_ends: began.saturating_add(WELCOME_WAIT_SECS),
         };
         self.approve_link(approval, now).await;
     }
 
-    /// Retry each link the device group was too unsettled to commit. The
-    /// engine never queues a link, so the retry lives here, bounded by the new
-    /// device's Welcome wait.
+    /// Retry each link the device group was too unsettled to commit or whose
+    /// directory read was incomplete. The engine never queues a link, so the
+    /// retry lives here, bounded by the new device's Welcome wait.
     async fn retry_link_approvals(&mut self, now: u64) {
         let waiting: Vec<Approval> = self
             .device_pairing
             .prompts
             .iter_mut()
             .filter(|prompt| matches!(prompt.stage, Stage::Linking(_)))
-            .filter_map(|prompt| prompt.approval.take())
+            .filter_map(|prompt| {
+                let ready = prompt.approval.as_ref().is_some_and(|approval| {
+                    now >= approval.retry_after || now >= approval.retry_until
+                });
+                ready.then(|| prompt.approval.take()).flatten()
+            })
             .collect();
         for approval in waiting {
             self.approve_link(approval, now).await;
@@ -1452,12 +1667,20 @@ impl AppClient {
                 }
             }
             Err(error) if link_waits(&error, now, approval.retry_until) => {
+                let retry_after = if link_lookup_waits(&error) {
+                    now.saturating_add(KEY_PACKAGE_RETRY_SECS)
+                } else {
+                    0
+                };
                 tracing::debug!(
                     target: TARGET,
                     method = "approve_link",
-                    "the device group is unsettled; the link waits"
+                    error_kind = error.privacy_safe_kind(),
+                    "the link cannot be committed yet; waiting to retry"
                 );
                 if let Some(prompt) = self.device_pairing.prompt_mut(&session_id) {
+                    let mut approval = approval;
+                    approval.retry_after = retry_after;
                     prompt.approval = Some(approval);
                 }
             }
@@ -2566,13 +2789,22 @@ fn new_prompt_id() -> String {
     format!("link-{}", hex::encode(bytes))
 }
 
-/// Whether a link that failed with `error` waits for a later drive: only while
-/// the device group is unsettled, and only until `retry_until`.
-fn link_waits(error: &AppError, now: u64, retry_until: u64) -> bool {
+fn link_lookup_waits(error: &AppError) -> bool {
     matches!(
+        error,
+        AppError::DirectoryLookupIncomplete(_) | AppError::RelayDirectory(_)
+    )
+}
+
+/// Whether a link that failed with `error` waits for a later drive: while the
+/// device group is unsettled or canonical primary discovery is incomplete, and
+/// only until `retry_until`.
+fn link_waits(error: &AppError, now: u64, retry_until: u64) -> bool {
+    (matches!(
         error.as_engine_error(),
         Some(EngineError::LinkDeviceUnsettled { .. })
-    ) && now < retry_until
+    ) || link_lookup_waits(error))
+        && now < retry_until
 }
 
 fn pairing_refusal(error: PairingError) -> AppError {
@@ -2675,21 +2907,55 @@ fn missing_ciphersuite(
     Some(format!("mls_ciphersuite:{needed:#06x}"))
 }
 
+fn parse_mls_ciphersuite_tag(raw: &str) -> Option<u16> {
+    let hex_digits = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))?;
+    u16::from_str_radix(hex_digits, 16).ok()
+}
+
+fn prompt_matches_device(prompt: &Prompt, canonical_slot: Option<DeviceSlotId>) -> bool {
+    let Some(canon) = canonical_slot else {
+        return false;
+    };
+    if prompt
+        .found
+        .as_ref()
+        .is_some_and(|found| found.canonical_slot == Some(canon))
+    {
+        return true;
+    }
+    prompt
+        .unsupported_ciphersuite_slot
+        .is_some_and(|(pub_slot, cs)| {
+            pub_slot == canon
+                || (cs != cgka_traits::DEFAULT_CIPHERSUITE_ID
+                    && pub_slot == cgka_traits::app_components::derive_suite_slot(&canon, cs))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A link the device group was too unsettled to commit waits for a later
-    /// drive until the new device's Welcome wait would end; any other refusal
-    /// ends it at once.
+    /// A link whose device group was unsettled or whose directory read was
+    /// incomplete waits for a later drive until the new device's Welcome wait
+    /// would end; any other refusal ends it at once.
     #[test]
     fn a_link_waits_only_while_the_device_group_is_unsettled_and_the_new_device_waits() {
         let engine = |error| AppError::Account(marmot_session::AccountError::Engine(error));
         let unsettled = engine(EngineError::LinkDeviceUnsettled {
             group_id: GroupId::new(vec![1; 16]),
         });
+        let incomplete = AppError::DirectoryLookupIncomplete("aa".repeat(32));
+        let relay_dir = AppError::RelayDirectory("fetch failed".into());
         assert!(link_waits(&unsettled, 99, 100));
         assert!(!link_waits(&unsettled, 100, 100));
+        assert!(link_waits(&incomplete, 99, 100));
+        assert!(!link_waits(&incomplete, 100, 100));
+        assert!(link_waits(&relay_dir, 99, 100));
+        assert!(!link_waits(&relay_dir, 100, 100));
         assert!(!link_waits(
             &engine(EngineError::Other("refused".into())),
             99,
@@ -2697,6 +2963,16 @@ mod tests {
         ));
         assert!(!link_waits(
             &AppError::DeviceGroupRefused("roster_invalid"),
+            99,
+            100
+        ));
+        assert!(!link_waits(
+            &AppError::DeviceGroupRefused("slot_unavailable"),
+            99,
+            100
+        ));
+        assert!(!link_waits(
+            &AppError::DeviceGroupRefused("key_package_not_published"),
             99,
             100
         ));

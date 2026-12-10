@@ -93,7 +93,7 @@ in a checkout of that run's commit so the source links work. Tagged C release bu
 references under `references/`. To generate both locally, install cbindgen 0.29.4 and run `just binding-docs-gate`.
 
 Each release ships a concise [release note](docs/release/) and a detailed [upgrade guide](docs/integration/README.md)
-with required changes, new defaults, and optional features. The latest is [0.21.0 → 0.22.0](docs/integration/0.22.0.md);
+with required changes, new defaults, and optional features. The latest is [0.22.0 → 0.23.0](docs/integration/0.23.0.md);
 read every intervening guide when skipping releases. Read docs at the tag matching your binaries — `master` may describe
 unreleased APIs.
 
@@ -169,6 +169,7 @@ still land on the same epoch and group state. The engine — not relay order or 
 | Agents | [`agent-connector`](crates/agent-connector/README.md) | The `wn-agent` connector daemon and its `doctor` setup check |
 | | [`agent-control`](crates/agent-control/README.md) | Agent control protocol messages and framing |
 | | [`integrations/`](integrations/README.md) | Per-runtime plugins and terminal harnesses |
+| | [`terminal-harness`](integrations/terminal-harness/README.md) | Shared runtime of the terminal-agent harnesses |
 | Verification | [`cgka-conformance-simulator`](crates/cgka-conformance-simulator/README.md) | Multi-client scenarios, vectors, chaos, property tests |
 | | [`convergence-campaign-runner`](crates/convergence-campaign-runner/README.md) | Distributed container/VM campaigns |
 | | [`marmot-fuzz`](fuzz/README.md) | Bounded parser fuzzing harnesses, synthetic corpora, and triage CLI |

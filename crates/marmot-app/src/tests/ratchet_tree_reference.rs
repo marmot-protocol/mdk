@@ -292,9 +292,28 @@ fn insert_non_last_resort_kp<'a>(
         .unwrap();
         let provider =
             EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+        let mut leaf_ext_vec: Vec<_> = validated.leaf_node().extensions().iter().cloned().collect();
+        for ext in &mut leaf_ext_vec {
+            if let openmls::extensions::Extension::AppDataDictionary(dict_ext) = ext {
+                let mut dict = dict_ext.dictionary().clone();
+                if let Some(raw_comps) =
+                    dict.get(&cgka_traits::app_components::APP_COMPONENTS_COMPONENT_ID)
+                    && let Ok(mut comps) =
+                        cgka_traits::app_components::decode_components_list(raw_comps)
+                {
+                    comps.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+                    dict.insert(
+                        cgka_traits::app_components::APP_COMPONENTS_COMPONENT_ID,
+                        cgka_traits::app_components::encode_components_list(&comps),
+                    );
+                }
+                *dict_ext = openmls::extensions::AppDataDictionaryExtension::new(dict);
+            }
+        }
+        let leaf_extensions = openmls::prelude::Extensions::from_vec(leaf_ext_vec).unwrap();
         let bundle = MlsKeyPackage::builder()
             .leaf_node_capabilities(validated.leaf_node().capabilities().clone())
-            .leaf_node_extensions(validated.leaf_node().extensions().clone())
+            .leaf_node_extensions(leaf_extensions)
             .build(
                 DEFAULT_CIPHERSUITE,
                 &provider,
@@ -2381,7 +2400,7 @@ mod sibling_v4 {
             available_until,
         );
         art.reference.available_until = available_until;
-        let kp_ref = cgka_engine::key_package::key_package_metadata(private_kp)
+        let kp_ref = cgka_engine::private_key_package_metadata(private_kp)
             .unwrap()
             .key_package_ref_hex;
         let kp_ref_bytes = hex::decode(kp_ref).unwrap();

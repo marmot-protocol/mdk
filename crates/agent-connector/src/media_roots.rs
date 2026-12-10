@@ -204,6 +204,10 @@ fn openat(parent: RawFd, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd>
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use std::os::unix::fs::symlink;
 

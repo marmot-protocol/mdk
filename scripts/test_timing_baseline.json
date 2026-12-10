@@ -314,6 +314,9 @@
     "crates/marmot-app/src/tests/offline_queued_sends.rs": {
       "sleep": 6
     },
+    "crates/marmot-app/src/tests/pq_welcome.rs": {
+      "sleep": 1
+    },
     "crates/marmot-app/src/tests/push_announce.rs": {
       "sleep": 9
     },

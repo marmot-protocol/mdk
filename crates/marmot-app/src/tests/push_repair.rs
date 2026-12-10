@@ -96,6 +96,7 @@ async fn send_447(device: &mut Device, group: &GroupId, content: serde_json::Val
         .send_app_event(
             group,
             AppMessageIntent::PushTokenUpdate {
+                version: notifications::PushGossipVersion::V1,
                 content: content.to_string(),
             },
         )

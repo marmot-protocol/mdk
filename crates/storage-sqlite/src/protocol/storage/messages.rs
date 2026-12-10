@@ -254,6 +254,10 @@ impl SqliteAccountStorage {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 fn promotion_crash_pause(promoted: usize) {
     let expected = promoted.to_string();
     if std::env::var("MDK_STORAGE_TEST_PROMOTION_CRASH_AFTER").as_deref() != Ok(expected.as_str()) {

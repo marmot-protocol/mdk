@@ -2,7 +2,6 @@
 //! convergence boundaries.
 
 use std::collections::BTreeSet;
-use std::fs::OpenOptions;
 use std::io::Write as _;
 #[cfg(test)]
 use std::path::Path;
@@ -45,7 +44,7 @@ use cgka_traits::types::{GroupId, MemberId, MessageId};
 use cgka_traits::{EntropySource, MonotonicClock, WallClock};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use fs_private::{create_new_private, set_private_file_mode};
+use fs_private::create_new_private;
 use nostr::prelude::{FinalizeEvent, Keys, SecretKey};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
@@ -512,6 +511,8 @@ fn raw_welcome_peeled(msg: &TransportMessage) -> PeeledMessage {
             bytes: msg.payload.clone(),
             key_package_event_id: None,
             ratchet_tree_reference: None,
+            key_package_ref: None,
+            pq_welcome: None,
         },
         origin: msg.clone(),
     }
@@ -837,10 +838,7 @@ fn open_bob_clone(tpl: &MlsFixtureTemplate) -> (TempDir, SqliteAccountStorage) {
         .tempdir()
         .expect("create private temp dir for bob db");
     let db_path = dir.path().join("bob.sqlite");
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    set_private_file_mode(&mut opts);
-    let mut file = opts.open(&db_path).expect("create private bob clone db");
+    let mut file = create_new_private(&db_path).expect("create private bob clone db");
     file.write_all(&tpl.bob_db_bytes)
         .expect("write bob template bytes");
     drop(file);

@@ -52,6 +52,7 @@ pub(crate) fn pending_kind_str(kind: PendingKind) -> &'static str {
         PendingKind::CreateGroup => "create_group",
         PendingKind::GroupEvolution => "group_evolution",
         PendingKind::Disband => "disband",
+        PendingKind::ReInit => "reinit",
     }
 }
 
@@ -255,6 +256,7 @@ pub(crate) fn group_state_change_kind_str(change: &GroupStateChange) -> &'static
         GroupStateChange::GroupAvatarChanged => "group_avatar_changed",
         GroupStateChange::MessageRetentionChanged { .. } => "message_retention_changed",
         GroupStateChange::GroupDisbanded => "group_disbanded",
+        GroupStateChange::GroupReinitialized { .. } => "group_reinitialized",
     }
 }
 
@@ -268,7 +270,9 @@ fn group_state_change_fields(change: &GroupStateChange) -> Vec<String> {
         GroupStateChange::GroupRenamed { .. } => &["name"],
         GroupStateChange::GroupAvatarChanged => &["avatar"],
         GroupStateChange::MessageRetentionChanged { .. } => &["message_retention"],
-        GroupStateChange::GroupDisbanded => &["lifecycle"],
+        GroupStateChange::GroupDisbanded | GroupStateChange::GroupReinitialized { .. } => {
+            &["lifecycle"]
+        }
     };
     fields.iter().map(|field| (*field).to_string()).collect()
 }
@@ -292,6 +296,9 @@ fn group_state_change_component_ids(change: &GroupStateChange) -> Vec<u16> {
                 GROUP_ADMIN_POLICY_COMPONENT_ID,
             ]
         }
+        GroupStateChange::GroupReinitialized { .. } => {
+            vec![cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID]
+        }
         GroupStateChange::MemberAdded { .. }
         | GroupStateChange::MemberRemoved { .. }
         | GroupStateChange::MemberLeft { .. } => Vec::new(),
@@ -308,7 +315,8 @@ fn group_state_subject_member(change: &GroupStateChange) -> Option<&MemberId> {
         GroupStateChange::GroupRenamed { .. }
         | GroupStateChange::GroupAvatarChanged
         | GroupStateChange::MessageRetentionChanged { .. }
-        | GroupStateChange::GroupDisbanded => None,
+        | GroupStateChange::GroupDisbanded
+        | GroupStateChange::GroupReinitialized { .. } => None,
     }
 }
 
@@ -703,9 +711,16 @@ pub(crate) fn engine_error_detail(err: &EngineError) -> Option<String> {
         | EngineError::WelcomeRatchetTreeUnavailable
         | EngineError::MissingWelcomeKeyPackage
         | EngineError::WelcomeNotAddressedToThisDevice
+        | EngineError::WelcomeAuthorBlocked
         | EngineError::WelcomeAlreadyProcessed
         | EngineError::SiblingWelcomeHeld { .. }
         | EngineError::SiblingWelcomePredatesForget
+        | EngineError::ReInitPredecessorMismatch
+        | EngineError::ReInitLeafMismatch
+        | EngineError::ReInitDeferred
+        | EngineError::ReInitDeferredCapacity { .. }
+        | EngineError::ReInitOfferLapsed
+        | EngineError::ReInitAuthorizationFailed(_)
         | EngineError::Backend(_)
         | EngineError::Other(_) => None,
     }
@@ -716,10 +731,13 @@ pub(crate) fn peeler_error_kind(err: &PeelerError) -> &'static str {
         PeelerError::Malformed(_) => "malformed",
         PeelerError::InvalidSignature => "invalid_signature",
         PeelerError::WrongRecipient => "wrong_recipient",
+        PeelerError::NotAddressedToThisDevice => "not_addressed_to_this_device",
+        PeelerError::LegacyWelcomeRejected => "legacy_welcome_rejected",
         PeelerError::DecryptFailed => "decrypt_failed",
         PeelerError::StaleEpoch { .. } => "stale_epoch",
         PeelerError::MissingContext { .. } => "missing_context",
         PeelerError::WrapFailed(_) => "wrap_failed",
+        PeelerError::Storage(_) => "storage",
         PeelerError::Backend(_) => "backend",
     }
 }

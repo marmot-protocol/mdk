@@ -318,6 +318,14 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 Free a list returned by this library. NULL is a no-op.
 
+### `marmot_app_expired_invitation_free`
+
+Free a `MarmotAppExpiredInvitation` struct returned by this library, including its strings. NULL is a no-op; never free nested fields separately.
+
+### `marmot_app_expired_invitation_list_free`
+
+Free a `MarmotAppExpiredInvitationList` returned by `marmot_expired_invitations`, including every element's owned strings. NULL is a no-op; never free individual elements or fields separately.
+
 ### `marmot_app_invite_plan_free`
 
 Free a `MarmotAppInvitePlan` returned by `marmot_invite_plan`, including its strings, batches, and member statuses. NULL is a no-op; never free nested fields separately.
@@ -1433,6 +1441,18 @@ Read one durable batched invite plan by `plan_id` into required `out` (`MarmotAp
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotinvite_plan)
 
+### `marmot_expired_invitations`
+
+List durable unresolved expired-invitation observations into required `out` (`MarmotAppExpiredInvitationList`) for `group_id_hex`, or across all groups of the account when `group_id_hex` is NULL. Local SQLite read; sends nothing. Free the entire list with `marmot_app_expired_invitation_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotexpired_invitations)
+
+### `marmot_dismiss_expired_invitation`
+
+Mark one durable expired-invitation observation identified by `custody_id` dismissed locally so `marmot_expired_invitations` no longer returns it. Sends nothing on the network.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdismiss_expired_invitation)
+
 ### `marmot_invite_members_detailed_with_initial_admins`
 
 `marmot_invite_members_with_initial_admins` plus refreshed details and management state. Free the whole result, including its nested invitation outcome, with `marmot_group_invite_free`.
@@ -2396,6 +2416,10 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 Free a value of this type returned by this library. NULL is a no-op.
 
+### `marmot_retention_sweep_due_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
+
 ### `marmot_relay_health_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
@@ -2625,6 +2649,12 @@ Search public identities cached through any connected account. Follow flags refe
 Prune messages past their disappearing-message retention. `now_ms` is the caller's wall clock. Free with `marmot_retention_sweep_report_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsweep_expired_retention)
+
+### `marmot_next_retention_sweep_due`
+
+When `marmot_sweep_expired_retention` next has work to do. `now_ms` is the caller's wall clock. Sweep now when `due_at_ms` is at or before `now_ms`; stop waking when `has_due_at_ms` is false. Ask again after a sweep, a sync, sending or recording a message, a retention change, marking messages read, or a block-list change; back off when a prune fails and keep a minimum gap between wakes. Free with `marmot_retention_sweep_due_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotnext_retention_sweep_due)
 
 ### `marmot_set_relay_telemetry_settings`
 
@@ -3253,6 +3283,13 @@ Block until text is durably admitted, without waiting for relay publication.
 Use a unique token per logical submission; repeating its original request returns
 the same identity. Free with `marmot_local_send_acceptance_free`.
 See [local sends](../marmot-uniffi/LOCAL-SENDS.md).
+
+### `marmot_submit_tagged_media`
+
+Admit a kind-9 message with uploaded attachments and application tags. Pass
+borrowed attachment references in display order with their upload epoch
+identities. Free the local receipt with `marmot_local_send_acceptance_free`.
+See [local sends](README.md#local-sends).
 
 ### `marmot_submit_tagged_reply`
 
@@ -3943,6 +3980,33 @@ Read current or last refresh progress without starting another refresh. Use its 
 Refresh at most 100 direct follows with bounded relay work and persist each completed target. Page committed results while the call runs; concurrent callers share one refresh. The call blocks the calling thread. Free the returned status.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrefresh_follow_availability)
+
+</details>
+
+<details>
+<summary>Push v2 server KEM configuration</summary>
+
+### `marmot_push_server_kem_config`
+
+Read the stored `marmot-push-v2` authenticated server KEM configuration for `server_pubkey_hex`; writes NULL with `MARMOT_STATUS_OK` when unset. Free with `marmot_push_server_kem_config_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotpush_server_kem_config)
+
+### `marmot_set_push_server_kem_public_key`
+
+Persist or rotate an authenticated `1,216`-byte `MLKEM768-X25519` (`0x647a`) server KEM public key for `server_pubkey_hex` and retry pending push shares. Fails closed on invalid server public keys or malformed KEM lengths. Free with `marmot_push_server_kem_config_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_push_server_kem_public_key)
+
+### `marmot_upsert_push_registration_v2`
+
+Register (or update) the account's native push token with an optional authenticated `marmot-push-v2` server KEM public key (`MLKEM768-X25519`, `1,216` bytes) and share it. Pass `server_kem_pk == NULL` with `server_kem_pk_len == 0` when omitting an inline KEM key. `platform` is a `MarmotPushPlatform` discriminant; out-of-range values are rejected with `MARMOT_STATUS_INVALID_ARGUMENT`. Free with `marmot_push_registration_sync_result_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotupsert_push_registration_v2)
+
+### `marmot_push_server_kem_config_free`
+
+Free a `MarmotPushServerKemConfig` value returned by this library, including its borrowed copy strings and `server_kem_pk` byte buffer. NULL is a no-op.
 
 </details>
 

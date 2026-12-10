@@ -1288,9 +1288,12 @@ impl<S: StorageProvider> Engine<S> {
         let ceiling = base_epoch
             .0
             .saturating_add(policy.convergence.max_rewind_commits);
-        for (message_id, source_epoch) in
-            retire_stale_convergence_deferred_commits(self.storage.as_ref(), group_id, floor)?
-        {
+        for (message_id, source_epoch) in retire_stale_convergence_deferred_commits(
+            self.storage.as_ref(),
+            group_id,
+            floor,
+            self.wall_clock.now().0,
+        )? {
             self.audit_group(
                 group_id,
                 crate::audit_helpers::message_state_transition_event(
@@ -1306,13 +1309,23 @@ impl<S: StorageProvider> Engine<S> {
         // trigger needs either a row in a pass-opening state or a disband
         // candidate. Answer the common "nothing to open" case with two indexed
         // reads before projecting the window.
-        let candidate_ids: HashSet<MessageId> = self
+        let mut candidate_ids: HashSet<MessageId> = self
             .storage
             .list_disband_candidates(group_id)
             .map_err(storage_projection_error)?
             .into_iter()
             .flat_map(|candidate| [candidate.commit_id, candidate.content_commit_id])
             .collect();
+        if let Some(maintenance) = self.storage.maintenance_storage()
+            && let Some(state) = maintenance
+                .group_maintenance(group_id)
+                .map_err(storage_projection_error)?
+        {
+            for candidate in state.reinit_candidates {
+                candidate_ids.insert(candidate.commit_id);
+                candidate_ids.insert(candidate.content_commit_id);
+            }
+        }
         if candidate_ids.is_empty()
             && !self
                 .storage
@@ -2079,19 +2092,43 @@ impl<S: StorageProvider> Engine<S> {
                         .filter(|commit| commit.resulting_epoch < selected_tip),
                 );
             }
-            self.settle_disband_after_convergence(
-                group_id,
-                &result.accepted_commits,
-                origin_commit_id.as_ref(),
-            )
-            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            let disband_settled = self
+                .settle_disband_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
+            let reinit_settled = if disband_settled {
+                false
+            } else {
+                self.settle_reinit_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            };
+            disband_settled || reinit_settled
         } else {
-            self.settle_disband_after_convergence(
-                group_id,
-                &result.accepted_commits,
-                origin_commit_id.as_ref(),
-            )
-            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            let disband_settled = self
+                .settle_disband_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
+            let reinit_settled = if disband_settled {
+                false
+            } else {
+                self.settle_reinit_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            };
+            disband_settled || reinit_settled
         };
         self.events_buf.extend(application_events);
         self.emit_invalidated_app_events(group_id, &result)?;
@@ -2520,10 +2557,27 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
                 let application_events =
                     Self::application_replay_events(group_id, &output.observations)?;
+                let now_unix = self.wall_clock.now().0;
                 for event in &application_events {
                     storage
                         .put_pending_application_event(event)
                         .map_err(storage_projection_error)?;
+                    if let GroupEvent::MessageReceived {
+                        sender,
+                        sender_leaf_index: Some(leaf),
+                        epoch,
+                        ..
+                    } = event
+                    {
+                        crate::ratchet_tree_custody::record_canonical_leaf_application_completion(
+                            storage, group_id, *leaf, sender, *epoch, now_unix,
+                        )
+                        .map_err(|e| {
+                            OpenMlsProjectionError::Storage(format!(
+                                "ratchet_tree app completion: {e:?}"
+                            ))
+                        })?;
+                    }
                 }
                 Ok::<_, OpenMlsProjectionError>((
                     output.group_changes,
@@ -3077,6 +3131,17 @@ impl<S: StorageProvider> Engine<S> {
             self.storage
                 .update_message_state(&record.id, MessageState::EpochInvalidated)
                 .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?;
+            crate::ratchet_tree_custody::condemn_blob_for_commit(
+                self.storage.as_ref(),
+                group_id,
+                &record.id,
+                "epoch_invalidated",
+                true,
+                self.wall_clock.now().0,
+            )
+            .map_err(|e| {
+                OpenMlsProjectionError::Storage(format!("condemn invalidated commit blob: {e:?}"))
+            })?;
             self.audit_group(
                 group_id,
                 crate::audit_helpers::message_state_changed_event(

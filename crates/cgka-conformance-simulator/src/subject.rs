@@ -2578,9 +2578,16 @@ pub(crate) fn classify_engine_error(error: &EngineError) -> (SubjectFailureCateg
         | EngineError::InvalidWelcome
         | EngineError::MissingWelcomeKeyPackage
         | EngineError::WelcomeNotAddressedToThisDevice
+        | EngineError::WelcomeAuthorBlocked
         | EngineError::WelcomeAlreadyProcessed
         | EngineError::SiblingWelcomeHeld { .. }
         | EngineError::SiblingWelcomePredatesForget
+        | EngineError::ReInitPredecessorMismatch
+        | EngineError::ReInitLeafMismatch
+        | EngineError::ReInitDeferred
+        | EngineError::ReInitDeferredCapacity { .. }
+        | EngineError::ReInitOfferLapsed
+        | EngineError::ReInitAuthorizationFailed(_)
         | EngineError::UnknownGroup(_)
         | EngineError::GroupNotHydrated(_)
         | EngineError::UnknownMember { .. }
@@ -2665,9 +2672,16 @@ fn observe_engine_error(error: &EngineError) -> String {
         EngineError::WelcomeRatchetTreeUnavailable => "welcome_ratchet_tree_unavailable",
         EngineError::MissingWelcomeKeyPackage => "missing_welcome_key_package",
         EngineError::WelcomeNotAddressedToThisDevice => "welcome_not_addressed_to_this_device",
+        EngineError::WelcomeAuthorBlocked => "welcome_author_blocked",
         EngineError::WelcomeAlreadyProcessed => "welcome_already_processed",
         EngineError::SiblingWelcomeHeld { .. } => "sibling_welcome_held",
         EngineError::SiblingWelcomePredatesForget => "sibling_welcome_predates_forget",
+        EngineError::ReInitPredecessorMismatch => "reinit_predecessor_mismatch",
+        EngineError::ReInitLeafMismatch => "reinit_leaf_mismatch",
+        EngineError::ReInitDeferred => "reinit_deferred",
+        EngineError::ReInitDeferredCapacity { .. } => "reinit_deferred_capacity",
+        EngineError::ReInitOfferLapsed => "reinit_offer_lapsed",
+        EngineError::ReInitAuthorizationFailed(_) => "reinit_authorization_failed",
         EngineError::InvalidTransition(_) => "invalid_transition",
         EngineError::GroupRecoveryUnsettled { .. } => "group_recovery_unsettled",
         EngineError::GroupRecoverySourceMismatch { .. } => "group_recovery_source_mismatch",

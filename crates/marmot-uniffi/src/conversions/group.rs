@@ -146,6 +146,10 @@ pub enum InviteDeliveryProblemFfi {
     /// lookup of their inbox relay list failed (no relay answered in full or
     /// in time). MDK looks it up again at its next retry.
     InboxLookupFailed,
+    /// Every relay tried refused the Welcome because it did not meet the
+    /// relay's NIP-13 proof-of-work requirement (even after MDK's bounded PoW
+    /// retry).
+    ProofOfWorkRequired,
 }
 
 /// Why an invite is no longer owed.
@@ -224,6 +228,7 @@ impl From<marmot_app::WelcomeDeliveryProblem> for InviteDeliveryProblemFfi {
             Problem::TooLarge => Self::TooLarge,
             Problem::KeyPackageRetired => Self::KeyPackageRetired,
             Problem::InboxLookupFailed => Self::InboxLookupFailed,
+            Problem::ProofOfWorkRequired => Self::ProofOfWorkRequired,
         }
     }
 }
@@ -517,12 +522,14 @@ pub struct GroupInviteResultFfi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AppInvitePlanSourceFfi {
     Invite,
+    FoundingCreate,
 }
 
 impl From<marmot_app::AppInvitePlanSource> for AppInvitePlanSourceFfi {
     fn from(value: marmot_app::AppInvitePlanSource) -> Self {
         match value {
             marmot_app::AppInvitePlanSource::Invite => Self::Invite,
+            marmot_app::AppInvitePlanSource::FoundingCreate => Self::FoundingCreate,
             _ => Self::Invite,
         }
     }
@@ -531,12 +538,14 @@ impl From<marmot_app::AppInvitePlanSource> for AppInvitePlanSourceFfi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AppInviteTreeModeFfi {
     Inline,
+    Reference,
 }
 
 impl From<marmot_app::AppInviteTreeMode> for AppInviteTreeModeFfi {
     fn from(value: marmot_app::AppInviteTreeMode) -> Self {
         match value {
             marmot_app::AppInviteTreeMode::Inline => Self::Inline,
+            marmot_app::AppInviteTreeMode::Reference => Self::Reference,
             _ => Self::Inline,
         }
     }
@@ -650,6 +659,8 @@ pub enum AppInvitePlanMemberFailureFfi {
     GroupTerminal,
     GroupUnavailable,
     NoUsableRelay,
+    MissingRequiredCapabilities,
+    BlobUploadFailed,
     StageFailed,
 }
 
@@ -674,6 +685,8 @@ impl From<marmot_app::AppInvitePlanMemberFailure> for AppInvitePlanMemberFailure
             Failure::GroupTerminal => Self::GroupTerminal,
             Failure::GroupUnavailable => Self::GroupUnavailable,
             Failure::NoUsableRelay => Self::NoUsableRelay,
+            Failure::MissingRequiredCapabilities => Self::MissingRequiredCapabilities,
+            Failure::BlobUploadFailed => Self::BlobUploadFailed,
             Failure::StageFailed => Self::StageFailed,
             _ => Self::StageFailed,
         }
@@ -790,6 +803,39 @@ impl From<marmot_app::AppInviteMembersOutcome> for InviteMembersWithPlanResultFf
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AppExpiredInvitationFfi {
+    pub custody_id: String,
+    pub group_id_hex: String,
+    pub invitee_account_id_hex: String,
+    pub key_package_event_id_hex: String,
+    pub commit_id_hex: Option<String>,
+    pub target_epoch: u64,
+    pub leaf_index: u32,
+    pub is_own_device: bool,
+    pub released_at: u64,
+    pub available_until: u64,
+    pub observed_at: u64,
+}
+
+impl From<marmot_app::AppExpiredInvitation> for AppExpiredInvitationFfi {
+    fn from(value: marmot_app::AppExpiredInvitation) -> Self {
+        Self {
+            custody_id: value.custody_id,
+            group_id_hex: value.group_id_hex,
+            invitee_account_id_hex: value.invitee_account_id_hex,
+            key_package_event_id_hex: value.key_package_event_id_hex,
+            commit_id_hex: value.commit_id_hex,
+            target_epoch: value.target_epoch,
+            leaf_index: value.leaf_index,
+            is_own_device: value.is_own_device,
+            released_at: value.released_at,
+            available_until: value.available_until,
+            observed_at: value.observed_at,
+        }
+    }
+}
+
 /// Canonical create result carrying the exact durable chat-list projection.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct CreatedGroupFfi {
@@ -863,6 +909,8 @@ pub struct AppGroupRecordFfi {
     pub disband_request: Option<DisbandRequestFfi>,
     /// Hide the composer permanently for this group id when terminal.
     pub disbanded: bool,
+    /// Hide the composer permanently when this group has been upgraded via ReInit.
+    pub reinitialized: bool,
     pub welcomer_account_id_hex: Option<String>,
     pub via_welcome_message_id_hex: Option<String>,
 }
@@ -909,6 +957,7 @@ impl From<AppGroupRecord> for AppGroupRecordFfi {
             disbanding: value.disbanding,
             disband_request: value.disband_request.map(Into::into),
             disbanded: value.disbanded,
+            reinitialized: value.reinitialized,
             welcomer_account_id_hex: value.welcomer_account_id_hex,
             via_welcome_message_id_hex: value.via_welcome_message_id_hex,
         }
@@ -1427,6 +1476,7 @@ pub(crate) fn group_management_state_ffi(
             GroupLifecycleStateFfi::Recovering => AppGroupLifecycleState::Recovering,
             GroupLifecycleStateFfi::Unrecoverable => AppGroupLifecycleState::Unrecoverable,
             GroupLifecycleStateFfi::Disbanded => AppGroupLifecycleState::Disbanded,
+            GroupLifecycleStateFfi::Reinitialized => AppGroupLifecycleState::Reinitialized,
         },
         unrecoverable: details.group.unrecoverable || details.mls_state.unrecoverable,
         disbanding: details.mls_state.disbanding,
@@ -1495,6 +1545,7 @@ pub enum GroupLifecycleStateFfi {
     Recovering,
     Unrecoverable,
     Disbanded,
+    Reinitialized,
 }
 
 impl From<AppGroupLifecycleState> for GroupLifecycleStateFfi {
@@ -1506,6 +1557,7 @@ impl From<AppGroupLifecycleState> for GroupLifecycleStateFfi {
             AppGroupLifecycleState::Recovering => Self::Recovering,
             AppGroupLifecycleState::Unrecoverable => Self::Unrecoverable,
             AppGroupLifecycleState::Disbanded => Self::Disbanded,
+            AppGroupLifecycleState::Reinitialized => Self::Reinitialized,
         }
     }
 }
@@ -1796,6 +1848,10 @@ mod group_state_tests {
             (
                 AppGroupLifecycleState::Disbanded,
                 GroupLifecycleStateFfi::Disbanded,
+            ),
+            (
+                AppGroupLifecycleState::Reinitialized,
+                GroupLifecycleStateFfi::Reinitialized,
             ),
         ] {
             assert_eq!(GroupLifecycleStateFfi::from(native), expected);

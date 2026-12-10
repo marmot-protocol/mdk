@@ -42,6 +42,7 @@ fn failure(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
     TransportEndpointFailure {
         pre_send: false,
         size_class: None,
+        required_pow_difficulty: None,
         endpoint: endpoint.clone(),
         reason: "rejected".to_owned(),
         kind: Default::default(),

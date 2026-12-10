@@ -35,6 +35,9 @@ use cgka_traits::message::{
     MessageRecord, MessageState, StoredMessagePayload, UnsealedWelcomeOrigin, WelcomeExpiry,
 };
 use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeBlobState, PendingRatchetTreeRef, RatchetTreeCustodyPolicy,
+};
 use cgka_traits::storage::{
     LeaveRequest, OpenMlsContentFilter, RosterTagKey, StorageError, StorageProvider,
 };
@@ -54,6 +57,13 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tls_codec::Serialize as _;
 use web_time::Instant;
+
+/// Unsealed owed Welcome paired with any unreleased external ratchet-tree
+/// reference attached when its Commit was staged.
+pub type UnsealedOwedWelcome = (
+    cgka_traits::engine::OutboundWelcome,
+    Option<PendingRatchetTreeRef>,
+);
 
 /// Default ciphersuite. MLS-1.0 mandatory-to-implement; TLS-ish naming.
 pub const DEFAULT_CIPHERSUITE: Ciphersuite =
@@ -76,12 +86,16 @@ impl StoredWelcomeBatch {
         group: &GroupId,
         payload: Option<&StoredMessagePayload>,
     ) -> MessageState {
-        let Some(StoredMessagePayload::OutboundWelcome {
-            origin_commit_id: Some(origin),
-            ..
-        }) = payload
-        else {
-            return MessageState::Processed;
+        let origin = match payload {
+            Some(StoredMessagePayload::OutboundWelcome {
+                origin_commit_id: Some(origin),
+                ..
+            })
+            | Some(StoredMessagePayload::UnsealedWelcome {
+                origin: UnsealedWelcomeOrigin::ConfirmedCommit(origin),
+                ..
+            }) => origin,
+            _ => return MessageState::Processed,
         };
         welcome_origin_state_from_record(group, self.origins.get(origin))
     }
@@ -208,9 +222,13 @@ pub enum WelcomeWithdrawal {
     AlreadyWithdrawn,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SendAcceptance {
     Prepare,
+    PrepareWithoutQueueingAtState {
+        expected_epoch: u64,
+        expected_confirmation_tag: openmls::messages::ConfirmationTag,
+    },
     QueueAppMessage,
 }
 
@@ -486,6 +504,8 @@ pub struct Engine<S: StorageProvider> {
     /// convergence passes. A mismatch on hydration forces deadline rebasing
     /// from the required millisecond wall clock.
     pub(crate) convergence_clock_instance_id: u64,
+    pub(crate) welcome_author_block_checker:
+        Option<Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>>,
 
     /// Diagnostic post-settle reorg telemetry. Recorded at the convergence
     /// apply site and exposed via [`Engine::engine_metrics`]. Never an input to
@@ -602,6 +622,20 @@ pub struct Engine<S: StorageProvider> {
     /// production contract.
     pub(crate) foreground_deferred_peel_budget_ms: u64,
     pub(crate) foreground_deferred_peel_rows: usize,
+    /// In-memory O(1) index of stored `PendingWelcome` ids that carry
+    /// `reinit_deferred: Some(...)`, avoiding a `list_welcomes()` table scan on
+    /// every ingested message's dedup check.
+    pub(crate) deferred_reinit_welcome_ids: HashSet<MessageId>,
+    /// Predecessor/candidate group ids that currently hold live un-erased `ReInit`
+    /// guard state (`Group::reinitialized` with `!resumption_psk_erased` or
+    /// `GroupMaintenanceState::reinit_candidates`). `None` before hydration in
+    /// raw unit-test fixtures; `Some(set)` after `hydrate_stable_groups_from_storage`.
+    pub(crate) reinit_guard_groups: Option<HashSet<GroupId>>,
+    /// Group ids settled into `Reinitialized`, avoiding a full `Group` JSON read
+    /// on every ingest/send check. `None` before hydration in raw unit-test
+    /// fixtures; `Some(set)` after `hydrate_stable_groups_from_storage`.
+    pub(crate) reinitialized_group_ids: Option<HashSet<GroupId>>,
+    pub(crate) ratchet_tree_custody_policy: RatchetTreeCustodyPolicy,
 }
 
 // ── Builder ─────────────────────────────────────────────────────────────────
@@ -612,6 +646,9 @@ pub struct EngineBuilder<S: StorageProvider> {
     identity_bytes: Option<Vec<u8>>,
     account_identity_proof_signer:
         Option<Arc<dyn crate::account_identity_proof::AccountIdentityProofSigner>>,
+    account_identity_proof_v3_signer:
+        Option<Arc<dyn crate::account_identity_proof::AccountIdentityProofV3Signer>>,
+    account_identity_proof_v3_only: bool,
     registry: FeatureRegistry,
     supported_app_components: AppComponentSet,
     new_protocol_profile: ProtocolProfile,
@@ -632,6 +669,7 @@ pub struct EngineBuilder<S: StorageProvider> {
     #[cfg(feature = "test-policy-overrides")]
     deferred_peel_limits_override: Option<(usize, usize, usize)>,
     recorder: Option<Box<dyn ForensicRecorder>>,
+    welcome_author_block_checker: Option<Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>>,
 }
 
 impl<S: StorageProvider> EngineBuilder<S> {
@@ -640,6 +678,8 @@ impl<S: StorageProvider> EngineBuilder<S> {
             storage,
             identity_bytes: None,
             account_identity_proof_signer: None,
+            account_identity_proof_v3_signer: None,
+            account_identity_proof_v3_only: false,
             registry: FeatureRegistry::new(),
             supported_app_components: AppComponentSet::new(default_group_components()),
             new_protocol_profile: ProtocolProfile::Current,
@@ -660,6 +700,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             #[cfg(feature = "test-policy-overrides")]
             deferred_peel_limits_override: None,
             recorder: None,
+            welcome_author_block_checker: None,
         }
     }
 
@@ -673,6 +714,32 @@ impl<S: StorageProvider> EngineBuilder<S> {
         signer: Arc<dyn crate::account_identity_proof::AccountIdentityProofSigner>,
     ) -> Self {
         self.account_identity_proof_signer = Some(signer);
+        self
+    }
+
+    /// Supply a hybrid `0x8011` (`account-identity-proof-v3`) signer for this
+    /// engine's KeyPackages and leaves.
+    pub fn account_identity_proof_v3_signer(
+        mut self,
+        signer: Arc<dyn crate::account_identity_proof::AccountIdentityProofV3Signer>,
+    ) -> Self {
+        self.account_identity_proof_v3_signer = Some(signer);
+        self
+    }
+
+    /// Emit `{0x8011}`-only KeyPackages and leaves without minting `0x8009` proofs.
+    /// Requires [`Self::account_identity_proof_v3_signer`] and `ProtocolProfile::Current`.
+    ///
+    /// Cutover note: enabling this removes `0x8009` from the engine's supported
+    /// capabilities (`self_supported_capabilities`), so Welcomes for groups that
+    /// require `0x8009` (even when addressed to an older dual-proof KeyPackage
+    /// minted before restarting in V3-only mode) are rejected with
+    /// `EngineError::MissingRequiredCapabilities`, and inline Welcome
+    /// deliveries mark their wrapper message ID seen. Hosts expecting Welcomes
+    /// into `{0x8009}` groups must remain in dual mode until V2 KeyPackages are
+    /// retired and replaced.
+    pub fn account_identity_proof_v3_only(mut self) -> Self {
+        self.account_identity_proof_v3_only = true;
         self
     }
 
@@ -829,7 +896,15 @@ impl<S: StorageProvider> EngineBuilder<S> {
         self
     }
 
-    pub fn build(self) -> Result<Engine<S>, EngineError> {
+    pub fn welcome_author_block_checker(
+        mut self,
+        checker: Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>,
+    ) -> Self {
+        self.welcome_author_block_checker = Some(checker);
+        self
+    }
+
+    pub fn build(mut self) -> Result<Engine<S>, EngineError> {
         if self.new_protocol_profile == ProtocolProfile::Legacy
             && !self.allow_legacy_compatibility_profile
         {
@@ -870,6 +945,22 @@ impl<S: StorageProvider> EngineBuilder<S> {
                 "max_past_epochs must equal the pinned v1 app-message window".into(),
             ));
         }
+        if self.account_identity_proof_v3_only {
+            if self.account_identity_proof_v3_signer.is_none() {
+                return Err(EngineError::Other(
+                    "account_identity_proof_v3_only requires account_identity_proof_v3_signer"
+                        .into(),
+                ));
+            }
+            if self.new_protocol_profile != ProtocolProfile::Current {
+                return Err(EngineError::Other(
+                    "account_identity_proof_v3_only requires ProtocolProfile::Current".into(),
+                ));
+            }
+            self.supported_app_components
+                .ids
+                .remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        }
         crate::app_components::validate_supported_app_components(&self.supported_app_components)?;
         let identity_bytes = self
             .identity_bytes
@@ -877,9 +968,14 @@ impl<S: StorageProvider> EngineBuilder<S> {
         let peeler = self
             .peeler
             .ok_or_else(|| EngineError::Other("TransportPeeler is required".into()))?;
-        let proof_signer = self.account_identity_proof_signer.ok_or_else(|| {
-            EngineError::Other("account identity proof signer is required".into())
-        })?;
+        let proof_signer = if self.account_identity_proof_v3_only {
+            None
+        } else {
+            Some(self.account_identity_proof_signer.ok_or_else(|| {
+                EngineError::Other("account identity proof signer is required".into())
+            })?)
+        };
+        let v3_signer = self.account_identity_proof_v3_signer;
         // Before anything reads a group's stored state: a group whose rewind
         // was interrupted holds a retained anchor's state until its guard
         // snapshot is restored (mdk#3272). Restoring here, where every engine
@@ -895,7 +991,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             .copied()
             .filter(|suite| *suite != self.ciphersuite)
             .collect();
-        let identity = Identity::load_or_generate_for_ciphersuites(
+        let identity = Identity::load_or_generate_for_ciphersuites_with_v3(
             self.ciphersuite,
             &extra_ciphersuites,
             identity_bytes,
@@ -903,7 +999,8 @@ impl<S: StorageProvider> EngineBuilder<S> {
             &crypto,
             self.new_protocol_profile,
             self.wall_clock.now(),
-            proof_signer.as_ref(),
+            proof_signer.as_deref(),
+            v3_signer.as_deref(),
         )
         .map_err(EngineError::Other)?;
 
@@ -953,6 +1050,10 @@ impl<S: StorageProvider> EngineBuilder<S> {
             crate::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_GROUP,
             crate::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_ACCOUNT,
         );
+
+        // Populated during `hydrate_stable_groups_from_storage` to keep open-time
+        // builder construction free of extra `list_welcomes()` scans.
+        let deferred_reinit_welcome_ids = HashSet::new();
 
         let convergence_clock_instance_id = self.entropy.next_u64();
         Ok(Engine {
@@ -1007,6 +1108,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             conformance_replay_probe_count: 0,
             convergence_clock: self.convergence_clock,
             convergence_clock_instance_id,
+            welcome_author_block_checker: self.welcome_author_block_checker,
             engine_metrics: crate::engine_metrics::EngineMetrics::default(),
             recorder: Arc::from(self.recorder.unwrap_or_else(|| Box::new(NoopRecorder))),
             audit_operation_counter: 0,
@@ -1032,6 +1134,10 @@ impl<S: StorageProvider> EngineBuilder<S> {
             foreground_deferred_peel_budget_ms:
                 crate::message_processor::FOREGROUND_DEFERRED_PEEL_BUDGET_MS,
             foreground_deferred_peel_rows: crate::message_processor::MAX_FOREGROUND_DEFERRED_ROWS,
+            deferred_reinit_welcome_ids,
+            reinit_guard_groups: None,
+            reinitialized_group_ids: None,
+            ratchet_tree_custody_policy: RatchetTreeCustodyPolicy::default(),
         })
     }
 }
@@ -1059,6 +1165,62 @@ fn validate_configured_ciphersuite_with_crypto(
             got: u16::from(suite),
             required: u16::from(DEFAULT_CIPHERSUITE),
         })
+    }
+}
+
+/// Preference rank for creator ciphersuite selection
+/// (`foundation/key-packages.md#selection-and-lifecycle` step 3).
+///
+/// Higher ranks are preferred when every invited logical device and own-account
+/// linked sibling advertises support for them.
+pub fn ciphersuite_preference_rank(suite: Ciphersuite) -> u8 {
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    match suite {
+        Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87 => 3,
+        Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65 => 2,
+        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44 => 1,
+        _ => 0,
+    }
+    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
+    {
+        let _ = suite;
+        0
+    }
+}
+
+/// Deduplicate and order `supported` ciphersuites from highest to lowest creator preference.
+pub fn preferred_ciphersuites(supported: &[Ciphersuite]) -> Vec<Ciphersuite> {
+    let mut ordered = Vec::with_capacity(supported.len());
+    for &suite in supported {
+        if !ordered.contains(&suite) {
+            ordered.push(suite);
+        }
+    }
+    ordered.sort_by_key(|suite| {
+        std::cmp::Reverse((ciphersuite_preference_rank(*suite), u16::from(*suite)))
+    });
+    ordered
+}
+
+/// Filter `supported` ciphersuite IDs to valid configured suites for this build and order from
+/// highest to lowest creator preference, falling back to `[DEFAULT_CIPHERSUITE]` when empty.
+pub fn preferred_ciphersuite_ids(supported: &[u16]) -> Vec<u16> {
+    let crypto = new_crypto();
+    let suites: Vec<Ciphersuite> = supported
+        .iter()
+        .filter_map(|&id| {
+            Ciphersuite::try_from(id).ok().filter(|suite| {
+                validate_configured_ciphersuite_with_crypto(&crypto, *suite).is_ok()
+            })
+        })
+        .collect();
+    if suites.is_empty() {
+        vec![u16::from(DEFAULT_CIPHERSUITE)]
+    } else {
+        preferred_ciphersuites(&suites)
+            .into_iter()
+            .map(u16::from)
+            .collect()
     }
 }
 
@@ -1161,6 +1323,81 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self
             .signer_key_pair_for_ciphersuite(ciphersuite)?
             .to_public_vec())
+    }
+
+    /// Activate `marmot.member.account-identity-proof.v3` (`0x8011`) on an existing
+    /// current-profile group once every surviving member leaf carries a valid
+    /// `LeafNode[0x8011]`. When `drop_v2` is `true`, also removes `0x8009` from
+    /// the group's required `app_components` list in the same Commit (or in a
+    /// subsequent Commit once `0x8011` is already required).
+    ///
+    /// Fails closed with [`EngineError::InvalidTransition`] without retaining an
+    /// activation intent or staging an activation commit when the group is not
+    /// `Stable`, has unsettled convergence inputs, or has earlier queued
+    /// outbound work (preflight may still advance due convergence inputs before
+    /// detecting queued work); callers retry once settled. Once settled,
+    /// delegates to `SendIntent::UpdateAppComponents` through
+    /// [`Self::accept_send_with_audit_context`] with non-queueing preparation
+    /// pinned to the `(epoch, confirmation_tag)` read before sending so
+    /// `OwnCommitIntent` baseline conflict detection, metrics, and bounded
+    /// supersession re-issue apply unchanged (`formal/liveness/ConvergenceLifecycle.tla`).
+    pub fn enable_account_identity_proof_v3(
+        &mut self,
+        group_id: &GroupId,
+        drop_v2: bool,
+    ) -> Result<SendResult, EngineError> {
+        self.preflight_settled_outbound_for_activation(group_id)?;
+        let mls_group = self.load_mls_group(group_id)?;
+        let expected_epoch = mls_group.epoch().as_u64();
+        let expected_confirmation_tag = mls_group.confirmation_tag().clone();
+        if crate::account_identity_proof::protocol_profile_of_group(&mls_group)?
+            != ProtocolProfile::Current
+        {
+            return Err(EngineError::Other(
+                "0x8011 activation requires a current-profile group".into(),
+            ));
+        }
+        crate::app_components::require_admin(&mls_group, group_id, self.identity.self_id())?;
+        let blockers = crate::app_components::app_component_support_blockers(
+            &mls_group,
+            cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        )?;
+        if !blockers.is_empty() {
+            return Err(EngineError::Other(format!(
+                "cannot enable 0x8011 while {} member leaf(s) lack valid LeafNode[0x8011] proofs",
+                blockers.len()
+            )));
+        }
+        let mut required = crate::app_components::required_app_components_of_group(&mls_group)?;
+        let changed_v3 = required
+            .ids
+            .insert(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        let changed_v2 = drop_v2
+            && required
+                .ids
+                .remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        if !changed_v3 && !changed_v2 {
+            return Err(EngineError::Other(
+                "group already enforces the requested account identity proof requirements".into(),
+            ));
+        }
+        let update = cgka_traits::app_components::AppComponentData {
+            component_id: cgka_traits::app_components::APP_COMPONENTS_COMPONENT_ID,
+            data: cgka_traits::app_components::encode_components_list(&required.ids),
+        };
+        drop(mls_group);
+        self.accept_send_with_audit_context(
+            SendIntent::UpdateAppComponents {
+                group_id: group_id.clone(),
+                updates: vec![update],
+            },
+            None,
+            SendAcceptance::PrepareWithoutQueueingAtState {
+                expected_epoch,
+                expected_confirmation_tag,
+            },
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+        )
     }
 
     pub(crate) fn is_ciphersuite_supported(&self, ciphersuite: Ciphersuite) -> bool {
@@ -1289,14 +1526,16 @@ impl<S: StorageProvider> Engine<S> {
             clippy::disallowed_methods,
             reason = "the oracle reads the stored state it checks"
         )]
-        match self.storage.get_group(group_id) {
-            Ok(_) => {}
+        let group_record = match self.storage.get_group(group_id) {
+            Ok(group) => group,
             Err(cgka_traits::storage::StorageError::NotFound) => {
                 return Ok(roster.map(|_| "a group with no record holds a committed roster".into()));
             }
             Err(error) => return Err(error.into()),
-        }
+        };
         let expected = if let Some(tombstone) = self.storage.disband_tombstone(group_id)? {
+            cgka_traits::storage::CommittedMembers::of_members(&tombstone.former_members)
+        } else if let Some(tombstone) = group_record.reinitialized.as_ref() {
             cgka_traits::storage::CommittedMembers::of_members(&tombstone.former_members)
         } else {
             let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -1312,16 +1551,30 @@ impl<S: StorageProvider> Engine<S> {
             match crate::group_lifecycle::committed_membership(&mls_group) {
                 Some(expected) => expected,
                 None => {
-                    // Disbanded, not settled: the roster is the members the
-                    // disband ended, which its candidates for this epoch hold.
-                    // Rival disbands of one epoch each count as evidence.
+                    // Disbanded or Reinitialized, not settled yet: the roster
+                    // is the members ended/captured by the terminal candidate
+                    // at this epoch.
+                    let candidate_epoch = EpochId(mls_group.epoch().as_u64());
                     let mut evidence = crate::disband::unsettled_disband_evidence(
                         self.storage.as_ref(),
                         group_id,
-                        EpochId(mls_group.epoch().as_u64()),
+                        candidate_epoch,
                     )?;
+                    if let Some(maintenance) = self.storage.maintenance_storage()
+                        && let Some(state) = maintenance.group_maintenance(group_id)?
+                    {
+                        for candidate in state.reinit_candidates {
+                            if candidate.source_epoch.0.saturating_add(1) == candidate_epoch.0 {
+                                evidence.push(cgka_traits::storage::CommittedMembers::of_members(
+                                    &candidate.former_members,
+                                ));
+                            }
+                        }
+                    }
                     if evidence.is_empty() {
-                        return Ok(Some("a Disbanded group holds no disband evidence".into()));
+                        return Ok(Some(
+                            "an inactive terminal group holds no disband or reinit evidence".into(),
+                        ));
                     }
                     let held = roster.as_ref().map(|roster| &roster.members);
                     let index = evidence
@@ -1458,7 +1711,9 @@ impl<S: StorageProvider> Engine<S> {
             (
                 StoredMessagePayload::UnsealedWelcome {
                     welcome,
-                    origin: UnsealedWelcomeOrigin::StagedCommit(commit),
+                    origin:
+                        UnsealedWelcomeOrigin::StagedCommit(commit)
+                        | UnsealedWelcomeOrigin::ConfirmedCommit(commit),
                     ..
                 },
                 Some(message),
@@ -1556,6 +1811,36 @@ impl<S: StorageProvider> Engine<S> {
         sealed: &[SealedWelcome],
         fanout: Option<&OutboundFanout>,
     ) -> Result<(), EngineError> {
+        self.bind_sealed_ratchet_tree_welcomes(sealed, &[], fanout)
+    }
+
+    /// Read persisted opaque PoW re-wrap material for a retained outbound
+    /// Welcome `id`, if stored.
+    pub fn outbound_welcome_rewrap_material(
+        &self,
+        id: &MessageId,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let record = match self.storage.get_message(id) {
+            Ok(record) => record,
+            Err(StorageError::NotFound) => return Ok(None),
+            Err(error) => return Err(EngineError::Storage(error)),
+        };
+        let payload = StoredMessagePayload::decode(&record.payload)
+            .map_err(|e| EngineError::Backend(format!("stored payload decode: {e}")))?;
+        Ok(payload.welcome_rewrap_material().map(<[u8]>::to_vec))
+    }
+
+    /// Replace unsealed Welcome rows with their sealed messages, writing
+    /// `fanout` and transitioning any external ratchet-tree custody records to
+    /// `Released` / `Active` (`available_until` set at release time, `R8`) in
+    /// the same transaction so the final deadline-bearing wrapper and custody
+    /// deadline are durable before the first Welcome publish attempt.
+    pub fn bind_sealed_ratchet_tree_welcomes(
+        &mut self,
+        sealed: &[SealedWelcome],
+        releases: &[([u8; 32], u64, u64)],
+        fanout: Option<&OutboundFanout>,
+    ) -> Result<(), EngineError> {
         let mut transport_ids = HashSet::with_capacity(sealed.len());
         if !sealed
             .iter()
@@ -1581,12 +1866,17 @@ impl<S: StorageProvider> Engine<S> {
                     key_package_ref,
                     deliver_until,
                     key_package_event_id,
+                    ratchet_tree_pending,
                     ..
                 } = payload
                 else {
                     return Err(EngineError::InvalidWelcome);
                 };
-                if origin == UnsealedWelcomeOrigin::Founding && record.state != MessageState::Sent {
+                if matches!(
+                    origin,
+                    UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_)
+                ) && record.state != MessageState::Sent
+                {
                     return Err(EngineError::InvalidWelcome);
                 }
                 if !matches!(
@@ -1595,6 +1885,16 @@ impl<S: StorageProvider> Engine<S> {
                 ) {
                     return Err(EngineError::Backend(
                         "sealed Welcome does not match its recipient".into(),
+                    ));
+                }
+                let ratchet_tree_blob_sha256 = ratchet_tree_pending
+                    .as_ref()
+                    .map(|pending| pending.blob_sha256);
+                if let Some(blob_sha256) = ratchet_tree_blob_sha256
+                    && !releases.iter().any(|(sha, _, _)| *sha == blob_sha256)
+                {
+                    return Err(EngineError::Backend(
+                        "external ratchet_tree Welcome cannot bind without its blob release".into(),
                     ));
                 }
                 let message = entry.message.clone();
@@ -1607,6 +1907,19 @@ impl<S: StorageProvider> Engine<S> {
                             deliver_until,
                         )
                         .with_key_package_event_id(key_package_event_id)
+                        .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256)
+                        .with_rewrap_material(entry.rewrap_material.clone())
+                    }
+                    UnsealedWelcomeOrigin::ConfirmedCommit(commit_id) => {
+                        StoredMessagePayload::outbound_welcome(
+                            message,
+                            Some(commit_id.clone()),
+                            key_package_ref,
+                            deliver_until,
+                        )
+                        .with_key_package_event_id(key_package_event_id)
+                        .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256)
+                        .with_rewrap_material(entry.rewrap_material.clone())
                     }
                     UnsealedWelcomeOrigin::Founding => StoredMessagePayload::outbound_welcome(
                         message,
@@ -1614,7 +1927,9 @@ impl<S: StorageProvider> Engine<S> {
                         key_package_ref,
                         deliver_until,
                     )
-                    .with_key_package_event_id(key_package_event_id),
+                    .with_key_package_event_id(key_package_event_id)
+                    .with_ratchet_tree_blob_sha256(ratchet_tree_blob_sha256)
+                    .with_rewrap_material(entry.rewrap_material.clone()),
                     UnsealedWelcomeOrigin::LegacyCreate => {
                         StoredMessagePayload::raw_transport(message)
                     }
@@ -1632,6 +1947,9 @@ impl<S: StorageProvider> Engine<S> {
                 storage.delete_message(&entry.local_id)?;
                 bound.push((record, origin));
             }
+            for &(ref blob_sha256, released_at, available_until) in releases {
+                storage.release_ratchet_tree_blob(blob_sha256, released_at, available_until)?;
+            }
             if let Some(fanout) = fanout {
                 storage.put_outbound_fanout(fanout)?;
             }
@@ -1643,9 +1961,9 @@ impl<S: StorageProvider> Engine<S> {
             self.sent_message_ids.insert(entry.message.id.clone());
             let reason = match origin {
                 UnsealedWelcomeOrigin::Founding => "founding_welcome_persisted",
-                UnsealedWelcomeOrigin::StagedCommit(_) | UnsealedWelcomeOrigin::LegacyCreate => {
-                    "persist"
-                }
+                UnsealedWelcomeOrigin::ConfirmedCommit(_)
+                | UnsealedWelcomeOrigin::StagedCommit(_)
+                | UnsealedWelcomeOrigin::LegacyCreate => "persist",
             };
             self.audit_group(
                 &record.group_id,
@@ -1774,6 +2092,9 @@ impl<S: StorageProvider> Engine<S> {
             }
             Some(crate::epoch_manager::PendingKind::Disband) => {
                 Ok(cgka_traits::FanoutPendingKind::Disband)
+            }
+            Some(crate::epoch_manager::PendingKind::ReInit) => {
+                Ok(cgka_traits::FanoutPendingKind::ReInit)
             }
             None => Err(EngineError::UnknownPending),
         }
@@ -2269,7 +2590,12 @@ impl<S: StorageProvider> Engine<S> {
         intent: SendIntent,
         context: Option<AuditEventContext>,
     ) -> Result<SendResult, EngineError> {
-        self.accept_send_with_audit_context(intent, context, SendAcceptance::Prepare)
+        self.accept_send_with_audit_context(
+            intent,
+            context,
+            SendAcceptance::Prepare,
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+        )
     }
 
     /// Send a group change the host asked for (mdk#2332). It is sent as
@@ -2282,8 +2608,28 @@ impl<S: StorageProvider> Engine<S> {
         intent: SendIntent,
         context: Option<AuditEventContext>,
     ) -> Result<SendResult, EngineError> {
+        self.send_host_change_with_ratchet_tree_mode_and_audit_context(
+            intent,
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+            context,
+        )
+    }
+
+    /// Variant of [`Self::send_host_change_with_audit_context`] choosing
+    /// inline vs external Blossom ratchet-tree delivery (`R5`/`R7`).
+    pub fn send_host_change_with_ratchet_tree_mode_and_audit_context(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+        context: Option<AuditEventContext>,
+    ) -> Result<SendResult, EngineError> {
         let intent_kind = crate::audit_helpers::send_intent_kind_str(&intent);
-        let result = self.send_with_audit_context(intent, context)?;
+        let result = self.accept_send_with_audit_context(
+            intent,
+            context,
+            SendAcceptance::Prepare,
+            ratchet_tree_mode,
+        )?;
         if let SendResult::GroupEvolution { pending, .. } = &result
             && let Some(group_id) = self.epoch_manager.group_for_pending(*pending)
         {
@@ -2318,6 +2664,7 @@ impl<S: StorageProvider> Engine<S> {
             },
             context,
             SendAcceptance::QueueAppMessage,
+            cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
         )
     }
 
@@ -2326,6 +2673,7 @@ impl<S: StorageProvider> Engine<S> {
         intent: SendIntent,
         context: Option<AuditEventContext>,
         acceptance: SendAcceptance,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
     ) -> Result<SendResult, EngineError> {
         // Extracting the validated inner id decodes the application payload.
         // Keep that forensic-only work off the ordinary no-recorder path.
@@ -2350,7 +2698,22 @@ impl<S: StorageProvider> Engine<S> {
         let result = {
             let mut engine = OperationAuditScope::enter(self, context.clone());
             match acceptance {
-                SendAcceptance::Prepare => engine.do_send(intent),
+                SendAcceptance::Prepare => engine.do_send_with_ratchet_tree_mode_and_queue_policy(
+                    intent,
+                    ratchet_tree_mode,
+                    crate::message_processor::SendQueuePolicy::AllowQueueing,
+                ),
+                SendAcceptance::PrepareWithoutQueueingAtState {
+                    expected_epoch,
+                    expected_confirmation_tag,
+                } => engine.do_send_with_ratchet_tree_mode_and_queue_policy(
+                    intent,
+                    ratchet_tree_mode,
+                    crate::message_processor::SendQueuePolicy::RejectIfUnsettledOrStateChanged {
+                        expected_epoch,
+                        expected_confirmation_tag,
+                    },
+                ),
                 SendAcceptance::QueueAppMessage => {
                     let SendIntent::AppMessage {
                         group_id,
@@ -2459,13 +2822,67 @@ impl<S: StorageProvider> Engine<S> {
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
+        self.create_group_with_optional_group_id_and_siblings_and_audit_context(
+            req,
+            optional_app_components,
+            siblings,
+            None,
+            welcome_check,
+            context,
+        )
+    }
+
+    /// Variant of [`Self::create_group_with_siblings_and_audit_context`] allowing a
+    /// pre-allocated `chosen_group_id` so durable pre-commit state can bind the
+    /// exact group id before canonical creation commits.
+    pub fn create_group_with_optional_group_id_and_siblings_and_audit_context(
+        &mut self,
+        req: CreateGroupRequest,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen_group_id: Option<GroupId>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        context: Option<AuditEventContext>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
         let ciphersuite = self.ciphersuite;
+        self.create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
+            req,
+            ciphersuite,
+            optional_app_components,
+            siblings,
+            chosen_group_id,
+            welcome_check,
+            context,
+        )
+    }
+
+    /// Variant of [`Self::create_group_with_optional_group_id_and_siblings_and_audit_context`]
+    /// creating the founding group under an explicit supported `ciphersuite`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "parallel explicit-ciphersuite founding group creation API matching the primary sibling variant"
+    )]
+    pub fn create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
+        &mut self,
+        req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        chosen_group_id: Option<GroupId>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        context: Option<AuditEventContext>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        let chosen = chosen_group_id.map(|group_id| crate::group_lifecycle::ChosenGroup {
+            group_id,
+            roster_update: None,
+            welcome_deliver_until: None,
+        });
         self.create_group_audited(
             req,
             ciphersuite,
             optional_app_components,
             siblings,
-            None,
+            chosen,
             welcome_check,
             context,
         )
@@ -2516,7 +2933,7 @@ impl<S: StorageProvider> Engine<S> {
         let chosen = crate::group_lifecycle::ChosenGroup {
             group_id,
             roster_update,
-            welcome_deliver_until,
+            welcome_deliver_until: Some(welcome_deliver_until),
         };
         self.create_group_audited(
             req,
@@ -2607,6 +3024,69 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
+    /// Current Blossom custody policy for outbound external ratchet-tree blobs.
+    pub fn ratchet_tree_custody_policy(&self) -> RatchetTreeCustodyPolicy {
+        self.ratchet_tree_custody_policy
+    }
+
+    /// Override the Blossom custody policy (used deterministically in tests for
+    /// short deadlines and repair check cadences).
+    pub fn set_ratchet_tree_custody_policy(&mut self, policy: RatchetTreeCustodyPolicy) {
+        self.ratchet_tree_custody_policy = policy;
+    }
+
+    /// Audited wrapper around Phase 2 external-reference founding create
+    /// (`prepare_founding_create_reference` -> upload Blossom blob ->
+    /// `commit_prepared_founding_create`).
+    pub fn commit_prepared_founding_create(
+        &mut self,
+        prepared: crate::group_lifecycle::PreparedFoundingCreate<S>,
+        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
+        context: Option<AuditEventContext>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        let operation_id = self.next_audit_operation_id();
+        let mut context = context.unwrap_or_default();
+        context.operation_id = Some(operation_id);
+        context.engine = Some(self.audit_engine_context_snapshot());
+        let mut engine = OperationAuditScope::enter(self, context.clone());
+        let result = engine.do_commit_prepared_founding_create(prepared, welcome_check);
+        match &result {
+            Ok((group_id, send_result)) => {
+                let mut outcome_context = context.clone();
+                outcome_context.group = engine.audit_group_context_snapshot(group_id);
+                engine.audit_group_with_context(
+                    group_id,
+                    outcome_context.clone(),
+                    crate::audit_helpers::create_group_outcome_event(send_result),
+                );
+                for (msg_id, expectation) in
+                    engine.recipient_expectation_records(group_id, send_result)
+                {
+                    engine.audit_group_with_context(
+                        group_id,
+                        outcome_context.clone(),
+                        AuditEventKind::RecipientExpectation {
+                            msg_id,
+                            expectation,
+                        },
+                    );
+                }
+                engine.audit_group_context(group_id, "create_group");
+            }
+            Err(err) => {
+                engine.audit_with_context(
+                    None,
+                    Some(context),
+                    AuditEventKind::CreateGroupError {
+                        error_kind: crate::audit_helpers::engine_error_kind(err).to_string(),
+                        detail: crate::audit_helpers::engine_error_detail(err),
+                    },
+                );
+            }
+        }
+        drop(engine);
+        result
+    }
     /// Compute per-message recipient expectations for a completed send/create,
     /// derived from authenticated membership: the main message (commit, app
     /// message, or proposal) targets all OTHER current group members, each
@@ -2797,10 +3277,13 @@ impl<S: StorageProvider> Engine<S> {
             .list_disband_tombstones()?
             .into_iter()
             .collect();
+        let now_secs = self.wall_clock.now().0;
         let mut stored_group_ids = HashSet::with_capacity(records.len());
         let mut seeded_group_epochs: HashMap<GroupId, EpochId> = HashMap::new();
+        let mut reinit_guards: HashSet<GroupId> = HashSet::new();
+        let mut reinitialized_groups: HashSet<GroupId> = HashSet::new();
         for record in records {
-            let group = match record {
+            let mut group = match record {
                 Ok(group) => group,
                 Err(group_id) => {
                     stored_group_ids.insert(group_id.clone());
@@ -2815,6 +3298,62 @@ impl<S: StorageProvider> Engine<S> {
                     continue;
                 }
             };
+            if group.disbanded.is_none()
+                && !tombstones.contains_key(&group.id)
+                && let Some(reinit_tombstone) = group.reinitialized.clone()
+            {
+                stored_group_ids.insert(group.id.clone());
+                if !reinit_tombstone.resumption_psk_erased
+                    && now_secs >= reinit_tombstone.abandonment_deadline
+                {
+                    let mut erased_group = group.clone();
+                    if let Some(tomb) = erased_group.reinitialized.as_mut() {
+                        tomb.openmls_reinit_info = None;
+                        tomb.resumption_psk_erased = true;
+                        tomb.staged_creator_offers = None;
+                    }
+                    let erase_res =
+                        self.storage
+                            .with_transaction(|storage| -> Result<(), EngineError> {
+                                storage.put_group_keeping_roster(&erased_group)?;
+                                crate::reinit::delete_local_reinit_offers_for_group(
+                                    storage,
+                                    &erased_group.id,
+                                )?;
+                                Ok(())
+                            });
+                    if erase_res.is_ok() {
+                        group = erased_group;
+                    } else {
+                        tracing::debug!(
+                            target: "cgka_engine::hydrate",
+                            method = "hydrate_stable_groups_from_storage",
+                            error_kind = "sweep_expired_reinit_predecessors_failed",
+                            "open-time ReInit abandonment sweep failed cleanly; retained for retry"
+                        );
+                    }
+                }
+                let guard_erased = group
+                    .reinitialized
+                    .as_ref()
+                    .is_none_or(|t| t.resumption_psk_erased);
+                if !guard_erased {
+                    reinit_guards.insert(group.id.clone());
+                }
+                if let Err(reason) = self.backfill_committed_roster(
+                    &group.id,
+                    &cgka_traits::storage::CommittedMembers::of_members(
+                        &reinit_tombstone.former_members,
+                    ),
+                ) {
+                    self.quarantine_stored_group_on_hydrate(&group.id, reason);
+                    continue;
+                }
+                let reinit_gid = group.id.clone();
+                self.restore_reinit_tombstone(group)?;
+                reinitialized_groups.insert(reinit_gid);
+                continue;
+            }
             stored_group_ids.insert(group.id.clone());
             if self.epoch_manager.state(&group.id).is_some()
                 || self.quarantined_groups.contains_key(&group.id)
@@ -2951,6 +3490,47 @@ impl<S: StorageProvider> Engine<S> {
                 self.restore_disband_tombstone(group_id, tombstone)?;
             }
         }
+        for edge in self.storage.list_group_reinit_lineage()? {
+            if self
+                .quarantined_groups
+                .contains_key(&edge.predecessor_group_id)
+                || self.epoch_manager.is_disbanded(&edge.predecessor_group_id)
+            {
+                continue;
+            }
+            reinitialized_groups.insert(edge.predecessor_group_id.clone());
+            if !stored_group_ids.contains(&edge.predecessor_group_id)
+                && self
+                    .epoch_manager
+                    .state(&edge.predecessor_group_id)
+                    .is_none()
+            {
+                self.epoch_manager
+                    .restore_reinitialized(edge.predecessor_group_id, edge.old_group_epoch)?;
+            }
+        }
+        if let Some(maintenance) = self.storage.maintenance_storage() {
+            let stored_ids: Vec<GroupId> = stored_group_ids.iter().cloned().collect();
+            for gid in maintenance.list_reinit_guard_group_ids(&stored_ids)? {
+                if stored_group_ids.contains(&gid) {
+                    reinit_guards.insert(gid);
+                }
+            }
+        }
+        self.deferred_reinit_welcome_ids = self
+            .storage
+            .list_welcomes()?
+            .into_iter()
+            .filter(|w| w.reinit_deferred.is_some())
+            .map(|w| w.message_id)
+            .collect();
+        self.reinit_guard_groups = Some(reinit_guards);
+        self.reinitialized_group_ids = Some(reinitialized_groups);
+
+        crate::ratchet_tree_custody::condemn_orphan_founding_blobs(
+            self.storage.as_ref(),
+            self.wall_clock.now().0,
+        )?;
         let stored_group_count = stored_group_ids.len();
         tracing::debug!(
             target: "cgka_engine::hydrate",
@@ -2975,6 +3555,16 @@ impl<S: StorageProvider> Engine<S> {
             // `ensure_hydrated`; the rest of the account still opens.
             let _ = self.ensure_hydrated(&group_id);
         }
+        if !self.deferred_reinit_welcome_ids.is_empty()
+            && self.reevaluate_pending_reinit_welcomes().is_err()
+        {
+            tracing::debug!(
+                target: "cgka_engine::hydrate",
+                method = "hydrate_all_stored_groups",
+                error_kind = "reevaluate_pending_reinit_welcomes_failed",
+                "eager open deferred ReInit Welcome retry failed cleanly; retained for retry"
+            );
+        }
         Ok(())
     }
 
@@ -2994,6 +3584,31 @@ impl<S: StorageProvider> Engine<S> {
     /// Quarantined groups are also omitted: they use the separate recovery
     /// surface and must not be projected as healthy.
     pub fn live_group_ids(&self) -> Result<Vec<GroupId>, EngineError> {
+        let records = self.non_quarantined_group_records()?;
+        Ok(records
+            .into_iter()
+            .filter(|group| {
+                !group.removed
+                    && self.epoch_manager.state(&group.id).is_some_and(|state| {
+                        !matches!(
+                            state,
+                            cgka_traits::engine_state::EpochState::Disbanded(_)
+                                | cgka_traits::engine_state::EpochState::Reinitialized(_)
+                        )
+                    })
+            })
+            .map(|group| group.id)
+            .collect())
+    }
+
+    pub(crate) fn non_quarantined_group_records(&self) -> Result<Vec<Group>, EngineError> {
+        self.non_quarantined_group_records_in(&self.storage)
+    }
+
+    pub(crate) fn non_quarantined_group_records_in(
+        &self,
+        storage: &S,
+    ) -> Result<Vec<Group>, EngineError> {
         // One listing, not `list_groups` plus a per-group record read: the
         // backend answers id order and terminal marker in a single query. Raw,
         // because the filter below drops quarantined groups itself.
@@ -3001,17 +3616,10 @@ impl<S: StorageProvider> Engine<S> {
             clippy::disallowed_methods,
             reason = "one raw listing; the filter below drops quarantined groups itself"
         )]
-        let records = self.storage.list_group_records()?;
+        let records = storage.list_group_records()?;
         Ok(records
             .into_iter()
-            .filter(|group| {
-                !group.removed
-                    && self.quarantined_reason(&group.id).is_none()
-                    && self.epoch_manager.state(&group.id).is_some_and(|state| {
-                        !matches!(state, cgka_traits::engine_state::EpochState::Disbanded(_))
-                    })
-            })
-            .map(|group| group.id)
+            .filter(|group| self.quarantined_reason(&group.id).is_none())
             .collect())
     }
 
@@ -3108,6 +3716,40 @@ impl<S: StorageProvider> Engine<S> {
                 method = "restore_disband_tombstone",
                 error_kind = "mark_disband_tombstone_announced_failed",
                 "terminal guard replayed but not marked announced; the next open replays it again"
+            );
+        }
+        Ok(())
+    }
+
+    fn restore_reinit_tombstone(&mut self, mut group: Group) -> Result<(), EngineError> {
+        let Some(tomb) = group.reinitialized.as_mut() else {
+            return Ok(());
+        };
+        self.epoch_manager
+            .restore_reinitialized(group.id.clone(), tomb.old_group_epoch)?;
+        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+            reinitialized.insert(group.id.clone());
+        }
+        if tomb.announced {
+            return Ok(());
+        }
+        self.events_buf.push_back(GroupEvent::GroupStateChanged {
+            group_id: group.id.clone(),
+            epoch: tomb.old_group_epoch,
+            actor: Some(tomb.primary_creator.clone()),
+            change: GroupStateChange::GroupReinitialized {
+                new_group_id: tomb.new_group_id.clone(),
+                new_ciphersuite: tomb.new_ciphersuite,
+            },
+            origin_commit_id: tomb.origin_commit_id.clone(),
+        });
+        tomb.announced = true;
+        if self.storage.put_group_keeping_roster(&group).is_err() {
+            tracing::debug!(
+                target: "cgka_engine::hydrate",
+                method = "restore_reinit_tombstone",
+                error_kind = "mark_reinit_tombstone_announced_failed",
+                "terminal reinit guard replayed but not marked announced; the next open replays it again"
             );
         }
         Ok(())
@@ -3212,6 +3854,22 @@ impl<S: StorageProvider> Engine<S> {
             )?;
             self.restore_disband_tombstone(group_id.clone(), tombstone)
                 .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+            return Ok(epoch);
+        }
+        if let Some(reinit_tombstone) = group.reinitialized.as_ref() {
+            let epoch = reinit_tombstone.old_group_epoch;
+            let keep_guard = !reinit_tombstone.resumption_psk_erased;
+            self.backfill_committed_roster(
+                group_id,
+                &cgka_traits::storage::CommittedMembers::of_members(
+                    &reinit_tombstone.former_members,
+                ),
+            )?;
+            self.restore_reinit_tombstone(group)
+                .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+            if keep_guard && let Some(guards) = self.reinit_guard_groups.as_mut() {
+                guards.insert(group_id.clone());
+            }
             return Ok(epoch);
         }
 
@@ -3561,6 +4219,8 @@ impl<S: StorageProvider> Engine<S> {
                         source_epoch,
                         None,
                         MessageState::Failed,
+                        self.wall_clock.now(),
+                        self.ratchet_tree_custody_policy.retention_secs,
                     )?;
                     let tx_provider = crate::provider::EngineOpenMlsProvider::<S>::new(
                         &self.crypto,
@@ -3704,6 +4364,7 @@ impl<S: StorageProvider> Engine<S> {
                 cgka_traits::FanoutPendingKind::Disband => {
                     crate::epoch_manager::PendingKind::Disband
                 }
+                cgka_traits::FanoutPendingKind::ReInit => crate::epoch_manager::PendingKind::ReInit,
             };
             self.epoch_manager
                 .restore_pending(
@@ -3782,6 +4443,11 @@ impl<S: StorageProvider> Engine<S> {
             && self
                 .disband_request_pending(group_id)
                 .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+        let has_pending_reinit = !group.is_terminal()
+            && !group.unrecoverable
+            && self
+                .reinitializing_in_progress(group_id)
+                .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
         // A leave request may owe a step-down or SelfRemove that nothing else
         // records; the scheduler reads `leave_redrive_owed` to decide.
         let has_leave_request = self.leave_requests.contains_key(group_id);
@@ -3791,6 +4457,7 @@ impl<S: StorageProvider> Engine<S> {
             || has_deferred_peels
             || restored_self_remove_work
             || has_pending_disband
+            || has_pending_reinit
             || has_leave_request
         {
             self.schedule_pending_convergence_group(group_id);
@@ -4444,6 +5111,9 @@ impl<S: StorageProvider> Engine<S> {
         reason: GroupHydrationQuarantineReason,
     ) {
         self.invalidate_deferred_peel_candidate_cache(group_id);
+        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+            reinitialized.remove(group_id);
+        }
         let reason_tag = hydration_quarantine_reason_tag(reason);
         let group_digest = hydration_quarantine_group_digest(group_id);
         tracing::warn!(
@@ -4638,6 +5308,17 @@ impl<S: StorageProvider> Engine<S> {
         // after a panic unwound past the call that would have (mdk#3272).
         self.quarantine_failed_rewinds();
         if !self.unhydrated_groups.contains(group_id) {
+            if !self.deferred_reinit_welcome_ids.is_empty()
+                && self.has_reinit_tombstone(group_id).unwrap_or(false)
+                && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
+            {
+                tracing::debug!(
+                    target: "cgka_engine::hydrate",
+                    method = "ensure_hydrated",
+                    error_kind = "reevaluate_deferred_reinit_welcomes_failed",
+                    "reinitialized predecessor deferred ReInit Welcome retry failed cleanly; retained for retry"
+                );
+            }
             return Ok(());
         }
         self.unhydrated_groups.remove(group_id);
@@ -4650,6 +5331,16 @@ impl<S: StorageProvider> Engine<S> {
         match self.hydrate_one_stored_group(group_id) {
             Ok(_epoch) => {
                 self.route_backfill_pending.remove(group_id);
+                if !self.deferred_reinit_welcome_ids.is_empty()
+                    && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
+                {
+                    tracing::debug!(
+                        target: "cgka_engine::hydrate",
+                        method = "ensure_hydrated",
+                        error_kind = "reevaluate_deferred_reinit_welcomes_failed",
+                        "per-group deferred ReInit Welcome retry failed cleanly; retained for retry"
+                    );
+                }
                 Ok(())
             }
             Err(reason) => {
@@ -4677,6 +5368,11 @@ impl<S: StorageProvider> Engine<S> {
                 .cloned(),
         );
         ids
+    }
+
+    /// Whether any durable deferred `ReInit` Welcome awaits re-evaluation.
+    pub fn has_pending_deferred_reinit_welcomes(&self) -> bool {
+        !self.deferred_reinit_welcome_ids.is_empty()
     }
 
     /// Re-attempt hydration of a single quarantined group.
@@ -4754,6 +5450,16 @@ impl<S: StorageProvider> Engine<S> {
                 // group so the application's convergence drain replays them
                 // now that the group is live again.
                 self.schedule_pending_convergence_group(group_id);
+                if !self.deferred_reinit_welcome_ids.is_empty()
+                    && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
+                {
+                    tracing::debug!(
+                        target: "cgka_engine::hydrate",
+                        method = "retry_hydrate_quarantined_group",
+                        error_kind = "reevaluate_deferred_reinit_welcomes_failed",
+                        "per-group deferred ReInit Welcome retry failed cleanly; retained for retry"
+                    );
+                }
                 Ok(true)
             }
             Err(reason) => {
@@ -5051,12 +5757,29 @@ impl<S: StorageProvider> Engine<S> {
             .filter(|(_, mapped)| *mapped == group_id)
             .map(|(route, _)| route.clone())
             .collect::<HashSet<_>>();
-        let changed = self
+        // Raise `reset_at` to at least the newest retained `0x8014` wrap key
+        // timestamp so every existing wrap key is invalidated for the forgotten
+        // group. A subsequent fresh KP clamps its wrap key to `cutoff + 1`, so
+        // rapid back-to-back forgets can advance `reset_at` up to 1s ahead of
+        // wall time (rejecting same-second legacy Welcomes for that group).
+        let max_existing_wrap = self
             .storage
-            .forget_group_local(group_id, self.wall_clock.now())?;
+            .list_welcome_wrap_keys()?
+            .into_iter()
+            .map(|k| k.created_at.0)
+            .max()
+            .unwrap_or(0);
+        let reset_at = cgka_traits::Timestamp(self.wall_clock.now().0.max(max_existing_wrap));
+        let changed = self.storage.forget_group_local(group_id, reset_at)?;
         self.epoch_manager.forget_group(group_id);
         self.unhydrated_groups.remove(group_id);
         self.quarantined_groups.remove(group_id);
+        if let Some(guards) = self.reinit_guard_groups.as_mut() {
+            guards.remove(group_id);
+        }
+        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+            reinitialized.remove(group_id);
+        }
         self.rewinds.forget(group_id);
         // Recompute the account byte budget lazily from the remaining durable rows.
         self.deferred_peel_account = Default::default();
@@ -5123,6 +5846,11 @@ impl<S: StorageProvider> Engine<S> {
                 group_id: group, ..
             } => group != group_id,
         });
+        // SQLite already dropped this group's ReInit offers inside the forget
+        // transaction; this sweep covers other providers. It runs after the
+        // in-memory cleanup so a failing scan cannot leave runtime state for
+        // a group whose rows are gone.
+        crate::reinit::delete_local_reinit_offers_for_group(self.storage.as_ref(), group_id)?;
         Ok(changed)
     }
 
@@ -5132,7 +5860,11 @@ impl<S: StorageProvider> Engine<S> {
     /// without reaching into OpenMLS internals.
     pub fn group_record(&self, group_id: &GroupId) -> Result<Group, EngineError> {
         self.ensure_group_live(group_id)?;
-        self.live_group_record(group_id)
+        let mut group = self.live_group_record(group_id)?;
+        if let Some(tomb) = group.reinitialized.take() {
+            group.reinitialized = Some(tomb.without_secrets());
+        }
+        Ok(group)
     }
 
     /// The undecryptable transport objects this device retained for a group
@@ -5385,35 +6117,62 @@ impl<S: StorageProvider> Engine<S> {
     pub fn unsealed_owed_welcomes(
         &self,
     ) -> Result<(Vec<cgka_traits::engine::OutboundWelcome>, bool), EngineError> {
+        let (welcomes, unread) = self.unsealed_owed_welcomes_with_refs()?;
+        Ok((welcomes.into_iter().map(|(w, _)| w).collect(), unread))
+    }
+
+    /// Every unsealed owed Welcome for `group_id`, paired with its optional
+    /// pending external ratchet-tree reference.
+    pub fn unsealed_owed_welcomes_with_refs_for_group(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<UnsealedOwedWelcome>, EngineError> {
+        self.ensure_group_live(group_id)?;
+        self.unsealed_owed_welcomes_with_refs_for_live_group(group_id)
+    }
+
+    fn unsealed_owed_welcomes_with_refs_for_live_group(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<UnsealedOwedWelcome>, EngineError> {
+        let mut welcomes = Vec::new();
+        self.visit_group_welcome_records(group_id, &[MessageState::Sent], |_, _, payload| {
+            if let StoredMessagePayload::UnsealedWelcome {
+                welcome,
+                origin: UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_),
+                ratchet_tree_pending,
+                ..
+            } = payload
+            {
+                welcomes.push((welcome, ratchet_tree_pending));
+            }
+            Ok(())
+        })?;
+        Ok(welcomes)
+    }
+
+    /// Every unsealed owed Welcome across all live groups, paired with its
+    /// optional pending external ratchet-tree reference.
+    pub fn unsealed_owed_welcomes_with_refs(
+        &self,
+    ) -> Result<(Vec<UnsealedOwedWelcome>, bool), EngineError> {
         let mut welcomes = Vec::new();
         let mut unread = false;
         for group_id in self.storage.list_groups()? {
             if self.ensure_group_live(&group_id).is_err() {
                 continue;
             }
-            let read = self.visit_group_welcome_records(
-                &group_id,
-                &[MessageState::Sent],
-                |_, _, payload| {
-                    if let StoredMessagePayload::UnsealedWelcome {
-                        welcome,
-                        origin: UnsealedWelcomeOrigin::Founding,
-                        ..
-                    } = payload
-                    {
-                        welcomes.push(welcome);
-                    }
-                    Ok(())
-                },
-            );
-            if let Err(error) = read {
-                tracing::warn!(
-                    target: "cgka_engine::engine",
-                    method = "unsealed_owed_welcomes",
-                    error_kind = error.privacy_safe_kind(),
-                    "group unsealed Welcome read failed"
-                );
-                unread = true;
+            match self.unsealed_owed_welcomes_with_refs_for_live_group(&group_id) {
+                Ok(group_welcomes) => welcomes.extend(group_welcomes),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "cgka_engine::engine",
+                        method = "unsealed_owed_welcomes",
+                        error_kind = error.privacy_safe_kind(),
+                        "group unsealed Welcome read failed"
+                    );
+                    unread = true;
+                }
             }
         }
         Ok((welcomes, unread))
@@ -5501,11 +6260,13 @@ impl<S: StorageProvider> Engine<S> {
         };
         let payload = StoredMessagePayload::decode(&record.payload).ok();
         let group_live = !live_group_only || self.ensure_group_live(&record.group_id).is_ok();
+        let blob_unavailable = self.ratchet_tree_blob_unavailable(payload.as_ref(), now)?;
         Self::outbound_welcome_status_from_record(
             &record,
             payload.as_ref(),
             now,
             group_live,
+            blob_unavailable,
             || match payload.as_ref() {
                 Some(payload) => self.welcome_origin_state(&record.group_id, payload),
                 None => Ok(MessageState::Processed),
@@ -5513,11 +6274,89 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
+    fn payload_ratchet_tree_blob_sha256(payload: &StoredMessagePayload) -> Option<[u8; 32]> {
+        payload.welcome_ratchet_tree_blob_sha256().or_else(|| {
+            payload
+                .welcome_ratchet_tree_pending()
+                .map(|p| p.blob_sha256)
+        })
+    }
+
+    fn ratchet_tree_blob_unavailable(
+        &self,
+        payload: Option<&StoredMessagePayload>,
+        now: Timestamp,
+    ) -> Result<bool, EngineError> {
+        let Some(sha) = payload.and_then(Self::payload_ratchet_tree_blob_sha256) else {
+            return Ok(false);
+        };
+        let Some(blob) = self.storage.get_outbound_ratchet_tree_blob(&sha)? else {
+            return Ok(true);
+        };
+        Ok(blob.state == OutboundRatchetTreeBlobState::Condemned
+            || blob.available_until.is_some_and(|until| now.0 >= until))
+    }
+
+    fn maybe_condemn_unreferenced_blob_for_welcome_in(
+        storage: &S,
+        group_id: &GroupId,
+        blob_sha256: [u8; 32],
+        withdrawn: bool,
+        now: u64,
+    ) -> Result<(), EngineError> {
+        let Some(blob) = storage.get_outbound_ratchet_tree_blob(&blob_sha256)? else {
+            return Ok(());
+        };
+        if blob.state == OutboundRatchetTreeBlobState::Condemned {
+            return Ok(());
+        }
+        if !withdrawn && blob.state == OutboundRatchetTreeBlobState::Released {
+            return Ok(());
+        }
+        for record in storage.list_messages_in_states(
+            group_id,
+            &[MessageState::Sent, MessageState::Processed],
+            EpochId(0),
+        )? {
+            let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+                continue;
+            };
+            if Self::payload_ratchet_tree_blob_sha256(&payload) == Some(blob_sha256) {
+                return Ok(());
+            }
+            match &payload {
+                StoredMessagePayload::OutboundSiblingWelcome { welcome, .. } => {
+                    if crate::private_key_packages::SiblingWelcome::decode(welcome)
+                        .ok()
+                        .and_then(|sw| sw.ratchet_tree)
+                        .is_some_and(|r| r.blob_sha256 == blob_sha256)
+                    {
+                        return Ok(());
+                    }
+                }
+                StoredMessagePayload::StagedSiblingWelcome {
+                    origin_commit_id, ..
+                } if blob.origin_commit_id.as_ref() == Some(origin_commit_id) => {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let reason = if withdrawn {
+            "welcome_withdrawn"
+        } else {
+            "welcome_failed_unreleased"
+        };
+        storage.condemn_ratchet_tree_blob(&blob_sha256, reason, true, now)?;
+        Ok(())
+    }
+
     fn outbound_welcome_status_from_record(
         record: &MessageRecord,
         payload: Option<&StoredMessagePayload>,
         now: Timestamp,
         group_live: bool,
+        blob_unavailable: bool,
         origin: impl FnOnce() -> Result<MessageState, EngineError>,
     ) -> Result<OutboundWelcomeStatus, EngineError> {
         match record.state {
@@ -5566,8 +6405,9 @@ impl<S: StorageProvider> Engine<S> {
             }
             _ => {}
         }
-        if crate::welcome_deadline::stored_welcome_deliver_until(payload)
-            .is_some_and(|deliver_until| now >= deliver_until)
+        if blob_unavailable
+            || crate::welcome_deadline::stored_welcome_deliver_until(payload)
+                .is_some_and(|deliver_until| now >= deliver_until)
         {
             return Ok(OutboundWelcomeStatus::PastDeadline);
         }
@@ -5577,7 +6417,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(match payload {
             StoredMessagePayload::StagedInviteWelcome { .. }
             | StoredMessagePayload::UnsealedWelcome {
-                origin: UnsealedWelcomeOrigin::Founding,
+                origin: UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_),
                 ..
             } => OutboundWelcomeStatus::Waiting,
             StoredMessagePayload::OutboundWelcome { message, .. }
@@ -5616,11 +6456,13 @@ impl<S: StorageProvider> Engine<S> {
             let deadline = payload
                 .as_ref()
                 .and_then(crate::welcome_deadline::stored_welcome_deliver_until);
+            let blob_unavailable = self.ratchet_tree_blob_unavailable(payload.as_ref(), now)?;
             let status = Self::outbound_welcome_status_from_record(
                 record,
                 payload.as_ref(),
                 now,
                 true,
+                blob_unavailable,
                 || Ok(batch.origin_state(&record.group_id, payload.as_ref())),
             )?;
             outcomes.insert(id.clone(), (status, deadline));
@@ -5678,6 +6520,10 @@ impl<S: StorageProvider> Engine<S> {
                 match payload.as_ref() {
                     Some(StoredMessagePayload::OutboundWelcome {
                         origin_commit_id: Some(id),
+                        ..
+                    })
+                    | Some(StoredMessagePayload::UnsealedWelcome {
+                        origin: UnsealedWelcomeOrigin::ConfirmedCommit(id),
                         ..
                     }) => Some(id.clone()),
                     _ => None,
@@ -5823,7 +6669,32 @@ impl<S: StorageProvider> Engine<S> {
         }
         match record.state {
             MessageState::Sent => {
-                self.update_stored_message_state(id, MessageState::Failed)?;
+                let blob_sha256 = Self::payload_ratchet_tree_blob_sha256(&payload);
+                let now = self.wall_clock.now().0;
+                self.storage
+                    .with_transaction(|storage| -> Result<(), EngineError> {
+                        storage.update_message_state(id, MessageState::Failed)?;
+                        if let Some(sha) = blob_sha256 {
+                            Self::maybe_condemn_unreferenced_blob_for_welcome_in(
+                                storage,
+                                &record.group_id,
+                                sha,
+                                true,
+                                now,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                self.audit_group(
+                    &record.group_id,
+                    crate::audit_helpers::message_state_transition_event(
+                        hex::encode(id.as_slice()),
+                        Some(record.state),
+                        MessageState::Failed,
+                        Some(record.epoch),
+                        "state_update",
+                    ),
+                );
                 Ok(WelcomeWithdrawal::Withdrawn)
             }
             MessageState::Processed => Ok(WelcomeWithdrawal::AlreadyDelivered),
@@ -5878,18 +6749,21 @@ impl<S: StorageProvider> Engine<S> {
                 true
             }
             StoredMessagePayload::UnsealedWelcome {
-                origin: UnsealedWelcomeOrigin::Founding,
+                origin: UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_),
                 ..
             } => false,
             _ => return Ok(None),
         };
+        let past_deadline = self.ratchet_tree_blob_unavailable(Some(&payload), now)?
+            || crate::welcome_deadline::stored_welcome_deliver_until(&payload)
+                .is_some_and(|deliver_until| now >= deliver_until);
         if record.state != MessageState::Sent
             || self.welcome_origin_state(&record.group_id, &payload)? != MessageState::Processed
-            || !crate::welcome_deadline::stored_welcome_deliver_until(&payload)
-                .is_some_and(|deliver_until| now >= deliver_until)
+            || !past_deadline
         {
             return Ok(None);
         }
+        let blob_sha256 = Self::payload_ratchet_tree_blob_sha256(&payload);
         let mark = if sealed {
             WelcomeExpiry::Unrecorded
         } else {
@@ -5900,7 +6774,20 @@ impl<S: StorageProvider> Engine<S> {
             .encode()
             .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
         record.state = MessageState::Failed;
-        self.storage.put_message(&record)?;
+        self.storage
+            .with_transaction(|storage| -> Result<(), EngineError> {
+                storage.put_message(&record)?;
+                if let Some(sha) = blob_sha256 {
+                    Self::maybe_condemn_unreferenced_blob_for_welcome_in(
+                        storage,
+                        &record.group_id,
+                        sha,
+                        false,
+                        now.0,
+                    )?;
+                }
+                Ok(())
+            })?;
         if sealed {
             self.audit_group(
                 &record.group_id,
@@ -6121,12 +7008,16 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         payload: &StoredMessagePayload,
     ) -> Result<MessageState, EngineError> {
-        let StoredMessagePayload::OutboundWelcome {
-            origin_commit_id: Some(origin),
-            ..
-        } = payload
-        else {
-            return Ok(MessageState::Processed);
+        let origin = match payload {
+            StoredMessagePayload::OutboundWelcome {
+                origin_commit_id: Some(origin),
+                ..
+            }
+            | StoredMessagePayload::UnsealedWelcome {
+                origin: UnsealedWelcomeOrigin::ConfirmedCommit(origin),
+                ..
+            } => origin,
+            _ => return Ok(MessageState::Processed),
         };
         match self.storage.get_message(origin) {
             Ok(commit) => Ok(welcome_origin_state_from_record(group_id, Some(&commit))),
@@ -7027,5 +7918,176 @@ mod tests {
         // A subsequent empty drain does not replace or grow the bounded buffer.
         assert!(engine.drain_events().is_empty());
         assert_eq!(engine.events_buf.capacity(), bounded_cap);
+    }
+
+    #[test]
+    fn preferred_ciphersuite_ids_respects_preference_order_and_feature_gate() {
+        let pq_128 = u16::from(Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44);
+        let pq_192 = u16::from(Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65);
+        let pq_256 = u16::from(Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87);
+        let classical = u16::from(DEFAULT_CIPHERSUITE);
+        let unsupported_classical = u16::from(Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256);
+
+        let ordered = preferred_ciphersuite_ids(&[
+            classical,
+            pq_128,
+            unsupported_classical,
+            pq_256,
+            pq_192,
+            pq_128,
+            classical,
+        ]);
+
+        #[cfg(feature = "pq-ciphersuites-experimental")]
+        assert_eq!(ordered, vec![pq_256, pq_192, pq_128, classical]);
+
+        #[cfg(not(feature = "pq-ciphersuites-experimental"))]
+        assert_eq!(ordered, vec![classical]);
+
+        assert_eq!(
+            preferred_ciphersuite_ids(&[unsupported_classical]),
+            vec![classical]
+        );
+    }
+
+    #[test]
+    fn enable_v3_rejects_stale_state_if_group_advances_before_staging() {
+        use crate::{
+            AccountIdentityProofV3Request, AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
+        };
+        use cgka_traits::app_components::{
+            APP_COMPONENTS_COMPONENT_ID, AppComponentData, NOSTR_ROUTING_COMPONENT_ID,
+            NostrRoutingV1, default_group_components, encode_components_list,
+            encode_nostr_routing_v1,
+        };
+        use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult};
+        use cgka_traits::storage::OutboundIntentStorage;
+        use storage_sqlite::SqliteAccountStorage;
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let key = super::test_support::signing_key(b"v3-stale-epoch-guard");
+        let pq = MlDsa44ProofKeyPair::from_seed(*b"v3-stale-epoch-guard-pq-32-bytes");
+        struct TestV3Signer(k256::schnorr::SigningKey, MlDsa44ProofKeyPair);
+        impl AccountIdentityProofV3Signer for TestV3Signer {
+            fn pq_public_key(&self) -> [u8; 1312] {
+                self.1.public_key()
+            }
+
+            fn sign_classical_v3_proof(
+                &self,
+                request: &AccountIdentityProofV3Request,
+            ) -> Result<[u8; 64], String> {
+                use k256::schnorr::signature::hazmat::PrehashSigner;
+                Ok(self
+                    .0
+                    .sign_prehash(&request.proof_event_id()?)
+                    .map_err(|e| e.to_string())?
+                    .to_bytes())
+            }
+
+            fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; 2420], String> {
+                self.1.sign_deterministic(tbs)
+            }
+        }
+        let mut supported = default_group_components();
+        supported.insert(NOSTR_ROUTING_COMPONENT_ID);
+        let mut engine = EngineBuilder::new(storage.clone())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .protocol_profile(ProtocolProfile::Current)
+            .supported_app_components(supported)
+            .account_identity_proof_signer(Arc::new(super::test_support::SeedProofSigner(
+                key.clone(),
+            )))
+            .account_identity_proof_v3_signer(Arc::new(TestV3Signer(key, pq)))
+            .peeler(Box::new(super::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+
+        let (gid, _) = engine
+            .create_group(CreateGroupRequest {
+                name: "Stale Guard".into(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap();
+
+        let (stale_epoch, stale_tag, stale_required) = engine
+            .with_mls_group(&gid, |mls_group| {
+                Ok((
+                    mls_group.epoch().as_u64(),
+                    mls_group.confirmation_tag().clone(),
+                    crate::app_components::required_app_components_of_group(mls_group)?,
+                ))
+            })
+            .unwrap();
+
+        // Advance the group epoch and add NOSTR_ROUTING_COMPONENT_ID to app_components.
+        let mut updated_required = stale_required.clone();
+        updated_required.insert(NOSTR_ROUTING_COMPONENT_ID);
+        let routing = NostrRoutingV1::new([0x33; 32], vec!["wss://relay.example".into()]).unwrap();
+        let SendResult::GroupEvolution { pending, .. } = engine
+            .send(SendIntent::UpdateAppComponents {
+                group_id: gid.clone(),
+                updates: vec![
+                    AppComponentData {
+                        component_id: APP_COMPONENTS_COMPONENT_ID,
+                        data: encode_components_list(&updated_required.ids),
+                    },
+                    AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&routing).unwrap(),
+                    },
+                ],
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution");
+        };
+        engine.confirm_published(pending).unwrap();
+
+        // Attempting non-queueing activation pinned to the pre-advance snapshot must fail
+        // closed without queueing or overwriting NOSTR_ROUTING_COMPONENT_ID.
+        let err = engine
+            .accept_send_with_audit_context(
+                SendIntent::UpdateAppComponents {
+                    group_id: gid.clone(),
+                    updates: vec![AppComponentData {
+                        component_id: APP_COMPONENTS_COMPONENT_ID,
+                        data: encode_components_list(&stale_required.ids),
+                    }],
+                },
+                None,
+                SendAcceptance::PrepareWithoutQueueingAtState {
+                    expected_epoch: stale_epoch,
+                    expected_confirmation_tag: stale_tag,
+                },
+                cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            EngineError::InvalidTransition(cgka_traits::engine_state::InvalidTransition {
+                from: "Unsettled",
+                to: "EnableAccountIdentityProofV3",
+                ..
+            })
+        ));
+        assert!(
+            storage
+                .list_queued_outbound_intents(&gid)
+                .unwrap()
+                .is_empty(),
+            "stale state refusal must not queue an outbound intent"
+        );
+        let current_required = engine
+            .with_mls_group(
+                &gid,
+                crate::app_components::required_app_components_of_group,
+            )
+            .unwrap();
+        assert!(current_required.contains(NOSTR_ROUTING_COMPONENT_ID));
     }
 }

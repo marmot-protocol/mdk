@@ -547,6 +547,10 @@ fn parse_event_line(line: &str) -> serde_json::Result<ParsedEvent> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use std::fs;
     #[cfg(unix)]

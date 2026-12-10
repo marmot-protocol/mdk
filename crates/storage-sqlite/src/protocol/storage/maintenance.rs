@@ -90,6 +90,27 @@ impl MaintenanceStorage for SqliteAccountStorage {
         )
     }
 
+    fn list_reinit_guard_group_ids(&self, _group_ids: &[GroupId]) -> StorageResult<Vec<GroupId>> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT group_id FROM cgka_group_maintenance
+                 WHERE json_valid(CAST(record AS TEXT))
+                   AND (json_type(CAST(record AS TEXT), '$.reinit_request') = 'object'
+                        OR (json_type(CAST(record AS TEXT), '$.reinit_candidates') = 'array'
+                            AND json_array_length(CAST(record AS TEXT), '$.reinit_candidates') > 0))",
+            )
+            .storage()?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .storage()?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(GroupId::new(row.storage()?));
+        }
+        Ok(out)
+    }
+
     fn put_maintenance_obligation(&self, record: &MaintenanceObligation) -> StorageResult<()> {
         write_ordered_record(
             self,
@@ -507,6 +528,8 @@ mod tests {
             next_periodic_rotation_at: None,
             leaf_refresh_due_at: None,
             post_join_history: None,
+            reinit_request: None,
+            reinit_candidates: Vec::new(),
         };
         store.put_group_maintenance(&state).unwrap();
         assert!(!store.post_join_work_owed().unwrap(), "no fetch");
@@ -619,6 +642,8 @@ mod tests {
             next_periodic_rotation_at: None,
             leaf_refresh_due_at: None,
             post_join_history: None,
+            reinit_request: None,
+            reinit_candidates: Vec::new(),
         };
         store.put_group_maintenance(&enrolled(gid(1))).unwrap();
         store.put_group_maintenance(&enrolled(gid(2))).unwrap();
@@ -650,6 +675,8 @@ mod tests {
                     completed_at_ms: 15_000,
                 }),
             }),
+            reinit_request: None,
+            reinit_candidates: Vec::new(),
         };
         store.put_group_maintenance(&state).unwrap();
         let obligation = MaintenanceObligation {
@@ -746,6 +773,7 @@ mod tests {
                     source: TransportSource("nostr".into()),
                     envelope,
                 },
+                pow_message: None,
                 target: publish_target,
                 targets: vec![target(TransportFanoutAttemptState::Unattempted, 0)],
                 required_acks: 1,
@@ -868,5 +896,84 @@ mod tests {
                 if message == "invalid persisted periodic maintenance policy"),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn list_reinit_guard_group_ids_filters_maintenance_rows_and_skips_corrupt_bytes() {
+        use cgka_traits::maintenance::{ReInitCandidate, ReInitRequest};
+        use cgka_traits::types::{EpochId, MemberId};
+        use std::collections::HashSet;
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        for n in 1u8..=4u8 {
+            store.put_group(&sample_group(gid(n), 0, 0)).unwrap();
+        }
+
+        // Row 1: normal maintenance row (no ReInit staging).
+        let base_state = |id: u8| GroupMaintenanceState {
+            group_id: gid(id),
+            enrolled_at: Some(Timestamp(10)),
+            periodic_enrolled: true,
+            last_own_leaf_rotation_at: None,
+            next_periodic_rotation_at: None,
+            leaf_refresh_due_at: None,
+            post_join_history: None,
+            reinit_request: None,
+            reinit_candidates: Vec::new(),
+        };
+        store.put_group_maintenance(&base_state(1)).unwrap();
+
+        // Row 2: active `reinit_request`.
+        let mut req_state = base_state(2);
+        req_state.reinit_request = Some(ReInitRequest {
+            target_ciphersuite: 0x0020,
+            new_group_id: gid(20),
+            primary_creator_signature_key: vec![0xaa; 32],
+            staged_offers: Vec::new(),
+            last_prepared_epoch: Some(EpochId(1)),
+            requested_at_ms: 1000,
+        });
+        store.put_group_maintenance(&req_state).unwrap();
+
+        // Row 3: non-empty `reinit_candidates`.
+        let mut cand_state = base_state(3);
+        cand_state.reinit_candidates.push(ReInitCandidate {
+            group_id: gid(3),
+            source_epoch: EpochId(1),
+            old_ciphersuite: 0x0001,
+            commit_id: mid(30),
+            content_commit_id: mid(31),
+            commit_digest: [0u8; 32],
+            actor: MemberId::new(vec![0xbb; 32]),
+            old_creator_leaf_index: 0,
+            local_was_committer_leaf: false,
+            proposal_tls: Vec::new(),
+            new_group_id: gid(30),
+            new_version: 1,
+            new_ciphersuite: 0x0020,
+            new_extensions_tls: Vec::new(),
+            primary_creator_signature_key: vec![0xcc; 32],
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+        });
+        store.put_group_maintenance(&cand_state).unwrap();
+
+        // Row 4: non-JSON blob bytes in `cgka_group_maintenance` must be skipped safely.
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_group_maintenance (group_id, record) VALUES (?1, ?2)",
+                params![gid(4).as_slice(), b"\xff\x00not-json".as_slice()],
+            )
+            .unwrap();
+
+        let listed: HashSet<GroupId> = store
+            .list_reinit_guard_group_ids(&[gid(1), gid(2), gid(3), gid(4)])
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected: HashSet<GroupId> = [gid(2), gid(3)].into_iter().collect();
+        assert_eq!(listed, expected);
     }
 }

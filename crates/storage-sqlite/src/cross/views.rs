@@ -84,10 +84,13 @@ pub(crate) const BRANCH_REVIVAL_ORIGINS_SQL: &str = "SELECT DISTINCT app_events.
              ORDER BY app_events.origin_commit_id";
 
 /// A conversation's archive and admin state, and whether the engine holds a
-/// pending leave request (`?2`) or a disband tombstone for it.
+/// pending leave request (`?2`), a disband tombstone, or a retired `ReInit`
+/// predecessor marker/lineage edge for it.
 pub(crate) const CONVERSATION_GROUP_STATE_SQL: &str = "SELECT archived, admin_keys_hex,
              (SELECT record FROM cgka_leave_requests WHERE group_id = ?2),
-             EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE group_id = ?2)
+             EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE group_id = ?2),
+             (reinitialized != 0
+              OR EXISTS(SELECT 1 FROM cgka_group_reinit_lineage WHERE predecessor_group_id = ?2))
          FROM account_groups WHERE group_id_hex = ?1";
 
 /// The engine's Nostr routes for a group (`?1`).

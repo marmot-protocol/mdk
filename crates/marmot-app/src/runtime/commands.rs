@@ -28,8 +28,8 @@ use crate::{
     CreatedGroup, GroupInviteDeclineResult, GroupPushDebugInfo, MaintenanceRunSummary,
     MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
     NotificationSettings, PendingWelcomeDelivery, PushPlatform, PushRegistration,
-    PushRegistrationShareOutcome, PushRegistrationSyncResult, RetentionSweepReport,
-    SecureDeleteExpiredResult, SendSummary,
+    PushRegistrationShareOutcome, PushRegistrationSyncResult, PushServerKemConfig,
+    RetentionSweepReport, SecureDeleteExpiredResult, SendSummary,
 };
 use marmot_observability::AppPerformanceOperation;
 
@@ -1532,11 +1532,17 @@ impl AccountManager {
         if !self.signs_on_worker(&account)
             && let Some((account, changed)) = self
                 .write_without_worker(account_ref, move |account| {
-                    use cgka_traits::storage::GroupStorage;
-                    Ok(app.account_storage(&account.label)?.forget_group_local(
-                        &forgotten,
-                        cgka_traits::Timestamp(crate::unix_now_seconds()),
-                    )?)
+                    use cgka_traits::storage::{GroupStorage, KeyPackageBundleStorage};
+                    let storage = app.account_storage(&account.label)?;
+                    let max_existing_wrap = storage
+                        .list_welcome_wrap_keys()?
+                        .into_iter()
+                        .map(|k| k.created_at.0)
+                        .max()
+                        .unwrap_or(0);
+                    let reset_at =
+                        cgka_traits::Timestamp(crate::unix_now_seconds().max(max_existing_wrap));
+                    Ok(storage.forget_group_local(&forgotten, reset_at)?)
                 })
                 .await?
         {
@@ -2742,6 +2748,25 @@ impl AccountManager {
         Ok(outcome)
     }
 
+    pub(crate) async fn set_push_server_kem_public_key(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<PushServerKemConfig, AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::SetPushServerKemPublicKey {
+                server_pubkey_hex: server_pubkey_hex.to_owned(),
+                server_kem_pk: server_kem_pk.to_vec(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
     pub(crate) async fn upsert_push_registration(
         &self,
         account_ref: &str,
@@ -2750,13 +2775,34 @@ impl AccountManager {
         server_pubkey_hex: &str,
         relay_hint: Option<String>,
     ) -> Result<PushRegistrationSyncResult, AppError> {
+        self.upsert_push_registration_v2(
+            account_ref,
+            platform,
+            raw_token,
+            server_pubkey_hex,
+            None,
+            relay_hint,
+        )
+        .await
+    }
+
+    pub(crate) async fn upsert_push_registration_v2(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: Option<&[u8]>,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistrationSyncResult, AppError> {
         let command = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         command
-            .send(AccountWorkerCommand::UpsertPushRegistration {
+            .send(AccountWorkerCommand::UpsertPushRegistrationV2 {
                 platform,
                 raw_token: Zeroizing::new(raw_token.to_owned()),
                 server_pubkey_hex: server_pubkey_hex.to_owned(),
+                server_kem_pk: server_kem_pk.map(<[u8]>::to_vec),
                 relay_hint,
                 respond,
             })
@@ -3128,6 +3174,19 @@ impl AccountManager {
         account_worker_response(response).await
     }
 
+    pub(crate) async fn next_retention_sweep_due(
+        &self,
+        account_ref: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
+        command
+            .send(AccountWorkerCommand::NextRetentionSweepDue { now_ms, respond })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
     pub async fn retry_group_convergence(
         &self,
         account_ref: &str,
@@ -3226,6 +3285,39 @@ impl AccountManager {
         let summary = account_worker_response(response).await?;
         self.schedule_audit_log_tracker_update("redeliver_welcome");
         Ok(summary)
+    }
+
+    pub async fn expired_invitations(
+        &self,
+        account_ref: &str,
+        group_id: Option<&GroupId>,
+    ) -> Result<Vec<crate::AppExpiredInvitation>, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
+        command
+            .send(AccountWorkerCommand::ExpiredInvitations {
+                group_id: group_id.cloned(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
+    pub async fn dismiss_expired_invitation(
+        &self,
+        account_ref: &str,
+        custody_id: &str,
+    ) -> Result<(), AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::DismissExpiredInvitation {
+                custody_id: custody_id.to_owned(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
     }
 
     pub(crate) async fn device_link(

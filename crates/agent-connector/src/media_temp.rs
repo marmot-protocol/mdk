@@ -147,6 +147,10 @@ async fn secure_media_root(root: &Path) -> Result<(), std::io::Error> {
 /// already exists. `DirBuilder` applies the requested mode at creation time
 /// (subject to umask) so the directory is never observable at a looser mode
 /// in the window before a follow-up `chmod`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "async single-level create; DirBuilderExt::mode creates it 0700"
+)]
 async fn create_dir_atomic_0700(dir: &Path) -> Result<(), std::io::Error> {
     match tokio::fs::DirBuilder::new()
         .mode(MEDIA_TEMP_DIR_MODE)

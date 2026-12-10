@@ -285,6 +285,7 @@ pub fn lower_stack_rows() -> Vec<ErrorKindRow> {
                 kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
                 rejection_category: Some(cgka_traits::TransportEndpointRejectionCategory::TooLarge),
                 size_class: Some(crate::EventSizeClass::Under64Kib),
+                required_pow_difficulty: None,
             }],
         );
         failure.event_size_class = Some(crate::EventSizeClass::Under64Kib);
@@ -351,6 +352,19 @@ pub fn lower_stack_rows() -> Vec<ErrorKindRow> {
             privacy_kind: "no_usable_relay",
             wipe_reason: "relay publish failed",
             read_marker_code: "read_marker_failed:no_usable_relay",
+        },
+    ));
+    rows.push(row(
+        "ratchet tree blob upload failed".into(),
+        AppError::RatchetTreeBlobUploadFailed,
+        HostAnswers {
+            marmotkit: "RatchetTreeBlobUploadFailed",
+            c_status: "RatchetTreeBlobUploadFailed",
+            cli_code: "ratchet_tree_blob_upload_failed",
+            sync_class: SyncErrorClass::Unknown,
+            privacy_kind: "ratchet_tree_blob_upload_failed",
+            wipe_reason: "ratchet tree blob upload failed",
+            read_marker_code: "read_marker_failed:ratchet_tree_blob_upload_failed",
         },
     ));
     rows

@@ -333,22 +333,98 @@ impl AppClient {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Private KeyPackages for a new chat's founding Add (3.5d). The
-    /// old-chat opt-in never excludes a sibling from a newly created chat.
-    /// Missing stock is requested for a later use, never looked up in
-    /// public slots. Reads/admission finish before taking any KeyPackage;
-    /// once taken it is never put back, including after a failed creation.
-    pub(crate) fn founding_sibling_key_packages(
+    /// Creator ciphersuite candidates ordered from highest to lowest preference
+    /// (`foundation/key-packages.md#selection-and-lifecycle` step 3), intersected
+    /// with the suites advertised by every non-excluded linked own-account sibling
+    /// leaf in the trusted device group (`features/device-group.md#creating-a-chat`).
+    pub(super) fn founding_candidate_ciphersuites(&mut self, relays: &[String]) -> Vec<u16> {
+        let preferred =
+            marmot_session::preferred_ciphersuite_ids(&self.runtime.supported_ciphersuite_ids());
+        if preferred.len() <= 1
+            || !self.app.device_groups_enabled()
+            || !cgka_traits::app_components::valid_sibling_welcome_relays(relays)
+            || self.runtime.new_protocol_profile() != cgka_traits::group::ProtocolProfile::Current
+        {
+            return preferred;
+        }
+        let classical_fallback = if preferred.contains(&cgka_traits::DEFAULT_CIPHERSUITE_ID) {
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID]
+        } else {
+            vec![preferred[0]]
+        };
+        if self.sync_device_tag_group().is_err() {
+            return classical_fallback;
+        }
+        let exchange = match self.device_group_exchange() {
+            Ok(Some(exchange)) => exchange,
+            Ok(None) => return preferred,
+            Err(_) => return classical_fallback,
+        };
+        let Ok(now_ms) = super::recovery::wall_now_ms() else {
+            return classical_fallback;
+        };
+        if self.runtime.device_tag_group() != Some(&exchange.group_id)
+            || !exchange.tagged
+            || match self.epoch_gap_holds_group(&exchange.group_id, now_ms) {
+                Ok(held) => held,
+                Err(_) => return classical_fallback,
+            }
+        {
+            return preferred;
+        }
+        let Ok(excluded) = self.excluded_sibling_slots(&exchange) else {
+            return classical_fallback;
+        };
+        let mut allowed = preferred.clone();
+        for slot in exchange.siblings() {
+            let entry = &exchange.roster.devices[&slot];
+            if excluded.contains(&slot)
+                || !matches!(
+                    entry.status,
+                    DeviceStatusV1::Active | DeviceStatusV1::Inactive
+                )
+                || !exchange.link_made(&slot)
+            {
+                continue;
+            }
+            match self.runtime.sibling_leaf_advertised_ciphersuites(
+                &exchange.group_id,
+                &exchange.roster,
+                &slot,
+            ) {
+                Ok(advertised) if !advertised.is_empty() => {
+                    allowed.retain(|suite_id| {
+                        *suite_id == cgka_traits::DEFAULT_CIPHERSUITE_ID
+                            || advertised.contains(suite_id)
+                    });
+                }
+                _ => {
+                    allowed.retain(|suite_id| *suite_id == cgka_traits::DEFAULT_CIPHERSUITE_ID);
+                }
+            }
+        }
+        if allowed.is_empty() {
+            classical_fallback
+        } else {
+            allowed
+        }
+    }
+
+    /// Private KeyPackages for a new chat's founding Add (3.5d) without
+    /// consuming stock yet. Call [`Self::consume_founding_sibling_key_packages`]
+    /// once the founding creation is about to proceed or has committed so an
+    /// aborted pre-commit creation leaves private stock intact (`#3516` PR 5).
+    pub(crate) fn preview_founding_sibling_key_packages(
         &mut self,
         request: &cgka_traits::engine::CreateGroupRequest,
+        selected_ciphersuite: Option<u16>,
         optional_components: &[cgka_traits::app_components::AppComponentData],
         constructable: &cgka_traits::capabilities::GroupCapabilities,
         relays: &[String],
-    ) -> Vec<SiblingKeyPackage> {
-        // Finish optional reads before spending stock. Device-group hydration,
-        // quarantine or stock failures must not prevent an unrelated chat.
-        let selected = match self.select_founding_sibling_key_packages(
+    ) -> Vec<(SiblingKeyPackage, ReceivedPrivateKeyPackage)> {
+        match self.select_founding_sibling_key_packages(
             request,
+            selected_ciphersuite,
             optional_components,
             constructable,
             relays,
@@ -361,9 +437,16 @@ impl AppClient {
                     error_kind = error.privacy_safe_kind(),
                     "new chat omits siblings whose eligibility could not be read"
                 );
-                return Vec::new();
+                Vec::new()
             }
-        };
+        }
+    }
+
+    /// Consume previously selected founding sibling private KeyPackages.
+    pub(crate) fn consume_founding_sibling_key_packages(
+        &mut self,
+        selected: Vec<(SiblingKeyPackage, ReceivedPrivateKeyPackage)>,
+    ) -> Vec<SiblingKeyPackage> {
         let mut taken_siblings = Vec::with_capacity(selected.len());
         for (sibling, candidate) in selected {
             match self.take_private_key_package_exact(&sibling.slot, &candidate) {
@@ -390,6 +473,56 @@ impl AppClient {
         taken_siblings
     }
 
+    /// Atomically claim every previously selected founding sibling private
+    /// KeyPackage before committing an external founding group (`Codex` Round 2 #2).
+    /// Fails closed in a single transaction (without committing the group or
+    /// partially consuming sibling stock) if any stock write fails or a
+    /// selected package is no longer held.
+    pub(crate) fn claim_founding_sibling_key_packages_strict(
+        &mut self,
+        selected: &[(SiblingKeyPackage, ReceivedPrivateKeyPackage)],
+    ) -> Result<(), AppError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_founding_sibling_claim) {
+            return Err(AppError::Storage(cgka_traits::StorageError::Backend(
+                "injected founding sibling stock claim failure".into(),
+            )));
+        }
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let mut mismatch_idx = None;
+        let mut candidates = Vec::with_capacity(selected.len());
+        for (idx, (sibling, candidate)) in selected.iter().enumerate() {
+            if candidate.issuer_slot_hex != hex::encode(sibling.slot) {
+                mismatch_idx = Some(idx);
+                break;
+            }
+            candidates.push(candidate);
+        }
+        let failed_idx = match mismatch_idx {
+            Some(idx) => Some(idx),
+            None => self
+                .app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .take_received_private_key_packages_exact_all(&candidates, unix_now_seconds())?,
+        };
+        if let Some(idx) = failed_idx {
+            let (sibling, candidate) = &selected[idx];
+            let ciphersuite =
+                marmot_session::private_key_package_ciphersuite_id(&candidate.key_package)
+                    .unwrap_or(cgka_traits::DEFAULT_CIPHERSUITE_ID);
+            self.want_founding_private_key_package(&sibling.slot, ciphersuite);
+            return Err(AppError::from(marmot_session::SessionError::from(
+                cgka_traits::EngineError::Backend(
+                    "founding sibling private key package no longer available before commit".into(),
+                ),
+            )));
+        }
+        Ok(())
+    }
+
     fn want_founding_private_key_package(&mut self, slot: &DeviceSlotId, ciphersuite: u16) {
         if let Err(error) = self.want_private_key_packages_for_ciphersuite(slot, ciphersuite, 1) {
             tracing::warn!(
@@ -404,6 +537,7 @@ impl AppClient {
     fn select_founding_sibling_key_packages(
         &mut self,
         request: &cgka_traits::engine::CreateGroupRequest,
+        selected_ciphersuite: Option<u16>,
         optional_components: &[cgka_traits::app_components::AppComponentData],
         constructable: &cgka_traits::capabilities::GroupCapabilities,
         relays: &[String],
@@ -431,10 +565,13 @@ impl AppClient {
             return Ok(Vec::new());
         }
         let excluded = self.excluded_sibling_slots(&exchange)?;
-        let requirements = self
-            .runtime
-            .create_key_package_requirements(request)
-            .map_err(marmot_session::SessionError::from)?;
+        let requirements = match selected_ciphersuite {
+            Some(ciphersuite) => self
+                .runtime
+                .create_key_package_requirements_for_ciphersuite(request, ciphersuite),
+            None => self.runtime.create_key_package_requirements(request),
+        }
+        .map_err(marmot_session::SessionError::from)?;
         let target_ciphersuite = u16::from(requirements.ciphersuite());
         // This is advisory selection only. The engine fixes its requirements
         // before adding these siblings and checks them again. Default
@@ -473,7 +610,7 @@ impl AppClient {
                 let key_package = Self::received_private_key_package(record);
                 // The metadata cache rejects only stable incompatibility.
                 // Lifetime and actual bytes are checked again before claim.
-                if requirements.validate(&key_package).is_err() {
+                if requirements.validate_private_sibling(&key_package).is_err() {
                     continue;
                 }
                 compatible = Some((SiblingKeyPackage { slot, key_package }, record.clone()));

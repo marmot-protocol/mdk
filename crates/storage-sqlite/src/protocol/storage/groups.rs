@@ -90,6 +90,18 @@ impl GroupStorage for SqliteAccountStorage {
             .transpose()
     }
 
+    fn max_group_local_reset_cutoff(&self) -> StorageResult<Option<cgka_traits::Timestamp>> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT MAX(forgotten_at) FROM locally_forgotten_groups",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .storage()?
+            .map(|at| crate::base::codec::i64_to_u64(at).map(cgka_traits::Timestamp))
+            .transpose()
+    }
+
     fn complete_group_local_reset(&self, id: &GroupId) -> StorageResult<()> {
         let conn = self.lock()?;
         crate::cross::groups::clear_media_barrier_on_rejoin(&conn, id)?;
@@ -199,6 +211,26 @@ impl GroupStorage for SqliteAccountStorage {
     fn delete_transport_group_routes_for_group(&self, group_id: &GroupId) -> StorageResult<()> {
         super::transport_routes::delete_for_group(self, group_id)
     }
+
+    fn record_group_reinit_lineage(
+        &self,
+        edge: &cgka_traits::group::GroupReInitLineageEdge,
+    ) -> StorageResult<()> {
+        super::reinit_lineage::record(self, edge)
+    }
+
+    fn reinit_successor(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<cgka_traits::group::GroupReInitLineageEdge>> {
+        super::reinit_lineage::successor(self, group_id)
+    }
+
+    fn list_group_reinit_lineage(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
+        super::reinit_lineage::list(self)
+    }
 }
 
 impl SqliteAccountStorage {
@@ -236,6 +268,7 @@ pub(crate) fn delete_group_tx(tx: &rusqlite::Connection, id: &GroupId) -> Storag
     let mls_group_key = mls_group_key(id)?;
     crate::cross::sibling_welcome_resends::delete_group_resends(tx, id)?;
     crate::cross::routes::delete_group_recovery_state(tx, id.as_slice())?;
+    super::ratchet_tree_custody::condemn_group_blobs_tx(tx, id.as_slice(), "group_wiped", 0)?;
     let deleted = tx
         .execute_cached(
             "DELETE FROM cgka_groups WHERE id = ?1",
@@ -541,6 +574,7 @@ mod tests {
         group.join_epoch = EpochId(2);
         group.local_copy_install_epoch = EpochId(4);
         group.local_copy_welcome_created_at = Some(Timestamp(1_800_000_000));
+        group.local_copy_welcome_created_at_is_lower_bound = true;
         store.put_group(&group).unwrap();
         assert_eq!(store.get_group(&group.id).unwrap(), group);
     }

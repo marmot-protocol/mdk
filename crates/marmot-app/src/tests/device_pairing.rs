@@ -5,6 +5,11 @@
 //! confirmation named, and the commit's Welcome goes out only once the
 //! commit is confirmed.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::canonical_membership::{deliver_new, published_key_package};
 use super::*;
 use crate::client::boxed;
@@ -3818,4 +3823,953 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
         final_snap.prompt_for_slot(&d_primary_hex).unwrap().state,
         DeviceLinkPromptState::Linked
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_config_device_pairing_selects_classical_ciphersuite() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+async fn multi_suite_alice_device(
+    relay: &Arc<ScriptedPushRelayClient>,
+    dir: tempfile::TempDir,
+    alice_id: &str,
+    secret: Option<&str>,
+    supported_ciphersuites: &[u16],
+) -> Device {
+    if let Some(secret) = secret {
+        AccountHome::open(dir.path())
+            .import_account("alice", secret)
+            .unwrap();
+    } else {
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+    }
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites(supported_ciphersuites.iter().copied()),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&app, alice_id, "wss://relay.example");
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
+    boxed(|| client.run_due_maintenance()).await.unwrap();
+    Device {
+        _dir: dir,
+        app,
+        client,
+        cursor: 0,
+    }
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_pairing_founds_pq_device_group_from_start() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone_home = AccountHome::open(phone_dir.path());
+    let alice_id = phone_home.create_account("alice").unwrap().account_id_hex;
+    let secret = phone_home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let phone_app = MarmotApp::with_relay_and_config(
+        phone_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
+    let mut phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
+    boxed(|| phone_client.run_due_maintenance()).await.unwrap();
+    let mut phone = Device {
+        _dir: phone_dir,
+        app: phone_app,
+        client: phone_client,
+        cursor: 0,
+    };
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+
+    let group = link(&relay, &mut phone, &mut laptop, "PQ Laptop").await;
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_new_device_pairing_falls_back_to_classical_when_existing_is_classical_only() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone_home = AccountHome::open(phone_dir.path());
+    let alice_id = phone_home.create_account("alice").unwrap().account_id_hex;
+    let secret = phone_home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let phone_app = MarmotApp::with_relay_and_config(
+        phone_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
+    let mut phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
+    boxed(|| phone_client.run_due_maintenance()).await.unwrap();
+    let mut phone = Device {
+        _dir: phone_dir,
+        app: phone_app,
+        client: phone_client,
+        cursor: 0,
+    };
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+
+    // 1. Laptop starts with PQ 0x0020. Phone rejects CannotLink because phone is [0x0001] only.
+    let started = laptop.op(DeviceLinkOp::Start).await;
+    assert_eq!(
+        started.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+    let refused_snap = phone.step(&relay).await;
+    assert!(
+        refused_snap.prompts.iter().any(|p| matches!(
+            &p.state,
+            DeviceLinkPromptState::CannotLink { missing }
+                if missing.iter().any(|m| m == "mls_ciphersuite:0x0020")
+        )),
+        "phone must surface initial CannotLink for 0x0020"
+    );
+
+    // 2. Laptop receives Cancel(CannotLink), automatically falls back to 0x0001 Request.
+    let fell_back = laptop.step(&relay).await;
+    assert_eq!(
+        fell_back.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+
+    // 3. Phone answers 0x0001 and prunes its stale CannotLink prompt for Laptop.
+    let answered_snap = phone.step(&relay).await;
+    assert!(
+        !answered_snap
+            .prompts
+            .iter()
+            .any(|p| matches!(p.state, DeviceLinkPromptState::CannotLink { .. })),
+        "phone must prune superseded CannotLink prompt once fallback request is answered"
+    );
+    let revealed = laptop.step(&relay).await;
+    let new_code = comparing_code(revealed.new_device.as_ref().unwrap());
+    let prompt_snap = phone.step(&relay).await;
+    let (prompt_id, existing_code) = prompt_code(&prompt_snap, &laptop.slot_hex());
+    assert_eq!(existing_code, new_code);
+
+    let _ = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    let _ = phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("PQ Laptop on 0x0001"),
+        })
+        .await;
+    let _ = laptop.step(&relay).await;
+    let _ = phone.step(&relay).await;
+    join_then_linked(&relay, &mut phone, &mut laptop).await;
+
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_new_device_pairing_falls_back_to_classical_for_existing_classical_device_group() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone_home = AccountHome::open(phone_dir.path());
+    let alice_id = phone_home.create_account("alice").unwrap().account_id_hex;
+    let secret = phone_home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let phone_app = MarmotApp::with_relay_and_config(
+        phone_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
+    let mut phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
+    boxed(|| phone_client.run_due_maintenance()).await.unwrap();
+    let mut phone = Device {
+        _dir: phone_dir,
+        app: phone_app,
+        client: phone_client,
+        cursor: 0,
+    };
+
+    // Tablet is [0x0001]-only, so linking phone + tablet creates an existing 0x0001 device group.
+    let mut tablet = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+    )
+    .await;
+    let existing_group = link(&relay, &mut phone, &mut tablet, "Classical Tablet").await;
+    assert_eq!(
+        phone
+            .client
+            .runtime
+            .group_ciphersuite_id(&existing_group)
+            .unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+
+    // Dual-suite laptop starts pairing; phone supports 0x0020 globally but must reject 0x0020
+    // against its existing 0x0001 device group so laptop falls back and joins `existing_group`.
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    let _ = laptop.op(DeviceLinkOp::Start).await;
+    let refused = phone.step(&relay).await;
+    assert!(refused.prompts.iter().any(|p| matches!(
+        &p.state,
+        DeviceLinkPromptState::CannotLink { missing }
+            if missing.iter().any(|m| m == "mls_ciphersuite:0x0001")
+    )));
+    let fell_back = laptop.step(&relay).await;
+    assert_eq!(
+        fell_back.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+    let answered = phone.step(&relay).await;
+    assert!(
+        !answered
+            .prompts
+            .iter()
+            .any(|p| matches!(p.state, DeviceLinkPromptState::CannotLink { .. }))
+    );
+    let revealed = laptop.step(&relay).await;
+    let new_code = comparing_code(revealed.new_device.as_ref().unwrap());
+    let prompt_snap = phone.step(&relay).await;
+    let (prompt_id, existing_code) = prompt_code(&prompt_snap, &laptop.slot_hex());
+    assert_eq!(existing_code, new_code);
+
+    let _ = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    let _ = phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Dual-suite Laptop"),
+        })
+        .await;
+    let _ = laptop.step(&relay).await;
+    let _ = phone.step(&relay).await;
+    join_then_linked(&relay, &mut phone, &mut laptop).await;
+
+    assert_eq!(
+        laptop.client.trusted_device_group().unwrap(),
+        Some(existing_group.clone())
+    );
+    assert_eq!(
+        laptop
+            .client
+            .runtime
+            .group_ciphersuite_id(&existing_group)
+            .unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_new_device_pairing_joins_existing_pq_device_group() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone_home = AccountHome::open(phone_dir.path());
+    let alice_id = phone_home.create_account("alice").unwrap().account_id_hex;
+    let secret = phone_home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let phone_app = MarmotApp::with_relay_and_config(
+        phone_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
+    let mut phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
+    boxed(|| phone_client.run_due_maintenance()).await.unwrap();
+    let mut phone = Device {
+        _dir: phone_dir,
+        app: phone_app,
+        client: phone_client,
+        cursor: 0,
+    };
+
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    let existing_pq_group = link(&relay, &mut phone, &mut laptop, "PQ Laptop").await;
+    assert_eq!(
+        phone
+            .client
+            .runtime
+            .group_ciphersuite_id(&existing_pq_group)
+            .unwrap(),
+        PQ_SUITE
+    );
+
+    let mut tablet = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    let joined_group = link(&relay, &mut phone, &mut tablet, "PQ Tablet").await;
+    assert_eq!(joined_group, existing_pq_group);
+    assert_eq!(
+        tablet
+            .client
+            .runtime
+            .group_ciphersuite_id(&existing_pq_group)
+            .unwrap(),
+        PQ_SUITE
+    );
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+async fn multi_suite_phone_with_fetcher(
+    relay: &Arc<ScriptedPushRelayClient>,
+) -> (
+    Device,
+    Arc<super::device_group::LimitAndCompletionDirectoryFetcher>,
+    String,
+    String,
+) {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let fetcher =
+        Arc::new(super::device_group::LimitAndCompletionDirectoryFetcher::new(relay.clone()));
+    let mut app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay.clone());
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    super::device_group::remember_test_member_relay_lists(&app, &alice_id, "wss://relay.example");
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
+    boxed(|| client.run_due_maintenance()).await.unwrap();
+    (
+        Device {
+            _dir: dir,
+            app,
+            client,
+            cursor: 0,
+        },
+        fetcher,
+        alice_id,
+        secret,
+    )
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn advance_pq_pairing_to_new_confirm<'a>(
+    relay: &'a ScriptedPushRelayClient,
+    existing: &'a mut Device,
+    new: &'a mut Device,
+    label: &'a str,
+) -> impl Future<Output = String> + 'a {
+    boxed(move || async move {
+        let started = new.op(DeviceLinkOp::Start).await;
+        assert_eq!(
+            started.new_device,
+            Some(NewDeviceLinkState::WaitingForAnswer)
+        );
+        existing.step(relay).await;
+        let revealed = new.step(relay).await;
+        let new_code = comparing_code(revealed.new_device.as_ref().unwrap());
+        let prompt = existing.step(relay).await;
+        let slot_hex = new.slot_hex();
+        let (prompt_id, existing_code) = prompt_code(&prompt, &slot_hex);
+        assert_eq!(existing_code, new_code);
+        assert_eq!(
+            new.op(DeviceLinkOp::ConfirmMatch).await.new_device,
+            Some(NewDeviceLinkState::WaitingForOtherDevice)
+        );
+        let linking = existing
+            .op(DeviceLinkOp::Link {
+                prompt_id,
+                choices: DeviceLinkChoices::new(label),
+            })
+            .await;
+        assert_eq!(
+            linking.prompt_for_slot(&slot_hex).unwrap().state,
+            DeviceLinkPromptState::Linking
+        );
+        let joining = new.step(relay).await;
+        assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+        slot_hex
+    })
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_pairing_resolves_primary_outside_initial_12_event_page() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (mut phone, _fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    super::device_group::remember_test_member_relay_lists(
+        &laptop.app,
+        &alice_id,
+        "wss://relay.example",
+    );
+
+    let d_primary_hex = laptop.slot_hex();
+    let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
+    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+
+    let now = unix_now_seconds();
+    let old_primary_event = {
+        let mut events = relay.published_events.lock().unwrap();
+        let pos = events
+            .iter()
+            .position(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary KeyPackage event");
+        events.remove(pos)
+    };
+    let primary_kp =
+        nostr_directory::key_package_from_record(transport_nostr::DirectoryRelayEventRecord {
+            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            event: old_primary_event,
+        })
+        .unwrap()
+        .key_package;
+    let (_kp, aged_primary_event_id, _ref) =
+        super::device_group::sign_and_publish_key_package_event(
+            &laptop.app,
+            "alice",
+            &relay,
+            primary_kp,
+            d_primary,
+            now - 120,
+        );
+    let aged_primary_event_id_hex = hex::encode(aged_primary_event_id);
+
+    for idx in 0..15u8 {
+        let filler_kp = super::device_group::build_test_key_package(
+            &phone.app,
+            "alice",
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+            now - 60 + u64::from(idx),
+        );
+        let _ = super::device_group::sign_and_publish_key_package_event(
+            &phone.app,
+            "alice",
+            &relay,
+            filler_kp,
+            [0x70 + idx; 32],
+            now - 60 + u64::from(idx),
+        );
+    }
+
+    // Confirm d_primary sits past the top 12 newest publications.
+    let top_12_ids: Vec<String> = {
+        let mut kps: Vec<NostrTransportEvent> = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == alice_id)
+            .cloned()
+            .collect();
+        kps.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        kps.into_iter().take(12).map(|event| event.id).collect()
+    };
+    assert!(
+        !top_12_ids.contains(&aged_primary_event_id_hex),
+        "primary event must lie outside the initial 12-publication page"
+    );
+
+    let group = link(&relay, &mut phone, &mut laptop, "PQ Laptop Outside Page").await;
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    let roster = phone.roster(&group);
+    assert!(roster.devices.contains_key(&d_primary));
+    assert!(!roster.devices.contains_key(&d_s));
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_pairing_retries_incomplete_primary_discovery_on_prompt_and_refuses_completed_missing()
+ {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (mut phone, fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    super::device_group::remember_test_member_relay_lists(
+        &laptop.app,
+        &alice_id,
+        "wss://relay.example",
+    );
+
+    let d_primary_hex = laptop.slot_hex();
+    let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
+    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+    let primary_event_id = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| {
+            event.kind == KIND_MARMOT_KEY_PACKAGE
+                && event.pubkey == alice_id
+                && event.tag_value("d") == Some(d_primary_hex.as_str())
+        })
+        .expect("laptop primary event")
+        .id
+        .clone();
+
+    // 1. Incomplete read with missing primary keeps the prompt in Preparing and sends no Cancel.
+    fetcher.hide_event(&primary_event_id);
+    fetcher.set_force_incomplete(true);
+    let started = laptop.op(DeviceLinkOp::Start).await;
+    assert_eq!(
+        started.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+    let prep = phone.step(&relay).await;
+    assert_eq!(prep.prompts.len(), 1);
+    assert_eq!(prep.prompts[0].state, DeviceLinkPromptState::Preparing);
+    assert_eq!(prep.prompts[0].slot_id_hex, None);
+    assert_eq!(
+        laptop.step(&relay).await.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+
+    // 2. Next completed read reveals the primary and pairing finishes in 0x0020 under d_primary.
+    fetcher.unhide_event(&primary_event_id);
+    fetcher.set_force_incomplete(false);
+    boxed(|| {
+        phone
+            .client
+            .drive_device_pairing_at(crate::unix_now_seconds() + 10)
+    })
+    .await;
+    let revealed = laptop.step(&relay).await;
+    let new_code = comparing_code(revealed.new_device.as_ref().unwrap());
+    let prompt_snap = phone.step(&relay).await;
+    let (prompt_id, existing_code) = prompt_code(&prompt_snap, &d_primary_hex);
+    assert_eq!(existing_code, new_code);
+
+    let _ = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    let _ = phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("PQ Laptop Retried"),
+        })
+        .await;
+    let _ = laptop.step(&relay).await;
+    let _ = phone.step(&relay).await;
+    join_then_linked(&relay, &mut phone, &mut laptop).await;
+
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    let roster = phone.roster(&group);
+    assert!(roster.devices.contains_key(&d_primary));
+    assert!(!roster.devices.contains_key(&d_s));
+
+    // 3. A completed read establishing the primary is missing still refuses immediately.
+    let relay2 = Arc::new(ScriptedPushRelayClient::default());
+    let (mut phone2, _fetcher2, _alice_id2, _secret2) =
+        multi_suite_phone_with_fetcher(&relay2).await;
+    send_pq_pairing_request_and_assert_refusal(
+        &mut phone2,
+        &relay2,
+        0xa4,
+        false,
+        "primary_key_package_slot",
+    )
+    .await;
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_pairing_retries_incomplete_primary_discovery_during_founding_and_expires_at_deadline()
+ {
+    const PQ_SUITE: u16 = 0x0020;
+
+    // A. Incomplete read during founding retries (paced) and succeeds once the primary appears.
+    {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let (mut phone, fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+        let mut laptop = multi_suite_alice_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice_id,
+            Some(&secret),
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        )
+        .await;
+        super::device_group::remember_test_member_relay_lists(
+            &laptop.app,
+            &alice_id,
+            "wss://relay.example",
+        );
+
+        let d_primary_hex =
+            advance_pq_pairing_to_new_confirm(&relay, &mut phone, &mut laptop, "PQ Laptop A").await;
+        let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
+        let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+        let primary_event_id = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary event")
+            .id
+            .clone();
+
+        fetcher.hide_event(&primary_event_id);
+        fetcher.set_force_incomplete(true);
+        boxed(|| deliver_new(&mut phone.client, &relay, &mut phone.cursor)).await;
+        let t0 = unix_now_seconds();
+        boxed(|| phone.client.drive_device_pairing_at(t0)).await;
+
+        let waiting = phone.op(DeviceLinkOp::Read).await;
+        assert_eq!(
+            waiting.prompt_for_slot(&d_primary_hex).unwrap().state,
+            DeviceLinkPromptState::Linking
+        );
+        assert_eq!(phone.client.trusted_device_group().unwrap(), None);
+        assert!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .device_groups()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Before KEY_PACKAGE_RETRY_SECS (5s), retry pacing avoids redundant fetches.
+        let fetches_after_first = fetcher.key_package_fetch_count();
+        boxed(|| phone.client.drive_device_pairing_at(t0 + 2)).await;
+        assert_eq!(fetcher.key_package_fetch_count(), fetches_after_first);
+
+        // Once the primary becomes visible and the retry interval passes, founding completes.
+        fetcher.unhide_event(&primary_event_id);
+        fetcher.set_force_incomplete(false);
+        boxed(|| phone.client.drive_device_pairing_at(t0 + 5)).await;
+        assert!(fetcher.key_package_fetch_count() > fetches_after_first);
+
+        let group = phone
+            .client
+            .trusted_device_group()
+            .unwrap()
+            .expect("PQ device group created on retry");
+        assert_eq!(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+        let roster = phone.roster(&group);
+        assert!(roster.devices.contains_key(&d_primary));
+        assert!(!roster.devices.contains_key(&d_s));
+
+        join_then_linked(&relay, &mut phone, &mut laptop).await;
+        assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+        assert_eq!(
+            laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+    }
+
+    // B. Incomplete founding read that never recovers expires cleanly at the pairing deadline.
+    {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let (mut phone, fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+        let mut laptop = multi_suite_alice_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice_id,
+            Some(&secret),
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        )
+        .await;
+        super::device_group::remember_test_member_relay_lists(
+            &laptop.app,
+            &alice_id,
+            "wss://relay.example",
+        );
+
+        let d_primary_hex =
+            advance_pq_pairing_to_new_confirm(&relay, &mut phone, &mut laptop, "PQ Laptop B").await;
+        let primary_event_id = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary event")
+            .id
+            .clone();
+
+        fetcher.hide_event(&primary_event_id);
+        fetcher.set_force_incomplete(true);
+        boxed(|| deliver_new(&mut phone.client, &relay, &mut phone.cursor)).await;
+        let t0 = unix_now_seconds();
+        boxed(|| phone.client.drive_device_pairing_at(t0)).await;
+        assert_eq!(
+            phone
+                .op(DeviceLinkOp::Read)
+                .await
+                .prompt_for_slot(&d_primary_hex)
+                .unwrap()
+                .state,
+            DeviceLinkPromptState::Linking
+        );
+
+        boxed(|| phone.client.drive_device_pairing_at(t0 + WELCOME_WAIT_SECS)).await;
+        assert_eq!(
+            phone
+                .op(DeviceLinkOp::Read)
+                .await
+                .prompt_for_slot(&d_primary_hex)
+                .unwrap()
+                .state,
+            DeviceLinkPromptState::Ended {
+                reason: DeviceLinkEndReason::LinkFailed,
+            }
+        );
+        assert!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .device_groups()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            laptop.step(&relay).await.new_device,
+            Some(NewDeviceLinkState::Ended {
+                reason: DeviceLinkEndReason::CannotLink,
+            })
+        );
+    }
+
+    // C. Completed founding read establishing the primary is missing refuses immediately.
+    {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let (mut phone, fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+        let mut laptop = multi_suite_alice_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice_id,
+            Some(&secret),
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        )
+        .await;
+        super::device_group::remember_test_member_relay_lists(
+            &laptop.app,
+            &alice_id,
+            "wss://relay.example",
+        );
+
+        let d_primary_hex =
+            advance_pq_pairing_to_new_confirm(&relay, &mut phone, &mut laptop, "PQ Laptop C").await;
+        let primary_event_id = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary event")
+            .id
+            .clone();
+
+        fetcher.hide_event(&primary_event_id);
+        fetcher.set_force_incomplete(false);
+        boxed(|| deliver_new(&mut phone.client, &relay, &mut phone.cursor)).await;
+        let t0 = unix_now_seconds();
+        boxed(|| phone.client.drive_device_pairing_at(t0)).await;
+
+        assert_eq!(
+            phone
+                .op(DeviceLinkOp::Read)
+                .await
+                .prompt_for_slot(&d_primary_hex)
+                .unwrap()
+                .state,
+            DeviceLinkPromptState::Ended {
+                reason: DeviceLinkEndReason::LinkFailed,
+            }
+        );
+        assert!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .device_groups()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            laptop.step(&relay).await.new_device,
+            Some(NewDeviceLinkState::Ended {
+                reason: DeviceLinkEndReason::CannotLink,
+            })
+        );
+    }
 }

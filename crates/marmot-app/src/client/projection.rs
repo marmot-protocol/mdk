@@ -24,6 +24,13 @@ use crate::{
 
 use super::AppClient;
 
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedReInitOrigin {
+    pub(crate) edge: cgka_traits::GroupReInitLineageEdge,
+    pub(crate) welcome_verified: bool,
+    pub(crate) joined_via_welcome: bool,
+}
+
 impl AppClient {
     /// Project a fresh send intent optimistically, before the publish is tried.
     ///
@@ -215,7 +222,8 @@ impl AppClient {
         let terminal = matches!(
             event,
             cgka_traits::engine::GroupEvent::GroupStateChanged {
-                change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+                change: cgka_traits::engine::GroupStateChange::GroupDisbanded
+                    | cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
                 ..
             }
         ) || super::group_is_terminal(&self.runtime, group_id);
@@ -244,7 +252,9 @@ impl AppClient {
         for event in &effects.events {
             let cgka_traits::engine::GroupEvent::GroupStateChanged {
                 group_id,
-                change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+                change:
+                    cgka_traits::engine::GroupStateChange::GroupDisbanded
+                    | cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
                 ..
             } = event
             else {
@@ -304,12 +314,12 @@ impl AppClient {
         let previous = self.state_group_record(group_id);
         let group_metadata = self.runtime.group_record(group_id).ok();
         let projection = self.event_group_projection(group_id, group_metadata.as_ref())?;
-        add_group(
-            &mut self.state,
-            group_id,
-            &projection,
-            GroupConfirmationProjection::Accepted,
-        );
+        let (reinit_predecessor, confirmation) =
+            self.reinit_confirmation_for_added_group(group_id, previous.as_ref())?;
+        add_group(&mut self.state, group_id, &projection, confirmation);
+        if let Some(edge) = reinit_predecessor {
+            self.retire_reinitialized_group_push_and_state(&edge.predecessor_group_id)?;
+        }
         if previous != self.state_group_record(group_id) {
             self.mark_group_projection_dirty(group_id);
         }
@@ -665,6 +675,16 @@ impl AppClient {
     /// Deferred runtime opens call this after their background hydration
     /// pipeline; eager clients call it before returning from open.
     pub(crate) fn reconcile_hydrated_account_state(&mut self) -> Result<(), AppError> {
+        if self.runtime.has_pending_deferred_reinit_welcomes()
+            && self.runtime.reevaluate_pending_reinit_welcomes().is_err()
+        {
+            tracing::debug!(
+                target: "marmot_app::groups",
+                method = "reconcile_hydrated_account_state",
+                error_kind = "reevaluate_pending_reinit_welcomes_failed",
+                "deferred ReInit Welcome retry during account reconciliation failed cleanly; retained for retry"
+            );
+        }
         self.reconcile_device_groups()?;
         self.sync_device_tag_group()?;
         if self.reconcile_live_engine_groups()? {
@@ -699,7 +719,7 @@ impl AppClient {
             let Ok(record) = self.runtime.group_record(&group_id) else {
                 continue;
             };
-            if record.removed && record.disbanded.is_none() {
+            if record.removed && record.disbanded.is_none() && record.reinitialized.is_none() {
                 let event = cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated {
                     group_id,
                     voluntary: false,
@@ -722,6 +742,18 @@ impl AppClient {
                 }
                 self.pending_projection_updates
                     .extend(summary.projection_updates);
+            } else if record.reinitialized.is_some()
+                && self
+                    .state_group_record(&group_id)
+                    .is_some_and(|group| !group.reinitialized)
+                && let Err(error) = self.retire_reinitialized_group_push_and_state(&group_id)
+            {
+                tracing::warn!(
+                    target: "marmot_app::groups",
+                    method = "reconcile_hydrated_account_state",
+                    error_kind = error.privacy_safe_kind(),
+                    "reinitialized group push retirement remained pending",
+                );
             }
         }
         self.reconcile_disband_drafts();
@@ -743,6 +775,265 @@ impl AppClient {
         self.seed_epoch_stall_from_deferred_rows();
         self.backfill_self_membership_once()?;
         self.backfill_direct_conversation_members_once()
+    }
+
+    /// Persist terminal `reinitialized = 1`, purge local push queues/gossip/tokens
+    /// for `group_id`, and mirror `reinitialized = true` into memory without
+    /// publishing a removal rumor on a retired `ReInit` predecessor.
+    pub(crate) fn retire_reinitialized_group_push_and_state(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<(), AppError> {
+        let group_id_hex = hex::encode(group_id.as_slice());
+        self.app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .mark_group_reinitialized_and_retire_push(&group_id_hex)?;
+        self.push_repairs.forget_group(group_id);
+        self.accepted_push_announces.remove(group_id);
+        self.pending_member_add_push_shares.remove(group_id);
+        self.pending_own_add_push_snapshots.remove(group_id);
+        self.pending_push_leaf_reconciliations.remove(group_id);
+        self.pending_push_v2_leaf_reconciliations.remove(group_id);
+        if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex)
+            && !group.reinitialized
+        {
+            group.reinitialized = true;
+            self.mark_group_projection_dirty(group_id);
+        }
+        Ok(())
+    }
+
+    /// Return the cryptographically verified `G_old -> G_new` lineage edge and
+    /// whether this copy's `GroupReInitLineage` proves an authenticated `ReInit`
+    /// or linked-sibling `kind 461` Welcome (as opposed to local Phase-2
+    /// creation or a later ordinary `Delivery` re-invite into Epoch >= 2).
+    pub(crate) fn verified_reinit_origin(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<VerifiedReInitOrigin>, AppError> {
+        if self.is_device_group(group_id)? {
+            return Ok(None);
+        }
+        let Ok(group) = self.runtime.group_record(group_id) else {
+            return Ok(None);
+        };
+        let Some(origin) = group.reinit_origin else {
+            return Ok(None);
+        };
+        let Some(edge) = self.runtime.reinit_successor(&origin.old_group_id)? else {
+            return Ok(None);
+        };
+        if edge.successor_group_id != *group_id
+            || edge.old_group_epoch != origin.old_group_epoch
+            || self.is_device_group(&edge.predecessor_group_id)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(VerifiedReInitOrigin {
+            edge,
+            welcome_verified: origin.reinit_welcome_verified,
+            joined_via_welcome: origin.welcome_digest.is_some(),
+        }))
+    }
+
+    pub(crate) fn reinit_origin_for_event(
+        &self,
+        event: &cgka_traits::engine::GroupEvent,
+    ) -> Result<Option<VerifiedReInitOrigin>, AppError> {
+        match event {
+            cgka_traits::engine::GroupEvent::GroupJoined { group_id, .. }
+            | cgka_traits::engine::GroupEvent::GroupCreated { group_id } => {
+                self.verified_reinit_origin(group_id)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn can_auto_accept_reinit_welcome(
+        &self,
+        group_id: &GroupId,
+        edge: &cgka_traits::GroupReInitLineageEdge,
+        welcome_verified: bool,
+        pre_join_group: Option<&AppGroupRecord>,
+        welcome_id_hex: Option<&str>,
+    ) -> Result<bool, AppError> {
+        if !welcome_verified {
+            return Ok(false);
+        }
+        if self.has_local_group_deletion_frontier(&edge.predecessor_group_id)?
+            || !self.invitation_allows_sibling_add(&edge.predecessor_group_id)?
+        {
+            return Ok(false);
+        }
+        let pred_hex = hex::encode(edge.predecessor_group_id.as_slice());
+        let pred_accepted = if let Some(pred) = self.state.groups.get_hex(&pred_hex) {
+            !pred.pending_confirmation
+        } else {
+            self.app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .account_groups(Some(&pred_hex))?
+                .pop()
+                .is_some_and(|pred| !pred.pending_confirmation)
+        };
+        if !pred_accepted {
+            return Ok(false);
+        }
+        if self.has_local_group_deletion_frontier(group_id)?
+            || !self.invitation_allows_sibling_add(group_id)?
+        {
+            return Ok(false);
+        }
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let stored_succ = if pre_join_group.is_none() {
+            self.app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .account_groups(Some(&group_id_hex))?
+                .pop()
+        } else {
+            None
+        };
+        let prior_state = if let Some(prior) = pre_join_group {
+            Some((
+                prior.self_membership.departed(),
+                prior.pending_confirmation,
+                prior.via_welcome_message_id_hex.as_deref(),
+            ))
+        } else {
+            stored_succ.as_ref().map(|prior| {
+                (
+                    prior.self_membership.departed(),
+                    prior.pending_confirmation,
+                    prior.via_welcome_message_id_hex.as_deref(),
+                )
+            })
+        };
+        if let Some((departed, pending_confirmation, prev_welcome)) = prior_state {
+            if departed {
+                return Ok(false);
+            }
+            if !pending_confirmation {
+                let same_welcome = matches!(
+                    (prev_welcome, welcome_id_hex),
+                    (Some(prev), Some(incoming)) if prev == incoming
+                );
+                if !same_welcome {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn reinit_confirmation_for_added_group(
+        &self,
+        group_id: &GroupId,
+        pre_join_group: Option<&AppGroupRecord>,
+    ) -> Result<
+        (
+            Option<cgka_traits::GroupReInitLineageEdge>,
+            GroupConfirmationProjection,
+        ),
+        AppError,
+    > {
+        let Some(origin) = self.verified_reinit_origin(group_id)? else {
+            return Ok((None, GroupConfirmationProjection::Accepted));
+        };
+        let admission = self
+            .app
+            .account_storage(&self.state.label)?
+            .invitation_admission(group_id)?;
+        let created_locally = admission.as_ref().is_some_and(|adm| adm.created_locally);
+        let via_welcome = admission
+            .and_then(|adm| adm.via_welcome)
+            .map(|id| hex::encode(id.as_slice()));
+        let joined_via_welcome =
+            !created_locally && (via_welcome.is_some() || origin.joined_via_welcome);
+        if !joined_via_welcome {
+            return Ok((Some(origin.edge), GroupConfirmationProjection::Accepted));
+        }
+        if self.can_auto_accept_reinit_welcome(
+            group_id,
+            &origin.edge,
+            origin.welcome_verified,
+            pre_join_group,
+            via_welcome.as_deref(),
+        )? {
+            Ok((
+                Some(origin.edge),
+                match via_welcome {
+                    Some(via_welcome_message_id_hex) => {
+                        GroupConfirmationProjection::ReInitAutoAccepted {
+                            via_welcome_message_id_hex,
+                            welcomer_account_id_hex: None,
+                        }
+                    }
+                    None => GroupConfirmationProjection::Accepted,
+                },
+            ))
+        } else {
+            let pred_to_retire = origin.welcome_verified.then_some(origin.edge);
+            Ok((
+                pred_to_retire,
+                match via_welcome {
+                    Some(via_welcome_message_id_hex) => GroupConfirmationProjection::Welcome {
+                        explicitly_confirmed: false,
+                        via_welcome_message_id_hex,
+                        welcomer_account_id_hex: None,
+                    },
+                    None => GroupConfirmationProjection::PendingWithoutWelcome,
+                },
+            ))
+        }
+    }
+
+    pub(crate) fn apply_reinit_auto_accept_if_eligible(
+        &mut self,
+        event: &cgka_traits::engine::GroupEvent,
+        pre_join_group: Option<&AppGroupRecord>,
+        reinit_origin: Option<&VerifiedReInitOrigin>,
+    ) -> Result<(), AppError> {
+        let Some(origin) = reinit_origin else {
+            return Ok(());
+        };
+        let cgka_traits::engine::GroupEvent::GroupJoined {
+            group_id,
+            via_welcome,
+            welcomer,
+            explicitly_confirmed: false,
+            forwarded,
+            ..
+        } = event
+        else {
+            return Ok(());
+        };
+        let via_welcome_hex = hex::encode(via_welcome.as_slice());
+        if !self.can_auto_accept_reinit_welcome(
+            group_id,
+            &origin.edge,
+            origin.welcome_verified,
+            pre_join_group,
+            Some(&via_welcome_hex),
+        )? {
+            return Ok(());
+        }
+        let group_id_hex = hex::encode(group_id.as_slice());
+        if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) {
+            let previous = group.pending_confirmation;
+            group.apply_confirmation_state(GroupConfirmationProjection::ReInitAutoAccepted {
+                via_welcome_message_id_hex: via_welcome_hex,
+                welcomer_account_id_hex: forwarded
+                    .inviter
+                    .map(hex::encode)
+                    .or_else(|| welcomer.as_ref().map(|id| hex::encode(id.as_slice()))),
+            });
+            if previous {
+                self.mark_group_projection_dirty(group_id);
+            }
+        }
+        Ok(())
     }
 
     /// Finish the app-local half of durable disband acceptance after a crash
@@ -791,7 +1082,9 @@ impl AppClient {
         group_id: &GroupId,
         group_metadata: Option<&'a cgka_traits::group::Group>,
     ) -> Result<EventGroupProjection<'a>, AppError> {
-        if group_metadata.is_some_and(|group| group.disbanded.is_some()) {
+        if group_metadata
+            .is_some_and(|group| group.disbanded.is_some() || group.reinitialized.is_some())
+        {
             // Terminal settlement deletes live MLS state before emitting its
             // effects. Preserve the last display components and project the
             // authoritative tombstone instead of querying deleted MLS state.
@@ -1601,6 +1894,9 @@ fn read_marker_error_code(error: &AppError) -> &'static str {
         AppError::MediaUnfetchable(_) => "read_marker_failed:media_unfetchable",
         AppError::MediaDownloadFailed(_) => "read_marker_failed:media_download_failed",
         AppError::BlobStore(_) => "read_marker_failed:blob_store",
+        AppError::RatchetTreeBlobUploadFailed => {
+            "read_marker_failed:ratchet_tree_blob_upload_failed"
+        }
         AppError::MediaUploadTimedOut => "read_marker_failed:media_upload_timed_out",
         AppError::UnsafeMediaFetch(_) => "read_marker_failed:unsafe_media_fetch",
         AppError::InvalidSticker(_) => "read_marker_failed:invalid_sticker",

@@ -483,7 +483,7 @@ async fn crash_and_restart_between_batches_and_torn_post_confirm_reconcile() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 4_500),
+            ("wss://relay.example", 7_500),
             ("wss://inbox.example", 65_536),
         ],
     );
@@ -569,7 +569,7 @@ async fn crash_and_restart_between_batches_and_torn_post_confirm_reconcile() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 4_500),
+            ("wss://relay.example", 7_500),
             ("wss://inbox.example", 65_536),
         ],
     );
@@ -612,7 +612,7 @@ async fn revoked_admin_before_batch_two_fails_remaining_invitees_typed() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 4_500),
+            ("wss://relay.example", 7_500),
             ("wss://inbox.example", 65_536),
         ],
     );
@@ -1050,8 +1050,8 @@ async fn undelivered_commit_refusal_gates_batch_two_until_acknowledged() {
         relay.clone(),
         &["wss://relay-a.example", "wss://relay-b.example"],
         &[
-            ("wss://relay-a.example", 4_500),
-            ("wss://relay-b.example", 4_500),
+            ("wss://relay-a.example", 7_500),
+            ("wss://relay-b.example", 7_500),
             ("wss://inbox.example", 65_536),
         ],
     );
@@ -1430,7 +1430,7 @@ async fn post_batch_one_local_error_returns_ok_pending_and_resumes_batch_two() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 4_500),
+            ("wss://relay.example", 7_500),
             ("wss://inbox.example", 65_536),
         ],
     );

@@ -17,6 +17,7 @@ mod event;
 mod inbox_sealer;
 mod nip59;
 mod peeler;
+mod pq_welcome;
 mod signer;
 
 pub use error::NostrPeelerError;
@@ -24,8 +25,13 @@ pub use event::NostrTransportEvent;
 pub use inbox_sealer::{
     AccountGiftWrap, NostrInboxSealer, WelcomePeelProvenance, sealed_welcome_event_len,
 };
-pub use nip59::gift_wrap_rumor;
+pub use nip59::{MAX_GIFT_WRAP_POW_DIFFICULTY, gift_wrap_rumor, gift_wrap_rumor_with_pow};
 pub use peeler::NostrMlsPeeler;
+pub use pq_welcome::{
+    MARMOT_PQ_WELCOME_AEAD_TAG_LEN, MARMOT_PQ_WELCOME_MIN_LEN_0X647A,
+    MARMOT_PQ_WELCOME_MIN_PLAIN_LEN, MARMOT_PQ_WELCOME_VERSION, pq_welcome_v1_encoded_len,
+    seal_pq_welcome_v1,
+};
 pub use signer::{MarmotNostrSigner, MarmotSignerError, SdkSigner, SignerFuture};
 
 /// Nostr kind used by Marmot group messages.
@@ -33,6 +39,10 @@ pub const KIND_MARMOT_GROUP_MESSAGE: u64 = 445;
 
 /// Nostr kind used by NIP-59 gift wraps.
 pub const KIND_NIP59_GIFT_WRAP: u64 = 1059;
+
+/// Post-quantum encrypted Marmot Welcome rumor kind (`MarmotPqWelcomeV1`)
+/// inside an ephemeral NIP-59 seal.
+pub const KIND_MARMOT_PQ_WELCOME_RUMOR: u16 = 442;
 
 /// Marmot welcome rumor kind inside the NIP-59 seal.
 pub const KIND_MARMOT_WELCOME_RUMOR: u16 = 444;

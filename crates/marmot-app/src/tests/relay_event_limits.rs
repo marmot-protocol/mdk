@@ -20,6 +20,10 @@ fn app_with_config_and_event_limits(
     config: MarmotAppConfig,
 ) -> MarmotApp {
     let deployment = MarmotDeployment {
+        // Clearing media endpoints keeps > 64 KiB founding creates inline and
+        // offline for the fixture boundary checks instead of uploading
+        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
+        new_group_media_endpoints: Vec::new(),
         relay_event_limits: limits
             .iter()
             .map(|(relay, max_event_bytes)| RelayEventLimit {
@@ -383,12 +387,14 @@ fn remember_member_inbox_at(app: &MarmotApp, account_id_hex: &str, relay: &str, 
 /// after `sent_before` of the relay's attempted events. Every invitee's
 /// wrap has the same size; the first is opened with its recipient's keys.
 fn founding_welcome_size(
+    app: &MarmotApp,
     relay: &ScriptedPushRelayClient,
     sent_before: usize,
     members: usize,
-    keys: &std::collections::HashMap<String, nostr::prelude::Keys>,
+    keys: &std::collections::HashMap<String, (String, nostr::prelude::Keys)>,
 ) -> FoundingWelcomeSize {
     use base64::Engine as _;
+    use cgka_traits::peeler::InboxSealer as _;
 
     let wraps: Vec<_> = relay.attempted_events()[sent_before..]
         .iter()
@@ -401,7 +407,7 @@ fn founding_welcome_size(
         .map(|wrap| serde_json::to_vec(wrap).unwrap().len())
         .collect();
     assert_eq!(wrap_sizes.len(), 1, "every invitee's wrap is the same size");
-    let recipient = &keys[wraps[0].single_tag_value("p").unwrap()];
+    let (recipient_label, recipient) = &keys[wraps[0].single_tag_value("p").unwrap()];
     let wrap = wraps[0].to_verified_nostr_event().unwrap();
     let seal_json =
         nostr::nips::nip44::decrypt(recipient.secret_key(), &wrap.pubkey, &wrap.content).unwrap();
@@ -413,14 +419,35 @@ fn founding_welcome_size(
     )
     .unwrap();
     let rumor: NostrTransportEvent = serde_json::from_str(&rumor_json).unwrap();
-    assert_eq!(rumor.kind, 444);
+    assert_eq!(
+        rumor.kind,
+        u64::from(transport_nostr_peeler::KIND_MARMOT_PQ_WELCOME_RUMOR)
+    );
+    assert!(rumor.tags.is_empty());
+    let envelope = base64::engine::general_purpose::STANDARD
+        .decode(&rumor.content)
+        .unwrap();
+    assert!(!envelope.is_empty());
+    let sealer = transport_nostr_peeler::NostrInboxSealer::new(
+        Arc::new(recipient.clone()),
+        Arc::new(cgka_traits::SystemWallClock),
+    )
+    .with_welcome_wrap_key_source(Arc::new(app.account_storage(recipient_label).unwrap()));
+    let peeled = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current()
+            .block_on(sealer.unseal(&wraps[0].to_transport_message().unwrap()))
+    })
+    .unwrap();
+    let cgka_traits::ingest::PeeledContent::Welcome {
+        bytes: mls_welcome, ..
+    } = peeled.content
+    else {
+        panic!("expected peeled Welcome");
+    };
     let gift_wrap_json_bytes = wrap_sizes.into_iter().next().unwrap();
     FoundingWelcomeSize {
         members,
-        mls_welcome_bytes: base64::engine::general_purpose::STANDARD
-            .decode(&rumor.content)
-            .unwrap()
-            .len(),
+        mls_welcome_bytes: mls_welcome.len(),
         rumor_json_bytes: rumor_json.len(),
         seal_json_bytes: seal_json.len(),
         gift_wrap_json_bytes,
@@ -481,7 +508,10 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
         let account = home
             .import_account(&label, &member_keys.secret_key().to_secret_hex())
             .unwrap();
-        keys.insert(member_keys.public_key().to_hex(), member_keys);
+        keys.insert(
+            member_keys.public_key().to_hex(),
+            (label.clone(), member_keys),
+        );
         remember_member_inbox_at(&app, &account.account_id_hex, LARGE, 1);
         app.client(&label)
             .await
@@ -504,7 +534,13 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
             .unwrap()
             .operation
             .expect("eligible fixture members");
-        measured.push(founding_welcome_size(&relay, sent_before, members, &keys));
+        measured.push(founding_welcome_size(
+            &app,
+            &relay,
+            sent_before,
+            members,
+            &keys,
+        ));
     }
     let too_large_wrap = measured[1].gift_wrap_json_bytes;
 
@@ -563,7 +599,13 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
             .all(|endpoints| endpoints == &[TransportEndpoint(SMALL.into())]),
         "{welcome_routes:?}"
     );
-    measured.push(founding_welcome_size(&relay, sent_before, fits, &keys));
+    measured.push(founding_welcome_size(
+        &app,
+        &relay,
+        sent_before,
+        fits,
+        &keys,
+    ));
 
     measured.sort_by_key(|row| row.members);
     assert!(measured[1].gift_wrap_json_bytes as u64 <= SMALL_LIMIT);
@@ -591,6 +633,10 @@ fn queueing_app_with_event_limits(
     quiescence_ms: u64,
 ) -> MarmotApp {
     let deployment = MarmotDeployment {
+        // Clearing media endpoints keeps > 64 KiB founding creates inline and
+        // offline for the fixture boundary checks instead of uploading
+        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
+        new_group_media_endpoints: Vec::new(),
         relay_event_limits: limits
             .iter()
             .map(|(relay, max_event_bytes)| RelayEventLimit {
