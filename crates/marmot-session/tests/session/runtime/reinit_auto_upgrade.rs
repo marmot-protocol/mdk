@@ -697,6 +697,94 @@ mod reinit_auto_upgrade {
         let _ = &fixture.key;
     }
 
+    /// Drive a direct message, every leaf ready, to Alice's Commit
+    /// countdown and return its schedule.
+    async fn commit_countdown(fixture: &mut ReInitFixture) -> cgka_traits::ReInitAutoUpgrade {
+        let group_id = fixture.group_id.clone();
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        fixture.exchange().await;
+        let answered = noticed + 2 * REINIT_DELAY_SECS;
+        fixture.run_at(answered).await;
+        fixture.exchange().await;
+        fixture.run_at(answered).await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        schedule
+    }
+
+    /// A Commit every relay rejects is rolled back without an error. The
+    /// group keeps a countdown, a new delay later, instead of waiting for the
+    /// next component recheck (mdk#3976 2.3c-1 follow-up).
+    #[tokio::test]
+    async fn a_rolled_back_commit_keeps_its_countdown() {
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+        let rejected = TransportEndpointFailureKind::TerminalRejected;
+        fixture.alice.adapter.fail_endpoints_as(vec![relay], rejected);
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture
+            .alice
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(maintenance.reinit_request, None, "the Commit rolled back");
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown survives the rollback");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(schedule.due_at, Timestamp(commit_due.0 + REINIT_DELAY_SECS));
+
+        fixture.alice.adapter.fail_endpoints_as(Vec::new(), rejected);
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture
+            .alice
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .unwrap();
+        assert!(maintenance.reinit_request.is_some(), "the retry committed");
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+    }
+
+    /// A step that comes due while the group is held at an epoch gap is due
+    /// when the hold ends, not on every 15-second retry until then
+    /// (mdk#3976 2.3c-1 follow-up).
+    #[tokio::test]
+    async fn a_held_group_is_due_when_its_hold_ends() {
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+        fixture.wall.set(commit_due.0 + 1);
+        let runtime = &fixture.alice.runtime;
+        assert_eq!(runtime.maintenance_due(&[]).unwrap().at, Some(commit_due));
+        let hold_ends = Timestamp(commit_due.0 + 600);
+        assert_eq!(
+            runtime
+                .maintenance_due(&[(group_id, hold_ends)])
+                .unwrap()
+                .at,
+            Some(hold_ends)
+        );
+    }
+
     /// A group from before enrollment rows has no maintenance record; its
     /// upgrade is scheduled all the same.
     #[tokio::test]

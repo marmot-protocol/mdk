@@ -371,7 +371,23 @@ where
                             .session
                             .prepare_reinit_commit(&group_id, target)
                             .await?;
-                        self.publish_session_effects(effects).await
+                        let effects = self.publish_session_effects(effects).await?;
+                        // A publish that rolled the Commit back returns no
+                        // error and leaves no staged request: read the group
+                        // again so it keeps a countdown, after a new delay.
+                        // The Commit's effects stand whatever this read does.
+                        if let Err(error) = self.schedule_reinit_auto_upgrade(&group_id, now, true)
+                        {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "send_due_reinit_auto_upgrades",
+                                error_kind = error
+                                    .as_engine_error()
+                                    .map_or("other", EngineError::privacy_safe_kind),
+                                "ReInit schedule was not read after the Commit; the recheck reads it"
+                            );
+                        }
+                        Ok(effects)
                     })
                     .await
                     .map_err(|error| (error, schedule))
@@ -623,16 +639,24 @@ where
         self.reinit_phase2_owed || !self.reinit_offers_owed.is_empty()
     }
 
-    /// The stored due time of `schedule`, for [`Self::maintenance_due`],
-    /// while any tier is on.
+    /// The stored due time of `group_id`'s `schedule`, for
+    /// [`Self::maintenance_due`], while any tier is on. A group the caller
+    /// holds (`held`) takes no Commit until its hold ends, so its step is due
+    /// no earlier than that.
     pub(super) fn reinit_auto_upgrade_due_at(
         &self,
+        group_id: &GroupId,
         schedule: Option<&ReInitAutoUpgrade>,
+        held: &[(GroupId, Timestamp)],
     ) -> Option<Timestamp> {
         if !self.reinit_auto_upgrade_tiers.any() {
             return None;
         }
-        schedule.map(|schedule| schedule.due_at)
+        let hold = held
+            .iter()
+            .find(|(held, _)| held == group_id)
+            .map(|(_, until)| *until);
+        schedule.map(|schedule| hold.map_or(schedule.due_at, |until| until.max(schedule.due_at)))
     }
 }
 
