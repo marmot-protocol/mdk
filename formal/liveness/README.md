@@ -89,6 +89,20 @@ plan per group with bounded batch work (`MAX_BATCHES_PER_MAINTENANCE_PASS` /
 `MAX_BATCH_ATTEMPTS_PER_MAINTENANCE_PASS`) under `MaintenancePasses::Run`, preserving
 `ConvergenceLifecycle.tla` and `InboundRecovery.tla` fairness.
 
+The automatic `ReInit` upgrade ([`crates/marmot-session/src/runtime/reinit_auto_upgrade.rs`](../../crates/marmot-session/src/runtime/reinit_auto_upgrade.rs))
+also sits above the modeled layer and adds no engine state or epoch transition. Its `kind 462` request and members'
+`kind 463` offers are application messages, outside the model. Its Commit is the engine's existing
+`prepare_reinit_commit`: staging corresponds to `adminPending = TRUE` and a winning settlement to `SettlePass`. A
+losing `ReInit` is never re-issued (`settle_reinit_after_convergence` clears its staging): it is
+`SettlePassSupersedesAdmin` in the model instantiated with `MaxOwnCommitReissues = 0`, where the first supersession
+abandons. The checked configs use `MaxOwnCommitReissues = 2`, so TLC does not check this instance separately; with
+the bound at 0 the re-issue branch is never enabled, and `OwnCommitReissueBounded` holds with `reissueAttempts = 0`.
+The scheduler's later attempt, after a fresh random delay and a fresh readiness read, is a new administrative change,
+as if a user had asked again. At most one automatic upgrade step is sent per maintenance pass
+(`MAX_REINIT_AUTO_UPGRADE_SENDS_PER_PASS`), behind the same `device_group_takes_commit` gate as other maintenance
+commits. Its due time is durable in `GroupMaintenanceState`, and nothing frozen depends on it. Phase 2 creates
+`G_new` from a settled, terminal `G_old` and runs no convergence in `G_old`.
+
 `Engine::enable_account_identity_proof_v3` ([`crates/cgka-engine/src/engine.rs`](../../crates/cgka-engine/src/engine.rs)) and its convergence/queue preflight [`Engine::preflight_settled_outbound_for_activation`](../../crates/cgka-engine/src/message_processor/mod.rs) also preserve `ConvergenceLifecycle.tla` without modifying the TLA+ model or `formal/tamarin/`:
 
 - **Pre-`adminPending` fail-closed boundary:** when `EpochState` is not `Stable`, inbound convergence inputs remain unsettled, or an earlier outbound send is queued (`outbound_queue_reason`), activation fails closed with `EngineError::InvalidTransition` without retaining an activation intent or staging an activation commit (though preflight convergence checks may advance settleable convergence inputs or stage due maintenance before detecting an earlier queued intent; matching the non-queueing boundary of `LinkDevice`, `ReplaceAccountEntry`, and external-ratchet-tree sends). No `adminPending = TRUE` transition occurs until settled; convergence still reaches settlement under `InputClosureLeadsToSettlement` (`CloseInput` -> `FreezePass` -> `SettlePass` under `Fairness`), and eventual activation across an unsettled window relies on explicit caller/host retry once settled (automatic session-driven retry belongs to follow-up PR 3.1b).

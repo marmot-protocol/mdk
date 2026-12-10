@@ -1,0 +1,753 @@
+// Automatic `ReInit` ciphersuite upgrades (mdk#3976 PR 2.3c; marmot#546). An
+// admin device whose host turned on the group's tier upgrades a group once
+// every leaf can: a random delay after every leaf advertises the target it
+// asks for `kind 463` offers with a `kind 462`; a new delay after every other
+// leaf has one it commits the `ReInit`; once that settles it creates `G_new`.
+// Members answer a `kind 462` on their own. The target is the strongest
+// ciphersuite the device is configured for, so the default `[0x0001]` (the
+// #3973 rollout gate) upgrades nothing.
+
+//
+// The suites need the `pq-ciphersuites-experimental` feature; `just
+// test-pq-ciphersuites-experimental` runs this module.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+mod reinit_auto_upgrade {
+    use super::*;
+
+    const REINIT_PQ_SUITE: u16 = 0x0020;
+    const REINIT_DELAY_SECS: u64 = 5 * 60;
+    const REINIT_START: u64 = 100_000;
+    const REINIT_RELAY: &str = "wss://reinit.example";
+
+    use cgka_traits::ReInitAutoUpgradeStep;
+    use marmot_session::ReInitAutoUpgradeTiers;
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+
+    type ReInitRuntime =
+        AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, RecordingKeyPackages>;
+
+    /// Every draw returns `self.0`, so every random delay is known.
+    struct ReInitFixedRandom(u64);
+
+    impl EntropySource for ReInitFixedRandom {
+        fn fill_bytes(&self, dest: &mut [u8]) {
+            for chunk in dest.chunks_mut(8) {
+                chunk.copy_from_slice(&self.0.to_le_bytes()[..chunk.len()]);
+            }
+        }
+    }
+
+    fn reinit_config(
+        path: impl Into<std::path::PathBuf>,
+        key: &SqlCipherKey,
+        account: &[u8],
+        suites: &[u16],
+        clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+    ) -> SessionConfig {
+        let mut components = default_group_components();
+        components.insert(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID);
+        SessionConfig::new(
+            path,
+            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            pad32(account),
+            Box::new(MockPeeler),
+            Arc::new(MockSealer),
+        )
+        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
+            keys: deterministic_nostr_keys(account),
+        }))
+        .protocol_profile(ProtocolProfile::Current)
+        .supported_app_components(components)
+        .supported_ciphersuites(suites.iter().copied())
+        .convergence_clock_for_test(clock)
+    }
+
+    /// One device in a [`ReInitFixture`]: its runtime, what it published, and
+    /// its clocks.
+    struct ReInitDevice {
+        runtime: ReInitRuntime,
+        adapter: RecordingAdapter,
+        convergence: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+        /// Publishes already handed to the other device.
+        delivered: usize,
+    }
+
+    impl ReInitDevice {
+        fn open(
+            session: AccountDeviceSession,
+            convergence: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+            group_id: &GroupId,
+            wall: Arc<TestWallClock>,
+            monotonic: Arc<TestMonotonicClock>,
+            tiers: ReInitAutoUpgradeTiers,
+            peers: &[MemberId],
+        ) -> Self {
+            let adapter = RecordingAdapter::default();
+            let relay = TransportEndpoint(REINIT_RELAY.into());
+            let mut routing = StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                );
+            for peer in peers {
+                routing = routing.with_inbox_route(peer.clone(), vec![relay.clone()]);
+            }
+            let mut runtime = AccountDeviceRuntime::new(
+                session,
+                adapter.clone(),
+                routing,
+                RecordingKeyPackages::default(),
+            )
+            .with_maintenance_sources(
+                wall,
+                monotonic,
+                Arc::new(ReInitFixedRandom(REINIT_DELAY_SECS * 1_000)),
+            )
+            .with_maintenance_timing(MaintenanceTiming {
+                reinit_auto_upgrade_delay_max: Duration::from_secs(2 * REINIT_DELAY_SECS),
+                ..MaintenanceTiming::immediate()
+            });
+            runtime.set_reinit_auto_upgrade_tiers(tiers);
+            Self {
+                runtime,
+                adapter,
+                convergence,
+                delivered: 0,
+            }
+        }
+
+        /// Every distinct message this device published since the last call.
+        fn take_new(&mut self) -> Vec<TransportMessage> {
+            let mut messages: Vec<TransportMessage> = Vec::new();
+            for publish in self.adapter.publishes() {
+                if !messages.iter().any(|m| m.id == publish.message.id) {
+                    messages.push(publish.message);
+                }
+            }
+            let new = messages.split_off(self.delivered.min(messages.len()));
+            self.delivered += new.len();
+            new
+        }
+
+        /// Ingest `messages`' group messages and return the inner app-event
+        /// kinds this device received.
+        async fn ingest(&mut self, group_id: &GroupId, messages: Vec<TransportMessage>) -> Vec<u64> {
+            let mut kinds = Vec::new();
+            for message in messages {
+                if matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
+                    continue;
+                }
+                let ingested = self
+                    .runtime
+                    .ingest_delivery(&TransportDelivery {
+                        account_id: self.runtime.session().self_id(),
+                        group_id_hint: Some(group_id.clone()),
+                        message,
+                        received_at: Timestamp(unix_now()),
+                        source: TransportDeliverySource {
+                            transport: TransportSource("reinit-test".into()),
+                            plane: TransportDeliveryPlane::Group,
+                            endpoint: Some(TransportEndpoint(REINIT_RELAY.into())),
+                            subscription_id: None,
+                            wire: None,
+                        },
+                    })
+                    .await
+                    .unwrap();
+                kinds.extend(ingested.effects.events.iter().filter_map(|event| match event {
+                    GroupEvent::MessageReceived { payload, .. } => {
+                        cgka_traits::MarmotAppEvent::decode(payload)
+                            .ok()
+                            .map(|event| event.kind)
+                    }
+                    _ => None,
+                }));
+            }
+            kinds
+        }
+
+        fn welcomes_to(&self, recipient: &MemberId) -> usize {
+            let mut seen = std::collections::HashSet::new();
+            self.adapter
+                .publishes()
+                .into_iter()
+                .filter(|p| seen.insert(p.message.id.clone()))
+                .filter(|p| {
+                    matches!(
+                        &p.message.envelope,
+                        TransportEnvelope::Welcome { recipient: to } if to == recipient
+                    )
+                })
+                .count()
+        }
+
+        /// Ingest a Welcome from this device's inbox and return the group it
+        /// joined.
+        async fn join(&mut self, welcome: TransportMessage) -> GroupId {
+            let ingested = self
+                .runtime
+                .ingest_delivery(&TransportDelivery {
+                    account_id: self.runtime.session().self_id(),
+                    group_id_hint: None,
+                    message: welcome,
+                    received_at: Timestamp(unix_now()),
+                    source: TransportDeliverySource {
+                        transport: TransportSource("reinit-test".into()),
+                        plane: TransportDeliveryPlane::AccountInbox,
+                        endpoint: Some(TransportEndpoint(REINIT_RELAY.into())),
+                        subscription_id: None,
+                        wire: None,
+                    },
+                })
+                .await
+                .unwrap();
+            ingested
+                .effects
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    GroupEvent::GroupJoined { group_id, .. } => Some(group_id.clone()),
+                    _ => None,
+                })
+                .expect("the Welcome joined a group")
+        }
+
+        /// Open this device's pending convergence pass, then let it settle
+        /// once its quiescence window has passed.
+        async fn settle(&mut self, group_id: &GroupId) {
+            self.runtime.advance_convergence(group_id).await.unwrap();
+            self.convergence
+                .advance_ms(cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 1);
+            self.runtime.advance_convergence(group_id).await.unwrap();
+        }
+
+        fn schedule(&self, group_id: &GroupId) -> Option<cgka_traits::ReInitAutoUpgrade> {
+            self.runtime
+                .session()
+                .group_maintenance(group_id)
+                .unwrap()
+                .and_then(|state| state.reinit_auto_upgrade)
+        }
+    }
+
+    /// Alice, an admin, and Bob in a 1:1 group on `0x0001`, each device
+    /// configured for `alice_suites` / `bob_suites`.
+    struct ReInitFixture {
+        _dir: tempfile::TempDir,
+        key: SqlCipherKey,
+        group_id: GroupId,
+        wall: Arc<TestWallClock>,
+        monotonic: Arc<TestMonotonicClock>,
+        alice: ReInitDevice,
+        bob: ReInitDevice,
+        alice_suites: Vec<u16>,
+        tiers: ReInitAutoUpgradeTiers,
+        peers: Vec<MemberId>,
+    }
+
+    impl ReInitFixture {
+        async fn direct_message(
+            alice_suites: &[u16],
+            bob_suites: &[u16],
+            tiers: ReInitAutoUpgradeTiers,
+        ) -> Self {
+            let dir = relaxed_storage_dir().unwrap();
+            let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
+            let clock = || {
+                Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+                    0,
+                    unix_now() * 1_000,
+                ))
+            };
+            let (alice_clock, bob_clock) = (clock(), clock());
+            let mut alice = AccountDeviceSession::open(reinit_config(
+                dir.path().join("alice.sqlite"),
+                &key,
+                b"alice",
+                alice_suites,
+                alice_clock.clone(),
+            ))
+            .unwrap();
+            let mut bob = AccountDeviceSession::open(reinit_config(
+                dir.path().join("bob.sqlite"),
+                &key,
+                b"bob",
+                bob_suites,
+                bob_clock.clone(),
+            ))
+            .unwrap();
+            let bob_kp = bob.fresh_key_package().await.unwrap();
+            let welcome = welcome_for_key_package(&mut alice, &bob.self_id(), bob_kp, "direct message").await;
+            let joined = bob.ingest(welcome).await.unwrap();
+            let group_id = joined_group(&joined);
+            let wall = Arc::new(TestWallClock::new(REINIT_START));
+            let monotonic = Arc::new(TestMonotonicClock::default());
+            let peers = vec![alice.self_id(), bob.self_id()];
+            let alice = ReInitDevice::open(
+                alice,
+                alice_clock,
+                &group_id,
+                wall.clone(),
+                monotonic.clone(),
+                tiers,
+                &peers,
+            );
+            let bob = ReInitDevice::open(
+                bob,
+                bob_clock,
+                &group_id,
+                wall.clone(),
+                monotonic.clone(),
+                tiers,
+                &peers,
+            );
+            Self {
+                _dir: dir,
+                key,
+                group_id,
+                wall,
+                monotonic,
+                alice,
+                bob,
+                alice_suites: alice_suites.to_vec(),
+                tiers,
+                peers,
+            }
+        }
+
+        /// Close Alice's device and open it again from its database, first
+        /// deleting the group's maintenance row when `forget_maintenance` (a
+        /// group from before enrollment rows).
+        fn restart_alice(self, forget_maintenance: bool) -> Self {
+            let Self {
+                _dir,
+                key,
+                group_id,
+                wall,
+                monotonic,
+                alice,
+                bob,
+                alice_suites,
+                tiers,
+                peers,
+            } = self;
+            let convergence = alice.convergence.clone();
+            drop(alice);
+            if forget_maintenance {
+                SqliteAccountStorage::open_encrypted(_dir.path().join("alice.sqlite"), &key)
+                    .unwrap()
+                    .delete_group_maintenance(&group_id)
+                    .unwrap();
+            }
+            let session = AccountDeviceSession::open(reinit_config(
+                _dir.path().join("alice.sqlite"),
+                &key,
+                b"alice",
+                &alice_suites,
+                convergence.clone(),
+            ))
+            .unwrap();
+            let alice = ReInitDevice::open(
+                session,
+                convergence,
+                &group_id,
+                wall.clone(),
+                monotonic.clone(),
+                tiers,
+                &peers,
+            );
+            Self {
+                _dir,
+                key,
+                group_id,
+                wall,
+                monotonic,
+                alice,
+                bob,
+                alice_suites,
+                tiers,
+                peers,
+            }
+        }
+
+        /// Advance past the component recheck and run a pass on both devices at
+        /// `wall`.
+        async fn recheck_at(&mut self, wall: u64) {
+            let elapsed = self.monotonic.elapsed() + Duration::from_secs(10 * 60);
+            self.monotonic
+                .set_millis(u64::try_from(elapsed.as_millis()).unwrap());
+            self.run_at(wall).await;
+        }
+
+        async fn run_at(&mut self, wall: u64) {
+            self.wall.set(wall);
+            self.alice.runtime.run_due_maintenance().await.unwrap();
+            self.bob.runtime.run_due_maintenance().await.unwrap();
+        }
+
+        /// Hand each device's new publishes to the other, and return the app
+        /// event kinds (Bob received, Alice received).
+        async fn exchange(&mut self) -> (Vec<u64>, Vec<u64>) {
+            let group_id = self.group_id.clone();
+            let from_alice = self.alice.take_new();
+            let from_bob = self.bob.take_new();
+            let to_bob = self.bob.ingest(&group_id, from_alice).await;
+            let to_alice = self.alice.ingest(&group_id, from_bob).await;
+            (to_bob, to_alice)
+        }
+    }
+
+    /// A direct message upgraded through Phase 1 by the automatic steps:
+    /// a request after the first delay, Bob's offer on his own, and the
+    /// `ReInit` Commit after a second delay, settled on both devices before
+    /// Alice's next pass. Returns the tombstone and the wall time Bob's offer
+    /// arrived.
+    async fn settled_direct_message() -> (ReInitFixture, cgka_traits::group::ReInitTombstone, u64) {
+        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+        let suites = [DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE];
+        let tiers = ReInitAutoUpgradeTiers {
+            direct_messages: true,
+            multi_member_groups: false,
+        };
+        let mut fixture = ReInitFixture::direct_message(&suites, &suites, tiers).await;
+        let group_id = fixture.group_id.clone();
+
+        // Every leaf advertises 0x0020: the request waits for its delay.
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.exchange().await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
+        assert_eq!(schedule.due_at, Timestamp(noticed + REINIT_DELAY_SECS));
+        assert_eq!(schedule.request, None);
+        assert_eq!(fixture.bob.schedule(&group_id), None, "Bob is no admin");
+
+        fixture.run_at(noticed + REINIT_DELAY_SECS - 1).await;
+        let (to_bob, _) = fixture.exchange().await;
+        assert!(!to_bob.contains(&KIND_REINIT_KEY_PACKAGE_REQUEST));
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        let (to_bob, _) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        let request = fixture
+            .alice
+            .schedule(&group_id)
+            .and_then(|schedule| schedule.request)
+            .expect("the request is recorded");
+        assert_eq!(request.sent_at, Some(Timestamp(noticed + REINIT_DELAY_SECS)));
+
+        // Bob answers on his own; Alice records his offer and schedules the
+        // Commit a new delay later.
+        let answered = noticed + 2 * REINIT_DELAY_SECS;
+        fixture.run_at(answered).await;
+        let (_, to_alice) = fixture.exchange().await;
+        assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
+        fixture.run_at(answered).await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(schedule.due_at, Timestamp(answered + REINIT_DELAY_SECS));
+
+        // The Commit goes out at its due time, and the engine's staged request
+        // replaces the schedule.
+        fixture.run_at(answered + REINIT_DELAY_SECS).await;
+        let maintenance = fixture
+            .alice
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .unwrap();
+        assert!(maintenance.reinit_request.is_some());
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+
+        // Phase 1 settles on both; Alice, the primary creator, creates G_new on
+        // her next pass and publishes Bob's Welcome.
+        fixture.exchange().await;
+        fixture.alice.settle(&group_id).await;
+        fixture.bob.settle(&group_id).await;
+        let tombstone = fixture
+            .alice
+            .runtime
+            .group_record(&group_id)
+            .unwrap()
+            .reinitialized
+            .expect("Alice's copy settled Reinitialized");
+        (fixture, tombstone, answered)
+    }
+
+    /// The whole upgrade of a direct message with both devices configured for
+    /// `0x0020`: a request after the first delay, Bob's offer on his own, the
+    /// `ReInit` Commit after a second delay, and once it settles `G_new` with a
+    /// Welcome for Bob.
+    #[tokio::test]
+    async fn an_admin_device_upgrades_a_ready_direct_message_after_its_delays() {
+        let (mut fixture, tombstone, answered) = settled_direct_message().await;
+        // The DM's founding Welcome, retried now that Bob has an inbox route.
+        let bob_id = fixture.bob.runtime.session().self_id();
+        let before = fixture.alice.welcomes_to(&bob_id);
+        fixture.run_at(answered + REINIT_DELAY_SECS + 1).await;
+        assert_eq!(
+            fixture.alice.welcomes_to(&bob_id),
+            before + 1,
+            "Phase 2 publishes Bob's G_new Welcome"
+        );
+        assert!(
+            fixture
+                .alice
+                .runtime
+                .session()
+                .reinit_phase2_owed_group_ids()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Bob joins G_new from that Welcome, on 0x0020.
+        let welcome = fixture.alice.adapter.publishes().into_iter().rev().find_map(|p| {
+            matches!(
+                &p.message.envelope,
+                TransportEnvelope::Welcome { recipient } if *recipient == bob_id
+            )
+            .then_some(p.message)
+        });
+        let joined = fixture.bob.join(welcome.expect("Bob's G_new Welcome")).await;
+        assert_eq!(joined, tombstone.new_group_id);
+        for device in [&fixture.alice, &fixture.bob] {
+            assert_eq!(
+                device
+                    .runtime
+                    .session()
+                    .group_ciphersuite_id(&tombstone.new_group_id)
+                    .unwrap(),
+                REINIT_PQ_SUITE
+            );
+        }
+    }
+
+    const BOTH_SUITES: [u16; 2] = [DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE];
+
+    /// Run Alice's and Bob's passes well past every delay and assert Alice
+    /// neither scheduled nor sent an upgrade.
+    async fn assert_no_upgrade(fixture: &mut ReInitFixture) {
+        use cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST;
+        let group_id = fixture.group_id.clone();
+        fixture.recheck_at(REINIT_START + REINIT_DELAY_SECS).await;
+        fixture.exchange().await;
+        assert_eq!(fixture.alice.schedule(&group_id), None);
+        fixture.run_at(REINIT_START + 10 * REINIT_DELAY_SECS).await;
+        let (to_bob, _) = fixture.exchange().await;
+        assert!(!to_bob.contains(&KIND_REINIT_KEY_PACKAGE_REQUEST));
+        assert_eq!(fixture.alice.schedule(&group_id), None);
+    }
+
+    /// The #3973 gate: a device configured only for the default suite has
+    /// no upgrade target, whatever its tiers and its peers' leaves.
+    #[tokio::test]
+    async fn a_device_on_the_default_suite_list_never_upgrades() {
+        let mut fixture = ReInitFixture::direct_message(
+            &[DEFAULT_CIPHERSUITE_ID],
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        assert_no_upgrade(&mut fixture).await;
+    }
+
+    /// A member whose leaf does not advertise the target holds the group
+    /// back.
+    #[tokio::test]
+    async fn a_member_without_the_target_suite_holds_the_group_back() {
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &[DEFAULT_CIPHERSUITE_ID],
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        assert_no_upgrade(&mut fixture).await;
+    }
+
+    /// Each tier turns on alone: with only the multi-member tier on, a DM
+    /// waits, and it is scheduled on the next recheck once its tier is on.
+    #[tokio::test]
+    async fn a_direct_message_waits_for_its_own_tier() {
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers {
+                direct_messages: false,
+                multi_member_groups: true,
+            },
+        )
+        .await;
+        assert_no_upgrade(&mut fixture).await;
+
+        let group_id = fixture.group_id.clone();
+        fixture
+            .alice
+            .runtime
+            .set_reinit_auto_upgrade_tiers(ReInitAutoUpgradeTiers {
+                direct_messages: true,
+                multi_member_groups: false,
+            });
+        let noticed = REINIT_START + 20 * REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
+        assert_eq!(schedule.due_at, Timestamp(noticed + REINIT_DELAY_SECS));
+    }
+
+    /// The countdown is durable: a device restarted mid-countdown keeps its
+    /// due time and sends the request then, not a new delay later.
+    #[tokio::test]
+    async fn a_restart_mid_countdown_keeps_the_due_time() {
+        use cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST;
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        let due = fixture.alice.schedule(&group_id).expect("scheduled").due_at;
+
+        let mut fixture = fixture.restart_alice(false);
+        fixture.recheck_at(due.0 - 1).await;
+        assert_eq!(
+            fixture.alice.schedule(&group_id).map(|schedule| schedule.due_at),
+            Some(due)
+        );
+        let (to_bob, _) = fixture.exchange().await;
+        assert!(!to_bob.contains(&KIND_REINIT_KEY_PACKAGE_REQUEST));
+        fixture.run_at(due.0).await;
+        let (to_bob, _) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+    }
+
+    /// A member who joins during the Commit countdown has no offer: the
+    /// Commit does not go out, and Alice asks the grown group for offers
+    /// again after a new delay. (A member leaving can only make the group
+    /// ready; the engine's readiness owns that.)
+    #[tokio::test]
+    async fn a_member_joining_mid_countdown_sends_the_group_back_to_requesting_offers() {
+        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        fixture.exchange().await;
+        let answered = noticed + 2 * REINIT_DELAY_SECS;
+        fixture.run_at(answered).await;
+        let (_, to_alice) = fixture.exchange().await;
+        assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
+        fixture.run_at(answered).await;
+        let commit_due = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(commit_due.step, ReInitAutoUpgradeStep::Commit);
+
+        let mut carol = AccountDeviceSession::open(reinit_config(
+            fixture._dir.path().join("carol.sqlite"),
+            &fixture.key,
+            b"carol",
+            &BOTH_SUITES,
+            Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+                0,
+                unix_now() * 1_000,
+            )),
+        ))
+        .unwrap();
+        fixture
+            .alice
+            .runtime
+            .send(SendIntent::Invite {
+                group_id: group_id.clone(),
+                key_packages: vec![carol.fresh_key_package().await.unwrap()],
+                initial_admins: Vec::new(),
+            })
+            .await
+            .unwrap();
+        fixture.exchange().await;
+        fixture.bob.settle(&group_id).await;
+
+        fixture.run_at(commit_due.due_at.0).await;
+        let maintenance = fixture
+            .alice
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(maintenance.reinit_request, None, "no ReInit Commit");
+        let schedule = maintenance.reinit_auto_upgrade.expect("still scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
+        assert_eq!(schedule.request, None);
+        assert_eq!(
+            schedule.due_at,
+            Timestamp(commit_due.due_at.0 + REINIT_DELAY_SECS)
+        );
+        fixture.run_at(schedule.due_at.0).await;
+        let (to_bob, _) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        let _ = &fixture.key;
+    }
+
+    /// A group from before enrollment rows has no maintenance record; its
+    /// upgrade is scheduled all the same.
+    #[tokio::test]
+    async fn a_group_without_a_maintenance_row_is_scheduled() {
+        let fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let mut fixture = fixture.restart_alice(true);
+        assert_eq!(
+            fixture.alice.runtime.session().group_maintenance(&group_id).unwrap(),
+            None
+        );
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        let state = fixture
+            .alice
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .expect("the schedule wrote a row");
+        assert!(!state.periodic_enrolled, "and enrolled it in nothing else");
+        let schedule = state.reinit_auto_upgrade.expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
+        assert_eq!(schedule.due_at, Timestamp(noticed + REINIT_DELAY_SECS));
+    }
+
+    /// A restart between Phase 1 settling and Phase 2 leaves only the
+    /// engine's tombstone: the reopened device's maintenance is due at once,
+    /// with no other live group to wake it, and its pass creates `G_new`.
+    #[tokio::test]
+    async fn a_restart_before_phase_2_keeps_it_due() {
+        let (fixture, tombstone, answered) = settled_direct_message().await;
+        let mut fixture = fixture.restart_alice(false);
+        let session = fixture.alice.runtime.session();
+        assert!(session.live_group_ids().unwrap().is_empty(), "only G_old, terminal");
+        assert!(
+            fixture.alice.runtime.maintenance_due(&[]).unwrap().retry_while_owed,
+            "the owed Phase 2 wakes maintenance"
+        );
+
+        fixture.run_at(answered + REINIT_DELAY_SECS + 1).await;
+        let session = fixture.alice.runtime.session();
+        assert!(session.reinit_phase2_owed_group_ids().unwrap().is_empty());
+        assert_eq!(
+            session.group_ciphersuite_id(&tombstone.new_group_id).unwrap(),
+            REINIT_PQ_SUITE
+        );
+    }
+}

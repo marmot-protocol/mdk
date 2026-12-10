@@ -1485,6 +1485,7 @@ fn group_account_records(
         post_join_history: None,
         reinit_request: None,
         reinit_candidates: Vec::new(),
+        reinit_auto_upgrade: None,
     };
     let obligation = MaintenanceObligation {
         id: record_id("obligation", group_id),

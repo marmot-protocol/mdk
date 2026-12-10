@@ -1005,6 +1005,7 @@ jobs:
         # Keep in sync with `just test-pq-ciphersuites-experimental`.
         run: |
           cargo test -p cgka-engine --test engine --features pq-ciphersuites-experimental --locked -- multi_suite:: pq_provider_kats:: scaffold::
+          cargo test -p marmot-session --test session --features pq-ciphersuites-experimental --locked -- runtime::reinit_auto_upgrade::
 
       - name: Upload runner diagnostics
         if: always()

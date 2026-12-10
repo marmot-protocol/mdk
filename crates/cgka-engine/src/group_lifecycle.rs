@@ -103,6 +103,7 @@ pub(crate) fn persist_new_group_maintenance<S: StorageProvider>(
             .map(|(obligation_id, _)| PostJoinHistoryFetch::new(obligation_id.clone())),
         reinit_request: None,
         reinit_candidates: Vec::new(),
+        reinit_auto_upgrade: None,
     })?;
     if let Some((obligation_id, sampled_jitter_ms)) = post_join {
         maintenance.put_maintenance_obligation(&MaintenanceObligation {

@@ -5777,6 +5777,7 @@ mod pq {
                     post_join_history: None,
                     reinit_request: None,
                     reinit_candidates: Vec::new(),
+                    reinit_auto_upgrade: None,
                 });
             state.reinit_candidates.push(ReInitCandidate {
                 group_id: old_gid.clone(),
