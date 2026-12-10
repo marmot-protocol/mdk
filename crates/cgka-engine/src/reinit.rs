@@ -3186,15 +3186,17 @@ impl<S: StorageProvider> Engine<S> {
                 "external ratchet_tree blob has no uploaded Blossom locator".into(),
             ));
         }
+        // A reference the Welcomes cannot carry fails before anything is
+        // written, whether or not the caller checks sizes.
+        let preview_until = self
+            .wall_clock
+            .now()
+            .0
+            .saturating_add(self.ratchet_tree_custody_policy.retention_secs);
+        let preview_ref = blob
+            .to_reference(preview_until)
+            .map_err(|error| EngineError::Backend(error.into()))?;
         if let Some(check) = welcome_check {
-            let preview_until = self
-                .wall_clock
-                .now()
-                .0
-                .saturating_add(self.ratchet_tree_custody_policy.retention_secs);
-            let preview_ref = blob
-                .to_reference(preview_until)
-                .map_err(|error| EngineError::Backend(error.into()))?;
             let checked: Vec<OutboundWelcome> = welcomes
                 .iter()
                 .cloned()

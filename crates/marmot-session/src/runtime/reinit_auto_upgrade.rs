@@ -607,10 +607,10 @@ where
 
     /// The groups whose Phase 2 this device owes, if one may be: taking them
     /// ends the wake, so the caller reports each failure through
-    /// [`Self::reinit_phase2_failed`] to have it retried. A failed read stays
-    /// owed and returns none.
+    /// [`Self::reinit_phase2_failed`] to have it retried. A failed read, or
+    /// paused maintenance, stays owed and returns none.
     pub fn take_owed_reinit_phase2(&mut self) -> Vec<GroupId> {
-        if !self.reinit_phase2_owed {
+        if !self.reinit_phase2_owed || self.maintenance_paused {
             return Vec::new();
         }
         match self.session.reinit_phase2_owed_group_ids() {

@@ -4466,6 +4466,39 @@ mod pq {
             Err(EngineError::ReInitPredecessorMismatch)
         ));
 
+        // 2a. A reference the Welcomes cannot carry (more than four locators)
+        //     fails the commit before any write, even with no size check: the
+        //     Phase 2 stays owed with `resumption_psk_secret` intact.
+        let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
+        let blob_sha = *prepared.blob_sha256();
+        let too_many = (0..5)
+            .map(|host| {
+                cgka_traits::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
+                    &format!("https://blossom{host}.test"),
+                    &blob_sha,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        alice
+            .attach_staged_ratchet_tree_locators(&blob_sha, &too_many)
+            .unwrap();
+        assert!(matches!(
+            alice.commit_prepared_reinit_phase2(prepared, None),
+            Err(EngineError::Backend(_))
+        ));
+        assert!(
+            !alice
+                .reinit_tombstone(&old_gid)
+                .unwrap()
+                .unwrap()
+                .resumption_psk_erased
+        );
+        assert!(matches!(
+            alice.group_context(&expected_new_gid),
+            Err(EngineError::UnknownGroup(_))
+        ));
+
         // 2. Fail-closed Phase-2 lapse check, also across an external tree's
         //    upload: an offer that passes `not_after` after the Phase 2 was
         //    prepared fails its commit with `ReInitOfferLapsed`, WITHOUT
