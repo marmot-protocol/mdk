@@ -1069,6 +1069,12 @@ impl AppClient {
                 .native_only = true;
         }
         let successors_added = self.project_created_reinit_successors(&effects.events)?;
+        if successors_added {
+            // Projecting a successor retired its predecessor's chat row: write
+            // and stitch the successor before anything can suspend or fail, so
+            // the chat never drops off the list while its route is subscribed.
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        }
         // Queue the activity suffix behind native cleanup, before either phase
         // can suspend. Cancellation must not leave it owned by the command.
         self.queue_own_group_system_projection_updates(effects);
@@ -1087,7 +1093,7 @@ impl AppClient {
     /// `GroupCreated` reaches the app only here, where native effects drop it,
     /// so without this the device that won the upgrade kept the predecessor
     /// chat until it reopened. Returns whether it added one, whose route the
-    /// transport then needs; the save after it stitches the two chats.
+    /// transport then needs; the caller's save right after stitches the two chats.
     fn project_created_reinit_successors(
         &mut self,
         events: &[cgka_traits::engine::GroupEvent],

@@ -65,7 +65,8 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
 
 - **File:** `app_runtime_journeys/app_reinit_auto_upgrade.rs`
   - **Owns:** The public automatic `ReInit` upgrade journey (mdk#3976): a direct message under MDK's default tiers and
-    a three-member group whose two co-admins fire at once each settle on one post-quantum successor, with chat lists,
+    a three-member group whose two co-admins run their passes at once each settle on one post-quantum successor
+    (the two-commit race itself is marmot-session's), with chat lists,
     unread counts and timelines free of kinds 462/463 and messaging afterwards. Compiled only with
     `pq-ciphersuites-experimental`; ignored without `test-policy-overrides` (`just simulator-pq-auto-upgrade`).
 

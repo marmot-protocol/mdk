@@ -8,8 +8,11 @@
 //! Each device's first maintenance pass after it opens reads every group's
 //! readiness, so the admins reopen to notice Bob's refreshed leaves. With
 //! MDK's default tiers only the direct message upgrades; once both co-admins
-//! turn the multi-member tier on, their passes fire at the same instant and
-//! the group settles on one successor. The `ReInit` requests and offers
+//! turn the multi-member tier on, their passes run at the same instant and
+//! the group settles on one successor. Real sockets cannot make both admins
+//! commit at one epoch, so a run may have one committer; marmot-session's
+//! `co_admins_committing_at_once_settle_on_one_successor` owns that race. The
+//! `ReInit` requests and offers
 //! (kinds 462 and 463) never show in a chat list, an unread count or a
 //! timeline.
 //!
@@ -271,8 +274,9 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     );
 
     // Both co-admins turn the multi-member tier on. Each reopened runtime
-    // finds the group ready on its first pass; their later passes fire at
-    // the same instant, and the group settles on one successor.
+    // finds the group ready on its first pass; their later passes run at the
+    // same instant, and the group settles on one successor whichever of them
+    // commits.
     subject
         .reopen_post_quantum("alice", ReInitAutoUpgradeTiers::all())
         .await?;

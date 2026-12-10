@@ -253,6 +253,17 @@ mod reinit_auto_upgrade {
             bob_suites: &[u16],
             tiers: ReInitAutoUpgradeTiers,
         ) -> Self {
+            Self::direct_message_with_admins(alice_suites, bob_suites, tiers, false).await
+        }
+
+        /// [`Self::direct_message`], with Bob a second admin when
+        /// `bob_admin`.
+        async fn direct_message_with_admins(
+            alice_suites: &[u16],
+            bob_suites: &[u16],
+            tiers: ReInitAutoUpgradeTiers,
+            bob_admin: bool,
+        ) -> Self {
             let dir = relaxed_storage_dir().unwrap();
             let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
             let clock = || {
@@ -279,7 +290,15 @@ mod reinit_auto_upgrade {
             ))
             .unwrap();
             let bob_kp = bob.fresh_key_package().await.unwrap();
-            let welcome = welcome_for_key_package(&mut alice, &bob.self_id(), bob_kp, "direct message").await;
+            let admins = if bob_admin { vec![bob.self_id()] } else { Vec::new() };
+            let welcome = welcome_for_key_package_with_admins(
+                &mut alice,
+                &bob.self_id(),
+                bob_kp,
+                "direct message",
+                admins,
+            )
+            .await;
             let joined = bob.ingest(welcome).await.unwrap();
             let group_id = joined_group(&joined);
             let wall = Arc::new(TestWallClock::new(REINIT_START));
@@ -525,6 +544,86 @@ mod reinit_auto_upgrade {
     }
 
     const BOTH_SUITES: [u16; 2] = [DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE];
+
+    /// Two admins that both upgrade a group commit their `ReInit`s at the
+    /// same epoch, before either sees the other's. Convergence keeps one;
+    /// only its committer completes Phase 2, and the other admin joins that
+    /// one successor from its Welcome.
+    #[tokio::test]
+    async fn co_admins_committing_at_once_settle_on_one_successor() {
+        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            true,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.exchange().await;
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        let (to_bob, to_alice) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        let answered = noticed + 2 * REINIT_DELAY_SECS;
+        fixture.run_at(answered).await;
+        let (to_bob, to_alice) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
+        assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
+        fixture.run_at(answered).await;
+
+        // Both Commit before either delivers: two staged ReInits at one epoch.
+        fixture.run_at(answered + REINIT_DELAY_SECS).await;
+        for device in [&fixture.alice, &fixture.bob] {
+            let maintenance = device
+                .runtime
+                .session()
+                .group_maintenance(&group_id)
+                .unwrap()
+                .unwrap();
+            assert!(maintenance.reinit_request.is_some(), "both admins committed");
+        }
+        fixture.exchange().await;
+        fixture.alice.settle(&group_id).await;
+        fixture.bob.settle(&group_id).await;
+        let tombstones = [&fixture.alice, &fixture.bob].map(|device| {
+            device
+                .runtime
+                .group_record(&group_id)
+                .unwrap()
+                .reinitialized
+                .expect("settled Reinitialized")
+        });
+        assert_eq!(tombstones[0].new_group_id, tombstones[1].new_group_id);
+        assert_eq!(tombstones[0].primary_creator, tombstones[1].primary_creator);
+
+        // Only the winner owes Phase 2; the other admin joins its successor.
+        let alice_id = fixture.alice.runtime.session().self_id();
+        let bob_id = fixture.bob.runtime.session().self_id();
+        let alice_won = tombstones[0].primary_creator == alice_id;
+        let (before_to_bob, before_to_alice) =
+            (fixture.alice.welcomes_to(&bob_id), fixture.bob.welcomes_to(&alice_id));
+        fixture.run_at(answered + REINIT_DELAY_SECS + 1).await;
+        let (winner, loser, loser_id, before) = if alice_won {
+            assert_eq!(fixture.bob.welcomes_to(&alice_id), before_to_alice);
+            (&fixture.alice, &mut fixture.bob, bob_id, before_to_bob)
+        } else {
+            assert_eq!(fixture.alice.welcomes_to(&bob_id), before_to_bob);
+            (&fixture.bob, &mut fixture.alice, alice_id, before_to_alice)
+        };
+        assert_eq!(winner.welcomes_to(&loser_id), before + 1);
+        let welcome = winner.adapter.publishes().into_iter().rev().find_map(|p| {
+            matches!(
+                &p.message.envelope,
+                TransportEnvelope::Welcome { recipient } if *recipient == loser_id
+            )
+            .then_some(p.message)
+        });
+        let joined = loser.join(welcome.expect("the G_new Welcome")).await;
+        assert_eq!(joined, tombstones[0].new_group_id);
+    }
 
     /// Run Alice's and Bob's passes well past every delay and assert Alice
     /// neither scheduled nor sent an upgrade.
