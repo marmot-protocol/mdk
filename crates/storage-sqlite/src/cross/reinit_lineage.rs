@@ -7,7 +7,7 @@
 //! attachments, read state, chat age, and unread dirty markers) once `G_new` is projected.
 
 use crate::base::connection::CachedSql;
-use crate::protocol::storage::reinit_lineage::list_group_reinit_lineage_tx;
+use crate::protocol::storage::reinit_lineage::row_to_lineage_edge;
 use crate::{SqliteAccountStorage, SqliteResultExt};
 use cgka_traits::group::GroupReInitLineageEdge;
 use cgka_traits::storage::{StorageError, StorageResult};
@@ -144,17 +144,7 @@ impl SqliteAccountStorage {
     ) -> StorageResult<Vec<StitchedReInitEdge>> {
         let pending = {
             let conn = self.lock()?;
-            let has_lineage: bool = conn
-                .query_row_cached(
-                    "SELECT EXISTS(SELECT 1 FROM cgka_group_reinit_lineage)",
-                    [],
-                    |row| row.get(0),
-                )
-                .storage()?;
-            if !has_lineage {
-                return Ok(Vec::new());
-            }
-            let edges = list_group_reinit_lineage_tx(&conn)?;
+            let edges = list_stitch_candidate_edges_tx(&conn)?;
             let mut pending = Vec::new();
             for edge in edges {
                 if !edge_needs_stitch_tx(&conn, &edge)? {
@@ -537,6 +527,41 @@ fn would_form_continuity_cycle_tx(
     Ok(false)
 }
 
+/// The lineage edges a stitch pass might still have work for: those whose
+/// successor is projected and whose predecessor either has no continuity edge
+/// yet or is not yet flagged reinitialized. A superset of
+/// [`edge_needs_stitch_tx`], read in one query, so a checkpoint where every
+/// edge is already stitched does no per-edge work.
+fn list_stitch_candidate_edges_tx(conn: &Connection) -> StorageResult<Vec<GroupReInitLineageEdge>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT lineage.predecessor_group_id, lineage.successor_group_id,
+                    lineage.old_group_epoch, lineage.new_ciphersuite, lineage.authenticated_at
+             FROM cgka_group_reinit_lineage AS lineage
+             WHERE EXISTS (
+                     SELECT 1 FROM account_groups
+                     WHERE group_id_hex = lower(hex(lineage.successor_group_id))
+                   )
+               AND (
+                     NOT EXISTS (
+                       SELECT 1 FROM app_group_reinit_continuity
+                       WHERE predecessor_group_id_hex = lower(hex(lineage.predecessor_group_id))
+                     )
+                     OR EXISTS (
+                       SELECT 1 FROM account_groups
+                       WHERE group_id_hex = lower(hex(lineage.predecessor_group_id))
+                         AND reinitialized = 0
+                     )
+                   )
+             ORDER BY lineage.authenticated_at ASC, lineage.predecessor_group_id ASC",
+        )
+        .storage()?;
+    stmt.query_map([], row_to_lineage_edge)
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()
+}
+
 fn edge_needs_stitch_tx(conn: &Connection, edge: &GroupReInitLineageEdge) -> StorageResult<bool> {
     let pred_hex = hex::encode(edge.predecessor_group_id.as_slice());
     let succ_hex = hex::encode(edge.successor_group_id.as_slice());
@@ -647,6 +672,10 @@ fn stitch_single_edge_tx(
     } else {
         0
     };
+    // Retire the predecessor's push state with its flag: a crash before the
+    // app layer's post-stitch pass must not leave a share owed to it, such as
+    // the one an earlier edge of the same pass queued while it was the head.
+    crate::app::account_projection::retire_group_push_state_tx(conn, &pred_hex)?;
 
     let inserted = insert_app_continuity_edge_tx(
         conn,
@@ -680,6 +709,14 @@ fn stitch_single_edge_tx(
         params![&head_hex],
     )
     .storage()?;
+    // Queue the head's push share with the edge, so a crash before the app
+    // layer's post-stitch pass cannot lose it.
+    crate::app::account_projection::queue_push_registration_share_for_group_tx(
+        conn,
+        None,
+        &head_hex,
+        stitched_at.saturating_mul(1000),
+    )?;
 
     Ok(Some(StitchedReInitEdge {
         predecessor_group_id_hex: pred_hex,
@@ -2672,5 +2709,27 @@ mod tests {
                 .plaintext,
             "recovery after edit"
         );
+    }
+
+    #[test]
+    fn a_checkpoint_with_every_lineage_edge_stitched_reads_no_edge_by_edge() {
+        // mdk#4181: every sync checkpoint runs the stitch pass. Once every
+        // edge is stitched the pass finds nothing to do in one query, rather
+        // than re-validating each edge with several lookups.
+        // 64 stitched chats: one candidate query costs about 2,000 VM steps;
+        // validating each edge on its own cost about 7,200.
+        use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measured};
+        let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        for chat in 0..64u8 {
+            store.stitch_reinit_chat_for_test(
+                &hex::encode([chat; 16]),
+                &hex::encode([chat.wrapping_add(128); 16]),
+            );
+        }
+        let stitched = measured(&store, "steady-state stitch pass", 3_000, || {
+            store.stitch_all_pending_reinit_continuity(30).unwrap()
+        });
+        assert!(stitched.is_empty());
     }
 }

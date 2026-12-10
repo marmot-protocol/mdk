@@ -111,10 +111,16 @@ commits. Its due time is durable in `GroupMaintenanceState`, and nothing frozen 
 App-layer MLS `ReInit` continuity ([`crates/marmot-app/src/client/projection.rs`](../../crates/marmot-app/src/client/projection.rs)
 `stitch_reinit_continuity_and_sync`) likewise sits strictly above the single-group state machines in
 `ConvergenceLifecycle.tla` and introduces no new engine lifecycle transitions or Tamarin protocol states: stitching runs
-only *after* `Engine` has cryptographically verified `ReInit`, joined the successor via resumption PSK, and committed its
-checkpoint (`save_state_and_ack` / `reconcile_hydrated_account_state`), recording post-stitch `pending_stitch_*` work in
-memory for immediate retry on the live client while the durable `app_group_reinit_continuity` rows persist across
-restarts. Explicit convergence retry redirection (`AppClient::resolve_group_id`) targets only joined, stitched
+only *after* `Engine` has committed the successor and its checkpoint (`save_state_and_ack` /
+`reconcile_hydrated_account_state`), either by cryptographically verifying a `ReInit` Welcome and joining via resumption
+PSK, or by creating the successor locally from a settled, terminal predecessor in Phase 2. Each stitched edge commits
+its continuity row, the predecessor's `reinitialized` flag and push-state retirement, and the head's push-registration
+share in one transaction. The remaining post-stitch `pending_stitch_*` work (in-memory push caches, head refresh) is
+held in memory for immediate retry on the live client and is not rebuilt from the continuity rows after a restart,
+where those caches start empty. Stitching is not a lifecycle
+action of its own: an edge recorded while a client is idle stitches at that client's next sync, save, open, or catch-up
+checkpoint, so its continuity is eventual under the same fairness that drives those checkpoints, with no separate
+retry timer. Explicit convergence retry redirection (`AppClient::resolve_group_id`) targets only joined, stitched
 successors (keeping unjoined `Reinitialized` predecessors terminal on exact-hop inspection), and retiring a predecessor
 preserves `NoFrozenPassWhileRemoved` and `SelfRemoveWakePreserved` on the active successor head.
 

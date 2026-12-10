@@ -8,7 +8,9 @@ use cgka_traits::types::{EpochId, GroupId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
-fn row_to_edge(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupReInitLineageEdge> {
+pub(crate) fn row_to_lineage_edge(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<GroupReInitLineageEdge> {
     let predecessor_group_id = GroupId::new(row.get::<_, Vec<u8>>(0)?);
     let successor_group_id = GroupId::new(row.get::<_, Vec<u8>>(1)?);
     let old_group_epoch_i64 = row.get::<_, i64>(2)?;
@@ -41,7 +43,7 @@ pub(crate) fn reinit_successor_tx(
          FROM cgka_group_reinit_lineage
          WHERE predecessor_group_id = ?1",
         params![group_id.as_slice()],
-        row_to_edge,
+        row_to_lineage_edge,
     )
     .optional()
     .storage()
@@ -56,7 +58,7 @@ pub(crate) fn reinit_predecessor_tx(
          FROM cgka_group_reinit_lineage
          WHERE successor_group_id = ?1",
         params![group_id.as_slice()],
-        row_to_edge,
+        row_to_lineage_edge,
     )
     .optional()
     .storage()
@@ -141,7 +143,7 @@ pub(crate) fn list_group_reinit_lineage_tx(
              ORDER BY authenticated_at ASC, predecessor_group_id ASC",
         )
         .storage()?;
-    stmt.query_map([], row_to_edge)
+    stmt.query_map([], row_to_lineage_edge)
         .storage()?
         .collect::<Result<Vec<_>, _>>()
         .storage()

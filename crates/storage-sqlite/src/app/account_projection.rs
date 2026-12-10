@@ -1865,21 +1865,7 @@ impl SqliteAppStorage {
                 )
                 .storage()?
                 > 0;
-            for table in [
-                "pending_push_registration_shares",
-                "pending_push_registration_removals",
-                "group_push_gossip_state",
-                "group_push_tokens",
-                "group_push_token_tombstones",
-                "group_push_tokens_v2",
-                "group_push_token_tombstones_v2",
-            ] {
-                conn.execute_cached(
-                    &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
-                    params![group_id_hex.as_ref()],
-                )
-                .storage()?;
-            }
+            retire_group_push_state_tx(&conn, group_id_hex.as_ref())?;
             Ok(updated)
         })
     }
@@ -3083,43 +3069,12 @@ impl SqliteAppStorage {
     ) -> StorageResult<bool> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            let queued = conn
-                .execute_cached(
-                    "INSERT INTO pending_push_registration_shares (
-                        group_id_hex, token_fingerprint, registration_updated_at_ms,
-                        queued_at_ms, last_attempted_at_ms
-                     )
-                     SELECT account_groups.group_id_hex,
-                            push_registration.token_fingerprint,
-                            push_registration.updated_at_ms, ?3, NULL
-                     FROM account_groups
-                     CROSS JOIN push_registration
-                     JOIN notification_settings
-                       ON notification_settings.account_label = push_registration.account_label
-                     WHERE account_groups.group_id_hex = ?2
-                       AND account_groups.self_membership = 'member'
-                       AND account_groups.reinitialized = 0
-                       AND push_registration.account_label = ?1
-                       AND notification_settings.native_push_enabled = 1
-                     ON CONFLICT(group_id_hex) DO UPDATE SET
-                        token_fingerprint = excluded.token_fingerprint,
-                        registration_updated_at_ms = excluded.registration_updated_at_ms,
-                        queued_at_ms = excluded.queued_at_ms,
-                        last_attempted_at_ms = NULL",
-                    params![account_label, group_id_hex.as_ref(), queued_at_ms],
-                )
-                .storage()?
-                > 0;
-            if queued {
-                conn.execute_cached(
-                    "UPDATE push_registration SET last_shared_at_ms = NULL
-                     WHERE account_label = ?1",
-                    params![account_label],
-                )
-                .storage()?;
-            }
-            Ok(queued)
+            queue_push_registration_share_for_group_tx(
+                &*self.lock()?,
+                Some(account_label),
+                group_id_hex.as_ref(),
+                queued_at_ms,
+            )
         })
     }
 
@@ -5464,6 +5419,80 @@ pub(crate) fn load_account_groups(
     }
 
     Ok(groups)
+}
+
+/// Delete a reinitialized group's queued push shares and removals, gossip
+/// state, and cached tokens, so no push work stays owed to a group that no
+/// longer carries messages.
+pub(crate) fn retire_group_push_state_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+) -> StorageResult<()> {
+    for table in [
+        "pending_push_registration_shares",
+        "pending_push_registration_removals",
+        "group_push_gossip_state",
+        "group_push_tokens",
+        "group_push_token_tombstones",
+        "group_push_tokens_v2",
+        "group_push_token_tombstones_v2",
+    ] {
+        conn.execute_cached(
+            &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+            params![group_id_hex],
+        )
+        .storage()?;
+    }
+    Ok(())
+}
+
+/// Queue the current push registration's share with `group_id_hex` when that
+/// group is a live chat this account is a member of and native push is on.
+/// `account_label` narrows the registration; `None` takes the database's own
+/// (one account per database), for callers that run below the account layer,
+/// such as a `ReInit` stitch.
+pub(crate) fn queue_push_registration_share_for_group_tx(
+    conn: &Connection,
+    account_label: Option<&str>,
+    group_id_hex: &str,
+    queued_at_ms: i64,
+) -> StorageResult<bool> {
+    let queued = conn
+        .execute_cached(
+            "INSERT INTO pending_push_registration_shares (
+                group_id_hex, token_fingerprint, registration_updated_at_ms,
+                queued_at_ms, last_attempted_at_ms
+             )
+             SELECT account_groups.group_id_hex,
+                    push_registration.token_fingerprint,
+                    push_registration.updated_at_ms, ?3, NULL
+             FROM account_groups
+             CROSS JOIN push_registration
+             JOIN notification_settings
+               ON notification_settings.account_label = push_registration.account_label
+             WHERE account_groups.group_id_hex = ?2
+               AND account_groups.self_membership = 'member'
+               AND account_groups.reinitialized = 0
+               AND (?1 IS NULL OR push_registration.account_label = ?1)
+               AND notification_settings.native_push_enabled = 1
+             ON CONFLICT(group_id_hex) DO UPDATE SET
+                token_fingerprint = excluded.token_fingerprint,
+                registration_updated_at_ms = excluded.registration_updated_at_ms,
+                queued_at_ms = excluded.queued_at_ms,
+                last_attempted_at_ms = NULL",
+            params![account_label, group_id_hex, queued_at_ms],
+        )
+        .storage()?
+        > 0;
+    if queued {
+        conn.execute_cached(
+            "UPDATE push_registration SET last_shared_at_ms = NULL
+             WHERE ?1 IS NULL OR account_label = ?1",
+            params![account_label],
+        )
+        .storage()?;
+    }
+    Ok(queued)
 }
 
 #[cfg(test)]

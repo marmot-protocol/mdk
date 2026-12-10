@@ -3210,6 +3210,90 @@ fn current_push_registration_share_requeues_a_completed_revision() {
 }
 
 #[test]
+fn a_reinit_stitch_queues_the_heads_push_share_with_the_edge() {
+    // mdk#4181: each stitch that makes a chat's successor its head queues the
+    // head's push share and retires its predecessor's in the same
+    // transaction, so a crash right after a pass commits leaves a share owed
+    // to the final head only, not to a hop an earlier edge made head.
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let store = storage.app_storage();
+    store
+        .upsert_push_registration(
+            AccountPushRegistration {
+                account_label: "alice".to_owned(),
+                account_id_hex: "11".repeat(32),
+                platform: 1,
+                token_fingerprint: "fp".to_owned(),
+                server_pubkey_hex: "22".repeat(32),
+                relay_hint: None,
+                created_at_ms: 10,
+                updated_at_ms: 10,
+                last_shared_at_ms: None,
+            },
+            vec![1],
+        )
+        .unwrap();
+    store
+        .set_native_push_enabled("alice", &"11".repeat(32), true)
+        .unwrap();
+    assert!(
+        store
+            .mark_push_registration_shared("alice", "fp", 10, 11)
+            .unwrap()
+    );
+    let hops = ["aa".repeat(16), "bb".repeat(16), "cc".repeat(16)];
+    for hop in &hops {
+        storage
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES(?1, '', 0)",
+                [hop],
+            )
+            .unwrap();
+    }
+    for (at, pair) in hops.windows(2).enumerate() {
+        storage
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: cgka_traits::types::GroupId::new(
+                    hex::decode(&pair[0]).unwrap(),
+                ),
+                successor_group_id: cgka_traits::types::GroupId::new(
+                    hex::decode(&pair[1]).unwrap(),
+                ),
+                old_group_epoch: EpochId(4),
+                new_ciphersuite: 0x0021,
+                authenticated_at: cgka_traits::transport::Timestamp(20 + at as u64),
+            })
+            .unwrap();
+    }
+
+    assert_eq!(
+        storage
+            .stitch_all_pending_reinit_continuity(30)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    assert_eq!(
+        store.pending_push_registration_shares("fp", 10).unwrap(),
+        vec![hops[2].clone()]
+    );
+    assert_eq!(
+        store
+            .push_registration("alice")
+            .unwrap()
+            .unwrap()
+            .registration
+            .last_shared_at_ms,
+        None
+    );
+}
+
+#[test]
 fn push_registration_rotation_and_clear_queue_durable_removals() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     store

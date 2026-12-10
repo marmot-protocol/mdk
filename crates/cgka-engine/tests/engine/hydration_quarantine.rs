@@ -640,6 +640,7 @@ struct FlakyGroupRecordStorage {
     fail_list_queued_outbound_intents: Arc<AtomicBool>,
     fail_disband_request: Arc<AtomicBool>,
     close_after_key_package_scan: Arc<AtomicBool>,
+    fail_private_key_package_list: Arc<AtomicBool>,
     before_key_package_scan: Arc<Mutex<Option<ForeignWrite>>>,
     sqlite_reads: Arc<AtomicBool>,
     snapshot_refusal: Arc<Mutex<Option<SnapshotRefusal>>>,
@@ -660,6 +661,7 @@ impl FlakyGroupRecordStorage {
             fail_list_queued_outbound_intents: Arc::new(AtomicBool::new(false)),
             fail_disband_request: Arc::new(AtomicBool::new(false)),
             close_after_key_package_scan: Arc::new(AtomicBool::new(false)),
+            fail_private_key_package_list: Arc::new(AtomicBool::new(false)),
             before_key_package_scan: Arc::new(Mutex::new(None)),
             sqlite_reads: Arc::new(AtomicBool::new(false)),
             snapshot_refusal: Arc::new(Mutex::new(None)),
@@ -691,6 +693,12 @@ impl FlakyGroupRecordStorage {
     /// Whether the selected crash point was reached.
     fn crashed(&self) -> bool {
         self.inner.is_closed()
+    }
+
+    /// Fail every listing of the private KeyPackage records.
+    fn set_fail_private_key_package_list(&self, fail: bool) {
+        self.fail_private_key_package_list
+            .store(fail, Ordering::SeqCst);
     }
 
     /// Close the database once the next KeyPackage scan has read its rows,
@@ -771,6 +779,36 @@ impl FlakyGroupRecordStorage {
     }
 }
 
+impl PrivateKeyPackageStorage for FlakyGroupRecordStorage {
+    fn put_issued_private_key_package(
+        &self,
+        record: &cgka_traits::storage::IssuedPrivateKeyPackage,
+    ) -> StorageResult<()> {
+        self.inner.put_issued_private_key_package(record)
+    }
+
+    fn issued_private_key_package(
+        &self,
+        key_package_ref: &[u8],
+    ) -> StorageResult<Option<cgka_traits::storage::IssuedPrivateKeyPackage>> {
+        self.inner.issued_private_key_package(key_package_ref)
+    }
+
+    fn list_issued_private_key_packages(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::storage::IssuedPrivateKeyPackage>> {
+        if self.fail_private_key_package_list.load(Ordering::SeqCst) {
+            return Err(StorageError::Busy("private key package list".into()));
+        }
+        self.inner.list_issued_private_key_packages()
+    }
+
+    fn delete_issued_private_key_package(&self, key_package_ref: &[u8]) -> StorageResult<()> {
+        self.inner
+            .delete_issued_private_key_package(key_package_ref)
+    }
+}
+
 impl CommittedRosterStorage for FlakyGroupRecordStorage {
     fn committed_roster(&self, group_id: &GroupId) -> StorageResult<Option<CommittedRoster>> {
         self.inner.committed_roster(group_id)
@@ -791,6 +829,9 @@ impl CommittedRosterStorage for FlakyGroupRecordStorage {
 }
 
 impl GroupStorage for FlakyGroupRecordStorage {
+    fn forget_group_local(&self, id: &GroupId, at: cgka_traits::Timestamp) -> StorageResult<bool> {
+        self.inner.forget_group_local(id, at)
+    }
     fn invitation_admission(
         &self,
         id: &GroupId,
@@ -1532,7 +1573,7 @@ impl StorageProvider for FlakyGroupRecordStorage {
 
     fn private_key_package_storage(&self) -> Option<&dyn PrivateKeyPackageStorage> {
         if self.sqlite_reads.load(Ordering::SeqCst) {
-            self.inner.private_key_package_storage()
+            Some(self)
         } else {
             None
         }
@@ -1800,6 +1841,38 @@ fn a_private_key_package_issued_during_the_ownership_read_is_never_listed() {
 
     assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 2);
     assert_eq!(engine.durably_owned_key_packages().unwrap(), owned);
+}
+
+/// mdk#4181: the ReInit offer sweep that follows a forget is cleanup after
+/// the committed wipe. When it fails, the forget still reports what happened
+/// (the group is gone) instead of an error for a wipe already on disk.
+#[test]
+fn a_forget_whose_offer_sweep_fails_still_reports_the_wipe() {
+    let storage =
+        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"))
+            .with_sqlite_reads();
+    let mut alice = build_current_flaky_engine(storage.clone(), b"alice-forget-sweep");
+    let (group_id, _) = alice
+        .create_group(CreateGroupRequest {
+            name: "forget sweep".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .expect("create current-profile group");
+
+    storage.set_fail_private_key_package_list(true);
+    assert!(
+        alice
+            .forget_group_local(&group_id)
+            .expect("forget reports the wipe")
+    );
+    storage.set_fail_private_key_package_list(false);
+
+    assert!(alice.group_record(&group_id).is_err());
+    assert!(storage.inner.get_group(&group_id).is_err());
 }
 
 #[test]
