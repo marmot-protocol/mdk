@@ -756,6 +756,7 @@ c_enum! {
         Recovering,
         Unrecoverable,
         Disbanded,
+        Reinitialized,
     }
 }
 
@@ -884,6 +885,8 @@ c_mirror! {
         opt_rec disband_request: MarmotDisbandRequest,
         /// Hide the composer permanently for this group id when terminal.
         copy disbanded: bool,
+        /// Hide the composer permanently when this group has been upgraded via ReInit.
+        copy reinitialized: bool,
         opt_str welcomer_account_id_hex,
         opt_str via_welcome_message_id_hex,
         /// The pending leave is blocked: this account is the last active
@@ -1603,6 +1606,7 @@ mod tests {
                 reason: DisbandFailureReasonFfi::NoLongerAdmin,
             }),
             disbanded: false,
+            reinitialized: false,
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
             leave_blocked: true,
@@ -1621,6 +1625,11 @@ mod tests {
         assert!(mirror.has_leave_requested_at_ms);
         assert_eq!(mirror.leave_requested_at_ms, 1_700_000_000_123);
         assert!(mirror.leave_blocked);
+        assert!(!mirror.reinitialized);
+        assert_eq!(
+            MarmotGroupLifecycleState::from(GroupLifecycleStateFfi::Reinitialized),
+            MarmotGroupLifecycleState::Reinitialized
+        );
         assert!(mirror.encrypted_media.has_version);
         assert_eq!(
             mirror.encrypted_media.version,

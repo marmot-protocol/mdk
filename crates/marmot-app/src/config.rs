@@ -241,6 +241,15 @@ pub struct MarmotAppConfig {
     /// capability advertisement (`0x0001` primary plus any derived secondary
     /// suites). Empty defaults the session runtime to `[0x0001]`.
     pub supported_ciphersuites: Vec<u16>,
+    /// Policy governing legacy `kind 444` Welcome rumors on receive.
+    /// Defaults to [`cgka_traits::peeler::WelcomeReceivePolicy::Transitional`]
+    /// (accept both `kind 442` and `kind 444`).
+    pub welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy,
+    /// Post-quantum / v2 push policy: fail closed against `marmot-push-v1`
+    /// fallback and reject inbound `marmot-push-v1` gossip in all groups.
+    /// Groups requiring `0x8011` or using a PQ ciphersuite already enforce
+    /// this policy unconditionally.
+    pub require_push_v2_only: bool,
 }
 
 /// Compiled or app-level default collector URLs for product analytics and
@@ -292,6 +301,8 @@ impl Default for MarmotAppConfig {
             dev_fail_published_app_message_acknowledgement: false,
             directory_search_fallback_seeds: Vec::new(),
             supported_ciphersuites: Vec::new(),
+            welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy::Transitional,
+            require_push_v2_only: false,
         }
     }
 }
@@ -326,6 +337,15 @@ impl MarmotAppConfig {
     /// Configure supported MLS ciphersuite ids (16-bit IANA values).
     pub fn with_supported_ciphersuites(mut self, suites: impl IntoIterator<Item = u16>) -> Self {
         self.supported_ciphersuites = suites.into_iter().collect();
+        self
+    }
+
+    /// Configure the policy for receiving legacy classical `kind 444` Welcomes.
+    pub fn with_welcome_receive_policy(
+        mut self,
+        policy: cgka_traits::peeler::WelcomeReceivePolicy,
+    ) -> Self {
+        self.welcome_receive_policy = policy;
         self
     }
 
@@ -526,6 +546,13 @@ impl MarmotAppConfig {
     /// test-policy builds. Normal builds ignore this field.
     pub fn with_dev_fail_published_app_message_acknowledgement(mut self) -> Self {
         self.dev_fail_published_app_message_acknowledgement = true;
+        self
+    }
+
+    /// Reject `marmot-push-v1` fallback and inbound `marmot-push-v1` gossip
+    /// across every group opened under this configuration.
+    pub fn with_require_push_v2_only(mut self, enabled: bool) -> Self {
+        self.require_push_v2_only = enabled;
         self
     }
 }

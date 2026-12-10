@@ -32,7 +32,16 @@ impl SqliteAccountStorage {
     /// causally newer chat message to re-create it. A terminal group is
     /// different: its live MLS state is already erased, so this transaction also
     /// removes the full `cgka_groups` row and retains only
-    /// `cgka_disband_tombstones` as the permanent anti-resurrection guard. The
+    /// `cgka_disband_tombstones` or `cgka_group_reinit_lineage` as the
+    /// permanent anti-resurrection / anti-rollback guard (explicit
+    /// `forget_group_local_data` clears this group's own disband tombstone and
+    /// outgoing lineage edge; incoming edges from a wiped predecessor are
+    /// retained). For a stitched `ReInit` chain in
+    /// `app_group_reinit_continuity`, wiping or forgetting a head group also
+    /// wipes all stitched predecessors (preserving `cgka_group_reinit_lineage` on
+    /// non-forget local wipes), while wiping or forgetting a predecessor
+    /// detaches its prefix and re-anchors the surviving head's read order
+    /// class. The
     /// logical wipe and a durable WAL checkpoint intent commit together under
     /// `secure_delete = ON`. If `wal_checkpoint(TRUNCATE)` is blocked by a reader,
     /// the committed result is returned with `erasure_pending`; a retry recovers
@@ -92,13 +101,13 @@ impl SqliteAccountStorage {
                 // the account-local device-sync preparations below.
                 let reset_device_sync =
                     forget && active_trusted_device_group_forget(&tx, group_id_hex, &group_id)?;
-                let mut deleted =
-                    retire_all_encrypted_media_secrets_for_group_tx(&tx, group_id_hex)?;
+                let mut deleted = 0usize;
                 // The row is the only record of the chat's invitation standing.
                 // The frontier keeps it so a newer message that recreates the
                 // chat does not turn an unanswered invitation into an
                 // accepted one (mdk#3555).
                 let (
+                    account_group_existed,
                     prior_nostr_routes_json,
                     mut pending_confirmation,
                     mut welcomer_account_id_hex,
@@ -112,6 +121,7 @@ impl SqliteAccountStorage {
                         params![group_id_hex],
                         |row| {
                             Ok((
+                                true,
                                 row.get::<_, String>(0)?,
                                 Some(row.get::<_, bool>(1)?),
                                 row.get::<_, Option<String>>(2)?,
@@ -121,7 +131,7 @@ impl SqliteAccountStorage {
                     )
                     .optional()
                     .storage()?
-                    .unwrap_or_else(|| ("[]".to_owned(), None, None, None));
+                    .unwrap_or_else(|| (false, "[]".to_owned(), None, None, None));
                 // A replacement Welcome (generated or un-generated) can commit
                 // in MLS while its app checkpoint fails, leaving `account_groups`
                 // on the old copy's standing until the queued `GroupJoined`
@@ -174,55 +184,57 @@ impl SqliteAccountStorage {
                         }
                     }
                 }
-                deleted = deleted.saturating_add(
-                    tx.execute_cached(
-                        "DELETE FROM pending_application_events WHERE group_id = ?1",
-                        params![&group_id],
-                    )
-                    .storage()?,
-                );
-                for table in [
-                    "app_events",
-                    "message_timeline",
-                    "conversation_read_state",
-                    "chat_list_rows",
-                    "account_group_app_components",
-                    "group_push_tokens",
-                    "group_push_token_tombstones",
-                    "pending_push_registration_shares",
-                    "group_push_gossip_state",
-                    "chat_notification_settings",
-                    "encrypted_media_epoch_secret_references",
-                    "encrypted_media_epoch_secrets",
-                    "account_groups",
-                ] {
-                    deleted = deleted.saturating_add(
-                        tx.execute_cached(
-                            &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
-                            params![group_id_hex],
-                        )
-                        .storage()?,
-                    );
-                }
-                let (terminal, active, message_insert_order) = tx
+                deleted = deleted.saturating_add(wipe_hop_app_tables_tx(
+                    &tx,
+                    group_id_hex,
+                    &group_id,
+                    account_group_existed,
+                )?);
+                let (
+                    disbanded_or_lineage_predecessor,
+                    group_record,
+                    message_insert_order,
+                    has_any_continuity,
+                ) = tx
                     .query_row_cached(
                         "SELECT
-                            EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE group_id = ?1),
-                            EXISTS(SELECT 1 FROM cgka_groups WHERE id = ?1),
+                            EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE group_id = ?1)
+                                OR EXISTS(SELECT 1 FROM cgka_group_reinit_lineage WHERE predecessor_group_id = ?1),
+                            (SELECT record FROM cgka_groups WHERE id = ?1),
                             COALESCE(
                                 (SELECT MAX(insert_order) FROM cgka_messages WHERE group_id = ?1),
                                 0
-                            )",
+                            ),
+                            EXISTS(SELECT 1 FROM app_group_reinit_continuity)",
                         params![&group_id],
                         |row| {
                             Ok((
                                 row.get::<_, i64>(0)? != 0,
-                                row.get::<_, i64>(1)? != 0,
+                                row.get::<_, Option<Vec<u8>>>(1)?,
                                 row.get::<_, i64>(2)?,
+                                row.get::<_, i64>(3)? != 0,
                             ))
                         },
                     )
                     .storage()?;
+                let (has_continuity_predecessor, has_continuity_successor) = if has_any_continuity {
+                    tx.query_row_cached(
+                        "SELECT
+                            EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE successor_group_id_hex = ?1),
+                            EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = ?1)",
+                        params![group_id_hex],
+                        |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)? != 0)),
+                    )
+                    .storage()?
+                } else {
+                    (false, false)
+                };
+                let active = group_record.is_some();
+                let group_reinitialized = group_record.as_deref().is_some_and(|record| {
+                    crate::deserialize::<cgka_traits::Group>(record)
+                        .is_ok_and(|group| group.reinitialized.is_some())
+                });
+                let terminal = disbanded_or_lineage_predecessor || group_reinitialized;
                 if active && !terminal && !forget {
                     tx.execute_cached(
                         "INSERT INTO local_group_deletion_frontiers (
@@ -268,82 +280,118 @@ impl SqliteAccountStorage {
                     .storage()?;
                 }
                 if terminal && !forget {
-                    super::sibling_welcome_resends::delete_group_resends(
+                    deleted = deleted.saturating_add(wipe_terminal_hop_state_tx(
                         &tx,
-                        &cgka_traits::GroupId::new(group_id.clone()),
-                    )?;
-                    super::routes::delete_group_recovery_state(&tx, &group_id)?;
-                    crate::protocol::storage::ratchet_tree_custody::condemn_group_blobs_tx(
-                        &tx,
+                        group_id_hex,
                         &group_id,
-                        "group_wiped",
-                        0,
+                    )?);
+                    let is_lineage_predecessor = group_reinitialized
+                        || tx
+                            .query_row_cached(
+                                "SELECT EXISTS(SELECT 1 FROM cgka_group_reinit_lineage WHERE predecessor_group_id = ?1)",
+                                params![&group_id],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .storage()?
+                            != 0;
+                    if is_lineage_predecessor {
+                        mark_reinit_predecessor_detached_tx(&tx, group_id_hex)?;
+                    }
+                }
+                let (full_chain_before, surviving_head) = if has_continuity_successor {
+                    let chain =
+                        crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&tx, group_id_hex)?;
+                    let head = chain
+                        .last()
+                        .filter(|head| head.as_str() != group_id_hex)
+                        .cloned();
+                    (chain, head)
+                } else {
+                    (Vec::new(), None)
+                };
+                if !forget && has_continuity_predecessor {
+                    let chain = crate::app::reinit_lineage::reinit_predecessors_up_to_hex_tx(
+                        &tx,
+                        group_id_hex,
                     )?;
-                    deleted = deleted.saturating_add(
-                        tx.execute_cached(
-                            "DELETE FROM app_invite_plans WHERE group_id_hex = ?1",
-                            params![group_id_hex],
-                        )
-                        .storage()?,
-                    );
-                    tx.execute_cached(
-                        "DELETE FROM local_group_deletion_frontiers WHERE group_id_hex = ?1",
-                        params![group_id_hex],
-                    )
-                    .storage()?;
-                    deleted = deleted.saturating_add(
-                        tx.execute_cached(
-                            "DELETE FROM cgka_groups WHERE id = ?1",
-                            params![&group_id],
-                        )
-                        .storage()?,
-                    );
+                    for hop_hex in &chain {
+                        if hop_hex == group_id_hex {
+                            continue;
+                        }
+                        let hop_bytes = hex::decode(hop_hex).map_err(|error| {
+                            StorageError::Serialization(format!("invalid local group id: {error}"))
+                        })?;
+                        deleted = deleted.saturating_add(wipe_hop_app_tables_tx(
+                            &tx, hop_hex, &hop_bytes, true,
+                        )?);
+                        let (hop_disbanded_or_predecessor, hop_record) = tx
+                            .query_row_cached(
+                                "SELECT
+                                    EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE group_id = ?1)
+                                        OR EXISTS(SELECT 1 FROM cgka_group_reinit_lineage WHERE predecessor_group_id = ?1),
+                                    (SELECT record FROM cgka_groups WHERE id = ?1)",
+                                params![&hop_bytes],
+                                |row| {
+                                    Ok((
+                                        row.get::<_, i64>(0)? != 0,
+                                        row.get::<_, Option<Vec<u8>>>(1)?,
+                                    ))
+                                },
+                            )
+                            .storage()?;
+                        let hop_terminal = hop_disbanded_or_predecessor
+                            || hop_record.as_deref().is_some_and(|record| {
+                                crate::deserialize::<cgka_traits::Group>(record)
+                                    .is_ok_and(|group| group.reinitialized.is_some())
+                            });
+                        if hop_terminal {
+                            deleted = deleted.saturating_add(wipe_terminal_hop_state_tx(
+                                &tx, hop_hex, &hop_bytes,
+                            )?);
+                        }
+                    }
+                    for hop_hex in &chain {
+                        if hop_hex != group_id_hex {
+                            mark_reinit_predecessor_detached_tx(&tx, hop_hex)?;
+                        }
+                        cleanup_hop_continuity_tx(&tx, hop_hex)?;
+                    }
+                } else if !forget && has_continuity_successor {
+                    mark_reinit_predecessor_detached_tx(&tx, group_id_hex)?;
+                    cleanup_hop_continuity_tx(&tx, group_id_hex)?;
                 }
                 if let Some(at) = forgotten_at {
                     self.connection.note_openmls_write();
-                    deleted += tx.execute_cached(
-                        "INSERT INTO locally_forgotten_groups(group_id, forgotten_at, awaiting_welcome)
-                         VALUES (?1, ?2, 1) ON CONFLICT(group_id) DO UPDATE SET
-                         forgotten_at = MAX(locally_forgotten_groups.forgotten_at, excluded.forgotten_at),
-                         awaiting_welcome = 1 WHERE locally_forgotten_groups.awaiting_welcome = 0",
-                        params![&group_id, u64_to_i64(at.0)?],
-                    ).storage()?;
-                    crate::protocol::storage::groups::delete_group_tx(
-                        &tx,
-                        &cgka_traits::GroupId::new(group_id.clone()),
-                    )?;
-                    for table in ["cgka_welcomes", "cgka_disband_tombstones"] {
-                        tx.execute_cached(
-                            &format!("DELETE FROM {table} WHERE group_id = ?1"),
-                            params![&group_id],
-                        )
-                        .storage()?;
-                    }
-                    for table in [
-                        "local_group_deletion_frontiers",
-                        "device_groups",
-                        "device_links",
-                        "device_removals",
-                        "device_group_joins",
-                        "device_group_messages",
-                        "history_deliveries_owed",
-                        "history_deliveries_parked",
-                        "history_delivery_sends",
-                        "app_invite_plans",
-                        "app_pending_welcome_delivery",
-                        "pending_push_registration_removals",
-                        "message_drafts",
-                        "app_prepared_group_image_upload",
-                        "chat_pin_positions",
-                    ] {
-                        tx.execute_cached(
-                            &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
-                            params![group_id_hex],
-                        )
-                        .storage()?;
+                    let forget_hops = collect_forget_hops_tx(&tx, group_id_hex, &group_id)?;
+                    for (hop_hex, hop_bytes) in &forget_hops {
+                        deleted += forget_single_hop_tx(
+                            &tx,
+                            at,
+                            hop_hex,
+                            hop_bytes,
+                            hop_hex != group_id_hex,
+                        )?;
                     }
                     if reset_device_sync {
                         retire_device_sync_preparations(&tx, at)?;
+                    }
+                }
+                if let Some(head_hex) = surviving_head.as_deref() {
+                    let new_chain =
+                        crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&tx, head_hex)?;
+                    if new_chain != full_chain_before {
+                        reanchor_surviving_head_read_state_after_prefix_detach_tx(
+                            &tx,
+                            head_hex,
+                            &full_chain_before,
+                            &new_chain,
+                        )?;
+                        crate::app::chat_list::reconcile_chat_list_row_after_prefix_detach_tx(
+                            &tx,
+                            head_hex,
+                            &full_chain_before,
+                            &new_chain,
+                        )?;
                     }
                 }
                 if deleted > 0 {
@@ -470,5 +518,301 @@ fn retire_device_sync_preparations(
         params![u64_to_i64(at.0)?],
     )
     .storage()?;
+    Ok(())
+}
+
+fn wipe_hop_app_tables_tx(
+    tx: &rusqlite::Transaction<'_>,
+    hop_hex: &str,
+    hop_bytes: &[u8],
+    include_account_groups: bool,
+) -> StorageResult<usize> {
+    let mut deleted = retire_all_encrypted_media_secrets_for_group_tx(tx, hop_hex)?;
+    deleted = deleted.saturating_add(
+        tx.execute_cached(
+            "DELETE FROM pending_application_events WHERE group_id = ?1",
+            params![hop_bytes],
+        )
+        .storage()?,
+    );
+    for table in [
+        "app_events",
+        "message_timeline",
+        "conversation_read_state",
+        "chat_list_rows",
+        "account_group_app_components",
+        "group_push_tokens",
+        "group_push_token_tombstones",
+        "group_push_tokens_v2",
+        "group_push_token_tombstones_v2",
+        "pending_push_registration_shares",
+        "group_push_gossip_state",
+        "chat_notification_settings",
+        "encrypted_media_epoch_secret_references",
+        "encrypted_media_epoch_secrets",
+    ] {
+        deleted = deleted.saturating_add(
+            tx.execute_cached(
+                &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+                params![hop_hex],
+            )
+            .storage()?,
+        );
+    }
+    // Skip the redundant DELETE when the preceding `SELECT` already proved no
+    // `account_groups` row exists so local wipes stay within `replay_query_work`'s
+    // 450-VM-step budget.
+    if include_account_groups {
+        deleted = deleted.saturating_add(
+            tx.execute_cached(
+                "DELETE FROM account_groups WHERE group_id_hex = ?1",
+                params![hop_hex],
+            )
+            .storage()?,
+        );
+    }
+    Ok(deleted)
+}
+
+fn wipe_terminal_hop_state_tx(
+    tx: &rusqlite::Transaction<'_>,
+    hop_hex: &str,
+    hop_bytes: &[u8],
+) -> StorageResult<usize> {
+    let mut deleted = 0usize;
+    let hop_group_id = cgka_traits::GroupId::new(hop_bytes.to_vec());
+    super::sibling_welcome_resends::delete_group_resends(tx, &hop_group_id)?;
+    super::routes::delete_group_recovery_state(tx, hop_bytes)?;
+    crate::protocol::storage::ratchet_tree_custody::condemn_group_blobs_tx(
+        tx,
+        hop_bytes,
+        "group_wiped",
+        0,
+    )?;
+    deleted = deleted.saturating_add(
+        tx.execute_cached(
+            "DELETE FROM app_invite_plans WHERE group_id_hex = ?1",
+            params![hop_hex],
+        )
+        .storage()?,
+    );
+    tx.execute_cached(
+        "DELETE FROM local_group_deletion_frontiers WHERE group_id_hex = ?1",
+        params![hop_hex],
+    )
+    .storage()?;
+    // Keep `cgka_group_reinit_lineage` intact across terminal local wipes: like
+    // `cgka_disband_tombstones`, it acts as the permanent anti-rollback guard
+    // and is removed only by explicit `forget_group_local_data` of its
+    // predecessor.
+    deleted = deleted.saturating_add(
+        tx.execute_cached("DELETE FROM cgka_groups WHERE id = ?1", params![hop_bytes])
+            .storage()?,
+    );
+    Ok(deleted)
+}
+
+fn collect_forget_hops_tx(
+    tx: &rusqlite::Transaction<'_>,
+    group_id_hex: &str,
+    group_id: &[u8],
+) -> StorageResult<Vec<(String, Vec<u8>)>> {
+    // Walk only app-side continuity edges (`app_group_reinit_continuity`):
+    // forgetting an unstitched successor must preserve incoming
+    // `cgka_group_reinit_lineage` anti-rollback guards from wiped predecessors.
+    let mut visited = std::collections::HashSet::from([group_id_hex.to_owned()]);
+    let mut cursor = group_id_hex.to_owned();
+    let mut predecessors = Vec::new();
+    while let Some(prev_hex) =
+        crate::app::reinit_lineage::continuity_predecessor_hex_tx(tx, &cursor)?
+    {
+        if !visited.insert(prev_hex.clone()) {
+            return Err(StorageError::Corruption(
+                "cycle detected in app_group_reinit_continuity".into(),
+            ));
+        }
+        let prev_bytes = hex::decode(&prev_hex).map_err(|error| {
+            StorageError::Serialization(format!("invalid local group id: {error}"))
+        })?;
+        predecessors.push((prev_hex.clone(), prev_bytes));
+        cursor = prev_hex;
+    }
+    predecessors.reverse();
+    predecessors.push((group_id_hex.to_owned(), group_id.to_vec()));
+    Ok(predecessors)
+}
+
+fn forget_single_hop_tx(
+    tx: &rusqlite::Transaction<'_>,
+    at: cgka_traits::Timestamp,
+    hop_hex: &str,
+    hop_bytes: &[u8],
+    wipe_app_tables: bool,
+) -> StorageResult<usize> {
+    let mut deleted = 0usize;
+    if wipe_app_tables {
+        deleted = deleted.saturating_add(wipe_hop_app_tables_tx(tx, hop_hex, hop_bytes, true)?);
+    }
+    deleted += tx
+        .execute_cached(
+            "INSERT INTO locally_forgotten_groups(group_id, forgotten_at, awaiting_welcome)
+             VALUES (?1, ?2, 1) ON CONFLICT(group_id) DO UPDATE SET
+             forgotten_at = MAX(locally_forgotten_groups.forgotten_at, excluded.forgotten_at),
+             awaiting_welcome = 1 WHERE locally_forgotten_groups.awaiting_welcome = 0",
+            params![hop_bytes, u64_to_i64(at.0)?],
+        )
+        .storage()?;
+    let hop_group_id = cgka_traits::GroupId::new(hop_bytes.to_vec());
+    crate::protocol::storage::groups::delete_group_tx(tx, &hop_group_id)?;
+    deleted = deleted.saturating_add(
+        crate::protocol::storage::private_key_packages::delete_reinit_offers_for_group_tx(
+            tx,
+            &hop_group_id,
+        )?,
+    );
+    for table in ["cgka_welcomes", "cgka_disband_tombstones"] {
+        tx.execute_cached(
+            &format!("DELETE FROM {table} WHERE group_id = ?1"),
+            params![hop_bytes],
+        )
+        .storage()?;
+    }
+    // Only delete outgoing lineage edges where this group is the predecessor:
+    // forgetting an unstitched successor must preserve any wiped predecessor's
+    // `G_old -> G_new` anti-rollback guard.
+    tx.execute_cached(
+        "DELETE FROM cgka_group_reinit_lineage
+         WHERE predecessor_group_id = ?1",
+        params![hop_bytes],
+    )
+    .storage()?;
+    tx.execute_cached(
+        "DELETE FROM app_group_reinit_detached
+         WHERE predecessor_group_id_hex = ?1",
+        params![hop_hex],
+    )
+    .storage()?;
+    cleanup_hop_continuity_tx(tx, hop_hex)?;
+    for table in [
+        "local_group_deletion_frontiers",
+        "device_groups",
+        "device_links",
+        "device_removals",
+        "device_group_joins",
+        "device_group_messages",
+        "history_deliveries_owed",
+        "history_deliveries_parked",
+        "history_delivery_sends",
+        "app_invite_plans",
+        "app_pending_welcome_delivery",
+        "pending_push_registration_removals",
+        "message_drafts",
+        "app_prepared_group_image_upload",
+        "chat_pin_positions",
+    ] {
+        tx.execute_cached(
+            &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+            params![hop_hex],
+        )
+        .storage()?;
+    }
+    Ok(deleted)
+}
+
+fn mark_reinit_predecessor_detached_tx(
+    tx: &rusqlite::Transaction<'_>,
+    pred_hex: &str,
+) -> StorageResult<()> {
+    tx.execute_cached(
+        "INSERT OR IGNORE INTO app_group_reinit_detached (predecessor_group_id_hex)
+         VALUES (?1)",
+        params![pred_hex],
+    )
+    .storage()?;
+    Ok(())
+}
+
+fn cleanup_hop_continuity_tx(tx: &rusqlite::Transaction<'_>, hop_hex: &str) -> StorageResult<()> {
+    tx.execute_cached(
+        "DELETE FROM app_group_reinit_continuity
+         WHERE predecessor_group_id_hex = ?1 OR successor_group_id_hex = ?1",
+        params![hop_hex],
+    )
+    .storage()?;
+    Ok(())
+}
+
+fn reanchor_surviving_head_read_state_after_prefix_detach_tx(
+    tx: &rusqlite::Transaction<'_>,
+    head_hex: &str,
+    chain_before: &[String],
+    chain_after: &[String],
+) -> StorageResult<()> {
+    tx.execute_cached(
+        "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+        params![head_hex],
+    )
+    .storage()?;
+    let read_state: Option<(Option<String>, Option<i64>)> = tx
+        .query_row_cached(
+            "SELECT last_read_message_id_hex, last_read_order_class
+             FROM conversation_read_state
+             WHERE group_id_hex = ?1",
+            params![head_hex],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .storage()?;
+    let Some((Some(last_read_msg_hex), Some(old_class))) = read_state else {
+        return Ok(());
+    };
+    let hop_index =
+        crate::app::reinit_lineage::read_marker_origin_hop_tx(tx, chain_after, &last_read_msg_hex)?;
+    let stride = i64::from(crate::app::reinit_lineage::REINIT_HOP_ORDER_CLASS_STRIDE);
+    let hop_offset = |idx: usize| i64::from(crate::app::reinit_lineage::hop_class_offset(idx));
+    if let Some(new_hop) = hop_index {
+        let new_class = hop_offset(new_hop).saturating_add(old_class.rem_euclid(stride));
+        if new_class != old_class {
+            tx.execute_cached(
+                "UPDATE conversation_read_state
+                 SET last_read_order_class = ?2
+                 WHERE group_id_hex = ?1",
+                params![head_hex, new_class],
+            )
+            .storage()?;
+        }
+        return Ok(());
+    }
+    let removed_prefix_hops = chain_after
+        .first()
+        .and_then(|root| chain_before.iter().position(|hop| hop == root))
+        .unwrap_or(0);
+    let old_hop = usize::try_from(old_class.div_euclid(stride).max(0)).unwrap_or(0);
+    if old_hop >= removed_prefix_hops {
+        let new_class =
+            hop_offset(old_hop - removed_prefix_hops).saturating_add(old_class.rem_euclid(stride));
+        if new_class != old_class {
+            tx.execute_cached(
+                "UPDATE conversation_read_state
+                 SET last_read_order_class = ?2
+                 WHERE group_id_hex = ?1",
+                params![head_hex, new_class],
+            )
+            .storage()?;
+        }
+    } else {
+        // The marker belonged to a wiped/forgotten predecessor hop: reset its
+        // canonical order floor below any surviving message in the head.
+        tx.execute_cached(
+            "UPDATE conversation_read_state
+             SET last_read_order_class = 0,
+                 last_read_order_primary = 0,
+                 last_read_order_phase = 0,
+                 last_read_order_at = 0
+             WHERE group_id_hex = ?1",
+            params![head_hex],
+        )
+        .storage()?;
+    }
     Ok(())
 }

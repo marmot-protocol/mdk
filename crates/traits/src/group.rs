@@ -137,6 +137,11 @@ pub struct Group {
     /// cannot establish the value, and on records persisted before this field
     /// existed.
     ///
+    /// For `kind 442` post-quantum Welcomes whose NIP-59 rumor timestamp is
+    /// randomized, this records the local KeyPackage wrap-key creation time
+    /// clamped to join time (a safe lower bound for history floors and rejoin
+    /// debt retirement) and sets `local_copy_welcome_created_at_is_lower_bound`.
+    ///
     /// A **soft** signal, and only ever that. The epoch fields above are the
     /// post-peel floor: they can classify only a message the device managed to
     /// open, and the traffic published while a removed device was away never
@@ -152,15 +157,22 @@ pub struct Group {
     /// eventually lose one of those for good.
     ///
     /// Use it only where being wrong is free: see
-    /// [`Group::transport_message_predates_local_copy`].
+    /// [`Group::transport_message_predates_local_copy`], or
+    /// [`Group::exact_welcome_created_at`] when an exact Welcome timestamp is
+    /// required rather than a lower bound.
     ///
     /// The clamp is why the inviter's clock cannot become this device's
-    /// problem. The value is the NIP-59 welcome rumor's `created_at`, which no
-    /// relay validates, so an inviter running fast — or lying — would otherwise
-    /// place the floor in the future and make every later message look like
-    /// history.
+    /// problem. The value for legacy `kind 444` and sibling Welcomes is the
+    /// NIP-59 welcome rumor's `created_at`, which no relay validates, so an
+    /// inviter running fast — or lying — would otherwise place the floor in the
+    /// future and make every later message look like history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_copy_welcome_created_at: Option<crate::transport::Timestamp>,
+    /// True when [`Group::local_copy_welcome_created_at`] is only a
+    /// conservative lower bound (e.g. a `kind 442` wrap-key creation time)
+    /// rather than an exact transport-authenticated Welcome creation time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_copy_welcome_created_at_is_lower_bound: bool,
     /// Latest selected departure per roster slot, with the actual source
     /// entry/Commit. Group snapshots rewind this cause; a current entry ends
     /// it. Never an observed-ever exception for another admission or branch.
@@ -245,6 +257,15 @@ impl Group {
         self.local_copy_welcome_created_at.is_some_and(|welcome| {
             timestamp.0 < welcome.0.saturating_add(PRE_WELCOME_CLOCK_SKEW_SECS)
         })
+    }
+
+    /// Authenticated Welcome creation time when established by the transport
+    /// (`kind 444` / sibling Welcome), or `None` when absent or only a lower
+    /// bound (`kind 442` PQ Welcome).
+    pub fn exact_welcome_created_at(&self) -> Option<crate::transport::Timestamp> {
+        (!self.local_copy_welcome_created_at_is_lower_bound)
+            .then_some(self.local_copy_welcome_created_at)
+            .flatten()
     }
 }
 
@@ -437,6 +458,25 @@ pub struct GroupReInitLineage {
     /// `primary_creator` created `G_new` with `inline_ratchet_tree == false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch1_external_ratchet_tree: Option<Vec<u8>>,
+    /// True only when this local copy was installed via an authenticated Epoch-1
+    /// `ReInit` Welcome (`resumption_psk`) or verified `kind 461` sibling `ReInit`
+    /// Welcome matching `G_old.reinitialized`; false for locally created copies and
+    /// for later ordinary `Delivery` re-invites into Epoch >= 2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reinit_welcome_verified: bool,
+}
+
+/// Persisted protocol-side `G_old -> G_new` ReInit lineage edge (`cgka_group_reinit_lineage`).
+///
+/// Written only after OpenMLS cryptographically verifies the `ReInit` commit,
+/// resumption PSK binding, and `0x8010` origin/lineage for a non-device group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupReInitLineageEdge {
+    pub predecessor_group_id: GroupId,
+    pub successor_group_id: GroupId,
+    pub old_group_epoch: EpochId,
+    pub new_ciphersuite: u16,
+    pub authenticated_at: crate::transport::Timestamp,
 }
 
 /// One member of a group, as storage sees it.
@@ -471,6 +511,7 @@ mod tests {
             local_copy_install_epoch: EpochId(4),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: welcome.map(Timestamp),
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
             leaf_incarnations: BTreeMap::new(),
             reinit_offers: Vec::new(),

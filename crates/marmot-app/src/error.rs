@@ -973,7 +973,9 @@ fn engine_error_class(error: &cgka_traits::error::EngineError) -> SyncErrorClass
     use cgka_traits::error::{EngineError, PeelerError};
 
     match error {
-        EngineError::Storage(error) => storage_error_class(error),
+        EngineError::Storage(error) | EngineError::Peeler(PeelerError::Storage(error)) => {
+            storage_error_class(error)
+        }
         EngineError::MissingWelcomeKeyPackage
         | EngineError::Peeler(
             PeelerError::DecryptFailed
@@ -1049,7 +1051,10 @@ fn engine_error_kind(error: &cgka_traits::error::EngineError) -> &'static str {
     match error {
         // Reuse the storage kinds. Other transient engine failures, such as
         // unsettled recovery, retain their own privacy-safe kind.
-        cgka_traits::error::EngineError::Storage(error) => storage_error_kind(error),
+        cgka_traits::error::EngineError::Storage(error)
+        | cgka_traits::error::EngineError::Peeler(cgka_traits::error::PeelerError::Storage(
+            error,
+        )) => storage_error_kind(error),
         // Engine names come from the engine so an app tracing field and an
         // engine forensic audit row say the same word for the same failure.
         error => error.privacy_safe_kind(),

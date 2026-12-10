@@ -6,6 +6,7 @@
 //! can query "what's retryable?" without cracking engine internals.
 
 use crate::engine::{CommitOrderingPriority, OutboundWelcome, WelcomeMetadata};
+use crate::peeler::PqWelcomeWrapTarget;
 use crate::ratchet_tree_reference::{
     PendingRatchetTreeRef, RatchetTreeLocator, RatchetTreeReference,
 };
@@ -1062,58 +1063,40 @@ fn encode_stored_message_payload_v2(
             expiry,
             ratchet_tree_pending,
         } => {
+            let needs_pq_wrap = welcome
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta.pq_wrap.is_some());
             let needs_extended = matches!(origin, UnsealedWelcomeOrigin::ConfirmedCommit(_))
                 || ratchet_tree_pending.is_some()
                 || welcome
                     .metadata
                     .as_ref()
                     .is_some_and(|meta| meta.ratchet_tree_reference.is_some());
-            if needs_extended {
+            if needs_pq_wrap {
+                out.push(23);
+                encode_outbound_welcome_with_ref_and_pq_wrap(welcome, &mut out)?;
+                encode_unsealed_extended_tail(
+                    origin,
+                    key_package_ref.as_ref(),
+                    *deliver_until,
+                    key_package_event_id.as_ref(),
+                    *expiry,
+                    ratchet_tree_pending.as_ref(),
+                    &mut out,
+                )?;
+            } else if needs_extended {
                 out.push(20);
                 encode_outbound_welcome_with_ref(welcome, &mut out)?;
-                match origin {
-                    UnsealedWelcomeOrigin::StagedCommit(id) => {
-                        out.push(0);
-                        encode_var_bytes(
-                            id.as_slice(),
-                            &mut out,
-                            "unsealed Welcome origin commit id",
-                        )?;
-                    }
-                    UnsealedWelcomeOrigin::Founding => out.push(1),
-                    UnsealedWelcomeOrigin::LegacyCreate => out.push(2),
-                    UnsealedWelcomeOrigin::ConfirmedCommit(id) => {
-                        out.push(3);
-                        encode_var_bytes(
-                            id.as_slice(),
-                            &mut out,
-                            "unsealed Welcome origin commit id",
-                        )?;
-                    }
-                }
-                encode_option(key_package_ref.as_ref(), &mut out, |value, out| {
-                    encode_var_bytes(value, out, "Welcome KeyPackageRef")
-                })?;
-                encode_option(deliver_until.as_ref(), &mut out, |value, out| {
-                    out.extend_from_slice(&value.0.to_be_bytes());
-                    Ok(())
-                })?;
-                encode_option(key_package_event_id.as_ref(), &mut out, |value, out| {
-                    encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
-                })?;
-                encode_option(expiry.as_ref(), &mut out, |value, out| {
-                    if *origin != UnsealedWelcomeOrigin::Founding {
-                        return Err(invalid("expiry mark on a non-founding unsealed Welcome"));
-                    }
-                    out.push(welcome_expiry_byte(*value));
-                    Ok(())
-                })?;
-                encode_option(ratchet_tree_pending.as_ref(), &mut out, |pending, out| {
-                    out.push(pending.version);
-                    out.extend_from_slice(&pending.blob_sha256);
-                    out.extend_from_slice(&pending.blob_size.to_be_bytes());
-                    Ok(())
-                })?;
+                encode_unsealed_extended_tail(
+                    origin,
+                    key_package_ref.as_ref(),
+                    *deliver_until,
+                    key_package_event_id.as_ref(),
+                    *expiry,
+                    ratchet_tree_pending.as_ref(),
+                    &mut out,
+                )?;
             } else {
                 let has_metadata_kp_ref = welcome
                     .metadata
@@ -1354,49 +1337,7 @@ fn decode_stored_message_payload_v2(
             ratchet_tree_blob_sha256: Some(decoder.fixed_32("ratchet_tree blob sha256")?),
             rewrap_material: None,
         },
-        20 => {
-            let welcome = decoder.outbound_welcome_with_ref()?;
-            let origin = match decoder.u8("unsealed Welcome origin")? {
-                0 => UnsealedWelcomeOrigin::StagedCommit(MessageId::new(
-                    decoder.var_bytes("unsealed Welcome origin commit id")?,
-                )),
-                1 => UnsealedWelcomeOrigin::Founding,
-                2 => UnsealedWelcomeOrigin::LegacyCreate,
-                3 => UnsealedWelcomeOrigin::ConfirmedCommit(MessageId::new(
-                    decoder.var_bytes("unsealed Welcome origin commit id")?,
-                )),
-                _ => return Err(invalid("unsealed Welcome origin")),
-            };
-            let key_package_ref =
-                decoder.option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?;
-            let deliver_until = decoder
-                .option(|decoder| Ok(Timestamp(decoder.u64("Welcome delivery deadline")?)))?;
-            let key_package_event_id = decoder.option(|decoder| {
-                Ok(MessageId::new(
-                    decoder.var_bytes("Welcome KeyPackage event id")?,
-                ))
-            })?;
-            let expiry = decoder.option(|decoder| decoder.welcome_expiry())?;
-            if expiry.is_some() && origin != UnsealedWelcomeOrigin::Founding {
-                return Err(invalid("expiry mark on a non-founding unsealed Welcome"));
-            }
-            let ratchet_tree_pending = decoder.option(|decoder| {
-                Ok(PendingRatchetTreeRef {
-                    version: decoder.u8("pending ratchet_tree version")?,
-                    blob_sha256: decoder.fixed_32("pending ratchet_tree sha256")?,
-                    blob_size: decoder.u32("pending ratchet_tree blob_size")?,
-                })
-            })?;
-            StoredMessagePayload::UnsealedWelcome {
-                welcome,
-                origin,
-                key_package_ref,
-                deliver_until,
-                key_package_event_id,
-                expiry,
-                ratchet_tree_pending,
-            }
-        }
+        20 => decoder.unsealed_extended_welcome(false)?,
         21 => StoredMessagePayload::OutboundWelcome {
             message: decoder.transport_message()?,
             origin_commit_id: decoder.option(|decoder| {
@@ -1432,6 +1373,7 @@ fn decode_stored_message_payload_v2(
             })?,
             rewrap_material: Some(decoder.var_bytes("staged Welcome rewrap material")?),
         },
+        23 => decoder.unsealed_extended_welcome(true)?,
         variant => {
             return Err(invalid(format!(
                 "unknown stored-message payload variant {variant}"
@@ -1545,10 +1487,57 @@ fn welcome_expiry_byte(expiry: WelcomeExpiry) -> u8 {
 /// then its optional metadata (KeyPackage event id, relay list, optional
 /// `key_package_ref` for tag-18/20 `ReInit` offers, and optional external
 /// ratchet-tree reference when `include_ratchet_tree_ref` is true).
+fn encode_unsealed_extended_tail(
+    origin: &UnsealedWelcomeOrigin,
+    key_package_ref: Option<&Vec<u8>>,
+    deliver_until: Option<Timestamp>,
+    key_package_event_id: Option<&MessageId>,
+    expiry: Option<WelcomeExpiry>,
+    ratchet_tree_pending: Option<&PendingRatchetTreeRef>,
+    out: &mut Vec<u8>,
+) -> Result<(), StoredMessagePayloadCodecError> {
+    match origin {
+        UnsealedWelcomeOrigin::StagedCommit(id) => {
+            out.push(0);
+            encode_var_bytes(id.as_slice(), out, "unsealed Welcome origin commit id")?;
+        }
+        UnsealedWelcomeOrigin::Founding => out.push(1),
+        UnsealedWelcomeOrigin::LegacyCreate => out.push(2),
+        UnsealedWelcomeOrigin::ConfirmedCommit(id) => {
+            out.push(3);
+            encode_var_bytes(id.as_slice(), out, "unsealed Welcome origin commit id")?;
+        }
+    }
+    encode_option(key_package_ref, out, |value, out| {
+        encode_var_bytes(value, out, "Welcome KeyPackageRef")
+    })?;
+    encode_option(deliver_until.as_ref(), out, |value, out| {
+        out.extend_from_slice(&value.0.to_be_bytes());
+        Ok(())
+    })?;
+    encode_option(key_package_event_id, out, |value, out| {
+        encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
+    })?;
+    encode_option(expiry.as_ref(), out, |value, out| {
+        if *origin != UnsealedWelcomeOrigin::Founding {
+            return Err(invalid("expiry mark on a non-founding unsealed Welcome"));
+        }
+        out.push(welcome_expiry_byte(*value));
+        Ok(())
+    })?;
+    encode_option(ratchet_tree_pending, out, |pending, out| {
+        out.push(pending.version);
+        out.extend_from_slice(&pending.blob_sha256);
+        out.extend_from_slice(&pending.blob_size.to_be_bytes());
+        Ok(())
+    })
+}
+
 fn encode_outbound_welcome_fields(
     welcome: &OutboundWelcome,
     include_metadata_kp_ref: bool,
     include_ratchet_tree_ref: bool,
+    include_pq_wrap: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), StoredMessagePayloadCodecError> {
     encode_var_bytes(
@@ -1597,6 +1586,15 @@ fn encode_outbound_welcome_fields(
                 },
             )?;
         }
+        if include_pq_wrap {
+            encode_option(metadata.pq_wrap.as_ref(), out, |pq_wrap, body| {
+                body.extend_from_slice(&pq_wrap.kem_id.to_be_bytes());
+                encode_var_bytes(&pq_wrap.wrap_pk, body, "PQ Welcome wrap_pk")?;
+                encode_var_bytes(&pq_wrap.key_package_ref, body, "PQ Welcome KeyPackageRef")?;
+                body.push(pq_wrap.delivery_kind);
+                Ok(())
+            })?;
+        }
         Ok(())
     })
 }
@@ -1606,14 +1604,21 @@ fn encode_outbound_welcome_with_metadata_kp_ref(
     include_metadata_kp_ref: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), StoredMessagePayloadCodecError> {
-    encode_outbound_welcome_fields(welcome, include_metadata_kp_ref, false, out)
+    encode_outbound_welcome_fields(welcome, include_metadata_kp_ref, false, false, out)
 }
 
 fn encode_outbound_welcome_with_ref(
     welcome: &OutboundWelcome,
     out: &mut Vec<u8>,
 ) -> Result<(), StoredMessagePayloadCodecError> {
-    encode_outbound_welcome_fields(welcome, true, true, out)
+    encode_outbound_welcome_fields(welcome, true, true, false, out)
+}
+
+fn encode_outbound_welcome_with_ref_and_pq_wrap(
+    welcome: &OutboundWelcome,
+    out: &mut Vec<u8>,
+) -> Result<(), StoredMessagePayloadCodecError> {
+    encode_outbound_welcome_fields(welcome, true, true, true, out)
 }
 
 fn encode_own_commit_stamp(
@@ -1815,7 +1820,7 @@ impl<'a> Decoder<'a> {
         &mut self,
         include_metadata_kp_ref: bool,
     ) -> Result<StoredMessagePayload, StoredMessagePayloadCodecError> {
-        let welcome = self.decode_outbound_welcome_fields(include_metadata_kp_ref, false)?;
+        let welcome = self.decode_outbound_welcome_fields(include_metadata_kp_ref, false, false)?;
         let origin = match self.u8("unsealed Welcome origin")? {
             0 => UnsealedWelcomeOrigin::StagedCommit(MessageId::new(
                 self.var_bytes("unsealed Welcome origin commit id")?,
@@ -1844,6 +1849,52 @@ impl<'a> Decoder<'a> {
         })
     }
 
+    fn unsealed_extended_welcome(
+        &mut self,
+        include_pq_wrap: bool,
+    ) -> Result<StoredMessagePayload, StoredMessagePayloadCodecError> {
+        let welcome = self.decode_outbound_welcome_fields(true, true, include_pq_wrap)?;
+        let origin = match self.u8("unsealed Welcome origin")? {
+            0 => UnsealedWelcomeOrigin::StagedCommit(MessageId::new(
+                self.var_bytes("unsealed Welcome origin commit id")?,
+            )),
+            1 => UnsealedWelcomeOrigin::Founding,
+            2 => UnsealedWelcomeOrigin::LegacyCreate,
+            3 => UnsealedWelcomeOrigin::ConfirmedCommit(MessageId::new(
+                self.var_bytes("unsealed Welcome origin commit id")?,
+            )),
+            _ => return Err(invalid("unsealed Welcome origin")),
+        };
+        let key_package_ref = self.option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?;
+        let deliver_until =
+            self.option(|decoder| Ok(Timestamp(decoder.u64("Welcome delivery deadline")?)))?;
+        let key_package_event_id = self.option(|decoder| {
+            Ok(MessageId::new(
+                decoder.var_bytes("Welcome KeyPackage event id")?,
+            ))
+        })?;
+        let expiry = self.option(|decoder| decoder.welcome_expiry())?;
+        if expiry.is_some() && origin != UnsealedWelcomeOrigin::Founding {
+            return Err(invalid("expiry mark on a non-founding unsealed Welcome"));
+        }
+        let ratchet_tree_pending = self.option(|decoder| {
+            Ok(PendingRatchetTreeRef {
+                version: decoder.u8("pending ratchet_tree version")?,
+                blob_sha256: decoder.fixed_32("pending ratchet_tree sha256")?,
+                blob_size: decoder.u32("pending ratchet_tree blob_size")?,
+            })
+        })?;
+        Ok(StoredMessagePayload::UnsealedWelcome {
+            welcome,
+            origin,
+            key_package_ref,
+            deliver_until,
+            key_package_event_id,
+            expiry,
+            ratchet_tree_pending,
+        })
+    }
+
     fn fixed_32(&mut self, label: &str) -> Result<[u8; 32], StoredMessagePayloadCodecError> {
         if self.remaining.len() < 32 {
             return Err(invalid(format!("truncated {label}")));
@@ -1858,6 +1909,7 @@ impl<'a> Decoder<'a> {
         &mut self,
         include_metadata_kp_ref: bool,
         include_ratchet_tree_ref: bool,
+        include_pq_wrap: bool,
     ) -> Result<OutboundWelcome, StoredMessagePayloadCodecError> {
         Ok(OutboundWelcome {
             local_id: MessageId::new(self.var_bytes("unsealed Welcome local id")?),
@@ -1899,20 +1951,27 @@ impl<'a> Decoder<'a> {
                 } else {
                     None
                 };
+                let pq_wrap = if include_pq_wrap {
+                    decoder.option(|decoder| {
+                        Ok(PqWelcomeWrapTarget {
+                            kem_id: decoder.u16("PQ Welcome kem_id")?,
+                            wrap_pk: decoder.var_bytes("PQ Welcome wrap_pk")?,
+                            key_package_ref: decoder.var_bytes("PQ Welcome KeyPackageRef")?,
+                            delivery_kind: decoder.u8("PQ Welcome delivery_kind")?,
+                        })
+                    })?
+                } else {
+                    None
+                };
                 Ok(WelcomeMetadata {
                     key_package_event_id,
                     key_package_ref,
                     relays,
                     ratchet_tree_reference,
+                    pq_wrap,
                 })
             })?,
         })
-    }
-
-    fn outbound_welcome_with_ref(
-        &mut self,
-    ) -> Result<OutboundWelcome, StoredMessagePayloadCodecError> {
-        self.decode_outbound_welcome_fields(true, true)
     }
 
     fn transport_message(&mut self) -> Result<TransportMessage, StoredMessagePayloadCodecError> {
@@ -2325,6 +2384,7 @@ mod stored_payload_codec_tests {
                                 value: format!("https://b.example/{}", hex::encode([0xaa; 32])),
                             }],
                         }),
+                        pq_wrap: None,
                     }),
                     ..unsealed.clone()
                 },
@@ -2355,6 +2415,7 @@ mod stored_payload_codec_tests {
                                 value: format!("https://b.example/{}", hex::encode([0xbb; 32])),
                             }],
                         }),
+                        pq_wrap: None,
                     }),
                     ..unsealed
                 },
@@ -2835,5 +2896,114 @@ mod stored_payload_codec_tests {
             decoded_staged.with_rewrap_material(None).encode().unwrap(),
             staged_without.encode().unwrap()
         );
+    }
+
+    #[test]
+    fn v2_unsealed_welcome_pq_wrap_round_trips_and_none_keeps_prior_encoding() {
+        let base_meta = WelcomeMetadata::published(
+            MessageId::new([0x51; 32]),
+            vec![TransportEndpoint("wss://relay.example".to_owned())],
+        );
+        let pq_meta = WelcomeMetadata {
+            pq_wrap: Some(PqWelcomeWrapTarget {
+                kem_id: 0x647a,
+                wrap_pk: vec![0x01; 1216],
+                key_package_ref: vec![0x33; 48],
+                delivery_kind: 1,
+            }),
+            ..base_meta.clone()
+        };
+        let without_pq = StoredMessagePayload::UnsealedWelcome {
+            welcome: OutboundWelcome {
+                local_id: MessageId::new([0x61; 32]),
+                recipient: MemberId::new([0x62; 32]),
+                payload: EncryptedPayload {
+                    ciphertext: vec![0x63; 64],
+                    aad: Vec::new(),
+                },
+                metadata: Some(base_meta),
+            },
+            origin: UnsealedWelcomeOrigin::Founding,
+            key_package_ref: Some(vec![0x33; 48]),
+            deliver_until: Some(Timestamp(1_700_000_600)),
+            key_package_event_id: Some(MessageId::new([0x51; 32])),
+            expiry: None,
+            ratchet_tree_pending: None,
+        };
+        let with_pq = StoredMessagePayload::UnsealedWelcome {
+            welcome: OutboundWelcome {
+                local_id: MessageId::new([0x61; 32]),
+                recipient: MemberId::new([0x62; 32]),
+                payload: EncryptedPayload {
+                    ciphertext: vec![0x63; 64],
+                    aad: Vec::new(),
+                },
+                metadata: Some(pq_meta),
+            },
+            origin: UnsealedWelcomeOrigin::Founding,
+            key_package_ref: Some(vec![0x33; 48]),
+            deliver_until: Some(Timestamp(1_700_000_600)),
+            key_package_event_id: Some(MessageId::new([0x51; 32])),
+            expiry: None,
+            ratchet_tree_pending: None,
+        };
+        assert_eq!(without_pq.encode().unwrap()[7], 17);
+        let encoded_pq = with_pq.encode().unwrap();
+        assert_eq!(encoded_pq[7], 23);
+        assert_eq!(StoredMessagePayload::decode(&encoded_pq).unwrap(), with_pq);
+    }
+
+    #[test]
+    fn v2_unsealed_reinit_welcome_pq_wrap_round_trips_inline_and_external() {
+        let kp_ref = vec![0x44; 48];
+        let base_reinit = WelcomeMetadata::reinit_offer(
+            kp_ref.clone(),
+            vec![TransportEndpoint("wss://relay.example".to_owned())],
+        );
+        let pq_target = PqWelcomeWrapTarget {
+            kem_id: crate::app_components::NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+            wrap_pk: vec![0x02; 1216],
+            key_package_ref: kp_ref.clone(),
+            delivery_kind: crate::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT,
+        };
+        let rt_ref = RatchetTreeReference {
+            version: crate::ratchet_tree_reference::RATCHET_TREE_REFERENCE_VERSION,
+            blob_sha256: [0x7a; 32],
+            blob_size: 512,
+            available_until: 1_900_000_000,
+            locators: vec![
+                crate::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
+                    "https://blossom.example",
+                    &[0x7a; 32],
+                )
+                .unwrap(),
+            ],
+        };
+        for ratchet_tree_reference in [None, Some(rt_ref)] {
+            let mut meta = base_reinit.clone();
+            meta.ratchet_tree_reference = ratchet_tree_reference;
+            meta.pq_wrap = Some(pq_target.clone());
+            let record = StoredMessagePayload::UnsealedWelcome {
+                welcome: OutboundWelcome {
+                    local_id: MessageId::new([0x71; 32]),
+                    recipient: MemberId::new([0x72; 32]),
+                    payload: EncryptedPayload {
+                        ciphertext: vec![0x73; 96],
+                        aad: Vec::new(),
+                    },
+                    metadata: Some(meta),
+                },
+                origin: UnsealedWelcomeOrigin::Founding,
+                key_package_ref: Some(kp_ref.clone()),
+                deliver_until: Some(Timestamp(1_700_000_900)),
+                key_package_event_id: None,
+                expiry: None,
+                ratchet_tree_pending: None,
+            };
+            let encoded = record.encode().unwrap();
+            assert_eq!(encoded[7], 23);
+            let decoded = StoredMessagePayload::decode(&encoded).unwrap();
+            assert_eq!(decoded, record);
+        }
     }
 }

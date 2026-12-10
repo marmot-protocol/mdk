@@ -47,12 +47,13 @@ pub use app::transport::user_blocks::{
 
 pub use app::account_projection::{
     AccountChatNotificationSettings, AccountGroupPushGossipState, AccountGroupPushToken,
-    AccountGroupPushTokenTombstone, AccountNotificationSettings,
-    AccountPendingPushRegistrationRemoval, AccountPushRegistration, AccountPushTokenRemovalProof,
+    AccountGroupPushTokenTombstone, AccountGroupPushTokenTombstoneV2, AccountGroupPushTokenV2,
+    AccountNotificationSettings, AccountPendingPushRegistrationRemoval, AccountPushLeafBindingV2,
+    AccountPushRegistration, AccountPushServerKemConfig, AccountPushTokenRemovalProof,
     AccountStoredPushRegistration, AppEventReplayCursor, DeleteLocalGroupDataResult,
-    LocalGroupDeletionInvitation, SelfMembership, StoredAccountGroup, StoredAccountGroupComponent,
-    StoredAccountState, StoredAppMessageQuery, StoredAppMessageRecord, StoredEpochBackfillIntent,
-    StoredGroupStanding, StoredNostrRoute, clamp_to_max_future_skew,
+    LocalGroupDeletionInvitation, PushV2ReconcileOutcome, SelfMembership, StoredAccountGroup,
+    StoredAccountGroupComponent, StoredAccountState, StoredAppMessageQuery, StoredAppMessageRecord,
+    StoredEpochBackfillIntent, StoredGroupStanding, StoredNostrRoute, clamp_to_max_future_skew,
 };
 pub use app::attachment_acquisition::{
     ATTACHMENT_ACQUISITION_BATCH_LIMIT, ATTACHMENT_CHECKPOINT_BYTES, ATTACHMENT_REMOVAL_BATCH,
@@ -140,8 +141,10 @@ pub use app::message_drafts::{
 pub use app::pending_welcome_delivery::PendingWelcomeDeliveryRecord;
 pub use app::private_key_packages::{PrivateKeyPackageNeed, ReceivedPrivateKeyPackage};
 pub use app::ratchet_tree_welcomes::{
+    DEFAULT_MAX_HELD_IDENTITY_FREE_PER_ACCOUNT, DEFAULT_MAX_HELD_IDENTITY_FREE_PER_KEY_PACKAGE,
     ExpiredRatchetTreeInvite, HeldRatchetTreeUpsertOutcome, HeldRatchetTreeWelcome,
-    HeldRatchetTreeWelcomeKind,
+    HeldRatchetTreeWelcomeKind, IDENTITY_FREE_HELD_SENDER_PREFIX, identity_free_held_partition_key,
+    is_identity_free_held_partition,
 };
 pub use app::recovery_copies::{
     CopyFloorReason, RecoveryCopy, RecoveryRejoin, RecoveryRejoinNotice,
@@ -203,6 +206,7 @@ pub use cross::group_state::StoredAccountGroupState;
 #[cfg(any(test, feature = "test-support"))]
 pub use cross::group_writes::expect_uncounted_writes_for_test;
 pub use cross::outbound::MessageDraftCommitObserver;
+pub use cross::reinit_lineage::StitchedReInitEdge;
 pub use protocol::handle::SqliteAccountStorage;
 #[expect(
     deprecated,
@@ -227,9 +231,9 @@ pub use shared::{
 
 pub(crate) use base::codec::{
     SQLITE_BIND_PARAMETER_CHUNK, SqliteResultExt, bool_i64, created_at_to_i64, deserialize,
-    epoch_to_i64, i64_to_u64, i64_to_usize, message_state_from_i64, message_state_to_i64,
-    optional_u64_to_i64, serialize, tags_from_json, u64_to_i64, unix_now_ms, unix_now_seconds,
-    unix_now_seconds_i64, usize_to_i64,
+    epoch_to_i64, i64_to_u64, i64_to_usize, in_placeholders, message_state_from_i64,
+    message_state_to_i64, optional_u64_to_i64, serialize, tags_from_json, u64_to_i64, unix_now_ms,
+    unix_now_seconds, unix_now_seconds_i64, usize_to_i64,
 };
 
 pub use app::timeline::reports::{

@@ -39,14 +39,12 @@ pub(crate) fn check_own_leaf(
     ciphersuite: Ciphersuite,
 ) -> Result<(), EngineError> {
     if let Some(leaf) = mls_group.own_leaf_node() {
-        let leaf_profile =
-            crate::account_identity_proof::validate_leaf_account_identity_proof(leaf, ciphersuite)?;
-        let group_profile = crate::account_identity_proof::protocol_profile_of_group(mls_group)?;
-        if leaf_profile != group_profile {
-            return Err(EngineError::InvalidAccountIdentityProof(
-                "own leaf proof profile does not match group profile".into(),
-            ));
-        }
+        crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+            mls_group,
+            leaf,
+            ciphersuite,
+            "own leaf",
+        )?;
         let bc = BasicCredential::try_from(leaf.credential().clone())
             .map_err(|e| EngineError::Backend(format!("credential: {e:?}")))?;
         if &MemberId::new(bc.identity().to_vec()) != self_id {
@@ -305,6 +303,7 @@ impl<S: StorageProvider> Engine<S> {
                     cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID,
                 )
                 || cap == cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY
+                || cap == cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY
             {
                 continue;
             }

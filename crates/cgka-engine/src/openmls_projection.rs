@@ -5083,21 +5083,38 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             }
             Err(e) => return Err(replay_error("process_message", e)),
         };
-        if processed
-            .safe_aad_item(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID)
-            .is_some()
-        {
+        if let Some(reason) = crate::app_components::forbidden_safe_aad_component(&processed) {
             match projection.kind {
                 OpenMlsContentKind::Commit => {
                     return Err(OpenMlsProjectionError::InvalidCommit {
                         message_id,
-                        reason: "safe_aad_carries_group_reinit".into(),
+                        reason: reason.into(),
                         rejection_category: Some(
                             cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
                         ),
                     });
                 }
                 OpenMlsContentKind::Proposal => {
+                    if accepted.is_none()
+                        && let Some(rejected) = rejected_proposals.as_deref_mut()
+                    {
+                        push_unique_dropped_message(
+                            rejected,
+                            DroppedMessage {
+                                message_id: message_id.clone(),
+                                kind: MessageKind::Proposal,
+                                reason: DroppedMessageReason::InvalidAgainstCandidateState,
+                                rejection_category: Some(
+                                    cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
+                                ),
+                            },
+                        );
+                        observations.push(OpenMlsReplayObservation::Ignored {
+                            message_id,
+                            kind: projection.kind,
+                        });
+                        continue;
+                    }
                     return Err(OpenMlsProjectionError::RejectedProposal {
                         message_id,
                         category: cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
@@ -5764,8 +5781,19 @@ pub(crate) fn process_commit_with_app_data_updates<S: StorageProvider>(
         .app_data_update_proposals()
         .cloned()
         .collect::<Vec<_>>();
-    crate::app_components::validate_app_data_update_batch(mls_group, app_data_updates.iter())
-        .map_err(|_| ProcessMessageError::ValidationError(ValidationError::WrongWireFormat))?;
+    crate::app_components::validate_app_data_update_batch_checked(
+        mls_group,
+        app_data_updates.iter(),
+    )
+    .map_err(|err| match err {
+        crate::app_components::AppDataUpdateBatchError::Authorization(_) => {
+            ProcessMessageError::UnauthorizedExternalCommitMessage
+        }
+        crate::app_components::AppDataUpdateBatchError::ReInitAuthorization(_)
+        | crate::app_components::AppDataUpdateBatchError::Invalid(_) => {
+            ProcessMessageError::ValidationError(ValidationError::WrongWireFormat)
+        }
+    })?;
     let roster_required = crate::app_components::group_requires_device_roster(mls_group)
         .map_err(|_| ProcessMessageError::ValidationError(ValidationError::WrongWireFormat))?;
     let mut updater = mls_group.app_data_dictionary_updater();

@@ -22,16 +22,19 @@ use crate::wire_format::{
 };
 use cgka_traits::TransportEndpoint;
 use cgka_traits::app_components::{
-    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, AppComponentSet,
-    DEVICE_ROSTER_COMPONENT_ID, DeviceSlotId, GroupLifecycleV1, GroupReInitOriginV1,
-    decode_device_roster_v1, default_group_components,
+    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, AppComponentSet, DEVICE_ROSTER_COMPONENT_ID,
+    DeviceSlotId, GroupLifecycleV1, GroupReInitOriginV1, decode_device_roster_v1,
+    default_group_components,
 };
 use cgka_traits::capabilities::GroupCapabilities;
 use cgka_traits::engine::{
     CreateGroupRequest, KeyPackage, OutboundWelcome, SendResult, WelcomeMetadata,
 };
 use cgka_traits::error::EngineError;
-use cgka_traits::group::{Group, GroupReInitLineage, Member, ProtocolProfile};
+use cgka_traits::group::{
+    Group, GroupReInitLineage, GroupReInitLineageEdge, Member, ProtocolProfile,
+};
 use cgka_traits::maintenance::{
     GroupMaintenanceState, KeyPackageLifecycleState, MaintenanceObligation, MaintenancePhase,
     MaintenanceTrigger, PeriodicMaintenancePolicy, PostJoinHistoryFetch,
@@ -225,8 +228,10 @@ pub(crate) fn terminal_welcome_error(error: &EngineError) -> bool {
             | EngineError::Peeler(cgka_traits::error::PeelerError::Malformed(_))
             | EngineError::Peeler(cgka_traits::error::PeelerError::InvalidSignature)
             | EngineError::Peeler(cgka_traits::error::PeelerError::WrongRecipient)
+            | EngineError::Peeler(cgka_traits::error::PeelerError::LegacyWelcomeRejected)
             | EngineError::Serialize(_)
             | EngineError::InvalidWelcome
+            | EngineError::WelcomeAuthorBlocked
             | EngineError::UnexpectedDeviceGroupWelcome
             | EngineError::MissingWelcomeKeyPackage
             | EngineError::InvalidCredentialIdentity(_)
@@ -396,6 +401,7 @@ struct WelcomeRouteAuthInput<'a> {
     welcome_ciphersuite: Ciphersuite,
     key_package_claim: Option<&'a MessageId>,
     key_package_ref_claim: Option<&'a [u8]>,
+    pq_welcome: Option<&'a cgka_traits::ingest::PqWelcomeProvenance>,
     welcome_digest: [u8; 32],
     matched_key_package_ref: Option<Vec<u8>>,
     route: &'a WelcomeRoute,
@@ -443,7 +449,9 @@ impl<S: StorageProvider> Engine<S> {
             Err(cgka_traits::storage::StorageError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        if storage.disband_tombstone(group_id)?.is_some() {
+        if storage.disband_tombstone(group_id)?.is_some()
+            || storage.reinit_successor(group_id)?.is_some()
+        {
             return Err(EngineError::Other(
                 "a group with the chosen id already exists".into(),
             ));
@@ -570,17 +578,24 @@ impl<S: StorageProvider> Engine<S> {
             required: mut required_caps,
             mandatory_components,
             required_roles: required_role_caps,
+            explicit_account_proofs,
         } = self.creation_key_package_capabilities(req)?;
         let mut desired_components = AppComponentSet::from(default_group_components());
         for component_id in &required_caps.app_components.ids {
             desired_components.insert(*component_id);
         }
+        let self_proofs = if self.new_protocol_profile == ProtocolProfile::Current {
+            self.identity.account_proof_set_for_ciphersuite(ciphersuite)
+        } else {
+            crate::account_identity_proof::AccountProofSet::default()
+        };
         if self.new_protocol_profile == ProtocolProfile::Current {
             desired_components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+            self_proofs.apply_to(&mut desired_components);
         }
         let mut self_supported_components = self.supported_app_components.clone();
         if self.new_protocol_profile == ProtocolProfile::Current {
-            self_supported_components.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+            self_proofs.apply_to(&mut self_supported_components);
         }
         let self_missing = required_caps
             .app_components
@@ -616,6 +631,8 @@ impl<S: StorageProvider> Engine<S> {
 
         let mut parsed_kps = Vec::with_capacity(req.members.len());
         let mut negotiated_components = desired_components.intersection(&self_supported_components);
+        let mut all_carry_v2 = self_proofs.v2;
+        let mut all_carry_v3 = self_proofs.v3;
         for kp in &req.members {
             let parsed = self.parse_key_package(kp)?;
             if parsed.ciphersuite() != ciphersuite {
@@ -655,8 +672,63 @@ impl<S: StorageProvider> Engine<S> {
                     had: Box::new(had),
                 });
             }
+            if self.new_protocol_profile == ProtocolProfile::Current {
+                let (_, kp_proofs) =
+                    crate::account_identity_proof::validate_leaf_account_identity_proof_details(
+                        parsed.leaf_node(),
+                        parsed.ciphersuite(),
+                    )?;
+                all_carry_v2 &= kp_proofs.v2;
+                all_carry_v3 &= kp_proofs.v3;
+            }
             negotiated_components = negotiated_components.intersection(&had.app_components);
             parsed_kps.push(parsed);
+        }
+        if self.new_protocol_profile == ProtocolProfile::Current {
+            crate::account_identity_proof::AccountProofSet::default()
+                .apply_to(&mut negotiated_components);
+            let (require_v2, require_v3) =
+                match (explicit_account_proofs.v2, explicit_account_proofs.v3) {
+                    (true, false) if all_carry_v2 => (true, false),
+                    (false, true) if all_carry_v3 => (false, true),
+                    (true, true) if all_carry_v2 && all_carry_v3 => (true, true),
+                    // Default negotiation (no explicit proof-version override):
+                    // require `{0x8011}` without `0x8009` when creator and all invitees
+                    // support `0x8011`, falling back to `{0x8009}` otherwise.
+                    (false, false) if all_carry_v3 => (false, true),
+                    (false, false) if all_carry_v2 => (true, false),
+                    (need_v2, need_v3) => {
+                        let mut req_proof = AppComponentSet::default();
+                        if need_v2 && !all_carry_v2 {
+                            req_proof.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+                        }
+                        if need_v3 && !all_carry_v3 {
+                            req_proof.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+                        }
+                        if req_proof.is_empty() {
+                            req_proof.insert(if self_proofs.v3 {
+                                ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID
+                            } else {
+                                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID
+                            });
+                        }
+                        return Err(EngineError::MissingRequiredCapabilities {
+                            required: Box::new(GroupCapabilities {
+                                app_components: req_proof,
+                                ..GroupCapabilities::default()
+                            }),
+                            had: Box::new(GroupCapabilities {
+                                app_components: negotiated_components,
+                                ..GroupCapabilities::default()
+                            }),
+                        });
+                    }
+                };
+            crate::account_identity_proof::AccountProofSet {
+                v2: require_v2,
+                v3: require_v3,
+            }
+            .apply_to(&mut negotiated_components);
         }
         required_caps.app_components = negotiated_components;
         debug_assert!(
@@ -690,6 +762,14 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         let ordinary_member_count = parsed_kps.len();
+        let sibling_required_proofs = crate::account_identity_proof::AccountProofSet {
+            v2: required_caps
+                .app_components
+                .contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+            v3: required_caps
+                .app_components
+                .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        };
         let sibling_candidates = if self.new_protocol_profile == ProtocolProfile::Current
             && required_caps
                 .app_components
@@ -700,7 +780,7 @@ impl<S: StorageProvider> Engine<S> {
         {
             let mut candidates = Vec::new();
             for sibling in siblings {
-                let Ok(parsed) = self.parse_key_package(&sibling.key_package) else {
+                let Ok(parsed) = self.parse_sibling_key_package(&sibling.key_package) else {
                     continue;
                 };
                 let had = capabilities_of_key_package(&parsed);
@@ -709,6 +789,14 @@ impl<S: StorageProvider> Engine<S> {
                     || !required_caps.missing_from(&had).is_empty()
                     || !required_role_caps.missing_from(&had).is_empty()
                     || !optional_ids.missing_from(&had.app_components).is_empty()
+                    || crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+                        parsed.leaf_node(),
+                        parsed.ciphersuite(),
+                        self.new_protocol_profile,
+                        sibling_required_proofs,
+                        "sibling KeyPackage",
+                    )
+                    .is_err()
                 {
                     continue;
                 }
@@ -751,10 +839,17 @@ impl<S: StorageProvider> Engine<S> {
             .as_ref()
             .map(|own| self.seal_own_device_tag_for_ciphersuite(own, ciphersuite))
             .transpose()?;
-        let leaf_extensions = self.identity.leaf_extensions_for(
+        let leaf_instance = self
+            .supported_app_components
+            .contains(cgka_traits::app_components::LEAF_INSTANCE_COMPONENT_ID)
+            .then(|| crate::push_v2::generate_leaf_instance_id(&self.crypto))
+            .transpose()?;
+        let leaf_extensions = self.identity.leaf_extensions_for_with_options(
             ciphersuite,
             &self.supported_app_components,
             device_tag,
+            None,
+            leaf_instance,
         )?;
 
         crate::identity::validate_credential_identity(self.identity.self_id().as_slice())?;
@@ -1207,6 +1302,7 @@ impl<S: StorageProvider> Engine<S> {
             local_copy_install_epoch: EpochId(mls_group.epoch().as_u64()),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
             leaf_incarnations: crate::reinit::init_group_leaf_incarnations(
                 mls_group,
@@ -1243,6 +1339,8 @@ impl<S: StorageProvider> Engine<S> {
                     },
                     metadata: welcome_metadata_for_key_package(
                         source_kp,
+                        parsed_kp,
+                        key_package_ref.as_slice(),
                         welcome_relays.as_deref(),
                     )?,
                 });
@@ -1924,6 +2022,7 @@ impl<S: StorageProvider> Engine<S> {
                             key_package_event_id: MessageId::new(Vec::new()),
                             key_package_ref: None,
                             ratchet_tree_reference: Some(preview_ref.clone()),
+                            pq_wrap: None,
                         });
                     }
                     welcome
@@ -2450,6 +2549,7 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id: None,
                 key_package_ref: None,
                 ratchet_tree_reference: welcome.ratchet_tree.clone(),
+                pq_welcome: None,
             },
             origin: msg.clone(),
         };
@@ -2481,6 +2581,7 @@ impl<S: StorageProvider> Engine<S> {
             welcome_ciphersuite,
             key_package_claim,
             key_package_ref_claim,
+            pq_welcome,
             welcome_digest,
             matched_key_package_ref,
             route,
@@ -2488,7 +2589,45 @@ impl<S: StorageProvider> Engine<S> {
         if key_package_claim.is_some() && key_package_ref_claim.is_some() {
             return Err(EngineError::InvalidWelcome);
         }
-        let consumed_key_package_ref = if let Some(claimed_ref) = key_package_ref_claim {
+        if pq_welcome.is_some() && (key_package_claim.is_some() || key_package_ref_claim.is_some())
+        {
+            return Err(EngineError::InvalidWelcome);
+        }
+        if pq_welcome.is_some() && !matches!(route, WelcomeRoute::Delivery) {
+            return Err(EngineError::InvalidWelcome);
+        }
+        let consumed_key_package_ref = if let Some(pq) = pq_welcome {
+            if !matches!(
+                pq.delivery_kind,
+                cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED
+                    | cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT
+            ) {
+                return Err(EngineError::InvalidWelcome);
+            }
+            match matched_key_package_ref {
+                Some(matched_ref) if matched_ref == pq.key_package_ref => matched_ref,
+                Some(_) => return Err(EngineError::InvalidWelcome),
+                None => {
+                    if self.has_accepted_reinit_digest_in(storage, &welcome_digest)? {
+                        return Err(EngineError::WelcomeAlreadyProcessed);
+                    }
+                    let has_local_key = pq.delivery_kind
+                        == cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT
+                        && crate::private_key_packages::issued_record(
+                            storage,
+                            &pq.key_package_ref,
+                        )?
+                        .is_some();
+                    let has_local_wrap = pq.delivery_kind
+                        == cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED
+                        && storage.welcome_wrap_key(&pq.key_package_ref)?.is_some();
+                    if has_local_key || has_local_wrap {
+                        return Err(EngineError::MissingWelcomeKeyPackage);
+                    }
+                    return Err(EngineError::WelcomeNotAddressedToThisDevice);
+                }
+            }
+        } else if let Some(claimed_ref) = key_package_ref_claim {
             match matched_key_package_ref {
                 Some(matched_ref) if matched_ref.as_slice() == claimed_ref => matched_ref,
                 _ => {
@@ -2551,7 +2690,11 @@ impl<S: StorageProvider> Engine<S> {
             crate::private_key_packages::issued_record(storage, &consumed_key_package_ref)?;
         let (sibling_record, reinit_offer_record) = match (route, issued) {
             (WelcomeRoute::Delivery, None) => {
-                if key_package_ref_claim.is_some() {
+                if key_package_ref_claim.is_some()
+                    || pq_welcome.is_some_and(|pq| {
+                        pq.delivery_kind != cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED
+                    })
+                {
                     return Err(EngineError::ReInitPredecessorMismatch);
                 }
                 (None, None)
@@ -2559,7 +2702,11 @@ impl<S: StorageProvider> Engine<S> {
             (WelcomeRoute::Delivery, Some(record))
                 if matches!(record.kind, PrivateKeyPackageKind::ReInitOffer { .. }) =>
             {
-                if key_package_claim.is_some() {
+                if key_package_claim.is_some()
+                    || pq_welcome.is_some_and(|pq| {
+                        pq.delivery_kind != cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT
+                    })
+                {
                     return Err(EngineError::ReInitPredecessorMismatch);
                 }
                 (None, Some(record))
@@ -2594,7 +2741,9 @@ impl<S: StorageProvider> Engine<S> {
         welcome_created_at: Option<Timestamp>,
         is_sibling_route: bool,
     ) -> Result<(Option<Timestamp>, Option<Timestamp>), EngineError> {
-        if storage.disband_tombstone(group_id)?.is_some() {
+        if storage.disband_tombstone(group_id)?.is_some()
+            || storage.reinit_successor(group_id)?.is_some()
+        {
             return Err(EngineError::InvalidWelcome);
         }
         let reset_cutoff = storage.group_local_reset_cutoff(group_id)?;
@@ -2632,6 +2781,14 @@ impl<S: StorageProvider> Engine<S> {
         ciphersuite: Ciphersuite,
         pre_join_unverified_checks: bool,
     ) -> Result<(), EngineError> {
+        crate::app_components::reject_never_required_group_context_capabilities(
+            group_context_exts,
+            "welcome group state",
+        )
+        .map_err(|error| match error {
+            storage_err @ EngineError::Storage(_) => storage_err,
+            _ => EngineError::InvalidWelcome,
+        })?;
         if pre_join_unverified_checks {
             let protocol_profile =
                 crate::account_identity_proof::protocol_profile_of_group_extensions(
@@ -2670,6 +2827,13 @@ impl<S: StorageProvider> Engine<S> {
             {
                 return Err(EngineError::InvalidWelcome);
             }
+            if group_info_app_data.is_some_and(|ext| {
+                crate::app_components::CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS
+                    .iter()
+                    .any(|id| ext.dictionary().contains(id))
+            }) {
+                return Err(EngineError::InvalidWelcome);
+            }
         }
 
         let mut group_required =
@@ -2684,6 +2848,7 @@ impl<S: StorageProvider> Engine<S> {
             &self.registry,
             ciphersuite,
             &self.supported_app_components,
+            self.identity.account_proof_set_for_ciphersuite(ciphersuite),
         );
         if !group_required.missing_from(&had).is_empty() {
             return Err(EngineError::MissingRequiredCapabilities {
@@ -2903,6 +3068,7 @@ impl<S: StorageProvider> Engine<S> {
             key_package_claim,
             key_package_ref_claim,
             ratchet_tree_reference,
+            pq_welcome,
         ) = match &peeled.content {
             cgka_traits::ingest::PeeledContent::Welcome {
                 bytes,
@@ -2910,12 +3076,14 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id,
                 key_package_ref,
                 ratchet_tree_reference,
+                pq_welcome,
             } => (
                 bytes.as_slice(),
                 *created_at,
                 key_package_event_id.as_ref(),
                 key_package_ref.as_deref(),
                 ratchet_tree_reference.as_ref(),
+                pq_welcome.as_ref(),
             ),
             _ => {
                 return Ok(RatchetTreeFetchInspection::Rejected(EngineError::Peeler(
@@ -2925,7 +3093,10 @@ impl<S: StorageProvider> Engine<S> {
                 )));
             }
         };
-        if key_package_claim.is_some() && key_package_ref_claim.is_some() {
+        if (key_package_claim.is_some() && key_package_ref_claim.is_some())
+            || (pq_welcome.is_some()
+                && (key_package_claim.is_some() || key_package_ref_claim.is_some()))
+        {
             return Ok(RatchetTreeFetchInspection::Rejected(
                 EngineError::InvalidWelcome,
             ));
@@ -2998,6 +3169,7 @@ impl<S: StorageProvider> Engine<S> {
                     welcome_ciphersuite,
                     key_package_claim,
                     key_package_ref_claim,
+                    pq_welcome,
                     welcome_digest,
                     matched_key_package_ref: first_held,
                     route: &route,
@@ -3011,6 +3183,16 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 Err(storage_err @ EngineError::Storage(_)) => return Err(storage_err),
                 Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
+            };
+            // For PQ Welcomes, `reset_cutoff` is checked against the local
+            // wrap key's creation time rather than the randomized NIP-59 rumor
+            // timestamp; transport-level UI/reinit timestamps stay distinct.
+            let reset_cutoff_welcome_time = if pq_welcome.is_some() {
+                storage
+                    .welcome_wrap_key(&consumed_key_package_ref)?
+                    .map(|wrap_key| wrap_key.created_at)
+            } else {
+                welcome_created_at
             };
             let Some((matched_ref, matched_bundle)) = matched else {
                 return Ok(RatchetTreeFetchInspection::Rejected(
@@ -3150,7 +3332,7 @@ impl<S: StorageProvider> Engine<S> {
                         join_builder.processed_welcome(),
                         welcome_ciphersuite,
                         consumed_key_package_ref,
-                        welcome_created_at,
+                        reset_cutoff_welcome_time,
                         None,
                         Some(&tombstone.new_group_id),
                         inspect_at,
@@ -3175,7 +3357,7 @@ impl<S: StorageProvider> Engine<S> {
                         &processed,
                         welcome_ciphersuite,
                         consumed_key_package_ref,
-                        welcome_created_at,
+                        reset_cutoff_welcome_time,
                         sibling_record.as_ref(),
                         None,
                         inspect_at,
@@ -3215,6 +3397,7 @@ impl<S: StorageProvider> Engine<S> {
             key_package_claim,
             key_package_ref_claim,
             ratchet_tree_reference,
+            pq_welcome,
         ) = match &peeled.content {
             cgka_traits::ingest::PeeledContent::Welcome {
                 bytes,
@@ -3222,12 +3405,14 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id,
                 key_package_ref,
                 ratchet_tree_reference,
+                pq_welcome,
             } => (
                 bytes.as_slice(),
                 *created_at,
                 key_package_event_id.as_ref(),
                 key_package_ref.as_deref(),
                 ratchet_tree_reference.as_ref(),
+                pq_welcome.as_ref(),
             ),
             _ => {
                 return Err(EngineError::Peeler(
@@ -3237,7 +3422,10 @@ impl<S: StorageProvider> Engine<S> {
                 ));
             }
         };
-        if key_package_claim.is_some() && key_package_ref_claim.is_some() {
+        if (key_package_claim.is_some() && key_package_ref_claim.is_some())
+            || (pq_welcome.is_some()
+                && (key_package_claim.is_some() || key_package_ref_claim.is_some()))
+        {
             return Err(EngineError::InvalidWelcome);
         }
         let welcome_digest: [u8; 32] = Sha256::digest(welcome_bytes).into();
@@ -3314,11 +3502,23 @@ impl<S: StorageProvider> Engine<S> {
                     welcome_ciphersuite,
                     key_package_claim,
                     key_package_ref_claim,
+                    pq_welcome,
                     welcome_digest,
                     matched_key_package_ref: first_held,
                     route: &route,
                 },
             )?;
+            // `reset_cutoff_welcome_time` anchors the local reset cutoff check
+            // (and conservative lower-bound history floor) to the `wrap_sk`
+            // creation time on `kind 442` Welcomes, while keeping exact
+            // transport timestamps separate for deferred ReInit & UI rows.
+            let reset_cutoff_welcome_time = if pq_welcome.is_some() {
+                storage
+                    .welcome_wrap_key(&consumed_key_package_ref)?
+                    .map(|wrap_key| wrap_key.created_at)
+            } else {
+                welcome_created_at
+            };
 
             let pending = StagedWelcome::process_resuming_welcome(&provider, &join_config, welcome)
                 .map_err(classify_openmls_reinit_welcome_error)?;
@@ -3340,6 +3540,7 @@ impl<S: StorageProvider> Engine<S> {
                 reinit_origin: Option<GroupReInitLineage>,
                 predecessors_to_settle: Vec<GroupId>,
                 is_reinit_epoch1: bool,
+                verified_sibling_reinit_edge: Option<GroupReInitLineageEdge>,
             }
 
             let prepared_join = match resumption_psk {
@@ -3414,6 +3615,7 @@ impl<S: StorageProvider> Engine<S> {
                                     key_package_event_id: key_package_claim.cloned(),
                                     key_package_ref: key_package_ref_claim.map(|r| r.to_vec()),
                                     ratchet_tree: ratchet_tree.map(|b| b.to_vec()),
+                                    pq_welcome: pq_welcome.cloned(),
                                 }),
                             });
                             return Err(EngineError::ReInitDeferred);
@@ -3477,13 +3679,15 @@ impl<S: StorageProvider> Engine<S> {
                         };
                     if target_exists
                         || storage.disband_tombstone(&group_id)?.is_some()
+                        || storage.reinit_successor(&group_id)?.is_some()
                         || storage.is_group_forgotten(&group_id)?
                     {
                         return Err(EngineError::InvalidWelcome);
                     }
                     let reset_cutoff = storage.group_local_reset_cutoff(&group_id)?;
                     if let Some(cutoff) = reset_cutoff
-                        && welcome_created_at.is_none_or(|created_at| created_at <= cutoff)
+                        && reset_cutoff_welcome_time
+                            .is_none_or(|created_at| created_at <= cutoff)
                     {
                         return Err(EngineError::InvalidWelcome);
                     }
@@ -3497,8 +3701,18 @@ impl<S: StorageProvider> Engine<S> {
                         .map_err(|_| EngineError::InvalidWelcome)?;
                     let welcome_sender_id =
                         crate::identity::validated_member_id_of_leaf(welcome_sender)?;
+                    // A kind 442 Welcome hides its author from the transport,
+                    // so the sealer cannot apply the block list; check it here.
+                    if pq_welcome.is_some()
+                        && let Some(checker) = &self.welcome_author_block_checker
+                        && checker.is_welcome_author_blocked(&welcome_sender_id)?
+                    {
+                        return Err(EngineError::WelcomeAuthorBlocked);
+                    }
                     let welcome_sender_key = welcome_sender.signature_key().as_slice().to_vec();
-                    if reset_cutoff.is_some() && peeled.sender.as_ref() != Some(&welcome_sender_id)
+                    if reset_cutoff.is_some()
+                        && pq_welcome.is_none()
+                        && peeled.sender.as_ref() != Some(&welcome_sender_id)
                     {
                         return Err(EngineError::InvalidWelcome);
                     }
@@ -3563,9 +3777,11 @@ impl<S: StorageProvider> Engine<S> {
                             old_group_epoch: tombstone.old_group_epoch,
                             welcome_digest: Some(welcome_digest),
                             epoch1_external_ratchet_tree: None,
+                            reinit_welcome_verified: true,
                         }),
                         predecessors_to_settle: vec![psk_old_group_id],
                         is_reinit_epoch1: true,
+                        verified_sibling_reinit_edge: None,
                     }
                 }
                 _ => {
@@ -3597,14 +3813,15 @@ impl<S: StorageProvider> Engine<S> {
                         .extensions()
                         .app_data_dictionary()
                         .cloned();
-                    let target_reinitialized = match self.live_group_record_in(storage, &group_id) {
-                        Ok(g) => g.reinitialized.is_some(),
-                        Err(
-                            EngineError::Storage(StorageError::NotFound)
-                            | EngineError::UnknownGroup(_),
-                        ) => false,
-                        Err(err) => return Err(err),
-                    };
+                    let target_reinitialized = storage.reinit_successor(&group_id)?.is_some()
+                        || match self.live_group_record_in(storage, &group_id) {
+                            Ok(g) => g.reinitialized.is_some(),
+                            Err(
+                                EngineError::Storage(StorageError::NotFound)
+                                | EngineError::UnknownGroup(_),
+                            ) => false,
+                            Err(err) => return Err(err),
+                        };
                     if target_reinitialized {
                         return Err(EngineError::InvalidWelcome);
                     }
@@ -3612,7 +3829,7 @@ impl<S: StorageProvider> Engine<S> {
                         storage,
                         &group_id,
                         &consumed_key_package_ref,
-                        welcome_created_at,
+                        reset_cutoff_welcome_time,
                         sibling_record.is_some(),
                     )?;
 
@@ -3701,8 +3918,16 @@ impl<S: StorageProvider> Engine<S> {
                         .map_err(|_| EngineError::InvalidWelcome)?;
                     let welcome_sender_id =
                         crate::identity::validated_member_id_of_leaf(welcome_sender)?;
+                    if pq_welcome.is_some()
+                        && let Some(checker) = &self.welcome_author_block_checker
+                        && checker.is_welcome_author_blocked(&welcome_sender_id)?
+                    {
+                        return Err(EngineError::WelcomeAuthorBlocked);
+                    }
                     let welcome_sender_key = welcome_sender.signature_key().as_slice().to_vec();
-                    if dated_reset.is_some() && peeled.sender.as_ref() != Some(&welcome_sender_id)
+                    if dated_reset.is_some()
+                        && pq_welcome.is_none()
+                        && peeled.sender.as_ref() != Some(&welcome_sender_id)
                     {
                         return Err(EngineError::InvalidWelcome);
                     }
@@ -3737,6 +3962,11 @@ impl<S: StorageProvider> Engine<S> {
                         &recovering_groups,
                     )?;
                     let mut predecessors_to_settle = Vec::new();
+                    let mut verified_sibling_reinit_edge = None;
+                    let is_device_group =
+                        crate::app_components::group_requires_device_roster_extensions(
+                            mls_group.extensions(),
+                        )?;
                     match &route {
                         WelcomeRoute::Delivery => {
                             for old in &existing_groups {
@@ -3784,6 +4014,7 @@ impl<S: StorageProvider> Engine<S> {
                                                 key_package_ref: key_package_ref_claim
                                                     .map(|r| r.to_vec()),
                                                 ratchet_tree: ratchet_tree.map(|b| b.to_vec()),
+                                                pq_welcome: pq_welcome.cloned(),
                                             }),
                                         });
                                         return Err(EngineError::ReInitDeferred);
@@ -3805,6 +4036,27 @@ impl<S: StorageProvider> Engine<S> {
                                 {
                                     predecessors_to_settle.push(old.id.clone());
                                 }
+                                if verified_sibling_reinit_edge.is_none()
+                                    && !is_device_group
+                                    && !old
+                                        .required_capabilities
+                                        .app_components
+                                        .contains(DEVICE_ROSTER_COMPONENT_ID)
+                                    && let (Some(origin), Some(tomb)) =
+                                        (&origin_opt, &old.reinitialized)
+                                    && origin.old_group_id == old.id.as_slice()
+                                    && tomb.new_group_id == group_id
+                                    && origin.old_group_epoch == tomb.old_group_epoch.0
+                                    && u16::from(mls_group.ciphersuite()) == tomb.new_ciphersuite
+                                {
+                                    verified_sibling_reinit_edge = Some(GroupReInitLineageEdge {
+                                        predecessor_group_id: old.id.clone(),
+                                        successor_group_id: group_id.clone(),
+                                        old_group_epoch: tomb.old_group_epoch,
+                                        new_ciphersuite: tomb.new_ciphersuite,
+                                        authenticated_at: joined_at,
+                                    });
+                                }
                             }
                         }
                     }
@@ -3814,6 +4066,7 @@ impl<S: StorageProvider> Engine<S> {
                         old_group_epoch: EpochId(o.old_group_epoch),
                         welcome_digest: Some(welcome_digest),
                         epoch1_external_ratchet_tree: None,
+                        reinit_welcome_verified: verified_sibling_reinit_edge.is_some(),
                     });
 
                     PreparedWelcomeJoin {
@@ -3832,6 +4085,7 @@ impl<S: StorageProvider> Engine<S> {
                         reinit_origin,
                         predecessors_to_settle,
                         is_reinit_epoch1: false,
+                        verified_sibling_reinit_edge,
                     }
                 }
             };
@@ -3852,6 +4106,7 @@ impl<S: StorageProvider> Engine<S> {
                 reinit_origin,
                 predecessors_to_settle,
                 is_reinit_epoch1,
+                verified_sibling_reinit_edge,
             } = prepared_join;
 
             // 5b. Reject the Welcome if any member leaf carries an invalid
@@ -3988,8 +4243,14 @@ impl<S: StorageProvider> Engine<S> {
                 },
                 local_copy_install_epoch: EpochId(mls_group.epoch().as_u64()),
                 self_removed_sibling_slots: Default::default(),
-                local_copy_welcome_created_at: welcome_created_at
+                // For `kind 442` PQ Welcomes, store the local wrap key's
+                // creation time clamped to `joined_at` as a safe lower bound
+                // for offline catch-up floors and rejoin debt retirement, while
+                // flagging `local_copy_welcome_created_at_is_lower_bound = true`
+                // so UI timestamps do not display the KeyPackage's age.
+                local_copy_welcome_created_at: reset_cutoff_welcome_time
                     .map(|created_at| created_at.min(joined_at)),
+                local_copy_welcome_created_at_is_lower_bound: pq_welcome.is_some(),
                 device_roster_departures: Vec::new(),
                 leaf_incarnations: crate::reinit::init_group_leaf_incarnations(
                     &mls_group,
@@ -4024,6 +4285,25 @@ impl<S: StorageProvider> Engine<S> {
                 storage.complete_group_local_reset(&group_id)?;
             }
             storage.put_group_with_roster(&group_record, &committed_members(&mls_group))?;
+            let mut recorded_reinit_predecessor = None;
+            if is_reinit_epoch1
+                && !crate::app_components::group_requires_device_roster_extensions(
+                    mls_group.extensions(),
+                )?
+                && let Some(origin) = &group_record.reinit_origin
+            {
+                storage.record_group_reinit_lineage(&GroupReInitLineageEdge {
+                    predecessor_group_id: origin.old_group_id.clone(),
+                    successor_group_id: group_id.clone(),
+                    old_group_epoch: origin.old_group_epoch,
+                    new_ciphersuite: u16::from(mls_group.ciphersuite()),
+                    authenticated_at: joined_at,
+                })?;
+                recorded_reinit_predecessor = Some(origin.old_group_id.clone());
+            } else if let Some(edge) = &verified_sibling_reinit_edge {
+                storage.record_group_reinit_lineage(edge)?;
+                recorded_reinit_predecessor = Some(edge.predecessor_group_id.clone());
+            }
             storage.put_invitation_admission(&group_id, admission.as_ref())?;
             crate::roster_tag_keys::record_roster_tag_keys(
                 storage, &group_id, &mls_group, joined_at,
@@ -4127,6 +4407,7 @@ impl<S: StorageProvider> Engine<S> {
                 superseded,
                 reopen_refused_rows_at_or_above,
                 settled_predecessors,
+                recorded_reinit_predecessor,
             ))
         });
         if let Some(deferred) = pending_reinit_deferred {
@@ -4253,11 +4534,20 @@ impl<S: StorageProvider> Engine<S> {
             superseded,
             reopen_refused_rows_at_or_above,
             settled_predecessors,
+            recorded_reinit_predecessor,
         ) = result?;
-        if let Some(guards) = self.reinit_guard_groups.as_mut() {
-            for old_gid in settled_predecessors {
-                guards.remove(&old_gid);
+        for old_gid in &settled_predecessors {
+            if let Some(guards) = self.reinit_guard_groups.as_mut() {
+                guards.remove(old_gid);
             }
+            if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+                reinitialized.insert(old_gid.clone());
+            }
+        }
+        if let Some(old_gid) = recorded_reinit_predecessor
+            && let Some(reinitialized) = self.reinitialized_group_ids.as_mut()
+        {
+            reinitialized.insert(old_gid);
         }
 
         // #740: index this joined group's transport routing id for O(1) inbound
@@ -4455,6 +4745,8 @@ impl<S: StorageProvider> Engine<S> {
             self.ciphersuite,
             &self.supported_app_components,
             self.new_protocol_profile,
+            self.identity
+                .account_proof_set_for_ciphersuite(self.ciphersuite),
         );
         for kp in key_packages {
             if kp.protocol_profile != self.new_protocol_profile {
@@ -4505,8 +4797,29 @@ pub(crate) fn welcome_relays_for_group(
 
 pub(crate) fn welcome_metadata_for_key_package(
     key_package: &KeyPackage,
+    parsed_key_package: &openmls::prelude::KeyPackage,
+    key_package_ref: &[u8],
     relays: Option<&[TransportEndpoint]>,
 ) -> Result<Option<WelcomeMetadata>, EngineError> {
+    let pq_wrap = crate::key_package::welcome_wrap_target_for_published_key_package(
+        parsed_key_package,
+        key_package_ref,
+    )?;
+    if let Some(pq_wrap) = pq_wrap {
+        return Ok(Some(WelcomeMetadata {
+            key_package_event_id: key_package
+                .source
+                .as_ref()
+                .map(|source| source.event_id.clone())
+                .unwrap_or_else(|| MessageId::new(Vec::new())),
+            key_package_ref: Some(key_package_ref.to_vec()),
+            relays: relays
+                .map(<[TransportEndpoint]>::to_vec)
+                .unwrap_or_default(),
+            ratchet_tree_reference: None,
+            pq_wrap: Some(pq_wrap),
+        }));
+    }
     let Some(relays) = relays else {
         return Ok(None);
     };
@@ -4518,6 +4831,7 @@ pub(crate) fn welcome_metadata_for_key_package(
         key_package_ref: None,
         relays: relays.to_vec(),
         ratchet_tree_reference: None,
+        pq_wrap: None,
     }))
 }
 
@@ -4568,39 +4882,29 @@ pub(crate) fn validate_member_credentials_and_account_proofs(
     ciphersuite: Ciphersuite,
 ) -> Result<ProtocolProfile, EngineError> {
     validate_member_credentials(group)?;
-    let protocol_profile = crate::account_identity_proof::protocol_profile_of_group(group)?;
     for (_, leaf) in crate::app_components::group_tree_leaves(group) {
-        let leaf_profile =
-            crate::account_identity_proof::validate_leaf_account_identity_proof(leaf, ciphersuite)?;
-        if leaf_profile != protocol_profile {
-            return Err(EngineError::InvalidAccountIdentityProof(format!(
-                "group contains a {leaf_profile:?} leaf in a {protocol_profile:?} profile"
-            )));
-        }
+        crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+            group,
+            leaf,
+            ciphersuite,
+            "group member leaf",
+        )?;
     }
-    Ok(protocol_profile)
+    crate::account_identity_proof::protocol_profile_of_group(group)
 }
 
 /// Bumped whenever the member-credential / account-identity-proof validation
 /// logic changes. A bump makes every previously stored marker mismatch, so a
 /// group's tree is fully re-validated under the new rules on the next open.
-const VALIDATED_TREE_MARKER_VERSION: u8 = 2;
+const VALIDATED_TREE_MARKER_VERSION: u8 = 3;
 
 /// Derive a cheap, content-bound marker certifying a specific ratchet-tree
 /// state passed [`validate_member_credentials_and_account_proofs`].
 ///
-/// The marker is `SHA-256(version || ciphersuite || TLS(exported ratchet
-/// tree))`. It is bound to the exact bytes the validator reads, so any change
-/// to membership, a leaf node, or an account-identity-proof extension yields a
-/// different marker. This is deliberately *not* the OpenMLS `tree_hash` or
-/// `epoch_authenticator`: the former is `pub(crate)` and the latter is a
-/// derived secret that is not bound to the stored leaf bytes the proof
-/// validation actually inspects, so neither would detect tampering of the
-/// stored tree the way a hash over the exported bytes does.
-///
-/// Computing the marker is O(tree size) serialization + one hash — no schnorr
-/// verification — so doing it per group on every open is far cheaper than the
-/// per-leaf BIP-340 verification it lets unchanged groups skip.
+/// The marker is `SHA-256(version || ciphersuite || required_proofs || TLS(exported
+/// ratchet tree))`. It is bound to the exact bytes the validator reads, so any
+/// change to membership, a leaf node, required account-proof requirements, or an
+/// account-identity-proof extension yields a different marker.
 pub(crate) fn compute_validated_tree_marker(
     group: &MlsGroup,
     ciphersuite: Ciphersuite,
@@ -4609,9 +4913,15 @@ pub(crate) fn compute_validated_tree_marker(
     let tree_bytes = tree
         .tls_serialize_detached()
         .map_err(|e| EngineError::Backend(format!("serialize ratchet tree: {e}")))?;
+    let (_, required_proofs) =
+        crate::account_identity_proof::required_account_proofs_of_group_extensions(
+            group.extensions(),
+        )
+        .unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update([VALIDATED_TREE_MARKER_VERSION]);
     hasher.update(u16::from(ciphersuite).to_be_bytes());
+    hasher.update([u8::from(required_proofs.v2), u8::from(required_proofs.v3)]);
     hasher.update(&tree_bytes);
     Ok(hasher.finalize().to_vec())
 }
@@ -4656,6 +4966,7 @@ fn leaf_capabilities_as_marmot(
     _cs: openmls_traits::types::Ciphersuite,
     supported_app_components: &cgka_traits::app_components::AppComponentSet,
     protocol_profile: ProtocolProfile,
+    account_proofs: crate::account_identity_proof::AccountProofSet,
 ) -> GroupCapabilities {
     let mut out =
         crate::capabilities::with_implicit_default_capabilities(GroupCapabilities::default());
@@ -4667,9 +4978,7 @@ fn leaf_capabilities_as_marmot(
         ProtocolProfile::Legacy => out.insert(cgka_traits::capabilities::Capability::Extension(
             crate::account_identity_proof::ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE,
         )),
-        ProtocolProfile::Current => out
-            .app_components
-            .insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+        ProtocolProfile::Current => account_proofs.apply_to(&mut out.app_components),
     }
     out
 }

@@ -53,15 +53,24 @@ fn raw(conn: &Connection, group: &str, id: &str) -> StorageResult<Option<RawAppE
 // is available, a mismatched author cannot mark that message as reported.
 pub(super) fn refresh(conn: &Connection, group: &str, target: &str) -> StorageResult<()> {
     let group = canonical_group_id_hex(group);
-    let group = group.as_ref();
-    let original = raw(conn, group, target)?;
-    conn.execute_cached(
-        "DELETE FROM content_reports WHERE group_id_hex=?1 AND message_id_hex=?2",
-        params![group, target],
-    )
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group.as_ref())?;
+    let original = raw_app_event_chain_tx(conn, &chain, target)?;
+    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+    let mut del_params: Vec<rusqlite::types::Value> = chain
+        .iter()
+        .cloned()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    del_params.push(rusqlite::types::Value::Text(target.to_owned()));
+    conn.prepare_cached(&format!(
+        "DELETE FROM content_reports WHERE {group_clause} AND message_id_hex=?"
+    ))
+    .storage()?
+    .execute(params_from_iter(del_params))
     .storage()?;
+
     for report in
-        app_events_targeting_message_tx(conn, group, MARMOT_APP_EVENT_KIND_REPORT, target)?
+        app_events_targeting_message_chain_tx(conn, &chain, MARMOT_APP_EVENT_KIND_REPORT, target)?
     {
         let Some(reference) = parse_report(&report.tags, &report.plaintext) else {
             continue;
@@ -76,7 +85,7 @@ pub(super) fn refresh(conn: &Connection, group: &str, target: &str) -> StorageRe
         conn.execute_cached(
             "INSERT INTO content_reports(group_id_hex,report_id_hex,message_id_hex,message_author,reporter,reason,reported_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![group, report.message_id_hex, target, reference.author, report.sender,
+            params![report.group_id_hex, report.message_id_hex, target, reference.author, report.sender,
                 reference.reason.as_str(), u64_to_i64(report.recorded_at)?]).storage()?;
     }
     Ok(())
@@ -86,39 +95,82 @@ pub(super) fn hydrate(
     conn: &Connection,
     messages: &mut [TimelineMessageRecord],
 ) -> StorageResult<()> {
-    // Batch indexed probes, scoped to the exact group, message and author.
-    // EXISTS stops at the first report, even when a target has many reports.
-    for chunk in messages.chunks_mut(SQLITE_BIND_PARAMETER_CHUNK / 4) {
-        let values = vec!["(?, ?, ?, ?)"; chunk.len()].join(",");
-        let sql = format!(
-            "WITH report_targets(row_index, group_id_hex, message_id_hex, message_author) AS (VALUES {values})
-             SELECT t.row_index, EXISTS (SELECT 1 FROM content_reports c
-               WHERE c.group_id_hex=t.group_id_hex AND c.message_id_hex=t.message_id_hex
-                 AND c.message_author=t.message_author) FROM report_targets t"
-        );
-        let mut statement = conn.prepare_cached(&sql).storage()?;
-        let rows = statement
-            .query_map(
-                params_from_iter(chunk.iter().enumerate().flat_map(|(index, m)| {
-                    use rusqlite::types::{ToSqlOutput, Value};
-                    let group_id = match canonical_group_id_hex(&m.group_id_hex) {
-                        std::borrow::Cow::Borrowed(value) => ToSqlOutput::from(value),
-                        std::borrow::Cow::Owned(value) => ToSqlOutput::Owned(Value::Text(value)),
-                    };
-                    [
-                        ToSqlOutput::from(index as i64),
-                        group_id,
-                        ToSqlOutput::from(m.message_id_hex.as_str()),
-                        ToSqlOutput::from(m.sender.as_str()),
-                    ]
-                })),
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
-            )
-            .storage()?;
-        for row in rows {
-            let (index, has_reports) = row.storage()?;
-            chunk[index as usize].has_reports = has_reports;
+    let mut chains = HashMap::<String, Vec<String>>::new();
+    for m in messages.iter() {
+        let canonical = canonical_group_id_hex(&m.group_id_hex).into_owned();
+        if let std::collections::hash_map::Entry::Vacant(entry) = chains.entry(canonical) {
+            let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, entry.key())?;
+            entry.insert(chain);
         }
+    }
+    let has_multihop = chains.values().any(|chain| chain.len() > 1);
+    if !has_multihop {
+        // Batch indexed probes, scoped to the exact group, message and author.
+        // EXISTS stops at the first report, even when a target has many reports.
+        for chunk in messages.chunks_mut(SQLITE_BIND_PARAMETER_CHUNK / 4) {
+            let values = vec!["(?, ?, ?, ?)"; chunk.len()].join(",");
+            let sql = format!(
+                "WITH report_targets(row_index, group_id_hex, message_id_hex, message_author) AS (VALUES {values})
+                 SELECT t.row_index, EXISTS (SELECT 1 FROM content_reports c
+                   WHERE c.group_id_hex=t.group_id_hex AND c.message_id_hex=t.message_id_hex
+                     AND c.message_author=t.message_author) FROM report_targets t"
+            );
+            let mut statement = conn.prepare_cached(&sql).storage()?;
+            let rows = statement
+                .query_map(
+                    params_from_iter(chunk.iter().enumerate().flat_map(|(index, m)| {
+                        use rusqlite::types::{ToSqlOutput, Value};
+                        let group_id = match canonical_group_id_hex(&m.group_id_hex) {
+                            std::borrow::Cow::Borrowed(value) => ToSqlOutput::from(value),
+                            std::borrow::Cow::Owned(value) => {
+                                ToSqlOutput::Owned(Value::Text(value))
+                            }
+                        };
+                        [
+                            ToSqlOutput::from(index as i64),
+                            group_id,
+                            ToSqlOutput::from(m.message_id_hex.as_str()),
+                            ToSqlOutput::from(m.sender.as_str()),
+                        ]
+                    })),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .storage()?;
+            for row in rows {
+                let (index, has_reports) = row.storage()?;
+                chunk[index as usize].has_reports = has_reports;
+            }
+        }
+        return Ok(());
+    }
+
+    for message in messages.iter_mut() {
+        let canonical = canonical_group_id_hex(&message.group_id_hex);
+        let chain = chains
+            .get(canonical.as_ref())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let group_clause =
+            crate::app::reinit_lineage::group_in_clause("c.group_id_hex", chain.len());
+        let mut params: Vec<rusqlite::types::Value> = if chain.is_empty() {
+            vec![rusqlite::types::Value::Text(canonical.into_owned())]
+        } else {
+            chain
+                .iter()
+                .cloned()
+                .map(rusqlite::types::Value::Text)
+                .collect()
+        };
+        params.push(rusqlite::types::Value::Text(message.message_id_hex.clone()));
+        params.push(rusqlite::types::Value::Text(message.sender.clone()));
+        message.has_reports = conn
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM content_reports c
+                 WHERE {group_clause} AND c.message_id_hex=? AND c.message_author=?)"
+            ))
+            .storage()?
+            .query_row(params_from_iter(params), |r| r.get(0))
+            .storage()?;
     }
     Ok(())
 }
@@ -131,25 +183,38 @@ fn dismissal_page(
     limit: usize,
 ) -> StorageResult<ReportDismissalPage> {
     let group = canonical_group_id_hex(group);
-    let group = group.as_ref();
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group.as_ref())?;
     let mut labels = Vec::new();
     // Query in bounded batches before parsing: unrelated NIP-32 labels may
     // reference the same report, and do not consume the returned page limit.
     let mut cursor = after.map(str::to_owned);
     loop {
+        let group_clause =
+            crate::app::reinit_lineage::group_in_clause("x.group_id_hex", chain.len());
+        let mut query_params: Vec<rusqlite::types::Value> = chain
+            .iter()
+            .cloned()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        query_params.push(rusqlite::types::Value::Text(report.to_owned()));
+        query_params.push(
+            cursor
+                .clone()
+                .map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text),
+        );
         let mut statement = conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT e.message_id_hex,e.sender,e.plaintext,e.recorded_at,e.tags_json
-             FROM message_modifier_edges x JOIN app_events e
-               ON e.group_id_hex=x.group_id_hex AND e.message_id_hex=x.modifier_message_id_hex
-             WHERE x.group_id_hex=?1 AND x.target_message_id_hex=?2 AND x.kind=1985
-               AND e.invalidated=0 AND e.moderation_grant=1 AND e.authority_state=2
-               AND x.modifier_message_id_hex>COALESCE(?3,'')
-             ORDER BY x.modifier_message_id_hex LIMIT 100",
-            )
+                 FROM message_modifier_edges x JOIN app_events e
+                   ON e.group_id_hex=x.group_id_hex AND e.message_id_hex=x.modifier_message_id_hex
+                 WHERE {group_clause} AND x.target_message_id_hex=? AND x.kind=1985
+                   AND e.invalidated=0 AND e.moderation_grant=1 AND e.authority_state=2
+                   AND x.modifier_message_id_hex>COALESCE(?,'')
+                 ORDER BY x.modifier_message_id_hex LIMIT 100"
+            ))
             .storage()?;
         let rows = statement
-            .query_map(params![group, report, cursor], |r| {
+            .query_map(params_from_iter(query_params), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -243,6 +308,7 @@ impl SqliteAppStorage {
             for target in &ids {
                 upsert_message_timeline_projection_for_message_tx(&conn, group, target)?;
             }
+            let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group)?;
             let messages = timeline_records_by_ids_tx(&conn, group, ids)?;
             let changes = messages
                 .iter()
@@ -253,7 +319,7 @@ impl SqliteAppStorage {
                 })
                 .collect();
             Ok(Some(TimelineProjectionUpdate {
-                group_id_hex: group.to_owned(),
+                group_id_hex: head_hex,
                 messages,
                 changes,
             }))
@@ -272,29 +338,44 @@ impl SqliteAppStorage {
         let group = canonical_group_id_hex(group);
         let group = group.as_ref();
         let conn = self.lock()?;
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group)?;
         let limit = limit.clamp(1, 100);
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(ContentReport {
+                report_id_hex: r.get(0)?,
+                message_id_hex: r.get(1)?,
+                message_author: r.get(2)?,
+                reporter: r.get(3)?,
+                reason: ReportReason::parse(&r.get::<_, String>(4)?).unwrap_or(ReportReason::Other),
+                explanation: r.get(5)?,
+                reported_at: r.get::<_, i64>(6)? as u64,
+                dismissed: false,
+            })
+        };
+        let group_clause =
+            crate::app::reinit_lineage::group_in_clause("r.group_id_hex", chain.len());
+        let mut query_params: Vec<rusqlite::types::Value> = chain
+            .iter()
+            .cloned()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        query_params.push(message.map_or(rusqlite::types::Value::Null, |m| {
+            rusqlite::types::Value::Text(m.to_owned())
+        }));
+        query_params.push(after.map_or(rusqlite::types::Value::Null, |a| {
+            rusqlite::types::Value::Text(a.to_owned())
+        }));
+        query_params.push(rusqlite::types::Value::Integer((limit + 1) as i64));
         // Choose an indexed target range for per-message queries; do not scan
         // every report in the group to find one message's page.
         let sql = format!("SELECT r.report_id_hex,r.message_id_hex,r.message_author,r.reporter,r.reason,e.plaintext,r.reported_at
              FROM content_reports r JOIN app_events e ON e.group_id_hex=r.group_id_hex AND e.message_id_hex=r.report_id_hex
-             WHERE r.group_id_hex=?1 AND {}
-               AND r.report_id_hex>COALESCE(?3,'') AND e.invalidated=0
-             ORDER BY r.report_id_hex LIMIT ?4", if message.is_some() {"r.message_id_hex=?2"} else {"?2 IS NULL"});
+             WHERE {group_clause} AND {}
+               AND r.report_id_hex>COALESCE(?,'') AND e.invalidated=0
+             ORDER BY r.report_id_hex LIMIT ?", if message.is_some() {"r.message_id_hex=?"} else {"? IS NULL"});
         let mut statement = conn.prepare_cached(&sql).storage()?;
         let mut reports = statement
-            .query_map(params![group, message, after, (limit + 1) as i64], |r| {
-                Ok(ContentReport {
-                    report_id_hex: r.get(0)?,
-                    message_id_hex: r.get(1)?,
-                    message_author: r.get(2)?,
-                    reporter: r.get(3)?,
-                    reason: ReportReason::parse(&r.get::<_, String>(4)?)
-                        .unwrap_or(ReportReason::Other),
-                    explanation: r.get(5)?,
-                    reported_at: r.get::<_, i64>(6)? as u64,
-                    dismissed: false,
-                })
-            })
+            .query_map(params_from_iter(query_params), map_row)
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
@@ -324,7 +405,10 @@ impl SqliteAppStorage {
         let group = canonical_group_id_hex(group);
         let group = group.as_ref();
         let conn = self.lock()?;
-        if !raw(&conn, group, report)?.is_some_and(|e| e.kind == 1984 && !e.invalidated) {
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group)?;
+        if !raw_app_event_chain_tx(&conn, &chain, report)?
+            .is_some_and(|e| e.kind == 1984 && !e.invalidated)
+        {
             return Ok(ReportDismissalPage {
                 labels: Vec::new(),
                 next_cursor: None,
@@ -342,7 +426,21 @@ impl SqliteAppStorage {
         let group = canonical_group_id_hex(group);
         let group = group.as_ref();
         let conn = self.lock()?;
-        let reported: bool = conn.query_row_cached("SELECT EXISTS(SELECT 1 FROM content_reports WHERE group_id_hex=?1 AND message_id_hex=?2)",params![group,message],|r|r.get(0)).storage()?;
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group)?;
+        let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+        let mut params: Vec<rusqlite::types::Value> = chain
+            .iter()
+            .cloned()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        params.push(rusqlite::types::Value::Text(message.to_owned()));
+        let reported: bool = conn
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM content_reports WHERE {group_clause} AND message_id_hex=?)"
+            ))
+            .storage()?
+            .query_row(params_from_iter(params), |r| r.get(0))
+            .storage()?;
         if !reported {
             return Ok(None);
         }
@@ -353,14 +451,19 @@ impl SqliteAppStorage {
         )
     }
     pub fn report_target_author(&self, group: &str, target: &str) -> StorageResult<Option<String>> {
+        let group = canonical_group_id_hex(group);
         let conn = self.lock()?;
-        Ok(raw(&conn, group, target)?
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group.as_ref())?;
+        Ok(raw_app_event_chain_tx(&conn, &chain, target)?
             .filter(|e| !e.invalidated)
             .map(|e| e.sender))
     }
     pub fn report_is_reviewable(&self, group: &str, id: &str) -> StorageResult<bool> {
+        let group = canonical_group_id_hex(group);
         let conn = self.lock()?;
-        Ok(raw(&conn, group, id)?.is_some_and(|e| e.kind == 1984 && !e.invalidated))
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group.as_ref())?;
+        Ok(raw_app_event_chain_tx(&conn, &chain, id)?
+            .is_some_and(|e| e.kind == 1984 && !e.invalidated))
     }
 }
 
@@ -372,17 +475,28 @@ pub(super) fn retain_expired_target(
 ) -> StorageResult<()> {
     let group = canonical_group_id_hex(group);
     let group = group.as_ref();
-    let mut retained: bool = conn.query_row_cached(
-        "SELECT EXISTS(SELECT 1 FROM message_modifier_edges edges JOIN content_pruned_controls controls
-          ON controls.group_id_hex=edges.group_id_hex AND controls.message_id_hex=edges.modifier_message_id_hex
-          WHERE edges.group_id_hex=?1 AND edges.target_message_id_hex=?2 AND edges.kind=5)",
-        params![group,target], |row| row.get(0),
-    ).storage()?;
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group)?;
+    let group_clause =
+        crate::app::reinit_lineage::group_in_clause("edges.group_id_hex", chain.len());
+    let mut values: Vec<rusqlite::types::Value> = chain
+        .into_iter()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    values.push(rusqlite::types::Value::Text(target.to_owned()));
+    let mut retained: bool = conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM message_modifier_edges edges JOIN content_pruned_controls controls
+              ON controls.group_id_hex=edges.group_id_hex AND controls.message_id_hex=edges.modifier_message_id_hex
+              WHERE {group_clause} AND edges.target_message_id_hex=? AND edges.kind=5)"
+        ))
+        .storage()?
+        .query_row(params_from_iter(values), |row| row.get(0))
+        .storage()?;
     if !retained {
         for control in removal_validation::targeting(conn, group, target)? {
             if control.moderation_grant && conn.query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM content_pruned_controls WHERE group_id_hex=?1 AND message_id_hex=?2)",
-                params![group,control.message_id_hex], |row| row.get::<_,bool>(0),
+                params![&control.group_id_hex, control.message_id_hex], |row| row.get::<_,bool>(0),
             ).storage()? {
                 retained=true;
                 break;
@@ -401,12 +515,19 @@ pub(super) fn retain_expired_target(
 
 pub(super) fn target_expired(conn: &Connection, group: &str, id: &str) -> StorageResult<bool> {
     let group = canonical_group_id_hex(group);
-    conn.query_row_cached(
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group.as_ref())?;
+    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+    let mut values: Vec<rusqlite::types::Value> = chain
+        .into_iter()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    values.push(rusqlite::types::Value::Text(id.to_owned()));
+    conn.prepare_cached(&format!(
         "SELECT EXISTS (SELECT 1 FROM content_expired_targets
-         WHERE group_id_hex = ?1 AND message_id_hex = ?2)",
-        params![group.as_ref(), id],
-        |row| row.get(0),
-    )
+         WHERE {group_clause} AND message_id_hex = ?)"
+    ))
+    .storage()?
+    .query_row(params_from_iter(values), |row| row.get(0))
     .storage()
 }
 
@@ -582,7 +703,11 @@ impl SqliteAppStorage {
                 let ids = affected_timeline_message_ids_for_parts_tx(
                     &conn, &event.group_id_hex, &event.message_id_hex, event.kind, &event.tags,
                 )?;
-                affected.entry(event.group_id_hex.clone()).or_default().extend(ids);
+                let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
+                    &conn,
+                    &event.group_id_hex,
+                )?;
+                affected.entry(head_hex).or_default().extend(ids);
             }
             let mut updates = Vec::new();
             for (group, ids) in affected {
@@ -1571,5 +1696,104 @@ mod tests {
                 grant.unwrap_or(true)
             );
         }
+    }
+
+    #[test]
+    fn reinit_removal_rebuild_and_expired_target_retention_span_lineage() {
+        use cgka_traits::app_event::AppMessageRetentionDecision;
+        use cgka_traits::group::GroupReInitLineageEdge;
+        use cgka_traits::storage::GroupStorage;
+        use cgka_traits::transport::Timestamp;
+        use cgka_traits::types::{EpochId, GroupId};
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let g1 = id(91);
+        let g2 = id(92);
+        for g in [&g1, &g2] {
+            store
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                     VALUES (?1, '', 'member', 100)",
+                    [g],
+                )
+                .unwrap();
+        }
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+                old_group_epoch: EpochId(1),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(150),
+            })
+            .unwrap();
+        store.stitch_all_pending_reinit_continuity(200).unwrap();
+
+        let mut g1_target = target();
+        g1_target.group_id_hex = g1.clone();
+        record(&app, &g1_target);
+        let mut g2_removal = removal(2, 1);
+        g2_removal.group_id_hex = g2.clone();
+        g2_removal.moderation_grant = true;
+        record(&app, &g2_removal);
+
+        app.rebuild_message_timeline_for_group(&g2).unwrap();
+        assert!(
+            app.timeline_message(&g2, &id(1)).unwrap().unwrap().deleted,
+            "cross-hop moderator removal in G2 must survive timeline rebuild"
+        );
+
+        // Expired target in G1 fences report in G2 across lineage without resurrection.
+        let mut exp_target = event(10, 2, 9, Vec::new(), "ephemeral in g1");
+        exp_target.group_id_hex = g1.clone();
+        exp_target.recorded_at = 10;
+        app.record_app_event_with_retention(
+            &exp_target,
+            Some(AppMessageRetentionDecision {
+                retention_seconds: 10,
+                expires_at: Some(20),
+            }),
+        )
+        .unwrap();
+        let mut cross_report = report(11);
+        cross_report.group_id_hex = g2.clone();
+        cross_report.tags = vec![
+            vec!["e".into(), id(10), "spam".into()],
+            vec!["p".into(), id(2)],
+        ];
+        record(&app, &cross_report);
+        let mut cross_removal = removal(12, 10);
+        cross_removal.group_id_hex = g2.clone();
+        cross_removal.moderation_grant = true;
+        cross_removal.recorded_at = 10;
+        app.record_app_event_with_retention(
+            &cross_removal,
+            Some(AppMessageRetentionDecision {
+                retention_seconds: 10,
+                expires_at: Some(20),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            app.content_reports(&g2, None, None, 10)
+                .unwrap()
+                .reports
+                .len(),
+            1
+        );
+        app.secure_prune_expired_app_events(&g2, 20, "me", &|_, _| false)
+            .unwrap();
+        app.secure_prune_expired_app_events(&g1, 20, "me", &|_, _| false)
+            .unwrap();
+        // Recording a forged target on G1 or G2 after G1 target expired stays fenced.
+        let mut forged = exp_target.clone();
+        let forged_g1_outcome = app.record_app_event(&forged).unwrap();
+        assert_eq!(forged_g1_outcome.group_id_hex, g2);
+        forged.group_id_hex = g2.clone();
+        record(&app, &forged);
+        assert!(app.timeline_message(&g2, &id(10)).unwrap().is_none());
     }
 }

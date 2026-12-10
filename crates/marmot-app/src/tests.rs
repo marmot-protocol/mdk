@@ -34,6 +34,7 @@ mod nip46_restore;
 mod observed_operations;
 mod offline_queued_sends;
 mod pq_creator_selection;
+mod pq_welcome;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
 mod push_announce;
@@ -43,10 +44,13 @@ mod push_repair;
 mod push_snapshot;
 #[cfg(feature = "test-policy-overrides")]
 mod push_token_reshare;
+#[cfg(feature = "test-policy-overrides")]
+mod push_v2;
 mod quarantine_receive;
 mod ratchet_tree_reference;
 mod ratchet_tree_send;
 mod read_state;
+mod reinit_lifecycle;
 mod relay_event_limits;
 mod relay_health_checks;
 mod relay_plane_runtime;
@@ -25270,6 +25274,7 @@ fn pending_group_invites_skips_malformed_rows() {
             nostr_routing_last_epoch: 0,
             prior_nostr_routes: Vec::new(),
             self_membership: storage_sqlite::SelfMembership::Member,
+            reinitialized: false,
             components: Vec::new(),
         };
     let state = storage_sqlite::StoredAccountState {
@@ -25347,6 +25352,7 @@ fn account_unread_summary_includes_badge_attention_without_session_load() {
             nostr_routing_last_epoch: 0,
             prior_nostr_routes: Vec::new(),
             self_membership: storage_sqlite::SelfMembership::Member,
+            reinitialized: false,
             components: Vec::new(),
         };
     let storage = app.account_storage("alice").unwrap().app_storage();
@@ -28612,9 +28618,9 @@ async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitati
             .remove_members(&group, &[bob.account_id_hex.as_str()])
             .await
             .unwrap();
-        reopened.rotate_key_package().await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(unix_now_seconds() > cutoff.0);
+        reopened.rotate_key_package().await.unwrap();
         alice
             .invite_members(&group, &[bob.account_id_hex.as_str()])
             .await

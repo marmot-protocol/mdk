@@ -136,6 +136,9 @@ async fn push_batch_case(
     let reader = Client::builder().build();
     reader.add_relay(&url).await.unwrap();
     reader.connect().await;
+    // Synthetic members hold no leaf, so drive the delivery layer directly;
+    // selection against the live roster is `tests::push_v2`'s.
+    let stored_tokens = app.group_push_tokens("alice", &group_hex).unwrap();
     let mut known = std::collections::HashSet::new();
     let mut contents = std::collections::HashSet::new();
     let mut samples = Vec::with_capacity(repeats);
@@ -148,7 +151,7 @@ async fn push_batch_case(
         };
         let result = tokio::time::timeout(
             Duration::from_secs(deadline),
-            client.publish_notification_trigger(&group, NotificationTrigger::NewMessage),
+            client.publish_notification_trigger_tokens(stored_tokens.clone()),
         )
         .await
         .expect("notification publication exceeded its deadline");
@@ -318,8 +321,12 @@ async fn push_trigger_wakes_each_sibling_device_once() {
     })
     .await
     .unwrap();
+    // Bob's devices hold no leaf here, so drive the delivery layer directly.
+    let stored_tokens = app
+        .group_push_tokens("alice", &hex::encode(group.as_slice()))
+        .unwrap();
     client
-        .publish_notification_trigger(&group, NotificationTrigger::NewMessage)
+        .publish_notification_trigger_tokens(stored_tokens)
         .await
         .unwrap();
     let reader = crate::network_proxy::nostr_builder().build();

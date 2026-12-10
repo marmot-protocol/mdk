@@ -70,6 +70,57 @@ impl PrivateKeyPackageStorage for SqliteAccountStorage {
     }
 }
 
+pub(crate) fn delete_reinit_offers_for_group_tx(
+    tx: &rusqlite::Connection,
+    group_id: &cgka_traits::GroupId,
+) -> StorageResult<usize> {
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT key_package_ref, record FROM cgka_private_key_packages
+             ORDER BY issued_at, key_package_ref",
+        )
+        .storage()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?;
+    drop(stmt);
+
+    let mut refs_to_delete = std::collections::BTreeSet::new();
+    for (kp_ref, record_bytes) in rows {
+        let Ok(record) = deserialize::<IssuedPrivateKeyPackage>(&record_bytes) else {
+            continue;
+        };
+        if let cgka_traits::storage::PrivateKeyPackageKind::ReInitOffer { old_group_id, .. } =
+            record.kind
+            && &old_group_id == group_id
+        {
+            refs_to_delete.insert(kp_ref);
+        }
+    }
+    if refs_to_delete.is_empty() {
+        return Ok(0);
+    }
+    crate::protocol::openmls_storage::SqliteOpenMlsStorage::delete_key_packages_and_wrap_keys_by_raw_refs_tx(
+        tx,
+        &refs_to_delete,
+    )?;
+    let mut deleted = 0usize;
+    for kp_ref in refs_to_delete {
+        deleted = deleted.saturating_add(
+            tx.execute_cached(
+                "DELETE FROM cgka_private_key_packages WHERE key_package_ref = ?1",
+                params![kp_ref],
+            )
+            .storage()?,
+        );
+    }
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

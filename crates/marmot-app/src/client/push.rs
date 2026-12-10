@@ -1,10 +1,12 @@
+use cgka_traits::push_notifications::{PUSH_RECORD_V2_MAX_OWNER_TS, PushSignedRecordV2Payload};
 use cgka_traits::{GroupId, TransportEndpoint};
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::AppError;
 use crate::messages::AppMessageIntent;
-use crate::notifications;
+use crate::notifications::{self, PushGossipVersion};
 
 use super::AppClient;
 
@@ -13,13 +15,178 @@ mod repair;
 #[cfg(test)]
 mod tests;
 
-use announce::PushShareForm;
+use announce::PushShareTarget;
 pub(crate) use announce::{AcceptedPushAnnounce, PushAnnounceTiming, PushFetchClock};
 #[cfg(test)]
 pub(crate) use announce::{TestPushOverride, TestPushOverrideGuard};
 pub(crate) use repair::PushRepairs;
 
+/// Per-group push negotiation posture derived from `GroupContext` (`0x8011`),
+/// ciphersuite security rank, and `MarmotAppConfig::require_push_v2_only`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PushGroupPolicy {
+    Coexistence,
+    V2Only,
+}
+
+/// Pre-validated outbound notification-trigger targets split by protocol
+/// version (`marmot-push-v2` strictly preferred; v1 only as fallback in
+/// coexistence groups; never mixed in one rumor).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GroupPushTriggerSnapshot {
+    v2_tokens: Vec<notifications::StoredGroupPushTokenV2>,
+    v1_tokens: Vec<notifications::GroupPushTokenRecord>,
+}
+
+impl GroupPushTriggerSnapshot {
+    fn is_empty(&self) -> bool {
+        self.v2_tokens.is_empty() && self.v1_tokens.is_empty()
+    }
+}
+
+pub(super) fn canonical_push_bindings_v2(
+    ctx: &marmot_session::GroupPushV2Context,
+) -> Vec<storage_sqlite::AccountPushLeafBindingV2> {
+    ctx.leaves
+        .iter()
+        .filter_map(|leaf| {
+            let instance = leaf.leaf_instance_id.as_ref()?;
+            Some(storage_sqlite::AccountPushLeafBindingV2 {
+                member_id_hex: hex::encode(leaf.member.as_slice()),
+                leaf_index: leaf.leaf_index,
+                leaf_instance_id_hex: hex::encode(instance.as_bytes()),
+                leaf_sig_key_hash_hex: hex::encode(leaf.leaf_sig_key_hash),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn canonical_push_binding_set(
+    ctx: &marmot_session::GroupPushV2Context,
+) -> HashSet<(String, u32, String, String)> {
+    ctx.leaves
+        .iter()
+        .filter_map(|leaf| {
+            let instance = leaf.leaf_instance_id.as_ref()?;
+            Some((
+                hex::encode(leaf.member.as_slice()),
+                leaf.leaf_index,
+                hex::encode(instance.as_bytes()),
+                hex::encode(leaf.leaf_sig_key_hash),
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn push_v2_token_matches_canonical(
+    stored: &notifications::StoredGroupPushTokenV2,
+    canonical: &HashSet<(String, u32, String, String)>,
+) -> bool {
+    let r = &stored.record;
+    canonical.contains(&(
+        r.member_id_hex.clone(),
+        r.leaf_index,
+        r.leaf_instance_id_hex.clone(),
+        stored.leaf_sig_key_hash_hex.clone(),
+    ))
+}
+
+pub(super) fn push_v2_tombstone_matches_canonical(
+    tombstone: &notifications::StoredPushTokenTombstoneV2,
+    canonical: &HashSet<(String, u32, String, String)>,
+) -> bool {
+    let r = &tombstone.removal;
+    canonical.contains(&(
+        r.member_id_hex.clone(),
+        r.leaf_index,
+        r.leaf_instance_id_hex.clone(),
+        tombstone.leaf_sig_key_hash_hex.clone(),
+    ))
+}
+
+/// The leaf a `marmot-push-v2` record or tombstone is bound to:
+/// `(member, leaf_index, leaf_instance_id, leaf_sig_key_hash)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PushV2LeafBinding {
+    member_id_hex: String,
+    leaf_index: u32,
+    leaf_instance_id_hex: String,
+    leaf_sig_key_hash_hex: String,
+}
+
+impl PushV2LeafBinding {
+    /// This device's own binding in `ctx`; `None` until its leaf carries `0x8013`.
+    pub(super) fn own(
+        member_id_hex: &str,
+        ctx: &marmot_session::GroupPushV2Context,
+    ) -> Option<Self> {
+        let instance = ctx.own_leaf_instance_id.as_ref()?;
+        Some(Self {
+            member_id_hex: member_id_hex.to_owned(),
+            leaf_index: ctx.own_leaf_index,
+            leaf_instance_id_hex: hex::encode(instance.as_bytes()),
+            leaf_sig_key_hash_hex: hex::encode(ctx.own_leaf_sig_key_hash),
+        })
+    }
+
+    pub(super) fn of_token(stored: &notifications::StoredGroupPushTokenV2) -> Self {
+        Self {
+            member_id_hex: stored.record.member_id_hex.clone(),
+            leaf_index: stored.record.leaf_index,
+            leaf_instance_id_hex: stored.record.leaf_instance_id_hex.clone(),
+            leaf_sig_key_hash_hex: stored.leaf_sig_key_hash_hex.clone(),
+        }
+    }
+
+    pub(super) fn holds_token(&self, stored: &notifications::StoredGroupPushTokenV2) -> bool {
+        stored.record.member_id_hex == self.member_id_hex
+            && stored.record.leaf_index == self.leaf_index
+            && stored.record.leaf_instance_id_hex == self.leaf_instance_id_hex
+            && stored.leaf_sig_key_hash_hex == self.leaf_sig_key_hash_hex
+    }
+
+    pub(super) fn holds_tombstone(
+        &self,
+        tombstone: &notifications::StoredPushTokenTombstoneV2,
+    ) -> bool {
+        tombstone.removal.member_id_hex == self.member_id_hex
+            && tombstone.removal.leaf_index == self.leaf_index
+            && tombstone.removal.leaf_instance_id_hex == self.leaf_instance_id_hex
+            && tombstone.leaf_sig_key_hash_hex == self.leaf_sig_key_hash_hex
+    }
+
+    /// Whether `existing` is this leaf's record for exactly this share: same
+    /// platform, server, token, relay hint and server KEM key id.
+    pub(super) fn holds_share(
+        &self,
+        existing: &notifications::StoredGroupPushTokenV2,
+        platform: notifications::PushPlatform,
+        server_pubkey_hex: &str,
+        token_fingerprint: &str,
+        relay_hint: &Option<String>,
+        server_key_id_hex: &str,
+    ) -> bool {
+        self.holds_token(existing)
+            && existing.record.platform == platform
+            && existing.record.server_pubkey_hex == server_pubkey_hex
+            && existing.record.token_fingerprint == token_fingerprint
+            && existing.record.relay_hint == *relay_hint
+            && notifications::push_v2::parse_encrypted_token_v2_header(
+                &existing.record.encrypted_token,
+            )
+            .is_ok_and(|(_, key_id)| hex::encode(key_id) == server_key_id_hex)
+    }
+}
+
 const PUSH_PUBLISH_CONCURRENCY: usize = 4;
+
+/// Whether another leaf in the group advertises `0xf2e3` and so may hold
+/// `marmot-push-v2` records this device should ask for.
+pub(super) fn group_has_push_v2_peer(ctx: &marmot_session::GroupPushV2Context) -> bool {
+    ctx.leaves
+        .iter()
+        .any(|leaf| leaf.advertises_push_v2 && leaf.leaf_index != ctx.own_leaf_index)
+}
 
 /// The group a merged Commit may have grown: a member add, or a Commit that
 /// branch selection re-adopted after withdrawing it. Either way a member may
@@ -83,6 +250,39 @@ enum PushGossipGate {
 }
 
 impl AppClient {
+    pub(super) fn push_group_policy(
+        &self,
+        ctx: &marmot_session::GroupPushV2Context,
+    ) -> PushGroupPolicy {
+        if ctx.requires_account_identity_proof_v3
+            || ctx.is_pq_ciphersuite
+            || self.app.require_push_v2_only()
+        {
+            PushGroupPolicy::V2Only
+        } else {
+            PushGroupPolicy::Coexistence
+        }
+    }
+
+    pub(crate) async fn set_push_server_kem_public_key(
+        &mut self,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<notifications::PushServerKemConfig, AppError> {
+        let config = self.app.set_push_server_kem_public_key(
+            &self.state.label,
+            server_pubkey_hex,
+            server_kem_pk,
+        )?;
+        if self.has_pending_push_registration_work() {
+            let _ = self
+                .retry_pending_push_registration_shares_best_effort()
+                .await;
+        }
+        Ok(config)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn upsert_and_share_push_registration(
         &mut self,
         platform: notifications::PushPlatform,
@@ -90,19 +290,39 @@ impl AppClient {
         server_pubkey_hex: &str,
         relay_hint: Option<String>,
     ) -> Result<notifications::PushRegistrationSyncResult, AppError> {
+        self.upsert_and_share_push_registration_v2(
+            platform,
+            raw_token,
+            server_pubkey_hex,
+            None,
+            relay_hint,
+        )
+        .await
+    }
+
+    pub(crate) async fn upsert_and_share_push_registration_v2(
+        &mut self,
+        platform: notifications::PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: Option<&[u8]>,
+        relay_hint: Option<String>,
+    ) -> Result<notifications::PushRegistrationSyncResult, AppError> {
         let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Notification,
             "register",
             crate::ProductUnit::Action,
         );
+        let kem_owned = server_kem_pk.map(<[u8]>::to_vec);
         observed
             .run_async(
                 crate::client::boxed(move || async move {
-                    let registration = self.app.upsert_push_registration(
+                    let registration = self.app.upsert_push_registration_v2(
                         &self.state.label,
                         platform,
                         raw_token,
                         server_pubkey_hex,
+                        kem_owned.as_deref(),
                         relay_hint,
                     )?;
                     let share = self.share_push_registration().await?;
@@ -114,6 +334,204 @@ impl AppClient {
                 marmot_observability::success_or_failure,
             )
             .await
+    }
+
+    fn resolve_nostr_signer<'a>(
+        &self,
+        account: &marmot_account::AccountSummary,
+        cache: &'a mut Option<Arc<dyn transport_nostr_peeler::MarmotNostrSigner>>,
+    ) -> Result<&'a Arc<dyn transport_nostr_peeler::MarmotNostrSigner>, AppError> {
+        if cache.is_none() {
+            let signer = self.app.account_signer_for_summary(account)?;
+            *cache = Some(signer.as_nostr_signer());
+        }
+        Ok(cache.as_ref().expect("signer cached immediately above"))
+    }
+
+    fn prepare_own_v2_signing_inputs(
+        &self,
+        account_id_hex: &str,
+        group_id_hex: &str,
+        ctx: &marmot_session::GroupPushV2Context,
+        platform: notifications::PushPlatform,
+        token_fingerprint: &str,
+        server_pubkey_hex: &str,
+    ) -> Result<([u8; 32], [u8; 12], u64), AppError> {
+        let own_inst = ctx.own_leaf_instance_id.as_ref().ok_or_else(|| {
+            AppError::InvalidPushGossip("own leaf lacks LeafNode[0x8013] instance_id".into())
+        })?;
+        let binding = storage_sqlite::AccountPushLeafBindingV2 {
+            member_id_hex: account_id_hex.to_owned(),
+            leaf_index: ctx.own_leaf_index,
+            leaf_instance_id_hex: hex::encode(own_inst.as_bytes()),
+            leaf_sig_key_hash_hex: hex::encode(ctx.own_leaf_sig_key_hash),
+        };
+        let server_pubkey =
+            notifications::push_v2::decode_lowercase_hex_32(server_pubkey_hex, "server_pubkey")?;
+        let fingerprint = notifications::fingerprint_bytes(token_fingerprint)?;
+        let prev = self.app.max_own_push_v2_owner_ts(
+            &self.state.label,
+            group_id_hex,
+            &binding,
+            platform,
+            server_pubkey_hex,
+        )?;
+        let now_ms = u64::try_from(notifications::unix_now_ms().max(0)).unwrap_or(0);
+        let owner_ts = prev.map_or(now_ms, |p| now_ms.max(p.saturating_add(1)));
+        if owner_ts > PUSH_RECORD_V2_MAX_OWNER_TS {
+            return Err(AppError::InvalidPushToken(
+                "marmot-push-v2 owner_ts exceeds 2^53-1 bound".into(),
+            ));
+        }
+        Ok((server_pubkey, fingerprint, owner_ts))
+    }
+
+    fn sign_own_push_token_v2(
+        &self,
+        account_id_hex: &str,
+        group_id: &GroupId,
+        group_id_hex: &str,
+        ctx: &marmot_session::GroupPushV2Context,
+        stored_reg: &notifications::StoredPushRegistration,
+        server_kem: &notifications::PushServerKemConfig,
+    ) -> Result<(notifications::StoredGroupPushTokenV2, [u8; 8]), AppError> {
+        let reg = &stored_reg.registration;
+        let encrypted = notifications::push_v2::encrypted_push_token_v2(
+            reg.platform,
+            &stored_reg.token_bytes,
+            &reg.server_pubkey_hex,
+            &server_kem.server_kem_pk,
+        )?;
+        let (_, server_key_id) =
+            notifications::push_v2::parse_encrypted_token_v2_header(&encrypted)?;
+        let encrypted_array: [u8; cgka_traits::push_notifications::PUSH_ENCRYPTED_TOKEN_V2_LEN] =
+            encrypted.clone().try_into().map_err(|_| {
+                AppError::InvalidPushToken("marmot-push-v2 encrypted token length mismatch".into())
+            })?;
+        let (server_pubkey, fingerprint, owner_ts) = self.prepare_own_v2_signing_inputs(
+            account_id_hex,
+            group_id_hex,
+            ctx,
+            reg.platform,
+            &reg.token_fingerprint,
+            &reg.server_pubkey_hex,
+        )?;
+        let relay_hint = reg
+            .relay_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty())
+            .map(str::to_owned);
+        let signed = self.runtime.sign_push_record_v2(
+            group_id,
+            reg.platform.platform_byte(),
+            server_pubkey,
+            fingerprint,
+            owner_ts,
+            PushSignedRecordV2Payload::Token {
+                relay_hint: relay_hint.as_deref(),
+                encrypted_token: &encrypted_array,
+            },
+        )?;
+        let stored = notifications::StoredGroupPushTokenV2 {
+            record: notifications::push_v2::GroupPushTokenRecordV2 {
+                group_id_hex: group_id_hex.to_owned(),
+                member_id_hex: account_id_hex.to_owned(),
+                leaf_index: signed.leaf_index,
+                leaf_instance_id_hex: hex::encode(signed.leaf_instance_id.as_bytes()),
+                platform: reg.platform,
+                token_fingerprint: reg.token_fingerprint.clone(),
+                server_pubkey_hex: reg.server_pubkey_hex.clone(),
+                relay_hint,
+                encrypted_token: encrypted,
+                owner_ts,
+                owner_sig: signed.owner_sig,
+            },
+            leaf_sig_key_hash_hex: hex::encode(signed.leaf_sig_key_hash),
+            record_digest: hex::encode(signed.record_digest_v2),
+        };
+        Ok((stored, server_key_id))
+    }
+
+    fn sign_own_push_removal_v2(
+        &self,
+        account_id_hex: &str,
+        group_id: &GroupId,
+        group_id_hex: &str,
+        ctx: &marmot_session::GroupPushV2Context,
+        retired: &crate::PushRegistration,
+    ) -> Result<notifications::StoredPushTokenTombstoneV2, AppError> {
+        let (server_pubkey, fingerprint, owner_ts) = self.prepare_own_v2_signing_inputs(
+            account_id_hex,
+            group_id_hex,
+            ctx,
+            retired.platform,
+            &retired.token_fingerprint,
+            &retired.server_pubkey_hex,
+        )?;
+        let signed = self.runtime.sign_push_record_v2(
+            group_id,
+            retired.platform.platform_byte(),
+            server_pubkey,
+            fingerprint,
+            owner_ts,
+            PushSignedRecordV2Payload::Removal,
+        )?;
+        Ok(notifications::StoredPushTokenTombstoneV2 {
+            leaf_sig_key_hash_hex: hex::encode(signed.leaf_sig_key_hash),
+            record_digest: hex::encode(signed.record_digest_v2),
+            removal: notifications::push_v2::PushTokenRemovalRecordV2 {
+                member_id_hex: account_id_hex.to_owned(),
+                leaf_index: signed.leaf_index,
+                leaf_instance_id_hex: hex::encode(signed.leaf_instance_id.as_bytes()),
+                platform: retired.platform,
+                token_fingerprint: retired.token_fingerprint.clone(),
+                server_pubkey_hex: retired.server_pubkey_hex.clone(),
+                owner_ts,
+                owner_sig: signed.owner_sig,
+            },
+        })
+    }
+
+    async fn publish_v1_push_removal(
+        &mut self,
+        group_id: &GroupId,
+        group_id_hex: &str,
+        member_id_hex: &str,
+        leaf_index: u32,
+        retired: &crate::PushRegistration,
+        nostr_signer: &Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
+    ) -> Result<bool, AppError> {
+        let (payload, removal_record) = notifications::local_token_removal_payload(
+            group_id_hex,
+            member_id_hex.to_owned(),
+            leaf_index,
+            retired,
+            nostr_signer.as_ref(),
+        )
+        .await?;
+        let content = serde_json::to_string(&payload)?;
+        match self
+            .send_app_event(
+                group_id,
+                AppMessageIntent::PushTokenRemoval {
+                    version: PushGossipVersion::V1,
+                    content,
+                },
+            )
+            .await
+        {
+            Ok((_event, summary))
+                if summary.accept_disposition == cgka_traits::SendAcceptDisposition::Published =>
+            {
+                let label = self.state.label.clone();
+                self.app
+                    .apply_local_push_removal(&label, group_id_hex, &removal_record)?;
+                Ok(true)
+            }
+            Ok((_event, _summary)) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn share_push_registration(
@@ -130,8 +548,8 @@ impl AppClient {
                 0, 0, 0, 0,
             ));
         }
-        let signer = self.app.account_signer_for_summary(&account)?;
-        let nostr_signer = signer.as_nostr_signer();
+        let mut cached_nostr_signer: Option<Arc<dyn transport_nostr_peeler::MarmotNostrSigner>> =
+            None;
         let mut attempted_groups = HashSet::new();
 
         for (group_id_hex, retired_registration) in pending_removals {
@@ -152,89 +570,191 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            let Ok((member_id_hex, leaf_index)) = self.local_member_leaf(&group_id) else {
+            let Ok(ctx) = self.runtime.group_push_v2_context(&group_id) else {
                 tracing::warn!(
                     target: "marmot_app::notifications",
                     method = "share_push_registration",
                     skipped_groups = 1_u64,
-                    "push token removal skipped because the local member leaf is unavailable",
+                    "push token removal skipped because group push context is unavailable",
                 );
                 continue;
             };
-            let payload_and_record = notifications::local_token_removal_payload(
-                &group_id_hex,
-                member_id_hex,
-                leaf_index,
-                &retired_registration,
-                nostr_signer.as_ref(),
-            )
-            .await;
-            let (payload, removal_record) = match payload_and_record {
-                Ok(value) => value,
-                Err(err) => {
-                    tracing::warn!(
-                        target: "marmot_app::notifications",
-                        method = "share_push_registration",
-                        error_kind = err.privacy_safe_kind(),
-                        "push token removal gossip preparation failed",
-                    );
-                    continue;
-                }
-            };
-            let content = match serde_json::to_string(&payload) {
-                Ok(content) => content,
-                Err(err) => {
-                    tracing::warn!(
-                        target: "marmot_app::notifications",
-                        method = "share_push_registration",
-                        error_kind = AppError::from(err).privacy_safe_kind(),
-                        "push token removal gossip serialization failed",
-                    );
-                    continue;
-                }
-            };
-            match self
-                .send_app_event(&group_id, AppMessageIntent::PushTokenRemoval { content })
-                .await
-            {
-                Ok((_event, summary))
-                    if summary.accept_disposition
-                        == cgka_traits::SendAcceptDisposition::Published =>
-                {
-                    if let Err(err) = self.app.apply_local_push_removal(
-                        &account.label,
-                        &group_id_hex,
-                        &removal_record,
-                    ) {
+            let policy = self.push_group_policy(&ctx);
+            let own_binding = PushV2LeafBinding::own(&account.account_id_hex, &ctx);
+
+            let has_own_v2_token = own_binding.as_ref().is_some_and(|own| {
+                self.app
+                    .active_group_push_tokens_v2(&account.label, &group_id_hex)
+                    .map(|tokens| {
+                        tokens.iter().any(|stored| {
+                            own.holds_token(stored)
+                                && stored.record.platform == retired_registration.platform
+                                && stored.record.server_pubkey_hex
+                                    == retired_registration.server_pubkey_hex
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            let has_server_kem = self
+                .app
+                .push_server_kem_config(&account.label, &retired_registration.server_pubkey_hex)
+                .ok()
+                .flatten()
+                .is_some();
+            let already_v2_tombstoned = own_binding.as_ref().is_some_and(|own| {
+                self.app
+                    .active_group_push_token_tombstones_v2(&account.label, &group_id_hex)
+                    .map(|tombs| {
+                        tombs.iter().any(|tomb| {
+                            own.holds_tombstone(tomb)
+                                && tomb.removal.platform == retired_registration.platform
+                                && tomb.removal.server_pubkey_hex
+                                    == retired_registration.server_pubkey_hex
+                                && tomb.removal.token_fingerprint
+                                    == retired_registration.token_fingerprint
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+
+            let need_v2_removal = own_binding.is_some()
+                && !already_v2_tombstoned
+                && (has_own_v2_token || policy == PushGroupPolicy::V2Only || has_server_kem);
+            let mut v2_done = !need_v2_removal;
+            if need_v2_removal {
+                let tombstone = match self.sign_own_push_removal_v2(
+                    &account.account_id_hex,
+                    &group_id,
+                    &group_id_hex,
+                    &ctx,
+                    &retired_registration,
+                ) {
+                    Ok(t) => t,
+                    Err(err) => {
                         tracing::warn!(
                             target: "marmot_app::notifications",
                             method = "share_push_registration",
                             error_kind = err.privacy_safe_kind(),
-                            "push token removal local projection failed",
+                            "push v2 removal preparation failed",
                         );
                         continue;
                     }
-                    let _ = self.app.complete_push_registration_removal(
-                        &account.label,
+                };
+                let content = match serde_json::to_string(
+                    &notifications::push_v2::PushTokenRemovalPayloadV2 {
+                        v: notifications::push_v2::PUSH_VERSION_V2.to_owned(),
+                        removals: vec![tombstone.removal.to_entry()],
+                    },
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "marmot_app::notifications",
+                            method = "share_push_registration",
+                            error_kind = AppError::from(err).privacy_safe_kind(),
+                            "push v2 removal serialization failed",
+                        );
+                        continue;
+                    }
+                };
+                match self
+                    .send_app_event(
+                        &group_id,
+                        AppMessageIntent::PushTokenRemoval {
+                            version: PushGossipVersion::V2,
+                            content,
+                        },
+                    )
+                    .await
+                {
+                    Ok((_event, summary))
+                        if summary.accept_disposition
+                            == cgka_traits::SendAcceptDisposition::Published =>
+                    {
+                        if let Err(err) = self.app.apply_group_push_token_v2_tombstone(
+                            &account.label,
+                            &group_id_hex,
+                            &tombstone,
+                        ) {
+                            tracing::warn!(
+                                target: "marmot_app::notifications",
+                                method = "share_push_registration",
+                                error_kind = err.privacy_safe_kind(),
+                                "push v2 removal local projection failed",
+                            );
+                            continue;
+                        }
+                        v2_done = true;
+                    }
+                    Ok((_event, _summary)) => {
+                        tracing::debug!(
+                            target: "marmot_app::notifications",
+                            method = "share_push_registration",
+                            "push v2 removal remains durable while publication is unresolved",
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "marmot_app::notifications",
+                            method = "share_push_registration",
+                            error_kind = err.privacy_safe_kind(),
+                            "push v2 removal gossip publish failed",
+                        );
+                    }
+                }
+            }
+
+            let has_own_v1_token = if policy == PushGroupPolicy::Coexistence {
+                self.app
+                    .group_push_tokens(&account.label, &group_id_hex)
+                    .map(|tokens| {
+                        tokens.iter().any(|t| {
+                            t.member_id_hex == account.account_id_hex
+                                && t.leaf_index == ctx.own_leaf_index
+                                && t.platform == retired_registration.platform
+                                && t.server_pubkey_hex == retired_registration.server_pubkey_hex
+                        })
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let need_v1_removal = policy == PushGroupPolicy::Coexistence
+                && (has_own_v1_token || (!has_own_v2_token && !has_server_kem));
+            let mut v1_done = !need_v1_removal;
+            if need_v1_removal {
+                let nostr_signer = self
+                    .resolve_nostr_signer(&account, &mut cached_nostr_signer)?
+                    .clone();
+                match self
+                    .publish_v1_push_removal(
+                        &group_id,
                         &group_id_hex,
+                        &account.account_id_hex,
+                        ctx.own_leaf_index,
                         &retired_registration,
-                    )?;
+                        &nostr_signer,
+                    )
+                    .await
+                {
+                    Ok(published) => v1_done = published,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "marmot_app::notifications",
+                            method = "share_push_registration",
+                            error_kind = err.privacy_safe_kind(),
+                            "push token removal gossip publish failed",
+                        );
+                    }
                 }
-                Ok((_event, _summary)) => {
-                    tracing::debug!(
-                        target: "marmot_app::notifications",
-                        method = "share_push_registration",
-                        "push token removal remains durable while publication is unresolved",
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "marmot_app::notifications",
-                        method = "share_push_registration",
-                        error_kind = err.privacy_safe_kind(),
-                        "push token removal gossip publish failed",
-                    );
-                }
+            }
+
+            if v2_done && v1_done {
+                let _ = self.app.complete_push_registration_removal(
+                    &account.label,
+                    &group_id_hex,
+                    &retired_registration,
+                )?;
             }
         }
 
@@ -247,7 +767,11 @@ impl AppClient {
                 &registration.registration.token_fingerprint,
                 registration.registration.updated_at_ms,
             )?;
-            for group_id_hex in &pending_share_groups {
+            let server_kem = self.app.push_server_kem_config(
+                &account.label,
+                &registration.registration.server_pubkey_hex,
+            )?;
+            'groups: for group_id_hex in &pending_share_groups {
                 attempted_groups.insert(group_id_hex.clone());
                 self.app.mark_push_registration_share_attempted(
                     &account.label,
@@ -266,117 +790,276 @@ impl AppClient {
                     continue;
                 };
                 let group_id = GroupId::new(group_id_bytes);
-                let Ok((member_id_hex, leaf_index)) = self.local_member_leaf(&group_id) else {
+                let Ok(ctx) = self.runtime.group_push_v2_context(&group_id) else {
                     tracing::warn!(
                         target: "marmot_app::notifications",
                         method = "share_push_registration",
                         skipped_groups = 1_u64,
-                        "push token update skipped because the local member leaf is unavailable",
+                        "push token update skipped because group push context is unavailable",
                     );
                     continue;
                 };
-                let payload_and_record = notifications::local_token_gossip_payload(
-                    group_id_hex.clone(),
-                    member_id_hex,
-                    leaf_index,
-                    registration,
-                    nostr_signer.as_ref(),
-                )
-                .await;
-                let (payload, record) = match payload_and_record {
-                    Ok(value) => value,
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "marmot_app::notifications",
-                            method = "share_push_registration",
-                            error_kind = err.privacy_safe_kind(),
-                            "push token gossip preparation failed",
-                        );
-                        continue;
-                    }
-                };
-                let form = self.push_share_form(&group_id, &record);
-                let content = match form {
-                    PushShareForm::Defer => {
-                        tracing::debug!(
-                            target: "marmot_app::notifications",
-                            method = "share_push_registration",
-                            skipped_groups = 1_u64,
-                            "push token update waits until its owed announce is recorded",
-                        );
-                        continue;
-                    }
-                    PushShareForm::Announce { .. } => {
-                        self.build_push_announce(&group_id, std::slice::from_ref(&record))
-                    }
-                    PushShareForm::Plain => serde_json::to_string(&payload).map_err(AppError::from),
-                };
-                let content = match content {
-                    Ok(content) => content,
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "marmot_app::notifications",
-                            method = "share_push_registration",
-                            error_kind = err.privacy_safe_kind(),
-                            "push token gossip serialization failed",
-                        );
-                        continue;
-                    }
-                };
-                match self
-                    .send_app_event(&group_id, AppMessageIntent::PushTokenUpdate { content })
-                    .await
-                {
-                    Ok((_event, summary))
-                        if summary.accept_disposition
-                            == cgka_traits::SendAcceptDisposition::Published =>
-                    {
-                        if let PushShareForm::Announce { settles_owed } = form {
-                            self.record_push_announce(&group_id, Some(settles_owed));
-                        }
-                        if let Err(err) = self.app.upsert_group_push_token(&account.label, &record)
-                        {
+                let policy = self.push_group_policy(&ctx);
+                let mut v2_published = false;
+                let can_publish_v2 = server_kem.is_some() && ctx.own_leaf_instance_id.is_some();
+
+                // A v2 preparation failure falls through: V2Only groups then fail
+                // closed below, coexistence groups fall back to the v1 share.
+                'v2: {
+                    let Some(kem) = server_kem.as_ref().filter(|_| can_publish_v2) else {
+                        break 'v2;
+                    };
+                    let (stored_v2, server_key_id) = match self.sign_own_push_token_v2(
+                        &account.account_id_hex,
+                        &group_id,
+                        group_id_hex,
+                        &ctx,
+                        registration,
+                        kem,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
                             tracing::warn!(
                                 target: "marmot_app::notifications",
                                 method = "share_push_registration",
                                 error_kind = err.privacy_safe_kind(),
-                                "push token local projection failed",
+                                "push v2 token preparation failed",
                             );
-                            continue;
+                            break 'v2;
                         }
+                    };
+                    if !self.push_share_ready(
+                        &group_id,
+                        PushShareTarget::V2 {
+                            stored: &stored_v2,
+                            server_key_id,
+                        },
+                    ) {
+                        continue 'groups;
+                    }
+                    let content =
+                        serde_json::to_string(&notifications::push_v2::PushTokenGossipPayloadV2 {
+                            v: notifications::push_v2::PUSH_VERSION_V2.to_owned(),
+                            tokens: vec![stored_v2.record.to_entry()],
+                        })
+                        .map_err(AppError::from);
+                    let content = match content {
+                        Ok(c) => c,
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "marmot_app::notifications",
+                                method = "share_push_registration",
+                                error_kind = err.privacy_safe_kind(),
+                                "push v2 token gossip serialization failed",
+                            );
+                            break 'v2;
+                        }
+                    };
+                    match self
+                        .send_app_event(
+                            &group_id,
+                            AppMessageIntent::PushTokenUpdate {
+                                version: PushGossipVersion::V2,
+                                content,
+                            },
+                        )
+                        .await
+                    {
+                        Ok((_event, summary))
+                            if summary.accept_disposition
+                                == cgka_traits::SendAcceptDisposition::Published =>
+                        {
+                            if let Err(err) = self
+                                .app
+                                .apply_group_push_token_v2(&account.label, &stored_v2)
+                            {
+                                tracing::warn!(
+                                    target: "marmot_app::notifications",
+                                    method = "share_push_registration",
+                                    error_kind = err.privacy_safe_kind(),
+                                    "push v2 token local projection failed",
+                                );
+                                continue 'groups;
+                            }
+                            v2_published = true;
+                        }
+                        Ok(_) => continue 'groups,
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "marmot_app::notifications",
+                                method = "share_push_registration",
+                                error_kind = err.privacy_safe_kind(),
+                                "push v2 token gossip publish failed",
+                            );
+                            continue 'groups;
+                        }
+                    }
+                }
+
+                if policy == PushGroupPolicy::V2Only {
+                    if v2_published {
                         let _ = self.app.complete_push_registration_share(
                             &account.label,
                             group_id_hex,
                             &registration.registration.token_fingerprint,
                             registration.registration.updated_at_ms,
                         )?;
-                    }
-                    Ok((event, _summary)) => {
-                        if let PushShareForm::Announce { settles_owed } = form {
-                            self.note_push_announce_left_in_outbox(
-                                &group_id,
-                                event.id,
-                                Some(settles_owed),
-                            );
-                        }
+                    } else {
                         tracing::debug!(
                             target: "marmot_app::notifications",
                             method = "share_push_registration",
-                            "push token update remains durable while publication is unresolved",
+                            "strict push v2-only group awaits authenticated server KEM / LeafNode[0x8013]"
                         );
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "marmot_app::notifications",
-                            method = "share_push_registration",
-                            error_kind = err.privacy_safe_kind(),
-                            "push token gossip publish failed",
-                        );
+                    continue;
+                }
+
+                // Coexistence: publish v1 only if v2 could not be published OR
+                // any canonical leaf lacks `0xf2e3`; otherwise retire own v1 record.
+                let need_v1_share = !v2_published || !ctx.all_leaves_advertise_push_v2;
+                let mut v1_done = true;
+                if need_v1_share {
+                    v1_done = false;
+                    let nostr_signer = self
+                        .resolve_nostr_signer(&account, &mut cached_nostr_signer)?
+                        .clone();
+                    let payload_and_record = notifications::local_token_gossip_payload(
+                        group_id_hex.clone(),
+                        account.account_id_hex.clone(),
+                        ctx.own_leaf_index,
+                        registration,
+                        nostr_signer.as_ref(),
+                    )
+                    .await;
+                    let (payload, record) = match payload_and_record {
+                        Ok(value) => value,
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "marmot_app::notifications",
+                                method = "share_push_registration",
+                                error_kind = err.privacy_safe_kind(),
+                                "push token gossip preparation failed",
+                            );
+                            continue;
+                        }
+                    };
+                    // A published v2 share already recorded any announce owed.
+                    if !v2_published
+                        && !self.push_share_ready(&group_id, PushShareTarget::V1(&record))
+                    {
+                        continue;
                     }
+                    let content = match serde_json::to_string(&payload).map_err(AppError::from) {
+                        Ok(content) => content,
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "marmot_app::notifications",
+                                method = "share_push_registration",
+                                error_kind = err.privacy_safe_kind(),
+                                "push token gossip serialization failed",
+                            );
+                            continue;
+                        }
+                    };
+                    match self
+                        .send_app_event(
+                            &group_id,
+                            AppMessageIntent::PushTokenUpdate {
+                                version: PushGossipVersion::V1,
+                                content,
+                            },
+                        )
+                        .await
+                    {
+                        Ok((_event, summary))
+                            if summary.accept_disposition
+                                == cgka_traits::SendAcceptDisposition::Published =>
+                        {
+                            if let Err(err) =
+                                self.app.upsert_group_push_token(&account.label, &record)
+                            {
+                                tracing::warn!(
+                                    target: "marmot_app::notifications",
+                                    method = "share_push_registration",
+                                    error_kind = err.privacy_safe_kind(),
+                                    "push token local projection failed",
+                                );
+                                continue;
+                            }
+                            v1_done = true;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "marmot_app::notifications",
+                                method = "share_push_registration",
+                                error_kind = err.privacy_safe_kind(),
+                                "push token gossip publish failed",
+                            );
+                        }
+                    }
+                } else if v2_published && ctx.all_leaves_advertise_push_v2 {
+                    let existing_v1_reg = self
+                        .app
+                        .group_push_tokens(&account.label, group_id_hex)?
+                        .into_iter()
+                        .find(|t| {
+                            t.member_id_hex == account.account_id_hex
+                                && t.leaf_index == ctx.own_leaf_index
+                                && t.platform == registration.registration.platform
+                                && t.server_pubkey_hex
+                                    == registration.registration.server_pubkey_hex
+                        });
+                    if let Some(stale_v1) = existing_v1_reg {
+                        let retired = crate::PushRegistration {
+                            token_fingerprint: stale_v1.token_fingerprint,
+                            ..registration.registration.clone()
+                        };
+                        let nostr_signer = self
+                            .resolve_nostr_signer(&account, &mut cached_nostr_signer)?
+                            .clone();
+                        match self
+                            .publish_v1_push_removal(
+                                &group_id,
+                                group_id_hex,
+                                &account.account_id_hex,
+                                ctx.own_leaf_index,
+                                &retired,
+                                &nostr_signer,
+                            )
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => v1_done = false,
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "marmot_app::notifications",
+                                    method = "share_push_registration",
+                                    error_kind = err.privacy_safe_kind(),
+                                    "push v1 retirement removal publish failed",
+                                );
+                                v1_done = false;
+                            }
+                        }
+                    }
+                }
+
+                if v1_done {
+                    let _ = self.app.complete_push_registration_share(
+                        &account.label,
+                        group_id_hex,
+                        &registration.registration.token_fingerprint,
+                        registration.registration.updated_at_ms,
+                    )?;
                 }
             }
         }
 
+        // Shares carry records only. An announce one of them owed goes out
+        // through `send_push_announce`, the one path that builds announces.
+        if !pending_share_groups.is_empty() {
+            self.send_due_push_announces().await;
+        }
         let remaining_share_groups = if let Some(registration) = &registration {
             self.app.pending_push_registration_shares(
                 &account.label,
@@ -812,23 +1495,62 @@ impl AppClient {
             hex::decode(group_id_hex)
                 .map_err(|_| AppError::InvalidPushGossip("invalid group id".into()))?,
         );
-        let tokens = self
-            .app
-            .stored_group_push_tokens(&self.state.label, group_id_hex)?;
-        let tombstones = self
-            .app
-            .group_push_token_tombstones(&self.state.label, group_id_hex)?;
+        self.reconcile_push_token_leaves(&group_id)?;
+        let ctx = self.runtime.group_push_v2_context(&group_id)?;
+        let policy = self.push_group_policy(&ctx);
+        let canonical = canonical_push_binding_set(&ctx);
         let sender_hex = self
             .app
             .account_home()
             .account(&self.state.label)?
             .account_id_hex;
-        let lists = notifications::push_gossip_lists(
-            &tokens,
-            &tombstones,
+
+        let v2_tokens = self
+            .app
+            .active_group_push_tokens_v2(&self.state.label, group_id_hex)?
+            .into_iter()
+            .filter(|stored| push_v2_token_matches_canonical(stored, &canonical))
+            .collect::<Vec<_>>();
+        let v2_tombstones = self
+            .app
+            .active_group_push_token_tombstones_v2(&self.state.label, group_id_hex)?
+            .into_iter()
+            .filter(|tombstone| push_v2_tombstone_matches_canonical(tombstone, &canonical))
+            .collect::<Vec<_>>();
+        let lists_v2 = notifications::push_gossip_lists_v2(
+            &v2_tokens,
+            &v2_tombstones,
             &sender_hex,
             group_id.as_slice().len(),
         )?;
+        self.send_snapshot_lists(&group_id, PushGossipVersion::V2, lists_v2)
+            .await?;
+
+        if policy == PushGroupPolicy::Coexistence {
+            let tokens = self
+                .app
+                .stored_group_push_tokens(&self.state.label, group_id_hex)?;
+            let tombstones = self
+                .app
+                .group_push_token_tombstones(&self.state.label, group_id_hex)?;
+            let lists_v1 = notifications::push_gossip_lists(
+                &tokens,
+                &tombstones,
+                &sender_hex,
+                group_id.as_slice().len(),
+            )?;
+            self.send_snapshot_lists(&group_id, PushGossipVersion::V1, lists_v1)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_snapshot_lists(
+        &mut self,
+        group_id: &GroupId,
+        version: PushGossipVersion,
+        lists: notifications::PushGossipLists,
+    ) -> Result<(), AppError> {
         if lists.unverified_records + lists.unsigned_tombstones + lists.oversized_entries > 0 {
             tracing::debug!(
                 target: "marmot_app::notifications",
@@ -844,15 +1566,15 @@ impl AppClient {
         let intents = lists
             .token_lists
             .into_iter()
-            .map(|content| AppMessageIntent::PushTokenList { content })
+            .map(|content| AppMessageIntent::PushTokenList { version, content })
             .chain(
                 lists
                     .removal_lists
                     .into_iter()
-                    .map(|content| AppMessageIntent::PushTokenRemoval { content }),
+                    .map(|content| AppMessageIntent::PushTokenRemoval { version, content }),
             );
         for intent in intents {
-            self.send_app_event(&group_id, intent).await?;
+            self.send_app_event(group_id, intent).await?;
         }
         if token_lists + removal_lists > 0 {
             tracing::debug!(
@@ -864,6 +1586,288 @@ impl AppClient {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn ingest_push_gossip_for_group(
+        &mut self,
+        message: &crate::ReceivedMessage,
+        sender_leaf: Option<u32>,
+        group_metadata: Option<&cgka_traits::Group>,
+    ) {
+        let Some(version) =
+            notifications::peek_push_gossip_version(&message.tags, &message.plaintext)
+        else {
+            tracing::warn!(
+                target: "marmot_app::notifications",
+                method = "ingest_push_gossip_for_group",
+                "ignoring malformed or version-mismatched push token gossip"
+            );
+            return;
+        };
+        let ctx = match self.runtime.group_push_v2_context(&message.group_id) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                tracing::warn!(
+                    target: "marmot_app::notifications",
+                    method = "ingest_push_gossip_for_group",
+                    error_kind = AppError::from(err).privacy_safe_kind(),
+                    "ignoring push token gossip without live group context"
+                );
+                return;
+            }
+        };
+        let policy = self.push_group_policy(&ctx);
+        let active_leaves = ctx
+            .leaves
+            .iter()
+            .map(|leaf| cgka_traits::engine::GroupMemberLeaf {
+                member: leaf.member.clone(),
+                leaf_index: leaf.leaf_index,
+            })
+            .collect::<Vec<_>>();
+
+        match version {
+            PushGossipVersion::V1 => {
+                if policy == PushGroupPolicy::V2Only {
+                    tracing::warn!(
+                        target: "marmot_app::notifications",
+                        method = "ingest_push_gossip_for_group",
+                        "rejecting marmot-push-v1 gossip in strict v2-only group"
+                    );
+                    return;
+                }
+                let Some(profile) = group_metadata.map(|group| group.protocol_profile) else {
+                    tracing::warn!(
+                        target: "marmot_app::notifications",
+                        method = "ingest_push_gossip_for_group",
+                        "ignoring v1 push gossip without group profile"
+                    );
+                    return;
+                };
+                match self.app.ingest_push_gossip_message(
+                    &self.state.label,
+                    message,
+                    &active_leaves,
+                    profile,
+                ) {
+                    Ok(_)
+                        if message.kind
+                            == notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE =>
+                    {
+                        self.note_received_push_repair_ask(
+                            message,
+                            sender_leaf,
+                            PushGossipVersion::V1,
+                            &active_leaves,
+                        );
+                    }
+                    Ok(action) => {
+                        self.note_push_repair_cover(
+                            &message.group_id,
+                            message.source_epoch,
+                            &action,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "marmot_app::notifications",
+                            method = "ingest_push_gossip_for_group",
+                            error_kind = err.privacy_safe_kind(),
+                            "ignoring malformed v1 push token gossip"
+                        );
+                    }
+                }
+            }
+            PushGossipVersion::V2 => {
+                let group_id_hex = hex::encode(message.group_id.as_slice());
+                let action = match notifications::push_v2::parse_push_gossip_v2(
+                    message.kind,
+                    &group_id_hex,
+                    &message.plaintext,
+                ) {
+                    Ok(action) => action,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "marmot_app::notifications",
+                            method = "ingest_push_gossip_for_group",
+                            error_kind = err.privacy_safe_kind(),
+                            "ignoring malformed v2 push token gossip"
+                        );
+                        return;
+                    }
+                };
+                let now_ms = u64::try_from(notifications::unix_now_ms().max(0)).unwrap_or(0);
+                let mut verified_tokens = Vec::new();
+                let mut verified_removals = Vec::new();
+                match action {
+                    notifications::push_v2::PushGossipActionV2::Upsert(records) => {
+                        for record in records {
+                            if !notifications::push_v2::is_push_v2_owner_ts_within_future_skew(
+                                record.owner_ts,
+                                now_ms,
+                            ) {
+                                continue;
+                            }
+                            let Ok(member_id) = notifications::push_v2::decode_lowercase_hex_32(
+                                &record.member_id_hex,
+                                "member_id",
+                            ) else {
+                                continue;
+                            };
+                            let Ok(leaf_instance_id) =
+                                cgka_traits::app_components::LeafInstanceV1::from_hex(
+                                    &record.leaf_instance_id_hex,
+                                )
+                            else {
+                                continue;
+                            };
+                            let Ok(server_pubkey) = notifications::push_v2::decode_lowercase_hex_32(
+                                &record.server_pubkey_hex,
+                                "server_pubkey",
+                            ) else {
+                                continue;
+                            };
+                            let Ok(fingerprint) =
+                                notifications::fingerprint_bytes(&record.token_fingerprint)
+                            else {
+                                continue;
+                            };
+                            let Ok(encrypted_arr): Result<
+                                &[u8; cgka_traits::push_notifications::PUSH_ENCRYPTED_TOKEN_V2_LEN],
+                                _,
+                            > = record.encrypted_token.as_slice().try_into() else {
+                                continue;
+                            };
+                            let input = marmot_session::PushRecordV2VerificationInput {
+                                member_id,
+                                leaf_index: record.leaf_index,
+                                leaf_instance_id,
+                                platform: record.platform.platform_byte(),
+                                server_pubkey,
+                                token_fingerprint: fingerprint,
+                                owner_ts: record.owner_ts,
+                                payload: PushSignedRecordV2Payload::Token {
+                                    relay_hint: record.relay_hint.as_deref(),
+                                    encrypted_token: encrypted_arr,
+                                },
+                            };
+                            let Ok(Some(verified)) = self.runtime.verify_push_record_v2(
+                                &message.group_id,
+                                &input,
+                                &record.owner_sig,
+                            ) else {
+                                continue;
+                            };
+                            let stored = notifications::StoredGroupPushTokenV2 {
+                                record,
+                                leaf_sig_key_hash_hex: hex::encode(verified.leaf_sig_key_hash),
+                                record_digest: hex::encode(verified.record_digest_v2),
+                            };
+                            match self
+                                .app
+                                .apply_group_push_token_v2(&self.state.label, &stored)
+                            {
+                                Ok(_) => verified_tokens.push(stored),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "marmot_app::notifications",
+                                        method = "ingest_push_gossip_for_group",
+                                        error_kind = err.privacy_safe_kind(),
+                                        "push v2 token apply failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    notifications::push_v2::PushGossipActionV2::Remove(removals) => {
+                        for removal in removals {
+                            if !notifications::push_v2::is_push_v2_owner_ts_within_future_skew(
+                                removal.owner_ts,
+                                now_ms,
+                            ) {
+                                continue;
+                            }
+                            let Ok(member_id) = notifications::push_v2::decode_lowercase_hex_32(
+                                &removal.member_id_hex,
+                                "member_id",
+                            ) else {
+                                continue;
+                            };
+                            let Ok(leaf_instance_id) =
+                                cgka_traits::app_components::LeafInstanceV1::from_hex(
+                                    &removal.leaf_instance_id_hex,
+                                )
+                            else {
+                                continue;
+                            };
+                            let Ok(server_pubkey) = notifications::push_v2::decode_lowercase_hex_32(
+                                &removal.server_pubkey_hex,
+                                "server_pubkey",
+                            ) else {
+                                continue;
+                            };
+                            let Ok(fingerprint) =
+                                notifications::fingerprint_bytes(&removal.token_fingerprint)
+                            else {
+                                continue;
+                            };
+                            let input = marmot_session::PushRecordV2VerificationInput {
+                                member_id,
+                                leaf_index: removal.leaf_index,
+                                leaf_instance_id,
+                                platform: removal.platform.platform_byte(),
+                                server_pubkey,
+                                token_fingerprint: fingerprint,
+                                owner_ts: removal.owner_ts,
+                                payload: PushSignedRecordV2Payload::Removal,
+                            };
+                            let Ok(Some(verified)) = self.runtime.verify_push_record_v2(
+                                &message.group_id,
+                                &input,
+                                &removal.owner_sig,
+                            ) else {
+                                continue;
+                            };
+                            let tombstone = notifications::StoredPushTokenTombstoneV2 {
+                                leaf_sig_key_hash_hex: hex::encode(verified.leaf_sig_key_hash),
+                                record_digest: hex::encode(verified.record_digest_v2),
+                                removal,
+                            };
+                            match self.app.apply_group_push_token_v2_tombstone(
+                                &self.state.label,
+                                &group_id_hex,
+                                &tombstone,
+                            ) {
+                                Ok(_) => verified_removals.push(tombstone),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "marmot_app::notifications",
+                                        method = "ingest_push_gossip_for_group",
+                                        error_kind = err.privacy_safe_kind(),
+                                        "push v2 removal apply failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if message.kind == notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE {
+                    self.note_received_push_repair_ask(
+                        message,
+                        sender_leaf,
+                        PushGossipVersion::V2,
+                        &active_leaves,
+                    );
+                } else {
+                    self.note_push_repair_cover_v2(
+                        &message.group_id,
+                        message.source_epoch,
+                        &verified_tokens,
+                        &verified_removals,
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn queue_current_push_registration_removal_for_group(
@@ -964,34 +1968,35 @@ impl AppClient {
         &self,
         group_id: &GroupId,
         member_id_hexes: &[String],
-    ) -> Vec<notifications::GroupPushTokenRecord> {
-        let Ok(account) = self.app.account_home().account(&self.state.label) else {
-            return Vec::new();
-        };
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let Ok(tokens) = self.app.group_push_tokens(&account.label, &group_id_hex) else {
-            return Vec::new();
-        };
-        notifications::tokens_for_member_ids(tokens, member_id_hexes.iter().map(String::as_str))
+    ) -> GroupPushTriggerSnapshot {
+        let filter: HashSet<&str> = member_id_hexes.iter().map(String::as_str).collect();
+        self.select_trigger_snapshot(group_id, Some(&filter))
+            .unwrap_or_default()
     }
 
     pub(crate) async fn publish_targeted_group_state_wake_best_effort(
         &self,
         _group_id: &GroupId,
-        snapshot: Vec<notifications::GroupPushTokenRecord>,
+        mut snapshot: GroupPushTriggerSnapshot,
         events: &[cgka_traits::engine::GroupEvent],
     ) {
         let Ok(account) = self.app.account_home().account(&self.state.label) else {
             return;
         };
-        let wake_ids =
-            notifications::wake_member_ids_from_group_events(&account.account_id_hex, events);
-        let tokens =
-            notifications::tokens_for_member_ids(snapshot, wake_ids.iter().map(String::as_str));
-        if tokens.is_empty() {
+        let wake_ids: HashSet<String> =
+            notifications::wake_member_ids_from_group_events(&account.account_id_hex, events)
+                .into_iter()
+                .collect();
+        snapshot
+            .v2_tokens
+            .retain(|stored| wake_ids.contains(&stored.record.member_id_hex));
+        snapshot
+            .v1_tokens
+            .retain(|token| wake_ids.contains(&token.member_id_hex));
+        if snapshot.is_empty() {
             return;
         }
-        self.publish_notification_trigger_tokens_best_effort(tokens)
+        self.publish_notification_trigger_snapshot_best_effort(snapshot)
             .await;
     }
 
@@ -1010,14 +2015,14 @@ impl AppClient {
         }
     }
 
-    async fn publish_notification_trigger_tokens_best_effort(
+    async fn publish_notification_trigger_snapshot_best_effort(
         &self,
-        tokens: Vec<notifications::GroupPushTokenRecord>,
+        snapshot: GroupPushTriggerSnapshot,
     ) {
-        if let Err(err) = self.publish_notification_trigger_tokens(tokens).await {
+        if let Err(err) = self.publish_notification_trigger_snapshot(snapshot).await {
             tracing::warn!(
                 target: "marmot_app::notifications",
-                method = "publish_notification_trigger_tokens_best_effort",
+                method = "publish_notification_trigger_snapshot_best_effort",
                 error_kind = err.privacy_safe_kind(),
                 "notification trigger publish failed",
             );
@@ -1029,10 +2034,165 @@ impl AppClient {
         group_id: &GroupId,
         _trigger: notifications::NotificationTrigger,
     ) -> Result<(), AppError> {
+        let snapshot = self.select_trigger_snapshot(group_id, None)?;
+        self.publish_notification_trigger_snapshot(snapshot).await
+    }
+
+    /// Pre-validate stored v2/v1 push tokens against the current canonical
+    /// ratchet tree before emitting `kind 446` triggers. Strictly prefers active
+    /// `marmot-push-v2` records per `(member, leaf, platform, server)`, falls
+    /// back to v1 only in coexistence groups for uncovered targets, and never
+    /// emits v1 in strict v2-only groups.
+    fn select_trigger_snapshot(
+        &self,
+        group_id: &GroupId,
+        member_filter: Option<&HashSet<&str>>,
+    ) -> Result<GroupPushTriggerSnapshot, AppError> {
         let account = self.app.account_home().account(&self.state.label)?;
         let group_id_hex = hex::encode(group_id.as_slice());
-        let tokens = self.app.group_push_tokens(&account.label, &group_id_hex)?;
-        self.publish_notification_trigger_tokens(tokens).await
+        let ctx = self.runtime.group_push_v2_context(group_id)?;
+        let policy = self.push_group_policy(&ctx);
+        let canonical = canonical_push_binding_set(&ctx);
+
+        let v2_tokens = self
+            .app
+            .active_group_push_tokens_v2(&account.label, &group_id_hex)?
+            .into_iter()
+            .filter(|stored| {
+                stored.record.member_id_hex != account.account_id_hex
+                    && member_filter
+                        .is_none_or(|f| f.contains(stored.record.member_id_hex.as_str()))
+                    && push_v2_token_matches_canonical(stored, &canonical)
+            })
+            .collect::<Vec<_>>();
+
+        let v2_covered: HashSet<(String, u32, notifications::PushPlatform, String)> = v2_tokens
+            .iter()
+            .map(|stored| {
+                (
+                    stored.record.member_id_hex.clone(),
+                    stored.record.leaf_index,
+                    stored.record.platform,
+                    stored.record.server_pubkey_hex.clone(),
+                )
+            })
+            .collect();
+
+        let v1_tokens = if policy == PushGroupPolicy::Coexistence {
+            // Pre-trigger validation: a record whose leaf departed may outlive a
+            // failed best-effort cleanup, so check it against the live roster.
+            let live_leaves: HashSet<(String, u32)> = ctx
+                .leaves
+                .iter()
+                .map(|leaf| (hex::encode(leaf.member.as_slice()), leaf.leaf_index))
+                .collect();
+            self.app
+                .group_push_tokens(&account.label, &group_id_hex)?
+                .into_iter()
+                .filter(|token| {
+                    token.member_id_hex != account.account_id_hex
+                        && live_leaves.contains(&(token.member_id_hex.clone(), token.leaf_index))
+                        && member_filter.is_none_or(|f| f.contains(token.member_id_hex.as_str()))
+                        && !v2_covered.contains(&(
+                            token.member_id_hex.clone(),
+                            token.leaf_index,
+                            token.platform,
+                            token.server_pubkey_hex.clone(),
+                        ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(GroupPushTriggerSnapshot {
+            v2_tokens,
+            v1_tokens,
+        })
+    }
+
+    pub(crate) async fn publish_notification_trigger_snapshot(
+        &self,
+        snapshot: GroupPushTriggerSnapshot,
+    ) -> Result<(), AppError> {
+        let mut first_error = None;
+        if !snapshot.v2_tokens.is_empty()
+            && let Err(err) = self
+                .publish_notification_trigger_v2_tokens(snapshot.v2_tokens)
+                .await
+        {
+            first_error.get_or_insert(err);
+        }
+        if !snapshot.v1_tokens.is_empty()
+            && let Err(err) = self
+                .publish_notification_trigger_tokens(snapshot.v1_tokens)
+                .await
+        {
+            first_error.get_or_insert(err);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn publish_notification_trigger_v2_tokens(
+        &self,
+        tokens: Vec<notifications::StoredGroupPushTokenV2>,
+    ) -> Result<(), AppError> {
+        // An unlinked account wakes no one (mdk#2628 D67). Triggers go out
+        // through the adapter's anonymous publisher, which the account's
+        // publish stop does not cover.
+        if self.device_unlinked {
+            return Err(AppError::AccountHome(
+                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
+            ));
+        }
+        let account = self.app.account_home().account(&self.state.label)?;
+        let by_server = notifications::token_records_by_server_v2(tokens, &account.account_id_hex);
+        if by_server.is_empty() {
+            return Ok(());
+        }
+        let signer = self.app.account_signer_for_summary(&account)?;
+        let nostr_signer = signer.as_nostr_signer();
+        let fallback = self
+            .app
+            .relay_client_for_account_id(&account.account_id_hex, nostr_signer);
+        let mut first_error = None;
+        for (server_pubkey_hex, records) in by_server {
+            let endpoints = self.notification_trigger_target_relays(
+                &server_pubkey_hex,
+                records.iter().map(|s| s.record.relay_hint.as_deref()),
+            )?;
+            let endpoints = self
+                .relay_plane
+                .sanitize_relay_endpoints(endpoints, "notification trigger publish")
+                .map_err(|err| {
+                    AppError::Transport(cgka_traits::TransportAdapterError::Publish(err))
+                })?;
+            if endpoints.is_empty() {
+                // No relay hint and no published kind-10050 inbox list for this
+                // server: it is unreachable, so skip it as the genuine last
+                // resort.
+                continue;
+            }
+            let encrypted_tokens: Vec<Vec<u8>> = records
+                .into_iter()
+                .map(|s| s.record.encrypted_token)
+                .collect();
+            let chunks =
+                notifications::push_v2::padded_notification_trigger_chunks_v2(&encrypted_tokens);
+            if let Some(err) = self
+                .publish_trigger_chunks_for_server(
+                    fallback.as_ref(),
+                    &server_pubkey_hex,
+                    &endpoints,
+                    chunks,
+                    PushGossipVersion::V2,
+                )
+                .await
+            {
+                first_error.get_or_insert(err);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     pub(crate) async fn publish_notification_trigger_tokens(
@@ -1059,8 +2219,10 @@ impl AppClient {
             .relay_client_for_account_id(&account.account_id_hex, nostr_signer);
         let mut first_error = None;
         for (server_pubkey_hex, records) in by_server {
-            let endpoints =
-                self.notification_trigger_target_relays(&server_pubkey_hex, &records)?;
+            let endpoints = self.notification_trigger_target_relays(
+                &server_pubkey_hex,
+                records.iter().map(|r| r.relay_hint.as_deref()),
+            )?;
             let endpoints = self
                 .relay_plane
                 .sanitize_relay_endpoints(endpoints, "notification trigger publish")
@@ -1073,58 +2235,87 @@ impl AppClient {
                 // resort.
                 continue;
             }
-            let encrypted_tokens = records
+            let encrypted_tokens: Vec<Vec<u8>> = records
                 .into_iter()
                 .map(|record| record.encrypted_token)
-                .collect::<Vec<_>>();
-            let mut chunks = notifications::padded_notification_trigger_chunks(&encrypted_tokens);
-            let server = &server_pubkey_hex;
-            let endpoints = &endpoints;
-            let fallback = fallback.as_ref();
-            // Keep each event's relay race independent; SDK batch pre-connect
-            // waits for every endpoint, including unreachable relay hints.
-            let mut publishes = FuturesUnordered::new();
-            loop {
-                while publishes.len() < PUSH_PUBLISH_CONCURRENCY {
-                    let Some(chunk) = chunks.next() else { break };
-                    publishes.push(async move {
-                        let event =
-                            notifications::build_notification_gift_wrap(server, &chunk).await?;
-                        let observation = self.app.inner.product_analytics.begin(
-                            crate::ProductFamily::Notification,
-                            "trigger",
-                            crate::ProductUnit::Attempt,
-                        );
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "this function refuses an unlinked account above"
-                        )]
-                        let result = self
-                            .adapter
-                            .publish_signed_event(fallback, endpoints, &event, 1)
-                            .await;
-                        if let Some(observation) = observation {
-                            observation.finish(if result.is_ok() {
-                                "confirmed"
-                            } else {
-                                "failure"
-                            });
-                        }
-                        result.map(|_| ()).map_err(AppError::Transport)
-                    });
-                }
-                let Some(result) = publishes.next().await else {
-                    break;
-                };
-                if let Err(error) = result {
-                    first_error.get_or_insert(error);
-                }
+                .collect();
+            let chunks = notifications::padded_notification_trigger_chunks(&encrypted_tokens);
+            if let Some(err) = self
+                .publish_trigger_chunks_for_server(
+                    fallback.as_ref(),
+                    &server_pubkey_hex,
+                    &endpoints,
+                    chunks,
+                    PushGossipVersion::V1,
+                )
+                .await
+            {
+                first_error.get_or_insert(err);
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn publish_trigger_chunks_for_server(
+        &self,
+        fallback: &dyn transport_nostr_adapter::NostrRelayClient,
+        server_pubkey_hex: &str,
+        endpoints: &[TransportEndpoint],
+        mut chunks: impl Iterator<Item = Vec<Vec<u8>>>,
+        version: PushGossipVersion,
+    ) -> Option<AppError> {
+        let mut first_error = None;
+        // Keep each event's relay race independent; SDK batch pre-connect
+        // waits for every endpoint, including unreachable relay hints.
+        let mut publishes = FuturesUnordered::new();
+        loop {
+            while publishes.len() < PUSH_PUBLISH_CONCURRENCY {
+                let Some(chunk) = chunks.next() else { break };
+                publishes.push(async move {
+                    let event = match version {
+                        PushGossipVersion::V1 => {
+                            notifications::build_notification_gift_wrap(server_pubkey_hex, &chunk)
+                                .await?
+                        }
+                        PushGossipVersion::V2 => {
+                            notifications::push_v2::build_notification_gift_wrap_v2(
+                                server_pubkey_hex,
+                                &chunk,
+                            )
+                            .await?
+                        }
+                    };
+                    let observation = self.app.inner.product_analytics.begin(
+                        crate::ProductFamily::Notification,
+                        "trigger",
+                        crate::ProductUnit::Attempt,
+                    );
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "callers refuse an unlinked account above"
+                    )]
+                    let result = self
+                        .adapter
+                        .publish_signed_event(fallback, endpoints, &event, 1)
+                        .await;
+                    if let Some(observation) = observation {
+                        observation.finish(if result.is_ok() {
+                            "confirmed"
+                        } else {
+                            "failure"
+                        });
+                    }
+                    result.map(|_| ()).map_err(AppError::Transport)
+                });
+            }
+            let Some(result) = publishes.next().await else {
+                break;
+            };
+            if let Err(err) = result {
+                first_error.get_or_insert(err);
+            }
         }
+        first_error
     }
 
     /// Relays to publish the gift-wrapped trigger to for `server_pubkey_hex`.
@@ -1132,15 +2323,12 @@ impl AppClient {
     /// exist, falls back to the server account's published kind-10050 NIP-17
     /// inbox relays (cached in the user directory). Returns empty when neither
     /// is available, i.e. the server is unreachable.
-    fn notification_trigger_target_relays(
+    fn notification_trigger_target_relays<'a>(
         &self,
         server_pubkey_hex: &str,
-        records: &[notifications::GroupPushTokenRecord],
+        relay_hints: impl Iterator<Item = Option<&'a str>>,
     ) -> Result<Vec<TransportEndpoint>, AppError> {
-        let record_relay_hints = records
-            .iter()
-            .filter_map(|record| record.relay_hint.clone())
-            .collect::<Vec<_>>();
+        let record_relay_hints = relay_hints.flatten().map(str::to_owned).collect::<Vec<_>>();
         let server_inbox_relays = if record_relay_hints.is_empty() {
             self.app
                 .directory()
@@ -1162,22 +2350,9 @@ impl AppClient {
         ))
     }
 
-    fn local_member_leaf(&self, group_id: &GroupId) -> Result<(String, u32), AppError> {
-        let local_account = self.app.account_home().account(&self.state.label)?;
-        let leaf_index = self.runtime.own_leaf_index(group_id)?;
-        self.runtime
-            .members(group_id)?
-            .into_iter()
-            .find_map(|member| {
-                let member_id_hex = hex::encode(member.id.as_slice());
-                (member_id_hex == local_account.account_id_hex)
-                    .then_some((member_id_hex, leaf_index))
-            })
-            .ok_or_else(|| AppError::UnknownGroup(hex::encode(group_id.as_slice())))
-    }
-
-    /// Diagnostics only: trigger selection reads stored records directly. Uses
-    /// the canonical leaf roster that push-token leaf reconciliation uses.
+    /// Diagnostics only: reads stored active v2/v1 push tokens and annotates
+    /// them against the canonical leaf roster. Uses the same canonical leaf
+    /// roster that push-token leaf reconciliation uses.
     pub(crate) fn group_push_debug_info(
         &self,
         group_id: &GroupId,
@@ -1201,6 +2376,7 @@ impl AppClient {
         match self.reconcile_push_token_leaves(group_id) {
             Ok(()) => {
                 self.pending_push_leaf_reconciliations.remove(group_id);
+                self.pending_push_v2_leaf_reconciliations.remove(group_id);
             }
             Err(_) => {
                 self.pending_push_leaf_reconciliations
@@ -1213,34 +2389,162 @@ impl AppClient {
         }
     }
 
-    /// Read current membership again on retry; never turn an unavailable tree
-    /// into an empty roster or apply a roster captured before a later join.
-    fn reconcile_push_token_leaves(&self, group_id: &GroupId) -> Result<(), AppError> {
+    pub(crate) fn cleanup_stale_push_v2_tokens_best_effort(&mut self, group_id: &GroupId) {
+        match self.reconcile_push_v2_leaves(group_id) {
+            Ok(()) => {
+                self.pending_push_v2_leaf_reconciliations.remove(group_id);
+            }
+            Err(_) => {
+                self.pending_push_v2_leaf_reconciliations
+                    .insert(group_id.clone());
+                tracing::warn!(target: "marmot_app::push",
+                    method = "cleanup_stale_push_v2_tokens_best_effort",
+                    error_code = "leaf_reconciliation_failed",
+                    "retained canonical push v2 reconciliation for retry");
+            }
+        }
+    }
+
+    /// Read current membership and canonical ratchet tree again on retry; never
+    /// turn an unavailable tree into an empty roster or hard-delete v2 records
+    /// within the rollback horizon (`marmot#460`).
+    fn reconcile_push_token_leaves(&mut self, group_id: &GroupId) -> Result<(), AppError> {
         let record = self.runtime.group_record(group_id)?;
-        if record.removed || record.disbanded.is_some() {
+        if record.removed || record.is_terminal() {
             return Ok(());
         }
-        let membership = self.runtime.canonical_group_membership(group_id)?;
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let ctx = self.runtime.group_push_v2_context(group_id)?;
+        let member_leaves = ctx
+            .leaves
+            .iter()
+            .map(|leaf| cgka_traits::engine::GroupMemberLeaf {
+                member: leaf.member.clone(),
+                leaf_index: leaf.leaf_index,
+            })
+            .collect::<Vec<_>>();
         self.app.reconcile_group_push_token_leaves(
             &self.state.label,
-            &hex::encode(group_id.as_slice()),
-            &membership.member_leaves,
+            &group_id_hex,
+            &member_leaves,
         )?;
+        self.reconcile_push_v2_with_context(&group_id_hex, &ctx)
+    }
+
+    fn reconcile_push_v2_leaves(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        let record = self.runtime.group_record(group_id)?;
+        if record.removed || record.is_terminal() {
+            return Ok(());
+        }
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let ctx = self.runtime.group_push_v2_context(group_id)?;
+        self.reconcile_push_v2_with_context(&group_id_hex, &ctx)
+    }
+
+    pub(crate) fn reconcile_push_v2_with_context(
+        &mut self,
+        group_id_hex: &str,
+        ctx: &marmot_session::GroupPushV2Context,
+    ) -> Result<(), AppError> {
+        let bindings = canonical_push_bindings_v2(ctx);
+        self.app.reconcile_group_push_v2_leaves(
+            &self.state.label,
+            group_id_hex,
+            &bindings,
+            ctx.epoch,
+            ctx.max_rewind_commits,
+        )?;
+
+        let account = self.app.account_home().account(&self.state.label)?;
+        let settings = self.app.notification_settings(&account.label)?;
+        if settings.native_push_enabled
+            && let Some(stored_reg) = self.app.stored_push_registration(&account.label)?
+        {
+            let reg = &stored_reg.registration;
+            let kem_opt = self
+                .app
+                .push_server_kem_config(&account.label, &reg.server_pubkey_hex)?;
+            let needs_share = if let (Some(own), Some(kem)) = (
+                PushV2LeafBinding::own(&account.account_id_hex, ctx),
+                kem_opt.as_ref(),
+            ) {
+                let active_v2 = self
+                    .app
+                    .active_group_push_tokens_v2(&account.label, group_id_hex)?;
+                let has_current_v2 = active_v2.iter().any(|existing| {
+                    own.holds_share(
+                        existing,
+                        reg.platform,
+                        &reg.server_pubkey_hex,
+                        &reg.token_fingerprint,
+                        &reg.relay_hint,
+                        &kem.server_key_id_hex,
+                    )
+                });
+                let has_retirable_v1 = self.push_group_policy(ctx) == PushGroupPolicy::Coexistence
+                    && ctx.all_leaves_advertise_push_v2
+                    && has_current_v2
+                    && self
+                        .app
+                        .group_push_tokens(&account.label, group_id_hex)?
+                        .iter()
+                        .any(|t| {
+                            t.member_id_hex == account.account_id_hex
+                                && t.leaf_index == ctx.own_leaf_index
+                                && t.platform == reg.platform
+                                && t.server_pubkey_hex == reg.server_pubkey_hex
+                        });
+                !has_current_v2 || has_retirable_v1
+            } else {
+                false
+            };
+            if needs_share {
+                let pending = self.app.pending_push_registration_shares(
+                    &account.label,
+                    &reg.token_fingerprint,
+                    reg.updated_at_ms,
+                )?;
+                if !pending.iter().any(|g| g == group_id_hex)
+                    && self.app.queue_current_push_registration_share_for_group(
+                        &account.label,
+                        group_id_hex,
+                    )?
+                {
+                    self.push_registration_share_queued = true;
+                }
+            }
+        }
         Ok(())
     }
 
     /// Retry only groups whose earlier canonical sweep failed.
     pub(crate) fn retry_pending_push_leaf_reconciliations(&mut self) -> Result<(), AppError> {
-        let groups = self
+        let full_groups = self
             .pending_push_leaf_reconciliations
             .iter()
             .cloned()
             .collect::<Vec<_>>();
         let mut first_error = None;
-        for group_id in groups {
+        for group_id in full_groups {
             match self.reconcile_push_token_leaves(&group_id) {
                 Ok(()) => {
                     self.pending_push_leaf_reconciliations.remove(&group_id);
+                    self.pending_push_v2_leaf_reconciliations.remove(&group_id);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let v2_groups = self
+            .pending_push_v2_leaf_reconciliations
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        for group_id in v2_groups {
+            match self.reconcile_push_v2_leaves(&group_id) {
+                Ok(()) => {
+                    self.pending_push_v2_leaf_reconciliations.remove(&group_id);
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);

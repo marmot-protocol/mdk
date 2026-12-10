@@ -70,8 +70,8 @@ use crate::{
     GroupInviteDeclineResult, MaintenanceRunSummary, MarmotApp, MarmotRelayPlane,
     MediaAttachmentReference, MediaDownloadResult, MediaUploadResult, NotificationSettings,
     PendingWelcomeDelivery, PushPlatform, PushRegistration, PushRegistrationShareOutcome,
-    PushRegistrationSyncResult, RetentionSweepReport, SecureDeleteExpiredResult, SendSummary,
-    SyncSummary,
+    PushRegistrationSyncResult, PushServerKemConfig, RetentionSweepReport,
+    SecureDeleteExpiredResult, SendSummary, SyncSummary,
 };
 use marmot_observability::{AppPerformanceOperation, SyncFailureClassification, SyncFailureStage};
 
@@ -869,6 +869,10 @@ pub(crate) enum AccountWorkerCommand {
         now_ms: u64,
         respond: oneshot::Sender<Result<RetentionSweepReport, AppError>>,
     },
+    NextRetentionSweepDue {
+        now_ms: u64,
+        respond: ReadReply<Result<Option<u64>, AppError>>,
+    },
     RetryGroupConvergence {
         group_id: GroupId,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -955,10 +959,16 @@ pub(crate) enum AccountWorkerCommand {
     SharePushRegistration {
         respond: oneshot::Sender<Result<PushRegistrationShareOutcome, AppError>>,
     },
-    UpsertPushRegistration {
+    SetPushServerKemPublicKey {
+        server_pubkey_hex: String,
+        server_kem_pk: Vec<u8>,
+        respond: oneshot::Sender<Result<PushServerKemConfig, AppError>>,
+    },
+    UpsertPushRegistrationV2 {
         platform: PushPlatform,
         raw_token: Zeroizing<String>,
         server_pubkey_hex: String,
+        server_kem_pk: Option<Vec<u8>>,
         relay_hint: Option<String>,
         respond: oneshot::Sender<Result<PushRegistrationSyncResult, AppError>>,
     },
@@ -1081,6 +1091,7 @@ impl AccountWorkerCommand {
                 | Self::DurablyOwnedKeyPackages { .. }
                 | Self::MaintenanceStatus { .. }
                 | Self::PeriodicMaintenancePolicy { .. }
+                | Self::NextRetentionSweepDue { .. }
                 | Self::RetryRuntimeGroupSubscriptions { .. }
         )
     }
@@ -1103,7 +1114,8 @@ impl AccountWorkerCommand {
         matches!(
             self,
             Self::SharePushRegistration { .. }
-                | Self::UpsertPushRegistration { .. }
+                | Self::SetPushServerKemPublicKey { .. }
+                | Self::UpsertPushRegistrationV2 { .. }
                 | Self::ClearPushRegistration { .. }
                 | Self::SetNativePushEnabled { .. }
                 | Self::RemovePushRegistration { .. }
@@ -4838,6 +4850,13 @@ mod maintenance_change_tests {
             respond: ReadReply::unobserved().0,
         };
         assert!(!quarantined.may_change_maintenance());
+        // Nor does the next-sweep read a host may make after every sync
+        // (mdk#3986).
+        let next_sweep_due = AccountWorkerCommand::NextRetentionSweepDue {
+            now_ms: 0,
+            respond: ReadReply::unobserved().0,
+        };
+        assert!(!next_sweep_due.may_change_maintenance());
     }
 }
 
@@ -9631,6 +9650,13 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
+        AccountWorkerCommand::NextRetentionSweepDue { now_ms, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.next_retention_sweep_due(now_ms);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::RetryGroupConvergence { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let _unit = unit.enter(WorkerUnit::Convergence);
@@ -9878,18 +9904,31 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::UpsertPushRegistration {
+        AccountWorkerCommand::SetPushServerKemPublicKey {
+            server_pubkey_hex,
+            server_kem_pk,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let result = client
+                .set_push_server_kem_public_key(&server_pubkey_hex, &server_kem_pk)
+                .await;
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
+        AccountWorkerCommand::UpsertPushRegistrationV2 {
             platform,
             raw_token,
             server_pubkey_hex,
+            server_kem_pk,
             relay_hint,
             respond,
         } => crate::client::boxed(move || async move {
             let result = client
-                .upsert_and_share_push_registration(
+                .upsert_and_share_push_registration_v2(
                     platform,
                     &raw_token,
                     &server_pubkey_hex,
+                    server_kem_pk.as_deref(),
                     relay_hint,
                 )
                 .await;

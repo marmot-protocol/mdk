@@ -216,6 +216,7 @@ impl InboxSealer for MockSealer {
                 key_package_event_id: None,
                 ratchet_tree_reference: None,
                 key_package_ref: None,
+                pq_welcome: None,
             },
             origin: msg.clone(),
         })
@@ -6787,6 +6788,7 @@ async fn drain_surfaces_hydration_quarantine_without_inbound_delivery() {
                 local_copy_install_epoch: EpochId(0),
                 self_removed_sibling_slots: Default::default(),
                 local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
                 device_roster_departures: Vec::new(),
                 leaf_incarnations: Default::default(),
                 reinit_offers: Vec::new(),

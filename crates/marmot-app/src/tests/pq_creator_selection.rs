@@ -374,6 +374,7 @@ mod pq_suite_selection {
         )
         .unwrap();
         let mut advertised: BTreeSet<u16> = supported_components.iter().copied().collect();
+        advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         advertised.insert(APP_COMPONENTS_COMPONENT_ID);
         advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
         if with_0x800d {

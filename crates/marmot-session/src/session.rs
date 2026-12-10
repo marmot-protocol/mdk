@@ -41,6 +41,7 @@ pub use cgka_engine::feature_registry::FeatureRegistry;
 pub use cgka_engine::group_authority::{CanonicalGroupMembership, GroupAuthoritySnapshot};
 pub use cgka_engine::key_package::{
     KeyPackageRequirements, durably_owned_key_packages, key_package_metadata,
+    private_key_package_metadata,
 };
 pub use cgka_engine::private_key_packages::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
@@ -72,11 +73,12 @@ pub fn validate_received_private_key_package_for_ciphersuite(
     )
 }
 pub use cgka_engine::recovery_key::{RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN};
-use cgka_engine::{Engine, EngineBuilder, RollbackPass};
 pub use cgka_engine::{
-    RatchetTreeBlobError, RatchetTreeBlobKey, RatchetTreeFetchInspection,
+    CanonicalPushLeafV2, GroupPushV2Context, PushRecordV2VerificationInput, RatchetTreeBlobError,
+    RatchetTreeBlobKey, RatchetTreeFetchInspection, SignedPushRecordV2, VerifiedPushRecordV2,
     decrypt_and_verify_ratchet_tree_blob, encrypt_ratchet_tree_blob, padded_len,
 };
+use cgka_engine::{Engine, EngineBuilder, RollbackPass};
 use cgka_traits::app_components::{
     AppComponentId, AppComponentSet, DeviceRosterV1, DeviceSlotId, DeviceTagClaim,
     default_group_components,
@@ -200,6 +202,7 @@ pub struct SessionConfig {
     recorder: Option<Box<dyn ForensicRecorder>>,
     maintenance_sources: Option<(Arc<dyn WallClock>, Arc<dyn EntropySource>)>,
     defer_group_hydration: bool,
+    welcome_author_block_checker: Option<Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>>,
 }
 
 /// Where [`AccountDeviceSession::open`] gets its database connection.
@@ -281,6 +284,7 @@ impl SessionConfig {
             recorder: None,
             maintenance_sources: None,
             defer_group_hydration: false,
+            welcome_author_block_checker: None,
         }
     }
 
@@ -384,6 +388,14 @@ impl SessionConfig {
         entropy: Arc<dyn EntropySource>,
     ) -> Self {
         self.maintenance_sources = Some((wall_clock, entropy));
+        self
+    }
+
+    pub fn welcome_author_block_checker(
+        mut self,
+        checker: Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>,
+    ) -> Self {
+        self.welcome_author_block_checker = Some(checker);
         self
     }
 }
@@ -644,6 +656,9 @@ impl AccountDeviceSession {
             .protocol_profile(config.protocol_profile);
         if !config.supported_ciphersuites.is_empty() {
             builder = builder.supported_ciphersuite_ids(config.supported_ciphersuites);
+        }
+        if let Some(checker) = config.welcome_author_block_checker {
+            builder = builder.welcome_author_block_checker(checker);
         }
         #[cfg(debug_assertions)]
         let builder = if config.allow_legacy_compatibility_profile {
@@ -3310,6 +3325,43 @@ impl AccountDeviceSession {
         Ok(self.engine.canonical_group_membership(group_id)?)
     }
 
+    /// Canonical ratchet-tree and convergence-policy snapshot for `marmot-push-v2`.
+    pub fn group_push_v2_context(&self, group_id: &GroupId) -> SessionResult<GroupPushV2Context> {
+        Ok(self.engine.group_push_v2_context(group_id)?)
+    }
+
+    /// Sign a `PushSignedRecordV2` under the active own MLS leaf signing key.
+    pub fn sign_push_record_v2(
+        &self,
+        group_id: &GroupId,
+        platform: u8,
+        server_pubkey: [u8; 32],
+        token_fingerprint: [u8; 12],
+        owner_ts: u64,
+        payload: cgka_traits::PushSignedRecordV2Payload<'_>,
+    ) -> SessionResult<SignedPushRecordV2> {
+        Ok(self.engine.sign_push_record_v2(
+            group_id,
+            platform,
+            server_pubkey,
+            token_fingerprint,
+            owner_ts,
+            payload,
+        )?)
+    }
+
+    /// Evaluate an inbound `PushSignedRecordV2` against the current canonical ratchet tree.
+    pub fn verify_push_record_v2(
+        &self,
+        group_id: &GroupId,
+        input: &PushRecordV2VerificationInput<'_>,
+        signature: &[u8],
+    ) -> SessionResult<Option<VerifiedPushRecordV2>> {
+        Ok(self
+            .engine
+            .verify_push_record_v2(group_id, input, signature)?)
+    }
+
     /// Compose host-owned persisted reads with compact live authority using
     /// this session's exact store and one deferred snapshot. The callback is
     /// synchronous/read-only; it must not access a different account store or
@@ -3343,6 +3395,14 @@ impl AccountDeviceSession {
         group_id: &GroupId,
     ) -> Result<Option<cgka_traits::DisbandRequest>, EngineError> {
         self.engine.disband_request(group_id)
+    }
+
+    pub fn reinit_successor(
+        &self,
+        predecessor_group_id: &GroupId,
+    ) -> Result<Option<cgka_traits::GroupReInitLineageEdge>, SessionError> {
+        use cgka_traits::storage::GroupStorage;
+        Ok(self.storage.reinit_successor(predecessor_group_id)?)
     }
 
     pub fn disbanding_in_progress(&self, group_id: &GroupId) -> Result<bool, EngineError> {
@@ -3927,6 +3987,16 @@ impl AccountDeviceSession {
             .key_package_supports_ratchet_tree_reference(kp)?)
     }
 
+    /// See `Engine::private_key_package_supports_ratchet_tree_reference`.
+    pub fn private_key_package_supports_ratchet_tree_reference(
+        &self,
+        kp: &KeyPackage,
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .private_key_package_supports_ratchet_tree_reference(kp)?)
+    }
+
     pub fn measure_inline_invite_welcomes(
         &self,
         group_id: &GroupId,
@@ -4298,6 +4368,7 @@ impl AccountDeviceSession {
                         key_package_ref: None,
                         relays: Vec::new(),
                         ratchet_tree_reference: None,
+                        pq_wrap: None,
                     })
                     .ratchet_tree_reference = Some(reference);
                 release_entry = Some((pending.blob_sha256, now_secs, available_until));

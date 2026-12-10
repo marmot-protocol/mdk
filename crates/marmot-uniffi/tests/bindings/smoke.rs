@@ -1431,3 +1431,130 @@ async fn retention_sweep_binding_is_public_and_requires_a_known_account() {
         matches!(missing_account, MarmotKitError::UnknownAccount { account_ref } if account_ref == "missing")
     );
 }
+
+#[tokio::test]
+async fn push_v2_server_kem_config_and_registration_round_trip_and_fail_closed() {
+    install_mock_keyring();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let deployment = marmot_uniffi::marmot_deployment_white_noise();
+    let account = AccountHome::open_with_keychain(tmp.path(), deployment.keychain_service.clone())
+        .expect("open account home")
+        .create_nostr_account()
+        .expect("create local account");
+    let kit = Marmot::new(
+        tmp.path().to_string_lossy().into_owned(),
+        vec!["wss://relay.invalid.test".to_string()],
+        deployment,
+    )
+    .expect("open marmot kit");
+    kit.start().await.expect("start marmot kit");
+
+    let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
+    let valid_kem = vec![0x5a_u8; 1_216];
+
+    // Missing account fails closed cleanly.
+    assert!(matches!(
+        kit.push_server_kem_config("missing".into(), server_pubkey.clone()),
+        Err(MarmotKitError::UnknownAccount { account_ref }) if account_ref == "missing"
+    ));
+
+    // Unset server KEM returns Ok(None).
+    assert!(
+        kit.push_server_kem_config(account.label.clone(), server_pubkey.clone())
+            .expect("read unset kem config")
+            .is_none()
+    );
+
+    // Invalid KEM lengths fail closed without persisting.
+    for bad_len in [0_usize, 32, 1_215, 1_217] {
+        assert!(
+            kit.set_push_server_kem_public_key(
+                account.label.clone(),
+                server_pubkey.clone(),
+                vec![0x11_u8; bad_len],
+            )
+            .await
+            .is_err(),
+            "KEM length {bad_len} must fail closed"
+        );
+        assert!(
+            kit.upsert_push_registration_v2(
+                account.label.clone(),
+                PushPlatformFfi::Apns,
+                "11".repeat(32),
+                server_pubkey.clone(),
+                Some(vec![0x11_u8; bad_len]),
+                Some("wss://relay.example".into()),
+            )
+            .await
+            .is_err(),
+            "inline KEM length {bad_len} must fail closed"
+        );
+    }
+    assert!(
+        kit.push_server_kem_config(account.label.clone(), server_pubkey.clone())
+            .unwrap()
+            .is_none()
+    );
+
+    // Register without inline KEM (server_kem_pk = None), then set + read + clear KEM.
+    let reg_no_kem = kit
+        .upsert_push_registration_v2(
+            account.label.clone(),
+            PushPlatformFfi::Fcm,
+            "fcm-token-1".into(),
+            server_pubkey.clone(),
+            None,
+            Some("wss://relay.example".into()),
+        )
+        .await
+        .expect("registration without inline KEM");
+    assert_eq!(reg_no_kem.registration.server_pubkey_hex, server_pubkey);
+    assert!(
+        kit.push_server_kem_config(account.label.clone(), server_pubkey.clone())
+            .unwrap()
+            .is_none()
+    );
+
+    let stored_kem = kit
+        .set_push_server_kem_public_key(
+            account.label.clone(),
+            server_pubkey.clone(),
+            valid_kem.clone(),
+        )
+        .await
+        .expect("set valid 1216-byte server KEM");
+    assert_eq!(stored_kem.server_pubkey_hex, server_pubkey);
+    assert_eq!(stored_kem.server_kem_pk, valid_kem);
+    assert_eq!(stored_kem.server_key_id_hex.len(), 16);
+
+    let read_back = kit
+        .push_server_kem_config(account.label.clone(), server_pubkey.clone())
+        .expect("read kem config")
+        .expect("kem config present");
+    assert_eq!(read_back.server_key_id_hex, stored_kem.server_key_id_hex);
+    assert_eq!(read_back.server_kem_pk, valid_kem);
+
+    // Inline 1,216-byte KEM persists server config alongside registration.
+    let mut rotated_kem = vec![0x7b_u8; 1_216];
+    rotated_kem[0] = 0x99;
+    let reg_with_kem = kit
+        .upsert_push_registration_v2(
+            account.label.clone(),
+            PushPlatformFfi::Apns,
+            "22".repeat(32),
+            server_pubkey.clone(),
+            Some(rotated_kem.clone()),
+            None,
+        )
+        .await
+        .expect("registration with inline KEM");
+    assert_eq!(reg_with_kem.registration.server_pubkey_hex, server_pubkey);
+    let after_inline = kit
+        .push_server_kem_config(account.label, server_pubkey)
+        .unwrap()
+        .expect("inline KEM persisted");
+    assert_eq!(after_inline.server_kem_pk, rotated_kem);
+
+    kit.shutdown().await;
+}

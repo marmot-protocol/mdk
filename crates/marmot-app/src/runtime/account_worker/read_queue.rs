@@ -1386,6 +1386,7 @@ host_reads!(
     DurablyOwnedKeyPackages,
     PeriodicMaintenancePolicy,
     MaintenanceStatus,
+    NextRetentionSweepDue,
     QuarantinedGroups,
     PendingWelcomeDeliveries,
     InviteDeliveries,

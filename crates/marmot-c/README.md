@@ -32,10 +32,12 @@ per feature.
   [KeyPackage inventory](#keypackage-inventory), [invitation lookup outcomes](#invitation-lookup-outcomes), [selected chat-list presentation](#selected-chat-list-presentation),
   [chat screens and avatars](#chat-screens-and-avatars), [advanced timeline search](#advanced-timeline-search),
   [history may be incomplete notices](#history-may-be-incomplete-notices), [blocked leaves](#blocked-leaves),
+  [ReInit lifecycle](#reinit-lifecycle),
   [group reporting](#group-reporting),
   [turning on account devices](#turning-on-account-devices),
   [undelivered Welcomes](#undelivered-welcomes), [invite delivery](#invite-delivery),
   [backup recovery](#backup-recovery),
+  [push v2 server KEM configuration](#push-v2-server-kem-configuration),
   [audit v5 recording and delivery](#audit-v5-recording-and-delivery), [audit source metadata and legacy files](#audit-source-metadata-and-legacy-files)
 - [Smoke test and example](#smoke-test-and-example)
 - [Regenerating the header](#regenerating-the-header)
@@ -929,6 +931,17 @@ availability-list outputs with their matching generated free functions.
 embedded allocations released by the timeline record's deep-free; do not free them separately. Preserve the legacy
 sibling-only `imported_from` field when supporting older rendering paths. The additional timeline field changes its
 layout, including records that embed it.
+
+## ReInit lifecycle
+
+`MarmotAppGroupRecord` includes `reinitialized: bool` and `MarmotGroupLifecycleState` includes `MARMOT_GROUP_LIFECYCLE_STATE_REINITIALIZED` (changing the C struct layout of `MarmotAppGroupRecord` and embedding types such as `MarmotGroupDetails` and `MarmotGroupInviteDeclineResult`). Hosts treat either flag as terminally unavailable alongside `disbanded`, hiding the composer and disabling group management actions. See the [shared ReInit lifecycle contract](../marmot-uniffi/README.md#reinit-lifecycle-and-sibling-auto-accept).
+
+## Push v2 server KEM configuration
+
+See [push v2 server KEM configuration](../marmot-uniffi/README.md#push-v2-server-kem-configuration) for the trust model and validation rules. In C:
+
+- `marmot_push_server_kem_config` and `marmot_set_push_server_kem_public_key` write an owned `MarmotPushServerKemConfig`; free it (including its `server_kem_pk` byte buffer) with `marmot_push_server_kem_config_free`.
+- `marmot_upsert_push_registration_v2` takes an optional `(server_kem_pk, server_kem_pk_len)` buffer: pass `(NULL, 0)` when omitting an inline KEM key, or a valid pointer and byte count (non-`1,216` lengths fail closed, and `(NULL, >0)` returns `MARMOT_STATUS_NULL_POINTER`).
 
 ## Smoke test and example
 

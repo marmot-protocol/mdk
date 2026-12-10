@@ -1,8 +1,0 @@
-### Breaking changes
-
-- Added `ratchet_tree_reference: Option<RatchetTreeReference>` to `cgka_traits::ingest::PeeledContent::Welcome`, `ratchet_tree: Option<RatchetTreeReference>` to `cgka_engine::private_key_packages::SiblingWelcome`, and `deferred_ratchet_tree_welcome: Option<PeeledMessage>` to `marmot_session::IngestEffects` / `AccountIngestEffects` (set these fields to `None` when constructing inline Welcome literals or patterns), and renamed internal session helper `RejoinRatchetTreeResolution::Retire` (`#3516`).
-- Added account-database schema migration `0245_ratchet_tree_reference_receive`, creating tables `held_ratchet_tree_welcomes`, `ratchet_tree_blobs`, and `expired_ratchet_tree_invites`. Older binaries refuse schema version 245; schema downgrade is not supported (`#3516`).
-
-### Added
-
-- Added receiving support for out-of-band external ratchet-tree Welcomes (`marmot.feature.ratchet_tree_reference.v1` / `0xf2e1`) and `SiblingWelcomeV4` device-group deliveries, including strict kind `444` `ratchet_tree` tag parsing and `blossom-v1` locator canonicalization, non-consuming pre-fetch MLS inspection with `MLS-Exporter("marmot", "ratchet-tree-v1", 32)` key derivation, dial-safe bounded Blossom blob fetching with in-flight download budget reservations and ChaCha20-Poly1305 verification (`MLS-Exporter` key + `"marmot-ratchet-tree-v1"` AAD + NIP-44 padding), durable held retries and R10 budgets, atomic held-to-sibling-stash transfer, per-delivery rejoin confirmation/retry support, bounded Decision 7 expired-invite notices naming the authenticated transport sender (with `MarmotApp` read/dismiss accessors), and `0xf2e1` advertisement in published KeyPackage `LeafNode.capabilities.extensions` (`#3516`).

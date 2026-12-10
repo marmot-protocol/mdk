@@ -362,6 +362,7 @@ impl AccountWorkerCommand {
             | Self::ConfirmGroupRejoin { .. }
             | Self::DeclineGroupRejoin { .. }
             | Self::SweepExpiredRetention { .. }
+            | Self::NextRetentionSweepDue { .. }
             | Self::PendingWelcomeDeliveries { .. }
             | Self::RedeliverWelcome { .. }
             | Self::PublishKeyPackage { .. }
@@ -377,7 +378,8 @@ impl AccountWorkerCommand {
             | Self::ResumeMaintenance { .. }
             | Self::RunDueMaintenance { .. }
             | Self::SharePushRegistration { .. }
-            | Self::UpsertPushRegistration { .. }
+            | Self::SetPushServerKemPublicKey { .. }
+            | Self::UpsertPushRegistrationV2 { .. }
             | Self::ClearPushRegistration { .. }
             | Self::SetNativePushEnabled { .. }
             | Self::RemovePushRegistration { .. }

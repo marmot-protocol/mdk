@@ -468,6 +468,18 @@ impl<S: StorageProvider> Engine<S> {
         Ok(mls_key_package_supports_ratchet_tree_reference(&parsed))
     }
 
+    /// Returns true when the validated private sibling `KeyPackage` (`kind 460`)
+    /// advertises `0xF2E1` (`marmot.feature.ratchet_tree_reference.v1`). Rejects
+    /// any `0x8014` wrap key in `KeyPackage.extensions` while permitting `0x8014`
+    /// in `LeafNode.app_components`.
+    pub fn private_key_package_supports_ratchet_tree_reference(
+        &self,
+        kp: &cgka_traits::engine::KeyPackage,
+    ) -> Result<bool, EngineError> {
+        let parsed = self.parse_sibling_key_package(kp)?;
+        Ok(mls_key_package_supports_ratchet_tree_reference(&parsed))
+    }
+
     /// Record candidate Blossom locators before issuing PUT (`Codex` crash /
     /// malformed-descriptor safety) without marking the blob uploaded.
     pub fn record_staged_ratchet_tree_attempted_locators(

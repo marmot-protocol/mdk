@@ -1128,8 +1128,10 @@ pub struct AppClient {
     /// Publication wake ownership through source finalization and durable fanout cleanup.
     pub(super) pending_resumed_message_notifications:
         HashMap<(GroupId, String), sync::PendingMessageNotification>,
-    /// Hydrated groups whose canonical push cleanup needs a bounded retry.
+    /// Hydrated groups whose full canonical push cleanup needs a bounded retry.
     pub(super) pending_push_leaf_reconciliations: std::collections::HashSet<GroupId>,
+    /// Hydrated groups whose `marmot-push-v2` canonical push cleanup needs a bounded retry.
+    pub(super) pending_push_v2_leaf_reconciliations: std::collections::HashSet<GroupId>,
     /// Set when an observed member add queued a push-token share, so the
     /// account worker arms its push retry timer.
     pub(super) push_registration_share_queued: bool,
@@ -2406,6 +2408,7 @@ impl AppClient {
                 .ok_or_else(|| AppError::UnknownGroup(group_id_hex))?;
             if group.removed
                 || group.disbanded.is_some()
+                || group.reinitialized.is_some()
                 || group
                     .required_capabilities
                     .app_components
@@ -3348,6 +3351,7 @@ impl AppClient {
                             key_package_ref: None,
                             relays: Vec::new(),
                             ratchet_tree_reference: None,
+                            pq_wrap: None,
                         })
                         .ratchet_tree_reference = Some(probe_ref.clone());
                     welcome
@@ -3472,7 +3476,7 @@ impl AppClient {
             .collect();
         let all_siblings_capable = preview_sibling_kps.iter().all(|s| {
             self.runtime
-                .key_package_supports_ratchet_tree_reference(&s.key_package)
+                .private_key_package_supports_ratchet_tree_reference(&s.key_package)
                 .unwrap_or(false)
         });
         let (full_exceeds, full_fits_relays) = self
@@ -3759,8 +3763,10 @@ impl AppClient {
             .map(cgka_traits::GroupLifecycleState::from)
             .map(Into::into)
             .unwrap_or_else(|| {
-                if group.disbanded.is_some() || group.reinitialized.is_some() {
+                if group.disbanded.is_some() {
                     crate::AppGroupLifecycleState::Disbanded
+                } else if group.reinitialized.is_some() {
+                    crate::AppGroupLifecycleState::Reinitialized
                 } else if group.unrecoverable {
                     crate::AppGroupLifecycleState::Unrecoverable
                 } else {
@@ -4697,6 +4703,7 @@ impl AppClient {
         self.pending_convergence_groups.remove(group_id);
         self.forget_pending_effect_projections(group_id);
         self.pending_push_leaf_reconciliations.remove(group_id);
+        self.pending_push_v2_leaf_reconciliations.remove(group_id);
         self.pending_member_add_push_shares.remove(group_id);
         self.pending_own_add_push_snapshots.remove(group_id);
         self.accepted_push_announces.remove(group_id);
@@ -4711,6 +4718,9 @@ impl AppClient {
         if self.sync_runtime_groups().await.is_err() {
             tracing::warn!(target: "marmot_app::client", method = "forget_group_local",
                 "forgotten group subscription cleanup remains pending");
+        }
+        if changed {
+            self.key_package_lifecycle_changed = true;
         }
         Ok(changed)
     }

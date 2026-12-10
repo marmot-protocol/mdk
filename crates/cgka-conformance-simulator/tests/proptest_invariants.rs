@@ -1145,6 +1145,8 @@ struct DriveOutcome {
     continuous_founder: Vec<bool>,
     /// `ever_invited[i]` marks clients for which at least one `Invite` commit was confirmed.
     ever_invited: Vec<bool>,
+    /// `ever_removed[i]` marks clients for which at least one `Remove` commit was confirmed.
+    ever_removed: Vec<bool>,
     /// `leave_requested[i]` records whether member `i` initiated a voluntary
     /// `Leave` (`SelfRemove`). When a concurrent commit (e.g., `PromoteAdmin`)
     /// wins without removing `i`, `i` stays on the converged roster while its
@@ -1267,6 +1269,7 @@ async fn drive_intents(
     let initial_founder = still_member.clone();
     let mut continuous_founder = still_member.clone();
     let mut ever_invited = vec![false; n];
+    let mut ever_removed = vec![false; n];
     let mut leave_requested = vec![false; n];
     let mut invited_in_flight = vec![false; n];
     let mut commits_authored = 0_usize;
@@ -1496,6 +1499,7 @@ async fn drive_intents(
                     clients[remover].confirm(pending).await;
                     still_member[target] = false;
                     continuous_founder[target] = false;
+                    ever_removed[target] = true;
                     invited_in_flight[target] = false;
                     record_confirmed_commit(
                         clients,
@@ -1579,6 +1583,7 @@ async fn drive_intents(
         initial_founder,
         continuous_founder,
         ever_invited,
+        ever_removed,
         leave_requested,
         commits_authored,
         own_sent_payloads,
@@ -1636,11 +1641,16 @@ async fn assert_live_clients_converged(
     );
     for &idx in &displaced {
         assert!(
-            !outcome.continuous_founder[idx] && outcome.ever_invited[idx],
-            "only invited clients may be stranded outside the canonical roster, got client-{idx} (continuous_founder={}, initial_founder={}, ever_invited={})",
+            !outcome.continuous_founder[idx]
+                && (outcome.ever_invited[idx]
+                    || outcome.ever_removed[idx]
+                    || outcome.leave_requested[idx]),
+            "only invited, removed, or leaving clients may be stranded outside the canonical roster, got client-{idx} (continuous_founder={}, initial_founder={}, ever_invited={}, ever_removed={}, leave_requested={})",
             outcome.continuous_founder[idx],
             outcome.initial_founder[idx],
-            outcome.ever_invited[idx]
+            outcome.ever_invited[idx],
+            outcome.ever_removed[idx],
+            outcome.leave_requested[idx]
         );
     }
     if check_payload_conservation {
@@ -1768,6 +1778,15 @@ async fn assert_live_clients_converged(
             assert!(
                 received.contains(probe),
                 "post-convergence live client-{receiver_idx} failed to decrypt probe from client-{sender_idx}"
+            );
+        }
+    }
+    for &displaced_idx in &displaced {
+        let received = clients[displaced_idx].received_app_payloads();
+        for (sender_idx, probe) in &probes {
+            assert!(
+                !received.contains(probe),
+                "displaced client-{displaced_idx} outside the canonical roster unexpectedly decrypted probe from live client-{sender_idx}"
             );
         }
     }
@@ -1899,6 +1918,56 @@ fn regression_contested_remove_vs_witnessed_self_update_converges() {
         DeliveryProfile::SeededRandom {
             seed: 353_759_627_224_408,
         },
+    );
+}
+
+/// Regression for #4135 / #4155 (CI runs 48044405400 & 48289502528): when a
+/// `Remove` branch wins on surviving members via post-removal follow-up commits
+/// or app witnesses sealed under the post-removal epoch exporter secret, the
+/// evicted target cryptographically cannot peel that post-removal traffic
+/// (`openmls_projection.rs`, mdk#2861) and its view is indistinguishable from
+/// `#4049` where the witnessed rival branch wins. Surviving canonical members
+/// must still converge and communicate while the evicted target is stranded on
+/// the losing branch with zero canonical decryptability.
+#[test]
+fn regression_removed_member_stranded_on_losing_branch_converges_live_roster() {
+    // Run 48289502528 (Dec 9): post-removal app witness breaks the witness tie
+    // so Privileged Remove beats Ordinary SelfUpdate on surviving members.
+    convergence_under_profile(
+        vec![
+            HarnessIntent::SelfUpdate { sender_idx: 1 },
+            HarnessIntent::Remove {
+                remover_idx: 0,
+                target_idx: 2,
+            },
+            HarnessIntent::Send {
+                sender_idx: 1,
+                payload: vec![0],
+            },
+            HarnessIntent::Send {
+                sender_idx: 0,
+                payload: vec![0],
+            },
+        ],
+        DeliveryProfile::Ordered,
+    );
+    // Run 48044405400 (Dec 8): post-removal follow-up commit gives the Remove
+    // branch depth 2 on surviving members while the evicted target cannot peel
+    // the depth-2 commit.
+    convergence_under_profile(
+        vec![
+            HarnessIntent::Remove {
+                remover_idx: 0,
+                target_idx: 2,
+            },
+            HarnessIntent::SelfUpdate { sender_idx: 1 },
+            HarnessIntent::Send {
+                sender_idx: 1,
+                payload: vec![0],
+            },
+            HarnessIntent::SelfUpdate { sender_idx: 0 },
+        ],
+        DeliveryProfile::Ordered,
     );
 }
 

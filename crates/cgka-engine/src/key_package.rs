@@ -9,10 +9,23 @@ use crate::capabilities::leaf_capabilities;
 use crate::engine::Engine;
 use crate::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use cgka_traits::Timestamp;
+use cgka_traits::app_components::{
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+    NostrWelcomeWrapKeyV1, decode_nostr_welcome_wrap_key_v1, encode_nostr_welcome_wrap_key_v1,
+};
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
+use cgka_traits::maintenance::EntropySource;
+use cgka_traits::peeler::{
+    LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PQ_WELCOME_DELIVERY_KIND_REINIT,
+    PqWelcomeWrapTarget,
+};
 use cgka_traits::storage::StorageProvider;
+use hpke_rs::{Hpke, Mode};
+use hpke_rs_crypto::types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
+use hpke_rs_rust_crypto::HpkeRustCrypto;
+use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension, Extensions};
 use openmls::prelude::{
     KeyPackage as MlsKeyPackage, KeyPackageBundle, KeyPackageVerifyError, LeafNodeLifetimePolicy,
     Lifetime, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, ProtocolVersion,
@@ -23,6 +36,7 @@ use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 use tls_codec::{Deserialize as _, Serialize as _};
 use web_time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 // The backend is private even to this parent module: callers can only validate
 // or hash, and cannot obtain the process-wide RNG-bearing provider.
@@ -72,6 +86,9 @@ pub struct KeyPackageMetadata {
     pub leaf_signature_key: Vec<u8>,
     /// Whether the KeyPackage is marked last-resort.
     pub last_resort: bool,
+    /// Validated `0x8014` (`marmot.transport.nostr.welcome-wrap-key.v1`) HPKE
+    /// encapsulation public key carried in `KeyPackage.extensions`, when present.
+    pub welcome_wrap_key: Option<NostrWelcomeWrapKeyV1>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -318,6 +335,19 @@ pub fn key_package_metadata(kp: &KeyPackage) -> Result<KeyPackageMetadata, Engin
     Ok(decoded_key_package_metadata(kp)?.1)
 }
 
+/// Parse and validate a private sibling KeyPackage (`kind 460`), permitting
+/// `0x8014` in `LeafNode.app_components` while rejecting any `0x8014` welcome
+/// wrap key in `KeyPackage.extensions`.
+pub fn private_key_package_metadata(kp: &KeyPackage) -> Result<KeyPackageMetadata, EngineError> {
+    let (_, metadata) = decoded_key_package_metadata_for_private(kp)?;
+    if metadata.welcome_wrap_key.is_some() {
+        return Err(EngineError::Serialize(
+            "private sibling KeyPackage cannot carry 0x8014 welcome wrap key".into(),
+        ));
+    }
+    Ok(metadata)
+}
+
 /// The account a transported KeyPackage belongs to: the recipient of the
 /// Welcome that adds it. Decodes and validates the KeyPackage, as an invite
 /// would.
@@ -330,6 +360,101 @@ pub fn key_package_member_id(kp: &KeyPackage) -> Result<cgka_traits::MemberId, E
 /// it a second time.
 pub(crate) fn decoded_key_package_metadata(
     kp: &KeyPackage,
+) -> Result<(MlsKeyPackage, KeyPackageMetadata), EngineError> {
+    decoded_key_package_metadata_inner(kp, true)
+}
+
+/// Like [`decoded_key_package_metadata`], but skips the published-KeyPackage
+/// invariant requiring `KeyPackage.extensions[0x8014]` whenever
+/// `LeafNode.app_components` advertises `0x8014` (used for private `kind 460`
+/// sibling KeyPackages, which MUST NOT embed `0x8014` wrap keys).
+pub(crate) fn decoded_key_package_metadata_for_private(
+    kp: &KeyPackage,
+) -> Result<(MlsKeyPackage, KeyPackageMetadata), EngineError> {
+    decoded_key_package_metadata_inner(kp, false)
+}
+
+pub(crate) fn welcome_wrap_key_of_key_package(
+    key_package: &MlsKeyPackage,
+) -> Result<Option<NostrWelcomeWrapKeyV1>, EngineError> {
+    let Some(raw) = key_package
+        .extensions()
+        .app_data_dictionary()
+        .and_then(|dict| dict.dictionary().get(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID))
+    else {
+        return Ok(None);
+    };
+    let wrap_key = decode_nostr_welcome_wrap_key_v1(raw).map_err(|error| {
+        EngineError::Serialize(format!(
+            "invalid KeyPackage 0x8014 welcome wrap key: {error}"
+        ))
+    })?;
+    Ok(Some(wrap_key))
+}
+
+fn welcome_wrap_target_for_key_package(
+    key_package: &MlsKeyPackage,
+    key_package_ref: &[u8],
+    delivery_kind: u8,
+) -> Result<Option<PqWelcomeWrapTarget>, EngineError> {
+    if key_package
+        .leaf_node()
+        .extensions()
+        .app_data_dictionary()
+        .is_some_and(|dict| {
+            dict.dictionary()
+                .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        })
+    {
+        return Err(EngineError::Serialize(
+            "KeyPackage LeafNode app_data_dictionary cannot carry 0x8014".into(),
+        ));
+    }
+    let capabilities =
+        crate::capabilities::advertised_capabilities_of_leaf(key_package.leaf_node());
+    let wrap_key = welcome_wrap_key_of_key_package(key_package)?;
+    if capabilities
+        .app_components
+        .contains(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        && wrap_key.is_none()
+    {
+        return Err(EngineError::Serialize(
+            "KeyPackage advertises 0x8014 in LeafNode.app_components without KeyPackage.extensions 0x8014 wrap key".into(),
+        ));
+    }
+    Ok(wrap_key.map(|key| PqWelcomeWrapTarget {
+        kem_id: key.kem_id,
+        wrap_pk: key.public_key,
+        key_package_ref: key_package_ref.to_vec(),
+        delivery_kind,
+    }))
+}
+
+pub(crate) fn welcome_wrap_target_for_published_key_package(
+    key_package: &MlsKeyPackage,
+    key_package_ref: &[u8],
+) -> Result<Option<PqWelcomeWrapTarget>, EngineError> {
+    welcome_wrap_target_for_key_package(
+        key_package,
+        key_package_ref,
+        PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+    )
+}
+
+pub(crate) fn welcome_wrap_target_for_reinit_key_package(
+    key_package: &MlsKeyPackage,
+    key_package_ref: &[u8],
+) -> Result<Option<PqWelcomeWrapTarget>, EngineError> {
+    welcome_wrap_target_for_key_package(
+        key_package,
+        key_package_ref,
+        PQ_WELCOME_DELIVERY_KIND_REINIT,
+    )
+}
+
+fn decoded_key_package_metadata_inner(
+    kp: &KeyPackage,
+    require_wrap_key_when_advertised: bool,
 ) -> Result<(MlsKeyPackage, KeyPackageMetadata), EngineError> {
     let key_package = decode_key_package(kp)?;
     if crate::app_components::leaf_has_reinit_proof(key_package.leaf_node()) {
@@ -353,6 +478,17 @@ pub(crate) fn decoded_key_package_metadata(
     );
     let capabilities =
         crate::capabilities::advertised_capabilities_of_leaf(key_package.leaf_node());
+    let welcome_wrap_key = welcome_wrap_key_of_key_package(&key_package)?;
+    if require_wrap_key_when_advertised
+        && capabilities
+            .app_components
+            .contains(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        && welcome_wrap_key.is_none()
+    {
+        return Err(EngineError::Serialize(
+            "KeyPackage advertises 0x8014 in LeafNode.app_components without KeyPackage.extensions 0x8014 wrap key".into(),
+        ));
+    }
     let key_package_ref = validation_crypto::hash_ref(&key_package)?;
     let metadata = KeyPackageMetadata {
         key_package_ref_hex: hex::encode(key_package_ref.as_slice()),
@@ -367,6 +503,7 @@ pub(crate) fn decoded_key_package_metadata(
         app_components: capabilities.app_components.ids.into_iter().collect(),
         leaf_signature_key: key_package.leaf_node().signature_key().as_slice().to_vec(),
         last_resort: key_package.last_resort(),
+        welcome_wrap_key,
     };
     Ok((key_package, metadata))
 }
@@ -480,7 +617,24 @@ impl KeyPackageRequirements {
         package: &KeyPackage,
         allowed_ciphersuites: &[u16],
     ) -> Result<(), EngineError> {
-        let parsed = parse_invitation_key_package(package)?;
+        let parsed = parse_invitation_key_package(package, true)?;
+        self.validate_parsed(package, &parsed, allowed_ciphersuites)
+    }
+
+    /// Validate a private sibling KeyPackage (`kind 460`) against profile,
+    /// ciphersuite, and required capabilities while rejecting any `0x8014`
+    /// wrap key in `KeyPackage.extensions`.
+    pub fn validate_private_sibling(&self, package: &KeyPackage) -> Result<(), EngineError> {
+        let parsed = parse_private_sibling_key_package(package)?;
+        self.validate_parsed(package, &parsed, &[u16::from(self.ciphersuite)])
+    }
+
+    fn validate_parsed(
+        &self,
+        package: &KeyPackage,
+        parsed: &MlsKeyPackage,
+        allowed_ciphersuites: &[u16],
+    ) -> Result<(), EngineError> {
         if package.protocol_profile != self.profile
             || !allowed_ciphersuites.contains(&u16::from(parsed.ciphersuite()))
         {
@@ -488,7 +642,7 @@ impl KeyPackageRequirements {
                 "KeyPackage does not match target group profile or ciphersuite".into(),
             ));
         }
-        let had = crate::capabilities::capabilities_of_key_package(&parsed);
+        let had = crate::capabilities::capabilities_of_key_package(parsed);
         if !self.required.missing_from(&had).is_empty() {
             return Err(EngineError::MissingRequiredCapabilities {
                 required: Box::new(self.required.clone()),
@@ -497,6 +651,13 @@ impl KeyPackageRequirements {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WelcomeWrapKeyMode {
+    Omit,
+    Published,
+    ReInitOffer,
 }
 
 impl<S: StorageProvider> Engine<S> {
@@ -542,9 +703,28 @@ impl<S: StorageProvider> Engine<S> {
             mut required,
             mandatory_components,
             required_roles,
+            explicit_account_proofs,
         } = self.creation_key_package_capabilities(request)?;
         for id in mandatory_components.ids {
             required.app_components.insert(id);
+        }
+        // Only require an account-proof version up-front when explicit policy/features
+        // require it or when the creator cannot issue the other version. Dual v2+v3
+        // creators accept either v2 or v3 invitees here (absent an explicit proof
+        // requirement) and negotiate `{0x8011}` vs `{0x8009}` in `create_group`;
+        // multi-proof-set directory selection for mixed V2+V3 invitees belongs to PR 3.1b.
+        if self.new_protocol_profile == ProtocolProfile::Current {
+            let effective_proofs = if explicit_account_proofs.any() {
+                explicit_account_proofs
+            } else {
+                let self_proofs = self.identity.account_proof_set_for_ciphersuite(ciphersuite);
+                if self_proofs.v2 != self_proofs.v3 {
+                    self_proofs
+                } else {
+                    crate::account_identity_proof::AccountProofSet::default()
+                }
+            };
+            effective_proofs.apply_to(&mut required.app_components);
         }
         crate::capability_manager::merge_capabilities(&mut required, &required_roles);
         Ok(KeyPackageRequirements {
@@ -614,6 +794,7 @@ pub(crate) struct CreationKeyPackageCapabilities {
     pub required: cgka_traits::capabilities::GroupCapabilities,
     pub mandatory_components: cgka_traits::app_components::AppComponentSet,
     pub required_roles: cgka_traits::capabilities::GroupCapabilities,
+    pub explicit_account_proofs: crate::account_identity_proof::AccountProofSet,
 }
 
 impl<S: StorageProvider> Engine<S> {
@@ -627,16 +808,44 @@ impl<S: StorageProvider> Engine<S> {
             &request.required_features,
             self.new_protocol_profile,
         )?;
+        crate::app_components::reject_never_required_extensions(
+            required.extensions.iter().copied(),
+            "group creation request",
+        )?;
+        let mut explicit_account_proofs = crate::account_identity_proof::AccountProofSet::default();
+        if self.new_protocol_profile == ProtocolProfile::Current {
+            use cgka_traits::app_components::{
+                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            };
+            use cgka_traits::capabilities::{Capability as CTCapability, RequirementLevel};
+
+            let mut note_explicit = |cap: CTCapability| match cap {
+                CTCapability::AppComponent(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID) => {
+                    explicit_account_proofs.v2 = true;
+                }
+                CTCapability::AppComponent(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID) => {
+                    explicit_account_proofs.v3 = true;
+                }
+                _ => {}
+            };
+            for (_feature, req) in self.registry.iter() {
+                if req.level == RequirementLevel::Required {
+                    note_explicit(req.requires);
+                }
+            }
+            for feature in &request.required_features {
+                if let Some(req) = self.registry.get(feature) {
+                    note_explicit(req.requires);
+                }
+            }
+            explicit_account_proofs.apply_to(&mut required.app_components);
+        }
         for component in &request.app_components {
             required.app_components.insert(component.component_id);
         }
-        let mut mandatory_components = cgka_traits::app_components::AppComponentSet::from(
+        let mandatory_components = cgka_traits::app_components::AppComponentSet::from(
             cgka_traits::app_components::default_group_components(),
         );
-        if self.new_protocol_profile == ProtocolProfile::Current {
-            mandatory_components
-                .insert(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-        }
         Ok(CreationKeyPackageCapabilities {
             required,
             mandatory_components,
@@ -644,6 +853,7 @@ impl<S: StorageProvider> Engine<S> {
                 crate::capability_manager::required_role_capabilities_from_request_components(
                     &request.app_components,
                 ),
+            explicit_account_proofs,
         })
     }
 }
@@ -703,7 +913,8 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         ciphersuite: openmls_traits::types::Ciphersuite,
     ) -> Result<KeyPackage, EngineError> {
-        self.build_fresh_key_package_for_ciphersuite(&self.storage, ciphersuite)
+        let storage = std::sync::Arc::clone(&self.storage);
+        storage.with_transaction(|tx| self.build_fresh_key_package_for_ciphersuite(tx, ciphersuite))
     }
 
     /// Enumerate KeyPackages whose private OpenMLS bundles are durably usable
@@ -780,6 +991,21 @@ impl<S: StorageProvider> Engine<S> {
         metadata: &KeyPackageMetadata,
         ciphersuite: openmls_traits::types::Ciphersuite,
     ) -> Result<bool, EngineError> {
+        self.decoded_key_package_advertises_current_capabilities_with_wrap_policy(
+            decoded,
+            metadata,
+            ciphersuite,
+            true,
+        )
+    }
+
+    pub(crate) fn decoded_key_package_advertises_current_capabilities_with_wrap_policy(
+        &self,
+        decoded: &MlsKeyPackage,
+        metadata: &KeyPackageMetadata,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+        expect_welcome_wrap_key: bool,
+    ) -> Result<bool, EngineError> {
         if !self.is_ciphersuite_supported(ciphersuite)
             || metadata.ciphersuite != u16::from(ciphersuite)
         {
@@ -793,6 +1019,9 @@ impl<S: StorageProvider> Engine<S> {
         );
         let advertised = crate::capabilities::advertised_capabilities_from_caps(&caps);
         let advertised_ciphersuites = crate::capabilities::advertised_ciphersuites_from_caps(&caps);
+        if crate::app_components::leaf_has_leaf_instance(decoded.leaf_node()) {
+            return Ok(false);
+        }
         let own_tag = self.own_device_tag(&self.storage)?;
         if let Some(own_tag) = &own_tag
             && !own_tag.reads_as_own(decoded.leaf_node())
@@ -807,6 +1036,12 @@ impl<S: StorageProvider> Engine<S> {
                 own_tag.map(|_| Vec::new()),
             )?,
         )?;
+        let wrap_key_matches = if expect_welcome_wrap_key {
+            !app_components.contains(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+                || metadata.welcome_wrap_key.is_some()
+        } else {
+            metadata.welcome_wrap_key.is_none()
+        };
         Ok(metadata.protocol_profile == self.new_protocol_profile
             && metadata.advertised_ciphersuites == advertised_ciphersuites
             && metadata
@@ -823,7 +1058,8 @@ impl<S: StorageProvider> Engine<S> {
                 .app_components
                 .iter()
                 .copied()
-                .eq(app_components.ids))
+                .eq(app_components.ids)
+            && wrap_key_matches)
     }
 
     /// Build + persist a fresh KeyPackage under `ciphersuite` using the
@@ -845,10 +1081,9 @@ impl<S: StorageProvider> Engine<S> {
             .0)
     }
 
-    /// Build + persist a KeyPackage under `ciphersuite` with this device's
-    /// current lifetime and capabilities, returning its wire bytes and the
-    /// validated KeyPackage. A single-use one (`last_resort` false) is deleted
-    /// by OpenMLS when a Welcome consumes it.
+    /// Build + persist a published KeyPackage under `ciphersuite`
+    /// with this device's current lifetime and capabilities, returning its wire
+    /// bytes and validated KeyPackage.
     pub(crate) fn build_key_package_for_ciphersuite(
         &self,
         storage: &S,
@@ -862,6 +1097,26 @@ impl<S: StorageProvider> Engine<S> {
             None,
             None,
             None,
+            WelcomeWrapKeyMode::Published,
+        )
+    }
+
+    /// Build + persist a private sibling KeyPackage (`kind 460`) without
+    /// `0x8014` in `KeyPackage.extensions` (sibling Welcomes travel inside the
+    /// encrypted device group rather than over NIP-59 `kind 1059`).
+    pub(crate) fn build_private_sibling_key_package_for_ciphersuite(
+        &self,
+        storage: &S,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
+        self.build_key_package_for_ciphersuite_inner(
+            storage,
+            false,
+            ciphersuite,
+            None,
+            None,
+            None,
+            WelcomeWrapKeyMode::Omit,
         )
     }
 
@@ -880,9 +1135,14 @@ impl<S: StorageProvider> Engine<S> {
             Some(supported_app_components),
             Some(lifetime),
             Some(reinit_leaf_proof),
+            WelcomeWrapKeyMode::ReInitOffer,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper shared by published, private sibling, and ReInit KeyPackage builders"
+    )]
     fn build_key_package_for_ciphersuite_inner(
         &self,
         storage: &S,
@@ -891,6 +1151,7 @@ impl<S: StorageProvider> Engine<S> {
         supported_override: Option<cgka_traits::app_components::AppComponentSet>,
         lifetime_override: Option<Lifetime>,
         reinit_leaf_proof: Option<Vec<u8>>,
+        wrap_key_mode: WelcomeWrapKeyMode,
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.ensure_ciphersuite_supported(ciphersuite)?;
         let caps = leaf_capabilities(
@@ -908,11 +1169,12 @@ impl<S: StorageProvider> Engine<S> {
         let supported = supported_override
             .as_ref()
             .unwrap_or(&self.supported_app_components);
-        let leaf_extensions = self.identity.leaf_extensions_for_with_reinit_proof(
+        let leaf_extensions = self.identity.leaf_extensions_for_with_options(
             ciphersuite,
             supported,
             device_tag,
             reinit_leaf_proof,
+            None,
         )?;
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
         let signer = self.signer_for_ciphersuite(ciphersuite)?;
@@ -924,12 +1186,66 @@ impl<S: StorageProvider> Engine<S> {
             )
             .leaf_node_capabilities(caps)
             .leaf_node_extensions(leaf_extensions);
+        let wrap_delivery_kind = match wrap_key_mode {
+            WelcomeWrapKeyMode::Omit => None,
+            WelcomeWrapKeyMode::Published => Some(PQ_WELCOME_DELIVERY_KIND_PUBLISHED),
+            WelcomeWrapKeyMode::ReInitOffer => Some(PQ_WELCOME_DELIVERY_KIND_REINIT),
+        };
+        let wrap_pair = if let Some(delivery_kind) = wrap_delivery_kind
+            && supported.contains(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        {
+            // Resolve cutoff before building/persisting the OpenMLS bundle so a
+            // reset-cutoff read failure aborts cleanly without leaving an orphan.
+            let mut wrap_created_at = self.wall_clock.now();
+            // Advance strictly past any recorded local group forget cutoff so a
+            // same-second KP rotation still authorizes PQ re-invites; a later
+            // rapid forget then raises `reset_at` to match this `cutoff + 1`.
+            if let Some(max_cutoff) = storage.max_group_local_reset_cutoff()?
+                && wrap_created_at <= max_cutoff
+            {
+                wrap_created_at = Timestamp(max_cutoff.0.saturating_add(1));
+            }
+            let (wrap_key, wrap_sk) = generate_welcome_wrap_keypair(self.entropy.as_ref())?;
+            let encoded = encode_nostr_welcome_wrap_key_v1(&wrap_key).map_err(|e| {
+                EngineError::Backend(format!("encode 0x8014 welcome wrap key: {e}"))
+            })?;
+            let mut dict = AppDataDictionary::new();
+            dict.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, encoded);
+            let kp_extensions = Extensions::single(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(dict),
+            ))
+            .map_err(|e| EngineError::Backend(format!("key_package 0x8014 extension: {e:?}")))?;
+            builder = builder.key_package_extensions(kp_extensions);
+            Some((wrap_key, wrap_sk, wrap_created_at, delivery_kind))
+        } else {
+            None
+        };
         if last_resort {
             builder = builder.mark_as_last_resort();
         }
         let bundle = builder
             .build(ciphersuite, &provider, &signer, credential_with_key)
             .map_err(|e| EngineError::Backend(format!("key_package build: {e:?}")))?;
+
+        let kp_ref = bundle
+            .key_package()
+            .hash_ref(provider.crypto())
+            .map_err(|e| EngineError::Backend(format!("key_package ref: {e:?}")))?;
+        if let Some((wrap_key, wrap_sk, wrap_created_at, delivery_kind)) = wrap_pair {
+            let local_wrap = LocalWelcomeWrapKey {
+                key_package_ref: kp_ref.as_slice().to_vec(),
+                kem_id: wrap_key.kem_id,
+                wrap_pk: wrap_key.public_key,
+                wrap_sk,
+                created_at: wrap_created_at,
+                not_after: Some(Timestamp(bundle.key_package().life_time().not_after())),
+                delivery_kind,
+            };
+            if let Err(err) = storage.put_welcome_wrap_key(&local_wrap) {
+                let _ = OpenMlsStorageProvider::delete_key_package(provider.storage(), &kp_ref);
+                return Err(EngineError::Storage(err));
+            }
+        }
 
         let mls_msg: MlsMessageOut = bundle.key_package().clone().into();
         let bytes = mls_msg
@@ -979,14 +1295,35 @@ impl<S: StorageProvider> Engine<S> {
         use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
         OpenMlsStorageProvider::delete_key_package(provider.storage(), &hash_ref)
             .map_err(|e| EngineError::Backend(format!("key_package delete: {e:?}")))?;
+        // SQLite drops the wrap key in the same transaction as the bundle; a
+        // read keeps that path free of a second write transaction, while
+        // providers that keep the two apart still get the cleanup.
+        if self
+            .storage
+            .welcome_wrap_key(hash_ref.as_slice())?
+            .is_some()
+        {
+            self.storage.delete_welcome_wrap_key(hash_ref.as_slice())?;
+        }
         Ok(())
     }
 
     /// Parse a transported KeyPackage back into an OpenMLS
-    /// [`MlsKeyPackage`], running the MLS 1.0 validation pass. Used by
-    /// `create_group` and `invite`.
+    /// [`MlsKeyPackage`], running the MLS 1.0 validation pass and failing
+    /// closed on incomplete `0x8014` capability/extension advertisements. Used
+    /// by `create_group` and `invite`.
     pub(crate) fn parse_key_package(&self, kp: &KeyPackage) -> Result<MlsKeyPackage, EngineError> {
-        parse_invitation_key_package(kp)
+        parse_invitation_key_package(kp, true)
+    }
+
+    /// Parse a private sibling KeyPackage (`kind 460`) back into an OpenMLS
+    /// [`MlsKeyPackage`], rejecting any `KeyPackage.extensions[0x8014]` while
+    /// permitting `0x8014` in `LeafNode.app_components`.
+    pub(crate) fn parse_sibling_key_package(
+        &self,
+        kp: &KeyPackage,
+    ) -> Result<MlsKeyPackage, EngineError> {
+        parse_private_sibling_key_package(kp)
     }
 
     pub(crate) fn parse_group_key_package(
@@ -1009,6 +1346,21 @@ impl<S: StorageProvider> Engine<S> {
                 had: Box::new(had),
             });
         }
+        let required_proofs = crate::account_identity_proof::AccountProofSet {
+            v2: required
+                .app_components
+                .contains(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+            v3: required
+                .app_components
+                .contains(cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        };
+        crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+            parsed.leaf_node(),
+            parsed.ciphersuite(),
+            profile,
+            required_proofs,
+            "group KeyPackage",
+        )?;
         Ok(parsed)
     }
 }
@@ -1033,7 +1385,20 @@ pub(crate) fn key_package_device_tag_claim(
     ))
 }
 
-fn parse_invitation_key_package(kp: &KeyPackage) -> Result<MlsKeyPackage, EngineError> {
+fn parse_private_sibling_key_package(kp: &KeyPackage) -> Result<MlsKeyPackage, EngineError> {
+    let parsed = parse_invitation_key_package(kp, false)?;
+    if welcome_wrap_key_of_key_package(&parsed)?.is_some() {
+        return Err(EngineError::Serialize(
+            "private sibling KeyPackage cannot carry 0x8014 welcome wrap key".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_invitation_key_package(
+    kp: &KeyPackage,
+    require_wrap_key_when_advertised: bool,
+) -> Result<MlsKeyPackage, EngineError> {
     let msg = MlsMessageIn::tls_deserialize_exact(kp.bytes())
         .map_err(|e| EngineError::Serialize(format!("key_package deserialize: {e:?}")))?;
 
@@ -1061,6 +1426,19 @@ fn parse_invitation_key_package(kp: &KeyPackage) -> Result<MlsKeyPackage, Engine
         key_package.ciphersuite(),
     )?;
     ensure_key_package_profile(kp, protocol_profile)?;
+    if require_wrap_key_when_advertised {
+        let capabilities =
+            crate::capabilities::advertised_capabilities_of_leaf(key_package.leaf_node());
+        if capabilities
+            .app_components
+            .contains(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+            && welcome_wrap_key_of_key_package(&key_package)?.is_none()
+        {
+            return Err(EngineError::Serialize(
+                "KeyPackage advertises 0x8014 in LeafNode.app_components without KeyPackage.extensions 0x8014 wrap key".into(),
+            ));
+        }
+    }
     validate_invitee_capabilities(&key_package, member)?;
     Ok(key_package)
 }
@@ -1145,8 +1523,52 @@ fn validate_key_package_with_lifetime_policy(
             "KeyPackage extensions app_data_dictionary cannot carry 0x8010".into(),
         ));
     }
+    if key_package
+        .leaf_node()
+        .extensions()
+        .app_data_dictionary()
+        .is_some_and(|dict| {
+            dict.dictionary()
+                .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        })
+    {
+        return Err(EngineError::Serialize(
+            "KeyPackage LeafNode app_data_dictionary cannot carry 0x8014".into(),
+        ));
+    }
+    if crate::account_identity_proof::key_package_carries_top_level_account_proof(&key_package) {
+        return Err(EngineError::InvalidAccountIdentityProof(
+            "KeyPackage-level app_data_dictionary cannot carry leaf-only account identity proof"
+                .into(),
+        ));
+    }
+    let _ = welcome_wrap_key_of_key_package(&key_package)?;
     validate_key_package_lifetime_range(&key_package)?;
     Ok(key_package)
+}
+
+pub(crate) fn generate_welcome_wrap_keypair(
+    entropy: &dyn EntropySource,
+) -> Result<(NostrWelcomeWrapKeyV1, Zeroizing<Vec<u8>>), EngineError> {
+    let mut seed = Zeroizing::new([0_u8; 32]);
+    entropy.fill_bytes(&mut *seed);
+    let hpke = Hpke::<HpkeRustCrypto>::try_new(
+        Mode::Base,
+        KemAlgorithm::XWingDraft06,
+        KdfAlgorithm::HkdfSha384,
+        AeadAlgorithm::ChaCha20Poly1305,
+    )
+    .map_err(|e| EngineError::Backend(format!("welcome wrap key hpke init: {e:?}")))?;
+    let (sk, pk) = hpke
+        .derive_key_pair(&*seed)
+        .map_err(|e| EngineError::Backend(format!("welcome wrap key generation: {e:?}")))?
+        .into_keys();
+    let wrap_key = NostrWelcomeWrapKeyV1::new(
+        NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+        pk.as_slice().to_vec(),
+    )
+    .map_err(EngineError::Backend)?;
+    Ok((wrap_key, Zeroizing::new(sk.as_slice().to_vec())))
 }
 
 fn key_package_verify_error(err: KeyPackageVerifyError) -> EngineError {
@@ -1505,5 +1927,560 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn nostr_welcome_wrap_key_0x8014_lifecycle_fail_closed_and_join_guards() {
+        use crate::EngineBuilder;
+        use crate::account_identity_proof::{
+            AccountIdentityProofRequest, AccountIdentityProofSigner,
+        };
+        use cgka_traits::CgkaEngine as _;
+        use cgka_traits::app_components::{
+            GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_LIFECYCLE_COMPONENT_ID,
+            GROUP_PROFILE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+        };
+        use cgka_traits::engine::{CreateGroupRequest, SendResult};
+        use cgka_traits::ingest::{PeeledContent, PeeledMessage, PqWelcomeProvenance};
+        use cgka_traits::peeler::{PQ_WELCOME_DELIVERY_KIND_PUBLISHED, WelcomeAuthorBlockChecker};
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
+        use cgka_traits::{MemberId, MessageId};
+        use nostr::prelude::{FinalizeEvent, Keys};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        struct TestProofSigner(Keys);
+        impl AccountIdentityProofSigner for TestProofSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                Ok(request
+                    .proof_event()?
+                    .finalize(&self.0)
+                    .map_err(|e| e.to_string())?
+                    .sig
+                    .to_bytes())
+            }
+        }
+
+        struct TestClock(AtomicU64);
+        impl cgka_traits::maintenance::WallClock for TestClock {
+            fn now(&self) -> Timestamp {
+                Timestamp(self.0.load(Ordering::Relaxed))
+            }
+
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::Relaxed) * 1_000
+            }
+        }
+
+        struct TestBlockChecker(AtomicBool);
+        impl WelcomeAuthorBlockChecker for TestBlockChecker {
+            fn is_welcome_author_blocked(
+                &self,
+                _author: &MemberId,
+            ) -> cgka_traits::storage::StorageResult<bool> {
+                Ok(self.0.load(Ordering::Relaxed))
+            }
+        }
+
+        let build_engine =
+            |clock: Arc<TestClock>, block: Arc<TestBlockChecker>, with_0x8014: bool| {
+                let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+                let signer = TestProofSigner(Keys::generate());
+                let id = signer.0.public_key().to_bytes().to_vec();
+                let mut comps = vec![
+                    GROUP_PROFILE_COMPONENT_ID,
+                    GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    GROUP_LIFECYCLE_COMPONENT_ID,
+                ];
+                if with_0x8014 {
+                    comps.push(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+                }
+                let engine = EngineBuilder::new(store.clone())
+                    .identity(id)
+                    .account_identity_proof_signer(Arc::new(signer))
+                    .supported_app_components(comps)
+                    .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+                    .maintenance_sources(clock, Arc::new(cgka_traits::maintenance::OsEntropy))
+                    .welcome_author_block_checker(block)
+                    .build()
+                    .unwrap();
+                (engine, store)
+            };
+
+        let alice_clock = Arc::new(TestClock(AtomicU64::new(1_700_000_100)));
+        let bob_clock = Arc::new(TestClock(AtomicU64::new(1_700_000_100)));
+        let alice_block = Arc::new(TestBlockChecker(AtomicBool::new(false)));
+        let bob_block = Arc::new(TestBlockChecker(AtomicBool::new(true)));
+
+        let (mut alice, _alice_store) = build_engine(alice_clock, alice_block, true);
+        let (mut bob, bob_store) = build_engine(bob_clock.clone(), bob_block.clone(), true);
+
+        let (kp_wire_a, kp_a) = bob
+            .build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let (kp_wire_b, _kp_b) = bob
+            .build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let (kp_wire_pre_reset, kp_pre_reset) = bob
+            .build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+
+        let meta_a = key_package_metadata(&kp_wire_a).unwrap();
+        let meta_b = key_package_metadata(&kp_wire_b).unwrap();
+        assert!(meta_a.last_resort);
+        let wrap_a = meta_a
+            .welcome_wrap_key
+            .clone()
+            .expect("published KP carries 0x8014");
+        let wrap_b = meta_b
+            .welcome_wrap_key
+            .clone()
+            .expect("published KP B carries 0x8014");
+        assert_ne!(
+            wrap_a.public_key, wrap_b.public_key,
+            "fresh keypair required per KeyPackage"
+        );
+        assert_ne!(
+            wrap_a.public_key.as_slice(),
+            kp_a.hpke_init_key().as_slice(),
+            "wrap_pk must be independent of init_key"
+        );
+        assert!(
+            kp_a.leaf_node()
+                .extensions()
+                .app_data_dictionary()
+                .is_none_or(|d| !d
+                    .dictionary()
+                    .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID))
+        );
+        assert!(
+            meta_a
+                .app_components
+                .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        );
+        assert!(
+            bob.decoded_key_package_advertises_current_capabilities(
+                &kp_a,
+                &meta_a,
+                crate::DEFAULT_CIPHERSUITE
+            )
+            .unwrap()
+        );
+        assert_eq!(bob_store.list_welcome_wrap_keys().unwrap().len(), 3);
+
+        // Private sibling KeyPackage omits 0x8014 from KeyPackage.extensions.
+        let (priv_wire, priv_kp) = bob
+            .build_private_sibling_key_package_for_ciphersuite(
+                &bob_store,
+                crate::DEFAULT_CIPHERSUITE,
+            )
+            .unwrap();
+        let (priv_decoded, priv_meta) =
+            decoded_key_package_metadata_for_private(&priv_wire).unwrap();
+        assert!(priv_meta.welcome_wrap_key.is_none());
+        assert!(
+            bob.decoded_key_package_advertises_current_capabilities_with_wrap_policy(
+                &priv_decoded,
+                &priv_meta,
+                crate::DEFAULT_CIPHERSUITE,
+                false
+            )
+            .unwrap()
+        );
+        assert!(
+            alice.parse_sibling_key_package(&priv_wire).is_ok(),
+            "valid sibling KP without 0x8014 wrap key passes sibling parser"
+        );
+        assert!(
+            alice.parse_sibling_key_package(&kp_wire_a).is_err(),
+            "sibling parser rejects 0x8014 wrap key in KeyPackage.extensions"
+        );
+        let priv_public_meta = private_key_package_metadata(&priv_wire).unwrap();
+        assert!(priv_public_meta.welcome_wrap_key.is_none());
+        assert!(
+            priv_public_meta
+                .app_components
+                .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+        );
+        assert!(
+            private_key_package_metadata(&kp_wire_a).is_err(),
+            "private sibling metadata helper must reject KeyPackage.extensions 0x8014"
+        );
+        let sibling_reqs = KeyPackageRequirements {
+            profile: ProtocolProfile::Current,
+            ciphersuite: crate::DEFAULT_CIPHERSUITE,
+            required: crate::capabilities::with_implicit_default_capabilities(
+                cgka_traits::capabilities::GroupCapabilities::default(),
+            ),
+        };
+        assert!(
+            sibling_reqs.validate(&priv_wire).is_err(),
+            "published validator rejects sibling KP advertising 0x8014 without wrap key"
+        );
+        assert!(
+            sibling_reqs.validate_private_sibling(&priv_wire).is_ok(),
+            "private sibling validator accepts 460 KP advertising 0x8014 without wrap key"
+        );
+        assert!(
+            sibling_reqs.validate_private_sibling(&kp_wire_a).is_err(),
+            "private sibling validator rejects KP carrying 0x8014 wrap key"
+        );
+        assert!(
+            alice
+                .key_package_supports_ratchet_tree_reference(&priv_wire)
+                .is_err(),
+            "published ratchet-tree capability check rejects private sibling KP without 0x8014 ext"
+        );
+        assert!(
+            alice
+                .private_key_package_supports_ratchet_tree_reference(&priv_wire)
+                .is_ok(),
+            "private sibling ratchet-tree capability check accepts 460 KP without 0x8014 ext"
+        );
+        assert!(
+            alice
+                .private_key_package_supports_ratchet_tree_reference(&kp_wire_a)
+                .is_err(),
+            "private sibling ratchet-tree capability check rejects KP carrying 0x8014 wrap key"
+        );
+
+        // Deleting kp_wire_b deletes BOTH OpenMLS bundle and companion wrap_sk.
+        let ref_b = key_package_ref(&kp_b_decode(&kp_wire_b)).unwrap();
+        fn kp_b_decode(kp: &KeyPackage) -> MlsKeyPackage {
+            decode_key_package(kp).unwrap()
+        }
+        assert!(
+            bob_store
+                .welcome_wrap_key(ref_b.as_slice())
+                .unwrap()
+                .is_some()
+        );
+        bob.do_delete_key_package(&kp_wire_b).unwrap();
+        assert!(
+            bob_store
+                .welcome_wrap_key(ref_b.as_slice())
+                .unwrap()
+                .is_none()
+        );
+
+        // Legacy non-0x8014 KP yields pq_wrap: None; 0x8014 KP yields pq_wrap: Some(...).
+        let ref_a = key_package_ref(&kp_a).unwrap().as_slice().to_vec();
+        let (group_id, created) = alice
+            .create_group(CreateGroupRequest {
+                name: "PQ Welcome".into(),
+                description: String::new(),
+                members: vec![kp_wire_a],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated");
+        };
+        assert_eq!(welcomes.len(), 1);
+        let pq_wrap = welcomes[0]
+            .metadata
+            .as_ref()
+            .and_then(|m| m.pq_wrap.as_ref())
+            .expect("0x8014 invite must produce pq_wrap");
+        assert_eq!(pq_wrap.key_package_ref, ref_a);
+        assert_eq!(pq_wrap.wrap_pk, wrap_a.public_key);
+        assert_eq!(pq_wrap.delivery_kind, PQ_WELCOME_DELIVERY_KIND_PUBLISHED);
+
+        let welcome_bytes = welcomes[0].payload.ciphertext.clone();
+        let bob_id = bob.identity.self_id().clone();
+        let make_msg = |id_byte: u8| TransportMessage {
+            id: MessageId::new(vec![id_byte; 32]),
+            payload: welcome_bytes.clone(),
+            timestamp: Timestamp(0),
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".into()),
+            envelope: TransportEnvelope::Welcome {
+                recipient: bob_id.clone(),
+            },
+        };
+
+        // 1. Mismatched PqWelcomeProvenance.key_package_ref fails and preserves wrap_sk.
+        let bad_msg = make_msg(0x11);
+        let err = bob
+            .join_welcome(
+                bad_msg.clone(),
+                PeeledMessage {
+                    id: bad_msg.id.clone(),
+                    group_id: None,
+                    sender: None,
+                    content: PeeledContent::Welcome {
+                        bytes: welcome_bytes.clone(),
+                        created_at: None,
+                        key_package_event_id: None,
+                        key_package_ref: None,
+                        ratchet_tree_reference: None,
+                        pq_welcome: Some(PqWelcomeProvenance {
+                            delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                            key_package_ref: vec![0xFF; 32],
+                        }),
+                    },
+                    origin: bad_msg,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngineError::InvalidWelcome));
+        assert!(bob_store.welcome_wrap_key(&ref_a).unwrap().is_some());
+
+        // 2. Post-MLS WelcomeAuthorBlockChecker rejects blocked inviter and preserves wrap_sk.
+        let blocked_msg = make_msg(0x22);
+        let err = bob
+            .join_welcome(
+                blocked_msg.clone(),
+                PeeledMessage {
+                    id: blocked_msg.id.clone(),
+                    group_id: None,
+                    sender: None,
+                    content: PeeledContent::Welcome {
+                        bytes: welcome_bytes.clone(),
+                        created_at: None,
+                        key_package_event_id: None,
+                        key_package_ref: None,
+                        ratchet_tree_reference: None,
+                        pq_welcome: Some(PqWelcomeProvenance {
+                            delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                            key_package_ref: ref_a.clone(),
+                        }),
+                    },
+                    origin: blocked_msg,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngineError::WelcomeAuthorBlocked));
+        assert!(bob_store.welcome_wrap_key(&ref_a).unwrap().is_some());
+
+        // Unblock and join cleanly with `sender: None`.
+        bob_block.0.store(false, Ordering::Relaxed);
+        let ok_msg = make_msg(0x33);
+        let join_peeled = PeeledMessage {
+            id: ok_msg.id.clone(),
+            group_id: None,
+            sender: None,
+            content: PeeledContent::Welcome {
+                bytes: welcome_bytes.clone(),
+                created_at: None,
+                key_package_event_id: None,
+                key_package_ref: None,
+                ratchet_tree_reference: None,
+                pq_welcome: Some(PqWelcomeProvenance {
+                    delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                    key_package_ref: ref_a.clone(),
+                }),
+            },
+            origin: ok_msg.clone(),
+        };
+        bob.join_welcome(ok_msg, join_peeled.clone()).unwrap();
+
+        // 3. `dated_reset` via `forget_group_local`: pre-cutoff `wrap_sk` is rejected,
+        // while a post-cutoff rotated `0x8014` KP passes without `peeled.sender`.
+        bob_clock.0.store(1_700_000_200, Ordering::Relaxed);
+        assert!(bob.forget_group_local(&group_id).unwrap());
+        let SendResult::GroupEvolution {
+            pending: rm_pending,
+            ..
+        } = alice
+            .send(cgka_traits::engine::SendIntent::RemoveMembers {
+                group_id: group_id.clone(),
+                members: vec![bob_id.clone()],
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution for RemoveMembers");
+        };
+        alice.confirm_published(rm_pending).unwrap();
+
+        let ref_pre_reset = key_package_ref(&kp_pre_reset).unwrap().as_slice().to_vec();
+        let SendResult::GroupEvolution {
+            welcomes: stale_welcomes,
+            pending: add_pending,
+            ..
+        } = alice
+            .send(cgka_traits::engine::SendIntent::Invite {
+                group_id: group_id.clone(),
+                key_packages: vec![kp_wire_pre_reset],
+                initial_admins: vec![],
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution for stale Invite");
+        };
+        alice.confirm_published(add_pending).unwrap();
+        let stale_reset_msg = TransportMessage {
+            id: MessageId::new(vec![0x44; 32]),
+            payload: stale_welcomes[0].payload.ciphertext.clone(),
+            timestamp: Timestamp(0),
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".into()),
+            envelope: TransportEnvelope::Welcome {
+                recipient: bob_id.clone(),
+            },
+        };
+        let err = bob
+            .join_welcome(
+                stale_reset_msg.clone(),
+                PeeledMessage {
+                    id: stale_reset_msg.id.clone(),
+                    group_id: None,
+                    sender: None,
+                    content: PeeledContent::Welcome {
+                        bytes: stale_welcomes[0].payload.ciphertext.clone(),
+                        created_at: None,
+                        key_package_event_id: None,
+                        key_package_ref: None,
+                        ratchet_tree_reference: None,
+                        pq_welcome: Some(PqWelcomeProvenance {
+                            delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                            key_package_ref: ref_pre_reset,
+                        }),
+                    },
+                    origin: stale_reset_msg,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::InvalidWelcome),
+            "expected InvalidWelcome after forget_group_local, got {err:?}"
+        );
+
+        bob_clock.0.store(1_700_000_205, Ordering::Relaxed);
+        let (kp_wire_fresh, kp_fresh) = bob
+            .build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let ref_fresh = key_package_ref(&kp_fresh).unwrap().as_slice().to_vec();
+        let (_, created_fresh) = alice
+            .create_group(CreateGroupRequest {
+                name: "PQ Fresh".into(),
+                description: String::new(),
+                members: vec![kp_wire_fresh],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated {
+            welcomes: fresh_welcomes,
+        } = created_fresh
+        else {
+            panic!("expected FoundingGroupCreated");
+        };
+        let fresh_msg = TransportMessage {
+            id: MessageId::new(vec![0x55; 32]),
+            payload: fresh_welcomes[0].payload.ciphertext.clone(),
+            timestamp: Timestamp(0),
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".into()),
+            envelope: TransportEnvelope::Welcome {
+                recipient: bob.identity.self_id().clone(),
+            },
+        };
+        bob.join_welcome(
+            fresh_msg.clone(),
+            PeeledMessage {
+                id: fresh_msg.id.clone(),
+                group_id: None,
+                sender: None,
+                content: PeeledContent::Welcome {
+                    bytes: fresh_welcomes[0].payload.ciphertext.clone(),
+                    created_at: None,
+                    key_package_event_id: None,
+                    key_package_ref: None,
+                    ratchet_tree_reference: None,
+                    pq_welcome: Some(PqWelcomeProvenance {
+                        delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                        key_package_ref: ref_fresh,
+                    }),
+                },
+                origin: fresh_msg,
+            },
+        )
+        .unwrap();
+
+        // Fail-closed: advertising 0x8014 in LeafNode without KeyPackage.extensions 0x8014 fails.
+        let (no_ext_wire, _) = bob
+            .build_key_package_for_ciphersuite_inner(
+                &bob_store,
+                true,
+                crate::DEFAULT_CIPHERSUITE,
+                None,
+                None,
+                None,
+                WelcomeWrapKeyMode::Omit,
+            )
+            .unwrap();
+        assert!(key_package_metadata(&no_ext_wire).is_err());
+        assert!(alice.parse_key_package(&no_ext_wire).is_err());
+        assert!(
+            !bob.decoded_key_package_advertises_current_capabilities(
+                &decode_key_package(&no_ext_wire).unwrap(),
+                &decoded_key_package_metadata_for_private(&no_ext_wire)
+                    .unwrap()
+                    .1,
+                crate::DEFAULT_CIPHERSUITE,
+            )
+            .unwrap()
+        );
+        assert!(!priv_kp.last_resort());
+    }
+
+    #[test]
+    fn do_fresh_key_package_is_atomic_across_cutoff_and_wrap_key_faults() {
+        use crate::EngineBuilder;
+        use crate::engine::test_support::{PassthroughPeeler, SeedProofSigner, signing_key};
+        use cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID;
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+        use std::sync::Arc;
+
+        let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let sk = signing_key(b"atomic-kp");
+        let id = sk.verifying_key().to_bytes().to_vec();
+        let mut engine = EngineBuilder::new(storage.clone())
+            .identity(id)
+            .account_identity_proof_signer(Arc::new(SeedProofSigner(sk)))
+            .supported_app_components([NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID])
+            .peeler(Box::new(PassthroughPeeler))
+            .build()
+            .unwrap();
+
+        // 1. Cutoff lookup error fails before/without persisting any OpenMLS bundle.
+        storage
+            .execute_batch_for_test("CREATE TEMP TABLE locally_forgotten_groups (broken INTEGER);")
+            .unwrap();
+        assert!(matches!(
+            engine.fresh_key_package_for_ciphersuite(crate::DEFAULT_CIPHERSUITE),
+            Err(EngineError::Storage(_))
+        ));
+        assert!(engine.durably_owned_key_packages().unwrap().is_empty());
+        assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+        storage
+            .execute_batch_for_test("DROP TABLE temp.locally_forgotten_groups;")
+            .unwrap();
+
+        // 2. Wrap-key write failure inside the transaction rolls back OpenMLS bundle persistence too.
+        storage
+            .execute_batch_for_test(
+                "CREATE TRIGGER fail_wrap_key_insert BEFORE INSERT ON openmls_values
+                 WHEN CAST(NEW.label AS TEXT) = 'MarmotWelcomeWrapKey'
+                 BEGIN SELECT RAISE(ABORT, 'injected wrap key write fault'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.fresh_key_package_for_ciphersuite(crate::DEFAULT_CIPHERSUITE),
+            Err(EngineError::Storage(_))
+        ));
+        assert!(engine.durably_owned_key_packages().unwrap().is_empty());
+        assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+        storage
+            .execute_batch_for_test("DROP TRIGGER fail_wrap_key_insert;")
+            .unwrap();
     }
 }

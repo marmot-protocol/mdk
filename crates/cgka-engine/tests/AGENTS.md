@@ -23,7 +23,7 @@ cargo insta review
 
 ## Tier 2 — Engine integration tests (3 binaries)
 
-Consolidated into 3 integration harnesses: `engine/main.rs` (22 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
+Consolidated into 3 integration harnesses: `engine/main.rs` (25 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
 
 **What they prove:** real OpenMLS-backed engine behavior across one or more engine instances using a pass-through
 `MockPeeler`. Most files use in-memory `Engine<SqliteAccountStorage>` opened with `in_memory_for_test()`, which skips
@@ -310,7 +310,14 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     `pq-ciphersuites-experimental` gating, concurrent `0x0001` + PQ group/KeyPackage/history-key lifecycle persistence
     across encrypted SQLite restart (including both inline and `join_welcome_with_ratchet_tree` PQ joins and
     `device-tag-v1` coexistence), and unconfigured-suite refusals without consuming KeyPackages or poisoning
-    `WelcomeContentId` (`#3974` Phase A2)
+    `WelcomeContentId` (`#3974` Phase A2); also covers `0x0020` `ML-DSA-44` `PushSignedRecordV2` signing/verification
+    and `0x0001 -> 0x0020` `ReInit` `0x8013` freshness/isolation behind `pq-ciphersuites-experimental` (`#4159`)
+
+- **File:** `engine/push_v2.rs`
+  - **Owns:** `0x8013` (`LeafInstanceV1`) omission in `kind 30443` / `kind 460` KeyPackages, Epoch-0 / post-join
+    `SelfUpdate` / upgrade leaf installation, preservation across `UpdateGroupData`, removal + re-add same-slot
+    isolation, `0xf2e3` leaf advertisement & extension upgrade, non-requireability in `GroupContext` / `RequiredCapabilities`,
+    anti-fork advisory tolerance on malformed `LeafNode[0x8013]`, and `PushSignedRecordV2` signing/verification matrix (`#4159`)
 
 - **File:** `crash_recovery_sqlite.rs`
   - **Owns:** Debug-feature-gated subprocess-kill coverage at retained-anchor rewind and historical-apply transaction
@@ -330,6 +337,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 
 - **File:** `engine/update_group_data.rs`
   - **Owns:** Group profile `AppDataUpdate` commits and convergence-side Marmot record refresh
+
+- **File:** `engine/account_identity_proof_v3.rs`
+  - **Owns:** Hybrid post-quantum `0x8011` (`account-identity-proof-v3`, `kind 490` + Pure FIPS 204 `ML-DSA-44`) lifecycle end-to-end: `{0x8011}` vs `{0x8009}` creation negotiation & fallback, `{0x8009} -> {0x8009, 0x8011} -> {0x8011}` activation and `0x8009` drop, replacement-leaf `0x8009` data omission vs added KeyPackage strictness, anti-downgrade, invalid locations (`GroupContext`, `GroupInfo`, `KeyPackage` dict, `AppDataUpdate`, `AppEphemeral`, `SafeAAD`), durable v3 proof reuse vs PQ key rotation on restart, and `ReInit` preservation/transition + stale offer eviction/validation (`pq-ciphersuites-experimental`).
 
 - **File:** `engine/account_devices.rs`
   - **Owns:** The `marmot.group.account-devices.v1` (0x800d) rules in groups that require it: no data, support, the

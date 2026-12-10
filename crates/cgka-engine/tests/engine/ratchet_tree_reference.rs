@@ -329,6 +329,7 @@ fn peeled_external_welcome(
             key_package_event_id,
             key_package_ref: None,
             ratchet_tree_reference: reference,
+            pq_welcome: None,
         },
         origin: msg.clone(),
     };
@@ -1457,6 +1458,7 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
             key_package_event_id: None,
             key_package_ref: None,
             ratchet_tree_reference: None,
+            pq_welcome: None,
         },
         origin: w0_msg.clone(),
     };

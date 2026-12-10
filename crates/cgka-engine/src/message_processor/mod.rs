@@ -59,6 +59,14 @@ pub(crate) use store::normalized_deferred_peel_lifecycle;
 pub(crate) use store::transition_staged_invite_welcomes;
 pub(crate) use store::welcome_local_id;
 
+pub(crate) enum SendQueuePolicy {
+    AllowQueueing,
+    RejectIfUnsettledOrStateChanged {
+        expected_epoch: u64,
+        expected_confirmation_tag: openmls::messages::ConfirmationTag,
+    },
+}
+
 use crate::convergence_input::{ClassifiedConvergenceInput, ConvergenceInputContext};
 use crate::engine::{Engine, ScheduledSelfRemoveAutoCommit};
 use crate::engine_metrics::DeferredPeelCapacityResource;
@@ -1022,10 +1030,66 @@ impl<S: StorageProvider> Engine<S> {
         Ok(outcome)
     }
 
-    pub(crate) fn do_send_with_ratchet_tree_mode(
+    /// Refuse `0x8011` activation unless `group_id` is hydrated, live, `Stable`,
+    /// settled with respect to convergence inputs, and free of earlier queued
+    /// outbound work so activation reads settled state and uses normal send ordering.
+    ///
+    /// Because rejected calls do not retain a queued intent or enter `adminPending`,
+    /// convergence settlement progresses normally and callers retry once settled;
+    /// accepted calls immediately hand off to `SendIntent::UpdateAppComponents`
+    /// under `formal/liveness/ConvergenceLifecycle.tla`.
+    pub(crate) fn preflight_settled_outbound_for_activation(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<(), EngineError> {
+        let probe = SendIntent::UpdateAppComponents {
+            group_id: group_id.clone(),
+            updates: Vec::new(),
+        };
+        let group_id = self.validate_send_acceptance(&probe)?;
+        self.resume_unfinished_staging_cleanup(&group_id)?;
+        if let Some(state) = self.epoch_manager.state(&group_id)
+            && !state.is_stable()
+        {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: state.name(),
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires Stable",
+                },
+            ));
+        }
+        if self.outbound_queue_reason(&group_id, &probe)?.is_some() {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "Unsettled",
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires settled convergence with no earlier queued outbound work",
+                },
+            ));
+        }
+        // Settling inbound convergence inputs above can leave the group terminal,
+        // evicted, or non-Stable before `enable_account_identity_proof_v3` reads state.
+        let group_id = self.validate_send_acceptance(&probe)?;
+        if let Some(state) = self.epoch_manager.state(&group_id)
+            && !state.is_stable()
+        {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: state.name(),
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires Stable after convergence settlement",
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn do_send_with_ratchet_tree_mode_and_queue_policy(
         &mut self,
         intent: SendIntent,
         ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+        queue_policy: SendQueuePolicy,
     ) -> Result<SendResult, EngineError> {
         let group_id = self.validate_send_acceptance(&intent)?;
         self.resume_unfinished_staging_cleanup(&group_id)?;
@@ -1051,6 +1115,18 @@ impl<S: StorageProvider> Engine<S> {
             intent => intent,
         };
         if let Some(reason) = self.outbound_queue_reason(&group_id, &intent)? {
+            if matches!(
+                queue_policy,
+                SendQueuePolicy::RejectIfUnsettledOrStateChanged { .. }
+            ) {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: "EnableAccountIdentityProofV3",
+                        reason: "account identity proof v3 activation requires settled convergence without queueing",
+                    },
+                ));
+            }
             if ratchet_tree_mode
                 == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
             {
@@ -1144,6 +1220,26 @@ impl<S: StorageProvider> Engine<S> {
             let queued = self.queue_outbound_intent(group_id, intent, 0)?;
             reason.trace();
             return Ok(queued);
+        }
+
+        if let SendQueuePolicy::RejectIfUnsettledOrStateChanged {
+            expected_epoch,
+            expected_confirmation_tag,
+        } = queue_policy
+        {
+            let matches_snapshot = self.with_mls_group(&group_id, |current| {
+                Ok(current.epoch().as_u64() == expected_epoch
+                    && current.confirmation_tag() == &expected_confirmation_tag)
+            })?;
+            if !matches_snapshot {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: "EnableAccountIdentityProofV3",
+                        reason: "group state changed before account identity proof v3 activation staged",
+                    },
+                ));
+            }
         }
 
         let prepare_started = self.monotonic.elapsed();

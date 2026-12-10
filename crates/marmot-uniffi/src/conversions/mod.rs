@@ -245,6 +245,7 @@ mod tests {
             disbanding: false,
             disband_request: None,
             disbanded: false,
+            reinitialized: false,
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
         }
@@ -588,6 +589,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -697,6 +699,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: Some(item),
             timeline_order_seq: 9,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -768,6 +771,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -826,6 +830,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 

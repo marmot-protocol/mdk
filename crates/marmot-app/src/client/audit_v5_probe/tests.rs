@@ -139,6 +139,7 @@ async fn blocked_inbox_demux() {
         ),
         slot: Arc::new(Mutex::new(PeelSlot::default())),
         storage: storage.clone(),
+        account_storage: None,
         pairing: None,
     };
     let welcome = from
@@ -1569,6 +1570,7 @@ async fn pairing_inbox_audit_metrics() {
                     .account_storage("alice")
                     .unwrap()
                     .app_storage(),
+                account_storage: None,
                 pairing: None,
             };
             assert!(sealer.unseal(&message).await.is_err());
@@ -2364,6 +2366,7 @@ async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
         storage: storage_sqlite::SqliteAccountStorage::in_memory_for_test()
             .unwrap()
             .app_storage(),
+        account_storage: None,
         pairing: None,
     };
     assert!(matches!(

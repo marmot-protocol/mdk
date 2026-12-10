@@ -1,7 +1,7 @@
 ---
 title: "Chat and conversation projection inventory"
 created: 2026-09-07
-updated: 2026-11-21
+updated: 2026-12-09
 tags: [marmot, architecture, projections, chat]
 ---
 
@@ -49,13 +49,13 @@ copies of a chat screen. Public directory data also lives outside that database.
 | User directory | Per-account `app-cache.sqlite3` plus public directory in `shared.sqlite3` | Cached names, pictures, profile metadata, relay lists, KeyPackages and identity queries | Accepted directory records are written to shared storage and account caches. Read selection reconciles cached/shared records. The bounded identity API is local-only, but internally still resolves each requested ID. |
 | Legacy app projection | `LegacyAccountProjectionDb`, old `app.sqlite3` | Import of existing installations into account storage | Opened by `migrate_legacy_account_projection_if_needed`, gated by an import marker. It is not the normal live chat-screen database. Preserve migration support until a deliberate compatibility decision. |
 
-Sources: [account projection](../../../crates/storage-sqlite/src/account_projection.rs),
+Sources: [account projection](../../../crates/storage-sqlite/src/app/account_projection.rs),
 [app group types](../../../crates/marmot-app/src/groups.rs),
-[timeline storage](../../../crates/storage-sqlite/src/timeline.rs),
-[chat-list storage](../../../crates/storage-sqlite/src/chat_list.rs),
-[unread migration and triggers](../../../crates/storage-sqlite/src/migrations/0059_chat_list_unread_membership.rs),
+[timeline storage](../../../crates/storage-sqlite/src/app/timeline.rs),
+[chat-list storage](../../../crates/storage-sqlite/src/app/chat_list.rs),
+[unread migration and triggers](../../../crates/storage-sqlite/src/base/migrations/0059_chat_list_unread_membership.rs),
 [directory methods](../../../crates/nostr-directory/src/methods.rs),
-[draft storage](../../../crates/storage-sqlite/src/message_drafts.rs),
+[draft storage](../../../crates/storage-sqlite/src/app/message_drafts.rs),
 [app query/lifecycle wiring](../../../crates/marmot-app/src/lib.rs),
 [legacy importer source](../../../crates/marmot-app/src/projection.rs).
 
@@ -89,7 +89,7 @@ UniFFI subscription `snapshot()` consumes its initial snapshot. It is not a repe
 | Conversation kind | Group name plus persisted member count | Classified in MDK, but currently tells the host the kind without resolving all display consequences. |
 | Leave/disband/lifecycle | Engine-owned records and derived overlays | Included in the returned row, not all duplicated into `chat_list_rows`. |
 
-Sources: [row/query definitions and SQL](../../../crates/storage-sqlite/src/chat_list.rs),
+Sources: [row/query definitions and SQL](../../../crates/storage-sqlite/src/app/chat_list.rs),
 [`chat_list`, `hydrate_chat_list_rows`, `account_unread_summary`](../../../crates/marmot-app/src/lib.rs),
 [FFI commands](../../../crates/marmot-uniffi/src/commands/chat_list.rs),
 [FFI row fields](../../../crates/marmot-uniffi/src/conversions/chat_list.rs),
@@ -149,7 +149,7 @@ resolution. Timeline delivery is expressed through source ID, direction and inva
 a dedicated delivery enum. The contract should decide which semantics to unify without claiming relay acceptance proves
 recipient receipt. Localization remains a host concern unless an explicit localization interface is designed.
 
-Sources: [timeline storage DTOs](../../../crates/storage-sqlite/src/timeline.rs),
+Sources: [timeline storage DTOs](../../../crates/storage-sqlite/src/app/timeline.rs),
 [timeline conversion](../../../crates/marmot-uniffi/src/conversions/timeline.rs),
 [conversion cache](../../../crates/marmot-uniffi/src/subscriptions.rs),
 [cached identity API](../../../crates/marmot-uniffi/src/commands/directory.rs).

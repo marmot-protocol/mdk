@@ -48,10 +48,11 @@ use crate::{
     MessageDraft, MessageDraftAttachment, MessageDraftSummary, NotificationCollectionStatus,
     NotificationSettings, NotificationUpdate, NotificationWakeSource, PendingWelcomeDelivery,
     PushPlatform, PushRegistration, PushRegistrationShareOutcome, PushRegistrationSyncResult,
-    ReceivedMessage, RecoveryWords, RelayTelemetryExportConfig, RelayTelemetryRuntimeConfig,
-    RelayTelemetrySettings, RetentionSweepReport, SecureDeleteExpiredResult, SendSummary,
-    TimelineMessageQuery, TimelineMessageRecord, TimelinePage, UserDirectoryRefresh,
-    UserProfileMetadata, WELCOME_WAVE_SHUTDOWN_WAIT, default_profile_pseudonym, unix_now_seconds,
+    PushServerKemConfig, ReceivedMessage, RecoveryWords, RelayTelemetryExportConfig,
+    RelayTelemetryRuntimeConfig, RelayTelemetrySettings, RetentionSweepReport,
+    SecureDeleteExpiredResult, SendSummary, TimelineMessageQuery, TimelineMessageRecord,
+    TimelinePage, UserDirectoryRefresh, UserProfileMetadata, WELCOME_WAVE_SHUTDOWN_WAIT,
+    default_profile_pseudonym, unix_now_seconds,
 };
 use marmot_observability::{
     AppPerformanceOperation, AppPerformanceTelemetry, SyncErrorClass, SyncFailureClassification,
@@ -4491,6 +4492,27 @@ impl MarmotAppRuntime {
         self.accounts.app.push_registration(account_ref)
     }
 
+    pub fn push_server_kem_config(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+    ) -> Result<Option<PushServerKemConfig>, AppError> {
+        self.accounts
+            .app
+            .push_server_kem_config(account_ref, server_pubkey_hex)
+    }
+
+    pub async fn set_push_server_kem_public_key(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<PushServerKemConfig, AppError> {
+        self.accounts
+            .set_push_server_kem_public_key(account_ref, server_pubkey_hex, server_kem_pk)
+            .await
+    }
+
     pub async fn upsert_push_registration(
         &self,
         account_ref: &str,
@@ -4505,6 +4527,27 @@ impl MarmotAppRuntime {
                 platform,
                 raw_token,
                 server_pubkey_hex,
+                relay_hint,
+            )
+            .await
+    }
+
+    pub async fn upsert_push_registration_v2(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: Option<&[u8]>,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistrationSyncResult, AppError> {
+        self.accounts
+            .upsert_push_registration_v2(
+                account_ref,
+                platform,
+                raw_token,
+                server_pubkey_hex,
+                server_kem_pk,
                 relay_hint,
             )
             .await
@@ -4889,6 +4932,22 @@ impl MarmotAppRuntime {
     ) -> Result<RetentionSweepReport, AppError> {
         self.accounts
             .sweep_expired_retention(account_ref, now_ms)
+            .await
+    }
+
+    /// When the account's disappearing-message sweep next has work to do, in
+    /// Unix milliseconds, so the host can schedule the sweep rather than poll
+    /// it: `None` when nothing will expire, at or before `now_ms` when a sweep
+    /// would prune now. Expired rows the sweep defers as unread wait for a
+    /// read and are left out (mdk#3986). See
+    /// [`crate::AppClient::next_retention_sweep_due`].
+    pub async fn next_retention_sweep_due(
+        &self,
+        account_ref: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, AppError> {
+        self.accounts
+            .next_retention_sweep_due(account_ref, now_ms)
             .await
     }
 

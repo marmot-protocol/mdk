@@ -483,6 +483,16 @@ mod migration_0245_ratchet_tree_reference_receive;
 mod migration_0246_widen_backup_recovery_keys;
 #[path = "migrations/0247_ratchet_tree_reference_send.rs"]
 mod migration_0247_ratchet_tree_reference_send;
+#[path = "migrations/0248_group_reinit_lineage.rs"]
+mod migration_0248_group_reinit_lineage;
+#[path = "migrations/0249_app_event_retention_expiry_index.rs"]
+mod migration_0249_app_event_retention_expiry_index;
+#[path = "migrations/0250_account_groups_reinitialized.rs"]
+mod migration_0250_account_groups_reinitialized;
+#[path = "migrations/0251_app_group_reinit_continuity.rs"]
+mod migration_0251_app_group_reinit_continuity;
+#[path = "migrations/0252_push_v2_state.rs"]
+mod migration_0252_push_v2_state;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1819,6 +1829,36 @@ const MIGRATIONS: &[Migration] = &[
         name: "0247_ratchet_tree_reference_send",
         suspend_foreign_keys: &[],
         apply: migration_0247_ratchet_tree_reference_send::apply,
+    },
+    Migration {
+        version: 248,
+        name: "0248_group_reinit_lineage",
+        suspend_foreign_keys: &[],
+        apply: migration_0248_group_reinit_lineage::apply,
+    },
+    Migration {
+        version: 249,
+        name: "0249_app_event_retention_expiry_index",
+        suspend_foreign_keys: &[],
+        apply: migration_0249_app_event_retention_expiry_index::apply,
+    },
+    Migration {
+        version: 250,
+        name: "0250_account_groups_reinitialized",
+        suspend_foreign_keys: &[],
+        apply: migration_0250_account_groups_reinitialized::apply,
+    },
+    Migration {
+        version: 251,
+        name: "0251_app_group_reinit_continuity",
+        suspend_foreign_keys: &[],
+        apply: migration_0251_app_group_reinit_continuity::apply,
+    },
+    Migration {
+        version: 252,
+        name: "0252_push_v2_state",
+        suspend_foreign_keys: &[],
+        apply: migration_0252_push_v2_state::apply,
     },
 ];
 
@@ -5618,5 +5658,998 @@ mod poll_response_edge_tests {
                 .unwrap();
             assert_eq!(count, 1, "missing table {table} after run_through(247)");
         }
+    }
+
+    #[test]
+    fn migration_0248_creates_and_backfills_group_reinit_lineage_at_version_248() {
+        use crate::base::test_support::gid;
+        use crate::epoch_to_i64;
+        use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
+        use cgka_traits::capabilities::GroupCapabilities;
+        use cgka_traits::group::{
+            AcceptedReInitWelcome, Group, GroupReInitLineage, ProtocolProfile, ReInitTombstone,
+        };
+        use cgka_traits::types::{EpochId, MemberId};
+
+        let make_tomb =
+            |new_id: cgka_traits::types::GroupId,
+             old_suite: u16,
+             epoch: u64,
+             suite: u16,
+             at: u64,
+             local_creator: bool,
+             erased: bool,
+             accepted: Vec<AcceptedReInitWelcome>| ReInitTombstone {
+                old_group_epoch: EpochId(epoch),
+                old_ciphersuite: old_suite,
+                new_group_id: new_id,
+                new_version: 1,
+                new_ciphersuite: suite,
+                new_extensions_tls: Vec::new(),
+                primary_creator: MemberId::new(vec![0x11; 32]),
+                old_creator_leaf_index: 0,
+                primary_creator_signature_key: vec![0x22; 32],
+                local_was_committer_leaf: local_creator,
+                old_leaf_keys: Vec::new(),
+                former_members: Vec::new(),
+                origin_commit_id: None,
+                commit_digest: [0u8; 32],
+                openmls_reinit_info: None,
+                resumption_psk_erased: erased,
+                staged_creator_offers: None,
+                settled_at: at,
+                abandonment_deadline: at + 100,
+                dismissed: false,
+                announced: true,
+                accepted_reinit_welcomes: accepted,
+            };
+        let make_group = |id: cgka_traits::types::GroupId,
+                          epoch: u64,
+                          is_device: bool,
+                          reinitialized: Option<ReInitTombstone>,
+                          reinit_origin: Option<GroupReInitLineage>| {
+            let mut required_capabilities = GroupCapabilities::default();
+            if is_device {
+                required_capabilities
+                    .app_components
+                    .insert(DEVICE_ROSTER_COMPONENT_ID);
+            }
+            Group {
+                id,
+                name: String::new(),
+                description: String::new(),
+                epoch: EpochId(epoch),
+                members: Vec::new(),
+                required_capabilities,
+                protocol_profile: ProtocolProfile::Current,
+                removed: false,
+                unrecoverable: false,
+                disbanded: None,
+                join_epoch: EpochId(1),
+                local_copy_install_epoch: EpochId(1),
+                self_removed_sibling_slots: Default::default(),
+                local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
+                device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized,
+                reinit_origin,
+            }
+        };
+        let insert_group_context = |conn: &Connection,
+                                    gid_val: &cgka_traits::types::GroupId,
+                                    suite_name: &str,
+                                    v2: bool| {
+            let mls_gid = openmls::group::GroupId::from_slice(gid_val.as_slice());
+            let group_key = serde_json::to_vec(&mls_gid).unwrap();
+            let mut storage_key = b"mdk.openmls.value-key.v1".to_vec();
+            storage_key.extend_from_slice(&(12u64).to_be_bytes());
+            storage_key.extend_from_slice(b"GroupContext");
+            storage_key.extend_from_slice(&(u64::try_from(group_key.len()).unwrap()).to_be_bytes());
+            storage_key.extend_from_slice(&group_key);
+            storage_key.extend_from_slice(&openmls_traits::storage::CURRENT_VERSION.to_be_bytes());
+            let value = if v2 {
+                let mut out = vec![0x00, 0x02];
+                let payload = (
+                    "Mls10",
+                    suite_name,
+                    gid_val.as_slice().to_vec(),
+                    1u64,
+                    vec![0xaa_u8; 32],
+                    vec![0xbb_u8; 32],
+                    Vec::<u8>::new(),
+                );
+                rmp_serde::encode::write(&mut out, &payload).unwrap();
+                out
+            } else {
+                serde_json::to_vec(&serde_json::json!({
+                    "protocol_version": "Mls10",
+                    "ciphersuite": suite_name,
+                    "group_id": { "value": { "vec": gid_val.as_slice() } },
+                    "epoch": 1,
+                    "tree_hash": [],
+                    "confirmed_transcript_hash": [],
+                    "extensions": []
+                }))
+                .unwrap()
+            };
+            conn.execute(
+                "INSERT INTO openmls_values(provider_version, label, storage_key, group_key, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    openmls_traits::storage::CURRENT_VERSION,
+                    b"GroupContext".as_slice(),
+                    storage_key,
+                    group_key,
+                    value,
+                ],
+            )
+            .unwrap();
+        };
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 247).unwrap();
+
+        let g1 = gid(1);
+        let g2 = gid(2);
+        let g3 = gid(3);
+        let g4_unjoined = gid(4);
+        let g4_missing = gid(0x44);
+        let g5_no_origin = gid(5);
+        let g6_no_origin = gid(6);
+        let d1 = gid(7);
+        let d2 = gid(8);
+        let g10_json = gid(10);
+        let g11_json = gid(11);
+        let g_abandoned = gid(12);
+        let g_delivery = gid(13);
+        let g_bad_suite_old = gid(14);
+        let g_bad_suite_new = gid(15);
+        let g_missing_ctx_old = gid(16);
+        let g_missing_ctx_new = gid(17);
+
+        let digest_23 = [0x23; 32];
+        let digest_10_11 = [0x11; 32];
+        let digest_abandoned = [0xab; 32];
+        let digest_bad_suite = [0x55; 32];
+        let digest_missing_ctx = [0x66; 32];
+
+        let seed_groups = [
+            // Positive Case A: creator Phase 2 (`G1 -> G2`) + settled intermediate hop (`G2.old_ciphersuite = 0x0020`).
+            make_group(
+                g1.clone(),
+                4,
+                false,
+                Some(make_tomb(
+                    g2.clone(),
+                    0x0001,
+                    4,
+                    0x0020,
+                    100,
+                    true,
+                    true,
+                    Vec::new(),
+                )),
+                None,
+            ),
+            // Positive Case B: accepted ReInit/Sibling Welcome (`G2 -> G3`) + MessagePack v2 GroupContext (0x0021).
+            make_group(
+                g2.clone(),
+                9,
+                false,
+                Some(make_tomb(
+                    g3.clone(),
+                    0x0020,
+                    9,
+                    0x0021,
+                    200,
+                    false,
+                    true,
+                    vec![AcceptedReInitWelcome {
+                        new_group_id: g3.clone(),
+                        welcome_digest: digest_23,
+                    }],
+                )),
+                Some(GroupReInitLineage {
+                    old_group_id: g1.clone(),
+                    old_group_epoch: EpochId(4),
+                    welcome_digest: None,
+                    epoch1_external_ratchet_tree: None,
+                    reinit_welcome_verified: false,
+                }),
+            ),
+            make_group(
+                g3.clone(),
+                1,
+                false,
+                None,
+                Some(GroupReInitLineage {
+                    old_group_id: g2.clone(),
+                    old_group_epoch: EpochId(9),
+                    welcome_digest: Some(digest_23),
+                    epoch1_external_ratchet_tree: None,
+                    reinit_welcome_verified: true,
+                }),
+            ),
+            // Positive Case C: accepted Welcome + legacy JSON GroupContext (`0x0003`).
+            make_group(
+                g10_json.clone(),
+                2,
+                false,
+                Some(make_tomb(
+                    g11_json.clone(),
+                    0x0001,
+                    2,
+                    0x0003,
+                    250,
+                    false,
+                    true,
+                    vec![AcceptedReInitWelcome {
+                        new_group_id: g11_json.clone(),
+                        welcome_digest: digest_10_11,
+                    }],
+                )),
+                None,
+            ),
+            make_group(
+                g11_json.clone(),
+                1,
+                false,
+                None,
+                Some(GroupReInitLineage {
+                    old_group_id: g10_json.clone(),
+                    old_group_epoch: EpochId(2),
+                    welcome_digest: Some(digest_10_11),
+                    epoch1_external_ratchet_tree: None,
+                    reinit_welcome_verified: true,
+                }),
+            ),
+            // Negative Case 1 (codex #2 attack): ordinary Epoch >= 2 Delivery after abandonment
+            // (matching origin & suite, created_locally = 0, accepted_reinit_welcomes = []) -> MUST NOT backfill.
+            make_group(
+                g_abandoned.clone(),
+                3,
+                false,
+                Some(make_tomb(
+                    g_delivery.clone(),
+                    0x0001,
+                    3,
+                    0x0020,
+                    260,
+                    false,
+                    true,
+                    Vec::new(),
+                )),
+                None,
+            ),
+            make_group(
+                g_delivery.clone(),
+                2,
+                false,
+                None,
+                Some(GroupReInitLineage {
+                    old_group_id: g_abandoned,
+                    old_group_epoch: EpochId(3),
+                    welcome_digest: Some(digest_abandoned),
+                    epoch1_external_ratchet_tree: None,
+                    reinit_welcome_verified: false,
+                }),
+            ),
+            // Negative Case 2 (codex #2 suite mismatch): verified Welcome, but GroupContext has 0x0001 instead of 0x0020.
+            make_group(
+                g_bad_suite_old.clone(),
+                5,
+                false,
+                Some(make_tomb(
+                    g_bad_suite_new.clone(),
+                    0x0001,
+                    5,
+                    0x0020,
+                    270,
+                    false,
+                    true,
+                    vec![AcceptedReInitWelcome {
+                        new_group_id: g_bad_suite_new.clone(),
+                        welcome_digest: digest_bad_suite,
+                    }],
+                )),
+                None,
+            ),
+            make_group(
+                g_bad_suite_new.clone(),
+                1,
+                false,
+                None,
+                Some(GroupReInitLineage {
+                    old_group_id: g_bad_suite_old,
+                    old_group_epoch: EpochId(5),
+                    welcome_digest: Some(digest_bad_suite),
+                    epoch1_external_ratchet_tree: None,
+                    reinit_welcome_verified: true,
+                }),
+            ),
+            // Negative Case 3: verified Welcome, but missing GroupContext and not settled intermediate -> MUST NOT backfill.
+            make_group(
+                g_missing_ctx_old.clone(),
+                6,
+                false,
+                Some(make_tomb(
+                    g_missing_ctx_new.clone(),
+                    0x0001,
+                    6,
+                    0x0020,
+                    280,
+                    false,
+                    true,
+                    vec![AcceptedReInitWelcome {
+                        new_group_id: g_missing_ctx_new.clone(),
+                        welcome_digest: digest_missing_ctx,
+                    }],
+                )),
+                None,
+            ),
+            make_group(
+                g_missing_ctx_new,
+                1,
+                false,
+                None,
+                Some(GroupReInitLineage {
+                    old_group_id: g_missing_ctx_old,
+                    old_group_epoch: EpochId(6),
+                    welcome_digest: Some(digest_missing_ctx),
+                    epoch1_external_ratchet_tree: None,
+                    reinit_welcome_verified: true,
+                }),
+            ),
+            // Unjoined predecessor: has tombstone, no G_new row in cgka_groups -> must not backfill.
+            make_group(
+                g4_unjoined,
+                3,
+                false,
+                Some(make_tomb(
+                    g4_missing,
+                    0x0001,
+                    3,
+                    0x0021,
+                    300,
+                    true,
+                    false,
+                    Vec::new(),
+                )),
+                None,
+            ),
+            // Mismatched pair: G6 lacks reinit_origin pointing to G5 -> must not backfill.
+            make_group(
+                g5_no_origin,
+                2,
+                false,
+                Some(make_tomb(
+                    g6_no_origin.clone(),
+                    0x0001,
+                    2,
+                    0x0021,
+                    400,
+                    true,
+                    true,
+                    Vec::new(),
+                )),
+                None,
+            ),
+            make_group(g6_no_origin, 1, false, None, None),
+            // Device group pair (0x800e) -> excluded from lineage table.
+            make_group(
+                d1.clone(),
+                5,
+                true,
+                Some(make_tomb(
+                    d2.clone(),
+                    0x0001,
+                    5,
+                    0x0021,
+                    500,
+                    true,
+                    true,
+                    Vec::new(),
+                )),
+                None,
+            ),
+            make_group(
+                d2,
+                1,
+                true,
+                None,
+                Some(GroupReInitLineage {
+                    old_group_id: d1,
+                    old_group_epoch: EpochId(5),
+                    welcome_digest: None,
+                    epoch1_external_ratchet_tree: None,
+                    reinit_welcome_verified: false,
+                }),
+            ),
+        ];
+        for g in &seed_groups {
+            let encoded = serde_json::to_vec(g).unwrap();
+            conn.execute(
+                "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, ?2, ?3)",
+                params![g.id.as_slice(), epoch_to_i64(g.epoch).unwrap(), encoded],
+            )
+            .unwrap();
+        }
+        // Admission rows: creator local admission for G2; non-creator welcome admission for G_delivery.
+        conn.execute(
+            "INSERT INTO cgka_invitation_admissions(group_id, generation, created_locally, via_welcome)
+             VALUES (?1, ?2, 1, NULL), (?3, ?2, 0, x'aa')",
+            params![g2.as_slice(), vec![0x77_u8; 32], g_delivery.as_slice()],
+        )
+        .unwrap();
+        insert_group_context(
+            &conn,
+            &g3,
+            "MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65",
+            true,
+        );
+        insert_group_context(
+            &conn,
+            &g11_json,
+            "MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519",
+            false,
+        );
+        insert_group_context(
+            &conn,
+            &g_delivery,
+            "MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44",
+            true,
+        );
+        insert_group_context(
+            &conn,
+            &g_bad_suite_new,
+            "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
+            true,
+        );
+
+        // Synthetic unparseable legacy blob row must be skipped cleanly without aborting migration.
+        conn.execute(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES (x'99999999999999999999999999999999', 1, x'00')",
+            [],
+        )
+        .unwrap();
+
+        run_through(&mut conn, 248).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cgka_group_reinit_lineage'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "missing cgka_group_reinit_lineage after run_through(248)"
+        );
+
+        #[derive(Debug, PartialEq)]
+        struct BackfilledRow {
+            pred: Vec<u8>,
+            succ: Vec<u8>,
+            epoch: i64,
+            suite: i64,
+            at: i64,
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at
+                 FROM cgka_group_reinit_lineage
+                 ORDER BY authenticated_at ASC",
+            )
+            .unwrap();
+        let rows: Vec<BackfilledRow> = stmt
+            .query_map([], |row| {
+                Ok(BackfilledRow {
+                    pred: row.get(0)?,
+                    succ: row.get(1)?,
+                    epoch: row.get(2)?,
+                    suite: row.get(3)?,
+                    at: row.get(4)?,
+                })
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                BackfilledRow {
+                    pred: g1.as_slice().to_vec(),
+                    succ: g2.as_slice().to_vec(),
+                    epoch: 4,
+                    suite: 0x0020,
+                    at: 100,
+                },
+                BackfilledRow {
+                    pred: g2.as_slice().to_vec(),
+                    succ: g3.as_slice().to_vec(),
+                    epoch: 9,
+                    suite: 0x0021,
+                    at: 200,
+                },
+                BackfilledRow {
+                    pred: g10_json.as_slice().to_vec(),
+                    succ: g11_json.as_slice().to_vec(),
+                    epoch: 2,
+                    suite: 0x0003,
+                    at: 250,
+                },
+            ]
+        );
+    }
+
+    /// Migration 0249 adds the expiry-leading partial index, then group, that
+    /// the account-wide retention reads seek (mdk#3986).
+    #[test]
+    fn migration_0249_creates_the_expiry_leading_retention_index_at_version_249() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 249).unwrap();
+        let index_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_app_events_retention_expiry'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            index_sql.contains("app_events(retention_expires_at, group_id_hex)")
+                && index_sql.contains("WHERE retention_expires_at IS NOT NULL"),
+            "the index leads with the expiry and stays partial: {index_sql}"
+        );
+    }
+
+    #[test]
+    fn migration_0250_adds_reinitialized_and_backfills_and_retires_push_at_version_250() {
+        use crate::base::test_support::gid;
+        use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
+        use cgka_traits::capabilities::GroupCapabilities;
+        use cgka_traits::group::{DisbandTombstone, Group, ProtocolProfile, ReInitTombstone};
+        use cgka_traits::types::{EpochId, MemberId};
+
+        let make_tomb = |new_id: cgka_traits::types::GroupId| ReInitTombstone {
+            old_group_epoch: EpochId(3),
+            old_ciphersuite: 0x0001,
+            new_group_id: new_id,
+            new_version: 1,
+            new_ciphersuite: 0x0020,
+            new_extensions_tls: Vec::new(),
+            primary_creator: MemberId::new(vec![0x11; 32]),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: vec![0x22; 32],
+            local_was_committer_leaf: false,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0u8; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: false,
+            staged_creator_offers: None,
+            settled_at: 100,
+            abandonment_deadline: 200,
+            dismissed: false,
+            announced: true,
+            accepted_reinit_welcomes: Vec::new(),
+        };
+        let make_group = |id: cgka_traits::types::GroupId,
+                          is_device: bool,
+                          disbanded: bool,
+                          reinitialized: Option<ReInitTombstone>| {
+            let mut required_capabilities = GroupCapabilities::default();
+            if is_device {
+                required_capabilities
+                    .app_components
+                    .insert(DEVICE_ROSTER_COMPONENT_ID);
+            }
+            Group {
+                id,
+                name: String::new(),
+                description: String::new(),
+                epoch: EpochId(3),
+                members: Vec::new(),
+                required_capabilities,
+                protocol_profile: ProtocolProfile::Current,
+                removed: false,
+                unrecoverable: false,
+                disbanded: disbanded.then_some(DisbandTombstone {
+                    epoch: EpochId(3),
+                    actor: MemberId::new(vec![0x11; 32]),
+                    origin_commit_id: None,
+                    commit_digest: [0u8; 32],
+                    local_was_committer_leaf: false,
+                    former_members: Vec::new(),
+                    announced: true,
+                }),
+                join_epoch: EpochId(1),
+                local_copy_install_epoch: EpochId(1),
+                self_removed_sibling_slots: Default::default(),
+                local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
+                device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized,
+                reinit_origin: None,
+            }
+        };
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 249).unwrap();
+
+        let g1_wiped_pred = gid(1);
+        let g1_succ = gid(2);
+        let g2_unjoined_pred = gid(3);
+        let g2_succ = gid(4);
+        let g3_active = gid(5);
+        let g4_disbanded = gid(6);
+        let g5_device = gid(7);
+        let g6_malformed = gid(8);
+
+        let g1_hex = hex::encode(g1_wiped_pred.as_slice()).to_ascii_uppercase();
+        let g2_hex = hex::encode(g2_unjoined_pred.as_slice());
+        let g3_hex = hex::encode(g3_active.as_slice());
+        let g4_hex = hex::encode(g4_disbanded.as_slice());
+        let g5_hex = hex::encode(g5_device.as_slice());
+        let g6_hex = hex::encode(g6_malformed.as_slice());
+
+        // Seed lineage edge for already-wiped predecessor G1.
+        conn.execute(
+            "INSERT INTO cgka_group_reinit_lineage (
+                predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at
+             ) VALUES (?1, ?2, 3, 32, 100)",
+            params![g1_wiped_pred.as_slice(), g1_succ.as_slice()],
+        )
+        .unwrap();
+
+        // Seed cgka_groups rows for G2..G6 (G1 was wiped from cgka_groups).
+        conn.execute(
+            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
+            params![
+                g2_unjoined_pred.as_slice(),
+                serde_json::to_vec(&make_group(
+                    g2_unjoined_pred.clone(),
+                    false,
+                    false,
+                    Some(make_tomb(g2_succ)),
+                ))
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
+            params![
+                g3_active.as_slice(),
+                serde_json::to_vec(&make_group(g3_active.clone(), false, false, None)).unwrap(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
+            params![
+                g4_disbanded.as_slice(),
+                serde_json::to_vec(&make_group(
+                    g4_disbanded.clone(),
+                    false,
+                    true,
+                    Some(make_tomb(gid(99))),
+                ))
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cgka_disband_tombstones (group_id, record) VALUES (?1, x'01')",
+            params![g4_disbanded.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
+            params![
+                g5_device.as_slice(),
+                serde_json::to_vec(&make_group(
+                    g5_device.clone(),
+                    true,
+                    false,
+                    Some(make_tomb(gid(100))),
+                ))
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
+            params![g6_malformed.as_slice(), b"{not-json".as_slice()],
+        )
+        .unwrap();
+
+        for g_hex in [&g1_hex, &g2_hex, &g3_hex, &g4_hex, &g5_hex, &g6_hex] {
+            conn.execute(
+                "INSERT INTO account_groups (group_id_hex, endpoint, updated_at) VALUES (?1, '', 0)",
+                params![g_hex],
+            )
+            .unwrap();
+        }
+        // Seed stale push state across all 4 tables for G1, G2, and active G3.
+        for g_hex in [&g1_hex, &g2_hex, &g3_hex] {
+            conn.execute(
+                "INSERT INTO pending_push_registration_shares (
+                    group_id_hex, token_fingerprint, registration_updated_at_ms, queued_at_ms
+                 ) VALUES (?1, 'fp', 1, 1)",
+                params![g_hex],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending_push_registration_removals (
+                    group_id_hex, account_label, account_id_hex, platform,
+                    token_fingerprint, server_pubkey_hex, registration_created_at_ms,
+                    registration_updated_at_ms, queued_at_ms
+                 ) VALUES (?1, 'alice', 'aa', 1, 'fp', 'bb', 1, 1, 1)",
+                params![g_hex],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO group_push_gossip_state (group_id_hex, joined_at_ms) VALUES (?1, 1)",
+                params![g_hex],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO group_push_tokens (
+                    group_id_hex, member_id_hex, leaf_index, platform,
+                    token_fingerprint, server_pubkey_hex, relay_hint, encrypted_token,
+                    owner_ts, owner_sig, record_digest, updated_at_ms
+                 ) VALUES (?1, 'cc', 0, 1, 'fp', 'bb', NULL, x'01', 1, 'sig', 'dig', 1)",
+                params![g_hex],
+            )
+            .unwrap();
+        }
+
+        run_through(&mut conn, 250).unwrap();
+
+        let is_reinit = |g_hex: &str| -> i64 {
+            conn.query_row(
+                "SELECT reinitialized FROM account_groups WHERE group_id_hex = ?1",
+                params![g_hex],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(is_reinit(&g1_hex), 1);
+        assert_eq!(is_reinit(&g2_hex), 1);
+        assert_eq!(is_reinit(&g3_hex), 0);
+        assert_eq!(is_reinit(&g4_hex), 0);
+        assert_eq!(is_reinit(&g5_hex), 0);
+        assert_eq!(is_reinit(&g6_hex), 0);
+
+        for table in [
+            "pending_push_registration_shares",
+            "pending_push_registration_removals",
+            "group_push_gossip_state",
+            "group_push_tokens",
+        ] {
+            let remaining: Vec<String> = conn
+                .prepare(&format!(
+                    "SELECT group_id_hex FROM {table} ORDER BY group_id_hex"
+                ))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(remaining, vec![g3_hex.clone()], "table {table}");
+        }
+    }
+
+    #[test]
+    fn migration_0251_creates_app_reinit_continuity_and_updates_chat_list_triggers_at_version_251()
+    {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 250).unwrap();
+
+        let g_reinit_hex = hex::encode([0xab; 16]);
+        let g_active_hex = hex::encode([0xcd; 16]);
+        let g_succ_hex = hex::encode([0xef; 16]);
+        conn.execute(
+            "INSERT INTO account_groups (group_id_hex, endpoint, reinitialized, updated_at)
+             VALUES (?1, '', 1, 100), (?2, '', 0, 100), (?3, '', 0, 100)",
+            params![&g_reinit_hex, &g_active_hex, &g_succ_hex],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows (group_id_hex, unread_count, updated_at)
+             VALUES (?1, 3, 100), (?2, 2, 100), (?3, 1, 100)",
+            params![&g_reinit_hex, &g_active_hex, &g_succ_hex],
+        )
+        .unwrap();
+
+        run_through(&mut conn, 251).unwrap();
+
+        let scope = |conn: &Connection, group_hex: &str| -> (i64, i64) {
+            conn.query_row(
+                "SELECT list_scope, list_unread FROM chat_list_rows WHERE group_id_hex = ?1",
+                params![group_hex],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        // Pre-existing reinitialized account group backfills list_scope = 2 (no stitched successor yet).
+        assert_eq!(scope(&conn, &g_reinit_hex), (2, 1));
+        assert_eq!(scope(&conn, &g_active_hex), (0, 1));
+
+        // Constraint checks: self-loop, uppercase hex, out-of-range suite, duplicate successor fail.
+        assert!(conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?1, 1, 33, 200)",
+            params![&g_reinit_hex],
+        ).is_err());
+        assert!(conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 1, 33, 200)",
+            params![g_reinit_hex.to_ascii_uppercase(), &g_succ_hex],
+        ).is_err());
+
+        // Inserting continuity edge moves predecessor to superseded (list_scope = 3, list_unread = 0).
+        conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 4, 33, 200)",
+            params![&g_reinit_hex, &g_succ_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_reinit_hex), (3, 0));
+
+        // Duplicate successor rejects.
+        assert!(conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 1, 33, 201)",
+            params![&g_active_hex, &g_succ_hex],
+        ).is_err());
+
+        // Deleting continuity edge recomputes scope from account_groups (`2` for reinitialized=1).
+        conn.execute(
+            "DELETE FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = ?1",
+            params![&g_reinit_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_reinit_hex), (2, 1));
+
+        // Active group transitions to 2 -> 3 -> 0 cleanly via reinitialized + continuity triggers.
+        conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 4, 33, 202)",
+            params![&g_active_hex, &g_succ_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_active_hex), (3, 0));
+        conn.execute(
+            "DELETE FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = ?1",
+            params![&g_active_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_active_hex), (0, 1));
+
+        // Detached tombstone table checks: rejects empty / uppercase hex, accepts canonical lowercase hex.
+        assert!(
+            conn.execute(
+                "INSERT INTO app_group_reinit_detached (predecessor_group_id_hex) VALUES ('')",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO app_group_reinit_detached (predecessor_group_id_hex) VALUES (?1)",
+                params![g_reinit_hex.to_ascii_uppercase()],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO app_group_reinit_detached (predecessor_group_id_hex) VALUES (?1)",
+            params![&g_reinit_hex],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_0252_creates_push_v2_tables_and_enforces_checks_at_version_252() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 251).unwrap();
+        run_through(&mut conn, 252).unwrap();
+
+        let hex_32 = "aa".repeat(32);
+        let hex_32_b = "bb".repeat(32);
+        let hex_8 = "cc".repeat(8);
+        let valid_blob = vec![0x42_u8; 2_170];
+        let valid_kem = vec![0x11_u8; 1_216];
+        let valid_sig = vec![0x22_u8; 64];
+
+        // Server KEM config checks: wrong key length or uppercase pubkey/key_id rejected.
+        assert!(
+            conn.execute(
+                "INSERT INTO push_server_kem_configs (server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![&hex_32, vec![0x11_u8; 1_215], &hex_8],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO push_server_kem_configs (server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![hex_32.to_ascii_uppercase(), &valid_kem, &hex_8],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO push_server_kem_configs (server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms)
+             VALUES (?1, ?2, ?3, 1)",
+            params![&hex_32, &valid_kem, &hex_8],
+        )
+        .unwrap();
+
+        // v2 token checks: invalid blob length or empty sig rejected; valid 6-tuple inserts.
+        assert!(
+            conn.execute(
+                "INSERT INTO group_push_tokens_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                    platform, server_pubkey_hex, token_fingerprint, relay_hint, encrypted_token,
+                    owner_ts, owner_sig, record_digest, updated_at_ms, inactive_since_epoch
+                 ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', NULL, ?6, 10, ?7, ?8, 10, NULL)",
+                params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, vec![0_u8; 1084], &valid_sig, &hex_32],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO group_push_tokens_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                    platform, server_pubkey_hex, token_fingerprint, relay_hint, encrypted_token,
+                    owner_ts, owner_sig, record_digest, updated_at_ms, inactive_since_epoch
+                 ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', NULL, ?6, 10, ?7, ?8, 10, NULL)",
+                params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_blob, Vec::<u8>::new(), &hex_32],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO group_push_tokens_v2 (
+                group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                platform, server_pubkey_hex, token_fingerprint, relay_hint, encrypted_token,
+                owner_ts, owner_sig, record_digest, updated_at_ms, inactive_since_epoch
+             ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', NULL, ?6, 10, ?7, ?8, 10, 4)",
+            params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_blob, &valid_sig, &hex_32],
+        )
+        .unwrap();
+
+        // v2 tombstone checks: negative inactive_since_epoch rejected; valid inserts.
+        assert!(
+            conn.execute(
+                "INSERT INTO group_push_token_tombstones_v2 (
+                    group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                    platform, server_pubkey_hex, token_fingerprint, owner_ts, owner_sig,
+                    record_digest, created_at_ms, inactive_since_epoch
+                 ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', 11, ?6, ?7, 11, -1)",
+                params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_sig, &hex_32],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO group_push_token_tombstones_v2 (
+                group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex, leaf_sig_key_hash_hex,
+                platform, server_pubkey_hex, token_fingerprint, owner_ts, owner_sig,
+                record_digest, created_at_ms, inactive_since_epoch
+             ) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, 'sha256:00', 11, ?6, ?7, 11, 4)",
+            params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_sig, &hex_32],
+        )
+        .unwrap();
     }
 }

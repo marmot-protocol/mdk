@@ -396,6 +396,12 @@ impl<S: StorageProvider> Engine<S> {
                     had: Box::new(had),
                 });
             }
+            crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+                &mls_group,
+                parsed.leaf_node(),
+                parsed.ciphersuite(),
+                "invite KeyPackage",
+            )?;
             source_kps.push(kp);
             parsed_kps.push(parsed);
         }
@@ -841,6 +847,8 @@ impl<S: StorageProvider> Engine<S> {
                 },
                 metadata: crate::group_lifecycle::welcome_metadata_for_key_package(
                     source_kp,
+                    parsed_kp,
+                    &key_package_ref,
                     welcome_relays.as_deref(),
                 )?,
             };
@@ -983,6 +991,13 @@ impl<S: StorageProvider> Engine<S> {
                             had: Box::new(had),
                         }));
                     }
+                    crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+                        &mls_group,
+                        parsed.leaf_node(),
+                        parsed.ciphersuite(),
+                        "invite KeyPackage",
+                    )
+                    .map_err(DryExit::Engine)?;
                     source_kps.push(kp);
                     parsed_kps.push(parsed);
                 }

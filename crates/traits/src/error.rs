@@ -352,6 +352,12 @@ pub enum EngineError {
     #[error("welcome is not addressed to this device")]
     WelcomeNotAddressedToThisDevice,
 
+    /// An identity-free Welcome's MLS-authenticated `GroupInfo` signer is
+    /// locally blocked by the receiving user. Rejected post-MLS before
+    /// persisting group state, leaving KeyPackages untouched.
+    #[error("welcome author is locally blocked")]
+    WelcomeAuthorBlocked,
+
     #[error("welcome already processed")]
     WelcomeAlreadyProcessed,
 
@@ -482,6 +488,7 @@ impl EngineError {
             EngineError::WelcomeRatchetTreeUnavailable => "welcome_ratchet_tree_unavailable",
             EngineError::MissingWelcomeKeyPackage => "missing_welcome_key_package",
             EngineError::WelcomeNotAddressedToThisDevice => "welcome_not_addressed_to_this_device",
+            EngineError::WelcomeAuthorBlocked => "welcome_author_blocked",
             EngineError::WelcomeAlreadyProcessed => "welcome_already_processed",
             EngineError::SiblingWelcomeHeld { .. } => "sibling_welcome_held",
             EngineError::SiblingWelcomePredatesForget => "sibling_welcome_predates_forget",
@@ -510,6 +517,7 @@ impl EngineError {
     pub fn is_transient(&self) -> bool {
         matches!(self, EngineError::GroupRecoveryUnsettled { .. })
             || matches!(self, EngineError::Storage(e) if e.is_transient())
+            || matches!(self, EngineError::Peeler(PeelerError::Storage(e)) if e.is_transient())
     }
 }
 
@@ -613,6 +621,17 @@ pub enum PeelerError {
     #[error("transport input is addressed to another recipient")]
     WrongRecipient,
 
+    /// A valid PQ Welcome (`kind 442`) did not open under any locally retained
+    /// `0x8014` wrap key (for example addressed to a sibling device or a
+    /// superseded KeyPackage), leaving local KeyPackages untouched.
+    #[error("transport input is not addressed to this device")]
+    NotAddressedToThisDevice,
+
+    /// A legacy `kind 444` Welcome delivery was rejected under an opt-in
+    /// strict PQ-only receiver policy, leaving local KeyPackages untouched.
+    #[error("legacy kind 444 welcome rejected under strict PQ policy")]
+    LegacyWelcomeRejected,
+
     #[error("decrypt failed (likely stale or wrong-epoch exporter secret)")]
     DecryptFailed,
 
@@ -628,6 +647,10 @@ pub enum PeelerError {
     /// Wrap-side failure, e.g. rumor signing failed.
     #[error("wrap failed: {0}")]
     WrapFailed(String),
+
+    /// Storage backend failure while loading peeler state (e.g. wrap keys).
+    #[error("peeler storage failure: {0}")]
+    Storage(#[from] crate::storage::StorageError),
 
     /// Last-resort bucket.
     #[error("peeler backend failure: {0}")]

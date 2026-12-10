@@ -463,6 +463,23 @@ impl GroupStorage for FaultStorage {
     fn list_group_records(&self) -> StorageResult<Vec<Group>> {
         self.inner.list_group_records()
     }
+    fn record_group_reinit_lineage(
+        &self,
+        edge: &cgka_traits::group::GroupReInitLineageEdge,
+    ) -> StorageResult<()> {
+        self.inner.record_group_reinit_lineage(edge)
+    }
+    fn reinit_successor(
+        &self,
+        predecessor_group_id: &GroupId,
+    ) -> StorageResult<Option<cgka_traits::group::GroupReInitLineageEdge>> {
+        self.inner.reinit_successor(predecessor_group_id)
+    }
+    fn list_group_reinit_lineage(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
+        self.inner.list_group_reinit_lineage()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -942,6 +959,30 @@ impl KeyPackageBundleStorage for FaultStorage {
 
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
         self.inner.delete_stored_key_package_bundle(storage_key)
+    }
+
+    fn put_welcome_wrap_key(
+        &self,
+        key: &cgka_traits::peeler::LocalWelcomeWrapKey,
+    ) -> StorageResult<()> {
+        self.inner.put_welcome_wrap_key(key)
+    }
+
+    fn welcome_wrap_key(
+        &self,
+        key_package_ref: &[u8],
+    ) -> StorageResult<Option<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.inner.welcome_wrap_key(key_package_ref)
+    }
+
+    fn list_welcome_wrap_keys(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.inner.list_welcome_wrap_keys()
+    }
+
+    fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
+        self.inner.delete_welcome_wrap_key(key_package_ref)
     }
 }
 

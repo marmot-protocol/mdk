@@ -32,13 +32,15 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 use cgka_traits::MarmotAppEvent;
 use cgka_traits::app_components::{
-    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID,
-    GROUP_REINIT_COMPONENT_ID, GroupReInitOriginV1, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-    REINIT_MAX_OFFER_LIFETIME_SECS, REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS,
-    ReInitLeafProofContentV1, ReInitLeafProofV1, decode_group_reinit_origin_v1,
-    decode_nostr_routing_v1, decode_quic_varint, decode_reinit_leaf_proof_v1,
-    encode_components_list, encode_group_reinit_origin_v1, encode_nostr_routing_v1,
-    encode_quic_varint, encode_reinit_leaf_proof_v1, reinit_leaf_proof_sign_content,
+    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+    APP_COMPONENTS_COMPONENT_ID, AppComponentSet, DEVICE_ROSTER_COMPONENT_ID,
+    GROUP_REINIT_COMPONENT_ID, GroupReInitOriginV1, NOSTR_ROUTING_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, REINIT_MAX_OFFER_LIFETIME_SECS,
+    REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS, ReInitLeafProofContentV1, ReInitLeafProofV1,
+    decode_group_reinit_origin_v1, decode_nostr_routing_v1, decode_quic_varint,
+    decode_reinit_leaf_proof_v1, encode_components_list, encode_group_reinit_origin_v1,
+    encode_nostr_routing_v1, encode_quic_varint, encode_reinit_leaf_proof_v1,
+    reinit_leaf_proof_sign_content,
 };
 use cgka_traits::engine::{
     GroupEvent, GroupStateChange, OutboundWelcome, SendResult, WelcomeMetadata,
@@ -46,14 +48,16 @@ use cgka_traits::engine::{
 use cgka_traits::engine_state::{EpochState, InvalidTransition, StagedCommitHandle};
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{
-    AcceptedReInitWelcome, Group, GroupReInitLineage, ProtocolProfile, ReInitOldLeafKey,
-    ReInitTombstone, ReceivedReInitOffer, RedactedSecretBlob, StagedReInitCreatorOffer,
+    AcceptedReInitWelcome, Group, GroupReInitLineage, GroupReInitLineageEdge, ProtocolProfile,
+    ReInitOldLeafKey, ReInitTombstone, ReceivedReInitOffer, RedactedSecretBlob,
+    StagedReInitCreatorOffer,
 };
 use cgka_traits::maintenance::{GroupMaintenanceState, ReInitCandidate, ReInitRequest};
 use cgka_traits::message::{
     DeferredMessageMetadata, MessageRecord, MessageState, StoredMessagePayload,
     UnsealedWelcomeOrigin,
 };
+use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
 use cgka_traits::storage::{
     IssuedPrivateKeyPackage, MaintenanceStorage, PrivateKeyPackageKind, StorageProvider,
 };
@@ -382,12 +386,75 @@ pub(crate) fn apply_commit_incarnations_and_evict_offers(
         updated.insert(leaf_index, start_epoch);
     }
     group.leaf_incarnations = updated;
+    if group.reinit_offers.is_empty() {
+        return;
+    }
+    let required_after = required_app_components_of_group(after_group).ok();
+    let added_required = required_after.as_ref().is_some_and(|after| {
+        !after
+            .missing_from(&group.required_capabilities.app_components)
+            .is_empty()
+    });
+    let proofs_after = if added_required {
+        crate::account_identity_proof::required_account_proofs_of_group_extensions(
+            after_group.extensions(),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let crypto = added_required.then(crate::provider::new_crypto);
     group.reinit_offers.retain(|offer| {
-        !removed_leaf_indices.contains(&offer.sender_leaf_index)
-            && after_leaves
+        if removed_leaf_indices.contains(&offer.sender_leaf_index)
+            || !after_leaves
                 .get(&offer.sender_leaf_index)
                 .is_some_and(|pk| pk == &offer.old_leaf_signature_key)
+        {
+            return false;
+        }
+        if !added_required {
+            return true;
+        }
+        let Ok(msg_in) = MlsMessageIn::tls_deserialize_exact(&offer.key_package_bytes) else {
+            return false;
+        };
+        let MlsMessageBodyIn::KeyPackage(kp_in) = msg_in.extract() else {
+            return false;
+        };
+        let Some(ref crypto) = crypto else {
+            return false;
+        };
+        let Ok(parsed_kp) = kp_in.validate_with_lifetime_policy(
+            crypto,
+            ProtocolVersion::Mls10,
+            LeafNodeLifetimePolicy::Skip,
+        ) else {
+            return false;
+        };
+        let leaf = parsed_kp.leaf_node();
+        if let Some(required) = required_after.as_ref()
+            && app_components_of_leaf(leaf)
+                .is_ok_and(|advertised| !required.missing_from(&advertised).is_empty())
+        {
+            return false;
+        }
+        if let Some((profile, required_proofs)) = proofs_after
+            && crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+                leaf,
+                parsed_kp.ciphersuite(),
+                profile,
+                required_proofs,
+                "retained reinit offer",
+            )
+            .is_err()
+        {
+            return false;
+        }
+        true
     });
+    if let Some(after) = required_after {
+        group.required_capabilities.app_components = after;
+    }
 }
 
 pub(crate) fn staged_removed_leaf_indices(staged: &openmls::group::StagedCommit) -> BTreeSet<u32> {
@@ -543,11 +610,30 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     }
 
     let new_exts = reinit.extensions();
-    if crate::account_identity_proof::protocol_profile_of_group(parent)? == ProtocolProfile::Current
-    {
+    let (parent_profile, old_proofs) =
+        crate::account_identity_proof::required_account_proofs_of_group_extensions(
+            parent.extensions(),
+        )?;
+    if parent_profile == ProtocolProfile::Current {
         validate_current_profile_group_context(new_exts, "reinit proposal")?;
     }
+    let (new_profile, new_proofs) =
+        crate::account_identity_proof::required_account_proofs_of_group_extensions(new_exts)?;
+    if parent_profile == ProtocolProfile::Current && old_proofs.v3 && !new_proofs.v3 {
+        return Err(EngineError::ReInitAuthorizationFailed(
+            "reinit_cannot_drop_account_identity_proof_v3",
+        ));
+    }
+    if new_profile != parent_profile {
+        return Err(EngineError::ReInitAuthorizationFailed(
+            "reinit_cannot_change_protocol_profile",
+        ));
+    }
     let new_required = optional_required_app_components_of_extensions(new_exts, "reinit proposal")?;
+    crate::app_components::reject_never_required_group_context_capabilities(
+        new_exts,
+        "reinit proposal",
+    )?;
     let old_required = required_app_components_of_group(parent)?;
     if new_required.contains(DEVICE_ROSTER_COMPONENT_ID) {
         return Err(EngineError::ReInitAuthorizationFailed(
@@ -561,6 +647,12 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     }
     for component in &old_required.ids {
         if !new_required.contains(*component) {
+            if parent_profile == ProtocolProfile::Current
+                && *component == ACCOUNT_IDENTITY_PROOF_COMPONENT_ID
+                && new_proofs.v3
+            {
+                continue;
+            }
             return Err(EngineError::ReInitAuthorizationFailed(
                 "reinit_drops_carried_required_component",
             ));
@@ -635,7 +727,11 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     }
 
     for id in &new_required.ids {
-        if *id != GROUP_REINIT_COMPONENT_ID && !old_required.contains(*id) {
+        if *id != GROUP_REINIT_COMPONENT_ID
+            && !(parent_profile == ProtocolProfile::Current
+                && *id == ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            && !old_required.contains(*id)
+        {
             return Err(EngineError::ReInitAuthorizationFailed(
                 "reinit_cannot_require_new_unrelated_components",
             ));
@@ -705,6 +801,20 @@ pub(crate) fn validate_reinit_proposal_against_parent(
         )? {
             return Err(EngineError::ReInitAuthorizationFailed(
                 "reinit_leaf_missing_required_capabilities",
+            ));
+        }
+        if parent_profile == ProtocolProfile::Current
+            && crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+                leaf,
+                parent.ciphersuite(),
+                parent_profile,
+                new_proofs,
+                "ReInit parent leaf",
+            )
+            .is_err()
+        {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_leaf_missing_required_account_proof",
             ));
         }
     }
@@ -873,13 +983,30 @@ fn validate_reinit_key_package_at(
             )));
         }
     };
-    kp_in
+    let parsed = kp_in
         .validate_with_lifetime_policy(
             crypto,
             ProtocolVersion::Mls10,
             LeafNodeLifetimePolicy::VerifyAt(now_secs),
         )
-        .map_err(|e| EngineError::Serialize(format!("{context} validate: {e:?}")))
+        .map_err(|e| EngineError::Serialize(format!("{context} validate: {e:?}")))?;
+    let _ = crate::key_package::welcome_wrap_target_for_reinit_key_package(&parsed, &[])?;
+    Ok(parsed)
+}
+
+/// Account identity proof transition requested for the target epoch of a `ReInit`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReInitAccountProofTransition {
+    /// Preserve `G_old`'s required account-identity proof components (`{0x8009}`,
+    /// `{0x8009, 0x8011}`, or `{0x8011}`).
+    #[default]
+    Preserve,
+    /// Require `0x8011` alongside existing `0x8009` in `ReInit.extensions`
+    /// (valid only when `G_old` already requires `0x8009`).
+    RequireV3AndKeepV2,
+    /// Require `{0x8011}` and omit `0x8009` from `ReInit.extensions` (valid only
+    /// when every surviving leaf and staged offer carries a valid `LeafNode[0x8011]`).
+    RequireV3Only,
 }
 
 struct ReInitOfferValidationContext<'a> {
@@ -887,6 +1014,7 @@ struct ReInitOfferValidationContext<'a> {
     sender_id: &'a MemberId,
     now_secs: u64,
     require_min_remaining_lifetime: bool,
+    target_required_components: Option<&'a AppComponentSet>,
 }
 
 /// Validate a decoded `kind 463` `KeyPackage` against leaf `ctx.sender_leaf_index` in `mls_group`.
@@ -902,6 +1030,7 @@ fn validate_reinit_offer_key_package(
         sender_id,
         now_secs,
         require_min_remaining_lifetime,
+        target_required_components,
     } = ctx;
     let old_group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
     if group_requires_device_roster(mls_group)? {
@@ -981,6 +1110,11 @@ fn validate_reinit_offer_key_package(
         return Err(EngineError::ReInitOfferLapsed);
     }
 
+    if crate::account_identity_proof::key_package_carries_top_level_account_proof(&parsed_kp) {
+        return Err(EngineError::InvalidAccountIdentityProof(
+            "kind 463 KeyPackage extensions cannot carry leaf-only account proof".into(),
+        ));
+    }
     let leaf = parsed_kp.leaf_node();
     let kp_member_id = crate::identity::validated_member_id_of_leaf(leaf)?;
     if &kp_member_id != sender_id {
@@ -989,21 +1123,23 @@ fn validate_reinit_offer_key_package(
         ));
     }
 
-    let profile =
-        crate::account_identity_proof::validate_leaf_account_identity_proof(leaf, target_suite)?;
-    if profile != ProtocolProfile::Current {
-        return Err(EngineError::InvalidAccountIdentityProof(
-            "kind 463 KeyPackage must carry current 0x8009 proof".into(),
-        ));
-    }
-
     let (req_extensions, req_proposals) = expected_required_capabilities_sets(mls_group);
-    let mut required_components = required_app_components_of_group(mls_group)?.ids;
-    required_components.extend([
-        APP_COMPONENTS_COMPONENT_ID,
-        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        GROUP_REINIT_COMPONENT_ID,
-    ]);
+    let mut required_components = match target_required_components {
+        Some(target) => target.ids.clone(),
+        None => required_app_components_of_group(mls_group)?.ids,
+    };
+    required_components.extend([APP_COMPONENTS_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID]);
+    let required_proofs = crate::account_identity_proof::AccountProofSet {
+        v2: required_components.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+        v3: required_components.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+    };
+    crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+        leaf,
+        target_suite,
+        ProtocolProfile::Current,
+        required_proofs,
+        "kind 463 KeyPackage",
+    )?;
     if !leaf_meets_reinit_capabilities(
         leaf,
         ProtocolVersion::Mls10,
@@ -1048,12 +1184,141 @@ fn validate_reinit_offer_key_package(
     Ok(parsed_kp)
 }
 
+fn offer_account_proof_set_of_leaf(
+    leaf: &openmls::prelude::LeafNode,
+) -> crate::account_identity_proof::AccountProofSet {
+    let dict = leaf
+        .extensions()
+        .app_data_dictionary()
+        .map(|ext| ext.dictionary());
+    crate::account_identity_proof::AccountProofSet {
+        v2: dict.is_some_and(|d| d.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)),
+        v3: dict.is_some_and(|d| d.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)),
+    }
+}
+
+fn offer_account_proof_set_from_kp_bytes(
+    crypto: &crate::provider::EngineCrypto,
+    key_package_bytes: &[u8],
+) -> Option<crate::account_identity_proof::AccountProofSet> {
+    let msg_in = MlsMessageIn::tls_deserialize_exact(key_package_bytes).ok()?;
+    let MlsMessageBodyIn::KeyPackage(kp_in) = msg_in.extract() else {
+        return None;
+    };
+    let parsed_kp = kp_in
+        .validate_with_lifetime_policy(crypto, ProtocolVersion::Mls10, LeafNodeLifetimePolicy::Skip)
+        .ok()?;
+    Some(offer_account_proof_set_of_leaf(parsed_kp.leaf_node()))
+}
+
 fn offer_sort_key(offer: &ReceivedReInitOffer) -> (u64, u64, &[u8]) {
     (
         offer.sending_epoch,
         offer.created_at,
         offer.key_package_ref.as_slice(),
     )
+}
+
+struct SelectReInitOfferQuery<'a, 'b> {
+    mls_group: &'b MlsGroup,
+    group: &'a Group,
+    leaf_idx: u32,
+    leaf_pk: &'b [u8],
+    sender_id: &'b MemberId,
+    target_u16: u16,
+    now_secs: u64,
+    target_required_components: Option<&'b AppComponentSet>,
+    allow_account_proof_fallback: bool,
+}
+
+fn select_and_validate_reinit_offer<'a>(
+    crypto: &crate::provider::EngineCrypto,
+    query: SelectReInitOfferQuery<'a, '_>,
+) -> Result<(&'a ReceivedReInitOffer, MlsKeyPackage), EngineError> {
+    let SelectReInitOfferQuery {
+        mls_group,
+        group,
+        leaf_idx,
+        leaf_pk,
+        sender_id,
+        target_u16,
+        now_secs,
+        target_required_components,
+        allow_account_proof_fallback,
+    } = query;
+    let incarnation_start = leaf_incarnation_start(group, leaf_idx);
+    let mut candidates: Vec<&ReceivedReInitOffer> = group
+        .reinit_offers
+        .iter()
+        .filter(|offer| {
+            offer.sender_leaf_index == leaf_idx
+                && offer.target_ciphersuite == target_u16
+                && offer.old_leaf_signature_key.as_slice() == leaf_pk
+                && offer.sending_epoch >= incarnation_start
+                && offer.not_before <= now_secs
+                && offer.not_after
+                    >= now_secs.saturating_add(REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS)
+        })
+        .collect();
+    candidates.sort_by(|a, b| offer_sort_key(a).cmp(&offer_sort_key(b)));
+
+    let validate = |chosen: &ReceivedReInitOffer, target: Option<&AppComponentSet>| {
+        let offer_wire = ReInitKeyPackageOfferV1 {
+            target_ciphersuite: target_u16,
+            sender_leaf_index: chosen.sender_leaf_index,
+            sending_epoch: chosen.sending_epoch,
+            key_package: chosen.key_package_bytes.clone(),
+        };
+        validate_reinit_offer_key_package(
+            crypto,
+            mls_group,
+            group,
+            &offer_wire,
+            ReInitOfferValidationContext {
+                sender_leaf_index: leaf_idx,
+                sender_id,
+                now_secs,
+                require_min_remaining_lifetime: true,
+                target_required_components: target,
+            },
+        )
+    };
+
+    if !allow_account_proof_fallback {
+        let Some(chosen) = candidates.pop() else {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_missing_valid_leaf_offer",
+            ));
+        };
+        let parsed_kp = validate(chosen, target_required_components)?;
+        return Ok((chosen, parsed_kp));
+    }
+
+    let mut last_err = None;
+    for chosen in candidates.into_iter().rev() {
+        match validate(chosen, target_required_components) {
+            Ok(parsed_kp) => return Ok((chosen, parsed_kp)),
+            Err(err) => {
+                // Only inspect older per-proof-set slots when the newest offer is
+                // otherwise valid for `G_old` and lacks only the transitioned
+                // account proof (never fall back on corrupt `0x8014` or KP bytes).
+                let proof_only_mismatch = matches!(
+                    err,
+                    EngineError::InvalidAccountIdentityProof(_)
+                        | EngineError::ReInitAuthorizationFailed(
+                            "reinit_offer_missing_required_capabilities"
+                        )
+                ) && validate(chosen, None).is_ok();
+                if !proof_only_mismatch {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or(EngineError::ReInitAuthorizationFailed(
+        "reinit_missing_valid_leaf_offer",
+    )))
 }
 
 pub(crate) fn record_valid_reinit_offer_in_group(
@@ -1076,8 +1341,10 @@ pub(crate) fn record_valid_reinit_offer_in_group(
             sender_id,
             now_secs,
             require_min_remaining_lifetime: false,
+            target_required_components: None,
         },
     )?;
+    let candidate_proofs = offer_account_proof_set_of_leaf(parsed_kp.leaf_node());
     let kp_ref = key_package_ref(&parsed_kp)?.as_slice().to_vec();
     let old_leaf = mls_group
         .member_at(LeafNodeIndex::new(sender_leaf_index))
@@ -1098,10 +1365,14 @@ pub(crate) fn record_valid_reinit_offer_in_group(
         not_after: parsed_kp.life_time().not_after(),
     };
 
+    // Retain the newest offer per carried AccountProofSet so a later V2-only
+    // offer never evicts an already-verified V3-bearing offer for the same slot.
     if let Some(existing) = group_record.reinit_offers.iter_mut().find(|existing| {
         existing.sender_leaf_index == candidate.sender_leaf_index
             && existing.old_leaf_signature_key == candidate.old_leaf_signature_key
             && existing.target_ciphersuite == candidate.target_ciphersuite
+            && offer_account_proof_set_from_kp_bytes(crypto, &existing.key_package_bytes)
+                == Some(candidate_proofs)
     }) {
         if offer_sort_key(&candidate) >= offer_sort_key(existing) {
             *existing = candidate;
@@ -1304,6 +1575,9 @@ impl<S: StorageProvider> Engine<S> {
         if let Some(reinitialized) = self.reinitialized_group_ids.as_ref() {
             return Ok(reinitialized.contains(group_id));
         }
+        if self.storage.reinit_successor(group_id)?.is_some() {
+            return Ok(true);
+        }
         Ok(self
             .stored_group_record(group_id)?
             .is_some_and(|group| group.reinitialized.is_some()))
@@ -1357,17 +1631,23 @@ impl<S: StorageProvider> Engine<S> {
             }
             if leaf_idx.u32() != own_leaf_index {
                 offer_required_leaves += 1;
-                let incarnation_start = leaf_incarnation_start(&group, leaf_idx.u32());
+                let account_identity = crate::identity::validated_member_id_of_leaf(leaf)?;
                 let leaf_pk = leaf.signature_key().as_slice();
-                let has_offer = group.reinit_offers.iter().any(|offer| {
-                    offer.sender_leaf_index == leaf_idx.u32()
-                        && offer.target_ciphersuite == target_u16
-                        && offer.old_leaf_signature_key.as_slice() == leaf_pk
-                        && offer.sending_epoch >= incarnation_start
-                        && offer.not_before <= now_secs
-                        && offer.not_after
-                            >= now_secs.saturating_add(REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS)
-                });
+                let has_offer = select_and_validate_reinit_offer(
+                    &self.crypto,
+                    SelectReInitOfferQuery {
+                        mls_group: &mls_group,
+                        group: &group,
+                        leaf_idx: leaf_idx.u32(),
+                        leaf_pk,
+                        sender_id: &account_identity,
+                        target_u16,
+                        now_secs,
+                        target_required_components: None,
+                        allow_account_proof_fallback: false,
+                    },
+                )
+                .is_ok();
                 if has_offer {
                     offer_ready_leaves += 1;
                 }
@@ -1542,7 +1822,23 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
 
-        // Look for a retained valid unconsumed offer meeting >= 604_800s remaining lifetime.
+        // Look for a retained valid unconsumed offer meeting >= 604_800s remaining lifetime
+        // and still matching current group required capabilities, account proofs, and local `0x8014` support.
+        let (req_extensions, req_proposals) = expected_required_capabilities_sets(&mls_group);
+        let required_now = required_app_components_of_group(&mls_group)?;
+        let mut required_components = required_now.ids;
+        required_components.extend([APP_COMPONENTS_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID]);
+        let group_proofs =
+            crate::account_identity_proof::required_account_proofs_of_group_extensions(
+                mls_group.extensions(),
+            )
+            .ok();
+        let own_v3 = self
+            .identity
+            .account_identity_proof_v3_for_ciphersuite(target_suite);
+        let locally_supports_wrap_key = self
+            .supported_app_components
+            .contains(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         let min_not_after = now_secs.saturating_add(REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS);
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
         for record in records {
@@ -1565,10 +1861,69 @@ impl<S: StorageProvider> Engine<S> {
             let Ok(kp_ref) = key_package_ref_from_slice(&record.key_package_ref) else {
                 continue;
             };
-            let bundle: Option<KeyPackageBundle> =
+            let Some(bundle): Option<KeyPackageBundle> =
                 OpenMlsStorageProvider::key_package(provider.storage(), &kp_ref)
-                    .map_err(|e| EngineError::Backend(format!("key_package lookup: {e:?}")))?;
-            if bundle.is_none() {
+                    .map_err(|e| EngineError::Backend(format!("key_package lookup: {e:?}")))?
+            else {
+                continue;
+            };
+            let kp = bundle.key_package();
+            let retained_leaf = kp.leaf_node();
+            if !leaf_meets_reinit_capabilities(
+                retained_leaf,
+                ProtocolVersion::Mls10,
+                target_suite,
+                &req_extensions,
+                &req_proposals,
+                &required_components,
+            )? {
+                continue;
+            }
+            if let Some((group_profile, proofs_now)) = group_proofs
+                && crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+                    retained_leaf,
+                    target_suite,
+                    group_profile,
+                    proofs_now,
+                    "retained reinit offer",
+                )
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(own_v3) = own_v3
+                && retained_leaf
+                    .extensions()
+                    .app_data_dictionary()
+                    .and_then(|d| d.dictionary().get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID))
+                    != Some(own_v3)
+            {
+                continue;
+            }
+            let leaf_advertises_0x8014 =
+                crate::capabilities::advertised_capabilities_of_leaf(retained_leaf)
+                    .app_components
+                    .contains(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+            let kp_target = crate::key_package::welcome_wrap_target_for_reinit_key_package(
+                kp,
+                &record.key_package_ref,
+            );
+            if locally_supports_wrap_key {
+                let Ok(Some(target)) = kp_target else {
+                    continue;
+                };
+                let wrap_sk_matches = self
+                    .storage
+                    .welcome_wrap_key(&record.key_package_ref)?
+                    .is_some_and(|w| {
+                        w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT
+                            && w.kem_id == target.kem_id
+                            && w.wrap_pk == target.wrap_pk
+                    });
+                if !leaf_advertises_0x8014 || !wrap_sk_matches {
+                    continue;
+                }
+            } else if leaf_advertises_0x8014 || !matches!(kp_target, Ok(None)) {
                 continue;
             }
             let mut answered_record = record.clone();
@@ -1765,6 +2120,7 @@ impl<S: StorageProvider> Engine<S> {
                 sender_id: self.identity.self_id(),
                 now_secs,
                 require_min_remaining_lifetime: false,
+                target_required_components: None,
             },
         )?;
         let pubkey = hex::encode(self.identity.self_id().as_slice());
@@ -1873,12 +2229,30 @@ impl<S: StorageProvider> Engine<S> {
         Ok(group)
     }
 
-    /// Stage an inline sole-proposal `ReInit` Commit (`C_old -> target_ciphersuite`) on `G_old`.
+    /// Stage an inline sole-proposal `ReInit` Commit (`C_old -> target_ciphersuite`) on `G_old`,
+    /// preserving `G_old`'s required account-identity proof components.
     pub fn prepare_reinit_commit(
         &mut self,
         group_id: &GroupId,
         target_ciphersuite: Ciphersuite,
         new_group_id: Option<GroupId>,
+    ) -> Result<SendResult, EngineError> {
+        self.prepare_reinit_commit_with_account_proof_transition(
+            group_id,
+            target_ciphersuite,
+            new_group_id,
+            ReInitAccountProofTransition::Preserve,
+        )
+    }
+
+    /// Stage an inline sole-proposal `ReInit` Commit (`C_old -> target_ciphersuite`) on `G_old`
+    /// with an explicit account-identity-proof transition in `ReInit.extensions`.
+    pub fn prepare_reinit_commit_with_account_proof_transition(
+        &mut self,
+        group_id: &GroupId,
+        target_ciphersuite: Ciphersuite,
+        new_group_id: Option<GroupId>,
+        account_proof_transition: ReInitAccountProofTransition,
     ) -> Result<SendResult, EngineError> {
         let group_id = group_id.clone();
         let _ = self.ensure_reinit_stageable(&group_id)?;
@@ -1927,11 +2301,44 @@ impl<S: StorageProvider> Engine<S> {
         }
         self.ensure_ciphersuite_supported(target_ciphersuite)?;
 
+        let mut new_required = required_app_components_of_group(&mls_group)?;
+        new_required.insert(GROUP_REINIT_COMPONENT_ID);
+        match account_proof_transition {
+            ReInitAccountProofTransition::Preserve => {}
+            ReInitAccountProofTransition::RequireV3AndKeepV2 => {
+                if !new_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID) {
+                    return Err(EngineError::ReInitAuthorizationFailed(
+                        "reinit_cannot_readd_account_identity_proof_v2",
+                    ));
+                }
+                new_required.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+            }
+            ReInitAccountProofTransition::RequireV3Only => {
+                new_required.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+                new_required
+                    .ids
+                    .remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+            }
+        }
+        let creator_proofs = self
+            .identity
+            .account_proof_set_for_ciphersuite(target_ciphersuite);
+        let target_proofs = crate::account_identity_proof::AccountProofSet {
+            v2: new_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+            v3: new_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        };
+        if !creator_proofs.satisfies(target_proofs) {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_creator_missing_required_account_proof",
+            ));
+        }
+
         let target_u16 = u16::from(target_ciphersuite);
         let now_secs = self.wall_clock.now().0;
         let own_leaf_index = mls_group.own_leaf_index().u32();
 
-        // Select & strictly verify every non-creator surviving leaf's >=7-day offer before staging.
+        // Select & strictly verify every non-creator surviving leaf's >=7-day offer
+        // against `ReInit.extensions` (`new_required`) before staging.
         let mut staged_offers = Vec::new();
         for (leaf_idx, leaf) in group_tree_leaves(&mls_group) {
             if leaf_idx.u32() == own_leaf_index {
@@ -1939,43 +2346,19 @@ impl<S: StorageProvider> Engine<S> {
             }
             let account_identity = crate::identity::validated_member_id_of_leaf(leaf)?;
             let leaf_pk = leaf.signature_key().as_slice();
-            let incarnation_start = leaf_incarnation_start(&group, leaf_idx.u32());
-            let mut candidates: Vec<&ReceivedReInitOffer> = group
-                .reinit_offers
-                .iter()
-                .filter(|offer| {
-                    offer.sender_leaf_index == leaf_idx.u32()
-                        && offer.target_ciphersuite == target_u16
-                        && offer.old_leaf_signature_key.as_slice() == leaf_pk
-                        && offer.sending_epoch >= incarnation_start
-                        && offer.not_before <= now_secs
-                        && offer.not_after
-                            >= now_secs.saturating_add(REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS)
-                })
-                .collect();
-            candidates.sort_by(|a, b| offer_sort_key(a).cmp(&offer_sort_key(b)));
-            let Some(chosen) = candidates.pop() else {
-                return Err(EngineError::ReInitAuthorizationFailed(
-                    "reinit_missing_valid_leaf_offer",
-                ));
-            };
-            // Re-run full cryptographic + lifetime + capability check on the chosen offer.
-            let offer_wire = ReInitKeyPackageOfferV1 {
-                target_ciphersuite: target_u16,
-                sender_leaf_index: chosen.sender_leaf_index,
-                sending_epoch: chosen.sending_epoch,
-                key_package: chosen.key_package_bytes.clone(),
-            };
-            let parsed_kp = validate_reinit_offer_key_package(
+            let (chosen, parsed_kp) = select_and_validate_reinit_offer(
                 &self.crypto,
-                &mls_group,
-                &group,
-                &offer_wire,
-                ReInitOfferValidationContext {
-                    sender_leaf_index: leaf_idx.u32(),
+                SelectReInitOfferQuery {
+                    mls_group: &mls_group,
+                    group: &group,
+                    leaf_idx: leaf_idx.u32(),
+                    leaf_pk,
                     sender_id: &account_identity,
+                    target_u16,
                     now_secs,
-                    require_min_remaining_lifetime: true,
+                    target_required_components: Some(&new_required),
+                    allow_account_proof_fallback: account_proof_transition
+                        != ReInitAccountProofTransition::Preserve,
                 },
             )?;
             staged_offers.push(StagedReInitCreatorOffer {
@@ -2023,9 +2406,7 @@ impl<S: StorageProvider> Engine<S> {
         let old_group_epoch = source_epoch.0.saturating_add(1);
         let new_epoch = EpochId(old_group_epoch);
 
-        // Build ReInit extensions preserving carried components, rotating 0x8004, setting 0x8010.
-        let mut new_required = required_app_components_of_group(&mls_group)?;
-        new_required.insert(GROUP_REINIT_COMPONENT_ID);
+        // Build ReInit extensions using `new_required`, rotating 0x8004, setting 0x8010.
         let mut new_dict = mls_group
             .extensions()
             .app_data_dictionary()
@@ -2593,8 +2974,9 @@ impl<S: StorageProvider> Engine<S> {
             return Err(EngineError::ReInitOfferLapsed);
         }
 
-        // Parse every staged offer KeyPackage before opening transaction.
+        // Parse every staged offer KeyPackage and extract its `0x8014` target before opening transaction.
         let mut parsed_kps = Vec::with_capacity(staged_offers.len());
+        let mut pq_wraps = Vec::with_capacity(staged_offers.len());
         for offer in &staged_offers {
             let msg_in = MlsMessageIn::tls_deserialize_exact(&offer.key_package_bytes)
                 .map_err(|e| EngineError::Serialize(format!("decode staged KP: {e:?}")))?;
@@ -2609,7 +2991,12 @@ impl<S: StorageProvider> Engine<S> {
                     LeafNodeLifetimePolicy::VerifyAt(now_secs),
                 )
                 .map_err(|_| EngineError::ReInitOfferLapsed)?;
+            let pq_wrap = crate::key_package::welcome_wrap_target_for_reinit_key_package(
+                &kp,
+                &offer.key_package_ref,
+            )?;
             parsed_kps.push(kp);
+            pq_wraps.push(pq_wrap);
         }
 
         let info_blob = tombstone
@@ -2629,11 +3016,16 @@ impl<S: StorageProvider> Engine<S> {
             .transpose()?;
         let mut creator_supported = self.supported_app_components.clone();
         creator_supported.insert(GROUP_REINIT_COMPONENT_ID);
-        let creator_leaf_exts = self.identity.leaf_extensions_for_with_reinit_proof(
+        let creator_leaf_instance = creator_supported
+            .contains(cgka_traits::app_components::LEAF_INSTANCE_COMPONENT_ID)
+            .then(|| crate::push_v2::generate_leaf_instance_id(&self.crypto))
+            .transpose()?;
+        let creator_leaf_exts = self.identity.leaf_extensions_for_with_options(
             new_ciphersuite,
             &creator_supported,
             own_device_tag,
             None,
+            creator_leaf_instance,
         )?;
         let leaf_caps = leaf_capabilities(
             &self.registry,
@@ -2703,6 +3095,7 @@ impl<S: StorageProvider> Engine<S> {
                         local_copy_install_epoch: EpochId(1),
                         self_removed_sibling_slots: Default::default(),
                         local_copy_welcome_created_at: None,
+                        local_copy_welcome_created_at_is_lower_bound: false,
                         device_roster_departures: Vec::new(),
                         leaf_incarnations: init_group_leaf_incarnations(&new_mls_group, EpochId(1)),
                         reinit_offers: Vec::new(),
@@ -2712,6 +3105,7 @@ impl<S: StorageProvider> Engine<S> {
                             old_group_epoch: tombstone.old_group_epoch,
                             welcome_digest: None,
                             epoch1_external_ratchet_tree: external_ratchet_tree.clone(),
+                            reinit_welcome_verified: false,
                         }),
                     };
                     crate::group_lifecycle::mirror_app_components_into_record(
@@ -2724,6 +3118,17 @@ impl<S: StorageProvider> Engine<S> {
                         &new_group,
                         &crate::group_lifecycle::committed_members(&new_mls_group),
                     )?;
+                    if !crate::app_components::group_requires_device_roster_extensions(
+                        new_mls_group.extensions(),
+                    )? {
+                        storage.record_group_reinit_lineage(&GroupReInitLineageEdge {
+                            predecessor_group_id: old_group_id.clone(),
+                            successor_group_id: new_group_id.clone(),
+                            old_group_epoch: tombstone.old_group_epoch,
+                            new_ciphersuite: u16::from(new_ciphersuite),
+                            authenticated_at: enrolled_at,
+                        })?;
+                    }
                     storage.put_invitation_admission(
                         &new_group_id,
                         Some(&cgka_traits::group::InvitationAdmission {
@@ -2758,9 +3163,14 @@ impl<S: StorageProvider> Engine<S> {
                             )
                         })?;
                         let split = SplitWelcome::from_mls_message(&welcome_out)?;
-                        for offer in &staged_offers {
+                        for (offer, pq_wrap) in staged_offers.iter().zip(pq_wraps) {
                             let ciphertext = split.for_key_package_ref(&offer.key_package_ref)?;
                             let relays = welcome_relays.clone().unwrap_or_default();
+                            let mut metadata = WelcomeMetadata::reinit_offer(
+                                offer.key_package_ref.clone(),
+                                relays,
+                            );
+                            metadata.pq_wrap = pq_wrap;
                             let outbound = OutboundWelcome {
                                 local_id: crate::message_processor::welcome_local_id(
                                     new_group_id.as_slice(),
@@ -2771,10 +3181,7 @@ impl<S: StorageProvider> Engine<S> {
                                     ciphertext,
                                     aad: vec![],
                                 },
-                                metadata: Some(WelcomeMetadata::reinit_offer(
-                                    offer.key_package_ref.clone(),
-                                    relays,
-                                )),
+                                metadata: Some(metadata),
                             };
                             let payload = StoredMessagePayload::UnsealedWelcome {
                                 welcome: outbound.clone(),
@@ -2825,6 +3232,9 @@ impl<S: StorageProvider> Engine<S> {
         );
         if let Some(guards) = self.reinit_guard_groups.as_mut() {
             guards.remove(old_group_id);
+        }
+        if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
+            reinitialized.insert(old_group_id.clone());
         }
         self.reindex_transport_group_id(&new_group_id);
 
@@ -2952,6 +3362,7 @@ impl<S: StorageProvider> Engine<S> {
                 key_package_event_id: deferred.key_package_event_id.clone(),
                 key_package_ref: deferred.key_package_ref.clone(),
                 ratchet_tree_reference: None,
+                pq_welcome: deferred.pq_welcome.clone(),
             },
             origin: welcome_msg.clone(),
         };

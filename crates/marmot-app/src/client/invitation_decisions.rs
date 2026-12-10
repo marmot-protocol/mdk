@@ -511,7 +511,7 @@ impl AppClient {
             return Ok(None);
         }
         let native = self.runtime.group_record(group_id)?;
-        if native.removed || native.unrecoverable || native.disbanded.is_some() {
+        if native.removed || native.unrecoverable || native.is_terminal() {
             return Ok(None);
         }
 
@@ -788,7 +788,7 @@ impl AppClient {
             } else if group.as_ref().is_none_or(|group| {
                 !group.pending_confirmation || group.self_membership != SelfMembership::Member
             }) || account.leave_request(&group_id)?.is_some()
-                || self.runtime.group_record(&group_id)?.disbanded.is_some()
+                || self.runtime.group_record(&group_id)?.is_terminal()
             {
                 // Canonical disband can retain a pending Member projection.
                 // Retire only this exact decision's work, not its retained value.

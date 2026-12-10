@@ -188,6 +188,11 @@ pub trait GroupStorage {
         Ok(None)
     }
 
+    /// Maximum `forgotten_at` reset cutoff across all locally forgotten groups.
+    fn max_group_local_reset_cutoff(&self) -> StorageResult<Option<crate::Timestamp>> {
+        Ok(None)
+    }
+
     /// Permit group insertion after a fully validated fresh Welcome. The caller
     /// must include this write in the same transaction as the MLS join. The
     /// cutoff remains intact; failed joins must roll back this transition.
@@ -260,6 +265,28 @@ pub trait GroupStorage {
         let _ = group_id;
         Ok(())
     }
+
+    /// Persist one cryptographically authenticated `G_old -> G_new` ReInit
+    /// lineage edge in protocol storage.
+    ///
+    /// Callers must pass only edges authenticated by OpenMLS `ReInit` commit,
+    /// resumption PSK binding, and `0x8010` validation for non-device groups.
+    /// Implementations must be idempotent for identical `(predecessor, successor)`
+    /// facts and reject conflicting overwrites or cycles.
+    fn record_group_reinit_lineage(
+        &self,
+        edge: &crate::group::GroupReInitLineageEdge,
+    ) -> StorageResult<()>;
+
+    /// Direct authenticated `ReInit` successor of `group_id`, if recorded.
+    fn reinit_successor(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<crate::group::GroupReInitLineageEdge>>;
+
+    /// List all persisted authenticated `G_old -> G_new` ReInit lineage edges.
+    fn list_group_reinit_lineage(&self)
+    -> StorageResult<Vec<crate::group::GroupReInitLineageEdge>>;
 }
 
 // ── CommittedRosterStorage ──────────────────────────────────────────────────
@@ -1142,6 +1169,10 @@ pub struct AccountDeviceSignerBinding {
     /// canonically in `account_identity_proof` for backward compatibility.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub account_identity_proofs: BTreeMap<u16, Vec<u8>>,
+    /// Durable hybrid PQ (`0x8011`) account identity proofs keyed by MLS
+    /// `Ciphersuite` wire value (`u16`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_identity_proofs_v3: BTreeMap<u16, Vec<u8>>,
 }
 
 impl AccountDeviceSignerBinding {
@@ -1154,6 +1185,7 @@ impl AccountDeviceSignerBinding {
             account_identity_proof: None,
             signature_public_keys: BTreeMap::new(),
             account_identity_proofs: BTreeMap::new(),
+            account_identity_proofs_v3: BTreeMap::new(),
         }
     }
 
@@ -1228,6 +1260,25 @@ impl AccountDeviceSignerBinding {
         } else {
             self.account_identity_proofs.remove(&ciphersuite);
         }
+    }
+
+    /// Return the persisted hybrid PQ (`0x8011`) account identity proof
+    /// component for `ciphersuite` (`Ciphersuite` wire value), if present.
+    #[must_use]
+    pub fn account_identity_proof_v3(&self, ciphersuite: u16) -> Option<&[u8]> {
+        self.account_identity_proofs_v3
+            .get(&ciphersuite)
+            .map(Vec::as_slice)
+    }
+
+    /// Record a validated hybrid PQ (`0x8011`) proof component for `ciphersuite`.
+    pub fn set_account_identity_proof_v3(&mut self, ciphersuite: u16, proof: Vec<u8>) {
+        self.account_identity_proofs_v3.insert(ciphersuite, proof);
+    }
+
+    /// Remove any stored hybrid PQ (`0x8011`) proof component for `ciphersuite`.
+    pub fn remove_account_identity_proof_v3(&mut self, ciphersuite: u16) {
+        self.account_identity_proofs_v3.remove(&ciphersuite);
     }
 }
 
@@ -1381,6 +1432,27 @@ impl fmt::Debug for StoredKeyPackageBundle {
 pub trait KeyPackageBundleStorage {
     fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>>;
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()>;
+
+    fn put_welcome_wrap_key(&self, _key: &crate::peeler::LocalWelcomeWrapKey) -> StorageResult<()> {
+        Err(StorageError::Backend(
+            "welcome wrap key storage is not implemented by this backend".into(),
+        ))
+    }
+
+    fn welcome_wrap_key(
+        &self,
+        _key_package_ref: &[u8],
+    ) -> StorageResult<Option<crate::peeler::LocalWelcomeWrapKey>> {
+        Ok(None)
+    }
+
+    fn list_welcome_wrap_keys(&self) -> StorageResult<Vec<crate::peeler::LocalWelcomeWrapKey>> {
+        Ok(Vec::new())
+    }
+
+    fn delete_welcome_wrap_key(&self, _key_package_ref: &[u8]) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 // ── PrivateKeyPackageStorage ───────────────────────────────────────────────
@@ -2418,6 +2490,7 @@ mod tests {
         let json = serde_json::to_string(&legacy_with_proof).unwrap();
         assert!(!json.contains("signature_public_keys"));
         assert!(!json.contains("account_identity_proofs"));
+        assert!(!json.contains("account_identity_proofs_v3"));
     }
 
     #[test]
@@ -2444,10 +2517,20 @@ mod tests {
         binding.set_account_identity_proof(0x0020, vec![0x20; 64]);
         binding.set_account_identity_proof(0x0021, vec![0x21; 64]);
         binding.set_account_identity_proof(0x0022, vec![0x22; 64]);
+        binding.set_account_identity_proof_v3(DEFAULT_CIPHERSUITE_ID, vec![0x31; 16]);
+        binding.set_account_identity_proof_v3(0x0020, vec![0x32; 16]);
 
         let encoded = serde_json::to_vec(&binding).unwrap();
         let decoded: AccountDeviceSignerBinding = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, binding);
+        assert_eq!(
+            decoded.account_identity_proof_v3(DEFAULT_CIPHERSUITE_ID),
+            Some(&[0x31; 16][..])
+        );
+        assert_eq!(
+            decoded.account_identity_proof_v3(0x0020),
+            Some(&[0x32; 16][..])
+        );
         assert_eq!(decoded.mls_signature_public_key, vec![0x01; 32]);
         assert!(
             !decoded

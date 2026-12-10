@@ -22,7 +22,8 @@ use cgka_engine::{ConvergenceClock, Engine, EngineBuilder};
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, DEVICE_ROSTER_COMPONENT_ID,
     GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
-    NostrRoutingV1, default_group_components, encode_nostr_routing_v1,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, default_group_components,
+    encode_nostr_routing_v1,
 };
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{
@@ -85,6 +86,8 @@ pub struct HarnessClient {
     device_roster_supported: bool,
     /// Whether this client's build advertises `marmot.group.reinit.v1`.
     reinit_supported: bool,
+    /// Whether this client's build advertises `marmot.transport.nostr.welcome-wrap-key.v1`.
+    welcome_wrap_key_supported: bool,
     /// Optional explicit ciphersuite list configured on the wrapped engine.
     supported_ciphersuites: Option<Vec<openmls_traits::types::Ciphersuite>>,
     completed_replay_probe_count: u64,
@@ -815,7 +818,9 @@ mod tests {
                     keys: client.signer.clone(),
                 }))
                 .protocol_profile(ProtocolProfile::Current)
-                .supported_app_components(harness_supported_app_components(false, false, false))
+                .supported_app_components(harness_supported_app_components(
+                    false, false, false, false,
+                ))
                 .peeler(Box::new(OpaquePeeler(NostrMlsPeeler::default())))
                 .build()
                 .unwrap(),
@@ -1363,6 +1368,7 @@ pub struct ClientBuilder {
     account_devices_supported: bool,
     device_roster_supported: bool,
     reinit_supported: bool,
+    welcome_wrap_key_supported: bool,
     supported_ciphersuites: Option<Vec<openmls_traits::types::Ciphersuite>>,
     #[cfg(test)]
     welcome_wrap_refusal: Option<Arc<AtomicBool>>,
@@ -1516,6 +1522,7 @@ impl ClientBuilder {
             account_devices_supported: false,
             device_roster_supported: false,
             reinit_supported: false,
+            welcome_wrap_key_supported: false,
             supported_ciphersuites: None,
             #[cfg(test)]
             welcome_wrap_refusal: None,
@@ -1583,6 +1590,12 @@ impl ClientBuilder {
         self
     }
 
+    /// Advertise `marmot.transport.nostr.welcome-wrap-key.v1` (`0x8014`).
+    pub fn welcome_wrap_key_supported(mut self, supported: bool) -> Self {
+        self.welcome_wrap_key_supported = supported;
+        self
+    }
+
     /// Override the supported MLS ciphersuite list passed to `EngineBuilder`.
     pub fn supported_ciphersuites(
         mut self,
@@ -1647,6 +1660,7 @@ impl ClientBuilder {
                 account_devices_supported: self.account_devices_supported,
                 device_roster_supported: self.device_roster_supported,
                 reinit_supported: self.reinit_supported,
+                welcome_wrap_key_supported: self.welcome_wrap_key_supported,
                 supported_ciphersuites: self.supported_ciphersuites.as_deref(),
             },
         );
@@ -1669,6 +1683,7 @@ impl ClientBuilder {
             account_devices_supported: self.account_devices_supported,
             device_roster_supported: self.device_roster_supported,
             reinit_supported: self.reinit_supported,
+            welcome_wrap_key_supported: self.welcome_wrap_key_supported,
             supported_ciphersuites: self.supported_ciphersuites,
             completed_replay_probe_count: 0,
             completed_engine_metrics: EngineMetricsSnapshot::default(),
@@ -1705,6 +1720,7 @@ struct HarnessEngineOptions<'a> {
     account_devices_supported: bool,
     device_roster_supported: bool,
     reinit_supported: bool,
+    welcome_wrap_key_supported: bool,
     supported_ciphersuites: Option<&'a [openmls_traits::types::Ciphersuite]>,
 }
 
@@ -1741,6 +1757,7 @@ fn build_harness_engine(
             options.account_devices_supported,
             options.device_roster_supported,
             options.reinit_supported,
+            options.welcome_wrap_key_supported,
         ))
         .peeler(peeler)
         .maintenance_sources(clock, entropy)
@@ -1803,6 +1820,7 @@ fn harness_supported_app_components(
     account_devices_supported: bool,
     device_roster_supported: bool,
     reinit_supported: bool,
+    welcome_wrap_key_supported: bool,
 ) -> Vec<u16> {
     let mut components = default_group_components();
     components.insert(NOSTR_ROUTING_COMPONENT_ID);
@@ -1814,6 +1832,9 @@ fn harness_supported_app_components(
     }
     if reinit_supported {
         components.insert(GROUP_REINIT_COMPONENT_ID);
+    }
+    if welcome_wrap_key_supported {
+        components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
     }
     components.into_iter().collect()
 }
@@ -2083,6 +2104,7 @@ impl HarnessClient {
                 account_devices_supported: self.account_devices_supported,
                 device_roster_supported: self.device_roster_supported,
                 reinit_supported: self.reinit_supported,
+                welcome_wrap_key_supported: self.welcome_wrap_key_supported,
                 supported_ciphersuites: self.supported_ciphersuites.as_deref(),
             },
         );
@@ -2489,6 +2511,7 @@ impl HarnessClient {
             Arc::new(self.signer.clone()),
             Arc::new(cgka_traits::SystemWallClock),
         )
+        .with_welcome_wrap_key_source(Arc::new(self.storage().clone()))
     }
 
     pub(crate) async fn try_confirm(

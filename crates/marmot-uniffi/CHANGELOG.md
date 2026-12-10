@@ -2,6 +2,27 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.23.0 - 2026-12-09
+
+### Breaking changes
+
+- Extended `AppInvitePlanSourceFfi` with `FoundingCreate`, `AppInviteTreeModeFfi` with `Reference`, `AppInvitePlanMemberFailureFfi` with `MissingRequiredCapabilities` / `BlobUploadFailed`, and `MarmotKitError` with `RatchetTreeBlobUploadFailed` (`#3516`).
+- `AppGroupHydrationQuarantineReasonFfi` adds `UnsupportedCiphersuite` (Swift `.unsupportedCiphersuite`, Kotlin `UNSUPPORTED_CIPHERSUITE`); exhaustive `switch` / `when` matches must handle it (`#3974`).
+- `InviteDeliveryProblemFfi` adds `ProofOfWorkRequired` (Swift `.proofOfWorkRequired`, Kotlin `PROOF_OF_WORK_REQUIRED`) for Welcomes refused by all answering inbox relays for NIP-13 proof of work even after MDK's bounded PoW pre-check and retry; exhaustive `switch` / `when` matches must handle it.
+
+### Added
+
+- `Marmot::abandon_uploaded_media` releases the staging of uploaded references a host will not admit after a Cancel or a terminal refusal. Without it, about 256 such uploads within a week blocked every media upload on the account until they expired (`#4102`).
+- `Marmot::send_prepared_media_reply_with_client_token` admits uploaded media as a reply to `target_message_id` with a stable client token and an optional captured draft revision, so a media reply and its retries no longer depend on `send_message_draft_with_client_token` and fail with `MessageDraftRevisionConflict` once the composer moves on (`#4103`).
+- `Marmot::submit_tagged_media` durably admits a kind-9 message with uploaded
+  attachments and application tags. Reusing the original client token and
+  payload recovers the same local send identity.
+- Added `AppExpiredInvitationFfi` and `Marmot::expired_invitations` / `Marmot::dismiss_expired_invitation` (`#3516`).
+
+### Changed
+
+- `begin_recovery_words` now returns 24 BIP-39 words (`RecoveryKeyVersion::V2`, `MLKEM768-X25519` / `HKDF-SHA384` / `ChaCha20Poly1305`), `begin_backup_restore` accepts both 24-word v2 and legacy 12-word v1 phrases, and `recovery_public_key_hex` carries variable-length hex (`2,446` chars for v2 `tagged_pk`, `64` chars for legacy v1) (`#3975`).
+
 ## 0.22.0 - 2026-12-06
 
 ### Breaking changes

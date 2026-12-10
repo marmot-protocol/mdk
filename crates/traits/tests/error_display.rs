@@ -99,6 +99,30 @@ fn typed_inbound_rejection_display_is_fixed_and_privacy_safe() {
         "transport input is addressed to another recipient"
     );
     assert_eq!(
+        PeelerError::NotAddressedToThisDevice.to_string(),
+        "transport input is not addressed to this device"
+    );
+    assert_eq!(
+        PeelerError::LegacyWelcomeRejected.to_string(),
+        "legacy kind 444 welcome rejected under strict PQ policy"
+    );
+    let peeler_busy = PeelerError::Storage(cgka_traits::StorageError::Busy("locked".into()));
+    assert_eq!(
+        peeler_busy.to_string(),
+        "peeler storage failure: backend busy: locked"
+    );
+    assert!(EngineError::Peeler(peeler_busy).is_transient());
+    assert!(
+        !EngineError::Peeler(PeelerError::Storage(cgka_traits::StorageError::Closed(
+            "closed".into()
+        )))
+        .is_transient()
+    );
+    assert_eq!(
+        EngineError::WelcomeAuthorBlocked.privacy_safe_kind(),
+        "welcome_author_blocked"
+    );
+    assert_eq!(
         TransportAdapterError::InvalidInboundEncoding.to_string(),
         "invalid inbound transport encoding"
     );

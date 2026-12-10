@@ -739,5 +739,32 @@ mod tests {
             bad_account.to_event_at(1_700_000_000),
             Err(TransportAdapterError::Publish(msg)) if msg.contains("32-byte Nostr pubkey")
         ));
+
+        let mut pq_pub = sample_publication();
+        pq_pub.account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
+        pq_pub.app_components.push("0x8014".into());
+        let pq_unsigned = pq_pub.to_event_at(1_700_000_001).unwrap();
+        let pq_signed = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_KEY_PACKAGE as u16),
+            pq_unsigned.content.clone(),
+        )
+        .tags(
+            pq_unsigned
+                .tags
+                .iter()
+                .cloned()
+                .map(Tag::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+        )
+        .custom_created_at(Timestamp::from_secs(1_700_000_001))
+        .finalize(&keys)
+        .unwrap();
+        let pq_event = NostrTransportEvent::from_nostr_event(&pq_signed).unwrap();
+        assert!(pq_event.tags.iter().any(|t| {
+            t.first().map(String::as_str) == Some(APP_COMPONENTS_TAG)
+                && t.iter().any(|v| v == "0x8014")
+        }));
+        assert!(pq_pub.matches_prepared_event(&pq_event).unwrap());
     }
 }
