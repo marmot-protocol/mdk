@@ -9,7 +9,7 @@ pub struct RuntimeBlockListSubscription {
     app: MarmotApp,
     label: String,
     revision: u64,
-    changes: watch::Receiver<HashMap<String, u64>>,
+    changes: watch::Receiver<HashMap<Vec<u8>, u64>>,
     stopping: watch::Receiver<bool>,
 }
 impl RuntimeBlockListSubscription {

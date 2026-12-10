@@ -666,12 +666,14 @@ impl MarmotApp {
 
 const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<usize>());
 
+type AccountStorages = HashMap<String, SqliteAccountStorage>;
+
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     block_list_commit_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
-    pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<String, u64>>>,
+    pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<Vec<u8>, u64>>>,
     /// The Welcome waves whose relay tasks run, across this app's clients:
     /// runtime shutdown keeps the relay plane up for them (mdk#3466 L3).
     pub(crate) welcome_waves_in_flight: client::welcome_waves::WelcomeWavesInFlight,
@@ -716,7 +718,7 @@ pub(crate) struct MarmotAppInner {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) unvouched_relay_replies: bool,
     pub(crate) config: MarmotAppConfig,
-    pub(crate) account_storages: Arc<Mutex<HashMap<String, SqliteAccountStorage>>>,
+    pub(crate) account_storages: Arc<Mutex<AccountStorages>>,
     /// Per account, when an open of its database last applied a migration;
     /// see [`MarmotApp::account_open_progress`].
     pub(crate) account_open_progress: Arc<Mutex<HashMap<String, Arc<AccountOpenProgress>>>>,
@@ -9223,12 +9225,22 @@ impl MarmotApp {
         label: &str,
         storage: &SqliteAccountStorage,
     ) -> bool {
-        self.inner
-            .account_storages
+        Self::lock_current_account_storage(&self.inner.account_storages, label, storage).is_some()
+    }
+
+    /// Hold the cache entry stable until the caller publishes its result.
+    fn lock_current_account_storage<'a>(
+        storages: &'a Mutex<AccountStorages>,
+        label: &str,
+        storage: &SqliteAccountStorage,
+    ) -> Option<std::sync::MutexGuard<'a, AccountStorages>> {
+        let storages = storages
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        storages
             .get(label)
             .is_some_and(|cached| cached.shares_connection_with(storage))
+            .then_some(storages)
     }
 
     /// Evict every in-memory handle and warm flag bound to `label`.
