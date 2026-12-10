@@ -611,3 +611,82 @@ fn canonical_filters_match_historical_row_casing_without_changing_cursor_order()
     }
     assert_eq!(slots, vec![0, 1, 2]);
 }
+
+#[test]
+fn a_stitched_chat_selects_every_hop_and_names_its_head() {
+    let s = SqliteAccountStorage::in_memory().unwrap();
+    seed(&s, "aa", 1, 1, 8);
+    seed(&s, "bb", 2, 1, 9);
+    seed(&s, "cc", 3, 1, 7);
+    s.stitch_reinit_chat_for_test("aa", "bb");
+    for chat in ["aa", "bb"] {
+        let page = s
+            .app_storage()
+            .account_attachment_history_page(
+                &AccountAttachmentQuery {
+                    groups: vec![chat.into()],
+                    ..Default::default()
+                },
+                100,
+                None,
+            )
+            .unwrap();
+        let entries: Vec<_> = page
+            .entries
+            .iter()
+            .map(|e| (e.group_id_hex.as_str(), e.attachment.message_id_hex.clone()))
+            .collect();
+        assert_eq!(
+            entries,
+            [("bb", format!("{:064x}", 2)), ("bb", format!("{:064x}", 1))]
+        );
+    }
+    let all = s
+        .app_storage()
+        .account_attachment_history_page(&AccountAttachmentQuery::default(), 100, None)
+        .unwrap();
+    assert_eq!(
+        all.entries
+            .iter()
+            .map(|e| e.group_id_hex.as_str())
+            .collect::<Vec<_>>(),
+        ["bb", "bb", "cc"]
+    );
+}
+
+#[test]
+fn a_stitch_restarts_account_cursors_taken_before_it() {
+    let s = SqliteAccountStorage::in_memory().unwrap();
+    for id in 0..3 {
+        seed(&s, "aa", id, 1, 8);
+    }
+    let all = AccountAttachmentQuery::default();
+    let selected = AccountAttachmentQuery {
+        groups: vec!["bb".into()],
+        ..Default::default()
+    };
+    let app = s.app_storage();
+    let before_all = app.account_attachment_history_page(&all, 1, None).unwrap();
+    let before_selected = app
+        .account_attachment_history_page(&selected, 1, None)
+        .unwrap();
+    // The successor holds no attachments, so no attachment row changes.
+    s.stitch_reinit_chat_for_test("aa", "bb");
+    let version = app.account_attachment_history_version().unwrap();
+    for (query, before) in [(&all, &before_all), (&selected, &before_selected)] {
+        // The selection's page scanned past A's rows before they joined it.
+        assert!(before.next_cursor.is_some());
+        assert!(version.requires_restart_since(&before.version));
+        assert!(matches!(
+            app.account_attachment_history_page(query, 1, before.next_cursor.as_ref()),
+            Err(AccountAttachmentHistoryError::RestartRequired)
+        ));
+    }
+    assert_eq!(
+        app.account_attachment_history_page(&selected, 100, None)
+            .unwrap()
+            .entries
+            .len(),
+        3
+    );
+}

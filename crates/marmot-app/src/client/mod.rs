@@ -7507,6 +7507,7 @@ impl AppClient {
         group_id: &GroupId,
         reference: MediaAttachmentReference,
     ) -> Result<EncryptedMediaDownloadHttp, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         // The current group policy governs fetch endpoints, but the retained
@@ -7514,6 +7515,23 @@ impl AppClient {
         // row contains its source-epoch exporter. Adopted V1 -> V2 migration
         // deliberately leaves historical V1 references as V1.
         let reference_version = EncryptedMediaVersion::parse(&reference.version)?;
+        // Secrets are keyed by the ReInit hop the message was sent in, and
+        // epochs restart at each ReInit, so the hop comes from the chat's
+        // attachment history; the head when no earlier hop names this file.
+        let ciphertext_sha256 = reference.ciphertext_sha256.to_ascii_lowercase();
+        let key_group_id = match self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .attachment_ciphertext_hop(
+                &hex::encode(group_id.as_slice()),
+                reference.source_epoch,
+                &ciphertext_sha256,
+            )? {
+            Some(hop) => GroupId::new(hex::decode(hop)?),
+            None => group_id.clone(),
+        };
+        let group_id = &key_group_id;
         // The host names no message, so an imported message's file opens with
         // the chat's one imported key for its ciphertext (mdk#2628 4.2a), and
         // only when the epoch's secret is unavailable here.
@@ -7529,7 +7547,7 @@ impl AppClient {
                 .app_storage()
                 .imported_media_file_key_for_ciphertext(
                     &hex::encode(group_id.as_slice()),
-                    &reference.ciphertext_sha256.to_ascii_lowercase(),
+                    &ciphertext_sha256,
                 )? {
                 Some(key) => MediaDownloadKey::File(key),
                 None => return Err(error),

@@ -1,0 +1,3 @@
+### Changed
+
+- **Attachments follow `ReInit` continuity (`marmot-app`, `storage-sqlite`)**: Attachment history pages every hop of a stitched chat, newest hop first, under a version and cursor that restart when the chat is stitched again; the account-wide attachment history selects every hop of a selected chat and names entries by the current head. Local asset lookups, handoffs, transfer snapshots, download requests and `download_media` accept the head or any predecessor and reach the hop (and media epoch secret) each attachment was sent in. Storage usage reports a stitched chat once under its head, and removing a chat's attachments covers every hop (`Part of #3976`).

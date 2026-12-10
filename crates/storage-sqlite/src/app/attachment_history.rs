@@ -27,12 +27,22 @@ pub struct AttachmentHistoryEntry {
     pub emoji_tags: Vec<Vec<String>>,
 }
 
-/// Opaque account/group version. Compare for equality, never interpret as a count.
-/// Changes in other groups do not invalidate this version. Empty versions are
+/// Opaque account/chat version. Compare for equality, never interpret as a count.
+/// Changes in other chats do not invalidate this version. Empty versions are
 /// fenced by the store identity too. Group removal/recreation gets a new generation.
+/// A chat continued through `ReInit` is versioned by its current head and every
+/// hop of its chain, so a new stitch requires a restart.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AttachmentHistoryVersion {
     store_epoch: Vec<u8>,
+    /// The chat's current head.
+    group: String,
+    /// Every hop of the chat's `ReInit` chain, oldest first; the head is last.
+    hops: Vec<HopVersion>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HopVersion {
     group: String,
     generation: Option<Vec<u8>>,
     revision: i64,
@@ -46,14 +56,20 @@ impl AttachmentHistoryVersion {
     pub fn requires_restart_since(&self, previous: &Self) -> bool {
         self.store_epoch != previous.store_epoch
             || self.group != previous.group
-            || self.generation != previous.generation
-            || self.revision != previous.revision
+            || self.hops.len() != previous.hops.len()
+            || self.hops.iter().zip(&previous.hops).any(|(hop, old)| {
+                hop.group != old.group
+                    || hop.generation != old.generation
+                    || hop.revision != old.revision
+            })
     }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct AttachmentHistoryCursor {
     version: AttachmentHistoryVersion,
+    /// The chain hop holding the last returned slot.
+    hop: String,
     key: SortKey,
 }
 
@@ -140,12 +156,13 @@ fn page_sql(cursor: bool) -> String {
         LIMIT ?2")
 }
 
+/// The version of `group`'s chat: its `ReInit` head and every hop of the chain.
 fn version_tx(
     conn: &Connection,
     group: &str,
 ) -> Result<AttachmentHistoryVersion, AttachmentHistoryError> {
-    let group = canonical_group_id_hex(group);
-    let group = group.as_ref();
+    let head = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, group)?;
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, &head)?;
     let store_epoch = conn
         .query_row_cached(
             "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
@@ -153,22 +170,31 @@ fn version_tx(
             |r| r.get(0),
         )
         .storage()?;
-    let group_version: Option<(Vec<u8>, i64, i64)> = conn
-        .query_row_cached(
-            "SELECT generation,revision,additions FROM attachment_history_versions WHERE group_id_hex=?1",
-            [group],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .storage()?;
-    let (generation, revision, additions) =
-        group_version.map_or((None, 0, 0), |(g, r, a)| (Some(g), r, a));
+    let hops = chain
+        .into_iter()
+        .map(|hop| {
+            let hop_version: Option<(Vec<u8>, i64, i64)> = conn
+                .query_row_cached(
+                    "SELECT generation,revision,additions FROM attachment_history_versions WHERE group_id_hex=?1",
+                    [&hop],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .storage()?;
+            let (generation, revision, additions) =
+                hop_version.map_or((None, 0, 0), |(g, r, a)| (Some(g), r, a));
+            Ok(HopVersion {
+                group: hop,
+                generation,
+                revision,
+                additions,
+            })
+        })
+        .collect::<Result<Vec<_>, AttachmentHistoryError>>()?;
     Ok(AttachmentHistoryVersion {
         store_epoch,
-        group: group.to_owned(),
-        generation,
-        revision,
-        additions,
+        group: head,
+        hops,
     })
 }
 
@@ -182,8 +208,9 @@ impl SqliteAppStorage {
         reaction: &str,
         now: u64,
     ) -> Result<Vec<AttachmentHistoryEntry>, StorageError> {
-        let group = canonical_group_id_hex(group);
         self.connection.with_deferred_read_only(|conn| {
+            let group =
+                crate::app::reinit_lineage::message_hop_or_group_hex_tx(conn, group, reaction)?;
             let mut stmt = conn.prepare_cached("SELECT 1 AS reaction_artwork,h.message_id_hex,h.attachment_index,h.source_message_id_hex,
                 h.source_epoch,h.sender,h.timeline_at,h.received_at,h.slot_json,
                 (SELECT json_group_array(json(e.value) ORDER BY CAST(e.key AS INTEGER)) FROM json_each(a.tags_json) e
@@ -199,8 +226,50 @@ impl SqliteAppStorage {
                   AND h.attachment_index<100 AND length(CAST(h.slot_json AS BLOB))<=16384
                   AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?3)
                 ORDER BY h.attachment_index LIMIT 100").storage()?;
-            stmt.query_map(rusqlite::params![group.as_ref(),reaction,crate::u64_to_i64(now)?],entry_from_row)
+            stmt.query_map(rusqlite::params![group.as_str(),reaction,crate::u64_to_i64(now)?],entry_from_row)
                 .storage()?.collect::<Result<Vec<_>,_>>().storage()
+        })
+    }
+
+    /// The newest hop of `group_id_hex`'s `ReInit` chain whose attachment
+    /// history holds a slot naming `ciphertext_sha256_hex` at `source_epoch`.
+    /// `None` when the chat has no chain or no hop names it. Media secrets
+    /// are keyed by the hop a message was sent in, and epochs restart at each
+    /// `ReInit`, so a download named only by its reference finds its hop here.
+    pub fn attachment_ciphertext_hop(
+        &self,
+        group_id_hex: &str,
+        source_epoch: u64,
+        ciphertext_sha256_hex: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let epoch = crate::u64_to_i64(source_epoch)?;
+        let needle = format!(
+            "ciphertext_sha256 {}",
+            ciphertext_sha256_hex.to_ascii_lowercase()
+        );
+        self.connection.with_deferred_read_only(|conn| {
+            let chain =
+                crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group_id_hex)?;
+            if chain.len() <= 1 {
+                return Ok(None);
+            }
+            for hop in chain.iter().rev() {
+                let named: bool = conn
+                    .query_row_cached(
+                        "SELECT EXISTS(SELECT 1 FROM attachment_history h, json_each(
+                            CASE WHEN json_valid(h.slot_json) AND json_type(h.slot_json)='array'
+                            THEN h.slot_json ELSE '[]' END) e
+                         WHERE h.group_id_hex=?1 AND h.source_epoch=?2
+                           AND e.type='text' AND lower(e.value)=?3)",
+                        rusqlite::params![hop, epoch, needle],
+                        |r| r.get(0),
+                    )
+                    .storage()?;
+                if named {
+                    return Ok(Some(hop.clone()));
+                }
+            }
+            Ok(None)
         })
     }
 
@@ -230,6 +299,8 @@ impl SqliteAppStorage {
     /// Restart from None and replace old pages on StaleCursor; never append a fresh
     /// first page to an old collection. Local pending/failed sends, deleted and
     /// convergence-invalidated rows are excluded. Retention follows source pruning.
+    /// A chat continued through `ReInit` pages every hop of its chain, newest
+    /// hop first, whichever hop `group_id_hex` names.
     pub fn attachment_history_page(
         &self,
         group_id_hex: &str,
@@ -244,58 +315,90 @@ impl SqliteAppStorage {
         self.connection.with_deferred_read_only(|conn| {
             let version = version_tx(conn, group_id_hex)?;
             if let Some(cursor) = cursor {
-                if cursor.version.store_epoch != version.store_epoch
-                    || cursor.version.group != version.group
-                {
+                if cursor.version.store_epoch != version.store_epoch {
                     return Err(AttachmentHistoryError::CursorMismatch);
+                }
+                if cursor.version.group != version.group {
+                    // A chat stitched into this one since the cursor was taken
+                    // restarts under its head; any other chat is a mismatch.
+                    return Err(
+                        if version
+                            .hops
+                            .iter()
+                            .any(|hop| hop.group == cursor.version.group)
+                        {
+                            AttachmentHistoryError::StaleCursor
+                        } else {
+                            AttachmentHistoryError::CursorMismatch
+                        },
+                    );
                 }
                 if version.requires_restart_since(&cursor.version) {
                     return Err(AttachmentHistoryError::StaleCursor);
                 }
             }
-            let mut params = vec![
-                Value::Text(group_id_hex.to_owned()),
-                Value::Integer((limit + 1) as i64),
-            ];
-            if let Some(cursor) = cursor {
-                let k = &cursor.key;
-                params.extend([
-                    Value::Integer(k.class),
-                    Value::Integer(k.primary),
-                    Value::Integer(k.phase),
-                    Value::Integer(k.at),
-                    Value::Text(k.message.clone()),
-                    Value::Integer(k.attachment_order),
-                ]);
+            // Every slot of a later hop sorts above every slot of an earlier
+            // one (as the stitched timeline orders them), so the chat pages
+            // hop by hop, newest first, each with its own indexed seek.
+            let start = match cursor {
+                Some(cursor) => version
+                    .hops
+                    .iter()
+                    .position(|hop| hop.group == cursor.hop)
+                    .ok_or(AttachmentHistoryError::CursorMismatch)?,
+                None => version.hops.len() - 1,
+            };
+            let mut rows = Vec::new();
+            for (index, hop) in version.hops[..=start].iter().enumerate().rev() {
+                let seek = cursor.filter(|_| index == start).map(|cursor| &cursor.key);
+                let mut params = vec![
+                    Value::Text(hop.group.clone()),
+                    Value::Integer((limit + 1 - rows.len()) as i64),
+                ];
+                if let Some(k) = seek {
+                    params.extend([
+                        Value::Integer(k.class),
+                        Value::Integer(k.primary),
+                        Value::Integer(k.phase),
+                        Value::Integer(k.at),
+                        Value::Text(k.message.clone()),
+                        Value::Integer(k.attachment_order),
+                    ]);
+                }
+                let mut stmt = conn.prepare_cached(&page_sql(seek.is_some())).storage()?;
+                let hop_rows = stmt
+                    .query_map(params_from_iter(params), |r| {
+                        let key = SortKey {
+                            class: r.get(0)?,
+                            primary: r.get(1)?,
+                            phase: r.get(2)?,
+                            at: r.get(3)?,
+                            message: r.get(4)?,
+                            attachment_order: r.get(5)?,
+                        };
+                        let entry = entry_from_row(r)?;
+                        Ok((hop.group.clone(), key, entry))
+                    })
+                    .storage()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .storage()?;
+                rows.extend(hop_rows);
+                if rows.len() > limit {
+                    break;
+                }
             }
-            let mut stmt = conn.prepare_cached(&page_sql(cursor.is_some())).storage()?;
-            let rows = stmt
-                .query_map(params_from_iter(params), |r| {
-                    let key = SortKey {
-                        class: r.get(0)?,
-                        primary: r.get(1)?,
-                        phase: r.get(2)?,
-                        at: r.get(3)?,
-                        message: r.get(4)?,
-                        attachment_order: r.get(5)?,
-                    };
-                    let entry = entry_from_row(r)?;
-                    Ok((key, entry))
-                })
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?;
             let has_more = rows.len() > limit;
             let mut entries = Vec::with_capacity(rows.len().min(limit));
-            let mut last_key = None;
-            for (key, entry) in rows.into_iter().take(limit) {
-                last_key = Some(key);
+            let mut last = None;
+            for (hop, key, entry) in rows.into_iter().take(limit) {
+                last = Some((hop, key));
                 entries.push(entry);
             }
-            let next_cursor = last_key
+            let next_cursor = last
                 .filter(|_| has_more)
-                .map(|key| AttachmentHistoryCursor {
+                .map(|(hop, key)| AttachmentHistoryCursor {
                     version: version.clone(),
+                    hop,
                     key,
                 });
             Ok(AttachmentHistoryPage {
