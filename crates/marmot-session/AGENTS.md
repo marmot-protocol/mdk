@@ -105,7 +105,8 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     advertises the target, commit a new delay after every other leaf holds an offer, and restart or cancel when
     either changes. Each send reads readiness again. Members answer a `kind 462` from `note_reinit_events`
     (in memory: a lost answer is asked again). Phase 2 is ungated: the primary creator of any settled `ReInit`
-    completes it from the engine tombstone (`reinit_phase2_owed_group_ids`).
+    completes it from the engine tombstone (`reinit_phase2_owed_group_ids`). The runtime reads that list when it is
+    built, so a Phase 2 owed across a restart wakes maintenance, and an idle device with none stays quiet.
   - `runtime/removed_slot_expiry.rs` — maintenance drops `removed` slot records 30 days after their `rejected_at`, by
     this device's clock (device-roster-v1.md), in one roster update after the KeyPackage steps. `not_me` records stay.
   - `runtime/sign_in_rejection.rs` — the host's rejected sign-ins (mdk#2628 3.2) as `not_me` rejected slots, in one

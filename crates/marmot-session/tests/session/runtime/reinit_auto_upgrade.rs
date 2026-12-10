@@ -399,12 +399,12 @@ mod reinit_auto_upgrade {
         }
     }
 
-    /// The whole upgrade of a direct message with both devices configured for
-    /// `0x0020`: a request after the first delay, Bob's offer on his own, the
-    /// `ReInit` Commit after a second delay, and once it settles `G_new` with a
-    /// Welcome for Bob.
-    #[tokio::test]
-    async fn an_admin_device_upgrades_a_ready_direct_message_after_its_delays() {
+    /// A direct message upgraded through Phase 1 by the automatic steps:
+    /// a request after the first delay, Bob's offer on his own, and the
+    /// `ReInit` Commit after a second delay, settled on both devices before
+    /// Alice's next pass. Returns the tombstone and the wall time Bob's offer
+    /// arrived.
+    async fn settled_direct_message() -> (ReInitFixture, cgka_traits::group::ReInitTombstone, u64) {
         use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
         let suites = [DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE];
         let tiers = ReInitAutoUpgradeTiers {
@@ -473,6 +473,16 @@ mod reinit_auto_upgrade {
             .unwrap()
             .reinitialized
             .expect("Alice's copy settled Reinitialized");
+        (fixture, tombstone, answered)
+    }
+
+    /// The whole upgrade of a direct message with both devices configured for
+    /// `0x0020`: a request after the first delay, Bob's offer on his own, the
+    /// `ReInit` Commit after a second delay, and once it settles `G_new` with a
+    /// Welcome for Bob.
+    #[tokio::test]
+    async fn an_admin_device_upgrades_a_ready_direct_message_after_its_delays() {
+        let (mut fixture, tombstone, answered) = settled_direct_message().await;
         // The DM's founding Welcome, retried now that Bob has an inbox route.
         let bob_id = fixture.bob.runtime.session().self_id();
         let before = fixture.alice.welcomes_to(&bob_id);
@@ -716,5 +726,28 @@ mod reinit_auto_upgrade {
         let schedule = state.reinit_auto_upgrade.expect("scheduled");
         assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
         assert_eq!(schedule.due_at, Timestamp(noticed + REINIT_DELAY_SECS));
+    }
+
+    /// A restart between Phase 1 settling and Phase 2 leaves only the
+    /// engine's tombstone: the reopened device's maintenance is due at once,
+    /// with no other live group to wake it, and its pass creates `G_new`.
+    #[tokio::test]
+    async fn a_restart_before_phase_2_keeps_it_due() {
+        let (fixture, tombstone, answered) = settled_direct_message().await;
+        let mut fixture = fixture.restart_alice(false);
+        let session = fixture.alice.runtime.session();
+        assert!(session.live_group_ids().unwrap().is_empty(), "only G_old, terminal");
+        assert!(
+            fixture.alice.runtime.maintenance_due(&[]).unwrap().retry_while_owed,
+            "the owed Phase 2 wakes maintenance"
+        );
+
+        fixture.run_at(answered + REINIT_DELAY_SECS + 1).await;
+        let session = fixture.alice.runtime.session();
+        assert!(session.reinit_phase2_owed_group_ids().unwrap().is_empty());
+        assert_eq!(
+            session.group_ciphersuite_id(&tombstone.new_group_id).unwrap(),
+            REINIT_PQ_SUITE
+        );
     }
 }

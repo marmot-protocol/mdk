@@ -568,18 +568,16 @@ where
         Ok(())
     }
 
-    /// Complete Phase 2 of every settled `ReInit` this device won, read from
-    /// the engine on the first pass and after a group settles
-    /// `Reinitialized`. A failure is retried on the next pass.
+    /// Complete Phase 2 of every settled `ReInit` this device won, while one
+    /// may be owed. A failed read or Phase 2 is retried on the next pass.
     pub(super) async fn complete_owed_reinit_phase2(
         &mut self,
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
-        if self.reinit_phase2_checked && !self.reinit_phase2_owed {
+        if !self.reinit_phase2_owed {
             return Ok(());
         }
-        // A failed read is tried again on the next pass; it does not stop
-        // the rest of maintenance.
+        // A failed read stays owed; it does not stop the rest of maintenance.
         let owed = match self.session.reinit_phase2_owed_group_ids() {
             Ok(owed) => owed,
             Err(error) => {
@@ -592,7 +590,6 @@ where
                 return Ok(());
             }
         };
-        self.reinit_phase2_checked = true;
         self.reinit_phase2_owed = false;
         for group_id in owed {
             let completed = boxed(|| async {
@@ -620,9 +617,7 @@ where
     }
 
     /// Whether this module owes work with no stored time, for
-    /// [`Self::maintenance_due`]: an answer, or a Phase 2 that came due or
-    /// failed. The first pass's read is not owed work: with no `ReInit`
-    /// settled it would keep an idle device's maintenance due.
+    /// [`Self::maintenance_due`]: an answer, or a Phase 2.
     pub(super) fn reinit_work_owed(&self) -> bool {
         self.reinit_phase2_owed || !self.reinit_offers_owed.is_empty()
     }

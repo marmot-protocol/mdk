@@ -1002,11 +1002,9 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// The latest received `kind 462` per group that this device owes a
     /// `kind 463` answer to. In memory only: the admin asks again.
     reinit_offers_owed: HashMap<GroupId, reinit_auto_upgrade::OwedReInitOffer>,
-    /// Whether this runtime has read the engine for `ReInit` Phase 2s this
-    /// device owes; the first maintenance pass does.
-    reinit_phase2_checked: bool,
-    /// Whether a Phase 2 may have come due since that read: a group settled
-    /// `Reinitialized`, or a Phase 2 failed.
+    /// Whether a `ReInit` Phase 2 this device owes may be outstanding: read
+    /// from the engine's settled tombstones when the runtime is built, then
+    /// set by a group settling `Reinitialized` or a Phase 2 or read failing.
     reinit_phase2_owed: bool,
     /// Secondary maintenance writes must not discard committed session effects.
     /// Keep their group-scoped reconciliation owned until a quiet retry succeeds.
@@ -1108,6 +1106,11 @@ where
         routing: R,
         key_packages: K,
     ) -> Self {
+        // A restart leaves only the engine's tombstone to say a Phase 2 is
+        // owed; an unreadable answer counts as owed so maintenance retries.
+        let reinit_phase2_owed = session
+            .reinit_phase2_owed_group_ids()
+            .map_or(true, |owed| !owed.is_empty());
         Self {
             audit: session.audit_recorder().clone(),
             session,
@@ -1137,8 +1140,7 @@ where
             account_devices_activation_due: HashMap::new(),
             reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::default(),
             reinit_offers_owed: HashMap::new(),
-            reinit_phase2_checked: false,
-            reinit_phase2_owed: false,
+            reinit_phase2_owed,
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),
