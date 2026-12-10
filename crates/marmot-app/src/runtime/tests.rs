@@ -1950,6 +1950,8 @@ fn timeline_window(
         page,
         window_limit,
         generation: 0,
+        prune_revision: 0,
+        pruned_upper_bound: None,
     }
 }
 
@@ -1969,6 +1971,7 @@ fn timeline_window_handle(
             )]))),
             label,
             storage,
+            policy: Arc::default(),
             turn: tokio::sync::RwLock::new(()),
         }),
     }
@@ -1996,13 +1999,13 @@ fn timeline_subscription_with(
         .store_epoch;
     let subscription = RuntimeTimelineMessagesSubscription {
         policy_window_size,
-        policy_commit: Arc::default(),
         window,
         updates,
         stopping,
         block_changes,
         policy_store_epoch,
         read_policy_revision: 0,
+        read_prune_revision: 0,
         pending_read: None,
         priority_refresh: None,
         closed: false,
@@ -2217,7 +2220,14 @@ fn timeline_subscription_receive_timeout() {
                         } else {
                             "sender-2"
                         };
-                        let commit = subscription.policy_commit.clone().lock_owned().await;
+                        let commit = subscription
+                            .window
+                            .source
+                            .policy
+                            .block_commit
+                            .clone()
+                            .lock_owned()
+                            .await;
                         assert!(
                             storage
                                 .adopt_block_list(
@@ -2277,13 +2287,15 @@ fn timeline_subscription_receive_timeout() {
                         blocker.await.unwrap().unwrap();
                         assert!(matches!(
                             paginate.await,
-                            Err(AppError::AccountHome(marmot_account::AccountHomeError::UnknownAccount(label)))
-                                if label == "alice"
+                            Err(AppError::Storage(
+                                cgka_traits::storage::StorageError::Closed(_)
+                            ))
                         ));
                         assert!(matches!(
                             window.paginate_forwards(0).await,
-                            Err(AppError::AccountHome(marmot_account::AccountHomeError::UnknownAccount(label)))
-                                if label == "alice"
+                            Err(AppError::Storage(
+                                cgka_traits::storage::StorageError::Closed(_)
+                            ))
                         ));
                         assert!(subscription.recv().await.is_none());
                         assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old"]);
@@ -2320,6 +2332,259 @@ fn timeline_subscription_receive_timeout() {
                 }
             }
         });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let account = app.account_home().create_account("alice").unwrap();
+    let mut state = app.load_state("alice").unwrap();
+    for (group, route) in [("aa", 0xaa), ("bb", 0xbb)] {
+        state.groups.push(AppGroupRecord::new(
+            group.into(),
+            crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
+                nostr_group_id: [route; 32],
+                relays: vec!["wss://relay.example".into()],
+            })
+            .unwrap(),
+            "Timeline".into(),
+            String::new(),
+            crate::AppGroupImageInput::default(),
+            crate::groups::AppGroupAdminPolicyComponent::new(Vec::new()),
+            crate::groups::AppGroupMessageRetentionComponent::disabled(),
+        ));
+    }
+    app.save_state(&state).unwrap();
+    let runtime = app.runtime();
+    let query = TimelineMessageQuery {
+        group_id_hex: Some("aa".into()),
+        pagination: storage_sqlite::TimelinePagination {
+            limit: Some(2),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let record_in = |group: &str, id: &str, at, retention| {
+        app.record_account_app_event_at(
+            "alice",
+            &AppMessageProjection {
+                authority: None,
+                message_id_hex: id.to_owned(),
+                source_message_id_hex: None,
+                direction: "received".into(),
+                group_id_hex: group.to_owned(),
+                sender: account.account_id_hex.clone(),
+                plaintext: id.to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: Vec::new(),
+                source_epoch: Some(7),
+                retention,
+                recorded_at: Some(at),
+                origin_commit_id: None,
+                moderation_grant: false,
+            },
+            at,
+        )
+        .unwrap()
+    };
+    let record = |id, at, retention| record_in("aa", id, at, retention);
+    for group in ["aa", "bb"] {
+        record_in(group, "duplicate", 5, None);
+    }
+    let duplicates = runtime
+        .subscribe_timeline_messages(
+            "alice",
+            TimelineMessageQuery {
+                since: Some(5),
+                until: Some(6),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    record("first", 7, None);
+    record("older", 8, None);
+    record("kept", 9, None);
+    let mut subscription = runtime
+        .subscribe_timeline_messages("alice", query.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        timeline_ids(&subscription.take_snapshot()),
+        ["older", "kept"]
+    );
+    let filtered = runtime
+        .subscribe_timeline_messages(
+            "alice",
+            TimelineMessageQuery {
+                sender: Some(account.account_id_hex.clone()),
+                ..query.clone()
+            },
+        )
+        .await
+        .unwrap();
+    let mut expired = record(
+        "expired",
+        15,
+        Some(crate::AppMessageRetentionDecision::new(15, 5)),
+    );
+    let paginated = runtime
+        .subscribe_timeline_messages("alice", query)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeline_ids(&paginated.take_snapshot()),
+        ["kept", "expired"]
+    );
+    let mut detached = runtime
+        .subscribe_timeline_messages(
+            "alice",
+            TimelineMessageQuery {
+                cursor_group_id: Some("aa".into()),
+                pagination: storage_sqlite::TimelinePagination {
+                    before: Some(15),
+                    before_message_id: Some("expired".into()),
+                    before_inclusive: true,
+                    limit: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(detached.take_snapshot().has_more_after);
+    assert_eq!(timeline_ids(&detached.take_snapshot()), ["kept", "expired"]);
+    let signal = |update| {
+        TimelineSubscriptionSignal::Projection(Box::new(RuntimeProjectionUpdate {
+            account_id_hex: account.account_id_hex.clone(),
+            account_label: account.label.clone(),
+            update,
+        }))
+    };
+    let (late_tx, late_rx) = mpsc::channel(1);
+    detached.updates = late_rx;
+    late_tx
+        .send(signal(record("late", 12, None)))
+        .await
+        .unwrap();
+    let new = record("new", 16, None);
+    expired.timeline_messages.extend(new.timeline_messages);
+    expired.timeline_changes.extend(new.timeline_changes);
+    let (tx, updates) = mpsc::channel(1);
+    subscription.updates = updates;
+    tx.send(signal(expired)).await.unwrap();
+    drop(tx);
+
+    let commit = subscription
+        .window
+        .source
+        .policy
+        .block_commit
+        .clone()
+        .lock_owned()
+        .await;
+    let mut receive = Box::pin(subscription.recv());
+    assert!(futures::poll!(&mut receive).is_pending());
+    drop(receive);
+    let pruned = app
+        .secure_prune_expired_account_app_events("alice", "aa", 20)
+        .unwrap();
+    assert_eq!(pruned.pruned_messages, 1);
+    drop(commit);
+
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = detached.recv().await else {
+        panic!("repair must remove the pruned cursor without re-anchoring");
+    };
+    assert_eq!(timeline_ids(&page), ["kept"]);
+    assert!(page.has_more_after);
+    assert_eq!(
+        timeline_ids(&detached.paginate_backwards(1).await.unwrap()),
+        ["older", "kept"]
+    );
+    assert!(matches!(
+        detached.recv().await,
+        Some(RuntimeTimelineMessageUpdate::Projection(_))
+    ));
+    assert_eq!(
+        timeline_ids(&detached.take_snapshot()),
+        ["older", "kept", "late"]
+    );
+    assert_eq!(
+        timeline_ids(&filtered.paginate_backwards(1).await.unwrap()),
+        ["first", "older", "kept"]
+    );
+    let mut groups: Vec<_> = duplicates
+        .paginate_backwards(1)
+        .await
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|row| row.group_id_hex)
+        .collect();
+    groups.sort_unstable();
+    assert_eq!(groups, ["aa", "bb"]);
+
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = subscription.recv().await else {
+        panic!("a retained delta must not reintroduce pruned data");
+    };
+    assert_eq!(timeline_ids(&page), ["older", "kept"]);
+    let Some(RuntimeTimelineMessageUpdate::Projection(delta)) = subscription.recv().await else {
+        panic!("the repair must preserve the queued delta");
+    };
+    assert_eq!(
+        delta
+            .update
+            .timeline_messages
+            .iter()
+            .map(|row| row.message_id_hex.as_str())
+            .collect::<Vec<_>>(),
+        ["new"]
+    );
+    assert_eq!(
+        timeline_ids(&subscription.take_snapshot()),
+        ["older", "kept", "new"]
+    );
+    assert_eq!(
+        timeline_ids(&paginated.paginate_backwards(1).await.unwrap()),
+        ["older", "kept"]
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn timeline_subscription_closes_when_lineage_refresh_fails() {
+    let store = ScriptedTimelineStore::new_results(vec![Err(AppError::Storage(
+        cgka_traits::storage::StorageError::Busy("test read failure".into()),
+    ))]);
+    let lifecycle = RuntimeLifecycle::new();
+    let (tx, rx) = mpsc::channel(2);
+    let (_block_policy, mut subscription) = timeline_subscription_with(
+        &store,
+        timeline_test_page(&[("old", 1)], false, false),
+        TIMELINE_WINDOW_LIMIT,
+        rx,
+        lifecycle.subscribe_shutdown(),
+    );
+    subscription.window.switch_lineage("bb".into()).await;
+    tx.send(TimelineSubscriptionSignal::Refresh).await.unwrap();
+    tx.send(TimelineSubscriptionSignal::Projection(Box::new(
+        RuntimeProjectionUpdate {
+            account_id_hex: "alice".into(),
+            account_label: "alice".into(),
+            update: AppProjectionUpdate {
+                group_id_hex: "bb".into(),
+                ..projection_for(vec![timeline_test_record("new", 2)])
+            },
+        },
+    )))
+    .await
+    .unwrap();
+    assert!(subscription.recv().await.is_none());
+    assert!(tx.is_closed());
+    assert!(subscription.recv().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3136,6 +3401,7 @@ async fn refresh_install_is_dropped_when_window_paginated_during_query() {
     let installed = handle.install_refresh(
         timeline_test_page(&[("c", 30), ("d", 40)], true, false),
         generation,
+        0,
     );
     assert!(installed.is_none());
     assert_eq!(timeline_ids(&handle.snapshot()), vec!["a", "b", "c", "d"]);

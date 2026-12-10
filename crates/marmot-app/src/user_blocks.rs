@@ -64,16 +64,6 @@ impl MarmotApp {
             .clone()
     }
 
-    pub(crate) fn block_list_commit_lock(&self, label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.inner
-            .block_list_commit_locks
-            .lock()
-            .expect("block commit locks poisoned")
-            .entry(label.to_owned())
-            .or_default()
-            .clone()
-    }
-
     pub(crate) fn block_list_endpoints(&self, account_id: &str) -> Vec<TransportEndpoint> {
         let relays = self
             .directory()
@@ -163,7 +153,12 @@ impl MarmotApp {
         // potentially large synchronous transaction off the Tokio executor.
         let local_account_id = account.account_id_hex.clone();
         let app = self.clone();
-        let commit = self.block_list_commit_lock(label).lock_owned().await;
+        let commit = self
+            .timeline_read_policy(label)
+            .block_commit
+            .clone()
+            .lock_owned()
+            .await;
         let label = label.to_owned();
         crate::blocking_app_task(move || {
             // A cache reopen can replace the connection without replacing the
@@ -439,7 +434,12 @@ mod tests {
             .unwrap();
         let event = NostrTransportEvent::from_nostr_event(&event).unwrap();
 
-        let commit = app.block_list_commit_lock("alice").lock_owned().await;
+        let commit = app
+            .timeline_read_policy("alice")
+            .block_commit
+            .clone()
+            .lock_owned()
+            .await;
         let mut adopt = std::pin::pin!(app.adopt_block_event("alice", &event));
         assert!(futures::poll!(&mut adopt).is_pending());
         app.drop_account_caches("alice");

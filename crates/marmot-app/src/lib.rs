@@ -668,10 +668,66 @@ const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<us
 
 type AccountStorages = HashMap<String, SqliteAccountStorage>;
 
+#[derive(Default)]
+struct TimelineReadPolicy {
+    block_commit: Arc<tokio::sync::Mutex<()>>,
+    prune_commit: RwLock<()>,
+    prune_done: tokio::sync::Notify,
+    prune_revision: std::sync::atomic::AtomicU64,
+}
+
+impl TimelineReadPolicy {
+    fn prune_revision(&self) -> u64 {
+        self.prune_revision
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn pin_before_pruning(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.prune_commit
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn pin_for_publication(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        loop {
+            let done = self.prune_done.notified();
+            match self.prune_commit.try_read() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            done.await;
+        }
+    }
+
+    fn prune<T>(&self, apply: impl FnOnce() -> Result<(T, bool), AppError>) -> Result<T, AppError> {
+        struct WakeOnDrop<'a>(&'a tokio::sync::Notify);
+        impl Drop for WakeOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
+
+        // Drop the lock before waking publishers, even on an error.
+        let _wake = WakeOnDrop(&self.prune_done);
+        let _commit = self
+            .prune_commit
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let result = apply();
+        // A checkpoint error can be returned after the deletion committed.
+        if !matches!(result, Ok((_, false))) {
+            self.prune_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        result.map(|(value, _)| value)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    block_list_commit_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    timeline_read_policies: Arc<Mutex<HashMap<String, Arc<TimelineReadPolicy>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
     pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<Vec<u8>, u64>>>,
     /// The Welcome waves whose relay tasks run, across this app's clients:
@@ -2075,7 +2131,7 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
-                block_list_commit_locks: Arc::default(),
+                timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
@@ -2212,7 +2268,7 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
-                block_list_commit_locks: Arc::default(),
+                timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
@@ -8967,6 +9023,20 @@ impl MarmotApp {
         })
     }
 
+    fn timeline_read_policy(&self, label: &str) -> Arc<TimelineReadPolicy> {
+        let mut policies = self
+            .inner
+            .timeline_read_policies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(policy) = policies.get(label) {
+            return policy.clone();
+        }
+        let policy = Arc::new(TimelineReadPolicy::default());
+        policies.insert(label.to_owned(), policy.clone());
+        policy
+    }
+
     pub(crate) fn secure_prune_expired_account_app_events(
         &self,
         label: &str,
@@ -8975,16 +9045,17 @@ impl MarmotApp {
     ) -> Result<SecureDeleteExpiredResult, AppError> {
         let account = self.account_home().account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
-        Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .secure_prune_expired_app_events(
+        let storage = self.account_storage(&account.label)?.app_storage();
+        self.timeline_read_policy(&account.label).prune(|| {
+            let result = storage.secure_prune_expired_app_events(
                 group_id_hex,
                 now,
                 &account.account_id_hex,
                 &classifier,
-            )?
-            .into())
+            )?;
+            let changed = result.pruned_messages != 0;
+            Ok((result.into(), changed))
+        })
     }
 
     /// Drop one failed own send from storage; see
