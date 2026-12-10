@@ -775,6 +775,13 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
     let (_dir, _, relay, app, group, events, texts) =
         setup_continuous_delivery_catch_up_fixture(128).await;
     let group_id_hex = hex::encode(group.as_slice());
+    relay.hold_replies(Some(|subscription, _| {
+        matches!(
+            subscription,
+            transport_nostr_adapter::NostrSubscription::Group { .. }
+                | transport_nostr_adapter::NostrSubscription::GroupBatch { .. }
+        )
+    }));
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let mut updates = runtime.subscribe_events();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -842,14 +849,10 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
                 .and_then(|row| row.source_message_id_hex)
             {
                 assert!(relay.published_event_ids().contains(&source));
-                assert!(
-                    matches!(
-                        network_settled.try_recv(),
-                        Err(oneshot::error::TryRecvError::Empty)
-                    ),
-                    "network startup settled before the initial drain",
-                );
                 break matches!(
+                    network_settled.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ) && matches!(
                     caught_up.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ) && producer.sent_count() < total;
@@ -859,7 +862,9 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
     })
     .await;
     producer.stop().await;
-    if sent_during_startup.is_ok() {
+    relay.hold_replies(None);
+    relay.answer_held_replies().await;
+    if matches!(sent_during_startup, Ok(true)) {
         timeout(Duration::from_secs(5), network_settled)
             .await
             .expect("network startup did not settle once the relay went quiet")

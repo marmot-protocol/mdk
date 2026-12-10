@@ -1346,7 +1346,10 @@ async fn run_app_runtime_account_worker(
             if app.cursor_persistence() == crate::CursorPersistence::Frozen {
                 client.follow_device_group_removal().await;
             } else {
-                client.prepare_managed_start_authority().await?;
+                let authority = client.prepare_managed_start_authority().await;
+                if !client.device_unlinked() {
+                    authority?;
+                }
             }
             Ok(client)
         });
@@ -1619,8 +1622,7 @@ async fn run_app_runtime_account_worker(
                 )
             };
             match startup_activation {
-                Some(result) => {
-                    let activated_routes = result?;
+                Some(Ok(activated_routes)) => {
                     // Reconciliation can retire routes (for example after a
                     // departure) that were still seeded at early activation.
                     if client.routing.version() != activated_routes {
@@ -1633,7 +1635,7 @@ async fn run_app_runtime_account_worker(
                         })?;
                     }
                 }
-                None => {
+                Some(Err(_)) | None => {
                     activate_startup_transport(&mut client, &shared).await?;
                 }
             }
@@ -5438,7 +5440,25 @@ async fn run_account_worker_catch_up_slice(
             let _ = reply(respond, result.clone(), client);
         }
     }
-    pending.append(&mut deferred);
+    if active.startup {
+        // Keep waiters behind earlier commands that could not run during the
+        // drain, but use the completed drain rather than starting another.
+        pending.extend(deferred.into_iter().filter_map(|queued| {
+            queued.serve_or_keep(|command| {
+                Some(match command {
+                    AccountWorkerCommand::CatchUp { respond } => {
+                        AccountWorkerCommand::StartupCatchUpResult {
+                            result: result.clone(),
+                            respond,
+                        }
+                    }
+                    other => other,
+                })
+            })
+        }));
+    } else {
+        pending.append(&mut deferred);
+    }
     if !active.startup && retry_after_response && !stopped {
         client
             .retry_pending_push_registration_shares_best_effort()
@@ -5698,7 +5718,16 @@ async fn run_startup_hydration_pipeline(
         let now = TokioInstant::now();
         let force_batch = turns >= STARTUP_HYDRATION_TURN_BUDGET && now >= next_batch;
         let can_activate = activation.as_ref().is_none_or(Result::is_ok);
-        let can_submit = can_activate && deferred.is_empty();
+        // Inventory reads wait for the initial drain, not the other way
+        // around. Deferred mutations still fence younger work.
+        let next_ordered = deferred.iter().position(|held| {
+            !matches!(held, DeferredStartupCommand::Command(queued) if matches!(
+                queued.command(),
+                AccountWorkerCommand::PendingWelcomeDeliveries { .. }
+                    | AccountWorkerCommand::NetworkStartupSettled { .. }
+            ))
+        });
+        let can_submit = can_activate && next_ordered.is_none();
         if can_submit && wakeups.has_changed().unwrap_or(false) {
             wakeups.borrow_and_update();
             next_submission.get_or_insert(now);
@@ -5711,14 +5740,22 @@ async fn run_startup_hydration_pipeline(
             // A later wake owes the new queue prefix, not that stale cutoff.
             context.commands.took_submission_turn();
         }
-        let media_activates_transport = matches!(deferred.first(), Some(DeferredStartupCommand::Command(queued))
-            if matches!(queued.command(), AccountWorkerCommand::UploadMedia { .. }));
-        let media_ready = matches!(deferred.first(), Some(DeferredStartupCommand::Command(queued))
-            if matches!(queued.command(), AccountWorkerCommand::UploadMedia { .. } | AccountWorkerCommand::DownloadMedia { .. })
-                && command_is_ready(queued.command(), media_http, false));
+        let next_command = next_ordered.and_then(|index| match &deferred[index] {
+            DeferredStartupCommand::Command(queued) => Some(queued.command()),
+            DeferredStartupCommand::CatchUp(_) => None,
+        });
+        let media_activates_transport =
+            matches!(next_command, Some(AccountWorkerCommand::UploadMedia { .. }));
+        let media_ready = next_command.is_some_and(|command| {
+            matches!(
+                command,
+                AccountWorkerCommand::UploadMedia { .. }
+                    | AccountWorkerCommand::DownloadMedia { .. }
+            ) && command_is_ready(command, media_http, false)
+        });
         let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
         let buffered_predecessor = context.commands.has_buffered_predecessor(admit_host);
-        if !deferred.is_empty() {
+        if next_ordered.is_some() {
             // Do not reserve another account's transfer credit behind a
             // command that must wait for catch-up.
             attachment_admission.release_transfer_wait();
@@ -5743,7 +5780,7 @@ async fn run_startup_hydration_pipeline(
             _ = std::future::ready(()), if !force_batch && media_ready && (!media_activates_transport || can_activate) => {
                 if !media_activates_transport || activation.is_some() {
                     client.open_read_state_unit();
-                    let DeferredStartupCommand::Command(command) = deferred.remove(0) else {
+                    let DeferredStartupCommand::Command(command) = deferred.remove(next_ordered.expect("ready transfer")) else {
                         unreachable!("the ready transfer is at the head");
                     };
                     handle_account_worker_command(client, *command, AccountWorkerCommandContext {
@@ -5809,7 +5846,7 @@ async fn run_startup_hydration_pipeline(
                 continue;
             }
             _ = tokio::time::sleep_until(next_attachment),
-                if !force_batch && deferred.is_empty() => {
+                if !force_batch && next_ordered.is_none() => {
                 let result = attachments::run_transfer_pass(
                     attachments::TransferPass::Startup(client),
                     shared, media_http, attachment_admission,
@@ -5832,7 +5869,7 @@ async fn run_startup_hydration_pipeline(
                 next_attachment = TokioInstant::now();
                 continue;
             }
-            _ = attachment_controls.changed(), if !force_batch && deferred.is_empty() => {
+            _ = attachment_controls.changed(), if !force_batch && next_ordered.is_none() => {
                 next_attachment = TokioInstant::now();
                 continue;
             }
@@ -6901,7 +6938,8 @@ fn command_is_ready(
 // live inventory or the network maintenance that follows it.
 fn waits_for_startup_drain(command: &AccountWorkerCommand) -> bool {
     match command {
-        AccountWorkerCommand::NetworkStartupSettled { .. }
+        AccountWorkerCommand::CatchUp { .. }
+        | AccountWorkerCommand::NetworkStartupSettled { .. }
         | AccountWorkerCommand::PendingWelcomeDeliveries { .. }
         | AccountWorkerCommand::RepairFullHistory { .. }
         | AccountWorkerCommand::RunDueMaintenance { .. }
@@ -10939,28 +10977,26 @@ fn wake_retained_sends_after_transport_start(
         schedule_pending_convergence_groups(scheduled, client);
         return;
     }
-    let result = client.wake_retained_sends(scope);
+    let mut cleanup = HashSet::new();
+    let result = client.wake_retained_sends(scope, &mut cleanup);
     schedule_pending_convergence_groups(scheduled, client);
-    match result {
-        Ok((_, cleanup)) => {
-            // A crash can leave a fanout after its last result was saved.
-            // It has no relay deadline, but the group must still project the
-            // result and retire the record, even if its schedule reads Idle.
-            for group_id in cleanup {
-                scheduled.schedule_after_pass(
-                    &group_id,
-                    ConvergenceScheduleState::PendingOutbound {
-                        retry_after_ms: None,
-                    },
-                );
-            }
-        }
-        Err(error) => tracing::warn!(
+    for group_id in cleanup {
+        // Terminal records need local settlement even if resetting another
+        // group's retry clock failed.
+        scheduled.schedule_after_pass(
+            &group_id,
+            ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: None,
+            },
+        );
+    }
+    if let Err(error) = result {
+        tracing::warn!(
             target: "marmot_app::account_worker",
             method = method,
             error_kind = error.privacy_safe_kind(),
             "retained sends could not be woken after a transport start",
-        ),
+        );
     }
 }
 

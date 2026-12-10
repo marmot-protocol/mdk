@@ -222,7 +222,7 @@ async fn groups_with_stranded_commits(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_publishes_to_one_chat_while_another_is_still_unhydrated() {
+async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
     let dir = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let groups = groups_with_stranded_commits(&dir, relay.clone(), 2).await;
@@ -230,6 +230,15 @@ async fn startup_publishes_to_one_chat_while_another_is_still_unhydrated() {
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let mut events = runtime.subscribe_events();
     runtime.reconcile_accounts().await.unwrap();
+    let (respond, mut welcome_deliveries) = ReadReply::unobserved();
+    runtime
+        .accounts
+        .worker_commands("alice")
+        .await
+        .unwrap()
+        .send(AccountWorkerCommand::PendingWelcomeDeliveries { respond })
+        .await
+        .unwrap();
 
     let target = &groups[0];
     let delivered = timeout(Duration::from_secs(5), async {
@@ -255,11 +264,16 @@ async fn startup_publishes_to_one_chat_while_another_is_still_unhydrated() {
             .unwrap()
     })
     .await;
+    let welcome_inventory_still_waiting = futures::poll!(&mut welcome_deliveries).is_pending();
     runtime.shutdown_and_close().await.unwrap();
     assert_eq!(
         delivered.expect("publication waited for the held hydration batch"),
         1,
         "only the target chat should have hydrated"
+    );
+    assert!(
+        welcome_inventory_still_waiting,
+        "the initial inventory has not settled"
     );
 }
 

@@ -711,7 +711,7 @@ impl AppClient {
     /// retryable target, wake the recovery runner, then schedule its group for
     /// an immediate worker pass.
     pub(crate) fn note_connectivity_restored(&mut self) -> Result<usize, AppError> {
-        let woken = self.wake_retained_sends(RetainedSendWake::All);
+        let woken = self.wake_retained_sends(RetainedSendWake::All, &mut HashSet::new());
         let _woken_plans = self.wake_active_invite_plans_on_connectivity_restored();
         // Always wake the recovery runner on a connectivity-restored edge and
         // refresh its per-spell reconnect-probe allowance so overdue probes,
@@ -719,7 +719,7 @@ impl AppClient {
         // offline spell. When nothing is owed, the runner surveys once and
         // returns to quiescence without network I/O.
         self.routing.note_connectivity_restored();
-        let (woken_targets, _) = woken?;
+        let woken_targets = woken?;
         self.app.inner.product_analytics.observe(
             crate::ProductFamily::Connectivity,
             "reconnect",
@@ -761,12 +761,13 @@ impl AppClient {
     /// process left behind. A group that fails to hydrate moves to quarantine
     /// and keeps its fanouts frozen, as at open.
     ///
-    /// On worker open, also arm groups whose clocks need no reset. Return
-    /// the groups with terminal records that still need a local cleanup pass.
+    /// On worker open, also arm groups whose clocks need no reset. Keep
+    /// terminal cleanup separate from the result of saving retry clocks.
     pub(crate) fn wake_retained_sends(
         &mut self,
         scope: RetainedSendWake,
-    ) -> Result<(usize, HashSet<GroupId>), AppError> {
+        cleanup: &mut HashSet<GroupId>,
+    ) -> Result<usize, AppError> {
         let unhydrated = self.runtime.unhydrated_group_ids();
         if scope != RetainedSendWake::AtDeadline && !unhydrated.is_empty() {
             for group_id in self.runtime.outbound_fanout_group_ids()? {
@@ -783,7 +784,6 @@ impl AppClient {
             }
         }
         let mut woken = Vec::new();
-        let mut cleanup = HashSet::new();
         for mut fanout in self.runtime.outbound_fanouts()? {
             // A send that met quorum but still awaits MLS confirmation remains
             // a group barrier, so its clock must not hold the group either.
@@ -816,7 +816,7 @@ impl AppClient {
             }
         }
         if woken.is_empty() {
-            return Ok((0, cleanup));
+            return Ok(0);
         }
         // Every woken fanout is written in one transaction rather than one
         // commit each (mdk#3805); convergence is scheduled only once they
@@ -834,7 +834,7 @@ impl AppClient {
             }
             woken_targets += targets;
         }
-        Ok((woken_targets, cleanup))
+        Ok(woken_targets)
     }
 
     pub(crate) fn take_pending_convergence_groups(&mut self) -> Vec<cgka_traits::GroupId> {
