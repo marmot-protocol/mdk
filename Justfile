@@ -474,7 +474,7 @@ simulator-fast-maintenance:
 # A direct message and a group, two co-admins firing together, upgrade to the
 # post-quantum suite through the public app runtime (mdk#3976).
 simulator-pq-auto-upgrade:
-    cargo nextest run -p cgka-conformance-simulator --features pq-ciphersuites-experimental,test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_dm_and_a_group_to_one_post_quantum_successor)'
+    cargo nextest run -p cgka-conformance-simulator --features pq-ciphersuites-experimental,test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor)'
 
 # Production-policy public app catalog, including explicitly ignored journeys.
 app-stack-campaign out *args:

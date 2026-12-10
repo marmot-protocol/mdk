@@ -407,7 +407,7 @@ the founders' settled roster excludes it.
 
 ## Automatic post-quantum upgrade journey
 
-`app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_dm_and_a_group_to_one_post_quantum_successor`
+`app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor`
 (mdk#3976) runs the staged `ReInit` upgrade end to end through the public runtime with the post-quantum gate on.
 Alice and Carol run with `0x0020` configured and Bob turns it on last, so both chats start on `0x0001` and Bob's
 leaves refresh first. With MDK's default tiers only the direct message moves to a successor; the three-member group

@@ -33,9 +33,11 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 /// 1,000 ms settlement window.
 const STEP_BUDGET: Duration = Duration::from_secs(120);
 const SETTLEMENT: Duration = Duration::from_secs(60);
-const PASS_INTERVAL: Duration = Duration::from_millis(250);
 const KIND_CHAT: u64 = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT;
-const REINIT_KINDS: [u64; 2] = [462, 463];
+const REINIT_KINDS: [u64; 2] = [
+    cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
+    cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_OFFER,
+];
 
 fn labels(clients: &[&str]) -> Vec<String> {
     clients.iter().map(|client| (*client).to_owned()).collect()
@@ -184,7 +186,6 @@ async fn until_upgraded(
             )?;
             return Err(format!("{checkpoint}: the chat did not settle on one successor").into());
         }
-        tokio::time::sleep(PASS_INTERVAL).await;
     }
 }
 
@@ -252,7 +253,6 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         if tokio::time::Instant::now() >= deadline {
             return Err("Bob's leaves did not refresh in both chats".into());
         }
-        tokio::time::sleep(PASS_INTERVAL).await;
     }
     let before = chat_lists(subject, &everyone).await?;
     save(out, "before-upgrades.json", &before)?;
@@ -365,7 +365,6 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         if tokio::time::Instant::now() >= deadline {
             return Err("a message sent after the upgrade did not reach every member".into());
         }
-        tokio::time::sleep(PASS_INTERVAL).await;
     }
     Ok(())
 }
@@ -417,7 +416,8 @@ async fn check() {
     not(feature = "test-policy-overrides"),
     ignore = "waits out the real-time upgrade delays; run under test-policy-overrides"
 )]
-async fn public_app_reinit_auto_upgrade_moves_a_dm_and_a_group_to_one_post_quantum_successor() {
+async fn public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor()
+ {
     assert!(AppRuntimeHarness::honors_maintenance_timing_override());
     check().await;
 }
