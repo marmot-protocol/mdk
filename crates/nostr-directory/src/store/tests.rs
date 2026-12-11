@@ -154,6 +154,7 @@ async fn concurrent_profile_and_relay_writes_preserve_both_components() {
     let config = DirectoryConfig {
         directory_relays: vec![],
         default_relays: vec![],
+        discovery_indexers: vec![],
         max_future_skew: Duration::from_secs(60),
         open_ranking: None,
         fallback_seeds: vec![],
@@ -282,6 +283,7 @@ async fn change_callback_observes_full_write_and_preserves_a_reentrant_update() 
     let config = DirectoryConfig {
         directory_relays: vec![],
         default_relays: vec![],
+        discovery_indexers: vec![],
         max_future_skew: Duration::from_secs(60),
         open_ranking: None,
         fallback_seeds: vec![],
@@ -421,6 +423,7 @@ async fn directory_ingress_authenticates_before_writing_either_store() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -576,6 +579,7 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -788,6 +792,7 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -847,6 +852,7 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -939,6 +945,7 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     let config = DirectoryConfig {
         directory_relays: vec![],
         default_relays: vec![],
+        discovery_indexers: vec![],
         max_future_skew: Duration::from_secs(60),
         open_ranking: None,
         fallback_seeds: vec![],
@@ -1383,6 +1390,7 @@ async fn reply_keeps_late_deletion() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -1461,6 +1469,7 @@ async fn projection_ignores_eviction() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -1573,6 +1582,7 @@ async fn updating_existing_directory_user_does_not_queue_sync_rebuild() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -1684,6 +1694,7 @@ async fn remember_directory_key_package_round_trips_96_hex_sha384_ref() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -1913,6 +1924,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -2301,6 +2313,7 @@ async fn directory_sync_plan_reads_only_ids_without_loading_follows_or_json() {
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -2475,6 +2488,7 @@ async fn ingest_verified_directory_relay_events_enforces_freshness_while_raw_ing
         DirectoryConfig {
             directory_relays: vec![],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],

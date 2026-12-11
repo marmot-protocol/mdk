@@ -659,6 +659,7 @@ mod tests {
             DirectoryConfig {
                 directory_relays: Vec::new(),
                 default_relays: Vec::new(),
+                discovery_indexers: Vec::new(),
                 max_future_skew: Duration::from_secs(60),
                 open_ranking: None,
                 fallback_seeds: Vec::new(),

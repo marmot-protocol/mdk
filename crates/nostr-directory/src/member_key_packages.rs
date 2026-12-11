@@ -1545,6 +1545,24 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(())
     }
 
+    /// Whether `target`'s inbox list names a relay safe to deliver to.
+    fn has_safe_inbox(&self, target: &MemberTarget, context: &str) -> bool {
+        !self
+            .relay_plane
+            .retain_safe_discovered_endpoints(
+                target
+                    .relay_lists
+                    .inbox
+                    .relays
+                    .iter()
+                    .cloned()
+                    .map(TransportEndpoint)
+                    .collect(),
+                context,
+            )
+            .is_empty()
+    }
+
     fn verify_target_safe_inbox_route(&self, target: &MemberTarget) -> Result<(), DirectoryError> {
         let safe_inbox = self.relay_plane.retain_safe_discovered_endpoints(
             target
@@ -1932,6 +1950,21 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             outboxes.sort();
             outboxes
         };
+        // The deployment's safe discovery indexers, each once, less the
+        // directory relays the first hop read.
+        let mut named = BTreeSet::new();
+        let indexers = self
+            .relay_plane
+            .retain_safe_discovered_endpoints(
+                self.config.discovery_indexers.clone(),
+                "member relay list indexer discovery",
+            )
+            .into_iter()
+            .filter(|endpoint| {
+                RelayUrl::parse(endpoint.as_str())
+                    .is_ok_and(|relay| !first_hop_relays.contains(&relay) && named.insert(relay))
+            })
+            .collect::<Vec<_>>();
         // Group the same safe outbox sets before querying. This remains pure:
         // only commit-purpose resolution persists the observed metadata.
         let mut by_outboxes = BTreeMap::<Vec<TransportEndpoint>, Vec<usize>>::new();
@@ -1939,7 +1972,31 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             if unfinished.contains(&index) {
                 continue;
             }
-            let outbox_endpoints = outboxes(index, &targets[index].relay_lists.nip65.relays);
+            let mut outbox_endpoints = outboxes(index, &targets[index].relay_lists.nip65.relays);
+            // A member the first hop left without an inbox route is also read
+            // on the indexers, which may hold lists the directory relays lack
+            // (mdk#4201). Indexers only add reads: when they push the outboxes
+            // past the route limit, the outboxes are read alone.
+            if !indexers.is_empty()
+                && !self.has_safe_inbox(&targets[index], "member invite inbox discovery")
+            {
+                let listed = endpoint_identities(&outbox_endpoints);
+                let mut with_indexers = outbox_endpoints.clone();
+                with_indexers.extend(indexers.iter().cloned().filter(|endpoint| {
+                    RelayUrl::parse(endpoint.as_str()).is_ok_and(|relay| !listed.contains(&relay))
+                }));
+                with_indexers.sort();
+                if self
+                    .relay_plane
+                    .sanitize_relay_endpoints(
+                        with_indexers.clone(),
+                        "member inbox outbox admission",
+                    )
+                    .is_ok()
+                {
+                    outbox_endpoints = with_indexers;
+                }
+            }
             if !outbox_endpoints.is_empty() {
                 by_outboxes.entry(outbox_endpoints).or_default().push(index);
             }
@@ -2061,21 +2118,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 if unfinished.contains(index) || invalid_outboxes.contains(index) {
                     return true;
                 }
-                let has_inbox = !self
-                    .relay_plane
-                    .retain_safe_discovered_endpoints(
-                        targets[*index]
-                            .relay_lists
-                            .inbox
-                            .relays
-                            .iter()
-                            .cloned()
-                            .map(TransportEndpoint)
-                            .collect(),
-                        "member invite inbox completion",
-                    )
-                    .is_empty();
-                !has_inbox
+                !self.has_safe_inbox(&targets[*index], "member invite inbox completion")
                     && (incomplete_discovery.contains(index)
                         || (attempted_outbox.contains(index) && !completed_outbox.contains(index)))
             })

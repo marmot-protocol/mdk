@@ -61,6 +61,7 @@ impl MarmotApp {
                 .map(TransportEndpoint)
                 .collect(),
             default_relays: self.relay_endpoints(),
+            discovery_indexers: self.discovery_indexer_relays(),
             max_future_skew: self.inner.config.directory_max_future_skew,
             open_ranking: self.deployment().open_ranking.clone(),
             fallback_seeds: self.inner.config.directory_search_fallback_seeds.clone(),
