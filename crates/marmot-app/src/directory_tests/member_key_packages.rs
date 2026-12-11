@@ -848,3 +848,142 @@ async fn a_read_a_relay_left_unfinished_still_selects_and_counts_incomplete() {
     assert_eq!(counts(Op::MemberKeyPackageRead), (1, 1));
     assert_eq!(counts(Op::MemberKeyPackageRelayRead), (2, 1));
 }
+
+/// The member fixture with `wss://indexer.example` as the deployment's only
+/// discovery indexer: the runtime relays and the member's KeyPackage relay
+/// serve only its KeyPackage, and the indexer serves only its relay lists.
+async fn member_with_relay_lists_only_on_indexer() -> (
+    tempfile::TempDir,
+    crate::MarmotApp,
+    String,
+    std::sync::Arc<crate::tests::MemberResolutionDirectoryFetcher>,
+) {
+    use transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE;
+
+    let (directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let (packages, relay_lists) = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition::<Vec<_>, _>(|event| event.kind == KIND_MARMOT_KEY_PACKAGE);
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), packages.clone()),
+        ("wss://shared.example".to_owned(), packages),
+        ("wss://indexer.example".to_owned(), relay_lists),
+    ]);
+    (directory, app, accounts[0].account_id_hex.clone(), fetcher)
+}
+
+fn asked_indexer_for_relay_lists(fetcher: &crate::tests::MemberResolutionDirectoryFetcher) -> bool {
+    use transport_nostr_adapter::KIND_MARMOT_INBOX_RELAY_LIST;
+
+    fetcher.requests.lock().unwrap().iter().any(|request| {
+        request
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.0 == "wss://indexer.example")
+            && request
+                .queries
+                .iter()
+                .any(|query| query.kind == KIND_MARMOT_INBOX_RELAY_LIST)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// When the runtime relays serve a member's KeyPackage but neither relay
+/// list, resolution reads the deployment's discovery indexers before calling
+/// the member's inbox route missing (mdk#4201).
+async fn member_relay_lists_are_resolved_on_discovery_indexers() {
+    let (_directory, app, account_id, fetcher) = member_with_relay_lists_only_on_indexer().await;
+
+    let prewarm = app
+        .directory()
+        .prewarm_group_member_key_packages(&[account_id.as_str()])
+        .await;
+    assert!(
+        prewarm.is_ok(),
+        "prewarm must read the indexer: {prewarm:?}"
+    );
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages(&[account_id.as_str()])
+        .await
+        .expect("invite resolution must read the indexer");
+    assert_eq!(resolved.len(), 1);
+    assert!(asked_indexer_for_relay_lists(&fetcher));
+    // Indexers do not copy each other: one indexer's NIP-65 list must not
+    // end the wait for another's inbox list.
+    for request in fetcher.requests.lock().unwrap().iter().filter(|request| {
+        request
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.0 == "wss://indexer.example")
+    }) {
+        assert_ne!(request, &request.clone().settling(), "{request:?}");
+    }
+    assert!(
+        app.directory()
+            .directory_entry_for_account_id(&account_id)
+            .unwrap()
+            .is_some_and(|entry| entry
+                .relay_lists
+                .inbox
+                .relays
+                .iter()
+                .any(|relay| relay == "wss://shared.example")),
+        "commit-purpose resolution remembers the indexer's inbox list"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A member whose runtime relays serve its inbox list costs no indexer read.
+async fn discovery_indexers_are_not_read_when_runtime_relays_serve_the_inbox() {
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let account_id = accounts[0].account_id_hex.clone();
+
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages(&[account_id.as_str()])
+        .await
+        .expect("the runtime relays serve the member's lists");
+    assert_eq!(resolved.len(), 1);
+    assert!(!fetcher.requests.lock().unwrap().iter().any(|request| {
+        request
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.0 == "wss://indexer.example")
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The indexers only add routes: when they do not answer, the member's
+/// verdict is the one the relays that answered support, not a lookup to
+/// retry forever.
+async fn unanswered_indexers_leave_the_answered_relays_verdict() {
+    use nostr_directory::error::DirectoryError;
+
+    let (_directory, app, account_id, fetcher) = member_with_relay_lists_only_on_indexer().await;
+    fetcher.leave_unanswered("wss://indexer.example");
+
+    let error = app
+        .directory()
+        .resolve_member_key_packages(&[account_id.as_str()])
+        .await
+        .expect_err("no relay that answered serves an inbox list");
+    assert!(
+        matches!(
+            &error,
+            DirectoryError::MissingMemberInboxRoute(recipient) if recipient == &account_id
+        ),
+        "{error:?}"
+    );
+    assert!(asked_indexer_for_relay_lists(&fetcher));
+}
