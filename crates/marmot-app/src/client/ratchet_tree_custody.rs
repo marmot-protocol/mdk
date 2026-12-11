@@ -55,13 +55,33 @@ fn push_unique_allowed_endpoint(
     if trimmed.is_empty() || out.len() >= MAX_RATCHET_TREE_UPLOAD_ENDPOINTS {
         return;
     }
-    if !blossom_upload_endpoint_allowed(trimmed, allow_loopback) {
+    // A tree uploaded where no canonical `blossom-v1` locator can name it
+    // reaches no one (an upper-case host or a default port is spelled
+    // differently once parsed), so such an endpoint is not one to choose
+    // (mdk#4199).
+    if !blossom_upload_endpoint_allowed(trimmed, allow_loopback)
+        || RatchetTreeLocator::canonical_blossom_v1(trimmed, &[0; 32]).is_err()
+    {
         return;
     }
     let key = trimmed.to_ascii_lowercase();
     if seen.insert(key) {
         out.push(trimmed.to_owned());
     }
+}
+
+/// The deployment's `new_group_media_endpoints` a ratchet tree may be
+/// uploaded to, at most [`MAX_RATCHET_TREE_UPLOAD_ENDPOINTS`]:
+/// [`AppClient::ratchet_tree_upload_endpoints`] falls back to these for a
+/// group whose policy names none, so with any of them every group has one.
+pub(crate) fn deployment_ratchet_tree_upload_endpoints(app: &crate::MarmotApp) -> Vec<String> {
+    let allow_loopback = app.allow_loopback_blob_endpoints();
+    let mut endpoints = Vec::with_capacity(MAX_RATCHET_TREE_UPLOAD_ENDPOINTS);
+    let mut seen = HashSet::new();
+    for endpoint in &app.deployment().new_group_media_endpoints {
+        push_unique_allowed_endpoint(&mut endpoints, &mut seen, endpoint, allow_loopback);
+    }
+    endpoints
 }
 
 fn locator_server_root(locator_value: &str, blob_sha256: &[u8; 32]) -> Option<String> {
@@ -347,9 +367,7 @@ impl AppClient {
         }
 
         if endpoints.is_empty() {
-            for endpoint in &self.app.deployment().new_group_media_endpoints {
-                push_unique_allowed_endpoint(&mut endpoints, &mut seen, endpoint, allow_loopback);
-            }
+            endpoints = deployment_ratchet_tree_upload_endpoints(&self.app);
         }
         endpoints
     }

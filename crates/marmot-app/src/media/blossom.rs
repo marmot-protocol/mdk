@@ -54,6 +54,20 @@ pub(super) fn file_upload_timeout(body_len: u64) -> Duration {
     ))
 }
 
+const RATCHET_TREE_UPLOAD_TIMEOUT_FLOOR: Duration = Duration::from_secs(60);
+const RATCHET_TREE_UPLOAD_MIN_BYTES_PER_SECOND: u64 = 64 * 1024;
+
+/// How long one ratchet-tree upload may take: a minute, plus a second per
+/// 64 KiB. Every caller (a founding create, an invite, a sibling add, a
+/// `ReInit`'s Phase 2 from maintenance) holds its account's worker for the
+/// upload and tries up to two endpoints, so a stalled endpoint must not hold
+/// the worker for the 15-minute floor a media file gets (mdk#4199).
+pub(super) fn ratchet_tree_upload_timeout(body_len: u64) -> Duration {
+    RATCHET_TREE_UPLOAD_TIMEOUT_FLOOR.saturating_add(Duration::from_secs(
+        body_len.div_ceil(RATCHET_TREE_UPLOAD_MIN_BYTES_PER_SECOND),
+    ))
+}
+
 pub(super) async fn file_upload_idle_timeout(
     mut progress: tokio::sync::watch::Receiver<()>,
 ) -> AppError {
@@ -660,6 +674,7 @@ pub(crate) async fn upload_blossom_blob_with_content_type(
         content_type,
         fallback_extension,
         false,
+        MEDIA_BLOB_TRANSFER_TIMEOUT,
     )
     .await
 }
@@ -712,7 +727,7 @@ pub(crate) async fn upload_blossom_file(
     let result = tokio::select! {
         error = file_upload_idle_timeout(upload_observer) => Err(error),
         result = upload_blossom_body(server, body, file.len, &hash, signer, transport,
-            BLOSSOM_UPLOAD_CONTENT_TYPE, None, true) => result,
+            BLOSSOM_UPLOAD_CONTENT_TYPE, None, true, file_upload_timeout(file.len)) => result,
         () = control.cancelled() => {
             return Err(AppError::InvalidEncryptedMedia("media transfer cancelled".into()));
         }
@@ -738,6 +753,8 @@ async fn upload_blossom_body(
     // File-backed uploads require the BUD-02 `sha256` and `size` fields so a
     // server that cannot prove it stored this exact body fails over.
     require_descriptor_digest_and_size: bool,
+    // The whole request's deadline, response headers included.
+    deadline: Duration,
 ) -> Result<String, AppError> {
     let (upload_url, server_host) = blossom_endpoint(server, "upload")?;
     let upload_transport = BlossomHttpTransport {
@@ -750,11 +767,7 @@ async fn upload_blossom_body(
             .await?;
     let response = client
         .put(upload_url.clone())
-        .timeout(if require_descriptor_digest_and_size {
-            file_upload_timeout(body_len)
-        } else {
-            MEDIA_BLOB_TRANSFER_TIMEOUT
-        })
+        .timeout(deadline)
         .header(reqwest::header::AUTHORIZATION, authorization)
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .header(reqwest::header::CONTENT_LENGTH, body_len)
@@ -936,6 +949,7 @@ pub(crate) async fn upload_ratchet_tree_blob(
         BLOSSOM_UPLOAD_CONTENT_TYPE,
         None,
         true,
+        ratchet_tree_upload_timeout(len),
     )
     .await?;
     let locator = cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)

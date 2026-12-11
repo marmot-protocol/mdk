@@ -6028,6 +6028,229 @@ mod pq {
         assert_eq!(bob.ingest(post_msg).unwrap(), IngestOutcome::Processed);
     }
 
+    /// mdk#4199: a crash between preparing an external-tree Phase 2 and
+    /// committing it leaves `G_new`'s staged OpenMLS state and an unreleased
+    /// blob. When that Phase 2 is abandoned instead of retried (dismissal,
+    /// the abandonment sweep, or the sweep a reopen runs past the deadline),
+    /// the predecessor's secret is erased and nothing would retry it, so the
+    /// abandonment itself deletes the staged state and condemns the blob.
+    #[test]
+    fn pq_reinit_abandoned_phase2_discards_its_staged_successor() {
+        #[derive(Clone, Copy, Debug)]
+        enum Abandon {
+            Dismiss,
+            Sweep,
+            ReopenPastDeadline,
+        }
+        for abandon in [
+            Abandon::Dismiss,
+            Abandon::Sweep,
+            Abandon::ReopenPastDeadline,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let alice_db = dir.path().join("abandon-alice.sqlite");
+            let now_secs = SystemWallClock.now().0;
+            let clock = FixedWallClock::at(now_secs);
+            let open_alice = |clock: &FixedWallClock| {
+                open_reinit_client(
+                    Some(&alice_db),
+                    b"abandon-alice",
+                    &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                    &[],
+                    clock.clone(),
+                )
+            };
+            let (mut alice, _) = open_alice(&clock);
+            let (mut bob, _) = open_reinit_client(
+                None,
+                b"abandon-bob",
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &[],
+                clock.clone(),
+            );
+            let bob_kp = bob.fresh_key_package().unwrap();
+            let routing = encode_nostr_routing_v1(
+                &NostrRoutingV1::new([0x63; 32], vec!["wss://relay.abandon".to_owned()]).unwrap(),
+            )
+            .unwrap();
+            let (old_gid, created) = alice
+                .create_group(CreateGroupRequest {
+                    name: "Abandoned Phase 2".into(),
+                    description: String::new(),
+                    members: vec![bob_kp],
+                    required_features: vec![],
+                    app_components: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: routing,
+                    }],
+                    initial_admins: vec![],
+                })
+                .unwrap();
+            let SendResult::FoundingGroupCreated { welcomes } = created else {
+                panic!("expected FoundingGroupCreated");
+            };
+            let wires = seal_and_bind(&mut alice, &welcomes);
+            assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+            exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
+            let SendResult::GroupEvolution { pending, .. } = alice
+                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+                .unwrap()
+            else {
+                panic!("expected GroupEvolution");
+            };
+            alice.confirm_published(pending).unwrap();
+            alice
+                .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+                .unwrap();
+
+            // The crash: the prepared Phase 2's cleanup never runs.
+            let crashed = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
+            let blob_sha = *crashed.blob_sha256();
+            std::mem::forget(crashed);
+            drop(alice);
+            let tombstone = {
+                let (mut alice, _) = open_alice(&clock);
+                alice.hydrate_all_stored_groups().unwrap();
+                alice.reinit_tombstone(&old_gid).unwrap().unwrap()
+            };
+            let staged_mls = |storage: &SqliteAccountStorage| {
+                MlsGroup::load(
+                    storage.mls_storage(),
+                    &openmls::group::GroupId::from_slice(tombstone.new_group_id.as_slice()),
+                )
+                .unwrap()
+                .is_some()
+            };
+
+            let past_deadline = FixedWallClock::at(tombstone.abandonment_deadline + 1);
+            let (alice, alice_storage) = match abandon {
+                Abandon::Dismiss => {
+                    let (mut alice, storage) = open_alice(&clock);
+                    alice.hydrate_all_stored_groups().unwrap();
+                    assert!(
+                        staged_mls(&storage),
+                        "{abandon:?}: the crash left G_new staged"
+                    );
+                    alice.dismiss_reinit_predecessor(&old_gid).unwrap();
+                    (alice, storage)
+                }
+                Abandon::Sweep => {
+                    let (mut alice, storage) = open_alice(&clock);
+                    alice.hydrate_all_stored_groups().unwrap();
+                    assert!(
+                        staged_mls(&storage),
+                        "{abandon:?}: the crash left G_new staged"
+                    );
+                    clock.set(tombstone.abandonment_deadline + 1);
+                    assert_eq!(
+                        alice.sweep_expired_reinit_predecessors().unwrap(),
+                        vec![old_gid.clone()]
+                    );
+                    (alice, storage)
+                }
+                Abandon::ReopenPastDeadline => {
+                    let (mut alice, storage) = open_alice(&past_deadline);
+                    alice.hydrate_all_stored_groups().unwrap();
+                    (alice, storage)
+                }
+            };
+            assert!(
+                alice
+                    .reinit_tombstone(&old_gid)
+                    .unwrap()
+                    .unwrap()
+                    .resumption_psk_erased,
+                "{abandon:?}: the Phase 2 is abandoned"
+            );
+            assert!(
+                !staged_mls(&alice_storage),
+                "{abandon:?}: abandoning the Phase 2 deletes G_new's staged state"
+            );
+            assert_eq!(
+                alice
+                    .outbound_ratchet_tree_blob(&blob_sha)
+                    .unwrap()
+                    .map(|blob| blob.state),
+                Some(cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned),
+                "{abandon:?}: and condemns its unreleased blob"
+            );
+        }
+    }
+
+    /// mdk#4199: measuring a `ReInit`'s Phase 2 before its Phase 1 Commit
+    /// stages and merges that Commit into `G_old` and builds `G_new`, then
+    /// undoes both, even inside a caller's transaction that goes on to
+    /// commit: `G_old` keeps its epoch, no placeholder `G_new` is left, and
+    /// the real Commit stages afterwards.
+    #[test]
+    fn pq_reinit_measurement_writes_nothing_inside_a_committed_transaction() {
+        use cgka_traits::storage::StorageProvider as _;
+        let clock = FixedWallClock::at(SystemWallClock.now().0);
+        let (mut alice, alice_storage) = open_reinit_client(
+            None,
+            b"measure-alice",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock.clone(),
+        );
+        let (mut bob, _) = open_reinit_client(
+            None,
+            b"measure-bob",
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &[],
+            clock,
+        );
+        let bob_kp = bob.fresh_key_package().unwrap();
+        let routing = encode_nostr_routing_v1(
+            &NostrRoutingV1::new([0x64; 32], vec!["wss://relay.measure".to_owned()]).unwrap(),
+        )
+        .unwrap();
+        let (old_gid, created) = alice
+            .create_group(CreateGroupRequest {
+                name: "Measured".into(),
+                description: String::new(),
+                members: vec![bob_kp],
+                required_features: vec![],
+                app_components: vec![AppComponentData {
+                    component_id: NOSTR_ROUTING_COMPONENT_ID,
+                    data: routing,
+                }],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated");
+        };
+        let wires = seal_and_bind(&mut alice, &welcomes);
+        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+        exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
+        let mls_epoch = |group_id: &[u8]| {
+            MlsGroup::load(
+                alice_storage.mls_storage(),
+                &openmls::group::GroupId::from_slice(group_id),
+            )
+            .unwrap()
+            .map(|group| group.epoch().as_u64())
+        };
+        let epoch = mls_epoch(old_gid.as_slice());
+
+        let measured = alice_storage
+            .with_transaction(|_| {
+                alice.measure_reinit_phase2_before_commit(&old_gid, PQ_SUITE, true)
+            })
+            .unwrap();
+
+        assert_eq!(measured.inline.welcomes.len(), 1, "Bob's Welcome");
+        assert_eq!(mls_epoch(old_gid.as_slice()), epoch, "G_old is unmerged");
+        assert_eq!(mls_epoch(&[0; 16]), None, "no placeholder G_new is left");
+        assert!(matches!(
+            alice
+                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+                .unwrap(),
+            SendResult::GroupEvolution { .. }
+        ));
+    }
+
     #[test]
     fn pq_reinit_own_checkpoint_replay_evicts_stale_offer_on_same_key_recover_members() {
         use cgka_traits::group_recovery::{

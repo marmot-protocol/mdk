@@ -105,6 +105,12 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     advertises the target, commit a new delay after every other leaf holds an offer, and restart or cancel when
     either changes. Each send reads readiness again. A Commit its publish rolls back leaves no staged request, so the
     send reads the group again and it keeps a countdown; a group held for an epoch gap is due when its hold ends.
+    A due Commit first measures its Phase 2 (`measure_reinit_phase2_before_commit`, a dry run in a savepoint it rolls
+    back) and holds, recording `ReInitAutoUpgrade::undeliverable` and retrying a new delay later, unless the Welcome
+    Phase 2 would send fits every member's relays' known limits. It chooses as the host's Phase 2 does: by reference
+    when every offer takes `0xF2E1`, the host has a Blossom endpoint for every group
+    (`set_reinit_phase2_tree_by_reference`) and the inline Welcome passes 64 KiB or a relay's limit; inline otherwise.
+    The by-reference Welcome is measured with the largest reference Phase 2 can attach (mdk#4199).
     `reinit_upgrade_target` is the same target rule for the app's capability gate. Members answer a `kind 462` from `note_reinit_events`
     (in memory: a lost answer is asked again). Phase 2 is ungated: the primary creator of any settled `ReInit`
     completes it from the engine tombstone (`reinit_phase2_owed_group_ids`). The runtime reads that list when it is

@@ -6538,6 +6538,13 @@ impl MarmotApp {
         // pass, which can put a large successor's ratchet tree on Blossom
         // (mdk#4191).
         runtime.set_reinit_phase2_by_host(true);
+        // With a deployment Blossom endpoint every group has one to put that
+        // tree on, so an automatic `ReInit` may commit a group whose inline
+        // Phase 2 Welcome would not fit its relays (mdk#4199).
+        runtime.set_reinit_phase2_tree_by_reference(
+            !crate::client::ratchet_tree_custody::deployment_ratchet_tree_upload_endpoints(self)
+                .is_empty(),
+        );
         Ok(OpenAppAccount {
             runtime: Box::new(runtime),
             engine_storage,

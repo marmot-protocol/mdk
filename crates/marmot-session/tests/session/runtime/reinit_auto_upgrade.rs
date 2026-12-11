@@ -37,15 +37,32 @@ mod reinit_auto_upgrade {
         }
     }
 
+    /// A device's config; one that `takes_trees_by_reference` advertises
+    /// `0xF2E1` in its leaves and KeyPackages, as every MDK build does.
     fn reinit_config(
         path: impl Into<std::path::PathBuf>,
         key: &SqlCipherKey,
         account: &[u8],
         suites: &[u16],
         clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+        takes_trees_by_reference: bool,
     ) -> SessionConfig {
+        use cgka_traits::ratchet_tree_reference::{
+            RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_FEATURE,
+        };
         let mut components = default_group_components();
         components.insert(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID);
+        let mut registry = FeatureRegistry::new();
+        if takes_trees_by_reference {
+            registry.register(
+                RATCHET_TREE_REFERENCE_FEATURE,
+                CapabilityRequirement {
+                    requires: RATCHET_TREE_REFERENCE_CAPABILITY,
+                    level: RequirementLevel::Optional,
+                    description: "ratchet tree by reference",
+                },
+            );
+        }
         SessionConfig::new(
             path,
             SqlCipherKey::new(key.as_secret_str()).unwrap(),
@@ -59,6 +76,7 @@ mod reinit_auto_upgrade {
         .protocol_profile(ProtocolProfile::Current)
         .supported_app_components(components)
         .supported_ciphersuites(suites.iter().copied())
+        .feature_registry(registry)
         .convergence_clock_for_test(clock)
     }
 
@@ -253,16 +271,18 @@ mod reinit_auto_upgrade {
             bob_suites: &[u16],
             tiers: ReInitAutoUpgradeTiers,
         ) -> Self {
-            Self::direct_message_with_admins(alice_suites, bob_suites, tiers, false).await
+            Self::direct_message_with_admins(alice_suites, bob_suites, tiers, false, false).await
         }
 
         /// [`Self::direct_message`], with Bob a second admin when
-        /// `bob_admin`.
+        /// `bob_admin`, and his offers taking the ratchet tree by reference
+        /// (`0xF2E1`) when `bob_takes_trees_by_reference`.
         async fn direct_message_with_admins(
             alice_suites: &[u16],
             bob_suites: &[u16],
             tiers: ReInitAutoUpgradeTiers,
             bob_admin: bool,
+            bob_takes_trees_by_reference: bool,
         ) -> Self {
             let dir = relaxed_storage_dir().unwrap();
             let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
@@ -279,6 +299,7 @@ mod reinit_auto_upgrade {
                 b"alice",
                 alice_suites,
                 alice_clock.clone(),
+                false,
             ))
             .unwrap();
             let mut bob = AccountDeviceSession::open(reinit_config(
@@ -287,6 +308,7 @@ mod reinit_auto_upgrade {
                 b"bob",
                 bob_suites,
                 bob_clock.clone(),
+                bob_takes_trees_by_reference,
             ))
             .unwrap();
             let bob_kp = bob.fresh_key_package().await.unwrap();
@@ -366,6 +388,7 @@ mod reinit_auto_upgrade {
                 b"alice",
                 &alice_suites,
                 convergence.clone(),
+                false,
             ))
             .unwrap();
             let alice = ReInitDevice::open(
@@ -571,6 +594,7 @@ mod reinit_auto_upgrade {
             &BOTH_SUITES,
             ReInitAutoUpgradeTiers::all(),
             true,
+            false,
         )
         .await;
         let group_id = fixture.group_id.clone();
@@ -773,6 +797,7 @@ mod reinit_auto_upgrade {
                 0,
                 unix_now() * 1_000,
             )),
+            false,
         ))
         .unwrap();
         fixture
@@ -870,6 +895,114 @@ mod reinit_auto_upgrade {
             .unwrap();
         assert!(maintenance.reinit_request.is_some(), "the retry committed");
         assert_eq!(maintenance.reinit_auto_upgrade, None);
+    }
+
+    /// mdk#4199: an automatic upgrade commits Phase 1 only when the Welcome
+    /// its Phase 2 would send reaches every member: inline, or by
+    /// ratchet-tree reference when a Blossom endpoint is configured and every
+    /// offer takes `0xF2E1`. Until then the group stays classical with Phase 1
+    /// uncommitted, the schedule records why, and a later retry commits once
+    /// the cause is gone.
+    #[tokio::test]
+    async fn a_commit_waits_until_its_phase_2_can_reach_every_member() {
+        use cgka_traits::ReInitPhase2Undeliverable as Undeliverable;
+        for (bob_takes_trees_by_reference, tree_by_reference, reason) in [
+            (false, true, Undeliverable::MemberCannotTakeTreeByReference),
+            (true, false, Undeliverable::NoRatchetTreeEndpoint),
+            (true, true, Undeliverable::ReferencedWelcomeTooLarge),
+        ] {
+            let mut fixture = ReInitFixture::direct_message_with_admins(
+                &BOTH_SUITES,
+                &BOTH_SUITES,
+                ReInitAutoUpgradeTiers::all(),
+                false,
+                bob_takes_trees_by_reference,
+            )
+            .await;
+            let group_id = fixture.group_id.clone();
+            let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+            // Every Welcome is over Bob's inbox relay's limit.
+            let relay = TransportEndpoint(REINIT_RELAY.into());
+            fixture
+                .alice
+                .adapter
+                .refuse_welcomes_as_too_large(vec![relay.clone()]);
+            fixture.alice.runtime.set_reinit_phase2_by_host(true);
+            fixture
+                .alice
+                .runtime
+                .set_reinit_phase2_tree_by_reference(tree_by_reference);
+            fixture.run_at(commit_due.0).await;
+            let maintenance = fixture
+                .alice
+                .runtime
+                .session()
+                .group_maintenance(&group_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(maintenance.reinit_request, None, "{reason:?}: no Phase 1");
+            assert_eq!(
+                fixture
+                    .alice
+                    .runtime
+                    .session()
+                    .group_ciphersuite_id(&group_id)
+                    .unwrap(),
+                DEFAULT_CIPHERSUITE_ID
+            );
+            let schedule = maintenance
+                .reinit_auto_upgrade
+                .expect("the countdown is kept");
+            assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+            assert_eq!(schedule.undeliverable, Some(reason));
+            assert_eq!(schedule.due_at, Timestamp(commit_due.0 + REINIT_DELAY_SECS));
+
+            if bob_takes_trees_by_reference {
+                // A Blossom endpoint, and a relay limit the Welcome fits only
+                // by reference.
+                let measured = fixture
+                    .alice
+                    .runtime
+                    .session()
+                    .measure_reinit_phase2_before_commit(&group_id, REINIT_PQ_SUITE, true)
+                    .unwrap();
+                let largest = |welcomes: &[cgka_traits::OutboundWelcome]| {
+                    welcomes
+                        .iter()
+                        .map(|welcome| fixture.alice.runtime.sealed_welcome_len(welcome))
+                        .max()
+                        .unwrap()
+                };
+                let inline = largest(&measured.inline.welcomes);
+                let referenced = largest(&measured.by_reference.expect("Bob takes references"));
+                assert!(referenced < inline, "{referenced} < {inline}");
+                fixture
+                    .alice
+                    .runtime
+                    .set_reinit_phase2_tree_by_reference(true);
+                fixture
+                    .alice
+                    .adapter
+                    .limit_welcomes_to((referenced + inline) / 2);
+            } else {
+                // Bob's relay raises its limit: the Welcome fits inline.
+                fixture.alice.adapter.refuse_welcomes_as_too_large(Vec::new());
+            }
+            fixture.run_at(schedule.due_at.0).await;
+            let maintenance = fixture
+                .alice
+                .runtime
+                .session()
+                .group_maintenance(&group_id)
+                .unwrap()
+                .unwrap();
+            assert!(
+                maintenance.reinit_request.is_some(),
+                "{reason:?}: the retry commits"
+            );
+            assert_eq!(maintenance.reinit_auto_upgrade, None);
+        }
     }
 
     /// A step that comes due while the group is held at an epoch gap is due

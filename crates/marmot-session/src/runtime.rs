@@ -1010,6 +1010,10 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// delivers its ratchet tree (`set_reinit_phase2_by_host`), so
     /// maintenance leaves them to it. Off by default.
     reinit_phase2_by_host: bool,
+    /// Whether that host can put a Phase 2 ratchet tree on Blossom for every
+    /// group (`set_reinit_phase2_tree_by_reference`), which an automatic
+    /// `ReInit` counts on before it commits Phase 1. Off by default.
+    reinit_phase2_tree_by_reference: bool,
     /// Secondary maintenance writes must not discard committed session effects.
     /// Keep their group-scoped reconciliation owned until a quiet retry succeeds.
     pending_leaf_reconciliations: HashMap<GroupId, Option<Timestamp>>,
@@ -1146,6 +1150,7 @@ where
             reinit_offers_owed: HashMap::new(),
             reinit_phase2_owed,
             reinit_phase2_by_host: false,
+            reinit_phase2_tree_by_reference: false,
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),

@@ -529,6 +529,9 @@ struct RecordingAdapterInner {
     welcome_too_large: Mutex<Vec<TransportEndpoint>>,
     /// The relays whose limits warm-ups have looked up (mdk#3499).
     looked_up: Mutex<Vec<TransportEndpoint>>,
+    /// Those relays' limit: none of an event's bytes fit unless a test
+    /// raises it.
+    welcome_limit: Mutex<usize>,
     /// Each warm-up's endpoints, in order.
     warm_ups: Mutex<Vec<Vec<TransportEndpoint>>>,
     /// Fail every warm-up's lookups, leaving the limits unknown.
@@ -677,9 +680,21 @@ impl RecordingAdapter {
 
     /// Give every Welcome a known limit at `endpoints` that it is over, once
     /// a warm-up looks it up, so a Welcome whose inbox relays are all among
-    /// them fits none.
+    /// them fits none. A relay left out of `endpoints` forgets its limit.
     fn refuse_welcomes_as_too_large(&self, endpoints: Vec<TransportEndpoint>) {
+        self.inner
+            .looked_up
+            .lock()
+            .unwrap()
+            .retain(|endpoint| endpoints.contains(endpoint));
         *self.inner.welcome_too_large.lock().unwrap() = endpoints;
+    }
+
+    /// Raise the limit of each relay [`Self::refuse_welcomes_as_too_large`]
+    /// names to `max_event_bytes`, so only larger Welcomes are over it.
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    fn limit_welcomes_to(&self, max_event_bytes: usize) {
+        *self.inner.welcome_limit.lock().unwrap() = max_event_bytes;
     }
 
     /// Each warm-up's endpoints, in order.
@@ -1019,7 +1034,10 @@ impl TransportAdapter for RecordingAdapter {
     }
 
     fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
-        Arc::new(LookedUpLimits(self.inner.looked_up.lock().unwrap().clone()))
+        Arc::new(LookedUpLimits(
+            self.inner.looked_up.lock().unwrap().clone(),
+            *self.inner.welcome_limit.lock().unwrap(),
+        ))
     }
 
     async fn read_back(
@@ -1414,13 +1432,14 @@ async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
     assert_eq!(staged_welcome_publishes(&adapter).len(), 2);
 }
 
-/// [`RecordingAdapter`]'s cached limits: every event is over the limit of
-/// each looked-up relay, and every other limit is unknown.
-struct LookedUpLimits(Vec<TransportEndpoint>);
+/// [`RecordingAdapter`]'s cached limits: each looked-up relay's is the
+/// second field (0 unless a test raises it), and every other limit is
+/// unknown.
+struct LookedUpLimits(Vec<TransportEndpoint>, usize);
 
 impl cgka_traits::EventSizeLimits for LookedUpLimits {
     fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
-        self.0.contains(endpoint).then_some(0)
+        self.0.contains(endpoint).then_some(self.1)
     }
 }
 
