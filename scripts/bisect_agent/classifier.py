@@ -172,6 +172,7 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     ),
     "Run default-build convergence policy pin tests": ("just", "test-convergence-policy-pin"),
     "Run experimental PQ ciphersuites tests": ("just", "test-pq-ciphersuites-experimental"),
+    "Run simulator PQ module tests": ("just", "test-pq-ciphersuites-experimental"),
     # C smoke depends on the generated header, which the replay host cannot provision.
     "Alloc-audit tests": ("cargo", "test", "-p", "marmot-c", "--features", "alloc-audit", "--locked"),
     # Doctests and diagnostic exporters (self-contained Linux steps only)

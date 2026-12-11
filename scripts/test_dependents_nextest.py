@@ -130,6 +130,32 @@ class DependentsNextestTests(unittest.TestCase):
     def test_a_simulator_only_change_is_left_to_its_own_smoke(self):
         self.assertIsNone(nextest_command(["crates/cgka-conformance-simulator/src/lib.rs"], WORKSPACE, FEATURES))
 
+    def test_a_change_naming_the_pq_feature_also_runs_the_pq_crates_with_it(self):
+        # #4233: tests gated on `pq-ciphersuites-experimental` ran in no lane, and one rotted.
+        pq = ["cgka-engine/pq-ciphersuites-experimental", "marmot-app/pq-ciphersuites-experimental",
+              "marmot-app/test-policy-overrides"]
+        commands = nextest_commands(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES, pq)
+        self.assertEqual(len(commands), 3)
+        self.assertEqual(packages(commands[2]), ["marmot-app"])
+        self.assertEqual(features(commands[2]), ["marmot-app/pq-ciphersuites-experimental",
+                                                 "marmot-app/test-policy-overrides"])
+        self.assertNotIn("-E", commands[2])
+        engine = nextest_commands(["crates/cgka-engine/src/lib.rs"], WORKSPACE, FEATURES, pq)
+        self.assertEqual(packages(engine[-1]), ["cgka-engine", "marmot-app"])
+        self.assertEqual(features(engine[-1]), pq)
+        # A change no PQ crate depends on runs no PQ pass.
+        nostr = nextest_commands(["crates/marmot-markdown/src/lib.rs"], WORKSPACE, FEATURES, pq)
+        self.assertEqual(len(nostr), 1)
+
+    def test_only_a_changed_file_naming_the_pq_feature_turns_the_pq_run_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "gated.rs").write_text('#[cfg(feature = "pq-ciphersuites-experimental")]\nmod pq;\n')
+            (root / "plain.rs").write_text("mod plain;\n")
+            with mock.patch("dependents_nextest.ROOT", root):
+                self.assertTrue(dependents_nextest.names_pq_feature(["deleted.rs", "plain.rs", "gated.rs"]))
+                self.assertFalse(dependents_nextest.names_pq_feature(["deleted.rs", "plain.rs"]))
+
     def test_main_does_not_acquire_verify_lock_when_printing_or_empty(self):
         events: list[str] = []
 

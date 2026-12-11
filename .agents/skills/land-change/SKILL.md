@@ -132,7 +132,9 @@ just dependents-nextest                                                        #
 your change can break: the full suites of every crate changed since the
 merge-base with `origin/master` (committed or not) and of every crate that
 depends on one, `marmot-app`'s `relay_runtime` included, with the Canary's
-test features. A change to a lower crate breaks the crates above it, and a
+test features. When a changed file names `pq-ciphersuites-experimental`, it
+also runs the affected engine, session and app suites with that feature on,
+which roughly doubles its time. A change to a lower crate breaks the crates above it, and a
 targeted run of your own crate never sees that. A runtime-crate change almost
 always reaches `marmot-app`, about 8 minutes on a warm build: run it once, on
 the commit you push, and use targeted `cargo nextest run -p <crate> -E
