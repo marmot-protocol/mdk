@@ -78,6 +78,7 @@ mod finite_req;
 #[doc(hidden)]
 pub use finite_req::{
     AUTH_CHALLENGE_WAIT, AuthWatch, FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests,
+    FiniteSharedBudget,
 };
 mod key_package;
 #[cfg(feature = "sdk")]
