@@ -470,7 +470,7 @@ the new union tag.
 
 The `Link` and `Autolink` inline tags end with `verdict`, an owned, never-NULL `MarmotMarkdownLinkVerdict *` that
 decides what a tap does: `Inert`, `InApp { url }`, or `External { url, display_host, confirmation_reasons,
-confirmation_reasons_len }` (`display_host` is NULL for `mailto`). Open the verdict's `url`, never `dest` or `url` on
+confirmation_reasons_len }` (`display_host` is NULL only for a `mailto` link without recipients). Open the verdict's `url`, never `dest` or `url` on
 the inline, and confirm first when `confirmation_reasons_len` is not zero. The field grows those variants and the
 inline union stride, so rebuild against the matching header. The rules are in the shared
 [Link safety](../marmot-uniffi/README.md#link-safety) contract.

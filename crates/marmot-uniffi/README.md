@@ -367,11 +367,14 @@ Act on the verdict alone; do not reclassify the destination.
   and only the app's own routes open inside it. `tel:`, `intent:`, `file:`, `smb:`, `afp:`, `javascript:`, `data:`,
   custom schemes, relative paths, private-key references and unparseable web URLs are all inert.
 - `InApp { url }`: a `marmot:`, `whitenoise:`, `whitenoise-staging:` or `nostr:` route, or a bare public Nostr entity.
-  Navigate without confirmation; any state change behind the route needs its own confirmation screen.
+  Navigate without confirmation; any state change behind the route needs its own confirmation screen. Other schemes
+  that carry a Nostr reference (`web+nostr:`) are inert.
 - `External { url, displayHost, confirmationReasons }`: open `url`, never the source `dest`. It is the destination as
   the WHATWG URL parser serializes it, so the host the user confirms is the host that opens even where platform URL
   parsers disagree. With no reasons, open on tap. Otherwise show a confirmation naming `displayHost` (both `ascii` and
-  `unicode` when they differ; `url` for `mailto`, which has no host) and open only when the user confirms.
+  `unicode` when they differ) and `url`, and open only when the user confirms. For `mailto` the display host is the
+  first recipient's domain, and the host reasons below cover every recipient in the address list and in `to`, `cc`
+  and `bcc`; a recipient without a parseable domain makes the link inert.
 
 `confirmationReasons` lists every reason that applies, in this order:
 

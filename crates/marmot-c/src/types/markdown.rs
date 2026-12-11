@@ -108,7 +108,8 @@ pub enum MarmotMarkdownLinkVerdict {
     /// user confirms.
     External {
         url: *mut c_char,
-        /// Nullable; NULL for `mailto`.
+        /// Nullable: the host, or a `mailto` link's first recipient domain;
+        /// NULL for a `mailto` link without recipients.
         display_host: *mut MarmotMarkdownLinkDisplayHost,
         confirmation_reasons: *mut MarmotMarkdownLinkConfirmationReason,
         confirmation_reasons_len: usize,

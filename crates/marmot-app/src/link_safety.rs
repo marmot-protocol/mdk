@@ -28,6 +28,9 @@ use cgka_traits::app_components::is_public_ip;
 use marmot_markdown::{AutolinkKind, Inline, LinkDestinationKind};
 use url::{Host, Url};
 
+/// The app's own URL schemes; links with them navigate inside the app.
+const APP_SCHEMES: [&str; 4] = ["marmot", "whitenoise", "whitenoise-staging", "nostr"];
+
 /// Labels nested deeper than this are not compared with their destination
 /// (the link asks for confirmation), which keeps label inspection bounded.
 const MAX_LABEL_DEPTH: usize = 32;
@@ -44,7 +47,8 @@ pub enum LinkVerdict {
     External {
         /// The canonical URL to open, in place of the source destination.
         url: String,
-        /// The host to name in a confirmation; absent for `mailto`.
+        /// The host to name in a confirmation: the URL's host, or for `mailto`
+        /// the first recipient's domain. Absent for a `mailto` without one.
         display_host: Option<LinkDisplayHost>,
         /// Why the destination must be shown and confirmed before opening, in
         /// declaration order. Empty: open on tap.
@@ -63,8 +67,9 @@ pub struct LinkDisplayHost {
     pub unicode: String,
 }
 
-/// Why an external link asks before opening.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why an external link asks before opening. Host reasons cover every
+/// recipient domain of a `mailto` link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LinkConfirmationReason {
     /// The visible text is not the destination URL.
     LabelNotUrl,
@@ -146,16 +151,32 @@ impl Label {
 }
 
 fn verdict(destination: &str, classification: LinkDestinationKind, label: &Label) -> LinkVerdict {
+    let destination = destination.trim();
     match classification {
-        LinkDestinationKind::App | LinkDestinationKind::Nostr => LinkVerdict::InApp {
-            url: destination.trim().to_owned(),
-        },
+        // The parser also calls `<anything>+nostr:` references Nostr.
+        LinkDestinationKind::App | LinkDestinationKind::Nostr if is_app_route(destination) => {
+            LinkVerdict::InApp {
+                url: destination.to_owned(),
+            }
+        }
         LinkDestinationKind::Web | LinkDestinationKind::Contact => external(destination, label),
-        LinkDestinationKind::Relative
+        LinkDestinationKind::App
+        | LinkDestinationKind::Nostr
+        | LinkDestinationKind::Relative
         | LinkDestinationKind::Unknown
         | LinkDestinationKind::Dangerous
         | LinkDestinationKind::Sensitive => LinkVerdict::Inert,
     }
+}
+
+/// Whether `destination` uses one of [`APP_SCHEMES`], or no scheme at all (a
+/// bare public Nostr entity).
+fn is_app_route(destination: &str) -> bool {
+    destination.split_once(':').is_none_or(|(scheme, _)| {
+        APP_SCHEMES
+            .iter()
+            .any(|app| scheme.eq_ignore_ascii_case(app))
+    })
 }
 
 fn external(destination: &str, label: &Label) -> LinkVerdict {
@@ -173,16 +194,21 @@ fn external(destination: &str, label: &Label) -> LinkVerdict {
     if has_hidden_characters(&label.text) {
         reasons.push(LinkConfirmationReason::LabelHiddenCharacters);
     }
-    let display_host = url.host().map(|host| {
-        host_reasons(&host, &mut reasons);
-        display_host(&host)
-    });
+    let Some(hosts) = destination_hosts(&url) else {
+        return LinkVerdict::Inert;
+    };
+    for host in &hosts {
+        host_reasons(host, &mut reasons);
+    }
     if !url.username().is_empty() || url.password().is_some() {
         reasons.push(LinkConfirmationReason::Userinfo);
     }
     if url.port().is_some() {
         reasons.push(LinkConfirmationReason::NonDefaultPort);
     }
+    reasons.sort();
+    reasons.dedup();
+    let display_host = hosts.first().map(display_host);
     LinkVerdict::External {
         url: url.into(),
         display_host,
@@ -206,7 +232,54 @@ fn label_is_url(label: &str, url: &Url) -> bool {
     .any(|candidate| Url::parse(candidate).is_ok_and(|parsed| parsed == *url))
 }
 
-fn host_reasons(host: &Host<&str>, reasons: &mut Vec<LinkConfirmationReason>) {
+/// The hosts a URL reaches: its own host, or for `mailto` the domain of each
+/// recipient in its address list and `to`, `cc` and `bcc` fields. `None` when
+/// a recipient has no domain that parses, so the link stays inert.
+fn destination_hosts(url: &Url) -> Option<Vec<Host<String>>> {
+    if url.scheme() != "mailto" {
+        return Some(url.host().map(|host| host.to_owned()).into_iter().collect());
+    }
+    let mut recipients = percent_decode(url.path())?;
+    for (field, value) in url.query_pairs() {
+        if ["to", "cc", "bcc"]
+            .iter()
+            .any(|name| field.eq_ignore_ascii_case(name))
+        {
+            recipients.push(',');
+            recipients.push_str(&value);
+        }
+    }
+    recipients
+        .split(',')
+        .map(str::trim)
+        .filter(|recipient| !recipient.is_empty())
+        .map(|recipient| {
+            let (_, domain) = recipient.rsplit_once('@')?;
+            Host::parse(domain).ok()
+        })
+        .collect()
+}
+
+/// Decodes `%XX` escapes as UTF-8; `None` for a malformed escape or text.
+fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%' {
+            let hex = tail
+                .get(..2)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))?;
+            bytes.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn host_reasons(host: &Host<String>, reasons: &mut Vec<LinkConfirmationReason>) {
     match host {
         Host::Domain(domain) => {
             if domain.split('.').any(|label| label.starts_with("xn--")) {
@@ -243,7 +316,7 @@ fn is_public_domain(domain: &str) -> bool {
         && !domain.ends_with(".home.arpa")
 }
 
-fn display_host(host: &Host<&str>) -> LinkDisplayHost {
+fn display_host(host: &Host<String>) -> LinkDisplayHost {
     let ascii = host.to_string();
     let unicode = match host {
         Host::Domain(domain) => url::quirks::domain_to_unicode(domain)
@@ -259,10 +332,10 @@ fn has_hidden_characters(text: &str) -> bool {
     text.chars().any(is_hidden_character)
 }
 
-/// Control characters other than ASCII whitespace, and Unicode
+/// Control characters other than ASCII whitespace, Unicode
 /// `Default_Ignorable_Code_Point` (which includes every bidirectional
 /// formatting character, zero-width joiners and spaces, and variation
-/// selectors).
+/// selectors), and the interlinear annotation characters.
 fn is_hidden_character(c: char) -> bool {
     (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
         || matches!(
@@ -280,7 +353,7 @@ fn is_hidden_character(c: char) -> bool {
                 | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
                 | '\u{FFA0}'
-                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{FFF0}'..='\u{FFFB}'
                 | '\u{1BCA0}'..='\u{1BCA3}'
                 | '\u{1D173}'..='\u{1D17A}'
                 | '\u{E0000}'..='\u{E0FFF}'
@@ -358,6 +431,9 @@ mod tests {
             "[x](tel:+15550100)",
             "[x](custom-app:open)",
             "[x](/relative/path)",
+            "[x](web+nostr:npub1qqqqqq)",
+            "[x](mailto:alice)",
+            "[x](mailto:a@b%zz.com)",
             "[x](nostr:nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq)",
             "<javascript:alert(1)>",
             "[x](https://)",
@@ -385,6 +461,7 @@ mod tests {
         assert_eq!(url_of("[x](https://example.com)"), "https://example.com/");
         assert_eq!(url_of("[x](mailto:a@example.com)"), "mailto:a@example.com");
         assert_eq!(url_of("www.example.com/a"), "https://www.example.com/a");
+        assert_eq!(url_of("[x](npub1qqqqqq)"), "npub1qqqqqq");
     }
 
     /// The verdict for `[label](destination)` with a plain-text label. The
@@ -500,6 +577,10 @@ mod tests {
             reasons("<https://example.com/\u{2066}a>"),
             [LabelHiddenCharacters]
         );
+        assert_eq!(
+            reasons("[exa\u{FFF9}mple.com](https://example.com)"),
+            [LabelNotUrl, LabelHiddenCharacters]
+        );
     }
 
     #[test]
@@ -538,6 +619,21 @@ mod tests {
         assert_eq!(reasons("<https://relay.example@evil.example/>"), [Userinfo]);
         assert_eq!(reasons("<https://user:pw@example.com/>"), [Userinfo]);
         assert_eq!(reasons("<https://example.com:8443/>"), [NonDefaultPort]);
+        // Mail goes to each recipient's domain.
+        assert_eq!(reasons("<mailto:alice@аpple.com>"), [InternationalizedHost]);
+        assert_eq!(
+            reasons("<mailto:a@example.com?cc=b@xn--pple-43d.com&body=hi>"),
+            [InternationalizedHost]
+        );
+        assert_eq!(
+            reasons("<mailto:a@example.com,admin@127.0.0.1>"),
+            [IpAddressHost, NonPublicHost]
+        );
+        assert_eq!(reasons("<mailto:it@printer.local>"), [NonPublicHost]);
+        assert_eq!(
+            reasons("[x](mailto:a%40b@xn--pple-43d.com)"),
+            [LabelNotUrl, InternationalizedHost]
+        );
         // A default port is dropped from the canonical URL and is no reason.
         assert_eq!(reasons("<https://example.com:443/>"), []);
         assert_eq!(url_of("<https://example.com:443/>"), "https://example.com/");
@@ -575,7 +671,14 @@ mod tests {
                 unicode: "[::1]".into(),
             })
         );
-        assert_eq!(display_host_of("[x](mailto:alice@example.com)"), None);
+        assert_eq!(
+            display_host_of("<mailto:alice@аpple.com>"),
+            Some(LinkDisplayHost {
+                ascii: "xn--pple-43d.com".into(),
+                unicode: "аpple.com".into(),
+            })
+        );
+        assert_eq!(display_host_of("[x](mailto:?subject=hi)"), None);
         // IDNA drops a zero-width space from a host before it is shown.
         assert_eq!(
             display_host_of("[x](https://exa\u{200B}mple.com)").map(|host| host.ascii),

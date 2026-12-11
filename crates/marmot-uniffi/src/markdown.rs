@@ -226,11 +226,12 @@ pub enum MarkdownLinkVerdictFfi {
     InApp { url: String },
     /// An `http`, `https` or `mailto` link opened outside the app. Open `url`,
     /// the canonical form of the destination. When `confirmation_reasons` is
-    /// not empty, first show `display_host` (or, without one, `url`) and open
-    /// only after the user confirms.
+    /// not empty, first show `display_host` and `url` and open only after
+    /// the user confirms.
     External {
         url: String,
-        /// Absent for `mailto`.
+        /// The host, or a `mailto` link's first recipient domain; absent for a
+        /// `mailto` link without recipients.
         display_host: Option<MarkdownLinkDisplayHostFfi>,
         confirmation_reasons: Vec<MarkdownLinkConfirmationReasonFfi>,
     },
@@ -248,7 +249,8 @@ pub struct MarkdownLinkDisplayHostFfi {
     pub unicode: String,
 }
 
-/// Why an external link asks before opening.
+/// Why an external link asks before opening. Host reasons cover every
+/// recipient domain of a `mailto` link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MarkdownLinkConfirmationReasonFfi {
     /// The visible text is not the destination URL.
@@ -767,7 +769,10 @@ mod tests {
                     classification: MarkdownLinkDestinationKindFfi::Contact,
                     verdict: MarkdownLinkVerdictFfi::External {
                         url: "mailto:a@example.com".into(),
-                        display_host: None,
+                        display_host: Some(MarkdownLinkDisplayHostFfi {
+                            ascii: "example.com".into(),
+                            unicode: "example.com".into(),
+                        }),
                         confirmation_reasons: vec![],
                     },
                 }],
@@ -846,11 +851,11 @@ mod tests {
 
     #[test]
     fn bridges_explicit_destination_classification_without_dropping_targets() {
-        let asks = |url: &str, host: Option<&str>| MarkdownLinkVerdictFfi::External {
+        let asks = |url: &str| MarkdownLinkVerdictFfi::External {
             url: url.into(),
-            display_host: host.map(|host| MarkdownLinkDisplayHostFfi {
-                ascii: host.into(),
-                unicode: host.into(),
+            display_host: Some(MarkdownLinkDisplayHostFfi {
+                ascii: "example.com".into(),
+                unicode: "example.com".into(),
             }),
             confirmation_reasons: vec![MarkdownLinkConfirmationReasonFfi::LabelNotUrl],
         };
@@ -859,12 +864,12 @@ mod tests {
             (
                 "https://example.com",
                 MarkdownLinkDestinationKindFfi::Web,
-                asks("https://example.com/", Some("example.com")),
+                asks("https://example.com/"),
             ),
             (
                 "mailto:a@example.com",
                 MarkdownLinkDestinationKindFfi::Contact,
-                asks("mailto:a@example.com", None),
+                asks("mailto:a@example.com"),
             ),
             (
                 "marmot://group/abc",
@@ -875,6 +880,11 @@ mod tests {
                 "nostr:npub1qqqqqq",
                 MarkdownLinkDestinationKindFfi::Nostr,
                 in_app("nostr:npub1qqqqqq"),
+            ),
+            (
+                "web+nostr:npub1qqqqqq",
+                MarkdownLinkDestinationKindFfi::Nostr,
+                MarkdownLinkVerdictFfi::Inert,
             ),
             (
                 "/relative/path",
