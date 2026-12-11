@@ -198,7 +198,6 @@ pub(crate) fn set_network_policy_on_open_root(
 ) -> Result<NetworkPolicySave, AppError> {
     let _guard = persist_lock();
     proxy::validate_network_policy(policy).map_err(invalid)?;
-    let root = &resolve_root(root)?;
     let saved = save_policy(storage, keychain_service, policy)?;
     Ok(apply_saved(root, policy, saved))
 }
@@ -405,8 +404,12 @@ fn open_credential(
 /// the root did not choose; so does a root with no saved policy whose
 /// environment selects a different one.
 pub fn install_network_policy(root: impl AsRef<Path>) -> Result<(), AppError> {
+    install_network_policy_at(&resolve_root(root.as_ref())?)
+}
+
+/// Install from the same canonical root the app leased and will keep.
+pub(crate) fn install_network_policy_at(root: &Path) -> Result<(), AppError> {
     let _guard = persist_lock();
-    let root = &resolve_root(root.as_ref())?;
     select_policy(root)
 }
 
@@ -431,15 +434,15 @@ pub enum NetworkPolicyKeyForget {
 /// Keyring confirmation reads this process's view. Android caches that view
 /// per process, so a wrapping key written by a different process may remain.
 pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget, AppError> {
-    let root = root.as_ref();
-    match std::fs::symlink_metadata(root) {
+    let root = std::path::absolute(root.as_ref())?;
+    match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(NetworkPolicyKeyForget::NoKey);
         }
         result => result?,
     };
-    let _lease = crate::MarmotRootRuntimeLease::try_acquire(root)?;
-    let root = root.canonicalize()?;
+    // Lease the same absolute path we wipe. Do not follow private symlinks
+    // or resolve a relative path again after taking the lease.
     if root.parent().is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -447,6 +450,7 @@ pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget
         )
         .into());
     }
+    let _lease = crate::MarmotRootRuntimeLease::try_acquire(&root)?;
     let outcome = forget_network_policy_key(&root)?;
     for entry in std::fs::read_dir(&root)? {
         let entry = entry?;
