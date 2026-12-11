@@ -38,7 +38,9 @@ across the boundary. That deserves its own focused design + tests rather than a 
   `MARMOT_STATUS_CLOSED`, callback install/clear/free); subscribe functions, snapshots, and per-subscription extras
   are hand-written.
 - `src/memory.rs` is the only allocation chokepoint; the `alloc-audit` test feature counts live allocations so tests
-  can prove deep-free completeness.
+  can prove deep-free completeness. The counter is process-wide: hold `audit::test_lock()` for the whole
+  convert→assert→free window. `live_allocations()` panics on a thread without the lock; a callback thread whose test
+  thread holds it reads `live_allocations_from_callback()`.
 - `src/status.rs` owns `MarmotStatus` and the thread-local last-error channel. `src/secret_store.rs` (host secret-store
   callback vtable) and `src/attachment_{access,controls,history}.rs`
   hold hand-written surfaces outside `commands.rs`. `src/subscriptions/` holds the chat-window,
