@@ -2430,6 +2430,7 @@ async fn an_unlinked_wipe_that_keeps_its_secret_still_lets_a_new_link_publish() 
         home,
         crate::MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
     )
+    .unwrap()
     .with_test_relay_client(relay.clone());
     let runtime = app.runtime();
     let mut events = runtime.subscribe();

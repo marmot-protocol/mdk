@@ -24,14 +24,12 @@ const SHARED_DB_FILE: &str = "shared.sqlite3";
 /// copied to another row or root fails to open.
 const CREDENTIAL_AAD_PREFIX: &[u8] = b"mdk-network-policy-credential-v1";
 
-/// Resolve the root once per call to its canonical directory, creating it if
-/// missing, so its database and restart token name the same directory even if
-/// the working directory changes or a symlink in the path is retargeted
-/// mid-call. An existing root keeps its permissions, as the runtime lease
-/// does: a host may manage them.
+/// Prepare and canonicalize the root once, preserving existing permissions
+/// and rejecting untrusted aliases through the private directory walk.
 pub(crate) fn resolve_root(root: &Path) -> Result<std::path::PathBuf, AppError> {
-    fs_private::create_missing_dirs_private(root).map_err(unavailable)?;
-    std::fs::canonicalize(root).map_err(unavailable)
+    let root = std::path::absolute(root).map_err(unavailable)?;
+    fs_private::create_missing_dirs_private(&root).map_err(unavailable)?;
+    root.canonicalize().map_err(unavailable)
 }
 
 fn storage(root: &Path) -> Result<SqliteSharedStorage, AppError> {
@@ -435,14 +433,20 @@ pub enum NetworkPolicyKeyForget {
 /// per process, so a wrapping key written by a different process may remain.
 pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget, AppError> {
     let root = std::path::absolute(root.as_ref())?;
+    #[cfg(not(unix))]
     match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(NetworkPolicyKeyForget::NoKey);
         }
         result => result?,
     };
-    // Lease the same absolute path we wipe. Do not follow private symlinks
-    // or resolve a relative path again after taking the lease.
+    // Keep Unix's no-follow directory checks before canonicalizing. In
+    // particular, neither a caller-owned symlink nor `..` can name a wipe.
+    #[cfg(unix)]
+    if fs_private::inspect_directory_path(&root)?.is_none() {
+        return Ok(NetworkPolicyKeyForget::NoKey);
+    }
+    let root = root.canonicalize()?;
     if root.parent().is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -524,7 +528,7 @@ fn select_policy(root: &Path) -> Result<(), AppError> {
 /// the live policy until restart, but only while the root still holds that
 /// very save: any later save, even of an identical policy and even in a
 /// replaced or restored database, has another token and is not exempt.
-/// Callers pass a root already resolved with `resolve_root`.
+/// Host constructors and pre-open saves use the canonical installation path.
 type PendingRestarts = Vec<(std::path::PathBuf, String)>;
 
 fn pending_restarts() -> std::sync::MutexGuard<'static, PendingRestarts> {

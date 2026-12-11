@@ -1899,7 +1899,8 @@ async fn app_runtime_private_key_import_recovers_orphaned_keychain_credential() 
         vec![url.clone()],
         first_home,
         config.clone(),
-    );
+    )
+    .unwrap();
     let first_runtime = MarmotAppRuntime::new(first_app.clone());
     let first = first_runtime
         .create_or_import_account(setup(&secret))
@@ -1927,7 +1928,8 @@ async fn app_runtime_private_key_import_recovers_orphaned_keychain_credential() 
         vec![url],
         recovered_home.clone(),
         config,
-    );
+    )
+    .unwrap();
     let recovered_runtime = MarmotAppRuntime::new(recovered_app.clone());
     let recovered = recovered_runtime
         .create_or_import_account(setup(&secret))
@@ -2409,7 +2411,8 @@ async fn app_runtime_private_key_setup_rollback_preserves_only_recovered_keychai
         vec![url.clone()],
         first_home,
         config.clone(),
-    );
+    )
+    .unwrap();
     let first_runtime = MarmotAppRuntime::new(first_app.clone());
     first_runtime
         .create_or_import_account(AccountSetupRequest {
@@ -2436,7 +2439,8 @@ async fn app_runtime_private_key_setup_rollback_preserves_only_recovered_keychai
         vec![url.clone()],
         recovered_home.clone(),
         config.clone(),
-    );
+    )
+    .unwrap();
     let recovered_runtime = MarmotAppRuntime::new(recovered_app);
     assert!(matches!(
         recovered_runtime
@@ -2467,7 +2471,8 @@ async fn app_runtime_private_key_setup_rollback_preserves_only_recovered_keychai
         vec![url],
         new_home.clone(),
         config,
-    );
+    )
+    .unwrap();
     let new_runtime = MarmotAppRuntime::new(new_app);
     assert!(matches!(
         new_runtime

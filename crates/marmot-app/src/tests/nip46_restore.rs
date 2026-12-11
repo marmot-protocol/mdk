@@ -39,6 +39,7 @@ fn login_app(
         home,
         MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     )
+    .unwrap()
     .with_test_relay_client(relay)
 }
 
@@ -1108,6 +1109,7 @@ async fn external_login_ready_with_device_groups() {
                 .with_allow_loopback_relay_endpoints(true)
                 .with_device_groups(device_groups),
         )
+        .unwrap()
         .with_test_relay_client(relay.clone());
         let runtime = app.runtime();
         let completed = runtime
@@ -1512,7 +1514,8 @@ async fn nip46_erase_retry() {
         vec![ACCOUNT_RELAY.into()],
         home.clone(),
         MarmotAppConfig::white_noise(),
-    );
+    )
+    .unwrap();
     let runtime = app.runtime();
     let session = runtime.nip46_resume(&account.label).await.unwrap();
     store
