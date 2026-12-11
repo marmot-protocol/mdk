@@ -207,11 +207,12 @@ impl Marmot {
         Ok(())
     }
 
-    /// Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in a
-    /// single batched relay query using MDK-selected relays for `account_ref`
+    /// Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in
+    /// batched relay queries using MDK-selected relays for `account_ref`
     /// (configured directory/default relays, the account's safe NIP-65 write
-    /// relays, and cached safe NIP-65 write relays for the requested peers),
-    /// then return the refreshed cached identity projections in input order.
+    /// relays, and cached safe NIP-65 write relays for the requested peers,
+    /// queried in bounded waves of up to 16 endpoints), then return the
+    /// refreshed cached identity projections in input order.
     /// Duplicates are preserved; invalid IDs become rows with
     /// `account_id_hex = None` rather than failing the batch. Passing more
     /// than 100 IDs fails with `InvalidCachedIdentityPage`.

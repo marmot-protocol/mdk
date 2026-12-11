@@ -12765,6 +12765,126 @@ async fn refresh_profiles_batches_single_query_and_routes_to_write_and_peer_rela
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut app = MarmotApp::with_relay(dir.path(), "wss://default-dir.example");
+    app.inner_mut().relay_plane =
+        MarmotRelayPlane::new_with_directory_fetcher_for_test(None, relay, fetcher.clone(), false);
+
+    // Seed 18 peers with distinct cached NIP-65 outboxes (and give the first peer
+    // extra backup outboxes to prove round-robin puts every peer's primary outbox
+    // ahead of one peer's secondary relays). Total distinct endpoints = 19 + 2 = 21,
+    // which exceeds the 16-endpoint per-wave bound.
+    let mut peer_keys = Vec::new();
+    for _ in 0..18 {
+        let keys = nostr::prelude::Keys::generate();
+        let hex = keys.public_key().to_hex();
+        peer_keys.push((hex, keys));
+    }
+    peer_keys.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (idx, (peer_hex, _)) in peer_keys.iter().enumerate() {
+        let mut entry = UserDirectoryRecord {
+            account_id_hex: peer_hex.clone(),
+            npub: npub_for_account_id_lossy(peer_hex),
+            local_account: None,
+            profile: None,
+            follows: Vec::new(),
+            follow_source_relays: Vec::new(),
+            follows_created_at: 0,
+            relay_lists: AccountRelayListStatus::empty(),
+            key_package: None,
+        };
+        entry.relay_lists.nip65.relays = if idx == 0 {
+            vec![
+                format!("wss://peer-{idx:02}-primary.example"),
+                "wss://peer-00-backup-a.example".to_owned(),
+                "wss://peer-00-backup-b.example".to_owned(),
+            ]
+        } else {
+            vec![format!("wss://peer-{idx:02}-primary.example")]
+        };
+        app.directory()
+            .save_directory_entry_for_test(&entry)
+            .unwrap();
+    }
+
+    // The 18th peer's profile lives ONLY on its own outbox relay, which lands
+    // past the first 16 endpoints and must still be fetched in wave 2.
+    let (last_peer_hex, last_peer_keys) = &peer_keys[17];
+    let last_peer_outbox = "wss://peer-17-primary.example".to_owned();
+    let signed = nostr::prelude::EventBuilder::new(
+        nostr::prelude::Kind::Metadata,
+        r#"{"name":"tail","display_name":"Tail Outbox Peer"}"#,
+    )
+    .finalize(last_peer_keys)
+    .expect("sign tail peer metadata");
+    fetcher.events_by_endpoint.lock().unwrap().insert(
+        last_peer_outbox.clone(),
+        vec![NostrTransportEvent::from_nostr_event(&signed).expect("transport event")],
+    );
+
+    let requested: Vec<String> = peer_keys.iter().map(|(hex, _)| hex.clone()).collect();
+    let runtime = app.runtime();
+
+    // First verify that relay selection across all 18 peers + requester acquires
+    // directory handles only once (on the blocking pool, before any fetch).
+    fetcher
+        .fail_all
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let before_handles = app.directory_handle_acquire_count_for_test();
+    assert!(
+        runtime
+            .refresh_profiles_for_account_ids(&alice.label, &requested)
+            .await
+            .is_err()
+    );
+    let select_handle_delta = app.directory_handle_acquire_count_for_test() - before_handles;
+    assert_eq!(
+        select_handle_delta, 1,
+        "relay selection for 18 peers + account must acquire directory handles once"
+    );
+    fetcher
+        .fail_all
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fetcher.requests.lock().unwrap().clear();
+
+    let rows = runtime
+        .refresh_profiles_for_account_ids(&alice.label, &requested)
+        .await
+        .unwrap();
+
+    assert_eq!(rows.len(), 18);
+    assert_eq!(
+        rows[17].account_id_hex.as_deref(),
+        Some(last_peer_hex.as_str())
+    );
+    assert_eq!(rows[17].resolved_name.as_deref(), Some("Tail Outbox Peer"));
+
+    let requests = fetcher.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "21 endpoints should run in 2 waves of <=16"
+    );
+    assert_eq!(requests[0].endpoints.len(), 16);
+    assert_eq!(requests[1].endpoints.len(), 5);
+
+    let wave0: Vec<&str> = requests[0].endpoints.iter().map(|e| e.0.as_str()).collect();
+    let wave1: Vec<&str> = requests[1].endpoints.iter().map(|e| e.0.as_str()).collect();
+    assert!(
+        !wave0.contains(&"wss://peer-00-backup-a.example"),
+        "round-robin must schedule other peers' primary outboxes before peer 0's backups"
+    );
+    assert!(wave1.contains(&last_peer_outbox.as_str()));
+    assert!(wave1.contains(&"wss://peer-00-backup-a.example"));
+}
+
 #[test]
 fn warm_directory_storage_opens_shared_and_local_directory_handles() {
     let dir = tempfile::tempdir().unwrap();
