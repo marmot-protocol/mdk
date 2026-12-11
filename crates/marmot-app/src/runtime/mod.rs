@@ -1993,6 +1993,44 @@ impl MarmotAppRuntime {
             .cached_identity_projections_for_account_ids(account_id_hexes)?)
     }
 
+    /// Fetch and cache Nostr kind:0 profiles for up to [`crate::MAX_CACHED_IDENTITY_PAGE_SIZE`]
+    /// account IDs in one batched relay query using MDK-selected relays (configured
+    /// directory/default relays combined with `account_ref`'s safe NIP-65 relays),
+    /// returning one refreshed [`crate::CachedIdentityProjection`] row per input in order.
+    pub async fn refresh_profiles_for_account_ids(
+        &self,
+        account_ref: &str,
+        account_id_hexes: &[String],
+    ) -> Result<Vec<crate::CachedIdentityProjection>, AppError> {
+        let account = self.accounts.resolve(account_ref)?;
+        if account_id_hexes.len() > crate::MAX_CACHED_IDENTITY_PAGE_SIZE {
+            return Err(AppError::InvalidCachedIdentityPage(format!(
+                "requested {} accounts; maximum page size is {}",
+                account_id_hexes.len(),
+                crate::MAX_CACHED_IDENTITY_PAGE_SIZE,
+            )));
+        }
+        if account_id_hexes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let directory = self.accounts.app.directory();
+        let mut relays = directory.directory_source_relays(&[]);
+        if let Ok(nip65) = self.accounts.app.account_nip65_relays(&account.label) {
+            let safe_nip65 = self.shared.relay_plane().retain_safe_discovered_endpoints(
+                nip65.into_iter().map(TransportEndpoint).collect(),
+                "profile refresh",
+            );
+            for endpoint in safe_nip65 {
+                if !relays.contains(&endpoint) {
+                    relays.push(endpoint);
+                }
+            }
+        }
+        Ok(directory
+            .refresh_profiles_for_account_ids(account_id_hexes, relays)
+            .await?)
+    }
+
     pub fn accounts(&self) -> AccountManager {
         self.accounts.clone()
     }

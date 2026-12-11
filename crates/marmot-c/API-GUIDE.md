@@ -2340,6 +2340,12 @@ Refresh the cached profile for an account id from `relays`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrefresh_profile)
 
+### `marmot_refresh_profiles`
+
+Batch-refresh up to 100 profiles using MDK-selected relays for `account_ref` and return one cached identity projection row per input in order. Free with `marmot_cached_identity_projection_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrefresh_profiles)
+
 ### `marmot_refresh_user_relay_lists`
 
 Fetch an account's published relay lists from `relays`, updating the cache. Free with `marmot_account_relay_lists_free`.

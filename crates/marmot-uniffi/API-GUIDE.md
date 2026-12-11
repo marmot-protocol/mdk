@@ -964,6 +964,12 @@ Cached Nostr kind:0 `website` metadata for an account id, when it is a string. T
 
 Fetch and cache an account's own Nostr kind:0 profile from `relays`. After this resolves, `user_profile` / `display_name` return the freshly-fetched metadata (name, picture, etc.) for that account.
 
+### `Marmot::refresh_profiles`
+
+**Current.**
+
+Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in a single batched relay query using MDK-selected relays for `account_ref` (configured directory/default relays combined with the account's safe NIP-65 relays), returning one refreshed `CachedIdentityProjectionFfi` row per input in order. Duplicates are preserved and invalid IDs return rows with `account_id_hex = None` without aborting the batch. Empty input validates `account_ref` and returns immediately without network I/O; batches over 100 IDs fail with `InvalidCachedIdentityPage`.
+
 ### `Marmot::user_relay_lists`
 
 **Current.**
