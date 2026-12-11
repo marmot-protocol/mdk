@@ -1,8 +1,8 @@
 //! Corpus replay and contract regression suite for `marmot-fuzz`.
 //!
 //! Runs automatically in CI and `just dependents-nextest` whenever any of the
-//! four fuzzed boundary crates (`transport-nostr-peeler`, `cgka-engine`,
-//! `marmot-app`, `marmot-uniffi`) change.
+//! fuzzed boundary crates (`transport-nostr-peeler`, `cgka-engine`,
+//! `marmot-markdown`, `marmot-app`, `marmot-uniffi`) change.
 
 #![expect(
     clippy::disallowed_methods,
@@ -676,6 +676,18 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         mls_in.extend_from_slice(payload);
         fuzz_mls_ingest(&mls_in);
     }
+}
+
+#[test]
+fn marmot_markdown_corpus_replays_through_received_message_conversion() {
+    let report = replay_corpus(TargetId::MarmotMarkdown, &corpus_root())
+        .expect("marmot_markdown corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    assert!(report.corpus_seeds >= 17);
 }
 
 #[test]

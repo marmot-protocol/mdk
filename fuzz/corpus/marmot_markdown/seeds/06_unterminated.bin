@@ -1,0 +1,42 @@
+`code span with no end
+
+[link text with no close
+
+[text](https://open.example/no-close
+
+![img](
+
+<https://angle.example/never-closed
+
+**strong never closed and _emph never closed
+
+<!-- comment never closed
+
+&#x1F600 &#99999999999; &unknownentity; &
+
+<t:1700000000
+
+<t:-
+
+<t:99999999999999999999999:R>
+
+[ref]: https://ref.example/def "unclosed title
+
+| a | b
+|---
+
+> quote
+continued lazily
+
+<details>
+<summary>summary never closed
+
+<details>
+body of a details block never closed
+
+* list
+  ```
+  fence in list never closed
+
+$$
+math never closed, running to the end
