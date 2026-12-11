@@ -293,6 +293,17 @@ impl PiEventParser {
                 .map(|id| ParsedEvent::Session(id.to_owned()))
                 .unwrap_or(ParsedEvent::Ignored));
         }
+        let terminal = match event_type {
+            // Older supported Pi releases omit `willRetry`. Only an explicit retry
+            // means the low-level agent run is not terminal.
+            "agent_end" => value.get("willRetry").and_then(Value::as_bool) != Some(true),
+            // `agent_settled` means no automatic work remains, including an aborted run.
+            "agent_settled" => true,
+            _ => false,
+        };
+        if terminal {
+            return Ok(ParsedEvent::Completed);
+        }
         if event_type != "message_end" {
             return Ok(ParsedEvent::Ignored);
         }
@@ -422,6 +433,34 @@ mod tests {
             parse_event_line(r#"{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"private output"}]}}"#)
                 .unwrap(),
             ParsedEvent::Ignored
+        );
+    }
+
+    #[test]
+    fn parser_marks_only_terminal_agent_events() {
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end","willRetry":false}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end","willRetry":true}"#).unwrap(),
+            ParsedEvent::Ignored
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled","aborted":false}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled","aborted":true}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end"}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled"}"#).unwrap(),
+            ParsedEvent::Completed
         );
     }
 

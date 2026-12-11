@@ -46,6 +46,7 @@ fn parse_event(line: &str) -> serde_json::Result<ParsedEvent> {
             .as_str()
             .map(|text| ParsedEvent::Text(text.to_owned()))
             .unwrap_or(ParsedEvent::Ignored),
+        Some("completed") => ParsedEvent::Completed,
         Some("error") => ParsedEvent::Error {
             session_id: value["session_id"].as_str().map(str::to_owned),
             summary: value["class"]
@@ -306,6 +307,37 @@ printf '%s\n' '{"type":"text","text":"done"}'
     assert_eq!(rx.recv().await, Some(RunnerEvent::LivenessUnknown));
     assert_eq!(rx.recv().await, Some(RunnerEvent::Text("done".to_owned())));
     assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn final_completion_suppresses_liveness_while_process_is_still_alive() {
+    let _permit = process_test_permit().await;
+    let root = tempfile::tempdir().unwrap();
+    let script = executable_script(
+        root.path(),
+        "completed-live-backend",
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"text","text":"done"}'
+printf '%s\n' '{"type":"completed"}'
+sleep 5
+"#,
+    );
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut spec = process_spec(&script, root.path(), PromptTransport::Stdin(String::new()));
+    spec.total_timeout = Duration::from_secs(30);
+    spec.idle_timeout = Duration::from_millis(250);
+
+    let task = tokio::spawn(run_jsonl_process(spec, tx, parse_event));
+
+    assert_eq!(rx.recv().await, Some(RunnerEvent::Text("done".to_owned())));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "a completed turn must not report liveness while the process winds down"
+    );
+
+    task.abort();
+    let _ = task.await;
 }
 
 #[tokio::test]
