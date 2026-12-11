@@ -130,6 +130,7 @@ mod tests {
 
     #[test]
     fn push_server_kem_config_mirror_roundtrips_and_deep_frees() {
+        let _lock = crate::memory::audit::test_lock();
         #[cfg(feature = "alloc-audit")]
         let before = crate::memory::audit::live_allocations();
         let kem_pk = vec![0x5a_u8; 1_216];
