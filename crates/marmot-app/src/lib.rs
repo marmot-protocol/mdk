@@ -831,6 +831,12 @@ impl TimelineReadPolicy {
 type AcknowledgedRelayListHeads = Arc<Mutex<HashMap<(String, u64), (u64, String)>>>;
 
 #[derive(Clone)]
+struct OpenSharedStorage {
+    root: Arc<Path>,
+    storage: SqliteSharedStorage,
+}
+
+#[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Per-account serialization lane shared by native relay-list setters,
@@ -967,7 +973,7 @@ pub(crate) struct MarmotAppInner {
     /// an external ratchet tree with a small group.
     #[cfg(test)]
     pub(crate) test_ratchet_tree_inline_threshold_bytes: Option<usize>,
-    pub(crate) shared_storage: Arc<Mutex<Option<SqliteSharedStorage>>>,
+    shared_storage: Arc<Mutex<Option<OpenSharedStorage>>>,
     pub(crate) presentation_signals: Arc<chat_presentation::signals::PresentationSignals>,
     /// Live KeyPackages of this app's accounts that their clients have not
     /// checked for new sign-ins yet (mdk#2628 3.2).
@@ -2465,19 +2471,19 @@ impl MarmotApp {
         let root_closers = root_closers::RootClosers::default();
         let shared_storage = Arc::new(Mutex::new(None));
         let relay_caps = relay_caps::RelayCapsCache::with_storage_opener({
-            let shared_path = root_path.join(SHARED_DB_FILE);
+            let root_path = root_path.clone();
             let storage_closed = Arc::clone(&storage_closed);
             let storage_lifecycle = Arc::clone(&storage_lifecycle);
             let root_closers = root_closers.clone();
             let shared_storage = Arc::clone(&shared_storage);
             move || match open_shared_storage_from_handles(
-                &shared_path,
+                &root_path,
                 &storage_closed,
                 &storage_lifecycle,
                 &root_closers,
                 &shared_storage,
             ) {
-                Ok(storage) => Some(storage),
+                Ok(open) => Some(open.storage),
                 Err(_) => {
                     tracing::debug!(
                         target: "marmot_app::relay_caps",
@@ -8937,10 +8943,10 @@ impl MarmotApp {
         // Open the shared store before taking admission: opening it takes
         // admission itself, and a close queued between two read acquisitions
         // would deadlock with this save.
-        let storage = self.shared_storage()?;
+        let OpenSharedStorage { root, storage } = self.shared_storage_with_root()?;
         let _admission = self.begin_storage_open("network policy")?;
         network_policy::set_network_policy_on_open_root(
-            &self.inner.root,
+            &root,
             &storage,
             &self.inner.config.deployment.keychain_service,
             policy,
@@ -10211,8 +10217,12 @@ impl MarmotApp {
     }
 
     pub(crate) fn shared_storage(&self) -> Result<SqliteSharedStorage, AppError> {
+        self.shared_storage_with_root().map(|open| open.storage)
+    }
+
+    fn shared_storage_with_root(&self) -> Result<OpenSharedStorage, AppError> {
         open_shared_storage_from_handles(
-            &self.shared_storage_path(),
+            &self.inner.root,
             &self.inner.storage_closed,
             &self.inner.storage_lifecycle,
             &self.inner.root_closers,
@@ -10655,12 +10665,12 @@ pub(crate) fn external_signer_error(
 }
 
 fn open_shared_storage_from_handles(
-    shared_path: &Path,
+    root: &Path,
     storage_closed: &AtomicBool,
     storage_lifecycle: &RwLock<()>,
     root_closers: &root_closers::RootClosers,
-    shared_storage: &Mutex<Option<SqliteSharedStorage>>,
-) -> Result<SqliteSharedStorage, AppError> {
+    shared_storage: &Mutex<Option<OpenSharedStorage>>,
+) -> Result<OpenSharedStorage, AppError> {
     let check_open = || {
         if storage_closed.load(Ordering::Acquire) {
             return Err(AppError::from(cgka_traits::StorageError::Closed(
@@ -10688,12 +10698,20 @@ fn open_shared_storage_from_handles(
         method = "shared_storage"
     )
     .entered();
-    let storage = SqliteSharedStorage::open(shared_path)?;
+    // Cache the root with the connection. Externally coordinated apps can
+    // supply relative paths; a save must not resolve them again later.
+    let root = network_policy::resolve_root(root)?;
+    let storage = SqliteSharedStorage::open(root.join(SHARED_DB_FILE))?;
     root_closers.register(&lifecycle, storage.closer());
     let mut shared = shared_storage
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(shared.get_or_insert_with(|| storage.clone()).clone())
+    Ok(shared
+        .get_or_insert_with(|| OpenSharedStorage {
+            root: root.into(),
+            storage,
+        })
+        .clone())
 }
 
 /// The maintenance scheduling override a runtime should apply, if any.
