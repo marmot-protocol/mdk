@@ -4,6 +4,32 @@ use crate::SqliteAppStorage;
 use crate::base::connection::{CachedSql, canonical_group_id_hex};
 use crate::{ChatPresentationRead, ChatPresentationVersion, SelectedAvatar};
 
+/// The held-chat condition over a `chat_list_rows` alias and a LEFT JOINed
+/// `account_groups` alias, which wins where present (as the chat list's own
+/// scope does). Migration 0253 spells the same rule in its triggers.
+macro_rules! avatar_chat_held {
+    ($r:literal, $g:literal) => {
+        concat!(
+            "COALESCE(",
+            $g,
+            ".pending_confirmation, ",
+            $r,
+            ".pending_confirmation) != 0
+             OR COALESCE(",
+            $g,
+            ".self_membership, ",
+            $r,
+            ".self_membership)
+                IN ('left', 'removed', 'device_removed')
+             OR EXISTS(SELECT 1 FROM chat_presentation_dependencies d
+                 JOIN user_blocks b ON b.public_key = d.member_id_hex
+                 WHERE d.group_id_hex = ",
+            $r,
+            ".group_id_hex AND (d.roles & 2) != 0)"
+        )
+    };
+}
+
 macro_rules! encrypted_avatar_only {
     () => {
         " AND CASE WHEN json_valid(CAST(q.descriptor AS TEXT))
@@ -88,6 +114,18 @@ impl SqliteAppStorage {
         selected: &SelectedAvatar,
         visible: bool,
     ) -> StorageResult<Option<AvatarAssetRef>> {
+        self.bind_avatar_demand(owner, selected, Some(visible))
+    }
+
+    /// Binds `owner` to `selected`'s source and, with `demand`, queues its
+    /// acquisition at that priority. Without it, a changed source still drops
+    /// the old source's work, and same-source work stays as it was.
+    fn bind_avatar_demand(
+        &self,
+        owner: &str,
+        selected: &SelectedAvatar,
+        demand: Option<bool>,
+    ) -> StorageResult<Option<AvatarAssetRef>> {
         validate_key(owner)?;
         let source = match selected {
             SelectedAvatar::RemoteImage { cache_key, .. }
@@ -116,11 +154,13 @@ impl SqliteAppStorage {
                 params![owner, source],
             ).storage()?;
             let reference = self.bind_avatar_source(owner, source)?;
-            self.lock()?.execute(
-                "INSERT INTO avatar_acquisition(token, descriptor, due, priority) VALUES(?1, ?2, 0, ?3)
-                 ON CONFLICT(token) DO UPDATE SET priority = max(priority, excluded.priority)",
-                params![reference.token, descriptor, visible],
-            ).storage()?;
+            if let Some(visible) = demand {
+                self.lock()?.execute(
+                    "INSERT INTO avatar_acquisition(token, descriptor, due, priority) VALUES(?1, ?2, 0, ?3)
+                     ON CONFLICT(token) DO UPDATE SET priority = max(priority, excluded.priority)",
+                    params![reference.token, descriptor, visible],
+                ).storage()?;
+            }
             Ok(Some(reference))
         })
     }
@@ -140,7 +180,30 @@ impl SqliteAppStorage {
         owner_for_chat(&*self.lock()?, group)
     }
 
-    /// Same-source maintenance does not bind or re-demand evicted entries.
+    /// Whether MDK holds `group`'s avatars until the host asks for one: a
+    /// pending invitation, a chat this account no longer belongs to (declined,
+    /// left or removed), or a chat whose avatar is a blocked peer's picture.
+    /// The sender chose those pictures, and fetching one unasked shows its
+    /// server this device's address and activity. Migration 0253's triggers
+    /// keep queued work in step when a chat starts or stops being held.
+    fn avatar_chat_held(&self, group: &str) -> StorageResult<bool> {
+        self.lock()?
+            .query_row_cached(
+                concat!(
+                    "SELECT EXISTS(SELECT 1 FROM chat_list_rows r
+                     LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
+                     WHERE r.group_id_hex = ?1 AND (",
+                    avatar_chat_held!("r", "g"),
+                    "))"
+                ),
+                [group],
+                |r| r.get(0),
+            )
+            .storage()
+    }
+
+    /// Same-source maintenance does not bind or re-demand evicted entries. A
+    /// held chat (`avatar_chat_held`) binds its source without demand.
     pub(crate) fn maintain_chat_avatar(
         &self,
         group: &str,
@@ -152,7 +215,8 @@ impl SqliteAppStorage {
             let owner = self
                 .avatar_chat_owner(&group)?
                 .ok_or_else(|| invalid("avatar conversation missing"))?;
-            self.request_avatar_acquisition(&owner, selected, false)?;
+            let demand = (!self.avatar_chat_held(&group)?).then_some(false);
+            self.bind_avatar_demand(&owner, selected, demand)?;
             // An unchanged presentation cannot consume upgrade work that has
             // not created demand yet. Bootstrap itself always passes old=None.
             self.lock()?
@@ -483,8 +547,11 @@ impl SqliteAppStorage {
                         |r| r.get(0),
                     )
                     .storage()?;
-                self.request_avatar_acquisition(&identity.owner, selected, false)?;
                 let group = canonical_group_id_hex(&identity.group);
+                // A registration is the host's request for the source it saw;
+                // a held chat's new source waits for the next one.
+                let demand = (!self.avatar_chat_held(&group)?).then_some(false);
+                self.bind_avatar_demand(&identity.owner, selected, demand)?;
                 self.lock()?
                     .execute(
                         "INSERT OR IGNORE INTO avatar_identity_demand(owner_key, group_id_hex, member_id_hex, accessed, profile_epoch, profile_revision) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -539,3 +606,7 @@ impl fmt::Debug for AvatarIdentityDemand {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "held_tests.rs"]
+mod held_tests;

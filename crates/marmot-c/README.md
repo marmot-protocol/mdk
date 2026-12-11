@@ -578,7 +578,9 @@ Avatar screen metadata is mirrored as `MarmotAvatarAsset`; resolved chat/convers
 avatar metadata pointer. Use `marmot_request_avatar_assets` for up to 16 visible
 opaque targets, `marmot_read_avatar_assets` for bounded local bytes (at most 16 references / 16 MiB), and
 `marmot_clear_avatar_cache` for explicit local removal. Free returned lists with their matching
-`marmot_avatar_asset_list_free` / `marmot_avatar_bytes_list_free` functions.
+`marmot_avatar_asset_list_free` / `marmot_avatar_bytes_list_free` functions. A held chat's avatars (a pending
+invitation, an ended membership, a blocked direct-chat peer) are fetched only once requested this way or once the hold
+ends.
 ## Advanced timeline search
 
 `marmot_timeline_messages` takes a borrowed `MarmotTimelineMessageQuery`. See the

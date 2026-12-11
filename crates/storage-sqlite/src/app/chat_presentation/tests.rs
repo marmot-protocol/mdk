@@ -1079,20 +1079,12 @@ fn dirty_fallback_remains_fallback_in_both_presentation_reads() {
 }
 
 #[test]
-fn selected_avatar_and_demand_commit_atomically_even_for_pending_invitations() {
+fn selected_avatar_and_demand_commit_atomically() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     seed(&store, "11");
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE chat_list_rows SET pending_confirmation = 1 WHERE group_id_hex = '11'",
-            [],
-        )
-        .unwrap();
     let input = app.chat_presentation_input("11").unwrap().unwrap();
-    let mut selected = value("bb", "Invite", 1);
+    let mut selected = value("bb", "Peer", 1);
     selected.presentation.avatar = SelectedAvatar::RemoteImage {
         url: "https://example.com/a.png".into(),
         cache_key: "a".into(),
