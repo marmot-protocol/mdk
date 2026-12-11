@@ -382,6 +382,73 @@ async fn a_linked_devices_block_holds_a_forwarded_acceptance() {
     forwarded_invitation_case(true).await;
 }
 
+/// The laptop pinned another key for the inviter than the one in the chat,
+/// so an acceptance the phone made holds there as an invitation until the
+/// laptop's user confirms the key (mdk#4157).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_devices_pin_conflict_holds_a_forwarded_acceptance() {
+    crate::client::boxed(|| async {
+        let (relay, [mut phone]) = alice_devices::<1>().await;
+        let alice = phone
+            .app
+            .account_home()
+            .account("alice")
+            .unwrap()
+            .account_id_hex;
+        let bob_dir = tempfile::tempdir().unwrap();
+        let bob_id = AccountHome::open(bob_dir.path())
+            .create_account("bob")
+            .unwrap()
+            .account_id_hex;
+        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
+        remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
+        let mut bob = bob_app.client("bob").await.unwrap();
+        let chat = bob
+            .create_group("pinned elsewhere", &[&alice])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+        phone.client.sync().await.unwrap();
+        phone.client.accept_group_invite(&chat).unwrap();
+
+        let mut laptop = another_alice_device(&relay, &phone).await;
+        laptop
+            .client
+            .confirm_peer_pq_key(&bob_id, Some(&"09".repeat(32)))
+            .unwrap();
+        link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let pending = |laptop: &Device| {
+            laptop
+                .client
+                .state_group_record(&chat)
+                .map(|group| group.pending_confirmation)
+        };
+        for _ in 0..6 {
+            passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+        }
+        assert_eq!(pending(&laptop), Some(true));
+
+        let alert = laptop
+            .client
+            .peer_pq_key_alerts()
+            .unwrap()
+            .into_iter()
+            .find(|alert| alert.group_id_hex == Some(hex::encode(chat.as_slice())))
+            .expect("the chat's leaf for bob conflicts with the laptop's pin");
+        laptop
+            .client
+            .confirm_peer_pq_key(&bob_id, alert.observed_pq_key_hash_hex.as_deref())
+            .unwrap();
+        for _ in 0..3 {
+            passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+        }
+        assert_eq!(pending(&laptop), Some(false));
+    })
+    .await
+}
+
 fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Future<Output = ()> {
     crate::client::boxed(move || async move {
         let (relay, [mut phone]) = alice_devices::<1>().await;
@@ -3352,7 +3419,7 @@ async fn chats_closed_to_linked_devices_are_listed_and_take_no_key_package() {
 /// phone adds it there again to no chat, only to the chat it made alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chat_that_already_holds_the_new_device_gets_no_add() {
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let (relay, [mut phone, mut laptop]) = alice_devices_sharing_key::<2>().await;
     let alice_id = phone
         .app
         .account_home()

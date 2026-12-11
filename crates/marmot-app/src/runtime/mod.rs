@@ -1882,6 +1882,15 @@ pub enum MarmotAppEvent {
         account_id_hex: String,
         account_label: String,
     },
+    /// The account's peer post-quantum key alerts may have changed: re-read
+    /// `peer_pq_key_alerts` (mdk#4157). Fires when a scan or KeyPackage
+    /// check raises or drops one, and after a confirmation or dismissal.
+    /// Carries no peer or group identities, and may fire with no visible
+    /// change.
+    PeerPqKeyAlertsChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// Linking a new device may have changed as this device shows it:
     /// re-read `device_link_snapshot`. Also fires once each time the
     /// account's worker opens or reconnects. Live comparison sessions are
@@ -3066,6 +3075,52 @@ impl MarmotAppRuntime {
     /// `DeviceGroupRefused("roster_unsupported")` while device groups are off.
     pub async fn dismiss_compromise_warning(&self, account_ref: &str) -> Result<(), AppError> {
         self.accounts.dismiss_compromise_warning(account_ref).await
+    }
+
+    /// The peer post-quantum key alerts on this device (mdk#4157), the
+    /// earliest first: each peer account seen with another `ML-DSA-44` key
+    /// than the one this device pinned for it on first contact, or without a
+    /// `0x8011` proof while pinned. It may be a key substitution by someone
+    /// holding the peer's `secp256k1` key, or a contact who lost their key
+    /// and made a new one; the host asks the user to check with them. While
+    /// an invite's group holds such a leaf, `accept_group_invite` is refused
+    /// with `PeerPqKeyUnconfirmed`, and a KeyPackage with such a key is not
+    /// used to invite. An alert from a Commit stays until its leaf goes or
+    /// the user answers. Refresh on `PeerPqKeyAlertsChanged`.
+    pub async fn peer_pq_key_alerts(
+        &self,
+        account_ref: &str,
+    ) -> Result<Vec<crate::PeerPqKeyAlert>, AppError> {
+        self.accounts.peer_pq_key_alerts(account_ref).await
+    }
+
+    /// Accept the key an alert observed for `peer_account_id_hex`: pin
+    /// `observed_pq_key_hash_hex`, or for `None` (no `0x8011` seen) forget
+    /// the pin until the account shows a key again. Drops the account's
+    /// alerts for that key; a held invite can then be accepted.
+    pub async fn confirm_peer_pq_key(
+        &self,
+        account_ref: &str,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .confirm_peer_pq_key(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)
+            .await
+    }
+
+    /// Hide the alerts for `observed_pq_key_hash_hex` on
+    /// `peer_account_id_hex` without accepting the key: the pin stays, so a
+    /// held invite stays refused and its KeyPackages stay unused.
+    pub async fn dismiss_peer_pq_key_alert(
+        &self,
+        account_ref: &str,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .dismiss_peer_pq_key_alert(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)
+            .await
     }
 
     /// Rename one of this account's devices, this one included, by its

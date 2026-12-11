@@ -24,6 +24,7 @@ mod local_submissions;
 mod media;
 mod message;
 mod nostr_verification;
+mod peer_pq_keys;
 pub use local_submissions::{LocalSendAcceptanceFfi, LocalSendStatusFfi, MediaUploadSubmissionFfi};
 mod notification;
 mod onboarding;

@@ -352,6 +352,13 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   keeps none): a send that went nowhere or failed is made again, a record a sibling's expiry pass or branch selection
   dropped is not, even within one pass or after a restart. A `removed` record carried into a move's destination keeps
   no tag signature key either: the destination cannot check a key from another group.
+- Peer post-quantum key pinning (`src/client/peer_pq_keys.rs`, mdk#4157) runs outside MLS validation, after the
+  engine applied a change: `note_peer_pq_keys` in `retain_effect_projection` scans every group a batch joined
+  (`Join`) or changed (`Commit`; a group's first `Commit` scan is a silent baseline), and the four KeyPackage
+  selection sites (create, invite, invite-plan batches, invite recovery) pass their picks through
+  `check_selected_pq_keys`. Keep both seams on every new selection or apply path. `accept_group_invite` refuses with
+  `PeerPqKeyUnconfirmed` while a leaf conflicts with a pin. This account's own leaves and KeyPackages are never
+  pinned: its devices share one key only once the seed reaches them (mdk#4174).
 - The compromise warning (`src/client/compromise_warning.rs`, mdk#2628 3.7a and 3.7b, D53) is storage's
   (`account_compromise_warning_items`): every `not_me` slot in the trusted roster, plus this device's own rejected
   sign-ins, gathered with insert-or-ignore so a seen mark survives branch selection dropping and restoring an item,

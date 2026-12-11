@@ -152,6 +152,8 @@ pub enum MarmotKitError {
     /// Stable host-facing rejection for stale notification actions (mdk#1606).
     #[error("group invite is not pending")]
     GroupInviteNotPending,
+    #[error("a peer's post-quantum key changed and is not yet confirmed")]
+    PeerPqKeyUnconfirmed,
     /// Canonical creation succeeded, but its derived chat row was not durable.
     /// Refresh account state; retrying creation would produce a duplicate.
     #[error("group was created but its local chat projection is unavailable: {group_id_hex}")]
@@ -721,6 +723,7 @@ impl From<&AppError> for MarmotKitError {
                 group_id_hex: group_id_hex.clone(),
             },
             AppError::GroupInviteNotPending => Self::GroupInviteNotPending,
+            AppError::PeerPqKeyUnconfirmed => Self::PeerPqKeyUnconfirmed,
             AppError::CreatedGroupProjectionUnavailable(group_id_hex) => {
                 Self::CreatedGroupProjectionUnavailable {
                     group_id_hex: group_id_hex.clone(),

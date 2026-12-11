@@ -261,6 +261,11 @@ pub enum MarmotStatus {
     /// is still registered: check it and retry later instead of registering it
     /// again.
     ExternalSignerUnanswered = 137,
+    /// A peer in the group, or a KeyPackage chosen to invite one, shows
+    /// another post-quantum key than the one this device pinned for it, or
+    /// none while pinned. Confirm it from `marmot_peer_pq_key_alerts` before
+    /// trying again; an invite stays pending.
+    PeerPqKeyUnconfirmed = 138,
 }
 
 thread_local! {
@@ -332,6 +337,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::UnknownAccount { .. } => MarmotStatus::UnknownAccount,
         MarmotKitError::UnknownGroup { .. } => MarmotStatus::UnknownGroup,
         MarmotKitError::GroupInviteNotPending => MarmotStatus::GroupInviteNotPending,
+        MarmotKitError::PeerPqKeyUnconfirmed => MarmotStatus::PeerPqKeyUnconfirmed,
         MarmotKitError::InvalidHex { .. } => MarmotStatus::InvalidHex,
         MarmotKitError::InvalidIdentity { .. } => MarmotStatus::InvalidIdentity,
         MarmotKitError::MissingKeyPackage { .. } => MarmotStatus::MissingKeyPackage,
@@ -546,6 +552,7 @@ mod tests {
                 group_id_hex: "aa".into(),
             },
             MarmotKitError::GroupInviteNotPending,
+            MarmotKitError::PeerPqKeyUnconfirmed,
             MarmotKitError::CreatedGroupProjectionUnavailable {
                 group_id_hex: "aa".into(),
             },
@@ -885,6 +892,10 @@ mod tests {
                 account: "aa".repeat(32),
             }) as i32,
             137
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::PeerPqKeyUnconfirmed) as i32,
+            138
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

@@ -28,6 +28,7 @@ pub mod markdown;
 pub mod media;
 pub mod message;
 pub mod notification;
+pub mod peer_pq_keys;
 pub mod push;
 pub mod relay;
 pub mod sign_in;

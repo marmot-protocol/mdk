@@ -1944,6 +1944,7 @@ fn read_marker_error_code(error: &AppError) -> &'static str {
         }
         AppError::UnknownGroup(_) => "read_marker_failed:unknown_group",
         AppError::GroupInviteNotPending => "read_marker_failed:group_invite_not_pending",
+        AppError::PeerPqKeyUnconfirmed => "read_marker_failed:peer_pq_key_unconfirmed",
         AppError::CreatedGroupProjectionUnavailable(_) => {
             "read_marker_failed:created_group_projection_unavailable"
         }

@@ -1822,6 +1822,56 @@ impl AccountManager {
         account_worker_response(response).await
     }
 
+    pub async fn peer_pq_key_alerts(
+        &self,
+        account_ref: &str,
+    ) -> Result<Vec<crate::PeerPqKeyAlert>, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
+        command
+            .send(AccountWorkerCommand::PeerPqKeyAlerts { respond })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        local_account_worker_response(response).await
+    }
+
+    pub async fn confirm_peer_pq_key(
+        &self,
+        account_ref: &str,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::ConfirmPeerPqKey {
+                account_id_hex: peer_account_id_hex.to_owned(),
+                observed_pq_key_hash_hex: observed_pq_key_hash_hex.map(str::to_owned),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
+    pub async fn dismiss_peer_pq_key_alert(
+        &self,
+        account_ref: &str,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::DismissPeerPqKeyAlert {
+                account_id_hex: peer_account_id_hex.to_owned(),
+                observed_pq_key_hash_hex: observed_pq_key_hash_hex.map(str::to_owned),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
     pub async fn rename_linked_device(
         &self,
         account_ref: &str,

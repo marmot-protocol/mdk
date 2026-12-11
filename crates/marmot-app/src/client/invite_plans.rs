@@ -3199,7 +3199,7 @@ impl AppClient {
     }
 
     async fn resolve_batch_key_packages(
-        &self,
+        &mut self,
         group_id: &GroupId,
         accounts: &[String],
     ) -> Result<ResolvedMemberKeyPackages, AppError> {
@@ -3207,7 +3207,7 @@ impl AppClient {
             .runtime
             .invite_key_package_requirements(group_id)
             .map_err(SessionError::from)?;
-        Ok(self
+        let mut resolved = self
             .app
             .directory()
             .resolve_compatible_member_key_packages(
@@ -3216,7 +3216,9 @@ impl AppClient {
                 MemberResolutionPurpose::CommitFresh,
                 MemberResolutionPolicy::Partial,
             )
-            .await?)
+            .await?;
+        self.check_selected_pq_keys(&mut resolved.key_packages, &mut resolved.member_outcomes)?;
+        Ok(resolved)
     }
 
     pub(crate) async fn warm_limits_for_group_and_accounts<'a>(

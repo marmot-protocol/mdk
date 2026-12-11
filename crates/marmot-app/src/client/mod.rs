@@ -101,6 +101,7 @@ pub(crate) mod invite_plans;
 mod invite_recovery;
 mod link_chat_progress;
 pub(crate) mod linked_device_chats;
+pub(crate) mod peer_pq_keys;
 mod private_key_packages;
 mod projection;
 pub(crate) mod push;
@@ -1084,6 +1085,11 @@ pub struct AppClient {
     /// The same seams drain it into one `CompromiseWarningChanged`
     /// (mdk#2628 3.7a).
     pub(crate) compromise_warning_changed: bool,
+    /// The peer post-quantum key alerts may have changed since hosts last
+    /// heard: a scan or KeyPackage check that raised or dropped one, a
+    /// confirmation or a dismissal. The same seams drain it into one
+    /// `PeerPqKeyAlertsChanged` (mdk#4157).
+    pub(crate) peer_pq_key_alerts_changed: bool,
     /// The roster changed, or this device rejected a sign-in, since the
     /// warning last gathered; set at open. The next seam or host read
     /// gathers.
@@ -2851,9 +2857,14 @@ impl AppClient {
             key_package_elapsed,
             key_packages.is_ok(),
         );
-        let resolved = key_packages?;
+        let mut resolved = key_packages?;
         let selected_ciphersuite = resolved.ciphersuite;
         self.record_key_package_read_coverage(resolved.stats.key_package_reads);
+        if self.check_selected_pq_keys(&mut resolved.key_packages, &mut resolved.member_outcomes)?
+            && member_resolution == nostr_directory::MemberResolutionPolicy::Atomic
+        {
+            return Err(AppError::PeerPqKeyUnconfirmed);
+        }
         if resolved.stats.unique_members > 0 {
             record_app_performance(
                 telemetry,
@@ -4189,11 +4200,16 @@ impl AppClient {
             key_packages.is_ok(),
         );
         let nostr_directory::ResolvedMemberKeyPackages {
-            key_packages,
-            member_outcomes,
+            mut key_packages,
+            mut member_outcomes,
             stats,
         } = key_packages?;
         self.record_key_package_read_coverage(stats.key_package_reads);
+        if self.check_selected_pq_keys(&mut key_packages, &mut member_outcomes)?
+            && member_resolution == nostr_directory::MemberResolutionPolicy::Atomic
+        {
+            return Err(AppError::PeerPqKeyUnconfirmed);
+        }
         if !member_refs.is_empty() && key_packages.is_empty() {
             return Ok(crate::AppInviteMembersOutcome {
                 result: crate::GroupMemberResult {
@@ -5345,6 +5361,7 @@ impl AppClient {
         {
             return Err(AppError::GroupInviteNotPending);
         }
+        self.refuse_invite_with_pq_key_conflicts(group_id)?;
 
         self.record_local_invitation_decision(group_id, false)?;
 

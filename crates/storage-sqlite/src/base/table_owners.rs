@@ -246,6 +246,10 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("encrypted_media_epoch_secret_retirement_watermarks", Side::App, TableClass::Ledger),
     ("encrypted_media_epoch_secrets", Side::App, TableClass::Ledger),
     ("expired_ratchet_tree_invites", Side::App, TableClass::Ledger),
+    // Peer leaves as last scanned, for telling a lost `0x8011` from one never carried.
+    ("group_leaf_pq_keys", Side::App, TableClass::Ledger),
+    // Groups scanned at least once, so an empty scan still sets the baseline.
+    ("group_pq_key_scans", Side::App, TableClass::Ledger),
     ("group_push_gossip_state", Side::App, TableClass::Ledger),
     ("group_push_token_tombstones", Side::App, TableClass::Ledger),
     ("group_push_token_tombstones_v2", Side::App, TableClass::Ledger),
@@ -283,6 +287,9 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     // one event at a time.
     ("outgoing_attachment_upload_owners", Side::App, TableClass::Ledger),
     ("outgoing_attachment_uploads", Side::App, TableClass::Ledger),
+    ("peer_pq_key_alerts", Side::App, TableClass::Ledger),
+    // The key the user trusts for each peer account.
+    ("peer_pq_key_pins", Side::App, TableClass::LocalState),
     ("pending_push_registration_removals", Side::App, TableClass::Ledger),
     ("pending_push_registration_shares", Side::App, TableClass::Ledger),
     ("private_key_package_requests", Side::App, TableClass::Ledger),

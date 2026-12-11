@@ -72,6 +72,17 @@ impl Account {
         }
     }
 
+    /// Give device `index` the account's post-quantum key, as linking it
+    /// would, so peers' pins (mdk#4157) take its KeyPackages. Call before
+    /// opening it.
+    pub(super) fn share_pq_key(&self, index: usize) {
+        crate::tests::share_account_pq_key(
+            &AccountHome::open(self._dirs[0].path()),
+            &AccountHome::open(self._dirs[index].path()),
+            "alice",
+        );
+    }
+
     /// Sign in on device `index`.
     pub(super) async fn open(&self, index: usize) -> AppClient {
         let app = &self.apps[index];
@@ -1300,6 +1311,9 @@ async fn a_welcome_naming_another_key_package_brings_the_check_forward() {
     let mut phone = account.open(0).await;
     let phones = published_key_package(&mut phone, relay).await;
     phone.drive_sign_ins().await;
+    // Bob's invite takes the laptop's KeyPackage only under the key it pins
+    // for Alice.
+    account.share_pq_key(1);
     let mut laptop = account.open(1).await;
     published_key_package(&mut laptop, relay).await;
     let a_minute = std::time::Duration::from_secs(61);

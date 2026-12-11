@@ -2513,6 +2513,7 @@ impl AppClient {
         self.note_device_group_removal(effects);
         self.note_superseded_intent_reports(effects);
         self.settle_accepted_push_announces(effects);
+        self.note_peer_pq_keys(effects);
         self.enqueue_effect_projection(effects, source_message_id_hex, received_at, drained);
     }
 

@@ -644,6 +644,19 @@ pub(crate) enum AccountWorkerCommand {
     DismissCompromiseWarning {
         respond: oneshot::Sender<Result<(), AppError>>,
     },
+    PeerPqKeyAlerts {
+        respond: ReadReply<Result<Vec<crate::PeerPqKeyAlert>, AppError>>,
+    },
+    ConfirmPeerPqKey {
+        account_id_hex: String,
+        observed_pq_key_hash_hex: Option<String>,
+        respond: oneshot::Sender<Result<(), AppError>>,
+    },
+    DismissPeerPqKeyAlert {
+        account_id_hex: String,
+        observed_pq_key_hash_hex: Option<String>,
+        respond: oneshot::Sender<Result<(), AppError>>,
+    },
     RenameLinkedDevice {
         slot_id_hex: String,
         label: String,
@@ -1078,6 +1091,7 @@ impl AccountWorkerCommand {
                 | Self::KeyPackageRefreshOverdue { .. }
                 | Self::UnrecognizedSignIns { .. }
                 | Self::CompromiseWarning { .. }
+                | Self::PeerPqKeyAlerts { .. }
                 | Self::RemovedDeviceLeftoverChats { .. }
                 | Self::ChatsClosedToLinkedDevices { .. }
                 | Self::BackupRestoreStatus { .. }
@@ -8945,6 +8959,34 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
+        AccountWorkerCommand::PeerPqKeyAlerts { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.peer_pq_key_alerts();
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::ConfirmPeerPqKey {
+            account_id_hex: peer,
+            observed_pq_key_hash_hex,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let result = client.confirm_peer_pq_key(&peer, observed_pq_key_hash_hex.as_deref());
+            publish_account_level_changes(client, events, account_id_hex, account_label);
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
+        AccountWorkerCommand::DismissPeerPqKeyAlert {
+            account_id_hex: peer,
+            observed_pq_key_hash_hex,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let result =
+                client.dismiss_peer_pq_key_alert(&peer, observed_pq_key_hash_hex.as_deref());
+            publish_account_level_changes(client, events, account_id_hex, account_label);
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
         AccountWorkerCommand::RenameLinkedDevice {
             slot_id_hex,
             label,
@@ -12156,8 +12198,9 @@ fn publish_relay_check_state(
 
 /// One `UnrecognizedSignInsChanged` for a check or answer that changed the
 /// unrecognized sign-ins, or a roster change, since the last call, and one
-/// `CompromiseWarningChanged` when the compromise warning changed. Drained
-/// at the same seams as [`publish_device_group_changes`].
+/// `CompromiseWarningChanged` when the compromise warning changed, and one
+/// `PeerPqKeyAlertsChanged` when the peer key alerts did. Drained at the same
+/// seams as [`publish_device_group_changes`].
 fn publish_sign_in_changes(
     client: &mut AppClient,
     events: &broadcast::Sender<MarmotAppEvent>,
@@ -12179,6 +12222,16 @@ fn publish_sign_in_changes(
             Emit::Quiescent(client),
             events,
             MarmotAppEvent::CompromiseWarningChanged {
+                account_id_hex: account_id_hex.to_owned(),
+                account_label: account_label.to_owned(),
+            },
+        );
+    }
+    if client.take_peer_pq_key_alerts_changed() {
+        let _ = emit(
+            Emit::Quiescent(client),
+            events,
+            MarmotAppEvent::PeerPqKeyAlertsChanged {
                 account_id_hex: account_id_hex.to_owned(),
                 account_label: account_label.to_owned(),
             },

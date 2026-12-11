@@ -585,9 +585,15 @@ async fn sibling_devices_reshare_their_own_records() {
         .unwrap()
         .secret_key()
         .to_secret_hex();
-    AccountHome::open(sibling_dir.path())
+    let sibling_home = AccountHome::open(sibling_dir.path());
+    sibling_home
         .import_account(&fx.bob.label, &bob_secret)
         .unwrap();
+    crate::tests::share_account_pq_key(
+        &fx.bob.client.app.account_home(),
+        &sibling_home,
+        &fx.bob.label,
+    );
     let sibling_app = app_at(&sibling_dir, relay.clone());
     let tablet_cursor = relay.published_events.lock().unwrap().len();
     let mut tablet = Device::open(

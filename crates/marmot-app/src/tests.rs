@@ -33,6 +33,7 @@ mod nip46_restore;
 #[cfg(feature = "product-analytics-export")]
 mod observed_operations;
 mod offline_queued_sends;
+mod peer_pq_keys;
 mod pq_creator_selection;
 mod pq_push_v2_readiness;
 mod pq_welcome;
@@ -8958,6 +8959,16 @@ pub(crate) fn v5_audit_rows(app: &MarmotApp, account: &str) -> Vec<serde_json::V
 }
 
 /// Seed the explicit kind-10050 state normally established by account setup.
+/// Give `label` in `to` the post-quantum account key it holds in `from`, as
+/// linking the two devices over a post-quantum device group leaves them
+/// (kind `478`, mdk#4174). Pinning (mdk#4157) treats an account's devices
+/// with different keys as a key change, and default builds' classical device
+/// groups never carry the key. Call before `to`'s client opens.
+pub(crate) fn share_account_pq_key(from: &AccountHome, to: &AccountHome, label: &str) {
+    let seed = from.ensure_pq_identity_seed(label).unwrap();
+    to.replace_pq_identity_seed(label, &seed).unwrap();
+}
+
 pub(crate) fn remember_test_member_inbox(app: &MarmotApp, account_id_hex: &str, relay: &str) {
     let mut relay_lists = AccountRelayListStatus::empty();
     relay_lists.inbox.created_at = 1;

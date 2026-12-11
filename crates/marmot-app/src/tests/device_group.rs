@@ -145,9 +145,9 @@ pub(super) fn phone_and_laptop_on(
             .unwrap()
             .secret_key()
             .to_secret_hex();
-        AccountHome::open(dirs[1].path())
-            .import_account("alice", &secret)
-            .unwrap();
+        let laptop_home = AccountHome::open(dirs[1].path());
+        laptop_home.import_account("alice", &secret).unwrap();
+        crate::tests::share_account_pq_key(&home, &laptop_home, "alice");
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let phone_app = device_group_app_on(&dirs[0], relay.clone(), deployment.clone());
         let laptop_app = device_group_app_on(&dirs[1], relay.clone(), deployment);

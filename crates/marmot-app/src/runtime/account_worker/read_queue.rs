@@ -1408,6 +1408,7 @@ host_reads!(
     UnrecognizedSignIns,
     RemovedDeviceLeftoverChats,
     CompromiseWarning,
+    PeerPqKeyAlerts,
     KeyPackageRefreshOverdue,
     BackupSettings,
     ChatsClosedToLinkedDevices,

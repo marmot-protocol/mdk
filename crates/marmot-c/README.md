@@ -19,7 +19,7 @@ per feature.
 - [Account relay health](#account-relay-health)
 - [NIP-46 accounts](#nip-46-accounts)
 - Feature notes: [runtime construction](#runtime-construction),
-  [device groups](#device-groups),
+  [device groups](#device-groups), [peer key alerts](#peer-key-alerts),
   [discarding a failed send](#discarding-a-failed-send), [local sends](#local-sends),
   [attachment handoff leases](#attachment-handoff-leases), [attachment storage](#attachment-storage),
   [custom reaction artwork](#custom-reaction-artwork), [sticker pack sharing](#sticker-pack-sharing),
@@ -780,6 +780,15 @@ has its `reason`, the `slot_id_hex` the item names, a `key_package_ref_hex` set 
 does not know as a generic reason. `marmot_dismiss_compromise_warning` closes the warning on this device only. Re-read
 it on `MARMOT_EVENT_COMPROMISE_WARNING_CHANGED`. See
 the [shared contract](../marmot-uniffi/README.md#compromise-warning).
+
+## Peer key alerts
+
+`marmot_peer_pq_key_alerts` blocks on the account worker, reads local state only, and writes the account's peer key
+alerts as an owned `MarmotPeerPqKeyAlertList`; free it with `marmot_peer_pq_key_alert_list_free`. `source` is a
+`MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`. While a `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_WELCOME` alert stands,
+`marmot_accept_group_invite` fails with `MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED`. `marmot_confirm_peer_pq_key` accepts
+the key seen; `marmot_dismiss_peer_pq_key_alert` hides the alert and keeps the pin. Re-read on
+`MARMOT_EVENT_PEER_PQ_KEY_ALERTS_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#peer-key-alerts).
 
 ## Linking a new device
 

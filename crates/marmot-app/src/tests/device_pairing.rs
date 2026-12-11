@@ -100,9 +100,24 @@ fn alice_devices<const N: usize>()
     boxed(|| alice_devices_settling_after::<N>(0))
 }
 
+/// [`alice_devices`], all holding the account's post-quantum key, as linking
+/// them over a post-quantum device group leaves them
+/// ([`crate::tests::share_account_pq_key`]).
+fn alice_devices_sharing_key<const N: usize>()
+-> impl Future<Output = (Arc<ScriptedPushRelayClient>, [Device; N])> {
+    boxed(|| alice_devices_with::<N>(0, true))
+}
+
 /// [`alice_devices`], with a settlement window of `settlement_ms`.
 async fn alice_devices_settling_after<const N: usize>(
     settlement_ms: u64,
+) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
+    alice_devices_with::<N>(settlement_ms, false).await
+}
+
+async fn alice_devices_with<const N: usize>(
+    settlement_ms: u64,
+    share_key: bool,
 ) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let dirs: [tempfile::TempDir; N] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
@@ -116,9 +131,11 @@ async fn alice_devices_settling_after<const N: usize>(
     let mut devices = Vec::with_capacity(N);
     for (index, dir) in dirs.into_iter().enumerate() {
         if index > 0 {
-            AccountHome::open(dir.path())
-                .import_account("alice", &secret)
-                .unwrap();
+            let sibling = AccountHome::open(dir.path());
+            sibling.import_account("alice", &secret).unwrap();
+            if share_key {
+                crate::tests::share_account_pq_key(&home, &sibling, "alice");
+            }
         }
         let app = MarmotApp::with_relay_and_config(
             dir.path(),
