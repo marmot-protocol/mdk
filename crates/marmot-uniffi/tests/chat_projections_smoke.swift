@@ -42,7 +42,9 @@ struct ChatProjectionsSmoke {
         let localTarget = AttachmentLocalTargetFfi(messageIdHex: "message", sourceMessageIdHex: "source", attachmentIndex: UInt32.max)
         let localTargetCopy = try FfiConverterTypeAttachmentLocalTargetFfi.lift(FfiConverterTypeAttachmentLocalTargetFfi.lower(localTarget))
         precondition(localTargetCopy == localTarget)
-        for asset in [AttachmentLocalAssetFfi(reference: nil, byteCount: 0), AttachmentLocalAssetFfi(reference: "opaque", byteCount: UInt64.max)] {
+        let verification = AttachmentVerificationFfi(kind: .apk, declaredMediaType: "image/jpeg",
+            declaredMatch: .differs, openClass: .runsCode, fileName: "cat.apk")
+        for asset in [AttachmentLocalAssetFfi(reference: nil, byteCount: 0, verification: nil), AttachmentLocalAssetFfi(reference: "opaque", byteCount: UInt64.max, verification: verification)] {
             let copy = try FfiConverterTypeAttachmentLocalAssetFfi.lift(FfiConverterTypeAttachmentLocalAssetFfi.lower(asset))
             precondition(copy == asset)
         }

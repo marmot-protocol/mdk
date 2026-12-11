@@ -87,6 +87,40 @@ fn seed_downloading_at(
     key: AttachmentLocalTarget,
     bytes: &[u8],
 ) -> storage_sqlite::AttachmentAcquisition {
+    seed_downloading_tagged(
+        store,
+        key,
+        bytes,
+        vec![
+            "imeta".into(),
+            "m application/octet-stream".into(),
+            format!("x {}", hex::encode(Sha256::digest(bytes))),
+        ],
+    )
+}
+
+/// An encrypted-media descriptor for `bytes`, declared and named by its sender.
+fn described(bytes: &[u8], media_type: &str, file_name: &str) -> Vec<String> {
+    let ciphertext = hex::encode([0x5a; 32]);
+    vec![
+        "imeta".into(),
+        "v encrypted-media-v2".into(),
+        format!("locator blossom-v1 https://media.example/{ciphertext}.bin"),
+        format!("ciphertext_sha256 {ciphertext}"),
+        format!("plaintext_sha256 {}", hex::encode(Sha256::digest(bytes))),
+        format!("nonce {}", hex::encode([0x11; 12])),
+        format!("m {media_type}"),
+        format!("filename {file_name}"),
+    ]
+}
+
+/// Seed one explicit transfer whose message carries `tag`, received at 10, and claim it.
+fn seed_downloading_tagged(
+    store: &SqliteAppStorage,
+    key: AttachmentLocalTarget,
+    bytes: &[u8],
+    tag: Vec<String>,
+) -> storage_sqlite::AttachmentAcquisition {
     store
         .save_account_projection_state(
             &StoredAccountState {
@@ -108,11 +142,7 @@ fn seed_downloading_at(
             sender: "cc".repeat(32),
             plaintext: String::new(),
             kind: 9,
-            tags: vec![vec![
-                "imeta".into(),
-                "m application/octet-stream".into(),
-                format!("x {}", hex::encode(Sha256::digest(bytes))),
-            ]],
+            tags: vec![tag],
             recorded_at: 10,
             received_at: 10,
             origin_commit_id: None,
@@ -397,62 +427,25 @@ async fn attachment_progress_stream_observes_removal_without_network_or_erasing_
 /// Claims the fixture slot's acquisition and publishes `bytes` into the
 /// account's media store, as a download does.
 fn seed_file_backed(app: &MarmotApp, account: &SqliteAccountStorage, bytes: &[u8]) {
+    let job = seed_downloading(&account.app_storage(), bytes);
+    publish_file_backed(app, account, &job, bytes);
+}
+
+/// Completes a claimed transfer into the media store.
+fn publish_file_backed(
+    app: &MarmotApp,
+    account: &SqliteAccountStorage,
+    job: &storage_sqlite::AttachmentAcquisition,
+    bytes: &[u8],
+) {
     let store = &account.app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".into(),
-                groups: vec![group(false)],
-                ..Default::default()
-            },
-            100,
-            300,
-        )
-        .unwrap();
-    let key = target();
-    store
-        .record_app_event(&StoredAppEvent {
-            group_id_hex: GROUP.into(),
-            message_id_hex: key.message_id_hex.clone(),
-            source_message_id_hex: Some(key.source_message_id_hex),
-            source_epoch: Some(3),
-            direction: "received".into(),
-            sender: "cc".repeat(32),
-            plaintext: String::new(),
-            kind: 9,
-            tags: vec![vec![
-                "imeta".into(),
-                "m application/octet-stream".into(),
-                format!("x {}", hex::encode(Sha256::digest(bytes))),
-            ]],
-            recorded_at: 10,
-            received_at: 10,
-            origin_commit_id: None,
-            moderation_grant: false,
-        })
-        .unwrap();
-    let entry = store
-        .attachment_history_page(GROUP, 1, None)
-        .unwrap()
-        .entries
-        .remove(0);
     let now = crate::unix_now_seconds();
-    let storage_sqlite::AttachmentDemand::Requested(reference) = store
-        .request_attachment_acquisition(GROUP, &entry, Sha256::digest(bytes).into(), now)
-        .unwrap()
-    else {
-        panic!("demand")
-    };
-    let job = store
-        .claim_attachment_acquisition(&reference, now, now + 60)
-        .unwrap()
-        .unwrap();
     let media = app.account_media_store("alice", account).unwrap();
     let clock = crate::unix_now_seconds;
     assert!(matches!(
         media
             .publish(
-                &store.attachment_publication(&job, &clock),
+                &store.attachment_publication(job, &clock),
                 media_store::Category::Retained,
                 &mut std::io::Cursor::new(bytes),
                 bytes.len() as u64,
@@ -551,6 +544,85 @@ async fn handoff_copies_either_layout_into_a_private_file_until_release() {
             .await
             .unwrap();
         assert_eq!(handoff_entries(&app), 0);
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+/// A received Android package its sender declared and named as a photo is
+/// reported, and copied, as the package it is, in either layout: the local
+/// asset and the handoff carry the verified kind and the copy takes the
+/// package's extension, never the sender's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_sent_as_a_photo_is_reported_and_copied_as_a_package() {
+    let filler = vec![0x42; MAX_ATTACHMENT_LOCAL_READ_BYTES + 4097];
+    let body = crate::media::attachment_type::tests::zip(
+        &[
+            ("res/raw/filler.bin", &filler),
+            ("AndroidManifest.xml", b"m"),
+        ],
+        b"",
+    );
+    for file_backed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let store = app.account_storage("alice").unwrap();
+        let job = seed_downloading_tagged(
+            &store.app_storage(),
+            target(),
+            &body,
+            described(&body, "image/jpeg", "cat.jpg"),
+        );
+        if file_backed {
+            publish_file_backed(&app, &store, &job, &body);
+        } else {
+            store
+                .app_storage()
+                .complete_attachment_acquisition(&job, &body, crate::unix_now_seconds(), 10_000_000)
+                .unwrap();
+        }
+        let runtime = app.runtime();
+        let group = GroupId::new(vec![0xab; 16]);
+        let expected = |verification: &crate::AttachmentVerification| {
+            assert_eq!(
+                verification.kind,
+                crate::AttachmentKind::Apk,
+                "file_backed={file_backed}"
+            );
+            assert_eq!(verification.declared_media_type, "image/jpeg");
+            assert_eq!(
+                verification.declared_match,
+                crate::AttachmentDeclaredMatch::Differs
+            );
+            assert_eq!(
+                verification.open_class,
+                crate::AttachmentOpenClass::RunsCode
+            );
+            assert_eq!(verification.file_name, "cat.apk");
+        };
+        let asset = runtime
+            .attachment_local_assets("alice", &group, vec![target()])
+            .await
+            .unwrap()
+            .remove(0)
+            .expect("held locally");
+        assert_eq!(asset.byte_count, body.len() as u64);
+        expected(&asset.verification);
+        let handoff = runtime
+            .open_attachment_handoff("alice", &group, target(), Default::default())
+            .await
+            .unwrap()
+            .expect("held locally");
+        expected(&handoff.verification);
+        assert_eq!(handoff.file_name, "cat.apk");
+        assert_eq!(handoff.path.file_name().unwrap(), "cat.apk");
+        assert_eq!(std::fs::read(&handoff.path).unwrap(), body);
+        runtime
+            .release_attachment_handoff(&handoff.lease)
+            .await
+            .unwrap();
         runtime.shutdown_and_close().await.unwrap();
     }
 }
@@ -839,6 +911,51 @@ fn media_files_on_disk(app: &MarmotApp) -> usize {
             .unwrap_or(0)
     }
     walk(&app.account_dir("alice").join(media_store::MEDIA_DIRECTORY))
+}
+
+/// A body that cannot be read makes its own target unavailable; the other
+/// targets of the same lookup are still returned, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_body_is_unavailable_without_failing_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let store = app.account_storage("alice").unwrap();
+    seed_at(&store.app_storage(), legacy_slot(0x41), &[6u8; 150_000]);
+    seed_at(&store.app_storage(), legacy_slot(0x42), &[7u8; 160_000]);
+    assert!(migrate_legacy(&app, &store, u64::MAX / 2));
+    assert_eq!(media_files_on_disk(&app), 2);
+    // Damage the smaller file's first segment.
+    let mut files = Vec::new();
+    let mut pending = vec![app.account_dir("alice").join(media_store::MEDIA_DIRECTORY)];
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(path).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push((entry.metadata().unwrap().len(), entry.path()));
+            }
+        }
+    }
+    files.sort();
+    let mut damaged = std::fs::read(&files[0].1).unwrap();
+    let middle = damaged.len() / 4;
+    damaged[middle] ^= 0xFF;
+    std::fs::write(&files[0].1, damaged).unwrap();
+    let runtime = app.runtime();
+    let assets = runtime
+        .attachment_local_assets(
+            "alice",
+            &GroupId::new(vec![0xab; 16]),
+            vec![legacy_slot(0x41), legacy_slot(0x42)],
+        )
+        .await
+        .expect("one unreadable body does not fail the lookup");
+    assert!(assets[0].is_none());
+    assert_eq!(assets[1].as_ref().map(|a| a.byte_count), Some(160_000));
+    runtime.shutdown_and_close().await.unwrap();
 }
 
 /// Manage storage reports a file-backed attachment, and removing its chat

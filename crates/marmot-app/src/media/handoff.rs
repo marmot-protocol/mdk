@@ -19,12 +19,11 @@ use media_store::{Admission, DiskPolicy};
 use storage_sqlite::{RetainedAttachmentRead, SqliteAccountStorage};
 use zeroize::Zeroizing;
 
+use super::attachment_type::{self, AttachmentVerification};
 use super::file_transfer::{FILE_TRANSFER_BUFFER_BYTES, MediaFileTransferControl};
 use crate::{AppError, MarmotApp};
 
 const HANDOFF_DIRECTORY: &str = "handoff";
-const MAX_NAME_BYTES: usize = 128;
-const FALLBACK_NAME: &str = "attachment";
 /// Legacy database bodies are read in steps of this many bytes.
 const LEGACY_READ_BYTES: usize = storage_sqlite::MAX_ATTACHMENT_LOCAL_READ_BYTES;
 
@@ -36,8 +35,12 @@ pub struct AttachmentHandoff {
     pub lease: String,
     pub path: PathBuf,
     pub byte_count: u64,
+    /// The media type the sender declared, unchecked.
     pub media_type: String,
+    /// The copy's file name: [`AttachmentVerification::file_name`].
     pub file_name: String,
+    /// What the copied bytes really are.
+    pub verification: AttachmentVerification,
 }
 
 impl std::fmt::Debug for AttachmentHandoff {
@@ -83,11 +86,17 @@ fn capacity_error() -> AppError {
     ))
 }
 
-/// Where an attachment is, and what to call its copy.
+/// Where an attachment is, and what its sender (or, for a draft, its
+/// author) declared and named it.
 pub(crate) struct HandoffSource {
     pub(crate) body: HandoffBody,
     pub(crate) byte_count: u64,
-    pub(crate) media_type: String,
+    /// The media type as declared; `None` when a retained slot's published
+    /// descriptor could not be read back, which the verdict reports as
+    /// unconfirmed rather than as a match.
+    pub(crate) media_type: Option<String>,
+    /// The name as declared, unsanitized: the copy is named from
+    /// [`AttachmentVerification::file_name`].
     pub(crate) file_name: String,
 }
 
@@ -132,84 +141,73 @@ impl HandoffSource {
                 super::parse_media_attachment(&tag, epoch, allow_loopback).ok()
             });
         let (file_name, media_type) = descriptor.map_or_else(
-            || (String::new(), "application/octet-stream".to_owned()),
-            |reference| (reference.file_name, reference.media_type),
+            || (String::new(), None),
+            |reference| (reference.file_name, Some(reference.media_type)),
         );
         Ok(Some(Self {
             body: HandoffBody::Retained(asset.reference),
             byte_count: asset.byte_count,
-            file_name: handoff_name(&file_name, &media_type),
+            file_name,
             media_type,
         }))
     }
-}
 
-/// The copy's file name: the attachment's own name reduced to a safe
-/// basename (no separators, control characters or edge dots, at most 128
-/// bytes), or `attachment`, with an extension from the media type when it
-/// has none. Installers and share targets go by the extension.
-pub(crate) fn handoff_name(file_name: &str, media_type: &str) -> String {
-    let base = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cleaned = base
-        .chars()
-        .filter(|c| !c.is_control() && !is_bidi_format(*c) && !matches!(c, '/' | '\\' | ':'))
-        .collect::<String>();
-    let name = cleaned.trim().trim_matches('.').trim();
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 => {
-            (stem.trim_end_matches('.'), ext.to_owned())
-        }
-        _ => (name, extension_for(media_type).to_owned()),
-    };
-    let stem = if stem.is_empty() { FALLBACK_NAME } else { stem };
-    // The whole name, extension included, fits the cap.
-    let mut cut = stem.len().min(MAX_NAME_BYTES - extension.len() - 1);
-    while !stem.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let stem = if cut == 0 {
-        FALLBACK_NAME
-    } else {
-        &stem[..cut]
-    };
-    format!("{stem}.{extension}")
-}
-
-/// Unicode bidirectional formatting characters, which could make a name
-/// display with a different extension than it has (`safe\u{202E}txt.apk`).
-fn is_bidi_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-fn extension_for(media_type: &str) -> &'static str {
-    match media_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/heic" => "heic",
-        "video/mp4" => "mp4",
-        "video/quicktime" => "mov",
-        "video/webm" => "webm",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" | "audio/x-m4a" => "m4a",
-        "audio/ogg" => "ogg",
-        "audio/aac" => "aac",
-        "application/pdf" => "pdf",
-        "application/zip" => "zip",
-        "application/vnd.android.package-archive" => "apk",
-        "text/plain" => "txt",
-        _ => "bin",
+    /// Sniffs the body's header (and a ZIP's directory) and judges it
+    /// against the declared type and name. `None` means the body stopped
+    /// being available. Blocking.
+    pub(crate) fn verify(
+        &self,
+        app: &MarmotApp,
+        account: &str,
+        storage: &SqliteAccountStorage,
+    ) -> Result<Option<AttachmentVerification>, AppError> {
+        let media_error = |error| AppError::from(storage_sqlite::media_storage_error(error));
+        let sniffed = match &self.body {
+            HandoffBody::Bytes(bytes) => Some(attachment_type::sniff_bytes(bytes)),
+            HandoffBody::Staged(id) => {
+                let Some(mut reader) = app
+                    .account_media_store(account, storage)?
+                    .open_staged_reader(id)
+                    .map_err(media_error)?
+                else {
+                    return Ok(None);
+                };
+                attachment_type::sniff(self.byte_count, |offset, out| {
+                    reader.read_at(offset, out).map(Some).map_err(media_error)
+                })?
+            }
+            HandoffBody::Retained(reference) => {
+                let now = crate::unix_now_seconds();
+                // A media-file body is read through the store once the
+                // database has authorized it; a legacy body chunk by chunk.
+                let mut file = None;
+                attachment_type::sniff(self.byte_count, |offset, out| {
+                    if file.is_none() {
+                        match storage.app_storage().retained_attachment_read(
+                            reference,
+                            now,
+                            offset,
+                            out.len(),
+                        )? {
+                            None => return Ok(None),
+                            Some(RetainedAttachmentRead::Bytes(bytes)) => {
+                                let read = bytes.len().min(out.len());
+                                out[..read].copy_from_slice(&bytes[..read]);
+                                return Ok(Some(read));
+                            }
+                            Some(RetainedAttachmentRead::MediaFile(id)) => {
+                                file = Some((app.account_media_store(account, storage)?, id));
+                            }
+                        }
+                    }
+                    let (store, id) = file.as_ref().expect("set above");
+                    store.read_at(id, offset, out).map_err(media_error)
+                })?
+            }
+        };
+        Ok(sniffed.map(|sniffed| {
+            AttachmentVerification::new(&sniffed, self.media_type.as_deref(), &self.file_name)
+        }))
     }
 }
 
@@ -340,6 +338,9 @@ pub(crate) fn open(
     {
         return Err(capacity_error());
     }
+    let Some(verification) = source.verify(app, account, storage)? else {
+        return Ok(None);
+    };
     let lease = {
         use rand::RngCore;
         let mut bytes = [0u8; 16];
@@ -359,7 +360,7 @@ pub(crate) fn open(
     let directory = handoff_directory(app, account).join(&lease);
     // Registered before anything exists, so a concurrent wipe spares it.
     lock_leases().insert(lease.clone(), directory.clone());
-    let path = directory.join(&source.file_name);
+    let path = directory.join(&verification.file_name);
     match write_copy(app, account, storage, &source, &directory, &path, control) {
         // Checked again once the copy exists: a removal during the copy
         // means it came from the evicted store, so it is never handed out.
@@ -371,8 +372,11 @@ pub(crate) fn open(
             lease,
             path,
             byte_count: source.byte_count,
-            media_type: source.media_type,
-            file_name: source.file_name,
+            media_type: source
+                .media_type
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            file_name: verification.file_name.clone(),
+            verification,
         }))),
         Ok(false) => {
             discard_lease(&lease);

@@ -8,6 +8,7 @@ use marmot_app::{
 };
 
 use super::account::SendSummaryFfi;
+use super::attachment_access::AttachmentVerificationFfi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum EncryptedMediaVersionFfi {
@@ -73,6 +74,12 @@ pub struct MediaAttachmentReferenceFfi {
     pub source_epoch_identity: Option<String>,
     pub dim: Option<String>,
     pub thumbhash: Option<String>,
+    /// `file_name` made safe to show: no path, control, bidirectional or
+    /// invisible characters, at most 128 bytes. Output only; ignored on
+    /// input. Show this, never `file_name`; name written files from a
+    /// verification's `file_name`.
+    #[uniffi(default = "")]
+    pub display_name: String,
 }
 
 impl TryFrom<MediaAttachmentReference> for MediaAttachmentReferenceFfi {
@@ -80,6 +87,7 @@ impl TryFrom<MediaAttachmentReference> for MediaAttachmentReferenceFfi {
 
     fn try_from(value: MediaAttachmentReference) -> Result<Self, Self::Error> {
         Ok(Self {
+            display_name: marmot_app::display_file_name(&value.file_name),
             locators: value.locators.into_iter().map(Into::into).collect(),
             ciphertext_sha256: value.ciphertext_sha256,
             plaintext_sha256: value.plaintext_sha256,
@@ -189,6 +197,10 @@ impl From<MediaAttachmentRejection> for MediaAttachmentRejectionFfi {
 /// reference to `download_media`; render `Rejected` as an unsupported/invalid
 /// attachment placeholder using `rejection.kind`.
 #[derive(Clone, Debug, uniffi::Enum)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI lowers enum variants' records by value; a Box is not a lowerable field type"
+)]
 pub enum MediaAttachmentOutcomeFfi {
     Accepted {
         attachment_index: u32,
@@ -444,11 +456,19 @@ pub struct MediaDownloadResultFfi {
     pub file_name: String,
     pub media_type: String,
     pub size_bytes: u64,
+    /// What the downloaded bytes really are.
+    pub verification: AttachmentVerificationFfi,
 }
 
 impl From<MediaDownloadResult> for MediaDownloadResultFfi {
     fn from(value: MediaDownloadResult) -> Self {
         Self {
+            verification: marmot_app::AttachmentVerification::of_bytes(
+                &value.plaintext,
+                &value.media_type,
+                &value.file_name,
+            )
+            .into(),
             plaintext: value.plaintext,
             file_name: value.file_name,
             media_type: value.media_type,
@@ -901,6 +921,7 @@ mod tests {
             source_epoch_identity: Some("ab".repeat(32)),
             dim: None,
             thumbhash: None,
+            display_name: String::new(),
         };
 
         let app: MediaAttachmentReference = ffi.clone().into();
@@ -935,6 +956,7 @@ mod tests {
             source_epoch_identity: None,
             dim: None,
             thumbhash: None,
+            display_name: String::new(),
         }
         .into();
         app.version = "future-media-version".to_owned();

@@ -1,4 +1,5 @@
 pub(crate) mod attachment_resume;
+pub(crate) mod attachment_type;
 pub(crate) mod avatar;
 pub(crate) mod avatar_files;
 use std::time::{Duration, Instant};
@@ -1691,11 +1692,45 @@ pub fn parse_media_attachment(
         version,
         source_epoch: source_epoch.unwrap_or_default(),
         source_epoch_identity: None,
-        dim,
-        thumbhash,
+        // Render hints only: one out of bounds is dropped, never the
+        // attachment, so it cannot reach a host's layout or decoder. A
+        // present-empty hint carries nothing and round-trips as sent.
+        dim: dim.filter(|dim| dim.is_empty() || is_bounded_dim(dim)),
+        thumbhash: thumbhash
+            .filter(|thumbhash| thumbhash.is_empty() || is_bounded_thumbhash(thumbhash)),
     };
     reference.validate(allow_loopback_http)?;
     Ok(reference)
+}
+
+/// Largest side a received `dim` hint may give, in pixels.
+const MAX_DIM_SIDE: u32 = 65_535;
+/// Longest received `thumbhash` hint, in base64 characters. A ThumbHash is
+/// at most a few dozen bytes.
+const MAX_THUMBHASH_CHARS: usize = 64;
+
+/// `<width>x<height>`, each side 1..=65535 in plain decimal digits.
+fn is_bounded_dim(dim: &str) -> bool {
+    let side = |side: &str| {
+        (1..=5).contains(&side.len())
+            && side.bytes().all(|b| b.is_ascii_digit())
+            && side
+                .parse::<u32>()
+                .is_ok_and(|side| (1..=MAX_DIM_SIDE).contains(&side))
+    };
+    dim.split_once('x')
+        .is_some_and(|(width, height)| side(width) && side(height))
+}
+
+/// 1..=64 base64 characters (standard or URL-safe), padding only at the end.
+fn is_bounded_thumbhash(thumbhash: &str) -> bool {
+    let data = thumbhash.trim_end_matches('=');
+    (1..=MAX_THUMBHASH_CHARS).contains(&thumbhash.len())
+        && thumbhash.len() - data.len() <= 2
+        && !data.is_empty()
+        && data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
 }
 
 /// Project a message's `imeta` tags into ordered per-attachment outcomes.

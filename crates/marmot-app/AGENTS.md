@@ -899,6 +899,15 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   retained body (either layout) into `<account>/handoff/<lease>/<name>` for an OS surface that needs a real file.
   Register a lease before its directory exists, delete only on explicit release or by `wipe_stale` (worker start,
   sparing this process's live leases and never following a symlink), and never sync, rename or lock these files.
+  Name a copy only from `AttachmentVerification::file_name`, never from the sender's name or declared type.
+- `media/attachment_type.rs` (with `attachment_type/sniff.rs`) owns what a received attachment really is (mdk#4223):
+  its `AttachmentKind` from a hand-written magic table, its match against the declared type, its `AttachmentOpenClass`,
+  and the display-safe and written names. Sniffing is computed when read, never persisted: it reads a 4 KiB head, for
+  a ZIP its tail and a central directory of at most 256 KiB, and otherwise the last 512 bytes, so it stays a header
+  read on every body. The open class follows the opener the written extension selects; the ZIP scan only ever raises
+  it (an APK manifest, an app bundle). Never make a class depend on the scan finding nothing: unarchivers disagree
+  about which directory a ZIP has. Keep it pure (callers supply the
+  reads), add kinds without renumbering, and keep `RUNS_CODE_EXTENSIONS` the union of what the apps treat as risky.
 - `runtime/draft_files.rs` owns file-backed composer-draft attachments (mdk#3431): staging a host file into the draft
   (limits, `DiskPolicy::send_need` admission and the count/size checks before any copy; cancellation and a changed
   source are checked inside the commit), ranged reads, handoffs (`HandoffBody::Staged`) and uploads, which copy the

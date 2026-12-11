@@ -173,6 +173,7 @@ pub fn synthetic_v2_reference_for_port(
         source_epoch_identity: None,
         dim: Some("320x240".to_owned()),
         thumbhash: None,
+        display_name: String::new(),
     }
 }
 

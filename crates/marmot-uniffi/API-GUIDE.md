@@ -322,7 +322,7 @@ Fetch one untrusted kind:0 profile `picture` URL with MDK dial-safe HTTPS policy
 
 **Current.**
 
-Local-only metadata for up to 64 original source slots in one group. Results preserve input order/duplicates. No bytes are loaded, jobs queued, downloads started or engine state hydrated. Requires no runtime start.
+Local-only metadata for up to 64 original source slots in one group. Results preserve input order/duplicates. Each available asset carries `verification`: its `kind` from the bytes' own signature, whether that matches the declared type, its `open_class` and the `file_name` for any file written from it; see [verified type](ATTACHMENT-ACCESS.md#verified-type). Only a bounded header of each body is read; no jobs are queued, downloads started or engine state hydrated. Requires no runtime start.
 
 ### `Marmot::read_attachment_asset`
 
@@ -334,7 +334,7 @@ Read 1..=1048576 bytes at an offset from an opaque local asset reference. Unavai
 
 **Current.**
 
-Write a plaintext copy of one retained attachment for an OS surface that needs a real file (the Android package installer, the share sheet, "open with", Quick Look) and lend it under a lease. Use it only for those surfaces; in-app display and playback keep using `read_attachment_asset`. `None` means the attachment is not held locally, exactly as `attachment_local_assets` reports it; no download is started. The copy is `<account>/handoff/<lease>/<file_name>`, created owner-only, where `file_name` is the attachment's own name made safe (basename only, no separators, control characters or edge dots, at most 128 bytes) with an extension from the media type when it had none. It stays until `release_attachment_handoff`, account removal, or the account worker's next start in a new process; `shutdown_and_close` refuses new handoffs but keeps existing copies, and removing the attachment does not revoke a lease. Each call makes a separate copy. `control` reports copied bytes and cancels the copy, which then leaves nothing. Cancel only through `control`, never by cancelling the awaiting coroutine or task: a call cancelled just as it completes can drop the lease before the host sees it, leaving the copy until the account worker's next start in a new process deletes it. A copy the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull`. Works for bodies in the media store and in the legacy database layout. See [the handoff contract](ATTACHMENT-ACCESS.md#handoff-leases).
+Write a plaintext copy of one retained attachment for an OS surface that needs a real file (the Android package installer, the share sheet, "open with", Quick Look) and lend it under a lease. Use it only for those surfaces; in-app display and playback keep using `read_attachment_asset`. `None` means the attachment is not held locally, exactly as `attachment_local_assets` reports it; no download is started. The copy is `<account>/handoff/<lease>/<file_name>`, created owner-only, where `file_name` is the attachment's own name made safe (basename only, no separators, control, bidirectional or invisible characters or edge dots, at most 128 bytes) with the extension of the kind its bytes are, never the sender's extension alone. The record's `verification` says what the copy is. It stays until `release_attachment_handoff`, account removal, or the account worker's next start in a new process; `shutdown_and_close` refuses new handoffs but keeps existing copies, and removing the attachment does not revoke a lease. Each call makes a separate copy. `control` reports copied bytes and cancels the copy, which then leaves nothing. Cancel only through `control`, never by cancelling the awaiting coroutine or task: a call cancelled just as it completes can drop the lease before the host sees it, leaving the copy until the account worker's next start in a new process deletes it. A copy the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull`. Works for bodies in the media store and in the legacy database layout. See [the handoff contract](ATTACHMENT-ACCESS.md#handoff-leases).
 
 ### `Marmot::release_attachment_handoff`
 
@@ -1655,7 +1655,7 @@ File-backed uploads have no fixed worker-response timeout; per-endpoint network 
 
 **Compatibility.** Prefer retained local access plus transfer controls for received chat media. Explicit one-shot fetch remains supported.
 
-Fetch an encrypted media blob and decrypt it using the group's encrypted media component secret.
+Fetch an encrypted media blob and decrypt it using the group's encrypted media component secret. The result's `verification` says what the returned bytes really are, as for a local asset.
 
 ### `Marmot::list_media`
 

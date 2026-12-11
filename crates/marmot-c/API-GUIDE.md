@@ -50,7 +50,7 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 ### `marmot_attachment_local_assets`
 
-Look up up to 64 original slots in one group, preserving input order/duplicates. Does not load bytes, enqueue demand, start a worker or perform network work. # Safety Client/strings and targets[0..targets_len] must be live. Targets may be NULL only with zero length. Out must be writable. Inputs are borrowed, outputs owned.
+Look up up to 64 original slots in one group, preserving input order/duplicates. Each available asset carries a `MarmotAttachmentVerification` sniffed from a bounded header of its bytes. Does not enqueue demand, start a worker or perform network work. # Safety Client/strings and targets[0..targets_len] must be live. Targets may be NULL only with zero length. Out must be writable. Inputs are borrowed, outputs owned.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotattachment_local_assets)
 
