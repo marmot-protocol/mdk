@@ -373,7 +373,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (add a feature's kinds there), and one sender read, `sending_device`, from the sending leaf's device tag (mdk#2628
   D33), which `ensure_sent_by` checks against a payload's named sender. A message from an earlier epoch is read from that epoch's retained anchor, so one older than the retained
   anchors has no readable sender. List every kind sent only in a device group in `is_device_group_kind` (457, 458, 459, 460,
-  461, 473, 475, 476, 477), the one list: `observe_event` drops one received in any other group before the host summary and the
+  461, 473, 475, 476, 477, 478), the one list: `observe_event` drops one received in any other group before the host summary and the
   stored projection, the notification preview refuses it, and the custom path rejects it as reserved. The engine
   withdraws a message by message id alone (an own send's transport id, a received message's content id), so a kind
   whose withdrawal a feature acts on is listed in `withdrawal_handled`. Kind 477 additionally records an incoming
@@ -383,6 +383,17 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (before the send; its message id is filled in from whichever drain's effects publish it, in
   `retain_effect_projection`) and when read. Records go after a week or past 4,096, so a feature also acts on a
   withdrawn message with no record, which may be of any kind.
+- Share the account's `ML-DSA-44` seed with linked devices as kind 478 only through `src/client/account_pq_seed.rs`
+  (mdk#4174, marmot#556), only in a post-quantum device group (`0x0020..=0x0022`); a classical one never carries it.
+  A device sends it, pinned to the epoch whose tags it read, only to the active devices it linked whose leaf carries
+  another `0x8011` key, only while its own leaf carries the key the seed derives and it holds the account's key itself,
+  and repeats it after an hour, backing off to a day. Accept one only from the slot the own entry names in `linked_by`,
+  only when the seed derives that sender's current leaf key; the founder accepts none, and a refused or failed one is
+  dropped, since the sender repeats it. Adopting writes the seed through `AccountHome::replace_pq_identity_seed` before
+  the engine re-signs its `0x8011` proofs, which stales the old key's KeyPackages and leaves for the existing
+  replacement and leaf-refresh upkeep. While the linker's leaf carries another key, for up to an hour after
+  `linked_at`, issue and hand over no private KeyPackages. The seed never reaches a log, error, audit record or
+  backup.
 - Hand private KeyPackages only inside the trusted device group (mdk#2628 item 3.4b, `src/client/private_key_packages.rs`).
   Read a request (459) or hand-off (460) only from that group, addressed to this device's slot, from another slot its
   roster lists, sent by a leaf whose device tag reads as that slot's, and keep a hand-off only if every KeyPackage is

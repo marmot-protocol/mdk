@@ -3825,6 +3825,51 @@ fn pq_identity_seed_is_kept_across_interruptions_and_replaced_only_when_gone() {
 }
 
 #[test]
+fn a_replaced_pq_seed_is_the_one_every_later_open_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let account = home.create_account("alice").unwrap();
+    let own = home.ensure_pq_identity_seed(&account.label).unwrap();
+    let adopted = [0x47_u8; 32];
+    assert_ne!(own.as_slice(), adopted.as_slice());
+
+    assert!(
+        home.replace_pq_identity_seed(&account.label, &adopted)
+            .unwrap()
+    );
+    assert!(
+        !home
+            .replace_pq_identity_seed(&account.label, &adopted)
+            .unwrap(),
+        "the seed already held changes nothing"
+    );
+    let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    assert_eq!(
+        reopened
+            .ensure_pq_identity_seed(&account.label)
+            .unwrap()
+            .as_slice(),
+        adopted.as_slice()
+    );
+
+    // A write that fails leaves the adopted seed in place.
+    store.fail_write.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        home.replace_pq_identity_seed(&account.label, &[0x48; 32]),
+        Err(AccountHomeError::SecretStore(_))
+    ));
+    store.fail_write.store(false, Ordering::SeqCst);
+    assert_eq!(
+        home.pq_identity_seed(&account.label)
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        adopted.as_slice()
+    );
+}
+
+#[test]
 fn removing_a_demoted_external_account_removes_its_pq_seed() {
     // Also when the vault cannot say whether it holds the seed.
     for locked in [false, true] {

@@ -47,6 +47,7 @@ use marmot_session::{
 
 use super::device_slot;
 use crate::client::AppClient;
+use crate::client::account_pq_seed::KIND_ACCOUNT_PQ_SEED;
 use crate::client::link_chat_progress::KIND_LINK_CHAT_INVENTORY;
 use crate::client::private_key_packages::SiblingWelcomeAdmission;
 use crate::client::sibling_chat_gaps::KIND_GAP_FILL_CLAIM;
@@ -60,8 +61,9 @@ const TRACE_TARGET: &str = "marmot_app::client::device_group::messages";
 pub(crate) const KIND_DEVICE_HEARTBEAT: u64 = 457;
 
 /// True for a kind sent only in a device group: a heartbeat, a private
-/// KeyPackage request or hand-off, a sibling Welcome, a history delivery, or a
-/// small-state update or broadcast request. A device reads these only in the
+/// KeyPackage request or hand-off, a sibling Welcome, a history delivery, a
+/// small-state update or broadcast request, or the account's post-quantum
+/// seed. A device reads these only in the
 /// device group it trusts and ignores them in any other group. Whatever kind a
 /// device-group feature adds goes here too.
 pub(crate) fn is_device_group_kind(kind: u64) -> bool {
@@ -76,6 +78,7 @@ pub(crate) fn is_device_group_kind(kind: u64) -> bool {
             | KIND_HISTORY_DELIVERY
             | KIND_SMALL_STATE_UPDATE
             | KIND_SMALL_STATE_BROADCAST_REQUEST
+            | KIND_ACCOUNT_PQ_SEED
     )
 }
 
@@ -236,6 +239,16 @@ impl AppClient {
             }
             KIND_DEVICE_HEARTBEAT => {
                 self.receive_device_heartbeat(group_id, sender, message.created_at)
+            }
+            // Its linker repeats it, so a failure, like a refusal, drops it.
+            KIND_ACCOUNT_PQ_SEED => {
+                if message.tags.is_empty() {
+                    self.receive_account_pq_seed(group_id, sender, &message.content)
+                } else {
+                    Err(AppError::InvalidAppMessagePayload(
+                        "account PQ seed tags".into(),
+                    ))
+                }
             }
             KIND_PRIVATE_KEY_PACKAGE_REQUEST => {
                 self.receive_key_package_request(group_id, message_id, sender, &message.content)

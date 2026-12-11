@@ -428,6 +428,7 @@ impl AppClient {
                 .chain(self.sibling_chat_gaps.next_due())
                 .chain(self.device_group_retry_at)
                 .chain(self.link_chat_progress.next_due())
+                .chain(self.account_pq_seed.next_due())
             {
                 at(next);
             }
