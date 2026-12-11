@@ -63,7 +63,7 @@ use cgka_traits::{
     Timestamp,
 };
 use marmot_session::{ChangeStamp, GroupChangeGeneration, GroupMaintenanceRows, WallClockWindow};
-use storage_sqlite::{SelfMembership, StoredGroupStanding};
+use storage_sqlite::{SelfMembership, StoredGroupStanding, StoredReInitSuccessorWait};
 use tokio::sync::watch;
 
 use super::AppClient;
@@ -291,6 +291,10 @@ pub(crate) struct GroupAnswers {
     /// `GroupRecoveryStatus`, from the publish's recovery read (mdk#3273
     /// PR 8).
     pub(crate) recovery_status: ReadAnswer<GroupRecoveryStatus>,
+    /// The group's wait for its `ReInit` successor, from its engine record:
+    /// `None` unless it was reinitialized and no successor is recorded. The
+    /// roster stamps it on the mirror record, as `MarmotApp::group` does.
+    pub(crate) reinit_successor_wait: ReadAnswer<Option<StoredReInitSuccessorWait>>,
 }
 
 impl GroupAnswers {
@@ -311,6 +315,7 @@ impl GroupAnswers {
             maintenance_status,
             app_components,
             recovery_status,
+            reinit_successor_wait,
         } = self;
         *record == other.record
             && *host_may_see == other.host_may_see
@@ -324,6 +329,11 @@ impl GroupAnswers {
             && same_answer(maintenance_status, &other.maintenance_status, PartialEq::eq)
             && same_answer(app_components, &other.app_components, PartialEq::eq)
             && same_answer(recovery_status, &other.recovery_status, PartialEq::eq)
+            && same_answer(
+                reinit_successor_wait,
+                &other.reinit_successor_wait,
+                PartialEq::eq,
+            )
     }
 }
 
@@ -436,6 +446,8 @@ impl ReadState {
         if let Some(standing) = group.standing.as_ref().map_err(Arc::clone)? {
             group_record.self_membership = standing.self_membership;
         }
+        let wait = group.reinit_successor_wait.as_ref().map_err(Arc::clone)?;
+        group_record.stamp_reinit_successor_wait(wait.as_ref(), crate::unix_now_seconds());
         let mls_state = group.mls_state.clone()?;
         Ok(AppGroupRosterSession {
             group_record,
@@ -2246,6 +2258,14 @@ fn group_entry(
         .runtime
         .group_record(group_id)
         .map_err(AppError::from);
+    // A failed record read fails the recovery status below, so the entry is
+    // never reused; the wait reads as absent meanwhile.
+    let reinit_successor_wait = match engine_record.as_ref() {
+        Ok(group) => client
+            .reinit_successor_wait(group_id, group)
+            .map_err(Arc::new),
+        Err(_) => Ok(None),
+    };
     let recovery_facts = OwnFacts {
         host_may_see: Fact {
             value: matches!(device_group, Ok(false)),
@@ -2302,6 +2322,7 @@ fn group_entry(
             .map_err(|error| Arc::new(AppError::from(error))),
         app_components,
         recovery_status,
+        reinit_successor_wait,
         record: record.clone(),
     };
     let reusable = device_group.is_ok()
@@ -2314,6 +2335,7 @@ fn group_entry(
         && settled(&answers.maintenance_status)
         && settled(&answers.app_components)
         && settled(&answers.recovery_status)
+        && settled(&answers.reinit_successor_wait)
         && recovery_inputs
             .as_ref()
             .is_none_or(|inputs| inputs.reusable);
@@ -3684,6 +3706,7 @@ mod tests {
                 maintenance_status: published.maintenance_status.clone(),
                 app_components: published.app_components.clone(),
                 recovery_status: Err(Arc::new(AppError::UnknownGroup("marker".to_owned()))),
+                reinit_successor_wait: published.reinit_successor_wait.clone(),
             });
             let mut groups = HashMap::clone(&state.groups);
             groups.insert(group.clone(), Arc::clone(&answers));

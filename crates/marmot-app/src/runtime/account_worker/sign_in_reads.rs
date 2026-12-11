@@ -267,6 +267,7 @@ impl AccountWorkerCommand {
             | Self::RemoveMembers { .. }
             | Self::LeaveGroup { .. }
             | Self::CancelLeave { .. }
+            | Self::DismissReInitSuccessorNotice { .. }
             | Self::LeaveGroupForSignOut { .. }
             | Self::SignOutAdminLeave { .. }
             | Self::ForgetGroupLocal { .. }

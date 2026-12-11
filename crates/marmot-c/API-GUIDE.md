@@ -1532,6 +1532,12 @@ Cancel this account's blocked leave on this device. Offer it while `MarmotGroupM
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcancel_leave)
 
+### `marmot_dismiss_reinit_successor_notice`
+
+Dismiss the "successor group not received" notice of a reinitialized group on this device. Offer it while `MarmotAppGroupRecord.successor_status` is `MARMOT_RE_INIT_SUCCESSOR_STATUS_NOT_RECEIVED` (with `has_successor_status` set); afterwards it reads `MARMOT_RE_INIT_SUCCESSOR_STATUS_DISMISSED`. The successor can no longer be joined here. Pass the reinitialized group's own id. Blocks on the account worker; nothing is published.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdismiss_reinit_successor_notice)
+
 ### `marmot_list_media`
 
 Stored media records for the group, capped by `limit` when `has_limit`. Free with `marmot_media_record_list_free`.

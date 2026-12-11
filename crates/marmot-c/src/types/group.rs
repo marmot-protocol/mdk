@@ -11,7 +11,7 @@ use marmot_uniffi::conversions::{
     GroupInviteDeclineResultFfi, GroupLifecycleStateFfi, GroupManagementStateFfi,
     GroupMemberActionStateFfi, GroupMemberDetailsFfi, GroupMutationResultFfi,
     GroupRecoveryStatusFfi, GroupRejoinInvitationFfi, GroupRosterFfi, MemberRefFfi,
-    SelfMembershipFfi,
+    ReInitSuccessorStatusFfi, SelfMembershipFfi,
 };
 // Group-creation option/image records live on the command module rather
 // than `conversions`, because they are inputs, not projections.
@@ -761,6 +761,22 @@ c_enum! {
 }
 
 c_enum! {
+    /// Where a reinitialized group's successor stands on this device, while
+    /// it has not joined. Read it only while `has_successor_status` is set.
+    #[derive(Default)]
+    MarmotReInitSuccessorStatus from ReInitSuccessorStatusFfi {
+        /// The successor may still arrive. The chat stays read-only.
+        #[default]
+        Awaiting,
+        /// The successor did not arrive. Show the "successor group not
+        /// received" notice and offer `marmot_dismiss_reinit_successor_notice`.
+        NotReceived,
+        /// The user dismissed the notice; the chat stays read-only history.
+        Dismissed,
+    }
+}
+
+c_enum! {
     /// Why a durable disband request failed.
     MarmotDisbandFailureReason from DisbandFailureReasonFfi {
         NoLongerAdmin,
@@ -887,6 +903,13 @@ c_mirror! {
         copy disbanded: bool,
         /// Hide the composer permanently when this group has been upgraded via ReInit.
         copy reinitialized: bool,
+        /// For a reinitialized group whose successor has not joined on this
+        /// device: the successor's group id, which this chat moves to when
+        /// it joins. NULL otherwise.
+        opt_str successor_group_id_hex,
+        /// Where that successor stands; set whenever
+        /// `successor_group_id_hex` is.
+        opt_copy has_successor_status/successor_status: MarmotReInitSuccessorStatus,
         opt_str welcomer_account_id_hex,
         opt_str via_welcome_message_id_hex,
         /// The pending leave is blocked: this account is the last active
@@ -1606,7 +1629,9 @@ mod tests {
                 reason: DisbandFailureReasonFfi::NoLongerAdmin,
             }),
             disbanded: false,
-            reinitialized: false,
+            reinitialized: true,
+            successor_group_id_hex: Some("22".repeat(16)),
+            successor_status: Some(ReInitSuccessorStatusFfi::NotReceived),
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
             leave_blocked: true,
@@ -1625,7 +1650,13 @@ mod tests {
         assert!(mirror.has_leave_requested_at_ms);
         assert_eq!(mirror.leave_requested_at_ms, 1_700_000_000_123);
         assert!(mirror.leave_blocked);
-        assert!(!mirror.reinitialized);
+        assert!(mirror.reinitialized);
+        assert!(!mirror.successor_group_id_hex.is_null());
+        assert!(mirror.has_successor_status);
+        assert_eq!(
+            mirror.successor_status,
+            MarmotReInitSuccessorStatus::NotReceived
+        );
         assert_eq!(
             MarmotGroupLifecycleState::from(GroupLifecycleStateFfi::Reinitialized),
             MarmotGroupLifecycleState::Reinitialized
