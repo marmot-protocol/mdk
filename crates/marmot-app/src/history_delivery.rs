@@ -41,8 +41,8 @@ pub(crate) const MAX_HISTORY_DELIVERY_CONTENT_BYTES: usize = 32_768;
 /// inline holds. Its ciphertext in base64, beside a 256-byte chat id, both
 /// slots and the sealed key, stays within [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`].
 pub(crate) const INLINE_BUNDLE_MAX_PLAINTEXT: usize = 23_552;
-/// The most plaintext a post-quantum bundle sent inline holds: ciphersuite
-/// `0x0020`, whose history key is `MLKEM768-X25519` (`0x647a`) (22 KiB, `marmot#545`). Its 1,204-byte
+/// The most plaintext an `MLKEM768-X25519` (`0x647a`, ciphersuite `0x0020` /
+/// `0x0021`) bundle sent inline holds (22 KiB, `marmot#545`). Its 1,204-byte
 /// `sealed` ciphertext (1,608 base64 chars), beside a 256-byte chat id and
 /// both slots, fits within [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`].
 pub(crate) const INLINE_BUNDLE_MAX_PLAINTEXT_MLKEM768_X25519: usize = 22_528;
@@ -55,11 +55,10 @@ pub(crate) const fn base64_encoded_len(raw_len: usize) -> usize {
 /// Initial inline bundle plaintext ceiling for the active device-group
 /// ciphersuite. Dynamic checks against [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`]
 /// refine this against the actual `sealed` output length before publishing.
-pub(crate) fn inline_bundle_max_plaintext_for_ciphersuite(ciphersuite: u16) -> usize {
-    if marmot_session::is_post_quantum_ciphersuite_id(ciphersuite) {
-        INLINE_BUNDLE_MAX_PLAINTEXT_MLKEM768_X25519
-    } else {
-        INLINE_BUNDLE_MAX_PLAINTEXT
+pub(crate) const fn inline_bundle_max_plaintext_for_ciphersuite(ciphersuite: u16) -> usize {
+    match ciphersuite {
+        0x0020 | 0x0021 => INLINE_BUNDLE_MAX_PLAINTEXT_MLKEM768_X25519,
+        _ => INLINE_BUNDLE_MAX_PLAINTEXT,
     }
 }
 
@@ -398,15 +397,8 @@ mod tests {
 
     #[test]
     fn pq_mlkem768_22_kib_inline_bundle_with_1204_byte_sealed_fits_budget() {
-        let pq_ceiling = INLINE_BUNDLE_MAX_PLAINTEXT_MLKEM768_X25519;
+        let pq_ceiling = inline_bundle_max_plaintext_for_ciphersuite(0x0020);
         assert_eq!(pq_ceiling, 22_528);
-        #[cfg(feature = "pq-ciphersuites-experimental")]
-        assert_eq!(
-            inline_bundle_max_plaintext_for_ciphersuite(u16::from(
-                cgka_engine::Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44
-            )),
-            pq_ceiling
-        );
         assert_eq!(
             inline_bundle_max_plaintext_for_ciphersuite(0x0001),
             INLINE_BUNDLE_MAX_PLAINTEXT

@@ -1125,6 +1125,14 @@ pub const ED25519_SIGNATURE_SCHEME_ID: u16 = 0x0807;
 /// compatibility with existing persisted bindings.
 pub const DEFAULT_CIPHERSUITE_ID: u16 = 0x0001;
 
+/// Known non-default MLS ciphersuite ids (IANA `0x0002..=0x000B` plus
+/// draft-08 PQ `0x0020..=0x0022`) used when scanning persisted slot ids
+/// across restarts (for example, removed-device secondary slot cleanup).
+pub const KNOWN_SECONDARY_CIPHERSUITE_IDS: &[u16] = &[
+    0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008, 0x0009, 0x000A, 0x000B, 0x0020, 0x0021,
+    0x0022,
+];
+
 /// Account-device-local binding from Marmot identity to MLS signer lookup keys
 /// and durable kind-450 (`0x8009`) account identity proofs.
 ///

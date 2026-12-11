@@ -9,7 +9,7 @@
 //!
 //! - The seed travels only in the trusted device group, and only while its
 //!   ciphersuite signs and encrypts with post-quantum primitives
-//!   ([`marmot_session::is_post_quantum_ciphersuite_id`]). A classical device group never sends one
+//!   ([`post_quantum_ciphersuite`]). A classical device group never sends one
 //!   and refuses one it reads.
 //! - Each maintenance pass sends the seed to every active device this device
 //!   linked whose device-group leaf carries another `0x8011` key, before chat
@@ -58,6 +58,13 @@ const MAX_REPEAT_SECS: u64 = 24 * 60 * 60;
 /// How long after its `linked_at` a linked device waits for its linker's
 /// seed before it issues private KeyPackages under its own key.
 pub(crate) const SEED_HOLD_SECS: u64 = 60 * 60;
+
+/// Whether the ciphersuite `id` signs with `ML-DSA` and encrypts with an
+/// `ML-KEM` KEM, as a device group must before the seed may travel in it
+/// (draft-ietf-mls-pq-ciphersuites `0x0020`–`0x0022`).
+pub(crate) fn post_quantum_ciphersuite(id: u16) -> bool {
+    matches!(id, 0x0020..=0x0022)
+}
 
 /// The repeats of seeds this device sent and that their recipients have not
 /// taken up, and how long a hold on this device's private KeyPackages lasts.
@@ -152,7 +159,7 @@ impl AppClient {
         exchange: &Exchange,
     ) -> Result<Option<[u8; ML_DSA_44_PUBLIC_KEY_LEN]>, AppError> {
         let ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
-        if !marmot_session::is_post_quantum_ciphersuite_id(ciphersuite) {
+        if !post_quantum_ciphersuite(ciphersuite) {
             return Ok(None);
         }
         Ok(self.runtime.own_account_pq_pubkey(ciphersuite)?)
@@ -398,6 +405,16 @@ mod tests {
             format!(r#"{{"v":1.0,"to":"{TO}","seed":"{SEED}"}}"#),
         ] {
             assert!(decode(&malformed).is_none(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn only_ml_dsa_ml_kem_ciphersuites_carry_the_seed() {
+        assert!(post_quantum_ciphersuite(0x0020));
+        assert!(post_quantum_ciphersuite(0x0022));
+        // Classical, and ML-KEM with a classical signature.
+        for classical in [0x0001, 0x0010, 0x0017, 0x0023] {
+            assert!(!post_quantum_ciphersuite(classical));
         }
     }
 }

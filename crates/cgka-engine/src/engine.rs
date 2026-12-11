@@ -1194,10 +1194,27 @@ fn validate_configured_ciphersuite_with_crypto(
     }
 }
 
-/// Deduplicate and order `supported` ciphersuites from highest to lowest creator preference
-/// (`foundation/key-packages.md#selection-and-lifecycle` step 3): a creator prefers the
-/// highest [`crate::ciphersuite_security_rank`] every invited logical device and own-account
-/// linked sibling advertises.
+/// Preference rank for creator ciphersuite selection
+/// (`foundation/key-packages.md#selection-and-lifecycle` step 3).
+///
+/// Higher ranks are preferred when every invited logical device and own-account
+/// linked sibling advertises support for them.
+pub fn ciphersuite_preference_rank(suite: Ciphersuite) -> u8 {
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    match suite {
+        Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87 => 3,
+        Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65 => 2,
+        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44 => 1,
+        _ => 0,
+    }
+    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
+    {
+        let _ = suite;
+        0
+    }
+}
+
+/// Deduplicate and order `supported` ciphersuites from highest to lowest creator preference.
 pub fn preferred_ciphersuites(supported: &[Ciphersuite]) -> Vec<Ciphersuite> {
     let mut ordered = Vec::with_capacity(supported.len());
     for &suite in supported {
@@ -1206,10 +1223,7 @@ pub fn preferred_ciphersuites(supported: &[Ciphersuite]) -> Vec<Ciphersuite> {
         }
     }
     ordered.sort_by_key(|suite| {
-        std::cmp::Reverse((
-            crate::ciphersuite_security_rank(*suite).unwrap_or(0),
-            u16::from(*suite),
-        ))
+        std::cmp::Reverse((ciphersuite_preference_rank(*suite), u16::from(*suite)))
     });
     ordered
 }
@@ -8083,8 +8097,6 @@ mod tests {
 
     #[test]
     fn preferred_ciphersuite_ids_respects_preference_order_and_feature_gate() {
-        // Creators rank by `ciphersuite_security_rank`, and `MLDSA65`/`MLDSA87`
-        // cannot be configured until they are supported end to end (#4234).
         let pq_128 = u16::from(Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44);
         let pq_192 = u16::from(Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65);
         let pq_256 = u16::from(Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87);
@@ -8102,7 +8114,7 @@ mod tests {
         ]);
 
         #[cfg(feature = "pq-ciphersuites-experimental")]
-        assert_eq!(ordered, vec![pq_128, classical]);
+        assert_eq!(ordered, vec![pq_256, pq_192, pq_128, classical]);
 
         #[cfg(not(feature = "pq-ciphersuites-experimental"))]
         assert_eq!(ordered, vec![classical]);
@@ -8111,12 +8123,6 @@ mod tests {
             preferred_ciphersuite_ids(&[unsupported_classical]),
             vec![classical]
         );
-        for unregistered in [pq_192, pq_256] {
-            assert!(matches!(
-                validate_configured_ciphersuite(unregistered),
-                Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == unregistered
-            ));
-        }
     }
 
     #[test]

@@ -119,10 +119,6 @@ pub use key_package::{
     KeyPackageMetadata, KeyPackageRetirementReport, key_package_member_id, key_package_metadata,
     private_key_package_metadata,
 };
-pub use provider::{
-    ciphersuite_security_rank, is_post_quantum_ciphersuite, is_post_quantum_ciphersuite_id,
-    known_secondary_ciphersuite_ids,
-};
 pub use publish::RollbackPass;
 pub use push_v2::{
     CanonicalPushLeafV2, GroupPushV2Context, PushRecordV2VerificationInput, SignedPushRecordV2,

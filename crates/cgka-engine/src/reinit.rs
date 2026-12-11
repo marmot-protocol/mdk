@@ -114,14 +114,30 @@ pub(crate) fn decode_base64_standard(input: &str) -> Result<Vec<u8>, EngineError
         .map_err(|_| EngineError::Serialize("invalid standard base64".into()))
 }
 
+/// Security ordering over registered Marmot ciphersuites (`registries.md#ciphersuites`).
+///
+/// Only registered suites return `Some(rank)` and strictly upward transitions
+/// (`rank(new) > rank(old)`) are allowed.
+pub fn ciphersuite_security_rank(suite: Ciphersuite) -> Option<u8> {
+    match u16::from(suite) {
+        // Registered Marmot v0 MTI classical ciphersuite (`0x0001`:
+        // `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`).
+        0x0001 => Some(1),
+        // Registered Marmot provisional PQ ciphersuite (`0x0020`:
+        // `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`).
+        0x0020 => Some(2),
+        _ => None,
+    }
+}
+
 /// Whether `old -> new` is a permitted upward ciphersuite transition under `ReInit`.
 pub fn is_allowed_reinit_upgrade(old: Ciphersuite, new: Ciphersuite) -> bool {
     if old == new {
         return false;
     }
     match (
-        crate::ciphersuite_security_rank(old),
-        crate::ciphersuite_security_rank(new),
+        ciphersuite_security_rank(old),
+        ciphersuite_security_rank(new),
     ) {
         (Some(old_rank), Some(new_rank)) => new_rank > old_rank,
         _ => false,
@@ -4345,7 +4361,6 @@ mod tests {
         assert!(ReInitKeyPackageOfferV1::decode_binary(&extra).is_err());
     }
 
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     #[test]
     fn ciphersuite_upgrade_ordering_prevents_downgrade() {
         let cs0001 = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;

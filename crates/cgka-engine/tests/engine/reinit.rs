@@ -19,7 +19,7 @@ use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::reinit::{
     KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST, ReInitKeyPackageOfferV1,
-    ReInitKeyPackageRequestV1,
+    ReInitKeyPackageRequestV1, ciphersuite_security_rank, is_allowed_reinit_upgrade,
 };
 use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
 use cgka_traits::MarmotAppEvent;
@@ -809,11 +809,25 @@ fn device_group_rejects_all_reinit_surfaces_with_authorization_failed() {
     );
 }
 
-// Proposes ReInits to `PQ_SUITE`, which ranks as an upgrade only where this
-// build operates it; the ordering itself is owned by `reinit.rs`'s unit tests.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn ciphersuite_upgrade_ordering_and_structural_reinit_commit_guards() {
+    assert_eq!(ciphersuite_security_rank(DEFAULT_CIPHERSUITE), Some(1));
+    assert_eq!(ciphersuite_security_rank(PQ_SUITE), Some(2));
+    assert_eq!(
+        ciphersuite_security_rank(Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519),
+        None
+    );
+    assert!(is_allowed_reinit_upgrade(DEFAULT_CIPHERSUITE, PQ_SUITE));
+    assert!(!is_allowed_reinit_upgrade(
+        DEFAULT_CIPHERSUITE,
+        DEFAULT_CIPHERSUITE
+    ));
+    assert!(!is_allowed_reinit_upgrade(PQ_SUITE, DEFAULT_CIPHERSUITE));
+    assert!(!is_allowed_reinit_upgrade(
+        DEFAULT_CIPHERSUITE,
+        Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519
+    ));
+
     let now_secs = SystemWallClock.now().0;
     let (mut alice, alice_storage, mut bob, bob_storage, gid) =
         create_two_member_non_device_group(now_secs, true, true);
