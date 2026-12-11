@@ -7055,6 +7055,14 @@ where
         Ok(self.session.cancel_leave(group_id)?)
     }
 
+    /// Dismiss a reinitialized group's stalled wait for its successor on this
+    /// device: erase its resumption secret and unused `ReInit` offers now
+    /// instead of at the abandonment deadline; see
+    /// `Engine::dismiss_reinit_predecessor`.
+    pub fn dismiss_reinit_predecessor(&mut self, old_group_id: &GroupId) -> AccountResult<()> {
+        Ok(self.session.dismiss_reinit_predecessor(old_group_id)?)
+    }
+
     /// Milliseconds until a scheduled SelfRemove auto-commit for this group is
     /// due; schedulers must keep a wakeup armed while this is `Some`.
     pub fn scheduled_self_remove_auto_commit_delay_ms(

@@ -237,6 +237,17 @@ pub struct AppGroupRecord {
     /// `ReInit` (`Reinitialized`).
     #[serde(default)]
     pub reinitialized: bool,
+    /// For a reinitialized group whose successor has not joined on this
+    /// device: the successor's group id, as the `ReInit` Commit named it.
+    /// `None` otherwise. Once the successor joins, this group leaves group
+    /// lists and [`crate::MarmotApp::group`] given this id returns the
+    /// successor's record instead. Derived from the engine's `ReInit`
+    /// tombstone when the record is read; not part of the stored projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_group_id_hex: Option<String>,
+    /// Where that successor stands, whenever `successor_group_id_hex` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_status: Option<AppReInitSuccessorStatus>,
     /// The engine has frozen this local group copy because it cannot safely
     /// select canonical state from retained material. Sending and applying
     /// group traffic remain blocked until a verified repair replaces it.
@@ -583,6 +594,48 @@ pub(crate) fn app_group_roster_from_session(
     }
 }
 
+/// How long a reinitialized group waits for its successor before it reads as
+/// [`AppReInitSuccessorStatus::NotReceived`]. The spec asks for a "short
+/// timeout" (`features/group-reinit.md`). A day is short beside the 84-day
+/// abandonment deadline, and long enough that a creator whose Phase 2 waits
+/// on a backgrounded or offline device does not trigger a notice whose
+/// dismissal would then refuse the late Welcome for good.
+pub const REINIT_SUCCESSOR_NOTICE_DELAY_SECS: u64 = 24 * 60 * 60;
+
+/// Where a reinitialized group's successor stands on this device, while it
+/// has not joined (`features/group-reinit.md`, "successor group not
+/// received").
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppReInitSuccessorStatus {
+    /// The successor may still arrive.
+    Awaiting,
+    /// The successor did not arrive: [`REINIT_SUCCESSOR_NOTICE_DELAY_SECS`]
+    /// passed since the group was reinitialized, or it can no longer arrive
+    /// (its offer lapsed or the abandonment deadline passed). Show the
+    /// "successor group not received" notice and offer to dismiss it.
+    NotReceived,
+    /// The user dismissed the notice. The successor can no longer be joined;
+    /// an ordinary invitation can bring the account back.
+    Dismissed,
+}
+
+impl AppReInitSuccessorStatus {
+    fn of(wait: &storage_sqlite::StoredReInitSuccessorWait, now_secs: u64) -> Self {
+        let notice_at = wait
+            .settled_at
+            .saturating_add(REINIT_SUCCESSOR_NOTICE_DELAY_SECS)
+            .min(wait.abandonment_deadline);
+        if wait.dismissed {
+            Self::Dismissed
+        } else if wait.resumption_psk_erased || now_secs >= notice_at {
+            Self::NotReceived
+        } else {
+            Self::Awaiting
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AppGroupLifecycleState {
@@ -922,6 +975,19 @@ impl AppGroupRecord {
         self.leave_blocked = request.is_some_and(|request| request.blocked.is_some());
     }
 
+    /// Stamp the read-time successor fields from this group's wait for its
+    /// `ReInit` successor, as of `now_secs`. Only a group the projection
+    /// marks reinitialized gets them.
+    pub(crate) fn stamp_reinit_successor_wait(
+        &mut self,
+        wait: Option<&storage_sqlite::StoredReInitSuccessorWait>,
+        now_secs: u64,
+    ) {
+        let wait = wait.filter(|_| self.reinitialized);
+        self.successor_group_id_hex = wait.map(|wait| hex::encode(wait.new_group_id.as_slice()));
+        self.successor_status = wait.map(|wait| AppReInitSuccessorStatus::of(wait, now_secs));
+    }
+
     pub(crate) fn new(
         group_id_hex: String,
         nostr_routing: AppGroupNostrRoutingComponent,
@@ -958,6 +1024,8 @@ impl AppGroupRecord {
             disband_request: None,
             disbanded: false,
             reinitialized: false,
+            successor_group_id_hex: None,
+            successor_status: None,
             unrecoverable: false,
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
@@ -3657,6 +3725,68 @@ mod group_roster_api_tests {
                 && !rendered.contains(&upload_key_hex)
                 && !rendered.contains(&component.data_hex),
             "AppGroupImageComponent Debug must redact keys and encoded component bytes: {rendered}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reinit_successor_status_tests {
+    use super::{AppReInitSuccessorStatus, REINIT_SUCCESSOR_NOTICE_DELAY_SECS};
+    use cgka_traits::GroupId;
+    use storage_sqlite::StoredReInitSuccessorWait;
+
+    const SETTLED_AT: u64 = 1_000_000;
+
+    fn wait(abandonment_deadline: u64) -> StoredReInitSuccessorWait {
+        StoredReInitSuccessorWait {
+            new_group_id: GroupId::new(vec![0x22; 16]),
+            settled_at: SETTLED_AT,
+            abandonment_deadline,
+            resumption_psk_erased: false,
+            dismissed: false,
+        }
+    }
+
+    /// The "successor group not received" notice (`features/group-reinit.md`)
+    /// comes after the notice delay, or as soon as the successor can no
+    /// longer arrive (secret erased, or an abandonment deadline that falls
+    /// before the delay ends), and a dismissal ends it. Catches a status
+    /// that shows the notice early, never shows it for an offer that lapsed,
+    /// or shows it again after the user dismissed it.
+    #[test]
+    fn successor_status_follows_the_notice_delay_erasure_and_dismissal() {
+        let notice_at = SETTLED_AT + REINIT_SUCCESSOR_NOTICE_DELAY_SECS;
+        let far_deadline = notice_at * 10;
+        let status = AppReInitSuccessorStatus::of;
+        assert_eq!(
+            status(&wait(far_deadline), notice_at - 1),
+            AppReInitSuccessorStatus::Awaiting
+        );
+        assert_eq!(
+            status(&wait(far_deadline), notice_at),
+            AppReInitSuccessorStatus::NotReceived
+        );
+        let erased = StoredReInitSuccessorWait {
+            resumption_psk_erased: true,
+            ..wait(far_deadline)
+        };
+        assert_eq!(
+            status(&erased, SETTLED_AT),
+            AppReInitSuccessorStatus::NotReceived
+        );
+        let early_deadline = SETTLED_AT + 60;
+        assert_eq!(
+            status(&wait(early_deadline), early_deadline),
+            AppReInitSuccessorStatus::NotReceived
+        );
+        let dismissed = StoredReInitSuccessorWait {
+            resumption_psk_erased: true,
+            dismissed: true,
+            ..wait(far_deadline)
+        };
+        assert_eq!(
+            status(&dismissed, notice_at),
+            AppReInitSuccessorStatus::Dismissed
         );
     }
 }

@@ -4503,6 +4503,19 @@ impl AppClient {
         Ok(())
     }
 
+    /// Dismiss the "successor group not received" notice of a reinitialized
+    /// group (`features/group-reinit.md`): the engine erases its resumption
+    /// secret and unused `ReInit` offers now, so the successor can no longer
+    /// be joined and an ordinary invitation can bring the account back. Takes
+    /// the reinitialized group's own id, never resolved to a successor: a
+    /// group whose successor joined has nothing to dismiss. The engine
+    /// refuses a group that was not reinitialized.
+    pub fn dismiss_reinit_successor_notice(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        self.ensure_group(group_id)?;
+        self.runtime.dismiss_reinit_predecessor(group_id)?;
+        Ok(())
+    }
+
     async fn leave_group_for_reason(
         &mut self,
         group_id: &GroupId,

@@ -855,3 +855,82 @@ async fn locally_created_reinit_successor_crash_between_membership_restore_and_c
         "replaying GroupJoined on a resolved locally-created successor without prior Welcome MUST stay pending confirmation"
     );
 }
+
+/// A reinitialized group whose successor never joins tells the host so
+/// (mdk#4185): `group` and `groups` both name the successor and read
+/// `Awaiting`, then `NotReceived` once the notice delay has passed since the
+/// group settled, and dismissing the notice erases the engine's resumption
+/// secret and reads `Dismissed`. Catches a status missing from either read
+/// path, a delay the reads ignore, and a dismissal that never reaches the
+/// engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_successor_not_received_reads_on_the_group_record_until_dismissed() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let g1 = client
+        .create_group("Successor Wait Chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G1");
+    let g1_hex = hex_of(&g1);
+    let g2 = GroupId::new(vec![0x77; 16]);
+
+    let storage = app.account_storage("alice").unwrap();
+    let mut stored_g1 = storage.get_group(&g1).unwrap();
+    stored_g1.removed = true;
+    stored_g1.reinitialized = Some(ReInitTombstone {
+        resumption_psk_erased: false,
+        abandonment_deadline: unix_now_seconds() + 30 * 24 * 60 * 60,
+        ..synthetic_reinit_tombstone(&stored_g1, &g2, 0x0020)
+    });
+    storage.put_group(&stored_g1).unwrap();
+    let event = GroupEvent::GroupStateChanged {
+        group_id: g1.clone(),
+        epoch: EpochId(1),
+        actor: None,
+        change: GroupStateChange::GroupReinitialized {
+            new_group_id: g2.clone(),
+            new_ciphersuite: 0x0020,
+        },
+        origin_commit_id: None,
+    };
+    client
+        .observe_event_projection_effects(&event, &mut SyncSummary::default())
+        .unwrap();
+    client
+        .save_state_with_pending_local_group_deletion_frontier_clears()
+        .unwrap();
+
+    let read = |expected: AppReInitSuccessorStatus| {
+        let exact = app.group("alice", &g1_hex).unwrap().unwrap();
+        let listed = app
+            .groups("alice")
+            .unwrap()
+            .into_iter()
+            .find(|group| group.group_id_hex == g1_hex)
+            .expect("an unjoined successor keeps G1 listed");
+        for record in [exact, listed] {
+            assert!(record.reinitialized);
+            assert_eq!(record.successor_group_id_hex, Some(hex_of(&g2)));
+            assert_eq!(record.successor_status, Some(expected));
+        }
+    };
+    read(AppReInitSuccessorStatus::Awaiting);
+
+    let mut stored_g1 = storage.get_group(&g1).unwrap();
+    stored_g1.reinitialized.as_mut().unwrap().settled_at =
+        unix_now_seconds() - crate::REINIT_SUCCESSOR_NOTICE_DELAY_SECS;
+    storage.put_group(&stored_g1).unwrap();
+    read(AppReInitSuccessorStatus::NotReceived);
+
+    client.dismiss_reinit_successor_notice(&g1).unwrap();
+    let tombstone = storage.get_group(&g1).unwrap().reinitialized.unwrap();
+    assert!(tombstone.dismissed && tombstone.resumption_psk_erased);
+    read(AppReInitSuccessorStatus::Dismissed);
+}

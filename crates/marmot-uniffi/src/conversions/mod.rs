@@ -246,6 +246,8 @@ mod tests {
             disband_request: None,
             disbanded: false,
             reinitialized: false,
+            successor_group_id_hex: None,
+            successor_status: None,
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
         }

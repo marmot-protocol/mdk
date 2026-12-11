@@ -1061,6 +1061,25 @@ impl Marmot {
         Ok(self.runtime.cancel_leave(&account_ref, &group_id).await?)
     }
 
+    /// Dismiss the "successor group not received" notice of a reinitialized
+    /// group, on this device. Offer it while the group's
+    /// `AppGroupRecordFfi::successor_status` is `NotReceived`; afterwards it
+    /// reads `Dismissed`. The successor can no longer be joined here, and an
+    /// ordinary invitation can bring the account back. Pass the
+    /// reinitialized group's own id. A group that was not reinitialized is
+    /// refused; nothing is published.
+    pub async fn dismiss_reinit_successor_notice(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+    ) -> Result<(), MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .dismiss_reinit_successor_notice(&account_ref, &group_id)
+            .await?)
+    }
+
     /// Reset a group on this account-device, without sending an
     /// MLS leave or disband. Erases local history and protocol state, cancels
     /// group work, and rejects old welcomes. A valid Welcome whose authenticated

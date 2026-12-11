@@ -758,6 +758,13 @@ c_cmd! {
     /// joined again. Any other state fails with `MARMOT_STATUS_LEAVE_NOT_BLOCKED`.
     async fn marmot_cancel_leave(account_ref: str, group_id_hex: str) -> unit = cancel_leave;
 
+    /// Dismiss the "successor group not received" notice of a reinitialized
+    /// group on this device. Offer it while the record's `successor_status`
+    /// is `MARMOT_RE_INIT_SUCCESSOR_STATUS_NOT_RECEIVED`; afterwards it reads
+    /// `DISMISSED`. The successor can no longer be joined here. Pass the
+    /// reinitialized group's own id; nothing is published.
+    async fn marmot_dismiss_reinit_successor_notice(account_ref: str, group_id_hex: str) -> unit = dismiss_reinit_successor_notice;
+
     /// Delete this group's local app data without an MLS leave. Cancel
     /// active UI subscriptions for the group first. MLS state stays
     /// intact; a future fresh delivery can recreate a chat row. Writes

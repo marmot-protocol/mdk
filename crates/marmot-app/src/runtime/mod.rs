@@ -2864,6 +2864,25 @@ impl MarmotAppRuntime {
         self.accounts.cancel_leave(account_ref, group_id).await
     }
 
+    /// Dismiss the "successor group not received" notice of a reinitialized
+    /// group, on this device. Offer it while the group's
+    /// [`crate::AppGroupRecord::successor_status`] is
+    /// [`crate::AppReInitSuccessorStatus::NotReceived`]; afterwards it reads
+    /// `Dismissed`. The successor can no longer be joined here, and an
+    /// ordinary invitation can bring the account back. `group_id` is the
+    /// reinitialized group's own id. A group that was not reinitialized is
+    /// refused (`EngineError::ReInitAuthorizationFailed`); nothing is
+    /// published.
+    pub async fn dismiss_reinit_successor_notice(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .dismiss_reinit_successor_notice(account_ref, group_id)
+            .await
+    }
+
     pub async fn forget_group_local(
         &self,
         account_ref: &str,
