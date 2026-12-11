@@ -7303,28 +7303,35 @@ async fn generated_identity_restart_resumes_every_durable_setup_phase() {
             .await
             .unwrap();
         relay.wait_for_blocked_publish().await;
-        let signed_bytes = app
-            .account_storage(&result.account.label)
-            .unwrap()
+        // While setup's relay-list publish is parked, the account worker's
+        // startup lane publishes the prepared KeyPackage, and only the worker
+        // writes the lifecycle while it runs: a lifecycle write beside it
+        // makes the lane sign a new KeyPackage (mdk#4176). Read and rewrite
+        // the durable checkpoint once shutdown has stopped the worker, which
+        // may or may not have promoted the exact package by then.
+        runtime.shutdown().await;
+        drop(runtime);
+        let storage = app.account_storage(&result.account.label).unwrap();
+        let mut lifecycle = storage
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
-            .unwrap()
+            .unwrap();
+        let signed_bytes = lifecycle
             .pending_replacement
+            .as_ref()
+            .map_or(lifecycle.authored_signed_event.as_ref(), |pending| {
+                pending.signed_event.as_ref()
+            })
             .unwrap()
-            .signed_event
-            .unwrap()
-            .bytes;
-        if phase == marmot_account::AccountSetupPhase::KeyPackagePublicationConfirmed {
+            .bytes
+            .clone();
+        if phase == marmot_account::AccountSetupPhase::KeyPackagePublicationConfirmed
+            && let Some(mut replacement) = lifecycle.pending_replacement.take()
+        {
             // This checkpoint is only valid after the exact pending package
             // has been promoted locally. Mirror that atomic durable state;
             // advancing only the setup journal would manufacture a torn state
             // the production path never writes.
-            let storage = app.account_storage(&result.account.label).unwrap();
-            let mut lifecycle = storage
-                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
-                .unwrap()
-                .unwrap();
-            let mut replacement = lifecycle.pending_replacement.take().unwrap();
             let artifact = replacement.signed_event.take().unwrap();
             for target in &mut replacement.targets {
                 target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
@@ -7344,8 +7351,7 @@ async fn generated_identity_restart_resumes_every_durable_setup_phase() {
                 .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
                 .unwrap();
         }
-        runtime.shutdown().await;
-        drop(runtime);
+        drop(storage);
         drop(app);
 
         let home = AccountHome::open(directory.path());
