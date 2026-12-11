@@ -473,6 +473,9 @@ async fn sends_behind_a_quorum_met_send_publish_while_another_relay_stays_down()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connectivity_wake_reaches_retained_sends_of_an_unhydrated_group() {
     let mut queue = OfflineQueue::online().await;
+    // Make both failed attempts after startup's own retry-clock wake. This
+    // test checks the next open, not which clocks the first startup cleared.
+    queue.runtime.catch_up_accounts().await.unwrap();
     for _ in 0..2 {
         queue.send_offline(OfflineFailure::PossiblyExposed).await;
     }
