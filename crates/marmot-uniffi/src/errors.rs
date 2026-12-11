@@ -375,7 +375,7 @@ pub enum MarmotKitError {
     #[error("this device was removed from group {group_id_hex}")]
     GroupRemoved { group_id_hex: String },
     /// The group moved past this device and recovery has not caught it up.
-    /// Group changes would fork it, so they wait; retry once it has synced.
+    /// Most group changes wait up to 5 seconds first; retry once it syncs.
     #[error("group {group_id_hex} is still catching up on missed changes")]
     GroupCatchingUp { group_id_hex: String },
     /// The group's last change has not reached every group relay yet, so

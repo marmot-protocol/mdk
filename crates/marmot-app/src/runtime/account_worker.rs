@@ -501,6 +501,7 @@ pub(crate) enum AccountWorkerCommand {
         respond: ReadReply<Result<crate::client::read_state::HydrationAck, AppError>>,
     },
     EnableGroupDisbanding {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
@@ -509,10 +510,12 @@ pub(crate) enum AccountWorkerCommand {
         respond: ReadReply<Result<crate::AppAccountDevicesReadiness, AppError>>,
     },
     EnableAccountDevices {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     DisbandGroup {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         respond: oneshot::Sender<Result<AppDisbandRequest, AppError>>,
     },
@@ -548,6 +551,7 @@ pub(crate) enum AccountWorkerCommand {
         respond: ReadReply<Result<SecretBytes, AppError>>,
     },
     InviteMembers {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         members: Vec<String>,
         initial_admins: Vec<String>,
@@ -555,6 +559,7 @@ pub(crate) enum AccountWorkerCommand {
         respond: oneshot::Sender<Result<crate::GroupMemberResult<SendSummary>, AppError>>,
     },
     InviteMembersWithPlan {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         members: Vec<String>,
         initial_admins: Vec<String>,
@@ -562,6 +567,7 @@ pub(crate) enum AccountWorkerCommand {
         respond: oneshot::Sender<Result<crate::AppInviteMembersOutcome, AppError>>,
     },
     RemoveMembers {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         members: Vec<String>,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -715,6 +721,11 @@ pub(crate) enum AccountWorkerCommand {
         group_id: GroupId,
         respond: oneshot::Sender<Result<bool, AppError>>,
     },
+    GroupChangeProbe {
+        group_id: GroupId,
+        gate: crate::client::GroupChangeGate,
+        respond: oneshot::Sender<Result<crate::client::GroupChangeProbe, AppError>>,
+    },
     AcknowledgeGroupCommitUndelivered {
         group_id: GroupId,
         respond: oneshot::Sender<Result<bool, AppError>>,
@@ -759,26 +770,31 @@ pub(crate) enum AccountWorkerCommand {
         respond: oneshot::Sender<Result<AppGroupRecord, AppError>>,
     },
     PromoteAdmin {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         member_ref: String,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     DemoteAdmin {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         member_ref: String,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     SelfDemoteAdmin {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     UpdateGroupProfile {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         name: Option<String>,
         description: Option<String>,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     UpdateGroupImage {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         plaintext: Vec<u8>,
         media_type: String,
@@ -795,26 +811,30 @@ pub(crate) enum AccountWorkerCommand {
         respond: ReadReply<Result<Option<Vec<u8>>, AppError>>,
     },
     UpdateAppComponent {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         component_id: u16,
         data: Vec<u8>,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     UpdateMessageRetention {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         disappearing_message_secs: u64,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     ReplaceEncryptedMediaBlobEndpoints {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         endpoints: Vec<AppBlobEndpoint>,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     UpdateGroupAvatarUrl {
+        automatic_retry: crate::client::AutomaticRetry,
         group_id: GroupId,
         url: Option<String>,
-        dim: Option<String>,
-        thumbhash: Option<String>,
+        /// `(dim, thumbhash)`, boxed to keep the command within its size budget.
+        image_details: Box<(Option<String>, Option<String>)>,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     SendMessageDraft {
@@ -7506,7 +7526,59 @@ async fn handle_account_worker_command(
         command.read_dispatched();
         command
     };
-    if account_worker_command_future(client, command, context).await {
+    let automatic_retry = match &command {
+        AccountWorkerCommand::EnableGroupDisbanding {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::EnableAccountDevices {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::DisbandGroup {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::InviteMembers {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::InviteMembersWithPlan {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::RemoveMembers {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::UpdateGroupImage {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::UpdateAppComponent {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::UpdateMessageRetention {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::ReplaceEncryptedMediaBlobEndpoints {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::UpdateGroupAvatarUrl {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::PromoteAdmin {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::DemoteAdmin {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::SelfDemoteAdmin {
+            automatic_retry, ..
+        }
+        | AccountWorkerCommand::UpdateGroupProfile {
+            automatic_retry, ..
+        } => automatic_retry.clone(),
+        _ => crate::client::AutomaticRetry::default(),
+    };
+    let dispatched = account_worker_command_future(client, command, context);
+    if crate::client::AUTOMATIC_GROUP_CHANGE_RETRY
+        .scope(automatic_retry, dispatched)
+        .await
+    {
         // One publication seam covers all successful dispatch completions. Early
         // admission failures and cancelled commands retain their previous behavior.
         publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
@@ -8149,22 +8221,22 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::EnableGroupDisbanding { group_id, respond } => {
-            crate::client::boxed(move || async move {
-                let result = client.enable_group_disbanding(&group_id).await;
-                if result.is_ok() {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
-                }
-                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-                true
-            })
-        }
+        AccountWorkerCommand::EnableGroupDisbanding {
+            group_id, respond, ..
+        } => crate::client::boxed(move || async move {
+            let result = client.enable_group_disbanding(&group_id).await;
+            if result.is_ok() {
+                publish_app_runtime_group_state_updated(
+                    Emit::Quiescent(client),
+                    events,
+                    account_id_hex,
+                    account_label,
+                    &group_id,
+                );
+            }
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
         AccountWorkerCommand::AccountDevicesActivation { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
@@ -8174,25 +8246,11 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::EnableAccountDevices { group_id, respond } => {
-            crate::client::boxed(move || async move {
-                let result = client.enable_account_devices(&group_id).await;
-                if result.is_ok() {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
-                }
-                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-                true
-            })
-        }
-        AccountWorkerCommand::DisbandGroup { group_id, respond } => {
-            crate::client::boxed(move || async move {
-                let result = client.disband_group(&group_id).await;
+        AccountWorkerCommand::EnableAccountDevices {
+            group_id, respond, ..
+        } => crate::client::boxed(move || async move {
+            let result = client.enable_account_devices(&group_id).await;
+            if result.is_ok() {
                 publish_app_runtime_group_state_updated(
                     Emit::Quiescent(client),
                     events,
@@ -8200,10 +8258,24 @@ fn account_worker_command_future<'a>(
                     account_label,
                     &group_id,
                 );
-                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-                true
-            })
-        }
+            }
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
+        AccountWorkerCommand::DisbandGroup {
+            group_id, respond, ..
+        } => crate::client::boxed(move || async move {
+            let result = client.disband_group(&group_id).await;
+            publish_app_runtime_group_state_updated(
+                Emit::Quiescent(client),
+                events,
+                account_id_hex,
+                account_label,
+                &group_id,
+            );
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
         AccountWorkerCommand::AcknowledgeDisbandFailure { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let result = client.acknowledge_disband_failure(&group_id);
@@ -8294,6 +8366,7 @@ fn account_worker_command_future<'a>(
             component_id,
             data,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
             let result = client
                 .update_app_component(&group_id, component_id, data)
@@ -8320,6 +8393,7 @@ fn account_worker_command_future<'a>(
             group_id,
             disappearing_message_secs,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
             let result = client
                 .update_message_retention(&group_id, disappearing_message_secs)
@@ -8346,6 +8420,7 @@ fn account_worker_command_future<'a>(
             group_id,
             endpoints,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
             let result = client
                 .replace_encrypted_media_blob_endpoints(&group_id, endpoints)
@@ -8371,10 +8446,11 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::UpdateGroupAvatarUrl {
             group_id,
             url,
-            dim,
-            thumbhash,
+            image_details,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
+            let (dim, thumbhash) = *image_details;
             let result = client
                 .update_group_avatar_url(&group_id, url, dim, thumbhash)
                 .await;
@@ -8425,6 +8501,7 @@ fn account_worker_command_future<'a>(
             initial_admins,
             member_resolution,
             respond,
+            ..
         } => invite_members_worker_future(
             client,
             group_id,
@@ -8459,6 +8536,7 @@ fn account_worker_command_future<'a>(
             initial_admins,
             member_resolution,
             respond,
+            ..
         } => invite_members_worker_future(
             client,
             group_id,
@@ -8485,6 +8563,7 @@ fn account_worker_command_future<'a>(
             group_id,
             members,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
             let result = async {
                 let member_refs = members.iter().map(String::as_str).collect::<Vec<_>>();
@@ -8952,6 +9031,32 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
+        AccountWorkerCommand::GroupChangeProbe {
+            group_id,
+            gate,
+            respond,
+        } => Box::pin(async move {
+            // A wait that timed out or was cancelled dropped its receiver:
+            // nobody can use this answer, so skip the read and publication.
+            if respond.is_closed() {
+                return false;
+            }
+            let probe = client.group_change_probe(&group_id, gate);
+            // A refusal that failed to read is a storage failure, as it is
+            // when the change itself meets it.
+            if let Ok(crate::client::GroupChangeProbe {
+                refusal: Err(error),
+                ..
+            }) = &probe
+            {
+                shared
+                    .observer
+                    .product()
+                    .storage_failure(storage_permit.as_ref(), error);
+            }
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, probe, client);
+            true
+        }),
         AccountWorkerCommand::AcknowledgeGroupCommitUndelivered { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let _ = respond_diagnosed(
@@ -9183,6 +9288,7 @@ fn account_worker_command_future<'a>(
             group_id,
             member_ref,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
             let result = client.promote_admin(&group_id, &member_ref).await;
             if result.is_ok() {
@@ -9207,6 +9313,7 @@ fn account_worker_command_future<'a>(
             group_id,
             member_ref,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
             let result = client.demote_admin(&group_id, &member_ref).await;
             if result.is_ok() {
@@ -9227,33 +9334,34 @@ fn account_worker_command_future<'a>(
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::SelfDemoteAdmin { group_id, respond } => {
-            crate::client::boxed(move || async move {
-                let result = client.self_demote_admin(&group_id).await;
-                if result.is_ok() {
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
-                }
-                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-                true
-            })
-        }
+        AccountWorkerCommand::SelfDemoteAdmin {
+            group_id, respond, ..
+        } => crate::client::boxed(move || async move {
+            let result = client.self_demote_admin(&group_id).await;
+            if result.is_ok() {
+                publish_client_pending_projection_updates(
+                    client,
+                    events,
+                    account_id_hex,
+                    account_label,
+                );
+                publish_app_runtime_group_state_updated(
+                    Emit::Quiescent(client),
+                    events,
+                    account_id_hex,
+                    account_label,
+                    &group_id,
+                );
+            }
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
         AccountWorkerCommand::UpdateGroupProfile {
             group_id,
             name,
             description,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
             let result = client
                 .update_group_profile(&group_id, name.as_deref(), description.as_deref())
@@ -9281,6 +9389,7 @@ fn account_worker_command_future<'a>(
             plaintext,
             media_type,
             respond,
+            ..
         } => crate::client::boxed(move || async move {
             let result = client
                 .update_group_image(&group_id, plaintext, &media_type)

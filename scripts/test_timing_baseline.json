@@ -226,6 +226,7 @@
       "short_timeout": 3
     },
     "crates/marmot-app/src/runtime/commands.rs": {
+      "sleep": 4,
       "short_timeout": 2
     },
     "crates/marmot-app/src/runtime/conversation_window/tests.rs": {
