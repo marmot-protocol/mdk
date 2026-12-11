@@ -90,8 +90,8 @@ mod network_policy_tests;
 mod network_proxy;
 pub use network_check::{NetworkCheckOutcome, check_network_policy};
 pub use network_policy::{
-    NetworkPolicyKeyForget, NetworkPolicySave, forget_network_policy_key, install_network_policy,
-    load_network_policy, set_network_policy,
+    NetworkPolicyKeyForget, NetworkPolicySave, install_network_policy, load_network_policy,
+    reset_local_root, set_network_policy,
 };
 pub use transport_nostr_adapter::network_proxy::NetworkPolicy;
 mod performance_timer;

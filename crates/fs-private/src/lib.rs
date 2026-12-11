@@ -235,6 +235,24 @@ impl PreparedDirectory {
         &self,
         name: &std::ffi::OsStr,
     ) -> io::Result<PrivateExclusiveFileLease> {
+        self.try_acquire_private_file_lease(name, libc::LOCK_EX)
+    }
+
+    /// Acquire a nonblocking shared lease directly beneath this verified directory.
+    /// Shared holders coexist; an exclusive holder excludes both modes.
+    pub fn try_acquire_private_shared_file_lease(
+        &self,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<PrivateExclusiveFileLease> {
+        self.try_acquire_private_file_lease(name, libc::LOCK_SH)
+    }
+
+    fn try_acquire_private_file_lease(
+        &self,
+        name: &std::ffi::OsStr,
+        mode: libc::c_int,
+    ) -> io::Result<PrivateExclusiveFileLease> {
+        // Both modes keep the same file open until the kernel releases the lock.
         use std::ffi::CString;
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::ffi::OsStrExt;
@@ -273,7 +291,7 @@ impl PreparedDirectory {
             ));
         }
         let file = unsafe { std::fs::File::from_raw_fd(descriptor) };
-        finish_private_exclusive_file_lease(file, &path, libc::LOCK_EX | libc::LOCK_NB)
+        finish_private_exclusive_file_lease(file, &path, mode | libc::LOCK_NB)
     }
 }
 

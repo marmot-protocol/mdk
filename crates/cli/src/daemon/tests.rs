@@ -195,6 +195,34 @@ async fn run_server_validates_relays_before_creating_runtime_artifacts() {
     );
 }
 
+#[tokio::test]
+async fn daemon_cannot_open_a_root_during_exclusive_maintenance() {
+    let home = tempfile::tempdir().unwrap();
+    let _owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        run_server(DaemonArgs {
+            home: Some(home.path().to_path_buf()),
+            data_dir: None,
+            logs_dir: None,
+            socket: None,
+            relay: Some("wss://relay.example".into()),
+            discovery_relays: Vec::new(),
+            default_account_relays: Vec::new(),
+            secret_store: Some(crate::SecretStoreKind::File),
+            keychain_service: None,
+        }),
+    )
+    .await
+    .expect("daemon should refuse an exclusively owned root without waiting")
+    .expect_err("daemon accepted an exclusively owned root");
+    assert!(matches!(
+        result.downcast_ref::<marmot_app::AppError>(),
+        Some(marmot_app::AppError::RuntimeBusy)
+    ));
+    assert!(!default_socket_path(home.path()).exists());
+}
+
 const HOSTILE_INVALID_RELAY: &str = "not-a-relay\u{1b}]52;c;YXR0YWNr\u{7}\u{202e}";
 const SANITIZED_INVALID_RELAY: &str = "not-a-relay]52;c;YXR0YWNr";
 
