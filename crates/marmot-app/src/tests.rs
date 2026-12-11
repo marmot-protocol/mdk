@@ -2186,7 +2186,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
         }
         let block_counted_publish = self
             .block_publish_count
-            .try_update(
+            .fetch_update(
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
                 |remaining| remaining.checked_sub(1),

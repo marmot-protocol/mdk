@@ -3024,13 +3024,21 @@ pub(crate) fn decode_admin_policy(bytes: &[u8]) -> Result<Vec<[u8; 32]>, EngineE
             "admin policy must contain one or more 32-byte keys".into(),
         ));
     }
-    let (admins, _) = bytes[prefix_len..end].as_chunks::<32>();
-    if !admins.is_sorted_by(|a, b| a < b) {
+    let mut admins = Vec::with_capacity(len / 32);
+    for chunk in bytes[prefix_len..end].chunks_exact(32) {
+        let mut admin = [0u8; 32];
+        admin.copy_from_slice(chunk);
+        admins.push(admin);
+    }
+    let mut sorted = admins.clone();
+    sorted.sort();
+    sorted.dedup();
+    if sorted != admins {
         return Err(EngineError::Serialize(
             "admin policy keys must be sorted and unique".into(),
         ));
     }
-    Ok(admins.to_vec())
+    Ok(admins)
 }
 
 fn app_component_bytes(mls_group: &MlsGroup, component_id: AppComponentId) -> Option<&[u8]> {

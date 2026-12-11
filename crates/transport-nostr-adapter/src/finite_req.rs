@@ -342,7 +342,7 @@ impl SharedBudget {
 
     fn try_reserve_queue_bytes(&self, delta: usize) -> bool {
         self.queue_used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 let next = used.checked_add(delta)?;
                 (next <= self.max_kept_event_bytes).then_some(next)
             })
@@ -1443,7 +1443,7 @@ impl<'a> Collector<'a> {
             return None;
         }
         let charged = self.kept_left.is_none_or(|left| {
-            left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(bytes)
             })
             .is_ok()

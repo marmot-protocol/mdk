@@ -324,10 +324,7 @@ fn decrypt_v1_trigger_tokens(
         }
         let raw = BASE64_STANDARD.decode(&rumor.content).unwrap();
         assert_eq!(raw.len() % notifications::PUSH_ENCRYPTED_TOKEN_LEN, 0);
-        for chunk in raw
-            .as_chunks::<{ notifications::PUSH_ENCRYPTED_TOKEN_LEN }>()
-            .0
-        {
+        for chunk in raw.chunks_exact(notifications::PUSH_ENCRYPTED_TOKEN_LEN) {
             if let Ok(decrypted) = notifications::decrypt_push_token_for_test(chunk, &server_secret)
             {
                 tokens.push(decrypted);

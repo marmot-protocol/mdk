@@ -27,6 +27,7 @@ use cgka_traits::app_components::{
 use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator, RatchetTreeReference,
 };
+use cgka_traits::storage::KeyPackageBundleStorage as _;
 use cgka_traits::{
     InboxSealer as _, KeyPackage, MemberId, StorageProvider as _, Timestamp, TransportDelivery,
     TransportDeliveryPlane, TransportDeliverySource, TransportEndpoint,

@@ -896,7 +896,7 @@ impl ModelRelay {
             SecondReply::Unproven
         } else if self
             .withholding
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok()
@@ -1408,7 +1408,7 @@ impl RunnerHost for TestHost {
     {
         let failing = self
             .failing_turns
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |turns| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |turns| {
                 turns.checked_sub(1)
             })
             .is_ok();

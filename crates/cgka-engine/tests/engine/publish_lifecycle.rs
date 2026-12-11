@@ -936,7 +936,7 @@ impl TransportPeeler for FailFirstGroupWrapPeeler {
     ) -> Result<TransportMessage, PeelerError> {
         if self
             .remaining_failures
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -1857,7 +1857,7 @@ impl ProcessedFault {
     /// True (consuming one armed count) if this call should fail.
     fn should_fail(&self) -> bool {
         self.0
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()

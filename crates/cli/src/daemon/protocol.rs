@@ -73,7 +73,7 @@ pub enum DaemonClientError {
 /// the client can safely retry locally (for example connect refused).
 pub(crate) struct RecoverableDaemonExecute {
     pub err: DaemonClientError,
-    pub cli: Box<Cli>,
+    pub cli: Cli,
     pub import_nsec: Option<crate::secret::ImportNsec>,
     pub import_bunker: Option<crate::secret::ImportBunkerUri>,
 }
@@ -260,7 +260,7 @@ pub(crate) async fn send_execute(
             };
             Err(RecoverableDaemonExecute {
                 err,
-                cli,
+                cli: *cli,
                 import_nsec,
                 import_bunker,
             })
@@ -282,7 +282,7 @@ pub(crate) async fn send_nip46_pair(
             };
             return Err(RecoverableDaemonExecute {
                 err,
-                cli,
+                cli: *cli,
                 import_nsec: None,
                 import_bunker: None,
             });
@@ -299,7 +299,7 @@ pub(crate) async fn send_nip46_pair(
                     socket: socket.to_owned(),
                     source,
                 },
-                cli,
+                cli: *cli,
                 import_nsec: None,
                 import_bunker: None,
             });
@@ -373,7 +373,7 @@ pub(crate) async fn send_nip46_pair(
             };
             Err(RecoverableDaemonExecute {
                 err,
-                cli,
+                cli: *cli,
                 import_nsec: None,
                 import_bunker: None,
             })

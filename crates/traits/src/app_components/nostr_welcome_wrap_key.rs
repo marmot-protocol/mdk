@@ -72,9 +72,7 @@ pub fn validate_mlkem768_x25519_public_key(public_key: &[u8]) -> Result<(), Stri
     // 1. FIPS 203 §7.2 encapsulation key modulus check on all 768 packed 12-bit
     // coefficients in ek[0..1152]. Bytes [1152..1184] hold the seed `rho`.
     for (pair_index, chunk) in public_key[..MLKEM768_EK_POLY_BYTES]
-        .as_chunks::<3>()
-        .0
-        .iter()
+        .chunks_exact(3)
         .enumerate()
     {
         let b0 = u16::from(chunk[0]);

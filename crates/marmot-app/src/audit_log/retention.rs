@@ -613,7 +613,10 @@ fn scan_expired(
         }
         let result = (|| {
             let path = entry?.path();
-            Ok::<_, io::Error>(!is_expired(&path, cutoff)? || candidate(path))
+            if is_expired(&path, cutoff)? && !candidate(path) {
+                return Ok(false);
+            }
+            Ok::<_, io::Error>(true)
         })();
         match result {
             Ok(false) => break,

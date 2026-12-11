@@ -192,7 +192,7 @@ impl PutGroupFault {
     /// True (consuming one armed count) if this call should fail.
     fn should_fail(&self) -> bool {
         self.0
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -214,7 +214,7 @@ impl LeaveWriteFault {
     fn should_fail(&self) -> bool {
         matches!(
             self.0
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     (remaining > 0).then(|| remaining - 1)
                 }),
             Ok(1)
@@ -265,7 +265,7 @@ impl FailedStateWriteFault {
         }
         matches!(
             self.remaining
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     (remaining > 0).then(|| remaining - 1)
                 }),
             Ok(1)

@@ -170,9 +170,7 @@ fn trigger_tokens(
             BASE64_STANDARD
                 .decode(gift.rumor.content)
                 .unwrap()
-                .as_chunks::<{ notifications::PUSH_ENCRYPTED_TOKEN_LEN }>()
-                .0
-                .iter()
+                .chunks_exact(notifications::PUSH_ENCRYPTED_TOKEN_LEN)
                 // Anything that does not decrypt to a token is padding.
                 .filter_map(|blob| {
                     notifications::decrypt_push_token_for_test(blob, &server_secret).ok()

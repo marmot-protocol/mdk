@@ -302,7 +302,7 @@ async fn run_cli_with_secrets(
                     explicit_daemon_socket,
                     &recover.err,
                 ) {
-                    cli = *recover.cli;
+                    cli = recover.cli;
                 } else {
                     return daemon_execute_error(json_output, recover.err);
                 }
@@ -325,7 +325,7 @@ async fn run_cli_with_secrets(
                     explicit_daemon_socket,
                     &recover.err,
                 ) {
-                    cli = *recover.cli;
+                    cli = recover.cli;
                     import_nsec = recover.import_nsec;
                     import_bunker = recover.import_bunker;
                 } else {

@@ -15,7 +15,7 @@ use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator,
     RatchetTreeReference,
 };
-use cgka_traits::storage::AccountDeviceSignerStorage as _;
+use cgka_traits::storage::{AccountDeviceSignerStorage as _, KeyPackageBundleStorage as _};
 use cgka_traits::{MessageStorage as _, StorageProvider as _, Timestamp, TransportPeeler as _};
 use nostr_sdk::prelude::{
     EventBuilder, Kind, PublicKey, Tag, Timestamp as NostrTimestamp, UnsignedEvent,

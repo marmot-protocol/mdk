@@ -938,7 +938,7 @@ impl<S: StorageProvider> Engine<S> {
                 // An own transport echo must not erase the lifecycle-aware
                 // payload flavor of a retained or staged outbound Welcome. The
                 // row is already durable when its id enters `sent_message_ids`.
-                Ok(!self
+                if self
                     .storage
                     .get_message(&msg.id)
                     .ok()
@@ -946,7 +946,11 @@ impl<S: StorageProvider> Engine<S> {
                     .is_some_and(|payload| {
                         payload.as_outbound_welcome().is_some()
                             || payload.as_staged_invite_welcome().is_some()
-                    }))
+                    })
+                {
+                    return Ok(false);
+                }
+                Ok(true)
             }
             Err(StorageError::NotFound) => Ok(false),
             Err(e) => Err(EngineError::Storage(e)),

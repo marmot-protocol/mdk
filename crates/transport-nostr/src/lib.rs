@@ -3424,7 +3424,7 @@ impl RelayNotificationForwarderHealth {
     }
 
     fn increment(counter: &AtomicU64, value: u64) {
-        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             Some(current.saturating_add(value))
         });
     }
@@ -3844,7 +3844,7 @@ impl Drop for RunningSupervisorGuard {
         let _ = self
             .0
             .running_count
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 Some(count.saturating_sub(1))
             });
     }

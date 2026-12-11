@@ -38,10 +38,9 @@ rewrite_file() {
 
 cp "$tmp_root/Dockerfile.convergence-campaign" "$tmp_root/Dockerfile.convergence-campaign.clean"
 cp "$tmp_root/Cargo.toml" "$tmp_root/Cargo.toml.clean"
-toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$tmp_root/rust-toolchain.toml")"
-rewrite_file 's/^FROM rust:[^@]*@/FROM rust:0.0.0-bookworm@/' \
+rewrite_file 's/rust:1\.97\.1-bookworm/rust:1.96.0-bookworm/' \
     "$tmp_root/Dockerfile.convergence-campaign"
-expect_failure "campaign builder uses rust:0.0.0-bookworm; expected rust:${toolchain}-bookworm" \
+expect_failure 'campaign builder uses rust:1.96.0-bookworm; expected rust:1.97.1-bookworm' \
     "$tmp_root/scripts/check_campaign_toolchain.sh"
 
 cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
@@ -79,9 +78,9 @@ expect_failure 'campaign builder is missing required source coverage: COPY tools
 
 cp "$tmp_root/Cargo.toml.clean" "$tmp_root/Cargo.toml"
 cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
-rewrite_file "/^COPY integrations \.\/integrations\$/a\\
-ENV RUSTUP_TOOLCHAIN=${toolchain}-x86_64-unknown-linux-gnu
-" \
+rewrite_file '/^COPY integrations \.\/integrations$/a\
+ENV RUSTUP_TOOLCHAIN=1.97.1-x86_64-unknown-linux-gnu
+' \
     "$tmp_root/Dockerfile.convergence-campaign"
 expect_failure 'release images must use rust-toolchain.toml instead of a fixed RUSTUP_TOOLCHAIN override' \
     "$tmp_root/scripts/check_campaign_toolchain.sh"

@@ -570,7 +570,7 @@ impl NostrRelayClient for FlakyUnsubscribeRelayClient {
     ) -> Result<(), cgka_traits::TransportAdapterError> {
         if self
             .fail_next_unsubscribes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |armed| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |armed| {
                 armed.checked_sub(1)
             })
             .is_ok()

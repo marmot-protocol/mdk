@@ -38,8 +38,8 @@ pub fn decode_components_list(bytes: &[u8]) -> Result<BTreeSet<AppComponentId>, 
     }
     let mut ids = BTreeSet::new();
     let mut previous = None;
-    for chunk in bytes[prefix_len..end].as_chunks::<2>().0 {
-        let id = u16::from_be_bytes(*chunk);
+    for chunk in bytes[prefix_len..end].chunks_exact(2) {
+        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
         if !ids.insert(id) {
             return Err("component list contains duplicate ids".into());
         }

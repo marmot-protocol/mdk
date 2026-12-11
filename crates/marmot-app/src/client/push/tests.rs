@@ -165,11 +165,8 @@ async fn push_batch_case(
             let content = BASE64_STANDARD.decode(gift.rumor.content).unwrap();
             let (real, _) =
                 content.split_at(content.len() - notifications::PUSH_ENCRYPTED_TOKEN_LEN);
-            for token in real
-                .as_chunks::<{ notifications::PUSH_ENCRYPTED_TOKEN_LEN }>()
-                .0
-            {
-                assert!(expected.remove(token.as_slice()));
+            for token in real.chunks_exact(notifications::PUSH_ENCRYPTED_TOKEN_LEN) {
+                assert!(expected.remove(token));
             }
             expected_chunks -= 1;
         } else {
@@ -209,10 +206,7 @@ async fn push_batch_case(
                 !expected.contains(padding),
                 "padding must not be a real token"
             );
-            for token in real
-                .as_chunks::<{ notifications::PUSH_ENCRYPTED_TOKEN_LEN }>()
-                .0
-            {
+            for token in real.chunks_exact(notifications::PUSH_ENCRYPTED_TOKEN_LEN) {
                 assert!(actual.insert(token.to_vec()), "recipient appears twice");
             }
         }
@@ -354,10 +348,8 @@ async fn push_trigger_wakes_each_sibling_device_once() {
         let content = BASE64_STANDARD.decode(&gift.rumor.content).unwrap();
         sent.extend(
             content
-                .as_chunks::<{ notifications::PUSH_ENCRYPTED_TOKEN_LEN }>()
-                .0
-                .iter()
-                .map(|chunk| chunk.to_vec()),
+                .chunks_exact(notifications::PUSH_ENCRYPTED_TOKEN_LEN)
+                .map(<[u8]>::to_vec),
         );
     }
     for token in &expected {
