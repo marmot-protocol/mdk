@@ -234,10 +234,15 @@ fn label_is_url(label: &str, url: &Url) -> bool {
 
 /// The hosts a URL reaches: its own host, or for `mailto` the domain of each
 /// recipient in its address list and `to`, `cc` and `bcc` fields. `None` when
-/// a recipient has no domain that parses, so the link stays inert.
+/// a recipient has no domain that parses, or for a `mailto` with an authority
+/// (`mailto://host`), which RFC 6068 has no form for and mail clients read
+/// differently; either way the link stays inert.
 fn destination_hosts(url: &Url) -> Option<Vec<Host<String>>> {
     if url.scheme() != "mailto" {
         return Some(url.host().map(|host| host.to_owned()).into_iter().collect());
+    }
+    if url.has_authority() {
+        return None;
     }
     let mut recipients = percent_decode(url.path())?;
     for (field, value) in url.query_pairs() {
@@ -434,6 +439,9 @@ mod tests {
             "[x](web+nostr:npub1qqqqqq)",
             "[x](mailto:alice)",
             "[x](mailto:a@b%zz.com)",
+            "mailto://127.0.0.1",
+            "<mailto://127.0.0.1/a@example.com>",
+            "[x](mailto://xn--pple-43d.com)",
             "[x](nostr:nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq)",
             "<javascript:alert(1)>",
             "[x](https://)",

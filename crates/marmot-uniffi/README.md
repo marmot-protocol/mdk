@@ -374,7 +374,7 @@ Act on the verdict alone; do not reclassify the destination.
   parsers disagree. With no reasons, open on tap. Otherwise show a confirmation naming `displayHost` (both `ascii` and
   `unicode` when they differ) and `url`, and open only when the user confirms. For `mailto` the display host is the
   first recipient's domain, and the host reasons below cover every recipient in the address list and in `to`, `cc`
-  and `bcc`; a recipient without a parseable domain makes the link inert.
+  and `bcc`; a recipient without a parseable domain, or a `mailto://host` authority, makes the link inert.
 
 `confirmationReasons` lists every reason that applies, in this order:
 
