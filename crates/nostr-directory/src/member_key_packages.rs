@@ -1919,8 +1919,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     }
 
     /// Read `members`' relay lists on the deployment's discovery indexers,
-    /// less the directory relays the first hop read. A member left with a
-    /// safe inbox is no longer confirmed: its lists came from beyond the
+    /// less the directory relays the first hop read. A member whose lists
+    /// they change is no longer confirmed: its lists came from beyond the
     /// sources that confirm them.
     async fn supplement_relay_lists_from_indexers(
         &self,
@@ -1954,6 +1954,13 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         if indexers.is_empty() {
             return;
         }
+        let before = members
+            .iter()
+            .map(|index| {
+                let lists = &targets[*index].relay_lists;
+                (lists.nip65.clone(), lists.inbox.clone())
+            })
+            .collect::<Vec<_>>();
         let read = self
             .resolve_relay_list_hop(
                 targets,
@@ -1965,8 +1972,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         if read.is_err() {
             return;
         }
-        for index in members {
-            if self.has_safe_inbox(&targets[index], "member invite inbox discovery") {
+        for (index, (nip65, inbox)) in members.into_iter().zip(before) {
+            let lists = &targets[index].relay_lists;
+            if lists.nip65 != nip65 || lists.inbox != inbox {
                 targets[index].relay_list_coverage = RelayListCoverage::Unconfirmed;
             }
         }
