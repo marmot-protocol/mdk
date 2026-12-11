@@ -342,6 +342,9 @@ impl AccountWorkerCommand {
             | Self::StartedFresh { .. }
             | Self::CompromiseWarning { .. }
             | Self::DismissCompromiseWarning { .. }
+            | Self::PeerPqKeyAlerts { .. }
+            | Self::ConfirmPeerPqKey { .. }
+            | Self::DismissPeerPqKeyAlert { .. }
             | Self::RenameLinkedDevice { .. }
             | Self::UpdateLinkedDeviceSettings { .. }
             | Self::RemoveLinkedDevice { .. }

@@ -10,16 +10,17 @@ use cgka_traits::app_event::{
 };
 use cgka_traits::engine::SendIntent;
 
-/// Import `label`'s key into a fresh home: the account's second device.
+/// Import `label`'s key into a fresh home: the account's second device,
+/// holding the account's post-quantum key as a linked one does.
 fn second_device(home: &AccountHome, label: &str, dir: &tempfile::TempDir) {
     let secret = home
         .load_signing_keys(label)
         .unwrap()
         .secret_key()
         .to_secret_hex();
-    AccountHome::open(dir.path())
-        .import_account(label, &secret)
-        .unwrap();
+    let sibling = AccountHome::open(dir.path());
+    sibling.import_account(label, &secret).unwrap();
+    crate::tests::share_account_pq_key(home, &sibling, label);
 }
 
 /// Add `key_package` to `group` in one admin Commit and project its effects.

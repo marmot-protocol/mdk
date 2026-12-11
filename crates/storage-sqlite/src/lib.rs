@@ -23,6 +23,10 @@ pub use app::group_system::{
     GroupSystemEventProjection, GroupSystemEventProvenance, group_system_event_from_message,
 };
 pub use app::handle::SqliteAppStorage;
+pub use app::peer_pq_keys::{
+    GroupPqKeyScan, PEER_PQ_KEY_ALERT_CAP, PeerPqKeyAlertRecord, PeerPqKeyAlertSource,
+    PeerPqKeyLeaf, PqKeyHash,
+};
 
 pub use app::account_recovery::{
     MAX_LOSS_ROUTES, ParkedRecoveryObligation, RecoveryCause, RecoveryConvertedLoss,

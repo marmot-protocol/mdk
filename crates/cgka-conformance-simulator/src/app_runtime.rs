@@ -3089,6 +3089,7 @@ fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
         AppError::GroupCommitUndelivered(_) => "group_commit_undelivered",
         AppError::GroupCommitPending(_) => "group_commit_pending",
         AppError::GroupInviteNotPending => "group_invite_not_pending",
+        AppError::PeerPqKeyUnconfirmed => "peer_pq_key_unconfirmed",
         AppError::UserBlocked => "user_blocked",
         AppError::MessageDraftRevisionConflict => "message_draft_revision_conflict",
         AppError::MissingKeyPackage { .. } => "missing_key_package",
@@ -3253,6 +3254,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::MissingMemberInboxRoute(_)
         | AppError::UnknownGroup(_)
         | AppError::GroupInviteNotPending
+        | AppError::PeerPqKeyUnconfirmed
         | AppError::GroupCreateIncludesCreator
         | AppError::GroupCreateAdminNotMember
         | AppError::GroupInviteIncludesInviter

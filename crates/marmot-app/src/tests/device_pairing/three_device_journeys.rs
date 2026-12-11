@@ -116,7 +116,7 @@ fn assert_messages(client: &AppClient, chat: &GroupId, expected: &[(String, &str
 #[test]
 fn three_linked_devices_converge_after_competing_edits_and_a_durable_reopen() {
     run_composed_app_runtime_test("three-linked-devices-reopen", || async {
-        let (relay, [mut phone, mut tablet, mut laptop]) = alice_devices::<3>().await;
+        let (relay, [mut phone, mut tablet, mut laptop]) = alice_devices_sharing_key::<3>().await;
         let group = link(&relay, &mut phone, &mut tablet, "Tablet").await;
         assert_eq!(link(&relay, &mut phone, &mut laptop, "Laptop").await, group);
         settle(

@@ -429,6 +429,13 @@ pub enum MarmotEvent {
         account_id_hex: *mut c_char,
         account_label: *mut c_char,
     },
+    /// The account's peer key alerts may have changed; re-read
+    /// `marmot_peer_pq_key_alerts`. Carries no peer or group identities, and
+    /// may fire with no visible change.
+    PeerPqKeyAlertsChanged {
+        account_id_hex: *mut c_char,
+        account_label: *mut c_char,
+    },
     /// Linking a new device may have changed as this device shows it;
     /// re-read `marmot_device_link_snapshot`. Also fires once each time the
     /// account's worker opens or reconnects. Live comparison sessions are
@@ -630,6 +637,13 @@ impl From<MarmotEventFfi> for MarmotEvent {
                 account_id_hex: owned_c_string(account_id_hex),
                 account_label: owned_c_string(account_label),
             },
+            F::PeerPqKeyAlertsChanged {
+                account_id_hex,
+                account_label,
+            } => Self::PeerPqKeyAlertsChanged {
+                account_id_hex: owned_c_string(account_id_hex),
+                account_label: owned_c_string(account_label),
+            },
             F::DeviceLinkChanged {
                 account_id_hex,
                 account_label,
@@ -719,6 +733,10 @@ impl CFree for MarmotEvent {
                     account_label,
                 }
                 | Self::CompromiseWarningChanged {
+                    account_id_hex,
+                    account_label,
+                }
+                | Self::PeerPqKeyAlertsChanged {
                     account_id_hex,
                     account_label,
                 }

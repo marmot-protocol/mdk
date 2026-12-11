@@ -927,6 +927,9 @@ pub(crate) fn handle_app_runtime_event(
         // The account's compromise warning may have changed; it is read from
         // the runtime.
         marmot_app::MarmotAppEvent::CompromiseWarningChanged { .. } => {}
+        // The account's peer key alerts may have changed; they are read from
+        // the runtime.
+        marmot_app::MarmotAppEvent::PeerPqKeyAlertsChanged { .. } => {}
 
         // Linking a new device may have changed; the CLI does not link
         // devices.

@@ -2130,14 +2130,15 @@ async fn founding_preparation_records_every_device_of_one_account() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut scenario = Scenario::new().await;
         let bob_second_dir = tempfile::tempdir().unwrap();
-        let secret = AccountHome::open(scenario._bob_dir.path())
+        let bob_home = AccountHome::open(scenario._bob_dir.path());
+        let secret = bob_home
             .load_signing_keys("bob")
             .unwrap()
             .secret_key()
             .to_secret_hex();
-        AccountHome::open(bob_second_dir.path())
-            .import_account("bob", &secret)
-            .unwrap();
+        let bob_second_home = AccountHome::open(bob_second_dir.path());
+        bob_second_home.import_account("bob", &secret).unwrap();
+        crate::tests::share_account_pq_key(&bob_home, &bob_second_home, "bob");
         let bob_second_app = app(
             bob_second_dir.path(),
             &scenario._relay.url().await.to_string(),

@@ -179,6 +179,13 @@ pub enum MarmotEventFfi {
         account_id_hex: String,
         account_label: String,
     },
+    /// The account's peer key alerts may have changed: re-read
+    /// `peer_pq_key_alerts`. Carries no peer or group identities, and may
+    /// fire with no visible change.
+    PeerPqKeyAlertsChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// Linking a new device may have changed as this device shows it:
     /// re-read `device_link_snapshot`. Also fires once each time the
     /// account's worker opens or reconnects. Live comparison sessions are
@@ -644,6 +651,13 @@ impl From<MarmotAppEvent> for MarmotEventFfi {
                 account_id_hex,
                 account_label,
             } => Self::CompromiseWarningChanged {
+                account_id_hex,
+                account_label,
+            },
+            MarmotAppEvent::PeerPqKeyAlertsChanged {
+                account_id_hex,
+                account_label,
+            } => Self::PeerPqKeyAlertsChanged {
                 account_id_hex,
                 account_label,
             },
@@ -1231,6 +1245,7 @@ mod tests {
         notice!(RelayHealthChanged);
         notice!(UnrecognizedSignInsChanged);
         notice!(CompromiseWarningChanged);
+        notice!(PeerPqKeyAlertsChanged);
         notice!(DeviceLinkChanged);
         notice!(ChatHistoryImportsChanged);
         notice!(DeviceUnlinked);

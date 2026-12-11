@@ -99,6 +99,7 @@ use crate::types::notification::{
     MarmotBackgroundNotificationCollection, MarmotNotificationSettings,
     MarmotNotificationWakeSource,
 };
+use crate::types::peer_pq_keys::MarmotPeerPqKeyAlertList;
 use crate::types::public_event_preview::{MarmotPublicEventPreview, MarmotPublicEventPreviewList};
 use crate::types::push::{
     MarmotGroupPushDebugInfo, MarmotPushPlatform, MarmotPushRegistration,
@@ -1016,6 +1017,24 @@ c_cmd! {
     /// now is seen here, and it stays closed until something new arrives.
     /// Other devices' warnings are unchanged.
     async fn marmot_dismiss_compromise_warning(account_ref: str) -> unit = dismiss_compromise_warning;
+
+    /// List the peer key alerts on this device, the earliest first: each
+    /// peer account seen with another post-quantum key than the one pinned
+    /// for it on first contact, or with none while pinned. While an invite's
+    /// group holds such a key, `marmot_accept_group_invite` fails with
+    /// `PeerPqKeyUnconfirmed`. Re-read on the `PeerPqKeyAlertsChanged`
+    /// event. Free with `marmot_peer_pq_key_alert_list_free`.
+    async fn marmot_peer_pq_key_alerts(account_ref: str) -> rec(MarmotPeerPqKeyAlertList) = peer_pq_key_alerts;
+
+    /// Accept the key an alert observed for `peer_account_id_hex`
+    /// (`observed_pq_key_hash_hex`, or NULL when it carried none) and drop
+    /// the account's alerts for it. A held invite can then be accepted.
+    async fn marmot_confirm_peer_pq_key(account_ref: str, peer_account_id_hex: str, observed_pq_key_hash_hex: opt_str) -> unit = confirm_peer_pq_key;
+
+    /// Hide the alerts for `observed_pq_key_hash_hex` on
+    /// `peer_account_id_hex` without accepting the key: a held invite stays
+    /// refused.
+    async fn marmot_dismiss_peer_pq_key_alert(account_ref: str, peer_account_id_hex: str, observed_pq_key_hash_hex: opt_str) -> unit = dismiss_peer_pq_key_alert;
 
     /// On a new device: ask a device of this account already signed in to
     /// link this one, or move this already-linked device to that group.

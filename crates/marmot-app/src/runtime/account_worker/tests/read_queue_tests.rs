@@ -120,6 +120,7 @@ fn host_reads(
         Waits UnrecognizedSignIns {}
         Waits RemovedDeviceLeftoverChats {}
         Waits CompromiseWarning {}
+        Waits PeerPqKeyAlerts {}
         Waits KeyPackageRefreshOverdue {}
         Waits BackupSettings {}
         Waits ChatsClosedToLinkedDevices {}

@@ -495,6 +495,8 @@ mod migration_0251_app_group_reinit_continuity;
 mod migration_0252_push_v2_state;
 #[path = "migrations/0253_held_chat_avatars.rs"]
 mod migration_0253_held_chat_avatars;
+#[path = "migrations/0254_peer_pq_key_pins.rs"]
+mod migration_0254_peer_pq_key_pins;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1867,6 +1869,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0253_held_chat_avatars",
         suspend_foreign_keys: &[],
         apply: migration_0253_held_chat_avatars::apply,
+    },
+    Migration {
+        version: 254,
+        name: "0254_peer_pq_key_pins",
+        suspend_foreign_keys: &[],
+        apply: migration_0254_peer_pq_key_pins::apply,
     },
 ];
 

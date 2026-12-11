@@ -526,6 +526,11 @@ impl AppClient {
         {
             return Ok(None);
         }
+        // An acceptance made on another device holds here too while a leaf
+        // conflicts with this device's pins, until its user confirms the key.
+        if self.has_peer_pq_key_conflicts(group_id)? {
+            return Ok(None);
+        }
         Ok(Some(group))
     }
 

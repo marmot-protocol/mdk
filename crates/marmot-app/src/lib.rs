@@ -304,6 +304,7 @@ pub use client::device_pairing::{
     LinkChatProgress, NewDeviceLinkState,
 };
 pub use client::history_imports::{ChatHistoryImport, ChatHistoryImportState};
+pub use client::peer_pq_keys::{PeerPqKeyAlert, PeerPqKeyAlertSource};
 pub use client::sign_ins::{SignInResponse, UnrecognizedSignIn, UnrecognizedSignInState};
 pub(crate) use client::{ConvergenceScheduleState, EpochBackfillRunOutcome};
 pub use config::{
@@ -2797,6 +2798,7 @@ impl MarmotApp {
             unrecognized_sign_ins_changed: true,
             observed_account_slot_ciphersuites: Default::default(),
             compromise_warning_changed: true,
+            peer_pq_key_alerts_changed: false,
             compromise_warning_gather_due: true,
             device_link_changed: true,
             link_chat_progress: Box::default(),

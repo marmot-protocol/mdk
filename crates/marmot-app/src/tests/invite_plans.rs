@@ -88,7 +88,11 @@ fn populate_directory_fetcher_member(
     ));
 }
 
-async fn deliver_new(client: &mut AppClient, relay: &ScriptedPushRelayClient, cursor: &mut usize) {
+pub(super) async fn deliver_new(
+    client: &mut AppClient,
+    relay: &ScriptedPushRelayClient,
+    cursor: &mut usize,
+) {
     let events = relay.published_events.lock().unwrap().clone();
     let account = client
         .app

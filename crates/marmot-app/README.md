@@ -1026,6 +1026,24 @@ host does not know as a generic one. `MarmotAppEvent::CompromiseWarningChanged` 
 each time the account's worker opens. All of it is empty and silent unless the host turns device
 groups on.
 
+## Peer key alerts
+
+Each device pins every peer account to the first post-quantum (`ML-DSA-44`, `0x8011`) key it verifies for it, from a
+KeyPackage it invites or a leaf of a group it joins (mdk#4157). A peer seen later with another key, or with none while
+pinned, may be someone holding that peer's signing key, or a contact who lost their key and made a new one.
+`MarmotAppRuntime::peer_pq_key_alerts(account_ref)` lists those sightings as `PeerPqKeyAlert`s, the earliest first:
+
+- `KeyPackage`: a KeyPackage chosen to invite the account. It is not used; an account left with none reports
+  `MemberResolutionStatus::InvalidKeyPackage`, and an atomic invite fails with `AppError::PeerPqKeyUnconfirmed`.
+- `Welcome`: a leaf of a group this device was invited to. `accept_group_invite` fails with
+  `AppError::PeerPqKeyUnconfirmed`, and the invite stays pending.
+- `Commit`: a leaf another member added or replaced in a group this device is in. The change applies; the alert stays
+  until the leaf goes or the user answers. A leaf that never carried `0x8011` does not raise one.
+
+`confirm_peer_pq_key` accepts the key seen and pins it (`None` forgets the pin), dropping the account's alerts for it;
+`dismiss_peer_pq_key_alert` hides them and keeps the pin. Key hashes are SHA-256 in lowercase hex.
+`MarmotAppEvent::PeerPqKeyAlertsChanged` says to re-read. This account's own devices are not pinned.
+
 ## Linking a new device
 
 After pairing reaches `Linked`, read `chat_progress` on each `DeviceLinkChanged`. Each entry identifies the new device by

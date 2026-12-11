@@ -1942,6 +1942,7 @@ pub(crate) fn notification_update_from_event_cached(
         | MarmotAppEvent::RelayHealthChanged { .. }
         | MarmotAppEvent::UnrecognizedSignInsChanged { .. }
         | MarmotAppEvent::CompromiseWarningChanged { .. }
+        | MarmotAppEvent::PeerPqKeyAlertsChanged { .. }
         | MarmotAppEvent::DeviceLinkChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }

@@ -30,6 +30,7 @@ pub(crate) mod link_chat_progress;
 pub(crate) mod local_submissions;
 pub(crate) mod media_catalog;
 pub(crate) mod message_drafts;
+pub(crate) mod peer_pq_keys;
 pub(crate) mod pending_welcome_delivery;
 pub(crate) mod private_key_packages;
 pub(crate) mod ratchet_tree_welcomes;

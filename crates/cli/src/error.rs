@@ -733,6 +733,10 @@ fn app_error_json(err: &AppError) -> Value {
             "code": "group_invite_not_pending",
             "message": err.to_string(),
         }),
+        AppError::PeerPqKeyUnconfirmed => json!({
+            "code": "peer_pq_key_unconfirmed",
+            "message": err.to_string(),
+        }),
         AppError::InvalidEncryptedMedia(reason) => json!({
             "code": "invalid_encrypted_media",
             "message": err.to_string(),

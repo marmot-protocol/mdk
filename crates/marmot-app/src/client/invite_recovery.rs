@@ -509,8 +509,18 @@ impl AppClient {
                         .await;
                     resolution.finish(&resolved);
                     let resolved = match resolved {
-                        Ok(resolved) => {
+                        Ok(mut resolved) => {
                             self.record_key_package_read_coverage(resolved.stats.key_package_reads);
+                            // An account whose KeyPackages are all refused
+                            // against its pin has none to reissue with, as
+                            // when it published none: the reissue needs
+                            // every invitee (`reissue_invite_with_key_packages`).
+                            if self.check_selected_pq_keys(
+                                &mut resolved.key_packages,
+                                &mut resolved.member_outcomes,
+                            )? {
+                                break;
+                            }
                             resolved.key_packages
                         }
                         Err(_) => break,
