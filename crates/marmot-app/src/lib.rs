@@ -770,6 +770,12 @@ impl TimelineReadPolicy {
 }
 
 #[derive(Clone)]
+struct OpenSharedStorage {
+    root: Arc<Path>,
+    storage: SqliteSharedStorage,
+}
+
+#[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     timeline_read_policies: Arc<Mutex<HashMap<String, Arc<TimelineReadPolicy>>>>,
@@ -880,7 +886,7 @@ pub(crate) struct MarmotAppInner {
     /// an external ratchet tree with a small group.
     #[cfg(test)]
     pub(crate) test_ratchet_tree_inline_threshold_bytes: Option<usize>,
-    pub(crate) shared_storage: Arc<Mutex<Option<SqliteSharedStorage>>>,
+    shared_storage: Arc<Mutex<Option<OpenSharedStorage>>>,
     pub(crate) presentation_signals: Arc<chat_presentation::signals::PresentationSignals>,
     /// Live KeyPackages of this app's accounts that their clients have not
     /// checked for new sign-ins yet (mdk#2628 3.2).
@@ -8386,10 +8392,10 @@ impl MarmotApp {
         // Open the shared store before taking admission: opening it takes
         // admission itself, and a close queued between two read acquisitions
         // would deadlock with this save.
-        let storage = self.shared_storage()?;
+        let OpenSharedStorage { root, storage } = self.shared_storage_with_root()?;
         let _admission = self.begin_storage_open("network policy")?;
         network_policy::set_network_policy_on_open_root(
-            &self.inner.root,
+            &root,
             &storage,
             &self.inner.config.deployment.keychain_service,
             policy,
@@ -9564,6 +9570,10 @@ impl MarmotApp {
     }
 
     pub(crate) fn shared_storage(&self) -> Result<SqliteSharedStorage, AppError> {
+        self.shared_storage_with_root().map(|open| open.storage)
+    }
+
+    fn shared_storage_with_root(&self) -> Result<OpenSharedStorage, AppError> {
         self.ensure_storage_open("shared storage")?;
         if let Some(storage) = self
             .inner
@@ -9582,7 +9592,10 @@ impl MarmotApp {
             method = "shared_storage"
         )
         .entered();
-        let storage = SqliteSharedStorage::open(self.shared_storage_path())?;
+        // Cache the root with the connection. Externally coordinated apps can
+        // supply relative paths; a save must not resolve them again later.
+        let root = network_policy::resolve_root(&self.inner.root)?;
+        let storage = SqliteSharedStorage::open(root.join(SHARED_DB_FILE))?;
         self.inner
             .root_closers
             .register(&lifecycle, storage.closer());
@@ -9591,7 +9604,12 @@ impl MarmotApp {
             .shared_storage
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(shared.get_or_insert_with(|| storage.clone()).clone())
+        Ok(shared
+            .get_or_insert_with(|| OpenSharedStorage {
+                root: root.into(),
+                storage,
+            })
+            .clone())
     }
 
     fn relay_client_for_account_id(
