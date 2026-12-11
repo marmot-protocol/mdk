@@ -1995,37 +1995,63 @@ impl MarmotAppRuntime {
 
     /// Fetch and cache Nostr kind:0 profiles for up to [`crate::MAX_CACHED_IDENTITY_PAGE_SIZE`]
     /// account IDs in one batched relay query using MDK-selected relays (configured
-    /// directory/default relays combined with `account_ref`'s safe NIP-65 relays),
-    /// returning one refreshed [`crate::CachedIdentityProjection`] row per input in order.
+    /// directory/default relays, `account_ref`'s safe NIP-65 write relays, and
+    /// cached safe NIP-65 write relays for the requested peers, capped at 16
+    /// endpoints), returning one refreshed [`crate::CachedIdentityProjection`]
+    /// row per input in order.
     pub async fn refresh_profiles_for_account_ids(
         &self,
         account_ref: &str,
         account_id_hexes: &[String],
     ) -> Result<Vec<crate::CachedIdentityProjection>, AppError> {
+        const MAX_BATCH_PROFILE_REFRESH_RELAYS: usize = 16;
+
         let account = self.accounts.resolve(account_ref)?;
-        if account_id_hexes.len() > crate::MAX_CACHED_IDENTITY_PAGE_SIZE {
-            return Err(AppError::InvalidCachedIdentityPage(format!(
-                "requested {} accounts; maximum page size is {}",
-                account_id_hexes.len(),
-                crate::MAX_CACHED_IDENTITY_PAGE_SIZE,
-            )));
-        }
-        if account_id_hexes.is_empty() {
-            return Ok(Vec::new());
-        }
         let directory = self.accounts.app.directory();
-        let mut relays = directory.directory_source_relays(&[]);
-        if let Ok(nip65) = self.accounts.app.account_nip65_relays(&account.label) {
-            let safe_nip65 = self.shared.relay_plane().retain_safe_discovered_endpoints(
-                nip65.into_iter().map(TransportEndpoint).collect(),
-                "profile refresh",
-            );
-            for endpoint in safe_nip65 {
-                if !relays.contains(&endpoint) {
-                    relays.push(endpoint);
+        let relays = if account_id_hexes.is_empty()
+            || account_id_hexes.len() > crate::MAX_CACHED_IDENTITY_PAGE_SIZE
+        {
+            Vec::new()
+        } else {
+            let mut relays = directory.directory_source_relays(&[]);
+            let extend_safe = |relays: &mut Vec<TransportEndpoint>, candidates: Vec<String>| {
+                if relays.len() >= MAX_BATCH_PROFILE_REFRESH_RELAYS || candidates.is_empty() {
+                    return;
+                }
+                let safe = self.shared.relay_plane().retain_safe_discovered_endpoints(
+                    candidates.into_iter().map(TransportEndpoint).collect(),
+                    "profile refresh",
+                );
+                for endpoint in safe {
+                    if relays.len() >= MAX_BATCH_PROFILE_REFRESH_RELAYS {
+                        break;
+                    }
+                    if !relays.contains(&endpoint) {
+                        relays.push(endpoint);
+                    }
+                }
+            };
+
+            let account_status =
+                directory.account_relay_list_status_for_account_id(&account.account_id_hex)?;
+            extend_safe(&mut relays, account_status.nip65.relays);
+
+            let mut peer_ids = account_id_hexes
+                .iter()
+                .filter_map(|id| nostr_directory::parse_account_id_hex(id).ok())
+                .collect::<Vec<_>>();
+            peer_ids.sort();
+            peer_ids.dedup();
+            for peer_id in peer_ids {
+                if relays.len() >= MAX_BATCH_PROFILE_REFRESH_RELAYS {
+                    break;
+                }
+                if let Some(entry) = directory.directory_entry_for_account_id(&peer_id)? {
+                    extend_safe(&mut relays, entry.relay_lists.nip65.relays);
                 }
             }
-        }
+            relays
+        };
         Ok(directory
             .refresh_profiles_for_account_ids(account_id_hexes, relays)
             .await?)

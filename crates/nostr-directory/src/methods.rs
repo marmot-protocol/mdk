@@ -1161,10 +1161,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .collect::<Vec<_>>();
         valid_ids.sort();
         valid_ids.dedup();
-        if !valid_ids.is_empty() {
-            self.refresh_directory_profiles(&valid_ids, &source_relays)
-                .await?;
-        }
+        self.refresh_directory_profiles(&valid_ids, &source_relays)
+            .await?;
         let directory = self.clone();
         let requested = account_id_hexes.to_vec();
         blocking_directory_task(move || {
