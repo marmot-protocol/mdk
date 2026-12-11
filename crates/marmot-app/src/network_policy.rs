@@ -29,7 +29,7 @@ const CREDENTIAL_AAD_PREFIX: &[u8] = b"mdk-network-policy-credential-v1";
 /// the working directory changes or a symlink in the path is retargeted
 /// mid-call. An existing root keeps its permissions, as the runtime lease
 /// does: a host may manage them.
-fn resolve_root(root: &Path) -> Result<std::path::PathBuf, AppError> {
+pub(crate) fn resolve_root(root: &Path) -> Result<std::path::PathBuf, AppError> {
     fs_private::create_missing_dirs_private(root).map_err(unavailable)?;
     std::fs::canonicalize(root).map_err(unavailable)
 }

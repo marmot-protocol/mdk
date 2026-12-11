@@ -614,9 +614,11 @@ fn an_open_client_saves_through_its_storage_lifecycle() {
 fn an_open_client_save_survives_a_working_directory_change() {
     const TEST: &str =
         "network_policy_tests::an_open_client_save_survives_a_working_directory_change";
-    let Some((_, root)) = step() else {
-        let dir = tempfile::tempdir().unwrap();
-        run_step(TEST, "run", dir.path());
+    let Some((step, root)) = step() else {
+        for mode in ["leased", "external"] {
+            let dir = tempfile::tempdir().unwrap();
+            run_step(TEST, mode, dir.path());
+        }
         return;
     };
     let other = root.join("other");
@@ -630,7 +632,18 @@ fn an_open_client_save_survives_a_working_directory_change() {
             crate::MarmotAppConfig::white_noise(),
         )
     };
-    let app = open(Path::new("profile")).unwrap();
+    let relative = Path::new("profile");
+    let app = if step == "external" {
+        install_network_policy(relative).unwrap();
+        crate::MarmotApp::with_relays_and_account_home_and_config(
+            relative,
+            Vec::new(),
+            marmot_account::AccountHome::open(relative),
+            crate::MarmotAppConfig::white_noise(),
+        )
+    } else {
+        open(relative).unwrap()
+    };
     assert_eq!(app.load_network_policy().unwrap(), None);
 
     std::env::set_current_dir(&other).unwrap();
