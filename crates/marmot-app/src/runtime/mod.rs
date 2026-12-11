@@ -5261,6 +5261,12 @@ impl MarmotAppRuntime {
         self.accounts.run_due_maintenance(account_ref).await
     }
 
+    /// Wait for every background generated setup task to end on its own.
+    #[cfg(test)]
+    pub(crate) async fn join_generated_setup_tasks_for_test(&self) {
+        self.setup.join_generated_setup_tasks_for_test().await;
+    }
+
     pub async fn account_key_packages(
         &self,
         account_ref: &str,

@@ -55,14 +55,16 @@ fn list_ids(relay: &ScriptedPushRelayClient, url: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+/// Wait for `runtime`'s background generated setup to finish, and return
+/// the account's readiness after.
+async fn finish_setup(runtime: &MarmotAppRuntime, label: &str) -> AccountSetupReadiness {
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        runtime.join_generated_setup_tasks_for_test(),
+    )
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    .expect("background setup finishes");
+    runtime.account_setup_readiness(label).unwrap()
 }
 
 /// Wait until `runtime` reports the account's background setup failed, as
@@ -122,11 +124,11 @@ async fn setup_waits_until_an_advertised_relay_serves_the_lists() {
     );
 
     relay.set_relay_forgetful(ADVERTISED, false);
-    wait_for(
-        "network readiness once the advertised relay keeps the lists",
-        || runtime.account_setup_readiness(&label).unwrap() == AccountSetupReadiness::NetworkReady,
-    )
-    .await;
+    assert_eq!(
+        finish_setup(&runtime, &label).await,
+        AccountSetupReadiness::NetworkReady,
+        "network readiness once the advertised relay keeps the lists"
+    );
 
     assert_eq!(
         list_ids(&relay, ADVERTISED),
@@ -176,10 +178,11 @@ async fn maintenance_repairs_a_relay_that_was_down_at_setup_after_restart() {
     let runtime = MarmotAppRuntime::new(app.clone());
     let local = runtime.create_identity_local_ready(request).await.unwrap();
     let label = local.account.label.clone();
-    wait_for("degraded network readiness", || {
-        runtime.account_setup_readiness(&label).unwrap() == AccountSetupReadiness::NetworkReady
-    })
-    .await;
+    assert_eq!(
+        finish_setup(&runtime, &label).await,
+        AccountSetupReadiness::NetworkReady,
+        "degraded network readiness"
+    );
     let served = list_ids(&relay, ADVERTISED);
     assert_eq!(list_ids(&relay, SECONDARY), vec![Vec::<String>::new(); 2]);
     runtime.shutdown().await;
@@ -191,17 +194,19 @@ async fn maintenance_repairs_a_relay_that_was_down_at_setup_after_restart() {
         MarmotApp::with_relay(directory.path(), ADVERTISED).with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.start().await.unwrap();
-    wait_for("the returning relay to serve both lists", || {
-        list_ids(&relay, SECONDARY) == served
-    })
-    .await;
-    wait_for("the replication record to clear", || {
+    runtime.run_due_maintenance(&label).await.unwrap();
+    assert_eq!(
+        list_ids(&relay, SECONDARY),
+        served,
+        "the returning relay serves the original lists"
+    );
+    assert!(
         app.account_home()
             .relay_list_replication(&label)
             .unwrap()
-            .is_none()
-    })
-    .await;
+            .is_none(),
+        "the replication record clears"
+    );
     runtime.shutdown().await;
 }
 
