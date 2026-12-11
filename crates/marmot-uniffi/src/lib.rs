@@ -60,9 +60,10 @@ pub use errors::{
 pub use external_signer::ExternalAccountSignerFfi;
 pub use markdown::{
     MarkdownAlignmentFfi, MarkdownAutolinkKindFfi, MarkdownBlockFfi, MarkdownCodeBlockKindFfi,
-    MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkDestinationKindFfi, MarkdownListItemFfi,
-    MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi, MarkdownTableCellFfi,
-    MarkdownTimestampStyleFfi,
+    MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkConfirmationReasonFfi,
+    MarkdownLinkDestinationKindFfi, MarkdownLinkDisplayHostFfi, MarkdownLinkVerdictFfi,
+    MarkdownListItemFfi, MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi,
+    MarkdownTableCellFfi, MarkdownTimestampStyleFfi,
 };
 pub use nip46::{
     Nip46ErrorFfi, Nip46PermissionsFfi, Nip46SessionFfi, Nip46StateFfi, Nip46StatusFfi,

@@ -4,8 +4,9 @@
 //! Swift/Kotlin surface stable and host-friendly.
 //!
 //! Destination classifications are renderer-policy input, not authorization.
-//! Hosts must inspect them before navigating to a link or fetching an image;
-//! the original untrusted destination is intentionally preserved.
+//! Hosts must inspect them before fetching an image; the original untrusted
+//! destination is intentionally preserved. Links and autolinks also carry a
+//! [`MarkdownLinkVerdictFfi`], which decides what tapping them does.
 
 use marmot_markdown::{
     Alignment as MdAlignment, AutolinkKind as MdAutolinkKind, Block as MdBlock,
@@ -14,6 +15,8 @@ use marmot_markdown::{
     NostrEntity as MdNostrEntity, NostrHrp as MdNostrHrp, TableCell as MdTableCell,
     TimestampStyle as MdTimestampStyle,
 };
+
+use marmot_app::{LinkConfirmationReason, LinkVerdict};
 
 const MAX_FFI_MARKDOWN_DEPTH: usize = 128;
 /// Bounds the synchronous parse of untrusted host input; the value is the
@@ -136,6 +139,8 @@ pub enum MarkdownInlineFfi {
         title: Option<String>,
         children: Vec<MarkdownInlineFfi>,
         classification: MarkdownLinkDestinationKindFfi,
+        /// What tapping the link does. Open the verdict's URL, never `dest`.
+        verdict: MarkdownLinkVerdictFfi,
     },
     Image {
         dest: String,
@@ -147,6 +152,8 @@ pub enum MarkdownInlineFfi {
         url: String,
         kind: MarkdownAutolinkKindFfi,
         classification: MarkdownLinkDestinationKindFfi,
+        /// What tapping the link does. Open the verdict's URL, never `url`.
+        verdict: MarkdownLinkVerdictFfi,
     },
     Math {
         content: String,
@@ -205,6 +212,60 @@ pub enum MarkdownLinkDestinationKindFfi {
     Unknown,
     Dangerous,
     Sensitive,
+}
+
+/// What tapping a rendered link does. Every client applies the same rules;
+/// see the README's "Link safety" section.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MarkdownLinkVerdictFfi {
+    /// Render the label as plain text; the link never opens.
+    Inert,
+    /// One of the app's own routes (`marmot:`, `whitenoise:`,
+    /// `whitenoise-staging:`, `nostr:` or a bare public Nostr entity).
+    /// Navigate in the app without confirmation.
+    InApp { url: String },
+    /// An `http`, `https` or `mailto` link opened outside the app. Open `url`,
+    /// the canonical form of the destination. When `confirmation_reasons` is
+    /// not empty, first show `display_host` (or, without one, `url`) and open
+    /// only after the user confirms.
+    External {
+        url: String,
+        /// Absent for `mailto`.
+        display_host: Option<MarkdownLinkDisplayHostFfi>,
+        confirmation_reasons: Vec<MarkdownLinkConfirmationReasonFfi>,
+    },
+}
+
+/// A link's host prepared for a confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MarkdownLinkDisplayHostFfi {
+    /// The host as opened: lowercase ASCII with punycode labels, or an IP
+    /// literal (IPv6 in brackets).
+    pub ascii: String,
+    /// The host with punycode decoded and bidirectional and invisible
+    /// characters removed. Equal to `ascii` for an ASCII host; show both when
+    /// they differ.
+    pub unicode: String,
+}
+
+/// Why an external link asks before opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MarkdownLinkConfirmationReasonFfi {
+    /// The visible text is not the destination URL.
+    LabelNotUrl,
+    /// The visible text contains bidirectional controls or invisible characters.
+    LabelHiddenCharacters,
+    /// The host has internationalized (punycode) labels.
+    InternationalizedHost,
+    /// The host is an IP address literal.
+    IpAddressHost,
+    /// The host is a private, loopback or special-purpose address, a
+    /// single-label name, or a local-only name.
+    NonPublicHost,
+    /// The URL carries a user name or password before the host.
+    Userinfo,
+    /// The URL names a port other than the scheme's default.
+    NonDefaultPort,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -430,12 +491,16 @@ fn markdown_inline_from_md(value: MdInline, depth: usize) -> MarkdownInlineFfi {
             title,
             children,
             classification,
-        } => MarkdownInlineFfi::Link {
-            dest,
-            title,
-            children: markdown_inlines_from_md(children, depth + 1),
-            classification: classification.into(),
-        },
+        } => {
+            let verdict = marmot_app::markdown_link_verdict(&dest, classification, &children);
+            MarkdownInlineFfi::Link {
+                dest,
+                title,
+                children: markdown_inlines_from_md(children, depth + 1),
+                classification: classification.into(),
+                verdict: verdict.into(),
+            }
+        }
         MdInline::Image {
             dest,
             title,
@@ -452,6 +517,7 @@ fn markdown_inline_from_md(value: MdInline, depth: usize) -> MarkdownInlineFfi {
             kind,
             classification,
         } => MarkdownInlineFfi::Autolink {
+            verdict: marmot_app::markdown_autolink_verdict(&url, kind, classification).into(),
             url,
             kind: kind.into(),
             classification: classification.into(),
@@ -510,6 +576,41 @@ impl From<MdLinkDestinationKind> for MarkdownLinkDestinationKindFfi {
             MdLinkDestinationKind::Unknown => Self::Unknown,
             MdLinkDestinationKind::Dangerous => Self::Dangerous,
             MdLinkDestinationKind::Sensitive => Self::Sensitive,
+        }
+    }
+}
+
+impl From<LinkVerdict> for MarkdownLinkVerdictFfi {
+    fn from(value: LinkVerdict) -> Self {
+        match value {
+            LinkVerdict::Inert => Self::Inert,
+            LinkVerdict::InApp { url } => Self::InApp { url },
+            LinkVerdict::External {
+                url,
+                display_host,
+                confirmation_reasons,
+            } => Self::External {
+                url,
+                display_host: display_host.map(|host| MarkdownLinkDisplayHostFfi {
+                    ascii: host.ascii,
+                    unicode: host.unicode,
+                }),
+                confirmation_reasons: confirmation_reasons.into_iter().map(Into::into).collect(),
+            },
+        }
+    }
+}
+
+impl From<LinkConfirmationReason> for MarkdownLinkConfirmationReasonFfi {
+    fn from(value: LinkConfirmationReason) -> Self {
+        match value {
+            LinkConfirmationReason::LabelNotUrl => Self::LabelNotUrl,
+            LinkConfirmationReason::LabelHiddenCharacters => Self::LabelHiddenCharacters,
+            LinkConfirmationReason::InternationalizedHost => Self::InternationalizedHost,
+            LinkConfirmationReason::IpAddressHost => Self::IpAddressHost,
+            LinkConfirmationReason::NonPublicHost => Self::NonPublicHost,
+            LinkConfirmationReason::Userinfo => Self::Userinfo,
+            LinkConfirmationReason::NonDefaultPort => Self::NonDefaultPort,
         }
     }
 }
@@ -664,6 +765,11 @@ mod tests {
                     url: "a@example.com".into(),
                     kind: MarkdownAutolinkKindFfi::Email,
                     classification: MarkdownLinkDestinationKindFfi::Contact,
+                    verdict: MarkdownLinkVerdictFfi::External {
+                        url: "mailto:a@example.com".into(),
+                        display_host: None,
+                        confirmation_reasons: vec![],
+                    },
                 }],
             ),
         ] {
@@ -721,7 +827,17 @@ mod tests {
                         dest: "https://example.com".into(),
                         title: None,
                         children: vec![text("site")],
-                        classification: MarkdownLinkDestinationKindFfi::Web
+                        classification: MarkdownLinkDestinationKindFfi::Web,
+                        verdict: MarkdownLinkVerdictFfi::External {
+                            url: "https://example.com/".into(),
+                            display_host: Some(MarkdownLinkDisplayHostFfi {
+                                ascii: "example.com".into(),
+                                unicode: "example.com".into(),
+                            }),
+                            confirmation_reasons: vec![
+                                MarkdownLinkConfirmationReasonFfi::LabelNotUrl
+                            ],
+                        },
                     },
                 ]
             }]
@@ -730,23 +846,55 @@ mod tests {
 
     #[test]
     fn bridges_explicit_destination_classification_without_dropping_targets() {
-        for (destination, classification) in [
-            ("https://example.com", MarkdownLinkDestinationKindFfi::Web),
+        let asks = |url: &str, host: Option<&str>| MarkdownLinkVerdictFfi::External {
+            url: url.into(),
+            display_host: host.map(|host| MarkdownLinkDisplayHostFfi {
+                ascii: host.into(),
+                unicode: host.into(),
+            }),
+            confirmation_reasons: vec![MarkdownLinkConfirmationReasonFfi::LabelNotUrl],
+        };
+        let in_app = |url: &str| MarkdownLinkVerdictFfi::InApp { url: url.into() };
+        for (destination, classification, verdict) in [
+            (
+                "https://example.com",
+                MarkdownLinkDestinationKindFfi::Web,
+                asks("https://example.com/", Some("example.com")),
+            ),
             (
                 "mailto:a@example.com",
                 MarkdownLinkDestinationKindFfi::Contact,
+                asks("mailto:a@example.com", None),
             ),
-            ("marmot://group/abc", MarkdownLinkDestinationKindFfi::App),
-            ("nostr:npub1qqqqqq", MarkdownLinkDestinationKindFfi::Nostr),
-            ("/relative/path", MarkdownLinkDestinationKindFfi::Relative),
-            ("custom:payload", MarkdownLinkDestinationKindFfi::Unknown),
+            (
+                "marmot://group/abc",
+                MarkdownLinkDestinationKindFfi::App,
+                in_app("marmot://group/abc"),
+            ),
+            (
+                "nostr:npub1qqqqqq",
+                MarkdownLinkDestinationKindFfi::Nostr,
+                in_app("nostr:npub1qqqqqq"),
+            ),
+            (
+                "/relative/path",
+                MarkdownLinkDestinationKindFfi::Relative,
+                MarkdownLinkVerdictFfi::Inert,
+            ),
+            (
+                "custom:payload",
+                MarkdownLinkDestinationKindFfi::Unknown,
+                MarkdownLinkVerdictFfi::Inert,
+            ),
             (
                 "javascript:alert(1)",
                 MarkdownLinkDestinationKindFfi::Dangerous,
+                MarkdownLinkVerdictFfi::Inert,
             ),
             (
                 "nostr:ncryptsec1qqqqqq",
                 MarkdownLinkDestinationKindFfi::Sensitive,
+                MarkdownLinkVerdictFfi::Inert,
             ),
         ] {
             let document = parse_markdown_document(&format!(
@@ -762,7 +910,8 @@ mod tests {
                             children: vec![MarkdownInlineFfi::Strong {
                                 children: vec![text("label")]
                             }],
-                            classification
+                            classification,
+                            verdict,
                         },
                         text(" "),
                         MarkdownInlineFfi::Image {
@@ -778,6 +927,57 @@ mod tests {
                 "destination {destination}"
             );
         }
+    }
+
+    #[test]
+    fn bridges_every_confirmation_reason_and_both_host_forms() {
+        use MarkdownLinkConfirmationReasonFfi::*;
+        let verdicts = |input: &str| {
+            let document = parse_markdown_document(input);
+            let MarkdownBlockFfi::Paragraph { inlines } = &document.blocks[0] else {
+                panic!("expected paragraph");
+            };
+            inlines
+                .iter()
+                .filter_map(|inline| match inline {
+                    MarkdownInlineFfi::Link { verdict, .. }
+                    | MarkdownInlineFfi::Autolink { verdict, .. } => Some(verdict.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            verdicts("[x](https://u@xn--pple-43d.com:8080/) <http://u@10.0.0.1:81/\u{200B}>"),
+            [
+                MarkdownLinkVerdictFfi::External {
+                    url: "https://u@xn--pple-43d.com:8080/".into(),
+                    display_host: Some(MarkdownLinkDisplayHostFfi {
+                        ascii: "xn--pple-43d.com".into(),
+                        unicode: "\u{430}pple.com".into(),
+                    }),
+                    confirmation_reasons: vec![
+                        LabelNotUrl,
+                        InternationalizedHost,
+                        Userinfo,
+                        NonDefaultPort
+                    ],
+                },
+                MarkdownLinkVerdictFfi::External {
+                    url: "http://u@10.0.0.1:81/%E2%80%8B".into(),
+                    display_host: Some(MarkdownLinkDisplayHostFfi {
+                        ascii: "10.0.0.1".into(),
+                        unicode: "10.0.0.1".into(),
+                    }),
+                    confirmation_reasons: vec![
+                        LabelHiddenCharacters,
+                        IpAddressHost,
+                        NonPublicHost,
+                        Userinfo,
+                        NonDefaultPort
+                    ],
+                },
+            ]
+        );
     }
 
     #[test]
@@ -827,7 +1027,8 @@ mod tests {
                 ref url,
                 classification: MarkdownLinkDestinationKindFfi::App,
                 kind: MarkdownAutolinkKindFfi::Uri,
-            } if url == "marmot://profile/npub1abc"
+                verdict: MarkdownLinkVerdictFfi::InApp { url: ref route },
+            } if url == "marmot://profile/npub1abc" && route == url
         ));
     }
 
@@ -847,7 +1048,14 @@ mod tests {
                 ref url,
                 kind: MarkdownAutolinkKindFfi::Www,
                 classification: MarkdownLinkDestinationKindFfi::Web,
+                verdict: MarkdownLinkVerdictFfi::External {
+                    url: ref open,
+                    ref confirmation_reasons,
+                    ..
+                },
             } if url == "www.example.com/path"
+                && open == "https://www.example.com/path"
+                && confirmation_reasons.is_empty()
         ));
         assert!(matches!(
             inlines[2],
@@ -866,6 +1074,7 @@ mod tests {
             MarkdownInlineFfi::Autolink {
                 ref url,
                 classification: MarkdownLinkDestinationKindFfi::Dangerous,
+                verdict: MarkdownLinkVerdictFfi::Inert,
                 ..
             } if url == "javascript:alert(1)"
         ));

@@ -357,6 +357,41 @@ description. Keep the timestamp and typed style in display caches rather than
 persisting formatted strings. The native renderer is supplied by the host app,
 not this crate.
 
+#### Link safety
+
+Every `Link` and `Autolink` carries a `MarkdownLinkVerdictFfi` that decides what a tap does, so every client treats a
+hostile link the same way. This covers message text and the Nostr event text a host renders through `parseMarkdown`.
+Act on the verdict alone; do not reclassify the destination.
+
+- `Inert`: render the label as plain text with no tap action. Only `http`, `https` and `mailto` open outside the app,
+  and only the app's own routes open inside it. `tel:`, `intent:`, `file:`, `smb:`, `afp:`, `javascript:`, `data:`,
+  custom schemes, relative paths, private-key references and unparseable web URLs are all inert.
+- `InApp { url }`: a `marmot:`, `whitenoise:`, `whitenoise-staging:` or `nostr:` route, or a bare public Nostr entity.
+  Navigate without confirmation; any state change behind the route needs its own confirmation screen.
+- `External { url, displayHost, confirmationReasons }`: open `url`, never the source `dest`. It is the destination as
+  the WHATWG URL parser serializes it, so the host the user confirms is the host that opens even where platform URL
+  parsers disagree. With no reasons, open on tap. Otherwise show a confirmation naming `displayHost` (both `ascii` and
+  `unicode` when they differ; `url` for `mailto`, which has no host) and open only when the user confirms.
+
+`confirmationReasons` lists every reason that applies, in this order:
+
+| Reason | When |
+| --- | --- |
+| `LabelNotUrl` | The visible text is not the URL (below). |
+| `LabelHiddenCharacters` | The visible text has bidirectional controls, invisible characters or other control characters. |
+| `InternationalizedHost` | A host label is punycode (`xn--`). Every mixed-script host is internationalized. |
+| `IpAddressHost` | The host is an IPv4 or IPv6 literal, in any form the URL parser accepts (`0x7f.1` is `127.0.0.1`). |
+| `NonPublicHost` | The host is outside MDK's public address set, a single-label name, or a local-only name (`localhost`, `.local`, `.internal`, `home.arpa`). |
+| `Userinfo` | The URL has a user name or password before the host. |
+| `NonDefaultPort` | The URL names a port other than the scheme's default. |
+
+The visible text is the URL when, trimmed, it parses to exactly `url`, either as written or with the destination's
+scheme in front. `[example.com](https://example.com)` and `[HTTPS://Example.com](https://example.com/)` open on tap.
+A bare host counts only for that host's root, so `[github.com](https://github.com/someone/repo)` asks.
+`www.example.com` does not stand for `example.com`, an explicit `http://` label does not stand for an `https`
+destination, and text with whitespace or anything besides text, code and emphasis (an image, mention, timestamp or
+math) never counts as the URL. Autolinks show their own destination by construction.
+
 ### Compatibility
 
 Generated source, DTOs, enums, errors, headers and native code form one versioned contract.

@@ -10,15 +10,16 @@ use std::ffi::c_char;
 
 use marmot_uniffi::{
     MarkdownAlignmentFfi, MarkdownAutolinkKindFfi, MarkdownBlockFfi, MarkdownCodeBlockKindFfi,
-    MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkDestinationKindFfi, MarkdownListItemFfi,
-    MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi, MarkdownTableCellFfi,
-    MarkdownTimestampStyleFfi,
+    MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkConfirmationReasonFfi,
+    MarkdownLinkDestinationKindFfi, MarkdownLinkDisplayHostFfi, MarkdownLinkVerdictFfi,
+    MarkdownListItemFfi, MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi,
+    MarkdownTableCellFfi, MarkdownTimestampStyleFfi,
 };
 
 use crate::macros::{c_enum, c_mirror};
 use crate::memory::{
-    CFree, boxed, free_boxed, free_c_string, free_vec, owned_c_string, owned_opt_c_string,
-    owned_vec,
+    CFree, boxed, boxed_opt, free_boxed, free_c_string, free_vec, owned_c_string,
+    owned_opt_c_string, owned_vec,
 };
 
 c_enum! {
@@ -60,6 +61,103 @@ c_enum! {
         Unknown,
         Dangerous,
         Sensitive,
+    }
+}
+
+c_enum! {
+    /// Why an external link asks before opening.
+    MarmotMarkdownLinkConfirmationReason from MarkdownLinkConfirmationReasonFfi {
+        /// The visible text is not the destination URL.
+        LabelNotUrl,
+        /// The visible text contains bidirectional controls or invisible characters.
+        LabelHiddenCharacters,
+        /// The host has internationalized (punycode) labels.
+        InternationalizedHost,
+        /// The host is an IP address literal.
+        IpAddressHost,
+        /// The host is a private, loopback or special-purpose address, a
+        /// single-label name, or a local-only name.
+        NonPublicHost,
+        /// The URL carries a user name or password before the host.
+        Userinfo,
+        /// The URL names a port other than the scheme's default.
+        NonDefaultPort,
+    }
+}
+
+c_mirror! {
+    /// A link's host prepared for a confirmation. Show both forms when they differ.
+    MarmotMarkdownLinkDisplayHost from MarkdownLinkDisplayHostFfi {
+        /// Lowercase ASCII with punycode labels, or an IP literal.
+        str ascii,
+        /// Punycode decoded, bidirectional and invisible characters removed.
+        str unicode,
+    }
+}
+
+/// What tapping a rendered link does. Open the verdict's `url`, never the
+/// source destination.
+#[repr(C)]
+pub enum MarmotMarkdownLinkVerdict {
+    /// Render the label as plain text; the link never opens.
+    Inert,
+    /// One of the app's own routes; navigate in the app without confirmation.
+    InApp { url: *mut c_char },
+    /// An `http`, `https` or `mailto` link opened outside the app. With any
+    /// confirmation reason, show the host (or `url`) and open only after the
+    /// user confirms.
+    External {
+        url: *mut c_char,
+        /// Nullable; NULL for `mailto`.
+        display_host: *mut MarmotMarkdownLinkDisplayHost,
+        confirmation_reasons: *mut MarmotMarkdownLinkConfirmationReason,
+        confirmation_reasons_len: usize,
+    },
+}
+
+impl From<MarkdownLinkVerdictFfi> for MarmotMarkdownLinkVerdict {
+    fn from(value: MarkdownLinkVerdictFfi) -> Self {
+        match value {
+            MarkdownLinkVerdictFfi::Inert => Self::Inert,
+            MarkdownLinkVerdictFfi::InApp { url } => Self::InApp {
+                url: owned_c_string(url),
+            },
+            MarkdownLinkVerdictFfi::External {
+                url,
+                display_host,
+                confirmation_reasons,
+            } => {
+                let (confirmation_reasons, confirmation_reasons_len) =
+                    owned_vec(confirmation_reasons.into_iter().map(Into::into).collect());
+                Self::External {
+                    url: owned_c_string(url),
+                    display_host: boxed_opt(display_host.map(Into::into)),
+                    confirmation_reasons,
+                    confirmation_reasons_len,
+                }
+            }
+        }
+    }
+}
+
+impl CFree for MarmotMarkdownLinkVerdict {
+    unsafe fn free_in_place(&mut self) {
+        unsafe {
+            match self {
+                Self::Inert => {}
+                Self::InApp { url } => free_c_string(*url),
+                Self::External {
+                    url,
+                    display_host,
+                    confirmation_reasons,
+                    confirmation_reasons_len,
+                } => {
+                    free_c_string(*url);
+                    free_boxed(*display_host);
+                    free_vec(*confirmation_reasons, *confirmation_reasons_len);
+                }
+            }
+        }
     }
 }
 
@@ -129,6 +227,8 @@ pub enum MarmotMarkdownInline {
         children: *mut MarmotMarkdownInline,
         children_len: usize,
         classification: MarmotMarkdownLinkDestinationKind,
+        /// Owned, never NULL.
+        verdict: *mut MarmotMarkdownLinkVerdict,
     },
     Image {
         dest: *mut c_char,
@@ -142,6 +242,8 @@ pub enum MarmotMarkdownInline {
         url: *mut c_char,
         kind: MarmotMarkdownAutolinkKind,
         classification: MarmotMarkdownLinkDestinationKind,
+        /// Owned, never NULL.
+        verdict: *mut MarmotMarkdownLinkVerdict,
     },
     Math {
         content: *mut c_char,
@@ -200,6 +302,7 @@ impl From<MarkdownInlineFfi> for MarmotMarkdownInline {
                 title,
                 children,
                 classification,
+                verdict,
             } => {
                 let (children, children_len) = inline_vec(children);
                 Self::Link {
@@ -208,6 +311,7 @@ impl From<MarkdownInlineFfi> for MarmotMarkdownInline {
                     children,
                     children_len,
                     classification: classification.into(),
+                    verdict: boxed(verdict.into()),
                 }
             }
             MarkdownInlineFfi::Image {
@@ -229,10 +333,12 @@ impl From<MarkdownInlineFfi> for MarmotMarkdownInline {
                 url,
                 kind,
                 classification,
+                verdict,
             } => Self::Autolink {
                 url: owned_c_string(url),
                 kind: kind.into(),
                 classification: classification.into(),
+                verdict: boxed(verdict.into()),
             },
             MarkdownInlineFfi::Math { content } => Self::Math {
                 content: owned_c_string(content),
@@ -279,11 +385,13 @@ impl CFree for MarmotMarkdownInline {
                     title,
                     children,
                     children_len,
+                    verdict,
                     ..
                 } => {
                     free_c_string(*dest);
                     free_c_string(*title);
                     free_vec(*children, *children_len);
+                    free_boxed(*verdict);
                 }
                 Self::Image {
                     dest,
@@ -296,7 +404,10 @@ impl CFree for MarmotMarkdownInline {
                     free_c_string(*title);
                     free_vec(*alt, *alt_len);
                 }
-                Self::Autolink { url, .. } => free_c_string(*url),
+                Self::Autolink { url, verdict, .. } => {
+                    free_c_string(*url);
+                    free_boxed(*verdict);
+                }
                 Self::NostrMention { entity } | Self::NostrUri { entity } => entity.free_in_place(),
             }
         }
@@ -678,6 +789,16 @@ mod tests {
                                         content: "x".into(),
                                     }],
                                     classification: MarkdownLinkDestinationKindFfi::Web,
+                                    verdict: MarkdownLinkVerdictFfi::External {
+                                        url: "https://example.test/".into(),
+                                        display_host: Some(MarkdownLinkDisplayHostFfi {
+                                            ascii: "example.test".into(),
+                                            unicode: "example.test".into(),
+                                        }),
+                                        confirmation_reasons: vec![
+                                            MarkdownLinkConfirmationReasonFfi::LabelNotUrl,
+                                        ],
+                                    },
                                 }],
                             }],
                             checked: Some(true),
@@ -792,10 +913,32 @@ mod tests {
                 children,
                 children_len,
                 classification,
+                verdict,
             } = &**inlines
             else {
                 panic!("expected link")
             };
+            let MarmotMarkdownLinkVerdict::External {
+                url,
+                display_host,
+                confirmation_reasons,
+                confirmation_reasons_len,
+            } = &**verdict
+            else {
+                panic!("expected external verdict")
+            };
+            assert_eq!(
+                std::ffi::CStr::from_ptr(*url).to_bytes(),
+                b"https://example.test/"
+            );
+            assert_eq!(
+                std::ffi::CStr::from_ptr((**display_host).unicode).to_bytes(),
+                b"example.test"
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(*confirmation_reasons, *confirmation_reasons_len),
+                &[MarmotMarkdownLinkConfirmationReason::LabelNotUrl]
+            );
             assert_eq!(
                 std::ffi::CStr::from_ptr(*dest).to_bytes(),
                 b"https://example.test"

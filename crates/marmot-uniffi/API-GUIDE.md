@@ -910,6 +910,12 @@ locale/timezone/clock changes and resume, and refresh visible `Relative` nodes a
 time passes. See [Markdown rendering](README.md#markdown-rendering) for the style
 mapping and optional absolute-time tooltip/accessibility guidance.
 
+Each `Link` and `Autolink` carries a `MarkdownLinkVerdictFfi`: `Inert`, `InApp { url }`
+or `External { url, display_host, confirmation_reasons }`. Hosts open the verdict's
+`url` rather than the source destination, and confirm an external link first when
+`confirmation_reasons` is not empty. Render event text through this call to give
+its links the same verdicts. See [Link safety](README.md#link-safety).
+
 ### `Marmot::user_profile`
 
 **Current.**
