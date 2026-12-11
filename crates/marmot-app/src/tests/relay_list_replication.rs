@@ -85,12 +85,13 @@ async fn wait_for_setup_failure(
 
 /// The advertised relay acknowledges both lists and keeps nothing, while an
 /// unadvertised route relay keeps them. Inviters read the advertised relay,
-/// so setup must not report the account network-ready; after a restart with
-/// that relay keeping what it accepts, setup sends it the same signed lists
-/// and finishes, and a fresh reader resolves both lists there. Without the
-/// readback, setup finished on the acknowledgements alone.
+/// so setup must not report the account network-ready, and must keep
+/// waiting past its usual attempt limit: once that relay keeps what it
+/// accepts, setup sends it the same signed lists and finishes, and a fresh
+/// reader resolves both lists there. Without the readback, setup finished on
+/// the acknowledgements alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setup_waits_until_an_advertised_relay_serves_the_lists_across_restart() {
+async fn setup_waits_until_an_advertised_relay_serves_the_lists() {
     let directory = tempfile::tempdir().unwrap();
     let relay = per_relay_client();
     relay.set_relay_forgetful(ADVERTISED, true);
@@ -104,7 +105,10 @@ async fn setup_waits_until_an_advertised_relay_serves_the_lists_across_restart()
         .unwrap();
     let label = local.account.label.clone();
 
-    wait_for_setup_failure(&mut events).await;
+    // As many attempts as an ordinary setup failure gets.
+    for _ in 0..3 {
+        wait_for_setup_failure(&mut events).await;
+    }
     let acknowledged = list_ids(&relay, SECONDARY);
     assert!(
         acknowledged.iter().all(|ids| ids.len() == 1),
@@ -116,15 +120,8 @@ async fn setup_waits_until_an_advertised_relay_serves_the_lists_across_restart()
         AccountSetupReadiness::Publishing,
         "lists no advertised relay serves are not network readiness"
     );
-    runtime.shutdown().await;
-    drop(runtime);
-    drop(app);
 
     relay.set_relay_forgetful(ADVERTISED, false);
-    let app =
-        MarmotApp::with_relay(directory.path(), ADVERTISED).with_test_relay_client(relay.clone());
-    let runtime = MarmotAppRuntime::new(app);
-    runtime.start().await.unwrap();
     wait_for(
         "network readiness once the advertised relay keeps the lists",
         || runtime.account_setup_readiness(&label).unwrap() == AccountSetupReadiness::NetworkReady,
@@ -136,23 +133,7 @@ async fn setup_waits_until_an_advertised_relay_serves_the_lists_across_restart()
         acknowledged,
         "the advertised relay gets the original signed lists"
     );
-    for kind in LISTS {
-        let signed = relay
-            .attempted_events()
-            .into_iter()
-            .filter(|event| event.kind == kind)
-            .map(|event| event.id)
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(signed.len(), 1, "kind {kind} is resent, never re-signed");
-    }
-    assert_eq!(
-        AccountHome::open(directory.path())
-            .accounts()
-            .unwrap()
-            .len(),
-        1,
-        "repair keeps the one identity"
-    );
+    assert_one_signature_per_list(&relay);
     let reader_directory = tempfile::tempdir().unwrap();
     let reader = MarmotApp::with_relay(reader_directory.path(), ADVERTISED)
         .with_test_relay_client(relay.clone());
@@ -165,6 +146,78 @@ async fn setup_waits_until_an_advertised_relay_serves_the_lists_across_restart()
         .await
         .expect("a fresh reader resolves both lists");
     assert!(status.complete, "both lists resolve: {:?}", status.missing);
+    runtime.shutdown().await;
+}
+
+/// Setup only ever resends the lists it signed first.
+fn assert_one_signature_per_list(relay: &ScriptedPushRelayClient) {
+    for kind in LISTS {
+        let signed = relay
+            .attempted_events()
+            .into_iter()
+            .filter(|event| event.kind == kind)
+            .map(|event| event.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(signed.len(), 1, "kind {kind} is resent, never re-signed");
+    }
+}
+
+/// A restarted setup whose acknowledged bootstrap left an unreadable
+/// replication record rebuilds the record from what the relays serve: it
+/// does not finish on the missing evidence, and does not sign the original
+/// request again. Once the advertised relay keeps what it accepts, it gets
+/// the lists the route relay served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_setup_rebuilds_an_unreadable_record_from_the_relays() {
+    let directory = tempfile::tempdir().unwrap();
+    let relay = per_relay_client();
+    relay.set_relay_forgetful(ADVERTISED, true);
+    let app =
+        MarmotApp::with_relay(directory.path(), ADVERTISED).with_test_relay_client(relay.clone());
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe();
+    let local = runtime
+        .create_identity_local_ready(setup_request(&[ADVERTISED], &[ADVERTISED, SECONDARY]))
+        .await
+        .unwrap();
+    let label = local.account.label.clone();
+    wait_for_setup_failure(&mut events).await;
+    let acknowledged = list_ids(&relay, SECONDARY);
+    runtime.shutdown().await;
+    drop(runtime);
+    drop(app);
+    AccountHome::open(directory.path())
+        .set_relay_list_replication(&label, Some(b"{not a record"))
+        .unwrap();
+
+    let app =
+        MarmotApp::with_relay(directory.path(), ADVERTISED).with_test_relay_client(relay.clone());
+    let runtime = MarmotAppRuntime::new(app);
+    let mut events = runtime.subscribe();
+    runtime.start().await.unwrap();
+    wait_for_setup_failure(&mut events).await;
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::Publishing,
+        "a lost record is no evidence the advertised relay serves the lists"
+    );
+
+    relay.set_relay_forgetful(ADVERTISED, false);
+    wait_for(
+        "network readiness after the rebuilt record is served",
+        || runtime.account_setup_readiness(&label).unwrap() == AccountSetupReadiness::NetworkReady,
+    )
+    .await;
+    assert_eq!(list_ids(&relay, ADVERTISED), acknowledged);
+    assert_one_signature_per_list(&relay);
+    assert_eq!(
+        AccountHome::open(directory.path())
+            .accounts()
+            .unwrap()
+            .len(),
+        1,
+        "the rebuild keeps the one identity"
+    );
     runtime.shutdown().await;
 }
 
@@ -276,10 +329,10 @@ async fn unreachable_relays_leave_the_lists_owed_without_sending() {
     );
 }
 
-/// A newer list this account signs while the older one is still owed ends
-/// the older one's replication: it is never sent to the relay that missed it.
+/// A newer list this account signs replaces the owed one: the relay that
+/// missed the older list gets the newer one instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_newer_list_ends_replication_of_the_older_one() {
+async fn a_newer_list_replaces_the_owed_one() {
     let (_directory, app, relay, label) = bootstrap_app();
     relay.set_relay_down(SECONDARY, true);
     app.publish_generated_account_bootstrap(
@@ -300,13 +353,15 @@ async fn a_newer_list_ends_replication_of_the_older_one() {
     .unwrap();
 
     relay.set_relay_down(SECONDARY, false);
-    app.replicate_relay_lists(&label).await.unwrap();
+    assert_eq!(
+        app.replicate_relay_lists(&label).await.unwrap(),
+        RelayListAvailability::Served
+    );
 
+    let replicated = relay.served_by(SECONDARY, KIND_NIP65_RELAY_LIST);
+    assert_eq!(replicated.len(), 1);
     assert!(
-        relay
-            .served_by(SECONDARY, KIND_NIP65_RELAY_LIST)
-            .iter()
-            .all(|event| !older.contains(event)),
+        !older.contains(&replicated[0]),
         "the superseded list is not replicated"
     );
     assert_eq!(
@@ -315,5 +370,46 @@ async fn a_newer_list_ends_replication_of_the_older_one() {
             .len(),
         1,
         "the still-current inbox list is"
+    );
+}
+
+/// Lists count as served only on a relay the current NIP-65 list advertises.
+/// After a newer list moves the account to a relay that is down, the relay
+/// that served the older lists no longer establishes availability.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_list_decides_which_relays_establish_availability() {
+    let (_directory, app, relay, label) = bootstrap_app();
+    app.publish_generated_account_bootstrap(
+        &label,
+        AccountRelayListBootstrap::new(vec![endpoint(ADVERTISED)], Vec::new()),
+        &UserProfileMetadata::default(),
+    )
+    .await
+    .unwrap();
+    relay.set_relay_down(SECONDARY, true);
+    let _ = app
+        .publish_account_relay_list_kind(
+            &label,
+            "nip65",
+            vec![endpoint(SECONDARY)],
+            vec![endpoint(SECONDARY)],
+        )
+        .await;
+
+    assert_eq!(
+        app.replicate_relay_lists(&label).await.unwrap(),
+        RelayListAvailability::Unconfirmed,
+        "the no-longer-advertised relay does not count"
+    );
+
+    relay.set_relay_down(SECONDARY, false);
+    assert_eq!(
+        app.replicate_relay_lists(&label).await.unwrap(),
+        RelayListAvailability::Served
+    );
+    assert!(
+        LISTS
+            .iter()
+            .all(|kind| relay.served_by(SECONDARY, *kind).len() == 1)
     );
 }

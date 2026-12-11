@@ -1236,9 +1236,11 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   a kind a complete read proved absent (mdk#2550).
 - Never count a relay-list acknowledgement as availability (mdk#4202). Generated setup records the exact signed lists
   and their relays (`src/relay_list_replication.rs`, kept by `AccountHome::set_relay_list_replication`) before
-  sending them, and finishes only once a read shows an advertised relay serving both. Setup owns the record while its
-  journal exists; afterwards maintenance runs the pass. Resend only the recorded signed event, only to a relay whose
-  read finished without it, and never once the account signed a newer list.
+  sending them, and finishes only once a read shows a relay the current NIP-65 list advertises serving both current
+  lists. Setup owns the record while its journal exists, waits on it without an attempt limit, and rebuilds a missing
+  one from what the relays serve instead of republishing; afterwards maintenance runs the pass. Every relay-list
+  signature passes through `sign_replaceable_identity_event*`, which makes a newer list the one owed. Resend only the
+  recorded signed event, and only to a relay whose read finished without it.
 - Keep CLI presentation out of this crate.
 - Keep the Nostr user directory app-facing and pubkey-keyed. It may cache local-account links, profile metadata, follow
   lists, relay lists, and KeyPackages. Web-of-trust search may traverse the live follow graph, but traversal is bounded

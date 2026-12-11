@@ -10127,16 +10127,18 @@ impl AccountManager {
             {
                 profile = cached;
             }
-            // An acknowledged bootstrap whose replication record is gone (one
-            // from before mdk#4202, or lost) proves nothing a relay serves:
-            // republish it below as for a lost projection.
-            if status.complete
-                && self
-                    .app
-                    .account_home()
-                    .relay_list_replication(&account.label)?
-                    .is_some()
-            {
+            if status.complete {
+                // An acknowledged bootstrap without a readable replication
+                // record (one from before mdk#4202, or damaged) proves
+                // nothing a relay serves. Rebuild the record from what the
+                // relays serve rather than republish the original request,
+                // which could overwrite a newer list.
+                if !self.app.relay_list_replication_recorded(&account.label)? {
+                    self.shared.lifecycle().ensure_running()?;
+                    self.app
+                        .rebuild_relay_list_replication(&account.label, &bootstrap, &status)
+                        .await?;
+                }
                 // A prior attempt may have failed after confirming bootstrap
                 // but before scheduling its best-effort indexer copy.
                 match self
@@ -10226,13 +10228,17 @@ impl AccountManager {
     async fn require_relay_lists_served(&self, label: &str) -> Result<(), AppError> {
         self.shared.lifecycle().ensure_running()?;
         match self.app.replicate_relay_lists(label).await? {
+            crate::relay_list_replication::RelayListAvailability::Served => Ok(()),
             crate::relay_list_replication::RelayListAvailability::Unconfirmed => {
                 Err(AppError::Publish(
                     "no advertised relay serves the account's relay lists yet".into(),
                 ))
             }
-            crate::relay_list_replication::RelayListAvailability::Served
-            | crate::relay_list_replication::RelayListAvailability::Untracked => Ok(()),
+            // Setup records the lists before it sends them; a missing record
+            // proves nothing, so the next attempt rebuilds it.
+            crate::relay_list_replication::RelayListAvailability::Untracked => Err(
+                AppError::Publish("the account's relay-list replication record is missing".into()),
+            ),
         }
     }
 

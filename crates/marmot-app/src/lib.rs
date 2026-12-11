@@ -3336,6 +3336,51 @@ impl MarmotApp {
         })
     }
 
+    /// Sign fresh kind 10002 and 10050 events declaring `status`'s relays,
+    /// with their read and write roles, after this account's timestamp floor.
+    pub(crate) async fn sign_relay_lists_from_status(
+        &self,
+        label: &str,
+        status: &AccountRelayListStatus,
+    ) -> Result<Vec<NostrTransportEvent>, AppError> {
+        let operational = status
+            .bootstrap_relays
+            .iter()
+            .cloned()
+            .map(TransportEndpoint)
+            .collect::<Vec<_>>();
+        let account = self.account_home().account(label)?;
+        let nostr_signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
+        let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
+        let nip65_event = NostrNip65RelayListPublication {
+            account_id: account_id.clone(),
+            relays: nip65_relay_set_from_state(&status.nip65),
+            publish_endpoints: operational.clone(),
+        }
+        .to_event()?;
+        let inbox_event = NostrAccountRelayListPublication {
+            account_id,
+            list_kind: NostrAccountRelayListKind::Inbox,
+            relays: status
+                .inbox
+                .relays
+                .iter()
+                .cloned()
+                .map(TransportEndpoint)
+                .collect(),
+            publish_endpoints: operational,
+        }
+        .to_event()?;
+        let mut events = Vec::with_capacity(2);
+        for event in [nip65_event, inbox_event] {
+            events.push(
+                self.sign_replaceable_identity_event(label, nostr_signer.clone(), &event)
+                    .await?,
+            );
+        }
+        Ok(events)
+    }
+
     /// Rebuild replaceable public directory records after a confirmed setup
     /// phase is resumed. This does not republish the operational bootstrap.
     pub(crate) async fn prepare_generated_account_indexer_copy(
@@ -3375,34 +3420,7 @@ impl MarmotApp {
         let signer = self.account_signer_for_summary(&account)?;
         let nostr_signer = signer.as_nostr_signer();
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
-        let mut events = Vec::with_capacity(3);
-        let nip65_event = NostrNip65RelayListPublication {
-            account_id: account_id.clone(),
-            relays: nip65_relay_set_from_state(&status.nip65),
-            publish_endpoints: operational.clone(),
-        }
-        .to_event()?;
-        events.push(
-            self.sign_replaceable_identity_event(label, nostr_signer.clone(), &nip65_event)
-                .await?,
-        );
-        let inbox_event = NostrAccountRelayListPublication {
-            account_id: account_id.clone(),
-            list_kind: NostrAccountRelayListKind::Inbox,
-            relays: status
-                .inbox
-                .relays
-                .iter()
-                .cloned()
-                .map(TransportEndpoint)
-                .collect(),
-            publish_endpoints: operational,
-        }
-        .to_event()?;
-        events.push(
-            self.sign_replaceable_identity_event(label, nostr_signer.clone(), &inbox_event)
-                .await?,
-        );
+        let mut events = self.sign_relay_lists_from_status(label, status).await?;
         let profile_event = NostrTransportEvent::new_unsigned(
             account.account_id_hex.clone(),
             KIND_NOSTR_METADATA,
@@ -4057,7 +4075,9 @@ impl MarmotApp {
         )? {
             Ok(created_at) | Err(created_at) => created_at,
         };
-        sign_replaceable_identity_event_at(signer, event, created_at).await
+        let signed = sign_replaceable_identity_event_at(signer, event, created_at).await?;
+        self.adopt_relay_list_replication_event(account_ref, &signed)?;
+        Ok(signed)
     }
 
     /// Sign a replaceable identity event only if the effective timestamp
@@ -4075,7 +4095,9 @@ impl MarmotApp {
         let created_at = self
             .reserve_replaceable_identity_created_at_within(account_ref, event, max_created_at)?
             .map_err(on_exceeded)?;
-        sign_replaceable_identity_event_at(signer, event, created_at).await
+        let signed = sign_replaceable_identity_event_at(signer, event, created_at).await?;
+        self.adopt_relay_list_replication_event(account_ref, &signed)?;
+        Ok(signed)
     }
 
     fn read_replaceable_identity_floor_locked(
