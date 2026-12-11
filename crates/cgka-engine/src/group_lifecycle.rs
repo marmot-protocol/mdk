@@ -310,7 +310,7 @@ pub(crate) const ENCRYPTED_MEDIA_EXPORTER_SNAPSHOT_KEY: &str =
 /// legacy creation disarms it after handing the staged group to its pending
 /// publish lifecycle. Until then no caller has received the group id and no
 /// transport work has escaped.
-struct NewGroupCleanupGuard<S: StorageProvider> {
+pub(crate) struct NewGroupCleanupGuard<S: StorageProvider> {
     storage: Arc<S>,
     wall_clock: Arc<dyn cgka_traits::maintenance::WallClock>,
     group_id: GroupId,
@@ -318,7 +318,7 @@ struct NewGroupCleanupGuard<S: StorageProvider> {
 }
 
 impl<S: StorageProvider> NewGroupCleanupGuard<S> {
-    fn arm(
+    pub(crate) fn arm(
         storage: Arc<S>,
         wall_clock: Arc<dyn cgka_traits::maintenance::WallClock>,
         group_id: GroupId,
@@ -331,7 +331,7 @@ impl<S: StorageProvider> NewGroupCleanupGuard<S> {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }

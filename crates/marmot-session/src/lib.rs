@@ -51,8 +51,9 @@ pub use runtime::{
 };
 pub use session::{
     CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,
-    PublishWork, QueuedIntentRef, RatchetTreeCustodyReconcileSummary, SessionConfig,
-    SessionEffects, SessionError, SessionOpenTimings, SessionPreparedFoundingCreate, SessionResult,
+    PublishWork, QueuedIntentRef, RatchetTreeCustodyReconcileSummary,
+    ReInitPhase2InlineMeasurement, SessionConfig, SessionEffects, SessionError, SessionOpenTimings,
+    SessionPreparedFoundingCreate, SessionPreparedReInitPhase2, SessionResult,
 };
 // The session and the types only its own API hands out, for tests that drive
 // it directly. Production reaches the session only through the runtime.

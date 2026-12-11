@@ -543,6 +543,20 @@ mod reinit_auto_upgrade {
         }
     }
 
+    /// A host that completes Phase 2 itself (mdk#4191) takes none while
+    /// maintenance is paused, and the Phase 2 stays owed for resume.
+    #[tokio::test]
+    async fn a_host_takes_no_owed_phase2_while_maintenance_is_paused() {
+        let (mut fixture, _, _) = settled_direct_message().await;
+        let group_id = fixture.group_id.clone();
+        let runtime = &mut fixture.alice.runtime;
+        runtime.set_reinit_phase2_by_host(true);
+        runtime.pause_maintenance();
+        assert!(runtime.take_owed_reinit_phase2().is_empty());
+        runtime.resume_maintenance();
+        assert_eq!(runtime.take_owed_reinit_phase2(), vec![group_id]);
+    }
+
     const BOTH_SUITES: [u16; 2] = [DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE];
 
     /// Two admins that both upgrade a group commit their `ReInit`s at the

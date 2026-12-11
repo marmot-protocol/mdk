@@ -2743,11 +2743,6 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::ingest::IngestOutcome;
     use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
-    use cgka_traits::ratchet_tree_reference::{
-        RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL, RATCHET_TREE_REFERENCE_VERSION,
-        RatchetTreeReference,
-    };
-    use sha2::{Digest, Sha256};
     use transport_nostr_peeler::{KIND_MARMOT_PQ_WELCOME_RUMOR, NostrMlsPeeler};
 
     const PQ_SUITE_ID: u16 = 0x0020;
@@ -3015,53 +3010,37 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
         alice
             .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
             .unwrap();
-        let mut phase2 = alice
-            .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
-            .unwrap();
+        let (phase2, ext_blob_sha256) = if inline_ratchet_tree {
+            (alice.complete_reinit_phase2(&old_gid).unwrap(), None)
+        } else {
+            // Alice's engine stages the encrypted tree; Blossom serves it.
+            let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
+            let sha256 = *prepared.blob_sha256();
+            let staged = alice.outbound_ratchet_tree_blob(&sha256).unwrap().unwrap();
+            blossom.set_bytes(&sha256, staged.ciphertext.clone());
+            alice
+                .attach_staged_ratchet_tree_locators(&sha256, &[blossom.locator(&sha256)])
+                .unwrap();
+            let mut phase2 = alice.commit_prepared_reinit_phase2(prepared, None).unwrap();
+            let reference = alice
+                .outbound_ratchet_tree_blob(&sha256)
+                .unwrap()
+                .unwrap()
+                .to_reference(unix_now_seconds() + 86_400)
+                .unwrap();
+            for w in &mut phase2.welcomes {
+                if let Some(meta) = &mut w.metadata {
+                    meta.ratchet_tree_reference = Some(reference.clone());
+                }
+            }
+            (phase2, Some(sha256))
+        };
         assert_eq!(
             phase2.external_ratchet_tree.is_none(),
             inline_ratchet_tree,
             "the external-tree iteration must exercise the hold and fetch path"
         );
         let new_gid = phase2.new_group_id.clone();
-
-        let ext_tree_opt = phase2.external_ratchet_tree.clone();
-        let ext_blob_sha256 = if let Some(tree_bytes) = ext_tree_opt.as_deref() {
-            let new_mls = openmls::group::MlsGroup::load(
-                alice_storage.mls_storage(),
-                &openmls::group::GroupId::from_slice(new_gid.as_slice()),
-            )
-            .unwrap()
-            .unwrap();
-            let c = new_crypto();
-            let secret = new_mls
-                .export_secret(
-                    &c,
-                    RATCHET_TREE_EXPORTER_LABEL,
-                    RATCHET_TREE_EXPORTER_CONTEXT,
-                    32,
-                )
-                .unwrap();
-            let tree_key = RatchetTreeBlobKey::try_from_slice(secret.as_slice()).unwrap();
-            let blob = encrypt_ratchet_tree_blob(tree_bytes, &tree_key, [0x77; 12]).unwrap();
-            let sha256: [u8; 32] = Sha256::digest(&blob).into();
-            blossom.set_bytes(&sha256, blob.clone());
-            let reference = RatchetTreeReference {
-                version: RATCHET_TREE_REFERENCE_VERSION,
-                blob_sha256: sha256,
-                blob_size: blob.len() as u32,
-                available_until: unix_now_seconds() + 86_400,
-                locators: vec![blossom.locator(&sha256)],
-            };
-            for w in &mut phase2.welcomes {
-                if let Some(meta) = &mut w.metadata {
-                    meta.ratchet_tree_reference = Some(reference.clone());
-                }
-            }
-            Some(sha256)
-        } else {
-            None
-        };
 
         let w_bob = phase2
             .welcomes
@@ -3256,4 +3235,306 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             "Bob must decrypt post-ReInit 0x0020 messages through MarmotApp"
         );
     }
+}
+
+/// mdk#4191: once a post-quantum `ReInit` settles, Phase 2 of a group whose
+/// inline successor Welcome passes 64 KiB runs in the creator app's
+/// maintenance and puts `G_new`'s ratchet tree on Blossom, and a member's app
+/// joins `G_new` by fetching it. Alice's group is built and moved through
+/// Phase 1 with an engine on her app's storage; 24 bare engines stand in for
+/// the other members and only answer the `kind 462`.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_reinit_phase2_over_64_kib_uploads_the_tree_to_blossom_and_a_member_joins() {
+    use cgka_engine::{EngineBuilder, OsEntropy};
+    use cgka_traits::CgkaEngine as _;
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    use cgka_traits::SystemWallClock;
+    use cgka_traits::app_components::{
+        AppComponentData, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
+        default_group_components, encode_nostr_routing_v1,
+    };
+    use cgka_traits::app_event::MarmotAppEvent;
+    use cgka_traits::engine::{CreateGroupRequest, SendResult};
+    use cgka_traits::group::ProtocolProfile;
+    use cgka_traits::ingest::IngestOutcome;
+    use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
+    use transport_nostr_peeler::NostrMlsPeeler;
+
+    const PQ_SUITE_ID: u16 = 0x0020;
+    const SYNTHETIC_MEMBERS: usize = 24;
+
+    let blossom = LocalBlossomServer::start().await;
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let config = MarmotAppConfig::white_noise()
+        .with_deployment(MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.base_url()],
+            ..MarmotDeployment::white_noise()
+        })
+        .with_dev_settlement_quiescence_ms(0)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
+    let open_app = |dir: &tempfile::TempDir| {
+        let mut app =
+            MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config.clone())
+                .with_test_relay_client(relay.clone())
+                .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            None,
+            relay.clone(),
+            fetcher.clone(),
+            false,
+        );
+        app
+    };
+    let engine_on = |storage: SqliteAccountStorage, keys: &Keys, components: Vec<u16>| {
+        EngineBuilder::new(storage)
+            .identity(keys.public_key().to_bytes().to_vec())
+            .account_identity_proof_signer(Arc::new(CountingExternalSigner {
+                keys: keys.clone(),
+                counters: Arc::new(SignerCounters::default()),
+            }))
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(app_feature_registry())
+            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
+            .supported_app_components(components)
+            .peeler(Box::new(NostrMlsPeeler::new(
+                Arc::new(OsEntropy),
+                Arc::new(SystemWallClock),
+            )))
+            .build()
+            .unwrap()
+    };
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let alice_home = AccountHome::open(alice_dir.path());
+    let alice_id = alice_home.create_account("alice").unwrap().account_id_hex;
+    let alice_keys = alice_home.load_signing_keys("alice").unwrap();
+    let alice_member = MemberId::new(hex::decode(&alice_id).unwrap());
+    let alice_sealer =
+        NostrInboxSealer::new(Arc::new(alice_keys.clone()), Arc::new(SystemWallClock));
+    let alice_app = open_app(&alice_dir);
+
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob_home = AccountHome::open(bob_dir.path());
+    let bob_id = bob_home.create_account("bob").unwrap().account_id_hex;
+    let bob_keys = bob_home.load_signing_keys("bob").unwrap();
+    let bob_app = open_app(&bob_dir);
+    remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
+    remember_test_member_inbox(&alice_app, &bob_id, "wss://relay.example");
+
+    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
+        .await
+        .unwrap();
+    let bob_kp = bob.publish_key_package().await.unwrap();
+    // Open Alice's account once so her app owns its storage, then drive the
+    // group up to Phase 2 with an engine on it.
+    drop(
+        crate::client::boxed(|| alice_app.client("alice"))
+            .await
+            .unwrap(),
+    );
+    let alice_storage = alice_app.account_storage("alice").unwrap();
+    let mut alice = engine_on(
+        alice_storage.clone(),
+        &alice_keys,
+        alice_app.supported_app_component_ids(),
+    );
+
+    let mut member_components = default_group_components();
+    member_components.extend([GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID]);
+    let mut members = Vec::with_capacity(SYNTHETIC_MEMBERS);
+    let mut member_kps = vec![bob_kp];
+    for index in 0..SYNTHETIC_MEMBERS {
+        let keys = Keys::generate();
+        let mut engine = engine_on(
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            &keys,
+            member_components.iter().copied().collect(),
+        );
+        let mut kp = engine.fresh_key_package().unwrap();
+        kp.source = Some(cgka_traits::engine::KeyPackageSource {
+            event_id: MessageId::new(vec![u8::try_from(index).unwrap(); 32]),
+        });
+        member_kps.push(kp);
+        remember_test_member_inbox(
+            &alice_app,
+            &keys.public_key().to_hex(),
+            "wss://relay.example",
+        );
+        members.push((keys, engine));
+    }
+
+    let routing = encode_nostr_routing_v1(
+        &NostrRoutingV1::new([0x41; 32], vec!["wss://relay.example".into()]).unwrap(),
+    )
+    .unwrap();
+    let (old_gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "pq phase 2 over 64 KiB".into(),
+            description: String::new(),
+            members: member_kps,
+            required_features: vec![],
+            app_components: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: routing,
+            }],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    for welcome in &welcomes {
+        let sealed = alice_sealer.seal_welcome(welcome).await.unwrap();
+        if welcome.recipient.as_slice() == hex::decode(&bob_id).unwrap() {
+            let event = NostrTransportEvent::from_transport_message(&sealed).unwrap();
+            deliver_event_at(&mut bob, &event, Timestamp(unix_now_seconds())).await;
+            continue;
+        }
+        let (keys, engine) = members
+            .iter_mut()
+            .find(|(keys, _)| welcome.recipient.as_slice() == keys.public_key().to_bytes())
+            .unwrap();
+        let unsealed = NostrInboxSealer::new(Arc::new(keys.clone()), Arc::new(SystemWallClock))
+            .unseal(&sealed)
+            .await
+            .unwrap();
+        assert_eq!(engine.join_welcome(sealed, unsealed).unwrap(), old_gid);
+    }
+    bob.sync().await.unwrap();
+    bob.accept_group_invite(&old_gid).unwrap();
+    drop(bob);
+
+    // Every member answers Alice's kind 462 with a 0x0020 offer.
+    let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
+    let request_id = "cd".repeat(32);
+    let SendResult::ApplicationMessage { msg: request, .. } = alice
+        .send_reinit_key_package_request(&old_gid, pq_suite, Some(request_id.clone()))
+        .unwrap()
+    else {
+        panic!("expected kind 462 ApplicationMessage");
+    };
+    let alice_leaf = openmls::group::MlsGroup::load(
+        alice_storage.mls_storage(),
+        &openmls::group::GroupId::from_slice(old_gid.as_slice()),
+    )
+    .unwrap()
+    .unwrap()
+    .own_leaf_index()
+    .u32();
+    let request_event = MarmotAppEvent::new(
+        alice_id.clone(),
+        unix_now_seconds(),
+        cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
+        Vec::new(),
+        cgka_engine::reinit::ReInitKeyPackageRequestV1::new(PQ_SUITE_ID, request_id)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    );
+    let mut bob_engine = engine_on(
+        bob_app.account_storage("bob").unwrap(),
+        &bob_keys,
+        bob_app.supported_app_component_ids(),
+    );
+    bob_engine.hydrate_all_stored_groups().unwrap();
+    for engine in std::iter::once(&mut bob_engine).chain(members.iter_mut().map(|(_, e)| e)) {
+        assert_eq!(
+            engine.ingest(request.clone()).unwrap(),
+            IngestOutcome::Processed
+        );
+        let Some(SendResult::ApplicationMessage { msg: offer, .. }) = engine
+            .respond_to_reinit_request(&old_gid, alice_leaf, &alice_member, &request_event)
+            .unwrap()
+        else {
+            panic!("expected a kind 463 offer");
+        };
+        assert_eq!(alice.ingest(offer).unwrap(), IngestOutcome::Processed);
+    }
+    drop(bob_engine);
+
+    // Alice commits and settles Phase 1; her app now owes Phase 2.
+    let SendResult::GroupEvolution {
+        msg: phase1,
+        pending,
+        ..
+    } = alice
+        .prepare_reinit_commit(&old_gid, pq_suite, None)
+        .unwrap()
+    else {
+        panic!("expected the Phase 1 ReInit Commit");
+    };
+    alice.confirm_published(pending).unwrap();
+    alice
+        .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+        .unwrap();
+    drop(alice);
+
+    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
+        .await
+        .unwrap();
+    let inline = alice
+        .runtime
+        .measure_reinit_phase2_inline_welcomes(&old_gid)
+        .unwrap()
+        .expect("Phase 2 is owed");
+    assert!(
+        inline
+            .welcomes
+            .iter()
+            .any(|welcome| alice.runtime.sealed_welcome_len(welcome)
+                > RATCHET_TREE_INLINE_THRESHOLD_BYTES),
+        "the inline Phase 2 Welcome must pass 64 KiB"
+    );
+    alice.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        blossom.put_count(),
+        1,
+        "Phase 2 uploads G_new's ratchet tree"
+    );
+    let new_gid = alice
+        .runtime
+        .reinit_successor(&old_gid)
+        .unwrap()
+        .expect("G_old is reinitialized")
+        .successor_group_id;
+    assert_eq!(
+        alice.runtime.group_ciphersuite_id(&new_gid).unwrap(),
+        PQ_SUITE_ID
+    );
+    let new_gid_hex = hex::encode(new_gid.as_slice());
+    assert!(
+        alice_app.group("alice", &new_gid_hex).unwrap().is_some(),
+        "Alice's chat moves to G_new"
+    );
+
+    // Bob settles Phase 1, then fetches the tree and joins G_new.
+    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
+        .await
+        .unwrap();
+    let phase1 = NostrTransportEvent::from_transport_message(&phase1).unwrap();
+    deliver_event_at(&mut bob, &phase1, Timestamp(unix_now_seconds())).await;
+    bob.sync().await.unwrap();
+    // Phase 1 settles on the engine's convergence clock, which `MarmotApp`
+    // has no seam for, so wait the pinned v1 quiescence window out for real.
+    tokio::time::sleep(Duration::from_millis(
+        marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 50,
+    ))
+    .await;
+    bob.retry_group_convergence(&old_gid).await.unwrap();
+    let mut cursor = 0;
+    deliver_new_events(&mut bob, &relay, &mut cursor).await;
+    bob.sync().await.unwrap();
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    let bob_new_group = bob_app
+        .group("bob", &new_gid_hex)
+        .unwrap()
+        .expect("Bob joins G_new with the fetched ratchet tree");
+    assert!(!bob_new_group.pending_confirmation);
+    assert_eq!(
+        bob.runtime.group_ciphersuite_id(&new_gid).unwrap(),
+        PQ_SUITE_ID
+    );
 }
