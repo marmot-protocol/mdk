@@ -67,6 +67,10 @@ c_mirror! {
         /// not identity authentication or proof of permanent loss. False
         /// means no affirmative local context, not that it was never linked.
         copy previously_linked_here: bool,
+        /// Its KeyPackage carries another post-quantum key than the
+        /// account's: contacts will see a security warning until it is
+        /// linked from this device. Set only while linking would fix it.
+        copy other_pq_key: bool,
     }
 }
 
@@ -90,6 +94,7 @@ mod tests {
                 signed_in: true,
                 state: marmot_app::UnrecognizedSignInState::Prompt,
                 previously_linked_here: true,
+                other_pq_key: true,
             }
             .into(),
             UnrecognizedSignInFfi {
@@ -102,6 +107,7 @@ mod tests {
                 state: UnrecognizedSignInStateFfi::LinkedElsewhere,
                 linked_by_slot_id_hex: Some("ef".repeat(32)),
                 previously_linked_here: false,
+                other_pq_key: false,
             },
         ]));
         unsafe {
@@ -112,12 +118,20 @@ mod tests {
                 "White Noise"
             );
             assert_eq!((first.appeared_at, first.last_seen_at), (7, 9));
-            assert!(first.before_this_device && first.signed_in && first.previously_linked_here);
+            assert!(
+                first.before_this_device
+                    && first.signed_in
+                    && first.previously_linked_here
+                    && first.other_pq_key
+            );
             assert_eq!(first.state, MarmotUnrecognizedSignInState::Prompt);
             assert!(first.linked_by_slot_id_hex.is_null());
             let second = &*(*list).items.add(1);
             assert!(
-                !second.before_this_device && !second.signed_in && !second.previously_linked_here
+                !second.before_this_device
+                    && !second.signed_in
+                    && !second.previously_linked_here
+                    && !second.other_pq_key
             );
             assert_eq!(second.state, MarmotUnrecognizedSignInState::LinkedElsewhere);
             assert_eq!(

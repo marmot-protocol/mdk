@@ -2,9 +2,12 @@
 //! mdk#4174): a device linked into a post-quantum device group takes its
 //! linker's `ML-DSA-44` seed, so peers see one key for the account, and a
 //! seed from anyone else, for another key, or over a classical device group
-//! is refused.
+//! is refused. An unlinked sign-in under another key is flagged where linking
+//! it would hand it the account's key (mdk#4241).
 
 use super::*;
+use std::collections::BTreeMap;
+
 use cgka_traits::app_components::ML_DSA_44_PUBLIC_KEY_LEN;
 
 const KIND_ACCOUNT_PQ_SEED: u64 = 478;
@@ -51,6 +54,19 @@ fn seed_content(to: &Device, seed: &[u8; 32]) -> String {
     )
 }
 
+/// Whether `device`'s check flags each sign-in it lists as holding another
+/// post-quantum key than the account's, by slot.
+async fn other_pq_key_flags(device: &mut Device) -> BTreeMap<String, bool> {
+    boxed(|| device.client.check_sign_ins()).await.unwrap();
+    device
+        .client
+        .unrecognized_sign_ins()
+        .unwrap()
+        .into_iter()
+        .map(|sign_in| (sign_in.slot_id_hex, sign_in.other_pq_key))
+        .collect()
+}
+
 /// Each device in turn reads what the relay holds and runs a maintenance
 /// pass, `rounds` times.
 fn passes<'a>(
@@ -93,6 +109,14 @@ async fn a_classical_device_group_never_carries_the_account_seed() {
 
     assert_eq!(own_pq_key(&laptop, SUITE), laptop_key);
     assert_ne!(stored_seed(&laptop), seed);
+
+    // Linking over it would not hand the account's key over, so an unlinked
+    // sign-in under its own key is not flagged.
+    let tablet = another_alice_device(&relay, &phone).await;
+    assert_eq!(
+        other_pq_key_flags(&mut phone).await,
+        BTreeMap::from([(tablet.slot_hex(), false)])
+    );
 }
 
 #[cfg(feature = "pq-ciphersuites-experimental")]
@@ -267,6 +291,49 @@ mod post_quantum {
         assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
         let laptop = reopen(laptop).await;
         assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+    }
+
+    /// An unlinked sign-in under its own key is flagged; one already holding
+    /// the account's key is not. A linked device that has not taken the
+    /// account's key yet flags nothing, since its own key is about to change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unlinked_sign_in_under_another_key_is_flagged_where_linking_fixes_it() {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        assert_ne!(own_pq_key(&laptop, PQ_SUITE), own_pq_key(&phone, PQ_SUITE));
+        let alice = AccountHome::open(phone._dir.path())
+            .account("alice")
+            .unwrap()
+            .account_id_hex;
+        let secret = AccountHome::open(phone._dir.path())
+            .load_signing_keys("alice")
+            .unwrap()
+            .secret_key()
+            .to_secret_hex();
+
+        let mut tablet =
+            alice_pq_device(&relay, tempfile::tempdir().unwrap(), &alice, Some(&secret)).await;
+        let watch_dir = tempfile::tempdir().unwrap();
+        AccountHome::open(watch_dir.path())
+            .import_account("alice", &secret)
+            .unwrap();
+        crate::tests::share_account_pq_key(
+            &AccountHome::open(phone._dir.path()),
+            &AccountHome::open(watch_dir.path()),
+            "alice",
+        );
+        let mut watch = alice_pq_device(&relay, watch_dir, &alice, None).await;
+        published_key_package(&mut tablet.client, &relay).await;
+        published_key_package(&mut watch.client, &relay).await;
+
+        let flags = BTreeMap::from([(tablet.slot_hex(), true), (watch.slot_hex(), false)]);
+        assert_eq!(other_pq_key_flags(&mut phone).await, flags);
+        assert_eq!(
+            other_pq_key_flags(&mut laptop).await,
+            BTreeMap::from([(tablet.slot_hex(), false), (watch.slot_hex(), false)]),
+            "the laptop still signs with its own key"
+        );
     }
 
     /// A linked device refuses a seed for any key but its linker's leaf key,

@@ -65,7 +65,7 @@ pub struct PeerPqKeyAlert {
 }
 
 /// The key of `pq_pubkey`, if it is one.
-fn key_hash(pq_pubkey: Option<&[u8]>) -> Option<PqKeyHash> {
+pub(super) fn key_hash(pq_pubkey: Option<&[u8]>) -> Option<PqKeyHash> {
     let key: &[u8; ML_DSA_44_PUBLIC_KEY_LEN] = pq_pubkey?.try_into().ok()?;
     Some(pq_pubkey_hash(key))
 }

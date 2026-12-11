@@ -728,8 +728,8 @@ See the [shared move guidance](../marmot-uniffi/README.md#moving-this-device-to-
 `marmot_reset_device_group_for_repair` is the explicit local reset action; free its returned snapshot with
 `marmot_device_link_snapshot_free`. Offer it when `MarmotDeviceLinkSnapshot.device_group_stalled` is set (rebuild
 against the matching header/library: the field is appended). Follow the [shared reset and admission limits](../marmot-uniffi/README.md#explicit-local-device-group-reset-before-fresh-pairing).
-The additive `MarmotUnrecognizedSignIn.previously_linked_here` is qualified local context; rebuild against the matching
-header/library. See [shared sign-in guidance](../marmot-uniffi/README.md#unrecognized-sign-ins).
+The additive `MarmotUnrecognizedSignIn.previously_linked_here` is qualified local context, and the appended
+`other_pq_key` flags a sign-in under another post-quantum key; rebuild against the matching header/library. See [shared sign-in guidance](../marmot-uniffi/README.md#unrecognized-sign-ins).
 
 `marmot_chat_history_imports` blocks on the account worker and writes an owned `MarmotChatHistoryImportList`; free it
 with `marmot_chat_history_import_list_free`. Each entry's tagged `state` is `Receiving` or `Imported`. Imported

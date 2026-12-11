@@ -497,6 +497,8 @@ mod migration_0252_push_v2_state;
 mod migration_0253_held_chat_avatars;
 #[path = "migrations/0254_peer_pq_key_pins.rs"]
 mod migration_0254_peer_pq_key_pins;
+#[path = "migrations/0255_sign_in_pq_key.rs"]
+mod migration_0255_sign_in_pq_key;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1875,6 +1877,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0254_peer_pq_key_pins",
         suspend_foreign_keys: &[],
         apply: migration_0254_peer_pq_key_pins::apply,
+    },
+    Migration {
+        version: 255,
+        name: "0255_sign_in_pq_key",
+        suspend_foreign_keys: &[],
+        apply: migration_0255_sign_in_pq_key::apply,
     },
 ];
 

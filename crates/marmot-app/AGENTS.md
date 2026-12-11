@@ -286,6 +286,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   payload-free `UnrecognizedSignInsChanged`; every client opens with it set.
   Start fresh (D54, `start_fresh`) answers every before-this-device sign-in Not now, including baseline slots listed
   later (storage writes them as `not_now` while `started_fresh_at` is set); it never rejects and never warns.
+  A check records each unrecognized slot's newest `0x8011` key hash; the list sets `other_pq_key` (mdk#4241) when it
+  differs from the account's key, or is absent, only while `account_pq_key_to_hand_over` returns that key: this device
+  holds it in a tagged post-quantum device group, the same test the seed upkeep sends under. Linking is the only answer;
+  never add a confirm or dismiss for it.
 - The own-slot check (mdk#2628 3.4, `src/client/sign_ins.rs`) rides 3.2's read: `read_account_key_package_slots` also
   reads this device's slot by `d` from every relay (`OwnSlotRead`), keeping each relay's current publication there by
   NIP-01's rule, valid or not. One whose event id is none of this device's current, pending or retained events is
