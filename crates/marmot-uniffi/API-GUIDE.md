@@ -1223,6 +1223,12 @@ Queue leaving a group; retained local history is separate from membership. An ad
 
 Cancel this account's blocked leave, on this device only. A leave is blocked when the selected branch makes the account the group's last active admin, so no Commit can finish it; the chat keeps reading as leaving (`leave_request_pending`) with `leave_blocked` set, and hosts offer Cancel while `GroupManagementStateFfi::can_cancel_leave` holds. Cancel makes the chat joined again and the account can send. While the group is still settling, or in any other state, it returns `LeaveNotBlocked`; read the state again before offering Cancel. With device groups on, it leaves the shared Decline alone, so each linked device cancels its own leave.
 
+### `Marmot::dismiss_reinit_successor_notice`
+
+**Current.**
+
+Dismiss the "successor group not received" notice of a reinitialized group, on this device. Offer it while `AppGroupRecordFfi::successor_status` is `NotReceived`; afterwards the group reads `Dismissed` and stays a read-only chat, which `delete_group_local` removes if the user wants it gone. Dismissing erases the group's resumption secret and unused `ReInit` offers now instead of at the abandonment deadline, so the successor can no longer be joined here and an ordinary invitation can bring the account back. Pass the reinitialized group's own id; a group that was not reinitialized is refused. Nothing is published.
+
 ### `Marmot::forget_group_local`
 
 **Current.**

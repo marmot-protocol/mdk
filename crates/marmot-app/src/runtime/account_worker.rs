@@ -574,6 +574,10 @@ pub(crate) enum AccountWorkerCommand {
         group_id: GroupId,
         respond: oneshot::Sender<Result<(), AppError>>,
     },
+    DismissReInitSuccessorNotice {
+        group_id: GroupId,
+        respond: oneshot::Sender<Result<(), AppError>>,
+    },
     /// Stage 1 of `sign_out_and_wipe` for one chat (mdk#2818).
     LeaveGroupForSignOut {
         group_id: GroupId,
@@ -8714,6 +8718,22 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::CancelLeave { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let result = client.cancel_leave(&group_id);
+                if result.is_ok() {
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::DismissReInitSuccessorNotice { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.dismiss_reinit_successor_notice(&group_id);
                 if result.is_ok() {
                     publish_app_runtime_group_state_updated(
                         Emit::Quiescent(client),

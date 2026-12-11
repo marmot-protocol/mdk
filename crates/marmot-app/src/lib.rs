@@ -329,9 +329,10 @@ pub use groups::{
     AppGroupNostrRoutingComponent, AppGroupOpaqueComponent, AppGroupProfileComponent,
     AppGroupRecord, AppGroupRoster, AppGroupRosterMember, AppGroupSystemEvent,
     AppInitialGroupImage, AppPreparedGroupImageUpload, AppPreparedGroupImageUploadState,
-    AppPriorNostrRoute, AppProtocolProfile, AppQuarantinedGroup, DirectConversationOptions,
-    GroupRecoveryStatus, GroupRejoinInvitation, GroupSystemEventProvenance,
-    MAX_GROUP_MEMBER_IDS_PAGE_SIZE, PendingGroupInvite, group_system_event_from_message,
+    AppPriorNostrRoute, AppProtocolProfile, AppQuarantinedGroup, AppReInitSuccessorStatus,
+    DirectConversationOptions, GroupRecoveryStatus, GroupRejoinInvitation,
+    GroupSystemEventProvenance, MAX_GROUP_MEMBER_IDS_PAGE_SIZE, PendingGroupInvite,
+    REINIT_SUCCESSOR_NOTICE_DELAY_SECS, group_system_event_from_message,
 };
 pub use ids::{
     account_id_hex_from_ref, nprofile_for_account_id, npub_for_account_id, validate_relay_urls,
@@ -6054,10 +6055,17 @@ impl MarmotApp {
             .into_iter()
             .map(|(group_id, _)| hex::encode(group_id.as_slice()))
             .collect::<HashSet<_>>();
+        let now_secs = unix_now_seconds();
         for group in &mut groups {
             group.disbanding = disbanding.contains(&group.group_id_hex);
             group.disband_request = requests.get(&group.group_id_hex).cloned().map(Into::into);
             group.disbanded = disbanded.contains(&group.group_id_hex);
+            if group.reinitialized {
+                let wait = storage
+                    .app_storage()
+                    .reinit_successor_wait(&group.group_id_hex)?;
+                group.stamp_reinit_successor_wait(wait.as_ref(), now_secs);
+            }
         }
         Ok(groups)
     }
@@ -6200,6 +6208,7 @@ impl MarmotApp {
         };
         let mut group = app_group_from_stored_group(state.group)?;
         group.stamp_leave_request(state.leave_request.as_ref());
+        group.stamp_reinit_successor_wait(state.reinit_successor_wait.as_ref(), unix_now_seconds());
         group.disbanding = state
             .disband_request
             .as_ref()

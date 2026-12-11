@@ -8,8 +8,8 @@ use marmot_app::{
     AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberIds,
     AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
     AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppProtocolProfile,
-    AppQuarantinedGroup, CreatedGroup, GroupInviteDeclineResult, account_id_hex_from_ref,
-    npub_for_account_id,
+    AppQuarantinedGroup, AppReInitSuccessorStatus, CreatedGroup, GroupInviteDeclineResult,
+    account_id_hex_from_ref, npub_for_account_id,
 };
 
 use super::account::SendSummaryFfi;
@@ -911,8 +911,48 @@ pub struct AppGroupRecordFfi {
     pub disbanded: bool,
     /// Hide the composer permanently when this group has been upgraded via ReInit.
     pub reinitialized: bool,
+    /// For a reinitialized group whose successor has not joined on this
+    /// device: the successor's group id, which this chat moves to when it
+    /// joins. `None` otherwise. Once it joins, this id leaves group lists and
+    /// every command given it, `group` included, answers for the successor,
+    /// so a record read by this id then carries the successor's
+    /// `group_id_hex`: move host-local state keyed by this id to that one.
+    pub successor_group_id_hex: Option<String>,
+    /// Where that successor stands, whenever `successor_group_id_hex` is set.
+    /// Show the "successor group not received" notice while it is
+    /// `NotReceived`, with `dismiss_reinit_successor_notice`.
+    pub successor_status: Option<ReInitSuccessorStatusFfi>,
     pub welcomer_account_id_hex: Option<String>,
     pub via_welcome_message_id_hex: Option<String>,
+}
+
+/// Where a reinitialized group's successor stands on this device, while it
+/// has not joined (`features/group-reinit.md`). MDK computes it when the
+/// record is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ReInitSuccessorStatusFfi {
+    /// The successor may still arrive. The chat stays read-only meanwhile.
+    Awaiting,
+    /// The successor did not arrive: a day passed since the group was
+    /// reinitialized, or it can no longer arrive. Show the "successor group
+    /// not received" notice and offer `dismiss_reinit_successor_notice`.
+    /// A record read earlier can turn into this without an update, so read
+    /// it again when the chat opens.
+    NotReceived,
+    /// The user dismissed the notice. The chat stays read-only history; the
+    /// successor can no longer be joined, and an ordinary invitation can
+    /// bring the account back. `delete_group_local` removes the chat.
+    Dismissed,
+}
+
+impl From<AppReInitSuccessorStatus> for ReInitSuccessorStatusFfi {
+    fn from(value: AppReInitSuccessorStatus) -> Self {
+        match value {
+            AppReInitSuccessorStatus::Awaiting => Self::Awaiting,
+            AppReInitSuccessorStatus::NotReceived => Self::NotReceived,
+            AppReInitSuccessorStatus::Dismissed => Self::Dismissed,
+        }
+    }
 }
 
 fn profile_ffi_fields(profile: AppGroupProfileComponent) -> (bool, String, String) {
@@ -958,6 +998,8 @@ impl From<AppGroupRecord> for AppGroupRecordFfi {
             disband_request: value.disband_request.map(Into::into),
             disbanded: value.disbanded,
             reinitialized: value.reinitialized,
+            successor_group_id_hex: value.successor_group_id_hex,
+            successor_status: value.successor_status.map(Into::into),
             welcomer_account_id_hex: value.welcomer_account_id_hex,
             via_welcome_message_id_hex: value.via_welcome_message_id_hex,
         }

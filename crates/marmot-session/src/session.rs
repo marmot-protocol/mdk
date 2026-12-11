@@ -3348,6 +3348,14 @@ impl AccountDeviceSession {
         self.with_welcome_publishes_paused(|session| Ok(session.engine.cancel_leave(group_id)?))
     }
 
+    /// See `Engine::dismiss_reinit_predecessor`. It re-evaluates the Welcomes
+    /// deferred on the group, so Welcome holds are read again afterwards.
+    pub fn dismiss_reinit_predecessor(&mut self, old_group_id: &GroupId) -> SessionResult<()> {
+        self.with_welcome_publishes_paused(|session| {
+            Ok(session.engine.dismiss_reinit_predecessor(old_group_id)?)
+        })
+    }
+
     /// See `Engine::scheduled_self_remove_auto_commit_delay_ms`.
     pub fn scheduled_self_remove_auto_commit_delay_ms(
         &mut self,
