@@ -114,6 +114,7 @@ screen API exists. The method reference marks explicit alternatives individually
 | Interactive imported-account onboarding | `beginOnboarding` / `beginExternalSignerOnboarding`, workflow snapshots and revision/epoch-aware approvals | `login` / `loginExternalSigner` remain compatible direct flows; they do not implement the interactive repair/notice UI for you. |
 | Group administration | Detailed mutation methods where available, plus `groupManagementState` | Shorter mutation methods remain supported; use detailed results when the UI needs operation outcomes. |
 | Start a direct chat | `startDirectConversation(accountRef, peerAccountId)` | `existingDirectConversation` is lookup-only. Generic `createGroup` remains supported and retains creator-only founding admins. |
+| Decode a Nostr reference token | `decodeReference(reference, context)` for a typed target plus untrusted relay/author/kind hints, with no network I/O | Feature methods parse only their own reference arguments; use `decodeReference` to decode any supported `npub`/`nprofile`/`note`/`nevent`/`naddr`/hex token per context. |
 
 ### Start a direct chat
 

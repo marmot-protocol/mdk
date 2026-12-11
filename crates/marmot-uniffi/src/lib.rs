@@ -87,7 +87,7 @@ pub use commands::{
     LocalSendAcceptanceFfi, LocalSendStatusFfi, MediaUploadSubmissionFfi,
     MemberKeyPackagePrewarmSummaryFfi, OnboardingSubscription, PreparedGroupImageUploadFfi,
     PreparedGroupImageUploadStateFfi, PublicEventPreviewFfi, PublicEventPreviewStateFfi,
-    parse_media_imeta_tag, verify_public_nostr_event_json,
+    decode_reference, parse_media_imeta_tag, verify_public_nostr_event_json,
 };
 pub use conversions::{
     AccountDevicesActivationFfi, AccountDevicesBlockFfi, AccountDevicesBlockerFfi,

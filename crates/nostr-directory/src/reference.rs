@@ -36,13 +36,8 @@ pub enum ReferenceContext {
     /// `nprofile`, `note`, `nevent` or `naddr`, optionally `nostr:`-wrapped.
     /// Bare hex is ambiguous in prose (a bare 32 bytes is both an event id
     /// and a public key), so it is [`ReferenceDecodeError::Malformed`] here.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests decode prose until the binding that reads message prose lands"
-        )
-    )]
+    /// The marmot-uniffi `decode_reference` export resolves message prose
+    /// through this context.
     Prose,
 }
 

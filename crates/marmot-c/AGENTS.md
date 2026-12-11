@@ -62,6 +62,13 @@ across the boundary. That deserves its own focused design + tests rather than a 
 - Required out-pointers are validated and cleared at wrapper entry (`preflight_out_ptr` / `preflight_out`), before
   any async call, mutation, or subscription dequeue — a late NULL check reports failure after the side effect landed,
   so a retry duplicates a send and a consumed subscription item is lost.
+- Bounded decode failures are not status errors: an input that is well-formed but yields no datum (empty, oversized,
+  wrong family, a secret) returns `MARMOT_STATUS_OK` with the result out-pointer written NULL and the
+  `MarmotReferenceDecodeError` reason in the second out-parameter — `marmot_decode_reference` is the intended
+  precedent for future pure-call entry points; do not mint a per-call status for a data-shape failure. The other
+  tier keeps a status: a result that decodes but cannot cross the C ABI unaltered (a U+0000-bearing coordinate that
+  a NUL-terminated C string would silently alter) gets its own appended status (`MARMOT_STATUS_REFERENCE_UNREPRESENTABLE`),
+  `*out` still NULL via `preflight_out_ptr`, and the reason out-parameter left untouched.
 - Blocking calls go through `block_on_handle` — directly, or via `MarmotClient::block_on`, which is a thin call to it.
   Never `Runtime::block_on`/`Handle::block_on` directly: a C consumer may call the ABI from a subscription callback,
   which runs on the embedded runtime's own worker threads.
