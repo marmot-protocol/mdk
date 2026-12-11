@@ -830,6 +830,7 @@ async fn cached_author_relay_reads_do_not_park_the_runtime() {
     let config = crate::DirectoryConfig {
         directory_relays: vec![],
         default_relays: vec![],
+        discovery_indexers: vec![],
         max_future_skew: Duration::from_secs(60),
         open_ranking: None,
         fallback_seeds: vec![],

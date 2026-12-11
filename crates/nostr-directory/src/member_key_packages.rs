@@ -815,6 +815,17 @@ enum RelayListCoverage {
     Confirmed,
 }
 
+/// How a one-member relay-list read waits for its relays.
+#[derive(Clone, Copy)]
+enum RelayListRead {
+    /// Stop a grace after one relay answered with records: the relays are
+    /// expected to hold the same lists.
+    Settling,
+    /// Wait for every relay. Discovery indexers do not copy each other, so
+    /// one indexer's NIP-65 list says nothing about another's inbox list.
+    Complete,
+}
+
 #[derive(Default)]
 struct RelayListResolution {
     errors: Vec<(usize, DirectoryError)>,
@@ -1545,6 +1556,24 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(())
     }
 
+    /// Whether `target`'s inbox list names a relay safe to deliver to.
+    fn has_safe_inbox(&self, target: &MemberTarget, context: &str) -> bool {
+        !self
+            .relay_plane
+            .retain_safe_discovered_endpoints(
+                target
+                    .relay_lists
+                    .inbox
+                    .relays
+                    .iter()
+                    .cloned()
+                    .map(TransportEndpoint)
+                    .collect(),
+                context,
+            )
+            .is_empty()
+    }
+
     fn verify_target_safe_inbox_route(&self, target: &MemberTarget) -> Result<(), DirectoryError> {
         let safe_inbox = self.relay_plane.retain_safe_discovered_endpoints(
             target
@@ -1712,6 +1741,26 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         result
     }
 
+    async fn fetch_relay_lists(
+        &self,
+        read: RelayListRead,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+    ) -> Result<DirectoryFetchOutcome, String> {
+        match read {
+            RelayListRead::Settling => {
+                self.relay_plane
+                    .fetch_directory_events_settling(endpoints, queries)
+                    .await
+            }
+            RelayListRead::Complete => {
+                self.relay_plane
+                    .fetch_directory_events_with_completion(endpoints, queries)
+                    .await
+            }
+        }
+    }
+
     /// Run one metadata hop with identical batching, partial-record retention,
     /// and bounded per-author fallback on both discovery and advertised relays.
     /// Completion belongs to this hop only; callers reconcile hops separately.
@@ -1721,6 +1770,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         &self,
         targets: &mut [MemberTarget],
         groups: Vec<(Vec<TransportEndpoint>, Vec<usize>)>,
+        read: RelayListRead,
         cut_off: Option<tokio::time::Instant>,
     ) -> Result<HopProgress, DirectoryError> {
         let specs = groups
@@ -1757,21 +1807,18 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             )
                         })
                         .collect();
-                    // One member's read settles on the relays that answered.
-                    // A batch waits for every relay: an incomplete batch is
-                    // read again member by member.
-                    let outcome = if members.len() == 1 {
-                        directory
-                            .relay_plane
-                            .fetch_directory_events_settling(endpoints.clone(), queries)
-                            .await
+                    // One member's read waits as `read` says. A batch waits
+                    // for every relay: an incomplete batch is read again
+                    // member by member.
+                    let read = if members.len() == 1 {
+                        read
                     } else {
-                        directory
-                            .relay_plane
-                            .fetch_directory_events_with_completion(endpoints.clone(), queries)
-                            .await
-                    }
-                    .map_err(DirectoryError::RelayDirectory);
+                        RelayListRead::Complete
+                    };
+                    let outcome = directory
+                        .fetch_relay_lists(read, endpoints.clone(), queries)
+                        .await
+                        .map_err(DirectoryError::RelayDirectory);
                     (directory, endpoints, members, outcome)
                 }))
                 .filter_map(future::ready)
@@ -1813,8 +1860,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                 })
                                 .collect();
                             let retry = directory
-                                .relay_plane
-                                .fetch_directory_events_settling(endpoints.clone(), queries)
+                                .fetch_relay_lists(read, endpoints.clone(), queries)
                                 .await
                                 .map_err(DirectoryError::RelayDirectory)?;
                             Ok::<_, DirectoryError>(vec![(index, endpoints, retry, hints)])
@@ -1872,6 +1918,68 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(progress)
     }
 
+    /// Read `members`' relay lists on the deployment's discovery indexers,
+    /// less the directory relays the first hop read. A member whose lists
+    /// they change is no longer confirmed: its lists came from beyond the
+    /// sources that confirm them.
+    async fn supplement_relay_lists_from_indexers(
+        &self,
+        targets: &mut [MemberTarget],
+        members: Vec<usize>,
+        first_hop_relays: &BTreeSet<RelayUrl>,
+        cut_off: Option<tokio::time::Instant>,
+    ) {
+        if members.is_empty() {
+            return;
+        }
+        let mut named = BTreeSet::new();
+        let indexers = self
+            .relay_plane
+            .retain_safe_discovered_endpoints(
+                self.config.discovery_indexers.clone(),
+                "member relay list indexer discovery",
+            )
+            .into_iter()
+            .filter(|endpoint| {
+                RelayUrl::parse(endpoint.as_str())
+                    .is_ok_and(|relay| !first_hop_relays.contains(&relay) && named.insert(relay))
+            })
+            .collect::<Vec<_>>();
+        let Ok(indexers) = self
+            .relay_plane
+            .sanitize_relay_endpoints(indexers, "member relay list indexer admission")
+        else {
+            return;
+        };
+        if indexers.is_empty() {
+            return;
+        }
+        let before = members
+            .iter()
+            .map(|index| {
+                let lists = &targets[*index].relay_lists;
+                (lists.nip65.clone(), lists.inbox.clone())
+            })
+            .collect::<Vec<_>>();
+        let read = self
+            .resolve_relay_list_hop(
+                targets,
+                vec![(indexers, members.clone())],
+                RelayListRead::Complete,
+                cut_off,
+            )
+            .await;
+        if read.is_err() {
+            return;
+        }
+        for (index, (nip65, inbox)) in members.into_iter().zip(before) {
+            let lists = &targets[index].relay_lists;
+            if lists.nip65 != nip65 || lists.inbox != inbox {
+                targets[index].relay_list_coverage = RelayListCoverage::Unconfirmed;
+            }
+        }
+    }
+
     async fn resolve_missing_relay_lists(
         &self,
         targets: &mut [MemberTarget],
@@ -1890,6 +1998,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .resolve_relay_list_hop(
                 targets,
                 vec![(endpoints.clone(), needs_discovery.clone())],
+                RelayListRead::Settling,
                 cut_offs.map(|cut_offs| cut_offs.first_hop),
             )
             .await?;
@@ -1985,6 +2094,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .resolve_relay_list_hop(
                 targets,
                 outbox_groups,
+                RelayListRead::Settling,
                 cut_offs.map(|cut_offs| cut_offs.outbox_hop),
             )
             .await?;
@@ -2055,27 +2165,33 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 RelayListCoverage::Unconfirmed
             };
         }
+        // The deployment's discovery indexers can hold relay lists the
+        // directory relays and outboxes lack (mdk#4201). They only add
+        // routes: a member they give a safe inbox is admitted, and a read
+        // that fails or is cut off changes no verdict.
+        let supplement = needs_discovery
+            .iter()
+            .copied()
+            .filter(|index| {
+                !unfinished.contains(index)
+                    && !invalid_outboxes.contains(index)
+                    && !self.has_safe_inbox(&targets[*index], "member invite inbox discovery")
+            })
+            .collect::<Vec<_>>();
+        self.supplement_relay_lists_from_indexers(
+            targets,
+            supplement,
+            &first_hop_relays,
+            cut_offs.map(|cut_offs| cut_offs.outbox_hop),
+        )
+        .await;
         let errors = needs_discovery
             .into_iter()
             .filter(|index| {
                 if unfinished.contains(index) || invalid_outboxes.contains(index) {
                     return true;
                 }
-                let has_inbox = !self
-                    .relay_plane
-                    .retain_safe_discovered_endpoints(
-                        targets[*index]
-                            .relay_lists
-                            .inbox
-                            .relays
-                            .iter()
-                            .cloned()
-                            .map(TransportEndpoint)
-                            .collect(),
-                        "member invite inbox completion",
-                    )
-                    .is_empty();
-                !has_inbox
+                !self.has_safe_inbox(&targets[*index], "member invite inbox completion")
                     && (incomplete_discovery.contains(index)
                         || (attempted_outbox.contains(index) && !completed_outbox.contains(index)))
             })

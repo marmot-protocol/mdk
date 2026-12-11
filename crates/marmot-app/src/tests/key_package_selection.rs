@@ -3044,6 +3044,70 @@ async fn a_full_route_list_naming_one_relay_twice_is_still_read() {
     app.close_storage().unwrap();
 }
 
+/// A newer relay list only a discovery indexer serves replaces the routes the
+/// recipient's own relays confirmed. Nothing confirmed that list, so the
+/// incompatible package its relay serves decides nothing (mdk#4201).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_list_only_an_indexer_serves_decides_no_incompatibility() {
+    let (_dir, mut app, bob, fetcher) = direct_start_outbox_fixture().await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let requirements = retention_requirements(&app).await;
+    {
+        let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
+        for relay in ["wss://directory.example", "wss://shared.example"] {
+            by_endpoint
+                .get_mut(relay)
+                .unwrap()
+                .retain(|event| event.kind != KIND_MARMOT_INBOX_RELAY_LIST);
+        }
+        let known = &by_endpoint["wss://directory.example"];
+        let limited = known
+            .iter()
+            .filter(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
+            .cloned()
+            .collect::<Vec<_>>();
+        let listed_at = known
+            .iter()
+            .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
+            .unwrap()
+            .created_at;
+        let newer = NostrTransportEvent::new_unsigned_at(
+            bob.account_id_hex.clone(),
+            KIND_NIP65_RELAY_LIST,
+            vec![vec![
+                "r".into(),
+                "wss://elsewhere.example".into(),
+                "write".into(),
+            ]],
+            String::new(),
+            listed_at + 1,
+        );
+        by_endpoint.insert("wss://indexer.example".into(), vec![newer]);
+        by_endpoint.insert("wss://elsewhere.example".into(), limited);
+    }
+
+    let result = app
+        .directory()
+        .resolve_compatible_member_key_packages(
+            vec![bob.account_id_hex.clone()],
+            &requirements,
+            nostr_directory::MemberResolutionPurpose::Commit,
+            nostr_directory::MemberResolutionPolicy::Atomic,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(DirectoryError::DirectoryLookupIncomplete(_))),
+        "{:?}",
+        result.err()
+    );
+    assert!(relay_lists_were_read_from(
+        &fetcher,
+        "wss://indexer.example"
+    ));
+    app.close_storage().unwrap();
+}
+
 /// Serves `relay`'s events at its spelling with a root slash too, and has
 /// `source` serve a list for `bob`, one second newer, naming only that
 /// spelling.

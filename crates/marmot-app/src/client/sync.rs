@@ -1132,6 +1132,24 @@ impl AppClient {
         Ok(added)
     }
 
+    /// Project, on a retained native batch's retry, a `ReInit` successor whose
+    /// first projection failed: the batch keeps only its native events, so
+    /// without this the creator stayed on the predecessor chat until it
+    /// reopened (mdk#4195). Projected successors are skipped, so this costs
+    /// nothing after a first projection that succeeded.
+    fn project_retained_reinit_successors(
+        &mut self,
+        events: &[cgka_traits::engine::GroupEvent],
+    ) -> Result<bool, AppError> {
+        let added = self.project_created_reinit_successors(events)?;
+        if added {
+            // As at the first projection: write and stitch the successor
+            // before anything can suspend or fail.
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        }
+        Ok(added)
+    }
+
     /// Native decisions are already canonical. Projection and route refresh
     /// failures retain a retry edge without changing the command's publish result.
     async fn observe_native_membership_effects_best_effort(
@@ -2617,7 +2635,16 @@ impl AppClient {
     ) -> Result<bool, AppError> {
         let mut routes_dirty = false;
         while let Some(mut pending) = self.pending_applied_effects.front().cloned() {
-            let bookkeeping = self.project_retained_bookkeeping(&mut pending);
+            let mut bookkeeping = self.project_retained_bookkeeping(&mut pending);
+            let mut successor_added = false;
+            if bookkeeping.is_ok() && pending.native_only {
+                bookkeeping = self
+                    .project_retained_reinit_successors(&pending.effects.events)
+                    .map(|added| {
+                        successor_added = added;
+                        pending.progress.routes_dirty |= added;
+                    });
+            }
             summary
                 .projection_updates
                 .append(&mut pending.leading_updates);
@@ -2712,7 +2739,7 @@ impl AppClient {
                 continue;
             }
             routes_dirty |= match result {
-                Ok(routes_dirty) => routes_dirty,
+                Ok(routes_dirty) => routes_dirty || successor_added,
                 Err(error) => {
                     self.note_retained_projection_failure(&error);
                     return Err(error);
