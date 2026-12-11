@@ -1,0 +1,309 @@
+//! The account's post-quantum seed across linked devices (kind `478`,
+//! mdk#4174): a device linked into a post-quantum device group takes its
+//! linker's `ML-DSA-44` seed, so peers see one key for the account, and a
+//! seed from anyone else, for another key, or over a classical device group
+//! is refused.
+
+use super::*;
+use cgka_traits::app_components::ML_DSA_44_PUBLIC_KEY_LEN;
+
+const KIND_ACCOUNT_PQ_SEED: u64 = 478;
+
+/// The `0x8011` key `device` signs its proofs with in `ciphersuite`.
+fn own_pq_key(device: &Device, ciphersuite: u16) -> [u8; ML_DSA_44_PUBLIC_KEY_LEN] {
+    device
+        .client
+        .runtime
+        .own_account_pq_pubkey(ciphersuite)
+        .unwrap()
+        .unwrap()
+}
+
+/// The seed `device`'s secret store holds for Alice.
+fn stored_seed(device: &Device) -> [u8; 32] {
+    *device
+        .app
+        .account_home()
+        .pq_identity_seed("alice")
+        .unwrap()
+        .unwrap()
+}
+
+/// Send a kind `478` with `content` from `device` in `group`, as a sibling
+/// that does not follow the rules would.
+async fn send_seed_message(device: &mut Device, group: &GroupId, content: String) {
+    let event = device
+        .client
+        .device_group_event(KIND_ACCOUNT_PQ_SEED, content)
+        .unwrap();
+    assert!(
+        boxed(|| device.client.send_device_group_event_at(group, event, None))
+            .await
+            .unwrap()
+    );
+}
+
+fn seed_content(to: &Device, seed: &[u8; 32]) -> String {
+    format!(
+        r#"{{"v":1,"to":"{}","seed":"{}"}}"#,
+        to.slot_hex(),
+        hex::encode(seed)
+    )
+}
+
+/// Each device in turn reads what the relay holds and runs a maintenance
+/// pass, `rounds` times.
+fn passes<'a>(
+    relay: &'a ScriptedPushRelayClient,
+    devices: &'a mut [&'a mut Device],
+    rounds: usize,
+) -> impl Future<Output = ()> + 'a {
+    boxed(move || async move {
+        for _ in 0..rounds {
+            for device in devices.iter_mut() {
+                deliver_new(&mut device.client, relay, &mut device.cursor).await;
+                device.client.run_due_maintenance().await.unwrap();
+            }
+        }
+    })
+}
+
+/// A classical (`0x0001`) device group never carries the seed: its linker
+/// sends none, and a linked device refuses one sent there anyway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_classical_device_group_never_carries_the_account_seed() {
+    const SUITE: u16 = cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        SUITE
+    );
+    let laptop_key = own_pq_key(&laptop, SUITE);
+    assert_ne!(laptop_key, own_pq_key(&phone, SUITE));
+
+    passes(&relay, &mut [&mut phone, &mut laptop], 2).await;
+    assert!(
+        phone.client.account_pq_seed.next_due().is_none(),
+        "no seed went out to repeat"
+    );
+    let seed = stored_seed(&phone);
+    send_seed_message(&mut phone, &group, seed_content(&laptop, &seed)).await;
+    laptop.step(&relay).await;
+
+    assert_eq!(own_pq_key(&laptop, SUITE), laptop_key);
+    assert_ne!(stored_seed(&laptop), seed);
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+mod post_quantum {
+    use super::*;
+
+    const PQ_SUITE: u16 = 0x0020;
+
+    /// Alice's account, made on the phone: its id and secret key.
+    fn alice_account(phone_dir: &tempfile::TempDir) -> (String, String) {
+        let home = AccountHome::open(phone_dir.path());
+        let alice = home.create_account("alice").unwrap().account_id_hex;
+        let secret = home
+            .load_signing_keys("alice")
+            .unwrap()
+            .secret_key()
+            .to_secret_hex();
+        (alice, secret)
+    }
+
+    /// One of Alice's devices with a seed of its own, supporting `0x0020`,
+    /// so a device group it founds is post-quantum. `secret` signs Alice in
+    /// on a new device.
+    async fn alice_pq_device(
+        relay: &Arc<ScriptedPushRelayClient>,
+        dir: tempfile::TempDir,
+        alice: &str,
+        secret: Option<&str>,
+    ) -> Device {
+        if let Some(secret) = secret {
+            AccountHome::open(dir.path())
+                .import_account("alice", secret)
+                .unwrap();
+        }
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0)
+                .with_device_groups(true)
+                .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+        )
+        .with_test_relay_client(relay.clone());
+        remember_test_member_inbox(&app, alice, "wss://relay.example");
+        let mut client = boxed(|| app.client("alice")).await.unwrap();
+        boxed(|| client.run_due_maintenance()).await.unwrap();
+        Device {
+            _dir: dir,
+            app,
+            client,
+            cursor: 0,
+        }
+    }
+
+    async fn alice_pq_devices(relay: &Arc<ScriptedPushRelayClient>) -> [Device; 2] {
+        let phone_dir = tempfile::tempdir().unwrap();
+        let (alice, secret) = alice_account(&phone_dir);
+        let phone = alice_pq_device(relay, phone_dir, &alice, None).await;
+        let laptop =
+            alice_pq_device(relay, tempfile::tempdir().unwrap(), &alice, Some(&secret)).await;
+        [phone, laptop]
+    }
+
+    /// The new laptop holds back its private KeyPackages until it takes the
+    /// phone's seed, so the phone adds it to Bob's chat under the account's
+    /// one key: Bob sees the same `0x8011` key on both of Alice's leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linked_device_takes_the_account_key_and_peers_see_one_key() {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let phone_dir = tempfile::tempdir().unwrap();
+        let (alice, secret) = alice_account(&phone_dir);
+        let mut phone = alice_pq_device(&relay, phone_dir, &alice, None).await;
+        let account_key = own_pq_key(&phone, cgka_traits::DEFAULT_CIPHERSUITE_ID);
+
+        // Bob's chat with Alice, from before she signs in on the laptop.
+        let bob_dir = tempfile::tempdir().unwrap();
+        AccountHome::open(bob_dir.path())
+            .create_account("bob")
+            .unwrap();
+        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
+        remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
+        let mut bob = bob_app.client("bob").await.unwrap();
+        let mut bob_cursor = 0;
+        let chat = bob
+            .create_group("Bob and Alice", &[&alice])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        phone.step(&relay).await;
+        phone.client.accept_group_invite(&chat).unwrap();
+        let mut laptop =
+            alice_pq_device(&relay, tempfile::tempdir().unwrap(), &alice, Some(&secret)).await;
+        assert_ne!(
+            own_pq_key(&laptop, cgka_traits::DEFAULT_CIPHERSUITE_ID),
+            account_key
+        );
+
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        assert_eq!(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+        // Linked but without the account's key, the laptop issues nothing.
+        boxed(|| laptop.client.run_due_maintenance()).await.unwrap();
+        assert!(
+            laptop
+                .client
+                .runtime
+                .issued_private_key_packages()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Whether each of Alice's leaves Bob sees carries the account's key.
+        let alice_leaf_keys = |bob: &AppClient| -> Vec<bool> {
+            bob.runtime
+                .group_member_pq_keys(&chat, None)
+                .unwrap()
+                .into_iter()
+                .filter(|leaf| hex::encode(leaf.member_id.as_slice()) == alice)
+                .map(|leaf| leaf.pq_pubkey.as_deref() == Some(&account_key[..]))
+                .collect()
+        };
+        assert_eq!(alice_leaf_keys(&bob), [true]);
+        for _ in 0..8 {
+            passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+            deliver_new(&mut bob, &relay, &mut bob_cursor).await;
+            if alice_leaf_keys(&bob).len() == 2 {
+                break;
+            }
+        }
+        for ciphersuite in [cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE] {
+            assert_eq!(own_pq_key(&laptop, ciphersuite), account_key);
+        }
+        assert_eq!(stored_seed(&laptop), stored_seed(&phone));
+        assert_eq!(
+            alice_leaf_keys(&bob),
+            [true, true],
+            "Bob sees the account's key on both of Alice's devices"
+        );
+    }
+
+    /// A seed sent while the laptop is closed is taken when it reopens, and
+    /// the laptop keeps that key across a later restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seed_sent_while_the_linked_device_is_closed_is_taken_after_it_reopens() {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+        link(&relay, &mut phone, &mut laptop, "Laptop").await;
+
+        let Device {
+            _dir,
+            app,
+            client,
+            cursor,
+        } = laptop;
+        drop(client);
+        passes(&relay, &mut [&mut phone], 1).await;
+        let client = app.client("alice").await.unwrap();
+        let mut laptop = Device {
+            _dir,
+            app,
+            client,
+            cursor,
+        };
+        assert_ne!(own_pq_key(&laptop, PQ_SUITE), account_key);
+
+        laptop.step(&relay).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+        let laptop = reopen(laptop).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+    }
+
+    /// A linked device refuses a seed for any key but its linker's leaf key,
+    /// and a malformed one; the founder refuses any seed. Each keeps its key
+    /// until its linker's own seed arrives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conflicting_and_malformed_seeds_are_refused() {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let phone_key = own_pq_key(&phone, PQ_SUITE);
+        let laptop_key = own_pq_key(&laptop, PQ_SUITE);
+        let phone_seed = stored_seed(&phone);
+
+        // From the linker, but for a key its leaf does not carry.
+        send_seed_message(&mut phone, &group, seed_content(&laptop, &[0x47; 32])).await;
+        // From the linker, its own seed, in a form the spec forbids.
+        let upper = format!(
+            r#"{{"v":1,"to":"{}","seed":"{}"}}"#,
+            laptop.slot_hex(),
+            hex::encode_upper(phone_seed)
+        );
+        send_seed_message(&mut phone, &group, upper).await;
+        laptop.step(&relay).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), laptop_key);
+        assert_ne!(stored_seed(&laptop), phone_seed);
+
+        // The founder takes no seed, even one its linked device's leaf
+        // carries the key of.
+        let laptop_seed = stored_seed(&laptop);
+        send_seed_message(&mut laptop, &group, seed_content(&phone, &laptop_seed)).await;
+        phone.step(&relay).await;
+        assert_eq!(own_pq_key(&phone, PQ_SUITE), phone_key);
+        assert_eq!(stored_seed(&phone), phone_seed);
+
+        // The linker's own seed still goes through.
+        passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), phone_key);
+    }
+}

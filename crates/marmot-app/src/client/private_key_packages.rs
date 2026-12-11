@@ -244,7 +244,7 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("unknown_sibling"));
         }
         self.ensure_sent_by(&exchange.group_id, &exchange.roster, sender, &request.from)?;
-        if !exchange.tagged {
+        if !exchange.tagged || self.account_pq_seed_hold(&exchange)? {
             return Ok(());
         }
         if !self
@@ -689,7 +689,15 @@ impl AppClient {
             return Ok(());
         }
         // Siblings first, replacing what no longer advertises this client's
-        // capabilities.
+        // capabilities, unless this device still waits for its linker's
+        // account seed (mdk#4174).
+        if self.account_pq_seed_hold(&exchange)? {
+            for sibling in exchange.siblings() {
+                self.request_private_key_packages_when_needed(&exchange, &sibling, now)
+                    .await?;
+            }
+            return Ok(());
+        }
         self.runtime.uncount_outdated_private_key_packages()?;
         let issued = self.runtime.issued_private_key_packages()?;
         for sibling in exchange.siblings() {

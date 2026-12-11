@@ -1447,6 +1447,55 @@ impl AccountHome {
         Ok(seed)
     }
 
+    /// Replace this account's `ML-DSA-44` (`0x8011`) seed with `seed`, the
+    /// account's seed another of its devices sent (kind `478`, mdk#4174).
+    /// Returns whether the stored seed changed. A write that does not read
+    /// back puts the previous seed back, or removes the new one when there
+    /// was none, before failing.
+    pub fn replace_pq_identity_seed(
+        &self,
+        account_ref: &str,
+        seed: &[u8; 32],
+    ) -> AccountHomeResult<bool> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let account = self.account(account_ref)?;
+        if !account.can_sign() {
+            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
+        }
+        let cred = pq_identity_credential(&account);
+        let previous = self.load_pq_identity_seed_locked(&cred)?;
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.as_slice() == seed.as_slice())
+        {
+            return Ok(false);
+        }
+        let stored = self
+            .secret_store
+            .write_raw_secret(&cred, seed)
+            .and_then(|()| self.secret_store.load_raw_secret(&cred))
+            .and_then(|stored| {
+                if stored.as_slice() == seed.as_slice() {
+                    Ok(())
+                } else {
+                    Err(AccountHomeError::SecretStore(
+                        "stored account PQ identity seed did not read back".into(),
+                    ))
+                }
+            });
+        if let Err(err) = stored {
+            let _ = match previous {
+                Some(previous) => self.secret_store.write_raw_secret(&cred, &previous),
+                None => self.secret_store.remove_secret(&cred),
+            };
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     fn pq_identity_seed_stored(&self, cred: &AccountSummary) -> AccountHomeResult<bool> {
         Ok(self.secret_store.has_secret_for_label(&cred.label)?
             || self

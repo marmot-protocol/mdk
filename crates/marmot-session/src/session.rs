@@ -4083,6 +4083,28 @@ impl AccountDeviceSession {
         self.engine.advertises_push_v2()
     }
 
+    /// The account `ML-DSA-44` public key this device's `0x8011` proof for
+    /// `ciphersuite` carries, when it holds one.
+    pub fn own_account_pq_pubkey(
+        &self,
+        ciphersuite: u16,
+    ) -> SessionResult<Option<[u8; cgka_traits::app_components::ML_DSA_44_PUBLIC_KEY_LEN]>> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        Ok(self.engine.own_account_pq_pubkey(suite))
+    }
+
+    /// Adopt the account `ML-DSA-44` key `signer` holds (mdk#4174): every
+    /// `0x8011` proof is signed again under it, and maintenance then replaces
+    /// the KeyPackages and refreshes the leaves that carry the previous key.
+    pub fn replace_account_identity_proof_v3_signer(
+        &mut self,
+        signer: &dyn AccountIdentityProofV3Signer,
+    ) -> SessionResult<()> {
+        Ok(self
+            .engine
+            .replace_account_identity_proof_v3_signer(signer)?)
+    }
+
     /// Summarize non-blank leaves in `group_id`'s canonical ratchet tree for
     /// PQ key consistency, proof carriage, and `0xf2e3` push-v2 readiness.
     pub fn group_member_pq_keys(

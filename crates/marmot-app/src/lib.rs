@@ -2796,6 +2796,7 @@ impl MarmotApp {
             compromise_warning_gather_due: true,
             device_link_changed: true,
             link_chat_progress: Box::default(),
+            account_pq_seed: Box::default(),
             chat_history_imports_changed: true,
             history_imports_inputs: None,
             listed_history_imports: Vec::new(),

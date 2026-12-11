@@ -96,6 +96,7 @@ pub(crate) use history_delivery::{HistoryFetchOutcome, HistoryUploadOutcome};
 pub(crate) mod history_recovery;
 mod invitation_decisions;
 use invitation_decisions::AccountLeaveReason;
+mod account_pq_seed;
 pub(crate) mod invite_plans;
 mod invite_recovery;
 mod link_chat_progress;
@@ -1092,6 +1093,10 @@ pub struct AppClient {
     /// it into one `DeviceLinkChanged`.
     pub(crate) device_link_changed: bool,
     pub(crate) link_chat_progress: Box<link_chat_progress::LinkChatProgressState>,
+    /// Kind `478` repeats owed to devices this device linked, and a hold on
+    /// its private KeyPackages while it waits for its linker's seed
+    /// (mdk#4174).
+    pub(crate) account_pq_seed: Box<account_pq_seed::AccountPqSeedState>,
     /// The client just opened, so the device-group seams announce
     /// `ChatHistoryImportsChanged` once whatever the answer (mdk#2628 4.2d).
     pub(crate) chat_history_imports_changed: bool,
@@ -1955,6 +1960,9 @@ impl AppClient {
         };
         boxed(|| self.join_stashed_sibling_welcomes()).await;
         boxed(|| self.send_owed_sibling_welcomes(&held)).await;
+        // Before chat adds, so a linked device takes the account's key ahead
+        // of its first Add.
+        boxed(|| self.account_pq_seed_upkeep(&held)).await;
         let mut private_stock = private_key_packages::PrivateKeyPackageSelection::default();
         let sibling_add_attempts =
             boxed(|| self.add_linked_devices_to_chats(&held, &mut private_stock)).await;
