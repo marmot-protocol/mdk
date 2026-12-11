@@ -61,7 +61,7 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   more after the signer authenticates. `NostrSdkDirectoryRelayFetcher` holds no idle `Client`; outside a plane,
   every read builds and tears down a `ScopedDirectoryClient`, while `DirectoryRelayPlane::fetch_events` reuses
   healthy anonymous per-relay sockets through a bounded, TTL-evicted idle pool (`MAX_IDLE_PLAIN_CONNECTIONS`,
-  `PLAIN_CONNECTION_IDLE_TTL`, `reconnect(false)`, pre-`REQ` stale-socket redial, shared `FiniteSharedBudget` per
+  `PLAIN_CONNECTION_IDLE_TTL`, `reconnect(false)`, redials once on a zero-byte reply from a reused socket, shared `FiniteSharedBudget` per
   query) whose idle reaper and sockets tear down on `DirectoryRelayPlane::shutdown()` and on drop. `DirectoryRelayPlane` coalesces
   identical in-flight plain and strict fetches with waiter-counted ownership and a `CancellationToken`: cancelling one
   waiter leaves shared work running for remaining waiters, losing the final waiter cancels and tears down the shared
