@@ -1660,8 +1660,13 @@ impl UploadFixture {
 
     /// The group's stored epoch.
     fn epoch(&self) -> u64 {
+        self.epoch_of(&self.group)
+    }
+
+    /// `group`'s stored epoch.
+    fn epoch_of(&self, group: &GroupId) -> u64 {
         let store = self.app.account_storage("alice").unwrap();
-        cgka_traits::GroupStorage::get_group(&store, &self.group)
+        cgka_traits::GroupStorage::get_group(&store, group)
             .unwrap()
             .epoch
             .0
@@ -1684,12 +1689,41 @@ impl UploadFixture {
         .unwrap();
     }
 
+    /// Once a PUT waits at `gate`, replace the group with `successor` in a
+    /// stitched `ReInit`, then commit once in `successor`, as its first
+    /// commits do. The PUT stays held until the caller releases it.
+    async fn reinit_during_held_put(&self, gate: &UploadGate, successor: &GroupId) {
+        gate.entered.notified().await;
+        let accounts = self.runtime.accounts();
+        boxed(|| accounts.reinit_for_test("alice", &self.group, successor))
+            .await
+            .unwrap();
+        boxed(|| {
+            self.runtime
+                .update_group_profile("alice", successor, Some("upgraded".into()), None)
+        })
+        .await
+        .unwrap();
+    }
+
     /// Run `upload`, commit a group change while its first PUT is held, then
     /// release that PUT and the re-upload's. An upload that settles before
     /// any PUT, or stops making progress, fails the test instead of hanging.
     async fn overtake_first_put<T>(
         &self,
         gate: &UploadGate,
+        upload: impl Future<Output = Result<T, AppError>>,
+    ) -> Result<T, AppError> {
+        self.overtake_first_put_with(gate, self.commit_during_held_put(gate, "renamed"), upload)
+            .await
+    }
+
+    /// [`Self::overtake_first_put`], with `overtake` changing the group while
+    /// the first PUT is held.
+    async fn overtake_first_put_with<T>(
+        &self,
+        gate: &UploadGate,
+        overtake: impl Future<Output = ()>,
         upload: impl Future<Output = Result<T, AppError>>,
     ) -> Result<T, AppError> {
         let mut upload = std::pin::pin!(upload);
@@ -1699,7 +1733,7 @@ impl UploadFixture {
                 outcome = &mut upload => {
                     panic!("the upload settled before its first PUT: {:?}", outcome.err())
                 }
-                () = self.commit_during_held_put(gate, "renamed") => {}
+                () = overtake => {}
             }
             gate.release.add_permits(2);
             upload.await
@@ -2736,6 +2770,109 @@ async fn an_upload_only_result_overtaken_by_a_commit_admits_at_the_new_epoch() {
         .await
         .unwrap();
     f.close().await;
+}
+
+/// An upload whose group a `ReInit` replaces while its PUT is held is
+/// encrypted again for the successor, the chat's lineage head, and is sent
+/// there: at once when it was to be sent, or when the host later sends the
+/// returned references under the predecessor's id. A successor at the
+/// predecessor's epoch number gets the same, since an epoch number alone
+/// does not say which group a reference was encrypted for (mdk#4194).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_a_reinit_overtakes_is_sent_in_the_successor() {
+    for (send, same_epoch_number) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("send={send} same_epoch_number={same_epoch_number}");
+        let gate = Arc::new(UploadGate::default());
+        let f = UploadFixture::with_gate(Some(gate.clone())).await;
+        let successor = boxed(|| f.runtime.create_group("alice", "successor", &[], None))
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        // The `ReInit` below commits once in the successor, which starts at
+        // the predecessor's epoch: one commit here first leaves the two at
+        // the same epoch number when the upload finishes.
+        if same_epoch_number {
+            boxed(|| {
+                f.runtime
+                    .update_group_profile("alice", &f.group, Some("ahead".into()), None)
+            })
+            .await
+            .unwrap();
+        }
+        let upload: std::pin::Pin<
+            Box<dyn Future<Output = Result<Vec<crate::MediaAttachmentReference>, AppError>> + Send>,
+        > = if send {
+            Box::pin(async {
+                let sent = boxed(|| {
+                    f.runtime
+                        .upload_media("alice", &f.group, f.request(1, true))
+                })
+                .await?;
+                Ok(sent
+                    .attachments
+                    .into_iter()
+                    .map(|attachment| attachment.reference)
+                    .collect())
+            })
+        } else {
+            Box::pin(f.upload(1))
+        };
+        let uploaded = f
+            .overtake_first_put_with(&gate, f.reinit_during_held_put(&gate, &successor), upload)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        let successor_epoch = f.epoch_of(&successor);
+        assert_eq!(f.epoch() == successor_epoch, same_epoch_number, "{case}");
+        assert_eq!(uploaded[0].source_epoch, successor_epoch, "{case}");
+        assert_eq!(
+            f.puts(),
+            2,
+            "{case}: the first upload and one for the successor"
+        );
+        if !send {
+            boxed(|| {
+                f.runtime.submit_prepared_media_snapshot(
+                    "alice",
+                    &f.group,
+                    uploaded,
+                    None,
+                    "after-reinit".into(),
+                    None,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        }
+        let successor_hex = hex::encode(successor.as_slice());
+        let sent_in_successor = || {
+            f.app.messages("alice").unwrap().into_iter().any(|message| {
+                message.group_id_hex == successor_hex
+                    && message.source_epoch == Some(successor_epoch)
+                    && message
+                        .tags
+                        .iter()
+                        .any(|tag| tag.first().is_some_and(|name| name == "imeta"))
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !sent_in_successor() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the message is sent in the successor"));
+        // The successor's message owns the staged upload, so its promotion
+        // consumes it instead of leaving it to expire.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while count(&fault_connection(&f.app), "outgoing_attachment_uploads") != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: promotion consumed the upload"));
+        f.close().await;
+    }
 }
 
 /// An upload commits overtake on its first attempt and on both re-uploads

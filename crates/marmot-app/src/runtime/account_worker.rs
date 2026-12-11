@@ -1024,6 +1024,15 @@ pub(crate) enum AccountWorkerCommand {
     UnlinkDeviceForTest {
         respond: oneshot::Sender<Result<(), AppError>>,
     },
+    /// End `old` in a seeded `ReInit` that `new` replaces and stitch it, as
+    /// the tests' `record_and_stitch_reinit` does on a client, on the
+    /// worker's own client so its published read state follows.
+    #[cfg(test)]
+    ReInitForTest {
+        old: GroupId,
+        new: GroupId,
+        respond: oneshot::Sender<Result<(), AppError>>,
+    },
     /// Run maintenance once, so it checks every live group's components,
     /// then hold every group's component recheck overdue: the session's
     /// monotonic clock jumps an hour on, and each later run fails before
@@ -7669,6 +7678,23 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::UnlinkDeviceForTest { respond } => {
             crate::client::boxed(move || async move {
                 let _ = reply(respond, client.mark_device_unlinked(), client);
+                true
+            })
+        }
+        #[cfg(test)]
+        AccountWorkerCommand::ReInitForTest { old, new, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client
+                    .app
+                    .account_storage(&client.state.label)
+                    .and_then(|storage| {
+                        client.mark_read_state_groups_dirty([&old, &new]);
+                        crate::tests::reinit_continuity::record_reinit(
+                            &storage, &old, &new, 0x0020,
+                        );
+                        client.stitch_reinit_continuity_and_sync().map(drop)
+                    });
+                let _ = reply(respond, result, client);
                 true
             })
         }

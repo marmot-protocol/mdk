@@ -52,7 +52,7 @@ mod ratchet_tree_reference;
 mod ratchet_tree_send;
 mod read_state;
 mod reinit_auto_upgrade;
-mod reinit_continuity;
+pub(crate) mod reinit_continuity;
 mod reinit_lifecycle;
 mod relay_event_limits;
 mod relay_health_checks;
