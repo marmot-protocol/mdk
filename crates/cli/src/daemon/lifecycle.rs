@@ -57,7 +57,7 @@ pub(crate) struct DaemonArgs {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DaemonDefaults {
-    pub(crate) home: PathBuf,
+    pub(crate) root: PreparedMarmotRoot,
     pub(crate) socket: PathBuf,
     pub(crate) pid_path: PathBuf,
     pub(crate) log_path: PathBuf,
@@ -338,7 +338,11 @@ pub(crate) async fn start_daemon(
     }
 
     // Keep reset out while preparing the log and handing ownership to wnd.
-    let _lease = match marmot_app::MarmotRootRuntimeLease::try_acquire_shared(home) {
+    let root = match PreparedMarmotRoot::prepare(home) {
+        Ok(root) => root,
+        Err(err) => return crate::command_output_result(cli.json, Err(err.into())),
+    };
+    let _lease = match marmot_app::MarmotRootRuntimeLease::try_acquire_shared(root.as_path()) {
         Ok(lease) => lease,
         Err(err) => return crate::command_output_result(cli.json, Err(err.into())),
     };
@@ -351,7 +355,7 @@ pub(crate) async fn start_daemon(
     };
 
     let mut command = Command::new(executable);
-    command.arg("--home").arg(home);
+    command.arg("--home").arg(root.as_path());
     command.arg("--socket").arg(socket);
     if !discovery_relays.is_empty() {
         command
@@ -382,7 +386,7 @@ pub(crate) async fn start_daemon(
             }
             dir.join("wnd.log")
         }
-        None => default_log_path(home),
+        None => default_log_path(root.as_path()),
     };
     let log = match open_daemon_log(&log_path) {
         Ok(log) => log,
@@ -768,7 +772,7 @@ pub(crate) async fn server_status(
         pid_file: Some(defaults.pid_path.clone()),
         stale_pid: None,
         started_at,
-        home: Some(defaults.home.clone()),
+        home: Some(defaults.root.as_path().to_path_buf()),
         log: Some(defaults.log_path.clone()),
         last_runtime_activity,
         relay_health,

@@ -10,7 +10,7 @@ use clap::Parser;
 use marmot_account::AccountHome;
 use marmot_app::{
     AccountRelayListStatus, AppError, AppGroupRecord, ChatListRow, MarmotApp, MarmotAppConfig,
-    MarmotRootRuntimeLease, SelfMembership, UserProfileMetadata,
+    MarmotRootRuntimeLease, PreparedMarmotRoot, SelfMembership, UserProfileMetadata,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -335,7 +335,7 @@ async fn run_cli_with_secrets(
         }
     }
 
-    run_cli_local(cli, import_nsec, import_bunker).await
+    run_cli_local(cli, None, import_nsec, import_bunker).await
 }
 
 fn reject_nip46_uri_arg(command: &'static str, value: Option<&str>) -> Result<(), WnError> {
@@ -646,13 +646,15 @@ fn is_notifications_subscribe(cli: &Cli) -> bool {
 
 pub(crate) async fn run_cli_local(
     cli: Cli,
+    hosted_root: Option<&PreparedMarmotRoot>,
     import_nsec: Option<ImportNsec>,
     import_bunker: Option<ImportBunkerUri>,
 ) -> CliOutput {
-    match execute(cli, import_nsec, import_bunker).await {
-        Ok((json_output, output)) => command_output_result(json_output, Ok(output)),
-        Err((json_output, err)) => command_output_result(json_output, Err(err)),
-    }
+    let json_output = cli.json;
+    command_output_result(
+        json_output,
+        execute_inner(cli, hosted_root, import_nsec, import_bunker).await,
+    )
 }
 
 pub(crate) fn command_output_result(
@@ -698,24 +700,19 @@ pub(crate) fn command_output_result(
     }
 }
 
-async fn execute(
-    cli: Cli,
-    import_nsec: Option<ImportNsec>,
-    import_bunker: Option<ImportBunkerUri>,
-) -> Result<(bool, CommandOutput), (bool, WnError)> {
-    let json_output = cli.json;
-    execute_inner(cli, import_nsec, import_bunker)
-        .await
-        .map(|output| (json_output, output))
-        .map_err(|err| (json_output, err))
-}
-
 async fn execute_inner(
     cli: Cli,
+    hosted_root: Option<&PreparedMarmotRoot>,
     mut import_nsec: Option<ImportNsec>,
     mut import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
-    let home = resolve_home(cli.home.clone());
+    let local_home;
+    let home = if let Some(root) = hosted_root {
+        root.as_path()
+    } else {
+        local_home = resolve_home(cli.home.clone());
+        local_home.as_path()
+    };
     let account_flag = cli.account.clone();
     let command = cli.command.clone();
     // Offline commands never dial, so they run before the app exists: a saved
@@ -725,23 +722,35 @@ async fn execute_inner(
         Command::Settings {
             command: SettingsCommand::Show,
         } => {
-            return commands::settings::settings_command(&home, SettingsCommand::Show);
+            return commands::settings::settings_command(home, SettingsCommand::Show);
         }
         Command::Settings { command } => {
-            let _lease = MarmotRootRuntimeLease::try_acquire_shared(&home)?;
-            return commands::settings::settings_command(&home, command);
+            if hosted_root.is_some() {
+                return commands::settings::settings_command(home, command);
+            }
+            let root = PreparedMarmotRoot::prepare(home)?;
+            let _lease = MarmotRootRuntimeLease::try_acquire_shared(root.as_path())?;
+            return commands::settings::settings_command(root.as_path(), command);
         }
-        Command::Reset { confirm } => return reset_command(&home, confirm),
+        Command::Reset { confirm } => return reset_command(home, confirm),
         _ => {}
     }
-    let _lease = MarmotRootRuntimeLease::try_acquire_shared(&home)?;
+    let local_root;
+    let _local_lease;
+    let root = if let Some(root) = hosted_root {
+        root
+    } else {
+        local_root = PreparedMarmotRoot::prepare(home)?;
+        _local_lease = MarmotRootRuntimeLease::try_acquire_shared(local_root.as_path())?;
+        &local_root
+    };
     let secret_store = resolve_secret_store(cli.secret_store)?;
     let keychain_service = resolve_keychain_service(cli.keychain_service);
     let runtime_info = CliRuntimeInfo {
         secret_store,
         keychain_service: keychain_service.clone(),
     };
-    let account_home = open_account_home(&home, secret_store, &keychain_service)?;
+    let account_home = open_account_home(root.as_path(), secret_store, &keychain_service)?;
     let command_relay = match &command {
         Command::Login { relay, .. } => relay.clone().or_else(|| cli.relay.clone()),
         Command::Account {
@@ -760,7 +769,7 @@ async fn execute_inner(
     };
     let relay = resolve_relay(command_relay)?;
     let app = app_for(
-        home.clone(),
+        root,
         relay
             .clone()
             .or_else(|| cli.daemon_discovery_relays.first().cloned())
@@ -1435,16 +1444,16 @@ pub(crate) fn relay_lists_json(status: AccountRelayListStatus) -> Value {
 }
 
 fn app_for(
-    home: PathBuf,
+    root: &PreparedMarmotRoot,
     relay: Option<String>,
     directory_relays: Vec<String>,
     account_home: AccountHome,
 ) -> Result<MarmotApp, WnError> {
-    app_for_role(home, relay, directory_relays, account_home, true)
+    app_for_role(root, relay, directory_relays, account_home, true)
 }
 
 fn app_for_role(
-    home: PathBuf,
+    root: &PreparedMarmotRoot,
     relay: Option<String>,
     directory_relays: Vec<String>,
     account_home: AccountHome,
@@ -1475,17 +1484,8 @@ fn app_for_role(
         deployment.discovery_indexer_relays = value.split(',').map(str::to_owned).collect();
         config = config.with_deployment(deployment);
     }
-    // The daemon holds the root for its own runtime and builds further apps on
-    // it for hosted commands, so this keeps the unleased constructor. It must
-    // still load the saved network policy before any client exists.
-    marmot_app::install_network_policy(&home)?;
-    MarmotApp::with_relays_and_account_home_and_config(
-        home,
-        relay.into_iter().collect(),
-        account_home,
-        config,
-    )
-    .map_err(Into::into)
+    MarmotApp::with_prepared_root(root, relay.into_iter().collect(), account_home, config)
+        .map_err(Into::into)
 }
 
 fn wn_allow_loopback_blob_endpoints() -> bool {
@@ -1793,7 +1793,7 @@ mod tests {
         let _owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
         let cli = Cli::try_parse_from(account_list_args(home.path(), None)).unwrap();
         assert!(matches!(
-            super::execute_inner(cli, None, None).await,
+            super::execute_inner(cli, None, None, None).await,
             Err(WnError::App(marmot_app::AppError::RuntimeBusy))
         ));
         assert!(!home.path().join("shared.sqlite3").exists());

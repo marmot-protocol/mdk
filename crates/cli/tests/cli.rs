@@ -6375,8 +6375,9 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
 
     let _daemon = DaemonGuard::detached(&socket);
     let start = cli_binary(env!("CARGO_BIN_EXE_wn"))
+        .current_dir(home.path())
         .arg("--home")
-        .arg(home.path())
+        .arg(".")
         .arg("--socket")
         .arg(&socket)
         .arg("--secret-store")
@@ -6416,6 +6417,13 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
     let status_json: Value =
         serde_json::from_slice(&status.stdout).expect("status stdout should be JSON");
     assert_eq!(status_json["result"]["running"], true);
+    assert_eq!(
+        status_json["result"]["home"]
+            .as_str()
+            .map(std::path::Path::new),
+        Some(home.path().canonicalize().unwrap().as_path()),
+        "the daemon should report its resolved installation directory"
+    );
     assert!(status_json["result"]["pid"].as_u64().is_some());
     assert!(status_json["result"]["pid_file"].as_str().is_some());
     assert!(status_json["result"].get("sync_interval_ms").is_none());

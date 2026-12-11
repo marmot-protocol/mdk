@@ -241,9 +241,10 @@ async fn dispatch_hosted_nip46_pairing<'a>(
 ) -> Result<crate::CommandOutput, crate::WnError> {
     let secret_store = crate::resolve_secret_store(defaults.secret_store)?;
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home = crate::open_account_home(&defaults.home, secret_store, &keychain_service)?;
+    let account_home =
+        crate::open_account_home(defaults.root.as_path(), secret_store, &keychain_service)?;
     let app = crate::app_for(
-        defaults.home.clone(),
+        &defaults.root,
         defaults.relay.clone(),
         defaults.discovery_relays.clone(),
         account_home.clone(),
@@ -366,12 +367,12 @@ async fn dispatch_hosted_runtime_command(
     };
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
     let account_home =
-        match crate::open_account_home(&defaults.home, secret_store, &keychain_service) {
+        match crate::open_account_home(defaults.root.as_path(), secret_store, &keychain_service) {
             Ok(account_home) => account_home,
             Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
         };
     let app = match crate::app_for(
-        defaults.home.clone(),
+        &defaults.root,
         defaults.relay.clone(),
         defaults.discovery_relays.clone(),
         account_home.clone(),
@@ -743,7 +744,7 @@ pub(crate) async fn resolve_app_runtime_account_id(
     let secret_store = crate::resolve_secret_store(defaults.secret_store).ok()?;
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
     let account_home =
-        crate::open_account_home(&defaults.home, secret_store, &keychain_service).ok()?;
+        crate::open_account_home(defaults.root.as_path(), secret_store, &keychain_service).ok()?;
     crate::resolve_account(&account_home, selector)
         .ok()
         .map(|account| account.account_id_hex)
@@ -812,9 +813,10 @@ pub(crate) fn open_app_runtime(
 ) -> Result<marmot_app::MarmotAppRuntime, crate::WnError> {
     let secret_store = crate::resolve_secret_store(defaults.secret_store)?;
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home = crate::open_account_home(&defaults.home, secret_store, &keychain_service)?;
+    let account_home =
+        crate::open_account_home(defaults.root.as_path(), secret_store, &keychain_service)?;
     let app = crate::app_for_role(
-        defaults.home.clone(),
+        &defaults.root,
         defaults.relay.clone(),
         defaults.discovery_relays.clone(),
         account_home,
@@ -1020,7 +1022,7 @@ pub(crate) fn record_runtime_activity_report(
 }
 
 pub(crate) fn apply_defaults(cli: &mut Cli, defaults: &DaemonDefaults) {
-    cli.home = Some(defaults.home.clone());
+    cli.home = Some(defaults.root.as_path().to_path_buf());
     cli.relay = defaults.relay.clone();
     cli.daemon_discovery_relays = defaults.discovery_relays.clone();
     cli.daemon_default_account_relays = defaults.default_account_relays.clone();

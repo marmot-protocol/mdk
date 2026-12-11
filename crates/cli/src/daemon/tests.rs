@@ -472,8 +472,9 @@ async fn daemon_socket_is_owner_only_after_bind() {
 
 #[test]
 fn apply_defaults_overwrites_forwarded_cli_relay_with_daemon_relay() {
+    let home = tempfile::tempdir().unwrap();
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home"),
+        root: PreparedMarmotRoot::prepare(home.path()).unwrap(),
         socket: PathBuf::from("/tmp/wn-daemon.sock"),
         pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
         log_path: PathBuf::from("/tmp/wn-daemon.log"),
@@ -504,8 +505,9 @@ fn apply_defaults_overwrites_forwarded_cli_relay_with_daemon_relay() {
 
 #[test]
 fn apply_defaults_overwrites_client_storage_scope_with_daemon_defaults() {
+    let home = tempfile::tempdir().unwrap();
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home"),
+        root: PreparedMarmotRoot::prepare(home.path()).unwrap(),
         socket: PathBuf::from("/tmp/wn-daemon.sock"),
         pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
         log_path: PathBuf::from("/tmp/wn-daemon.log"),
@@ -530,15 +532,16 @@ fn apply_defaults_overwrites_client_storage_scope_with_daemon_defaults() {
 
     apply_defaults(&mut cli, &defaults);
 
-    assert_eq!(cli.home.as_deref(), Some(defaults.home.as_path()));
+    assert_eq!(cli.home.as_deref(), Some(defaults.root.as_path()));
     assert_eq!(cli.secret_store, Some(crate::SecretStoreKind::File));
     assert_eq!(cli.keychain_service.as_deref(), Some("daemon-keychain"));
 }
 
 #[test]
 fn apply_defaults_adds_daemon_account_relays_to_account_create() {
+    let home = tempfile::tempdir().unwrap();
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home"),
+        root: PreparedMarmotRoot::prepare(home.path()).unwrap(),
         socket: PathBuf::from("/tmp/wn-daemon.sock"),
         pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
         log_path: PathBuf::from("/tmp/wn-daemon.log"),
@@ -828,8 +831,9 @@ async fn daemon_status_response_does_not_wait_for_busy_workers() {
     // worker mutex while a long command is in flight. Status must use a
     // best-effort worker snapshot instead of waiting on that mutex; otherwise a
     // long Execute still starves daemon status/stop at the next request.
+    let home = tempfile::tempdir().unwrap();
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home"),
+        root: PreparedMarmotRoot::prepare(home.path()).unwrap(),
         socket: PathBuf::from("/tmp/wn-daemon.sock"),
         pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
         log_path: PathBuf::from("/tmp/wn-daemon.log"),
@@ -868,8 +872,9 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
     // workers lock, so a concurrent lock holder (e.g. another command mid-reconcile against a
     // slow relay) cannot head-of-line block it (#633). We hold the workers lock for the entire
     // call: if the handler tried to lock it, this would deadlock and hit the timeout.
+    let home = tempfile::tempdir().unwrap();
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home-hol"),
+        root: PreparedMarmotRoot::prepare(home.path()).unwrap(),
         socket: PathBuf::from("/tmp/wn-daemon-hol.sock"),
         pid_path: PathBuf::from("/tmp/wn-daemon-hol.pid"),
         log_path: PathBuf::from("/tmp/wn-daemon-hol.log"),
@@ -950,8 +955,9 @@ async fn send_execute_connect_failure_recovers_cli_and_import_nsec() {
 
 #[tokio::test]
 async fn disabled_app_runtime_skips_relay_validation_and_preserves_nsec_sidecar() {
+    let home = tempfile::tempdir().unwrap();
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home-nsec-fallback"),
+        root: PreparedMarmotRoot::prepare(home.path()).unwrap(),
         socket: PathBuf::from("/tmp/wn-daemon-nsec-fallback.sock"),
         pid_path: PathBuf::from("/tmp/wn-daemon-nsec-fallback.pid"),
         log_path: PathBuf::from("/tmp/wn-daemon-nsec-fallback.log"),
@@ -1918,7 +1924,7 @@ fn stream_plain_output_sanitizes_hostile_remote_fields() {
 
 fn gated_daemon(home: &Path) -> (DaemonDefaults, Arc<StartGate>) {
     let defaults = DaemonDefaults {
-        home: home.to_path_buf(),
+        root: PreparedMarmotRoot::prepare(home).unwrap(),
         socket: home.join("wnd.sock"),
         pid_path: home.join("wnd.pid"),
         log_path: home.join("wnd.log"),

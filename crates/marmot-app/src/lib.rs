@@ -207,7 +207,9 @@ pub use marmot_session::{
     AccountIdentityProofV3Signer, MaintenanceTiming, MlDsa44ProofKeyPair, OversizedArtifact,
     OversizedEvent, ReInitAutoUpgradeTiers, SessionError,
 };
-pub use root_runtime_lease::{MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease};
+pub use root_runtime_lease::{
+    MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease, PreparedMarmotRoot,
+};
 use runtime::account_worker::{AccountOpenProgress, AccountStartupProgress, AccountStartupStage};
 pub(crate) use runtime::blocking_app_task;
 pub use runtime::{
@@ -2283,8 +2285,9 @@ impl MarmotApp {
     }
 
     /// Constructor for tests and embeddings that coordinate ownership
-    /// externally. Resolves the root before constructing the app so later
-    /// changes to the working directory cannot redirect its storage.
+    /// externally. Resolves the shared-storage root before constructing the app.
+    /// If the host can change its working directory, it must also supply an
+    /// `AccountHome` and secret store constructed with absolute paths.
     ///
     /// Independently scheduled processes sharing a root must use
     /// [`Self::try_with_relays_and_account_home_and_config`] so independently
@@ -2299,6 +2302,24 @@ impl MarmotApp {
         let root = network_policy::resolve_root(root.as_ref())?;
         Ok(Self::with_resolved_root(
             root,
+            relay_urls,
+            account_home,
+            config,
+        ))
+    }
+
+    /// Open an app on the root the caller already prepared and leased. Load
+    /// the policy from that same path before constructing the relay plane.
+    #[doc(hidden)]
+    pub fn with_prepared_root(
+        root: &PreparedMarmotRoot,
+        relay_urls: Vec<String>,
+        account_home: AccountHome,
+        config: MarmotAppConfig,
+    ) -> Result<Self, AppError> {
+        root.install_network_policy()?;
+        Ok(Self::with_resolved_root(
+            root.as_path().to_path_buf(),
             relay_urls,
             account_home,
             config,
