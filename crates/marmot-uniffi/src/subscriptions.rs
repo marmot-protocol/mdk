@@ -30,8 +30,8 @@ use crate::MarmotKitError;
 mod relay_liveness;
 use crate::conversions::{
     AppGroupRecordFfi, AppMessageRecordFfi, ChatListRowFfi, ChatListSubscriptionUpdateFfi,
-    MarmotEventFfi, MessageUpdateFfi, NotificationUpdateFfi, TimelineMessageRecordFfi,
-    TimelinePageFfi, TimelineSubscriptionUpdateFfi, UserSearchUpdateFfi,
+    MarmotEventFfi, MessageUpdateFfi, NotificationSubscriptionEventFfi, NotificationUpdateFfi,
+    TimelineMessageRecordFfi, TimelinePageFfi, TimelineSubscriptionUpdateFfi, UserSearchUpdateFfi,
 };
 pub use relay_liveness::RelayLivenessSubscription;
 
@@ -381,10 +381,31 @@ impl NotificationsSubscription {
 #[marmot_uniffi_macros::on_tokio_runtime]
 #[uniffi::export]
 impl NotificationsSubscription {
+    /// Await the next local-notification candidate, skipping catch-up drain
+    /// markers.
+    ///
+    /// `next` and `next_event` consume the same underlying stream and must not
+    /// be mixed for the lifetime of one subscription.
     #[marmot_uniffi_macros::receive]
     pub async fn next(&self) -> Option<NotificationUpdateFfi> {
         let mut inner = self.inner.lock().await;
         inner.recv().await.map(Into::into)
+    }
+
+    /// Await the next notification stream event, including
+    /// [`NotificationSubscriptionEventFfi::DrainedThrough`] once every event
+    /// from a completed `catch_up_accounts` pass has been resolved (emitted or
+    /// dropped). After broadcast lag, storage recovery re-reads at most 64
+    /// recent messages per account and cannot replay group invitations, so no
+    /// marker is emitted for passes completed before the lag; hosts keep their
+    /// bounded wake timer as the fallback.
+    ///
+    /// `next` and `next_event` consume the same underlying stream and must not
+    /// be mixed for the lifetime of one subscription.
+    #[marmot_uniffi_macros::receive]
+    pub async fn next_event(&self) -> Option<NotificationSubscriptionEventFfi> {
+        let mut inner = self.inner.lock().await;
+        inner.recv_event().await.map(Into::into)
     }
 }
 

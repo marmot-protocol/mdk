@@ -360,8 +360,8 @@
       "sleep": 1
     },
     "crates/marmot-app/tests/relay_runtime.rs": {
-      "sleep": 74,
-      "short_timeout": 8
+      "sleep": 73,
+      "short_timeout": 7
     },
     "crates/marmot-app/tests/relay_runtime/attachment_retention.rs": {
       "sleep": 2

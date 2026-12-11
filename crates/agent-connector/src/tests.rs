@@ -709,6 +709,51 @@ async fn inbound_catch_up_driver_backs_off_while_idle() {
     runtime.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn inbound_catch_up_driver_backs_off_with_real_runtime_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = MarmotAppRuntime::new(MarmotApp::with_relays(dir.path(), Vec::new()));
+    runtime.start().await.unwrap();
+    let telemetry = std::sync::Arc::new(crate::reconcile_telemetry::ReconcileTelemetry::default());
+    // Do NOT override the activity channel: this exercises the real runtime
+    // event broadcast where each pass emits `MarmotAppEvent::CatchUpCompleted`.
+    let driver = crate::event_projection::InboundCatchUpDriver::with_schedule(
+        runtime.clone(),
+        telemetry.clone(),
+        crate::event_projection::InboundCatchUpSchedule {
+            base: TEST_CATCH_UP_BASE,
+            max: TEST_CATCH_UP_MAX,
+        },
+    );
+    let (_events, subscription) = driver.subscribe();
+
+    driver.request().await.unwrap();
+    assert_eq!(telemetry.snapshot().catch_up_explicit_requests, 1);
+
+    // Advance across ~16 base intervals: if `CatchUpCompleted` were treated as
+    // activity, each pass would reset the schedule to `base` and run ~16 times.
+    sleep(Duration::from_millis(2_400)).await;
+    let snapshot = telemetry.snapshot();
+    assert!(
+        snapshot.catch_up_passes_started >= 3,
+        "safety net must still run while quiet: {} passes",
+        snapshot.catch_up_passes_started
+    );
+    assert!(
+        snapshot.catch_up_passes_started <= 8,
+        "CatchUpCompleted must not pin the driver at base cadence: {} passes over ~16 base intervals",
+        snapshot.catch_up_passes_started
+    );
+    assert_eq!(snapshot.catch_up_passes_failed, 0);
+    assert_eq!(
+        snapshot.catch_up_passes_with_activity, 0,
+        "CatchUpCompleted must not be counted as qualifying runtime activity"
+    );
+
+    drop(subscription);
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn inbound_catch_up_driver_resets_promptly_on_runtime_activity() {
     let dir = tempfile::tempdir().unwrap();

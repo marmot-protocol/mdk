@@ -203,6 +203,32 @@ pub struct MarmotAppRuntime {
     shutdown_test_hook: Arc<StdMutex<Option<ShutdownTestHook>>>,
     #[cfg(test)]
     shutdown_grace_wait_for_test: Arc<StdMutex<Duration>>,
+    #[cfg(test)]
+    wake_projection_test_hook: Arc<StdMutex<Option<WakeProjectionTestHook>>>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct WakeProjectionTestHook {
+    entered: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+#[cfg(test)]
+pub(crate) struct WakeProjectionTestStall {
+    entered: Arc<Semaphore>,
+    _release: Arc<Semaphore>,
+}
+
+#[cfg(test)]
+impl WakeProjectionTestStall {
+    pub(crate) async fn wait_until_entered(&self) {
+        self.entered
+            .acquire()
+            .await
+            .expect("wake projection test hook semaphore must stay open")
+            .forget();
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +293,94 @@ pub struct AccountManager {
     reconcile_invocations: Arc<std::sync::atomic::AtomicU64>,
     invite_catch_up_tasks: Arc<StdMutex<InviteCatchUpTasks>>,
     nip46_adoption_owner: Arc<()>,
+    /// Tracks monotonic catch-up pass starts and completions alongside marker
+    /// publication on `events`, so notification subscriptions receive markers
+    /// in strictly increasing order and withhold markers for passes completed
+    /// before or already in flight during broadcast lag (mdk#3863).
+    catch_up_sequence: CatchUpSequenceTracker,
+}
+
+#[derive(Default)]
+struct CatchUpSequenceState {
+    last_completed: u64,
+    last_started: u64,
+    /// Bounded `(catch_up_id, start_seq)` ledger for recently published
+    /// completions, kept sorted by `catch_up_id`.
+    completed_start_seqs: std::collections::VecDeque<(u64, u64)>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CatchUpSequenceTracker(Arc<StdMutex<CatchUpSequenceState>>);
+
+impl CatchUpSequenceTracker {
+    const RETAINED_COMPLETIONS: usize = RUNTIME_EVENT_CAPACITY * 2;
+
+    pub(crate) fn begin_pass(&self) -> u64 {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_started = state
+            .last_started
+            .checked_add(1)
+            .expect("catch-up start sequence overflow");
+        state.last_started
+    }
+
+    pub(crate) fn publish_completed(
+        &self,
+        events: &broadcast::Sender<MarmotAppEvent>,
+        start_seq: u64,
+    ) -> u64 {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_completed = state
+            .last_completed
+            .checked_add(1)
+            .expect("catch-up id overflow");
+        let catch_up_id = state.last_completed;
+        state
+            .completed_start_seqs
+            .push_back((catch_up_id, start_seq));
+        while state.completed_start_seqs.len() > Self::RETAINED_COMPLETIONS {
+            state.completed_start_seqs.pop_front();
+        }
+        let _ = events.send(MarmotAppEvent::CatchUpCompleted { catch_up_id });
+        catch_up_id
+    }
+
+    pub(crate) fn subscribe_with_baseline(
+        &self,
+        events: &broadcast::Sender<MarmotAppEvent>,
+    ) -> (broadcast::Receiver<MarmotAppEvent>, u64, u64) {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (events.subscribe(), state.last_completed, state.last_started)
+    }
+
+    pub(crate) fn lag_watermarks(&self) -> (u64, u64) {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.last_completed, state.last_started)
+    }
+
+    pub(crate) fn start_seq_for(&self, catch_up_id: u64) -> Option<u64> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .completed_start_seqs
+            .binary_search_by_key(&catch_up_id, |(id, _)| *id)
+            .ok()
+            .map(|idx| state.completed_start_seqs[idx].1)
+    }
 }
 
 #[derive(Default)]
@@ -1921,6 +2035,12 @@ pub enum MarmotAppEvent {
         account_id_hex: String,
         account_label: String,
     },
+    /// One [`MarmotAppRuntime::catch_up_accounts`] pass finished across every
+    /// running account worker and published all of its summary events ahead of
+    /// this marker on the runtime event broadcast (mdk#3863).
+    CatchUpCompleted {
+        catch_up_id: u64,
+    },
 }
 
 impl MarmotAppRuntime {
@@ -1945,6 +2065,8 @@ impl MarmotAppRuntime {
             shutdown_grace_wait_for_test: Arc::new(StdMutex::new(
                 APP_RUNTIME_ACCOUNT_SHUTDOWN_WAIT,
             )),
+            #[cfg(test)]
+            wake_projection_test_hook: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -2171,8 +2293,12 @@ impl MarmotAppRuntime {
         Ok(account)
     }
 
-    pub async fn catch_up_accounts(&self) -> Result<(), AppError> {
-        let result = self.accounts.catch_up_accounts().await.map(|_| ());
+    pub async fn catch_up_accounts(&self) -> Result<u64, AppError> {
+        let result = self
+            .accounts
+            .catch_up_accounts()
+            .await
+            .map(|summary| summary.catch_up_id);
         self.spawn_moderation_report_retries();
         result
     }
@@ -2254,13 +2380,21 @@ impl MarmotAppRuntime {
             )
             .await;
             let remaining = max_wait.saturating_sub(started.elapsed());
-            match catch_up {
-                Ok(Ok(())) => {}
+            let catch_up_id = match catch_up {
+                Ok(Ok(catch_up_id)) => catch_up_id,
                 Ok(Err(err)) => {
                     // Catch-up failed, but events already published into this
                     // receiver must still be projected so a partial ingest is not
                     // discarded as an empty failure.
-                    let notifications = listener.collect(&self.accounts.app, Duration::ZERO).await;
+                    let notifications = listener
+                        .collect(
+                            &self.accounts.app,
+                            Duration::ZERO,
+                            None,
+                            #[cfg(test)]
+                            &self.wake_projection_test_hook,
+                        )
+                        .await;
                     if notifications.is_empty() {
                         return BackgroundNotificationCollection {
                             status: NotificationCollectionStatus::Failed,
@@ -2279,7 +2413,15 @@ impl MarmotAppRuntime {
                     // receiver must still be projected. A background wake often
                     // exhausts its budget on cold sockets after messages have
                     // already landed.
-                    let notifications = listener.collect(&self.accounts.app, Duration::ZERO).await;
+                    let notifications = listener
+                        .collect(
+                            &self.accounts.app,
+                            Duration::ZERO,
+                            None,
+                            #[cfg(test)]
+                            &self.wake_projection_test_hook,
+                        )
+                        .await;
                     let timed_out = notifications.is_empty();
                     return BackgroundNotificationCollection {
                         status: if timed_out {
@@ -2291,9 +2433,17 @@ impl MarmotAppRuntime {
                         error: timed_out.then(|| "notification wake collection timed out".into()),
                     };
                 }
-            }
+            };
 
-            let notifications = listener.collect(&self.accounts.app, remaining).await;
+            let notifications = listener
+                .collect(
+                    &self.accounts.app,
+                    remaining,
+                    Some(catch_up_id),
+                    #[cfg(test)]
+                    &self.wake_projection_test_hook,
+                )
+                .await;
             BackgroundNotificationCollection {
                 status: if notifications.is_empty() {
                     NotificationCollectionStatus::NoData
@@ -7547,6 +7697,26 @@ impl MarmotAppRuntime {
     pub(crate) fn generated_setup_fenced_for_test(&self, account_id: &str) -> bool {
         self.setup.generated_setup_fenced_for_test(account_id)
     }
+
+    /// Install a one-shot stall right between draining wake events and
+    /// projecting them, so cancellation tests can abort deterministically
+    /// without relying on wall-clock sleeps.
+    #[cfg(test)]
+    pub(crate) fn stall_wake_projection_for_test(&self) -> WakeProjectionTestStall {
+        let entered = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        *self
+            .wake_projection_test_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WakeProjectionTestHook {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        WakeProjectionTestStall {
+            entered,
+            _release: release,
+        }
+    }
 }
 
 /// Aggregate result of one [`MarmotAppRuntime::catch_up_accounts_reporting`]
@@ -7555,6 +7725,10 @@ impl MarmotAppRuntime {
 pub struct CatchUpAccountsSummary {
     /// Number of running account workers that received a catch-up command.
     pub accounts_considered: usize,
+    /// Monotonically increasing identifier published as
+    /// [`MarmotAppEvent::CatchUpCompleted`] once every running account worker
+    /// answered this pass (mdk#3863).
+    pub catch_up_id: u64,
 }
 
 fn is_transient_account_catch_up_error(error: &AppError) -> bool {
@@ -7747,7 +7921,46 @@ impl AccountManager {
                 handles: Vec::new(),
             })),
             nip46_adoption_owner: Arc::new(()),
+            catch_up_sequence: CatchUpSequenceTracker::default(),
         }
+    }
+
+    /// Attach a broadcast receiver and read `(last_completed, last_started)`
+    /// under the same guard that serializes catch-up start and marker
+    /// publication. Any pass already completed (`<= last_completed`) or already
+    /// in flight (`<= last_started`) when the receiver attached may have
+    /// published candidates before attachment, so the subscription withholds
+    /// its `DrainedThrough` marker; passes that start after attachment are
+    /// reported normally.
+    pub(crate) fn subscribe_events_with_catch_up_baseline(
+        &self,
+    ) -> (broadcast::Receiver<MarmotAppEvent>, u64, u64) {
+        self.catch_up_sequence.subscribe_with_baseline(&self.events)
+    }
+
+    pub(crate) fn catch_up_sequence_tracker(&self) -> CatchUpSequenceTracker {
+        self.catch_up_sequence.clone()
+    }
+
+    fn publish_catch_up_completed_for(&self, start_seq: u64) -> u64 {
+        self.catch_up_sequence
+            .publish_completed(&self.events, start_seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_catch_up_pass_for_test(&self) -> u64 {
+        self.catch_up_sequence.begin_pass()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_catch_up_completed_for_test(&self, start_seq: u64) -> u64 {
+        self.publish_catch_up_completed_for(start_seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_catch_up_completed(&self) -> u64 {
+        let start_seq = self.catch_up_sequence.begin_pass();
+        self.publish_catch_up_completed_for(start_seq)
     }
 
     #[cfg(test)]
@@ -8973,14 +9186,17 @@ impl AccountManager {
         let started_at = Instant::now();
         let result = async {
             self.shared.lifecycle().ensure_running()?;
+            let pass_start_seq = self.catch_up_sequence.begin_pass();
             let reconcile_result = self.reconcile().await;
             let commands = self.running_account_commands().await;
             let accounts_considered = commands.len();
             let catch_up_result = self.catch_up_account_commands(commands).await;
             catch_up_result?;
             reconcile_result?;
+            let catch_up_id = self.publish_catch_up_completed_for(pass_start_seq);
             Ok(CatchUpAccountsSummary {
                 accounts_considered,
+                catch_up_id,
             })
         }
         .await;
@@ -11026,8 +11242,31 @@ impl WakeNotificationListener {
         }
     }
 
-    async fn collect(&mut self, app: &MarmotApp, wait: Duration) -> Vec<NotificationUpdate> {
-        drain_wake_notification_events(&mut self.events, &mut self.pending, wait).await;
+    async fn collect(
+        &mut self,
+        app: &MarmotApp,
+        wait: Duration,
+        target_catch_up_id: Option<u64>,
+        #[cfg(test)] wake_projection_test_hook: &Arc<StdMutex<Option<WakeProjectionTestHook>>>,
+    ) -> Vec<NotificationUpdate> {
+        drain_wake_notification_events(
+            &mut self.events,
+            &mut self.pending,
+            wait,
+            target_catch_up_id,
+        )
+        .await;
+        #[cfg(test)]
+        {
+            let hook = wake_projection_test_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook.entered.add_permits(1);
+                let _ = hook.release.acquire().await;
+            }
+        }
         let mut notifications = project_wake_notification_events(
             app.clone(),
             self.pending.clone(),
@@ -11063,10 +11302,19 @@ async fn drain_wake_notification_events(
     events: &mut broadcast::Receiver<MarmotAppEvent>,
     drained: &mut WakeNotificationDrain,
     remaining: Duration,
+    target_catch_up_id: Option<u64>,
 ) {
     let drain_until = Instant::now() + remaining;
     loop {
         match events.try_recv() {
+            Ok(MarmotAppEvent::CatchUpCompleted { catch_up_id }) => {
+                // After a lag, dropped events may not be recoverable from
+                // storage, so only the full budget certifies the wake.
+                if !drained.lagged && target_catch_up_id.is_some_and(|target| catch_up_id >= target)
+                {
+                    break;
+                }
+            }
             Ok(event) => drained.push(event),
             Err(broadcast::error::TryRecvError::Empty) => {
                 if Instant::now() >= drain_until {
@@ -11078,6 +11326,13 @@ async fn drain_wake_notification_events(
                 )
                 .await
                 {
+                    Ok(Ok(MarmotAppEvent::CatchUpCompleted { catch_up_id })) => {
+                        if !drained.lagged
+                            && target_catch_up_id.is_some_and(|target| catch_up_id >= target)
+                        {
+                            break;
+                        }
+                    }
                     Ok(Ok(event)) => drained.push(event),
                     Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                         drained.lagged = true;

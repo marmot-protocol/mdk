@@ -8,14 +8,20 @@ use std::ffi::CString;
 use std::time::Instant;
 
 use marmot_c::commands::{
-    marmot_begin_onboarding, marmot_begin_onboarding_with_options, marmot_group_app_component,
-    marmot_pending_welcome_deliveries, marmot_send_prepared_media_reply_with_client_token,
+    marmot_begin_onboarding, marmot_begin_onboarding_with_options, marmot_catch_up_accounts,
+    marmot_group_app_component, marmot_pending_welcome_deliveries,
+    marmot_send_prepared_media_reply_with_client_token,
     marmot_send_prepared_media_with_client_token, marmot_set_group_archived,
     marmot_update_app_component,
 };
 use marmot_c::subscriptions::{
-    MarmotEventsSubscription, marmot_events_subscription_free, marmot_events_subscription_next,
-    marmot_subscribe_events,
+    MarmotEventsSubscription, MarmotNotificationsSubscription, marmot_events_subscription_free,
+    marmot_events_subscription_next, marmot_notifications_subscription_free,
+    marmot_notifications_subscription_next_event, marmot_subscribe_events,
+    marmot_subscribe_notifications,
+};
+use marmot_c::types::notification::{
+    MarmotNotificationSubscriptionEvent, marmot_notification_subscription_event_free,
 };
 use marmot_c::types::onboarding::{
     MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST,
@@ -771,4 +777,66 @@ fn begin_onboarding_with_options_validates_flags_and_persists_opt_in_options() {
         unsafe { marmot_onboarding_snapshot_free(out) };
         assert_eq!(read_checkpoint_options(&id), expected);
     }
+}
+
+#[test]
+fn catch_up_accounts_and_notification_next_event_preflight_and_emit_drain_marker() {
+    let fixture = ClientFixture::new();
+
+    // NULL out-pointer on catch_up_accounts is rejected before running.
+    let status = unsafe { marmot_catch_up_accounts(fixture.client, std::ptr::null_mut()) };
+    assert_eq!(status, MarmotStatus::NullPointer);
+
+    let mut sub: *mut MarmotNotificationsSubscription = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { marmot_subscribe_notifications(fixture.client, &raw mut sub) },
+        MarmotStatus::Ok
+    );
+    assert!(!sub.is_null());
+
+    // NULL out-pointer on next_event is rejected before consuming anything.
+    assert_eq!(
+        unsafe { marmot_notifications_subscription_next_event(sub, 5_000, std::ptr::null_mut()) },
+        MarmotStatus::NullPointer
+    );
+
+    let mut id1: u64 = 0;
+    assert_eq!(
+        unsafe { marmot_catch_up_accounts(fixture.client, &raw mut id1) },
+        MarmotStatus::Ok
+    );
+    assert!(id1 >= 1);
+
+    let mut event: *mut MarmotNotificationSubscriptionEvent = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { marmot_notifications_subscription_next_event(sub, 5_000, &raw mut event) },
+        MarmotStatus::Ok
+    );
+    assert!(!event.is_null());
+    assert!(matches!(
+        unsafe { &*event },
+        MarmotNotificationSubscriptionEvent::DrainedThrough { catch_up_id } if *catch_up_id == id1
+    ));
+    unsafe { marmot_notification_subscription_event_free(event) };
+
+    let mut id2: u64 = 0;
+    assert_eq!(
+        unsafe { marmot_catch_up_accounts(fixture.client, &raw mut id2) },
+        MarmotStatus::Ok
+    );
+    assert!(id2 > id1);
+
+    let mut event2: *mut MarmotNotificationSubscriptionEvent = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { marmot_notifications_subscription_next_event(sub, 5_000, &raw mut event2) },
+        MarmotStatus::Ok
+    );
+    assert!(!event2.is_null());
+    assert!(matches!(
+        unsafe { &*event2 },
+        MarmotNotificationSubscriptionEvent::DrainedThrough { catch_up_id } if *catch_up_id == id2
+    ));
+    unsafe { marmot_notification_subscription_event_free(event2) };
+
+    unsafe { marmot_notifications_subscription_free(sub) };
 }

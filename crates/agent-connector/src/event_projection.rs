@@ -1083,7 +1083,7 @@ impl InboundCatchUpDriver {
                 "inbound catch-up request failed"
             );
         }
-        result
+        result.map(|_| ())
     }
 }
 
@@ -1156,11 +1156,15 @@ fn drain_pending_activity(activity: &mut broadcast::Receiver<MarmotAppEvent>) ->
 }
 
 /// Which runtime events mean "state changed, the safety net should be hot
-/// again". Everything except `AccountError`: account errors may be produced by
-/// the driver's own failing passes, and counting them would pin the net at the
-/// base interval for the duration of an outage (mdk#1380).
+/// again". Excludes `AccountError` (produced by failing passes during an
+/// outage, mdk#1380) and `CatchUpCompleted` (produced by every successful
+/// pass itself, mdk#3863), both of which would otherwise pin the net at its
+/// base interval while idle.
 fn event_counts_as_catch_up_activity(event: &MarmotAppEvent) -> bool {
-    !matches!(event, MarmotAppEvent::AccountError(_))
+    !matches!(
+        event,
+        MarmotAppEvent::AccountError(_) | MarmotAppEvent::CatchUpCompleted { .. }
+    )
 }
 
 pub(crate) struct InboundCatchUpSubscription {

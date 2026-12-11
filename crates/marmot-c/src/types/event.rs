@@ -490,6 +490,10 @@ pub enum MarmotEvent {
         account_id_hex: *mut c_char,
         account_label: *mut c_char,
     },
+    /// One `marmot_catch_up_accounts` pass finished across every running
+    /// account worker and published all of its summary events ahead of this
+    /// marker (mdk#3863).
+    CatchUpCompleted { catch_up_id: u64 },
 }
 
 impl From<MarmotEventFfi> for MarmotEvent {
@@ -672,6 +676,7 @@ impl From<MarmotEventFfi> for MarmotEvent {
                 account_id_hex: owned_c_string(account_id_hex),
                 account_label: owned_c_string(account_label),
             },
+            F::CatchUpCompleted { catch_up_id } => Self::CatchUpCompleted { catch_up_id },
         }
     }
 }
@@ -763,6 +768,7 @@ impl CFree for MarmotEvent {
                     free_c_string(*account_id_hex);
                     free_c_string(*account_label);
                 }
+                Self::CatchUpCompleted { .. } => {}
                 Self::WelcomeDeliveryPending {
                     account_id_hex,
                     account_label,

@@ -1527,12 +1527,27 @@ impl RuntimeGroupStateSubscription {
 }
 
 pub struct RuntimeNotificationsSubscription {
-    updates: mpsc::Receiver<NotificationUpdate>,
+    updates: mpsc::Receiver<crate::NotificationSubscriptionEvent>,
     stopping: watch::Receiver<bool>,
 }
 
 impl RuntimeNotificationsSubscription {
+    /// Await the next resolved local-notification candidate, skipping
+    /// catch-up drain markers for callers that only consume notifications.
     pub async fn recv(&mut self) -> Option<NotificationUpdate> {
+        loop {
+            match self.recv_event().await? {
+                crate::NotificationSubscriptionEvent::Notification(update) => return Some(*update),
+                crate::NotificationSubscriptionEvent::DrainedThrough { .. } => continue,
+            }
+        }
+    }
+
+    /// Await the next notification stream event, including
+    /// [`crate::NotificationSubscriptionEvent::DrainedThrough`] markers once
+    /// every event from a completed catch-up batch has been resolved
+    /// (mdk#3863).
+    pub async fn recv_event(&mut self) -> Option<crate::NotificationSubscriptionEvent> {
         tokio::select! {
             update = self.updates.recv() => update,
             _ = wait_for_runtime_shutdown(&mut self.stopping) => None,
@@ -2774,7 +2789,13 @@ impl MarmotAppRuntime {
 
     pub fn subscribe_notifications(&self) -> Result<RuntimeNotificationsSubscription, AppError> {
         self.shared.lifecycle().ensure_running()?;
-        let mut events = self.events.subscribe();
+        // Capture both before subscribing so lag recovery never drops rows
+        // observed in this second and never suppresses a catch-up that finishes
+        // after subscription creation.
+        let recovery_watermark = notifications::unix_now_seconds();
+        let catch_up_sequence = self.accounts.catch_up_sequence_tracker();
+        let (mut events, initial_catch_up_id, initial_started_seq) =
+            self.accounts.subscribe_events_with_catch_up_baseline();
         let app = self.accounts.app.clone();
         let mut profiles = app.inner.presentation_signals.profile_updates.subscribe();
         let mut account_resets = app.inner.presentation_signals.account_resets.subscribe();
@@ -2785,7 +2806,17 @@ impl MarmotAppRuntime {
             let mut resolver = notifications::NotificationResolver::default();
             let mut seen_delivery_keys =
                 MessageSubscriptionSeenIds::with_limit(MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT);
-            let recovery_watermark = notifications::unix_now_seconds();
+            let mut last_emitted_catch_up_id = initial_catch_up_id;
+            // Passes already in flight when this receiver attached may have
+            // published candidates before attachment, and after a broadcast lag
+            // dropped events may include candidates that storage recovery cannot
+            // rebuild (`GroupJoined`, rows past the per-account recovery cap).
+            // No pass completed at or below `uncertain_through` — or started at
+            // or below `uncertain_started_through` — may emit `DrainedThrough`.
+            let mut uncertain_through = 0u64;
+            let mut uncertain_started_through = initial_started_seq;
+            // Set when lag recovery failed; the next marker retries it.
+            let mut recovery_pending = false;
             loop {
                 let event = tokio::select! {
                     biased;
@@ -2794,6 +2825,46 @@ impl MarmotAppRuntime {
                     event = events.recv() => event,
                 };
                 match event {
+                    Ok(MarmotAppEvent::CatchUpCompleted { catch_up_id }) => {
+                        if recovery_pending {
+                            // A marker after failed recovery never certifies
+                            // anything; retry so candidates still surface.
+                            uncertain_through = uncertain_through.max(catch_up_id);
+                            match recover_and_emit_notifications(
+                                &app,
+                                recovery_watermark,
+                                &mut seen_delivery_keys,
+                                &updates_tx,
+                                &mut stopping,
+                            )
+                            .await
+                            {
+                                Ok(recovered) => recovery_pending = !recovered,
+                                Err(()) => return,
+                            }
+                        }
+                        let started_before_lag = uncertain_started_through > 0
+                            && catch_up_sequence
+                                .start_seq_for(catch_up_id)
+                                .is_none_or(|start_seq| start_seq <= uncertain_started_through);
+                        if catch_up_id <= last_emitted_catch_up_id
+                            || catch_up_id <= uncertain_through
+                            || started_before_lag
+                        {
+                            continue;
+                        }
+                        last_emitted_catch_up_id = catch_up_id;
+                        if send_notification_subscription_event(
+                            &updates_tx,
+                            &mut stopping,
+                            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Ok(event) => {
                         // Coalesce invalidations before resolving this event. A lagged
                         // signal receiver also has pending entries and clears the cache.
@@ -2837,7 +2908,16 @@ impl MarmotAppRuntime {
                                 if !seen_delivery_keys.should_emit(update.delivery_key.clone()) {
                                     continue;
                                 }
-                                if updates_tx.send(update).await.is_err() {
+                                if send_notification_subscription_event(
+                                    &updates_tx,
+                                    &mut stopping,
+                                    crate::NotificationSubscriptionEvent::Notification(Box::new(
+                                        update,
+                                    )),
+                                )
+                                .await
+                                .is_err()
+                                {
                                     return;
                                 }
                             }
@@ -2853,27 +2933,30 @@ impl MarmotAppRuntime {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Snapshot both completed and in-flight catch-up
+                        // watermarks BEFORE reading recovery rows from SQLite:
+                        // any pass already completed or already started before
+                        // this lag may have lost a candidate (`GroupJoined` or
+                        // rows past the 64-row cap) that storage recovery
+                        // cannot rebuild, so its marker must be withheld.
+                        let (completed_before_lag, started_before_lag) =
+                            catch_up_sequence.lag_watermarks();
+                        uncertain_through = uncertain_through.max(completed_before_lag);
+                        uncertain_started_through =
+                            uncertain_started_through.max(started_before_lag);
                         // Lost events may have invalidated any cached value.
                         resolver = notifications::NotificationResolver::default();
-                        let app_for_lookup = app.clone();
-                        let recovered = match blocking_app_task(move || {
-                            notifications::recover_notification_updates(
-                                &app_for_lookup,
-                                Some(recovery_watermark),
-                            )
-                        })
+                        match recover_and_emit_notifications(
+                            &app,
+                            recovery_watermark,
+                            &mut seen_delivery_keys,
+                            &updates_tx,
+                            &mut stopping,
+                        )
                         .await
                         {
-                            Ok(updates) => updates,
-                            Err(_) => continue,
-                        };
-                        for update in recovered {
-                            if !seen_delivery_keys.should_emit(update.delivery_key.clone()) {
-                                continue;
-                            }
-                            if updates_tx.send(update).await.is_err() {
-                                return;
-                            }
+                            Ok(recovered) => recovery_pending = !recovered,
+                            Err(()) => return,
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
@@ -2884,6 +2967,54 @@ impl MarmotAppRuntime {
             updates: updates_rx,
             stopping: self.shared.lifecycle().subscribe_shutdown(),
         })
+    }
+}
+
+/// Re-derive candidates from storage after broadcast lag and emit the new
+/// ones. `Ok(false)` means the storage read or a candidate projection failed
+/// (retry later); `Err` means the subscriber is gone or the runtime is
+/// shutting down.
+async fn recover_and_emit_notifications(
+    app: &MarmotApp,
+    recovery_watermark: u64,
+    seen_delivery_keys: &mut MessageSubscriptionSeenIds,
+    updates_tx: &mpsc::Sender<crate::NotificationSubscriptionEvent>,
+    stopping: &mut watch::Receiver<bool>,
+) -> Result<bool, ()> {
+    let app_for_lookup = app.clone();
+    let Ok(recovered) = blocking_app_task(move || {
+        notifications::recover_notification_updates_with_status(
+            &app_for_lookup,
+            Some(recovery_watermark),
+        )
+    })
+    .await
+    else {
+        return Ok(false);
+    };
+    for update in recovered.updates {
+        if !seen_delivery_keys.should_emit(update.delivery_key.clone()) {
+            continue;
+        }
+        send_notification_subscription_event(
+            updates_tx,
+            stopping,
+            crate::NotificationSubscriptionEvent::Notification(Box::new(update)),
+        )
+        .await?;
+    }
+    Ok(recovered.complete)
+}
+
+async fn send_notification_subscription_event(
+    updates_tx: &mpsc::Sender<crate::NotificationSubscriptionEvent>,
+    stopping: &mut watch::Receiver<bool>,
+    event: crate::NotificationSubscriptionEvent,
+) -> Result<(), ()> {
+    tokio::select! {
+        biased;
+        _ = wait_for_runtime_shutdown(stopping) => Err(()),
+        result = updates_tx.send(event) => result.map_err(|_| ()),
     }
 }
 

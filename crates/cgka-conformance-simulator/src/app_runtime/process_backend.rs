@@ -220,7 +220,7 @@ impl ParticipantRuntime {
     }
     pub async fn catch_up_accounts(&self) -> Result<(), AppError> {
         match self {
-            Self::Local(r) => r.catch_up_accounts().await,
+            Self::Local(r) => r.catch_up_accounts().await.map(|_| ()),
             Self::Remote(p) => p
                 .call_async("catch_up_accounts", json!([]))
                 .await
@@ -704,7 +704,8 @@ impl ParticipantServer {
         match method {
             "catch_up_accounts" => {
                 let _: [Value; 0] = args(arguments)?;
-                value(r.catch_up_accounts().await?)
+                let _ = r.catch_up_accounts().await?;
+                value(())
             }
             "repair_full_history" => {
                 let (account,): (String,) = args(arguments)?;

@@ -43,9 +43,8 @@ impl Marmot {
             .into())
     }
 
-    pub async fn catch_up_accounts(&self) -> Result<(), MarmotKitError> {
-        self.runtime.catch_up_accounts().await?;
-        Ok(())
+    pub async fn catch_up_accounts(&self) -> Result<u64, MarmotKitError> {
+        Ok(self.runtime.catch_up_accounts().await?)
     }
 
     /// Interrupt retry backoff for durable outbound work after the host has

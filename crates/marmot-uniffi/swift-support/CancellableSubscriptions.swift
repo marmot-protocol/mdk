@@ -76,6 +76,15 @@ extension NotificationsSubscription {
       { uniffi_marmot_uniffi_fn_method_notificationssubscription_next(self.uniffiClonePointer()) },
       FfiConverterOptionTypeNotificationUpdateFfi.lift)
   }
+
+  public func nextEventCancellable() async throws -> NotificationSubscriptionEventFfi? {
+    try await cancellableReceive(
+      {
+        uniffi_marmot_uniffi_fn_method_notificationssubscription_next_event(
+          self.uniffiClonePointer())
+      },
+      FfiConverterOptionTypeNotificationSubscriptionEventFfi.lift)
+  }
 }
 
 extension OnboardingSubscription {

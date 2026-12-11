@@ -586,7 +586,7 @@ impl NodeServer {
                         .runtime
                         .catch_up_accounts()
                         .await
-                        .map(|()| crate::app_runtime::HistoryRepairOutcome::Complete)
+                        .map(|_| crate::app_runtime::HistoryRepairOutcome::Complete)
                 };
                 match result {
                     Ok(outcome) => {

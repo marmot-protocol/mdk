@@ -3,11 +3,12 @@
 use super::sticker::MarmotStickerRef;
 use marmot_uniffi::conversions::{
     BackgroundNotificationCollectionFfi, CursorPersistenceFfi, NotificationCollectionStatusFfi,
-    NotificationSettingsFfi, NotificationTrafficClassFfi, NotificationTriggerFfi,
-    NotificationUpdateFfi, NotificationUserFfi, NotificationWakeSourceFfi,
+    NotificationSettingsFfi, NotificationSubscriptionEventFfi, NotificationTrafficClassFfi,
+    NotificationTriggerFfi, NotificationUpdateFfi, NotificationUserFfi, NotificationWakeSourceFfi,
 };
 
 use crate::macros::{c_enum, c_mirror};
+use crate::memory::CFree;
 
 c_enum! {
     /// Whether a pass may ratchet the durable transport `since` floor.
@@ -133,5 +134,115 @@ c_mirror! {
         copy status: MarmotNotificationCollectionStatus,
         vec notifications/notifications_len: MarmotNotificationUpdate,
         opt_str error,
+    }
+}
+
+/// One event yielded by `marmot_notifications_subscription_next_event`: either
+/// a resolved local-notification candidate or a drain marker proving that
+/// every event published before `catch_up_id` completed has been resolved
+/// (emitted or dropped). Free with `marmot_notification_subscription_event_free`.
+#[repr(C)]
+pub enum MarmotNotificationSubscriptionEvent {
+    Notification { update: MarmotNotificationUpdate },
+    DrainedThrough { catch_up_id: u64 },
+}
+
+impl From<NotificationSubscriptionEventFfi> for MarmotNotificationSubscriptionEvent {
+    fn from(value: NotificationSubscriptionEventFfi) -> Self {
+        match value {
+            NotificationSubscriptionEventFfi::Notification { update } => Self::Notification {
+                update: update.into(),
+            },
+            NotificationSubscriptionEventFfi::DrainedThrough { catch_up_id } => {
+                Self::DrainedThrough { catch_up_id }
+            }
+        }
+    }
+}
+
+impl CFree for MarmotNotificationSubscriptionEvent {
+    unsafe fn free_in_place(&mut self) {
+        unsafe {
+            match self {
+                Self::Notification { update } => update.free_in_place(),
+                Self::DrainedThrough { .. } => {}
+            }
+        }
+    }
+}
+
+/// Free a notification subscription event returned by this library. NULL is a
+/// no-op.
+///
+/// # Safety
+/// `event` must be NULL or an unfreed pointer returned by this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_notification_subscription_event_free(
+    event: *mut MarmotNotificationSubscriptionEvent,
+) {
+    crate::memory::free_guard(|| unsafe { crate::memory::free_boxed(event) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::boxed;
+
+    #[test]
+    fn notification_subscription_event_deep_frees_both_variants() {
+        let _guard = crate::memory::audit::test_lock();
+        #[cfg(feature = "alloc-audit")]
+        let start = crate::memory::audit::live_allocations();
+
+        let drained = MarmotNotificationSubscriptionEvent::from(
+            NotificationSubscriptionEventFfi::DrainedThrough { catch_up_id: 9 },
+        );
+        assert!(matches!(
+            drained,
+            MarmotNotificationSubscriptionEvent::DrainedThrough { catch_up_id: 9 }
+        ));
+        unsafe { marmot_notification_subscription_event_free(boxed(drained)) };
+
+        let candidate = MarmotNotificationSubscriptionEvent::from(
+            NotificationSubscriptionEventFfi::Notification {
+                update: NotificationUpdateFfi {
+                    notification_key: "nk".into(),
+                    conversation_key: "ck".into(),
+                    trigger: NotificationTriggerFfi::NewMessage,
+                    traffic_class: NotificationTrafficClassFfi::Standard,
+                    account_ref: "alice".into(),
+                    account_id_hex: "aa".repeat(32),
+                    group_id_hex: "bb".repeat(16),
+                    group_name: Some("Group".into()),
+                    is_dm: false,
+                    is_mention: false,
+                    message_id_hex: Some("cc".repeat(32)),
+                    sender: NotificationUserFfi {
+                        account_id_hex: "dd".repeat(32),
+                        display_name: Some("Sender".into()),
+                        picture_url: None,
+                    },
+                    receiver: NotificationUserFfi {
+                        account_id_hex: "aa".repeat(32),
+                        display_name: Some("Alice".into()),
+                        picture_url: None,
+                    },
+                    preview_text: Some("hello".into()),
+                    sticker: None,
+                    reaction_emoji: None,
+                    reacted_to_preview: None,
+                    timestamp_ms: 1_700_000_000_000,
+                    is_from_self: false,
+                },
+            },
+        );
+        assert!(matches!(
+            candidate,
+            MarmotNotificationSubscriptionEvent::Notification { .. }
+        ));
+        unsafe { marmot_notification_subscription_event_free(boxed(candidate)) };
+
+        #[cfg(feature = "alloc-audit")]
+        assert_eq!(crate::memory::audit::live_allocations(), start);
     }
 }

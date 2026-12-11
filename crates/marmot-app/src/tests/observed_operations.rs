@@ -291,7 +291,7 @@ async fn wake_collection_records_whether_it_reported_an_error() {
     runtime.reconcile_accounts().await.unwrap();
     runtime.catch_up_accounts().await.unwrap();
 
-    // An idle worker catches up well within the budget; the wake then drains until it ends.
+    // An idle worker catches up and drains its completion marker well within the budget.
     let quiet = runtime
         .collect_notifications_after_wake(3_000, NotificationWakeSource::ManualCatchUp)
         .await;
