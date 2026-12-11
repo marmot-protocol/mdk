@@ -46,9 +46,9 @@ pub struct UnrecognizedSignInFfi {
     /// current settled roster. Does not authenticate its current publication
     /// or prove permanent loss. False means no affirmative local context.
     pub previously_linked_here: bool,
-    /// Its KeyPackage carries another post-quantum key than the account's:
-    /// contacts will see a security warning until it is linked from this
-    /// device, which hands it the account's key. Set only while linking
+    /// Its KeyPackage carries another post-quantum key than the account's,
+    /// or none: contacts will see a security warning until it is linked from
+    /// this device, which hands it the account's key. Set only while linking
     /// would fix it.
     pub other_pq_key: bool,
 }

@@ -68,7 +68,7 @@ c_mirror! {
         /// means no affirmative local context, not that it was never linked.
         copy previously_linked_here: bool,
         /// Its KeyPackage carries another post-quantum key than the
-        /// account's: contacts will see a security warning until it is
+        /// account's, or none: contacts will see a security warning until it is
         /// linked from this device. Set only while linking would fix it.
         copy other_pq_key: bool,
     }

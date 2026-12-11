@@ -295,7 +295,8 @@ mod post_quantum {
 
     /// An unlinked sign-in under its own key is flagged; one already holding
     /// the account's key is not. A linked device that has not taken the
-    /// account's key yet flags nothing, since its own key is about to change.
+    /// account's key yet flags nothing, since its own key is about to change,
+    /// and a sign-in another device linked is no longer flagged.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unlinked_sign_in_under_another_key_is_flagged_where_linking_fixes_it() {
         let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -334,6 +335,25 @@ mod post_quantum {
             BTreeMap::from([(tablet.slot_hex(), false), (watch.slot_hex(), false)]),
             "the laptop still signs with its own key"
         );
+
+        // The laptop links the tablet while the phone's prompt waits: the
+        // phone keeps the prompt as answered elsewhere, no longer flagged.
+        let tablet_slot = tablet.slot_hex();
+        link(&relay, &mut laptop, &mut tablet, "Tablet").await;
+        phone.step(&relay).await;
+        let sign_ins = phone.client.unrecognized_sign_ins().unwrap();
+        let linked = sign_ins
+            .iter()
+            .find(|sign_in| sign_in.slot_id_hex == tablet_slot)
+            .expect("the tablet's prompt stays until dismissed");
+        assert!(
+            matches!(
+                linked.state,
+                crate::UnrecognizedSignInState::LinkedElsewhere { .. }
+            ),
+            "{linked:?}"
+        );
+        assert!(!linked.other_pq_key);
     }
 
     /// A linked device refuses a seed for any key but its linker's leaf key,

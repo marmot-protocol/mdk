@@ -149,7 +149,7 @@ pub struct UnrecognizedSignIn {
     /// see a key change, hold its invites and leave it out of theirs. Linking
     /// it from this device hands it the account's key. Set only while this
     /// device holds that key in a post-quantum device group, so linking
-    /// would fix it.
+    /// would fix it, and never once another device linked or rejected it.
     pub other_pq_key: bool,
 }
 
@@ -1147,11 +1147,18 @@ impl AppClient {
                 }
                 let state = listed_state(&record, roster, own_slot.as_deref())?;
                 let previously_linked_here = prior.contains(&record.slot_id_hex);
-                let other_pq_key = account_pq_key.is_some_and(|account| match record.pq_key {
-                    SignInPqKey::NotRecorded => false,
-                    SignInPqKey::Absent => true,
-                    SignInPqKey::Key(key) => key != account,
-                });
+                // Another device's answer ends what this one recorded: a
+                // check no longer refreshes a slot the roster holds.
+                let unanswered = matches!(
+                    state,
+                    UnrecognizedSignInState::Prompt | UnrecognizedSignInState::NotNow
+                );
+                let other_pq_key = unanswered
+                    && account_pq_key.is_some_and(|account| match record.pq_key {
+                        SignInPqKey::NotRecorded => false,
+                        SignInPqKey::Absent => true,
+                        SignInPqKey::Key(key) => key != account,
+                    });
                 Some(UnrecognizedSignIn {
                     slot_id_hex: record.slot_id_hex,
                     client: record.client,
@@ -1718,14 +1725,14 @@ fn matching_publication_targets<'a>(
         .collect()
 }
 
-/// The roster's name for `slot_hex`: only a `d` of 32 bytes in lowercase
-/// hex, so no other spelling of a device's slot passes for it.
 /// The `0x8011` key of a KeyPackage the directory validated, if it carries one.
 fn pq_key_hash(fetched: &nostr_directory::FetchedKeyPackage) -> Option<PqKeyHash> {
     let metadata = marmot_session::key_package_metadata(&fetched.key_package).ok()?;
     super::peer_pq_keys::key_hash(metadata.pq_pubkey.as_deref())
 }
 
+/// The roster's name for `slot_hex`: only a `d` of 32 bytes in lowercase
+/// hex, so no other spelling of a device's slot passes for it.
 fn roster_slot(slot_hex: &str) -> Option<DeviceSlotId> {
     device_slot(slot_hex)
         .ok()
