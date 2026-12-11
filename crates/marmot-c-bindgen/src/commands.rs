@@ -12,6 +12,9 @@ pub fn symbol(method: &str) -> &str {
         "start_direct_conversation" => "start_direct_chat",
         "start_direct_conversation_with_options" => "start_direct_chat_with_options",
         "unreact_from_message_matching" => "unreact_matching",
+        // The free functions of the same names serve hosts before a client exists.
+        "set_network_policy" => "client_set_network_policy",
+        "load_network_policy" => "client_load_network_policy",
         _ => method,
     }
 }
@@ -189,6 +192,129 @@ pub unsafe extern "C" fn marmot_{name}({n}:*const c_char,out:*mut u8)->MarmotSta
 }}
 "#
     ));
+    Ok(())
+}
+
+/// Installation-wide network policy functions serve hosts before any client
+/// exists. Their records are generated with the client methods that share them.
+pub fn network_policy(ci: &ComponentInterface, out: &mut String) -> Result<()> {
+    let record = |ty: Option<&Type>, want: &str| matches!(ty, Some(Type::Record { name, .. } | Type::Enum { name, .. }) if name == want);
+    let optional_status = |ty: Option<&Type>| matches!(ty, Some(Type::Optional { inner_type }) if matches!(inner_type.as_ref(), Type::Record { name, .. } if name == "NetworkStatusFfi"));
+    let policy_arg = |arg: &uniffi_bindgen::interface::Argument| {
+        !arg.by_ref() && matches!(arg.as_type(), Type::Record { name, .. } if name == "NetworkPolicyFfi")
+    };
+    let string_arg = |arg: &uniffi_bindgen::interface::Argument| !arg.by_ref() && arg.as_type() == Type::String;
+    const FUNCTIONS: [&str; 4] = [
+        "set_network_policy",
+        "load_network_policy",
+        "network_status",
+        "check_network_policy",
+    ];
+    let present = FUNCTIONS
+        .iter()
+        .filter(|name| ci.get_function_definition(name).is_some())
+        .count();
+    // Fixture interfaces omit the whole family; a partial family is a broken export.
+    if present == 0 {
+        return Ok(());
+    }
+    let function = |name: &str| {
+        ci.get_function_definition(name)
+            .with_context(|| format!("missing {name}"))
+    };
+    let set = function("set_network_policy")?;
+    ensure!(
+        !set.is_async()
+            && set.throws_name() == Some("MarmotKitError")
+            && record(set.return_type(), "NetworkPolicySaveFfi")
+            && matches!(set.arguments().as_slice(), [root, service, policy]
+                if string_arg(root) && string_arg(service) && policy_arg(policy)),
+        "unsupported set_network_policy signature"
+    );
+    let load = function("load_network_policy")?;
+    ensure!(
+        !load.is_async()
+            && load.throws_name() == Some("MarmotKitError")
+            && optional_status(load.return_type())
+            && matches!(load.arguments().as_slice(), [root] if string_arg(root)),
+        "unsupported load_network_policy signature"
+    );
+    let status = function("network_status")?;
+    ensure!(
+        !status.is_async()
+            && status.throws_name() == Some("MarmotKitError")
+            && optional_status(status.return_type())
+            && status.arguments().is_empty(),
+        "unsupported network_status signature"
+    );
+    let check = function("check_network_policy")?;
+    ensure!(
+        !check.is_async()
+            && check.throws_name().is_none()
+            && record(check.return_type(), "NetworkCheckOutcomeFfi")
+            && matches!(check.arguments().as_slice(), [policy] if policy_arg(policy)),
+        "unsupported check_network_policy signature"
+    );
+    let safety = |out: &mut String, text: &str| {
+        out.push_str("/// # Safety\n");
+        for line in text.lines() {
+            out.push_str(&format!("/// {line}\n"));
+        }
+    };
+
+    header::docs(out, set.docstring());
+    safety(out, "Strings, including the policy's, must be valid NUL-terminated UTF-8 for the call.\n`policy` must point to a readable record; `out_saved` must be writable.");
+    out.push_str(r#"#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_set_network_policy(root_path: *const c_char, keychain_service: *const c_char,
+    policy: *const crate::types::network::MarmotNetworkPolicy, out_saved: *mut crate::types::network::MarmotNetworkPolicySave) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(crate::Abi::check_out(out_saved));
+        let root_path = try_arg!(unsafe { crate::Abi::required_str(root_path) });
+        let keychain_service = try_arg!(unsafe { crate::Abi::required_str(keychain_service) });
+        let policy = try_arg!(unsafe { crate::Abi::borrowed(policy).and_then(|v| v.to_ffi()) });
+        let result = marmot_uniffi::set_network_policy(root_path, keychain_service, policy);
+        unsafe { crate::Abi::deliver(result, out_saved, Into::into) }
+    })
+}
+"#);
+    header::docs(out, load.docstring());
+    out.push_str("/// NULL with OK means no saved override. Free a non-NULL result with\n/// `marmot_network_status_free`.\n");
+    safety(out, "`root_path` must be valid NUL-terminated UTF-8; `out_policy` must be writable.");
+    out.push_str(r#"#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_load_network_policy(root_path: *const c_char,
+    out_policy: *mut *mut crate::types::network::MarmotNetworkStatus) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::Abi::preflight(out_policy) });
+        let root_path = try_arg!(unsafe { crate::Abi::required_str(root_path) });
+        unsafe { crate::Abi::deliver_record(marmot_uniffi::load_network_policy(root_path), out_policy) }
+    })
+}
+"#);
+    header::docs(out, status.docstring());
+    out.push_str("/// NULL with OK means nothing is installed yet. Free a non-NULL result with\n/// `marmot_network_status_free`.\n");
+    safety(out, "`out_status` must be writable.");
+    out.push_str(r#"#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_network_status(out_status: *mut *mut crate::types::network::MarmotNetworkStatus) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::Abi::preflight(out_status) });
+        unsafe { crate::Abi::deliver_record(marmot_uniffi::network_status(), out_status) }
+    })
+}
+"#);
+    header::docs(out, check.docstring());
+    out.push_str("/// Every candidate result is an outcome, including an invalid policy\n/// (`INVALID_CANDIDATE`). Only a malformed record or a NULL output returns an\n/// error status. Blocks the calling thread.\n");
+    safety(out, "`policy` must point to a readable record whose strings are valid for the call.\n`out_outcome` must be writable.");
+    out.push_str(r#"#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_check_network_policy(policy: *const crate::types::network::MarmotNetworkPolicy,
+    out_outcome: *mut crate::types::network::MarmotNetworkCheckOutcome) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(crate::Abi::check_out(out_outcome));
+        let policy = try_arg!(unsafe { crate::Abi::borrowed(policy).and_then(|v| v.to_ffi()) });
+        unsafe { out_outcome.write(marmot_uniffi::check_network_policy(policy).into()) };
+        MarmotStatus::Ok
+    })
+}
+"#);
     Ok(())
 }
 

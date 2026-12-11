@@ -3327,6 +3327,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "transport-nostr-adapter",
  "transport-nostr-peeler",
  "uniffi",
  "workspace-hack",

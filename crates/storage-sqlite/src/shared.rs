@@ -1,8 +1,12 @@
 mod directory_search;
 mod error;
 mod migrations;
+mod network_policy;
 mod presentation;
 mod relay_nip11;
+pub use network_policy::{
+    NetworkPolicyKeyRef, NetworkPolicySnapshot, SealedNetworkPolicyCredential, StoredNetworkPolicy,
+};
 pub use presentation::{DirectoryPresentation, DirectoryPresentationChanges};
 pub use relay_nip11::{
     CachedRelayNip11, CachedRelayNip11Document, LearnedRelayLimits, LearnedRelayMaxEventBytes,
@@ -3839,7 +3843,7 @@ mod migration_contract_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, (8, "0008_relay_nip11_cache".into()));
+        assert_eq!(row, (9, "0009_network_policy".into()));
     }
 
     #[test]

@@ -529,6 +529,14 @@ pub enum AppError {
     ReactionNotFound,
     #[error("transport event stream closed")]
     TransportClosed,
+    /// A network policy failed validation. Nothing was saved or installed.
+    #[error("invalid network policy: {details}")]
+    InvalidNetworkPolicy { details: String },
+    /// The saved network policy, or the keyring holding its credentials, could
+    /// not be read or written. Client construction fails rather than connect
+    /// under some other policy.
+    #[error("network policy is unavailable: {details}")]
+    NetworkPolicyUnavailable { details: String },
 }
 
 /// Directory errors retain their display and privacy-safe labels. Incompatible
@@ -935,6 +943,8 @@ impl AppError {
             Self::RelayCheckRunning => "relay_check_running",
             Self::RelayWarningNotDismissible => "relay_warning_not_dismissible",
             Self::StaleRelayRepairProposal => "stale_relay_repair_proposal",
+            Self::InvalidNetworkPolicy { .. } => "invalid_network_policy",
+            Self::NetworkPolicyUnavailable { .. } => "network_policy_unavailable",
             Self::ReactionNotFound => "reaction_not_found",
             Self::TransportClosed => "transport_closed",
         }

@@ -36,6 +36,7 @@ mod linked_device;
 mod local_submissions;
 mod markdown;
 pub(crate) mod memory;
+mod network;
 #[cfg(feature = "alloc-audit")]
 mod moderation;
 #[cfg(feature = "alloc-audit")]

@@ -803,13 +803,42 @@ impl BoundedDnsLookupPool {
 /// hold an upload, media permit, or Tokio blocking thread indefinitely
 /// (`mdk#4148`).
 fn system_dns_resolver() -> DnsResolver {
-    BoundedDnsLookupPool::blossom().resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT)
+    policy_dns_resolver(BoundedDnsLookupPool::blossom())
 }
 
 /// Separate bounded OS-thread DNS pool for profile-image fetches so slow or
 /// hostile avatar hosts cannot exhaust Blossom transfer DNS capacity (`mdk#4148`).
 fn profile_dns_resolver() -> DnsResolver {
-    BoundedDnsLookupPool::profile().resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT)
+    policy_dns_resolver(BoundedDnsLookupPool::profile())
+}
+
+/// Follow the installed network policy. Explicit Tor egress resolves through
+/// Tor RESOLVE, so the media host never reaches a local resolver; otherwise
+/// the bounded system pool answers. An unreadable policy resolves nothing.
+fn policy_dns_resolver(pool: &'static BoundedDnsLookupPool) -> DnsResolver {
+    let local = pool.resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT);
+    Arc::new(move |domain, port| {
+        let local = Arc::clone(&local);
+        Box::pin(async move {
+            let dns_err = || AppError::BlobStore("media host DNS lookup failed".into());
+            match transport_nostr_adapter::network_proxy::socks5_proxy() {
+                Ok(Some(proxy)) if proxy.tor_egress => tokio::time::timeout(
+                    BLOSSOM_CANDIDATE_STARTUP_TIMEOUT,
+                    transport_nostr_adapter::network_proxy::resolve_policy_host(&domain, port),
+                )
+                .await
+                .map_err(|_| dns_err())?
+                .map_err(|_| dns_err())
+                .map(|ips| {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                }),
+                Ok(_) => local(domain, port).await,
+                Err(_) => Err(dns_err()),
+            }
+        })
+    })
 }
 
 #[derive(Debug, Deserialize)]

@@ -22,6 +22,9 @@ macro_rules! redact {
 
 mod product_analytics;
 pub use product_analytics::*;
+pub use crate::network::{
+    NetworkCheckOutcomeFfi, NetworkModeFfi, NetworkPolicyFfi, NetworkPolicySaveFfi, NetworkStatusFfi,
+};
 mod account;
 mod audit;
 mod backups;

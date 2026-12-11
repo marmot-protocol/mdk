@@ -19,4 +19,7 @@ pub use home::{
     Nip46Replacement, Nip46SessionRecord, Nip46SessionWrite, NostrAccountImport,
     PendingCredentialCleanupReport,
 };
-pub use secret_store::{AccountSecretStore, KeychainSecretStore, LocalFileSecretStore};
+pub use secret_store::{
+    AccountSecretStore, KeychainSecretStore, LocalFileSecretStore, NetworkPolicyKey,
+    NetworkPolicyKeyStore,
+};
