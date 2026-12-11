@@ -1010,6 +1010,10 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// delivers its ratchet tree (`set_reinit_phase2_by_host`), so
     /// maintenance leaves them to it. Off by default.
     reinit_phase2_by_host: bool,
+    /// Whether that host can put a Phase 2 ratchet tree on Blossom for every
+    /// group (`set_reinit_phase2_tree_by_reference`), which an automatic
+    /// `ReInit` counts on before it commits Phase 1. Off by default.
+    reinit_phase2_tree_by_reference: bool,
     /// Secondary maintenance writes must not discard committed session effects.
     /// Keep their group-scoped reconciliation owned until a quiet retry succeeds.
     pending_leaf_reconciliations: HashMap<GroupId, Option<Timestamp>>,
@@ -1146,6 +1150,7 @@ where
             reinit_offers_owed: HashMap::new(),
             reinit_phase2_owed,
             reinit_phase2_by_host: false,
+            reinit_phase2_tree_by_reference: false,
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),
@@ -1817,6 +1822,28 @@ where
     /// Public MLS leaf signature key bytes for `ciphersuite`.
     pub fn own_signature_key_for_ciphersuite(&self, ciphersuite: u16) -> SessionResult<Vec<u8>> {
         self.session.own_signature_key_for_ciphersuite(ciphersuite)
+    }
+
+    /// Whether the local engine currently holds valid `(0x8009, 0x8011)` account
+    /// proof material for `ciphersuite`.
+    pub fn own_account_proof_set(&self, ciphersuite: u16) -> SessionResult<(bool, bool)> {
+        self.session.own_account_proof_set(ciphersuite)
+    }
+
+    /// Whether freshly minted KeyPackages and replacement leaves advertise
+    /// `marmot-push-v2` (`0xf2e3`).
+    pub fn advertises_push_v2(&self) -> bool {
+        self.session.advertises_push_v2()
+    }
+
+    /// Summarize non-blank leaves in `group_id`'s canonical ratchet tree for
+    /// PQ key consistency, proof carriage, and `0xf2e3` push-v2 readiness.
+    pub fn group_member_pq_keys(
+        &self,
+        group_id: &GroupId,
+        roster: Option<&DeviceRosterV1>,
+    ) -> AccountResult<Vec<crate::GroupLeafPqKeyInfo>> {
+        Ok(self.session.group_member_pq_keys(group_id, roster)?)
     }
 
     /// Pin original trust and destination expectation before a move Confirm.
@@ -5705,6 +5732,35 @@ where
             output.maintenance_disposition =
                 SendMaintenanceDisposition::PostJoinRotationPendingRetryable;
         }
+        Ok(output)
+    }
+
+    /// Activate `marmot.member.account-identity-proof.v3` (`0x8011`) on an
+    /// existing current-profile group and publish the staged commit through
+    /// the normal session effect pipeline.
+    pub async fn enable_account_identity_proof_v3_with_audit_context(
+        &mut self,
+        group_id: &GroupId,
+        drop_v2: bool,
+        context: AuditEventContext,
+    ) -> AccountResult<AccountDeviceEffects> {
+        let accept_started = Instant::now();
+        let effects = self
+            .session
+            .enable_account_identity_proof_v3_with_audit_context(
+                group_id,
+                drop_v2,
+                Some(context.clone()),
+            )
+            .await?;
+        let local_accept_duration = accept_started.elapsed();
+        let publish_started = Instant::now();
+        let mut output = self
+            .publish_session_effects_with_audit_context(effects, Some(context))
+            .await?;
+        output.local_accept_duration =
+            Some(local_accept_duration + output.local_accept_duration.unwrap_or_default());
+        output.publish_duration = Some(publish_started.elapsed());
         Ok(output)
     }
 

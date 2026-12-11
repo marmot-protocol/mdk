@@ -14,9 +14,11 @@ use std::{
 
 // Engine items the session's API exposes, re-exported so hosts need not name
 // the engine (mdk#2602).
+pub use cgka_engine::GroupLeafPqKeyInfo;
 pub use cgka_engine::KeyPackageMetadata;
 pub use cgka_engine::account_identity_proof::{
-    AccountIdentityProofRequest, AccountIdentityProofSigner,
+    AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,
+    AccountIdentityProofV3Request, AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
 };
 pub use cgka_engine::application_message_len;
 pub use cgka_engine::canonicalization::{CanonicalizationPolicy, V1_SETTLEMENT_QUIESCENCE_MS};
@@ -31,7 +33,9 @@ pub use cgka_engine::engine::{
 pub use cgka_engine::group_lifecycle::{FoundingInlineMeasurement, PreparedFoundingCreate};
 pub use cgka_engine::ratchet_tree_custody::RatchetTreeCustodyReconcileSummary;
 pub type SessionPreparedFoundingCreate = PreparedFoundingCreate<SqliteAccountStorage>;
-pub use cgka_engine::reinit::{PreparedReInitPhase2, ReInitPhase2InlineMeasurement};
+pub use cgka_engine::reinit::{
+    PreparedReInitPhase2, ReInitPhase2DeliveryMeasurement, ReInitPhase2InlineMeasurement,
+};
 pub type SessionPreparedReInitPhase2 = PreparedReInitPhase2<SqliteAccountStorage>;
 
 /// Size check and per-recipient NIP-13 PoW targets for sealing founding Welcomes.
@@ -192,6 +196,7 @@ pub struct SessionConfig {
     peeler: Box<dyn TransportPeeler>,
     sealer: Arc<dyn InboxSealer>,
     account_identity_proof_signer: Option<Arc<dyn AccountIdentityProofSigner>>,
+    account_identity_proof_v3_signer: Option<Arc<dyn AccountIdentityProofV3Signer>>,
     feature_registry: FeatureRegistry,
     supported_app_components: AppComponentSet,
     supported_ciphersuites: Vec<u16>,
@@ -274,6 +279,7 @@ impl SessionConfig {
             peeler,
             sealer,
             account_identity_proof_signer: None,
+            account_identity_proof_v3_signer: None,
             feature_registry: FeatureRegistry::new(),
             supported_app_components: AppComponentSet::new(default_group_components()),
             supported_ciphersuites: Vec::new(),
@@ -320,6 +326,14 @@ impl SessionConfig {
         signer: Arc<dyn AccountIdentityProofSigner>,
     ) -> Self {
         self.account_identity_proof_signer = Some(signer);
+        self
+    }
+
+    pub fn account_identity_proof_v3_signer(
+        mut self,
+        signer: Arc<dyn AccountIdentityProofV3Signer>,
+    ) -> Self {
+        self.account_identity_proof_v3_signer = Some(signer);
         self
     }
 
@@ -650,12 +664,17 @@ impl AccountDeviceSession {
         let build_started = std::time::Instant::now();
         let mut builder = EngineBuilder::new(storage)
             .identity(config.identity)
-            .account_identity_proof_signer(config.account_identity_proof_signer.ok_or_else(
-                || EngineError::Other("account identity proof signer is required".into()),
-            )?)
             .feature_registry(config.feature_registry)
             .supported_app_components(config.supported_app_components.ids)
             .protocol_profile(config.protocol_profile);
+        builder = builder.account_identity_proof_signer(
+            config.account_identity_proof_signer.ok_or_else(|| {
+                EngineError::Other("account identity proof signer is required".into())
+            })?,
+        );
+        if let Some(v3_signer) = config.account_identity_proof_v3_signer {
+            builder = builder.account_identity_proof_v3_signer(v3_signer);
+        }
         if !config.supported_ciphersuites.is_empty() {
             builder = builder.supported_ciphersuite_ids(config.supported_ciphersuites);
         }
@@ -1748,6 +1767,23 @@ impl AccountDeviceSession {
         Ok(self.collect_effects(vec![result?]))
     }
 
+    /// Phase 2's Welcomes for a `ReInit` of `group_id` to
+    /// `target_ciphersuite` that is not committed yet, inline and, when
+    /// `by_reference` and every offer takes it, with the tree by reference,
+    /// measured without a durable write (mdk#4199); see
+    /// [`cgka_engine::engine::Engine::measure_reinit_phase2_before_commit`].
+    pub fn measure_reinit_phase2_before_commit(
+        &self,
+        group_id: &GroupId,
+        target_ciphersuite: u16,
+        by_reference: bool,
+    ) -> SessionResult<ReInitPhase2DeliveryMeasurement> {
+        let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
+        Ok(self
+            .engine
+            .measure_reinit_phase2_before_commit(group_id, target, by_reference)?)
+    }
+
     /// Create `G_new` as the `primary_creator` of `old_group_id`'s settled
     /// `ReInit` (Phase 2) and hand its Epoch-1 Welcomes to the founding
     /// Welcome path, as a create does. The effects carry
@@ -2527,6 +2563,23 @@ impl AccountDeviceSession {
             result_kind = send_result_kind(&result),
             "host group change accepted"
         );
+        Ok(self.collect_effects(vec![result]))
+    }
+
+    /// Activate `marmot.member.account-identity-proof.v3` (`0x8011`) on an
+    /// existing current-profile group once every surviving leaf carries valid `0x8011`.
+    pub async fn enable_account_identity_proof_v3_with_audit_context(
+        &mut self,
+        group_id: &GroupId,
+        drop_v2: bool,
+        context: Option<AuditEventContext>,
+    ) -> SessionResult<SessionEffects> {
+        let _selection = self.pause_welcome_publishes().await;
+        let result = self
+            .engine
+            .enable_account_identity_proof_v3_with_audit_context(group_id, drop_v2, context);
+        self.refresh_welcome_holds();
+        let result = result?;
         Ok(self.collect_effects(vec![result]))
     }
 
@@ -4015,6 +4068,29 @@ impl AccountDeviceSession {
     pub fn own_signature_key_for_ciphersuite(&self, ciphersuite: u16) -> SessionResult<Vec<u8>> {
         let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
         Ok(self.engine.own_signature_key_for_ciphersuite(suite)?)
+    }
+
+    /// Whether the local engine currently holds valid `(0x8009, 0x8011)` account
+    /// proof material for `ciphersuite`.
+    pub fn own_account_proof_set(&self, ciphersuite: u16) -> SessionResult<(bool, bool)> {
+        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
+        Ok(self.engine.own_account_proof_set(suite))
+    }
+
+    /// Whether freshly minted KeyPackages and replacement leaves advertise
+    /// `marmot-push-v2` (`0xf2e3`).
+    pub fn advertises_push_v2(&self) -> bool {
+        self.engine.advertises_push_v2()
+    }
+
+    /// Summarize non-blank leaves in `group_id`'s canonical ratchet tree for
+    /// PQ key consistency, proof carriage, and `0xf2e3` push-v2 readiness.
+    pub fn group_member_pq_keys(
+        &self,
+        group_id: &GroupId,
+        roster: Option<&cgka_traits::app_components::DeviceRosterV1>,
+    ) -> SessionResult<Vec<GroupLeafPqKeyInfo>> {
+        Ok(self.engine.group_member_pq_keys(group_id, roster)?)
     }
 
     /// See `CgkaEngine::expect_device_group_welcome`.

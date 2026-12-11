@@ -546,7 +546,7 @@ async fn an_unread_document_leaves_a_large_commit_to_the_relays_connection() {
     let commit = crate::tests::epoch_gap_probe(
         &hex::encode(transport_group_id),
         1_700_000_000,
-        &"x".repeat(60_000),
+        &"x".repeat(120_000),
     );
     let commit_bytes = serde_json::to_vec(&commit).unwrap().len();
     assert!(commit_bytes > transport_nostr::COMMIT_SIZE_FLOOR_BYTES);

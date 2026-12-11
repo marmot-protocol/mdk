@@ -52,8 +52,9 @@ pub use runtime::{
 pub use session::{
     CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,
     PublishWork, QueuedIntentRef, RatchetTreeCustodyReconcileSummary,
-    ReInitPhase2InlineMeasurement, SessionConfig, SessionEffects, SessionError, SessionOpenTimings,
-    SessionPreparedFoundingCreate, SessionPreparedReInitPhase2, SessionResult,
+    ReInitPhase2DeliveryMeasurement, ReInitPhase2InlineMeasurement, SessionConfig, SessionEffects,
+    SessionError, SessionOpenTimings, SessionPreparedFoundingCreate, SessionPreparedReInitPhase2,
+    SessionResult,
 };
 // The session and the types only its own API hands out, for tests that drive
 // it directly. Production reaches the session only through the runtime.
@@ -65,15 +66,16 @@ pub use cgka_engine::engine::preferred_ciphersuite_ids;
 pub use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
 pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{
-    AccountIdentityProofRequest, AccountIdentityProofSigner, CanonicalGroupMembership,
+    AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,
+    AccountIdentityProofV3Request, AccountIdentityProofV3Signer, CanonicalGroupMembership,
     CanonicalPushLeafV2, CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot,
-    GroupPushV2Context, KeyPackageMetadata, KeyPackageRequirements, OwedSiblingWelcome,
-    PushRecordV2VerificationInput, RatchetTreeBlobError, RatchetTreeBlobKey,
-    RatchetTreeFetchInspection, RejoinRatchetTreeResolution, SiblingWelcomeResendOutcome,
-    SignedPushRecordV2, V1_SETTLEMENT_QUIESCENCE_MS, VerifiedPushRecordV2, WelcomeDeliveryIndex,
-    WelcomeWithdrawal, application_message_len, decrypt_and_verify_ratchet_tree_blob,
-    durably_owned_key_packages, encrypt_ratchet_tree_blob, key_package_metadata, padded_len,
-    private_key_package_metadata,
+    GroupLeafPqKeyInfo, GroupPushV2Context, KeyPackageMetadata, KeyPackageRequirements,
+    MlDsa44ProofKeyPair, OwedSiblingWelcome, PushRecordV2VerificationInput, RatchetTreeBlobError,
+    RatchetTreeBlobKey, RatchetTreeFetchInspection, RejoinRatchetTreeResolution,
+    SiblingWelcomeResendOutcome, SignedPushRecordV2, V1_SETTLEMENT_QUIESCENCE_MS,
+    VerifiedPushRecordV2, WelcomeDeliveryIndex, WelcomeWithdrawal, application_message_len,
+    decrypt_and_verify_ratchet_tree_blob, durably_owned_key_packages, encrypt_ratchet_tree_blob,
+    key_package_metadata, padded_len, private_key_package_metadata,
 };
 pub use session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,

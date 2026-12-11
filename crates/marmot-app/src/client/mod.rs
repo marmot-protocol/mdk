@@ -103,6 +103,7 @@ pub(crate) mod linked_device_chats;
 mod private_key_packages;
 mod projection;
 pub(crate) mod push;
+pub(crate) mod push_v2_readiness;
 pub(crate) mod ratchet_tree_custody;
 pub(crate) use ratchet_tree_custody::RatchetTreeCustodyOutcome;
 pub(crate) mod ratchet_tree_receive;
@@ -1928,6 +1929,7 @@ impl AppClient {
         boxed(|| self.drive_device_removals()).await;
         boxed(|| self.device_rename_upkeep()).await;
         boxed(|| self.drive_history_deliveries()).await;
+        boxed(|| self.drive_relay_list_replication()).await;
         let prepared = self.epoch_gap_held_groups().and_then(|held| {
             // Safety net for direct AppClient callers and any missed worker
             // relay-config signals; no-op when endpoints are unchanged.
@@ -3024,6 +3026,21 @@ impl AppClient {
             &constructable,
             &nostr_routing.relays,
         );
+        let mut founding_members =
+            Vec::with_capacity(request.members.len() + preview_siblings.len());
+        for member in &request.members {
+            founding_members.push(
+                marmot_session::key_package_metadata(member)
+                    .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?,
+            );
+        }
+        for (sibling, _) in &preview_siblings {
+            founding_members.push(
+                marmot_session::private_key_package_metadata(&sibling.key_package)
+                    .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?,
+            );
+        }
+        self.apply_push_v2_readiness(&mut request, selected_ciphersuite, &founding_members)?;
         let mls_started_at = PerformanceTimer::start();
         let created = self
             .execute_founding_create_with_mode(
@@ -3198,8 +3215,7 @@ impl AppClient {
             .welcome_oversized_for_relays(&recipients, &measurement.welcomes)
             .await
             .is_some();
-        let exceeds = max_sealed_len
-            > cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
+        let exceeds = max_sealed_len > self.inline_welcome_threshold_for(&recipients);
         Ok((exceeds, !relay_oversized))
     }
 

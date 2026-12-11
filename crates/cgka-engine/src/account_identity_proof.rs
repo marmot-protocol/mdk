@@ -455,6 +455,16 @@ pub trait AccountIdentityProofV3Signer: Send + Sync {
     fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_LEN], String>;
 }
 
+/// Classical secp256k1 counter-signature hook (`kind 490`) for hybrid `0x8011`
+/// (`account-identity-proof.v3`) proofs, separated from local `ML-DSA-44`
+/// signing so external Nostr signers need only sign local `kind 490` events.
+pub trait AccountIdentityProofV3ClassicalSigner: Send + Sync {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &AccountIdentityProofV3Request,
+    ) -> Result<[u8; SCHNORR_SIGNATURE_LEN], String>;
+}
+
 /// Verify a Pure FIPS 204 `ML-DSA-44` signature with `ctx = "marmot.account-identity-proof.v3"`,
 /// enforcing canonical `sigDecode` (`HintBitUnpack` ordering and zero padding).
 pub fn verify_ml_dsa_44_v3_signature(

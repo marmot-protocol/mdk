@@ -399,6 +399,7 @@ async fn sign_out_deletes_this_devices_slot_with_every_version_in_it() {
     let directory = tempfile::tempdir().unwrap();
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    fetcher.serve_relay_lists_published_through(relay.clone());
     let mut app =
         MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
     app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
@@ -464,6 +465,7 @@ async fn wipe_deletes_no_key_package_this_device_did_not_publish() {
     let directory = tempfile::tempdir().unwrap();
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    fetcher.serve_relay_lists_published_through(relay.clone());
     let mut app =
         MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
     app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
@@ -563,6 +565,7 @@ async fn runtime_inventory_fixture() -> (
     let directory = tempfile::tempdir().unwrap();
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    fetcher.serve_relay_lists_published_through(relay.clone());
     let mut app =
         MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
     app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(

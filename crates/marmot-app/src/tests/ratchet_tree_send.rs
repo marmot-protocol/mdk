@@ -483,7 +483,8 @@ fn app_with_send_config(
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true),
     )
-    .with_test_relay_client(relay.clone());
+    .with_test_relay_client(relay.clone())
+    .with_ratchet_tree_inline_threshold_for_test(65_536);
     if let Some(fetcher) = fetcher {
         app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
@@ -556,6 +557,8 @@ fn build_variant_key_package(
     .unwrap();
     let mut advertised: BTreeSet<u16> = supported_components.iter().copied().collect();
     advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+    // A hand-built leaf carries no `0x8011` proof, so it must not advertise it.
+    advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     advertised.insert(APP_COMPONENTS_COMPONENT_ID);
     advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
     if with_0x800d {
@@ -1075,6 +1078,145 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
     assert!(dave.state_group_record(&large_group).is_some());
 }
 
+/// Under the 1 MiB inline threshold, a later invite still goes by reference
+/// when its inline Welcome passes the invitee's known inbox limit, or passes
+/// the unknown-relay floor (`COMMIT_SIZE_FLOOR_BYTES`) where that limit is
+/// unknown, whether it runs alone or as a batch of a durable mixed plan.
+/// Inline, the known-limit case would be refused unsent as `EventTooLarge`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inline_threshold() {
+    const TIGHT_INBOX: &str = "wss://tight-inbox.example";
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let blossom = SendBlossomServer::start();
+    let app = app_with_send_config(
+        &dir,
+        relay.clone(),
+        Some(fetcher.clone()),
+        vec![blossom.base_url.clone()],
+        &[(TIGHT_INBOX, 28_000)],
+    )
+    .with_ratchet_tree_inline_threshold_for_test(
+        cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES,
+    );
+    let home = app.account_home();
+    for name in ["alice", "bob", "carol", "dave", "erin"] {
+        home.create_account(name).unwrap();
+    }
+    let mut bob = app.client("bob").await.unwrap();
+    let (bob_acc, _) = create_account_kp_variant(
+        &app,
+        "bob",
+        &mut bob,
+        &relay,
+        &fetcher,
+        true,
+        true,
+        TIGHT_INBOX,
+    )
+    .await;
+    let mut carol = app.client("carol").await.unwrap();
+    let (carol_acc, _) = create_account_kp_variant(
+        &app,
+        "carol",
+        &mut carol,
+        &relay,
+        &fetcher,
+        true,
+        true,
+        "wss://relay.example",
+    )
+    .await;
+    let mut dave = app.client("dave").await.unwrap();
+    let (dave_acc, _) = create_account_kp_variant(
+        &app,
+        "dave",
+        &mut dave,
+        &relay,
+        &fetcher,
+        false,
+        true,
+        "wss://relay.example",
+    )
+    .await;
+    let mut erin = app.client("erin").await.unwrap();
+    let (erin_acc, _) = create_account_kp_variant(
+        &app,
+        "erin",
+        &mut erin,
+        &relay,
+        &fetcher,
+        true,
+        true,
+        TIGHT_INBOX,
+    )
+    .await;
+    let mut alice = app.client("alice").await.unwrap();
+
+    // Known limit: Bob's inline Welcome into a 3-member group (about 33 KB)
+    // passes his 28,000-byte inbox; the referenced one fits.
+    let small = setup_large_capable_group(&mut alice, &fetcher, 2).await;
+    let puts_before_bob = blossom.put_count();
+    alice
+        .invite_members_with_plan(
+            &small,
+            &[bob_acc.account_id_hex.as_str()],
+            &[],
+            MemberResolutionPolicy::Partial,
+        )
+        .await
+        .expect("an invite over a known inbox limit goes by reference");
+    assert_eq!(blossom.put_count(), puts_before_bob + 1);
+    deliver_to_client(&mut bob, &relay).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert!(bob.state_group_record(&small).is_some());
+
+    // Unknown limit: Carol's inline Welcome into a 101-member group (about
+    // 150 KB) passes the 128 KiB floor, far under the 1 MiB threshold.
+    let large = setup_large_capable_group(&mut alice, &fetcher, 100).await;
+    let puts_before_carol = blossom.put_count();
+    alice
+        .invite_members_with_plan(
+            &large,
+            &[carol_acc.account_id_hex.as_str()],
+            &[],
+            MemberResolutionPolicy::Partial,
+        )
+        .await
+        .expect("an invite over the unknown-relay floor goes by reference");
+    assert_eq!(blossom.put_count(), puts_before_carol + 1);
+    deliver_to_client(&mut carol, &relay).await;
+    assert_eq!(
+        carol.drive_ratchet_tree_fetches_for_test().await.unwrap(),
+        1
+    );
+    assert!(carol.state_group_record(&large).is_some());
+
+    // Known limit on a durable plan: invited beside legacy Dave, Erin's
+    // batch keeps its reference when it runs, and Dave's stays inline.
+    let mixed = setup_large_capable_group(&mut alice, &fetcher, 2).await;
+    let puts_before_mixed = blossom.put_count();
+    alice
+        .invite_members_with_plan(
+            &mixed,
+            &[
+                dave_acc.account_id_hex.as_str(),
+                erin_acc.account_id_hex.as_str(),
+            ],
+            &[],
+            MemberResolutionPolicy::Partial,
+        )
+        .await
+        .expect("a mixed invite over a known inbox limit runs its reference batch");
+    assert_eq!(blossom.put_count(), puts_before_mixed + 1);
+    deliver_to_client(&mut dave, &relay).await;
+    assert!(dave.state_group_record(&mixed).is_some());
+    deliver_to_client(&mut erin, &relay).await;
+    assert_eq!(erin.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert!(erin.state_group_record(&mixed).is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
     // 1. Default 2 MiB relay limits: Blossom upload failure rolls back external Commit and falls back to inline.
@@ -1330,7 +1472,10 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
     .await;
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = setup_large_capable_group(&mut alice, &fetcher, 57).await;
+    // Sized so all four invitees' inline Welcome passes 64 KiB while the two
+    // legacy invitees' fits: the fillers are classical leaves, and alice's own
+    // leaf carries her ~3.9 KB `0x8011` proof (about 14 classical leaves).
+    let group_id = setup_large_capable_group(&mut alice, &fetcher, 43).await;
 
     // Gate before batch 2 (`Reference` batch) so we test restart persistence mid-plan too.
     alice.test_fail_invite_plan_pre_batch_at_confirmed = Some(1);
@@ -3105,7 +3250,8 @@ mod sibling_v4_send {
                 .with_allow_loopback_blob_endpoints(true)
                 .with_allow_loopback_relay_endpoints(true),
         )
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay.clone())
+        .with_ratchet_tree_inline_threshold_for_test(65_536);
         let mut laptop_app = MarmotApp::with_relay_and_config(
             laptop_dir.path(),
             "wss://relay.example",
@@ -3117,7 +3263,8 @@ mod sibling_v4_send {
                 .with_allow_loopback_blob_endpoints(true)
                 .with_allow_loopback_relay_endpoints(true),
         )
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay.clone())
+        .with_ratchet_tree_inline_threshold_for_test(65_536);
         laptop_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
@@ -3237,7 +3384,8 @@ mod sibling_v4_send {
                 .with_allow_loopback_blob_endpoints(true)
                 .with_allow_loopback_relay_endpoints(true),
         )
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay.clone())
+        .with_ratchet_tree_inline_threshold_for_test(65_536);
         let mut laptop_app = MarmotApp::with_relay_and_config(
             laptop_dir.path(),
             "wss://relay.example",
@@ -3249,7 +3397,8 @@ mod sibling_v4_send {
                 .with_allow_loopback_blob_endpoints(true)
                 .with_allow_loopback_relay_endpoints(true),
         )
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay.clone())
+        .with_ratchet_tree_inline_threshold_for_test(65_536);
         laptop_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
@@ -3394,7 +3543,8 @@ mod sibling_v4_send {
                 .with_allow_loopback_blob_endpoints(true)
                 .with_allow_loopback_relay_endpoints(true),
         )
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay.clone())
+        .with_ratchet_tree_inline_threshold_for_test(65_536);
         laptop_app2.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,

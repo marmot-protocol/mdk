@@ -3487,7 +3487,7 @@ async fn send_pq_pairing_request_and_assert_refusal(
     relay: &ScriptedPushRelayClient,
     slot_byte: u8,
     paired_with_primary: bool,
-    expected_missing: &str,
+    expected_missing: &[&str],
 ) {
     let account = phone.app.account_home().account("alice").unwrap();
     let account_bytes: [u8; 32] = hex::decode(&account.account_id_hex)
@@ -3533,7 +3533,7 @@ async fn send_pq_pairing_request_and_assert_refusal(
     assert_eq!(
         prompt.state,
         DeviceLinkPromptState::CannotLink {
-            missing: vec![expected_missing.to_string()],
+            missing: expected_missing.iter().map(|m| (*m).to_owned()).collect(),
         }
     );
 
@@ -3572,7 +3572,7 @@ async fn pairing_refuses_unsupported_ciphersuite_before_answering() {
         &relay,
         0xa1,
         true,
-        "mls_ciphersuite:0x0020",
+        &["mls_ciphersuite:0x0020"],
     )
     .await;
 }
@@ -3586,7 +3586,9 @@ async fn pairing_refuses_ciphersuite_mismatch_with_existing_device_group() {
         &relay,
         0xa2,
         true,
-        "mls_ciphersuite:0x0001",
+        // The hand-built KeyPackage carries only `0x8009`; the device group
+        // the phone founded requires `0x8011` too.
+        &["mls_ciphersuite:0x0001", "app_component:0x8011"],
     )
     .await;
 }
@@ -3645,7 +3647,7 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
         &relay,
         0xa3,
         false,
-        "primary_key_package_slot",
+        &["primary_key_package_slot"],
     )
     .await;
 
@@ -4523,7 +4525,7 @@ async fn pq_device_pairing_retries_incomplete_primary_discovery_on_prompt_and_re
         &relay2,
         0xa4,
         false,
-        "primary_key_package_slot",
+        &["primary_key_package_slot"],
     )
     .await;
 }

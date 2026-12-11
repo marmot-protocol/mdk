@@ -59,10 +59,13 @@ pub const RATCHET_TREE_EXPORTER_CONTEXT: &[u8] = b"ratchet-tree-v1";
 /// AEAD AAD bytes for external ratchet-tree blob encryption.
 pub const RATCHET_TREE_AEAD_AAD: &[u8] = b"marmot-ratchet-tree-v1";
 
-/// Default inline kind-444 Welcome event byte threshold (64 KiB) above which
-/// external ratchet-tree delivery is selected when all Commit invitees support
-/// `0xF2E1`.
-pub const RATCHET_TREE_INLINE_THRESHOLD_BYTES: usize = 65_536;
+/// Serialized Welcome event bytes (1 MiB) above which external ratchet-tree
+/// delivery is selected when all Commit invitees support `0xF2E1`. The Nostr
+/// binding suggests 64 KiB, but relays in practice accept far larger events
+/// (White Noise's accept 2 MiB), and every leaf now carries a 3.8 KB
+/// `0x8011` proof, so 64 KiB would send most groups of four or more by
+/// reference.
+pub const RATCHET_TREE_INLINE_THRESHOLD_BYTES: usize = 1_048_576;
 
 /// Default Blossom custody retention duration from Welcome release (30 days).
 pub const RATCHET_TREE_CUSTODY_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;

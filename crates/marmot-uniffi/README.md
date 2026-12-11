@@ -1319,6 +1319,12 @@ budget. Ready or stale images can render offline. Decode and render on the
 host, caching decoded images by reference plus content revision. Screen subscriptions update metadata when acquisition
 completes. `clearAvatarCache` clears durable bytes and demand. Later visible requests can acquire eligible avatars again.
 
+MDK does not fetch a held chat's avatars on its own: a pending invitation, a chat the account declined, left or was
+removed from, or a direct chat whose peer is blocked. Their `avatarAsset` stays without bytes until the host passes that
+target to `requestAvatarAssets`, which fetches it as usual. Accepting the invitation (or rejoining, or unblocking)
+restores automatic fetching. A host that loads such pictures only on the user's click should hold their targets back
+from `requestAvatarAssets` until then.
+
 Keep host persistent caches until migration and device validation are complete. See
 [the avatar contract](../../docs/marmot-architecture/further-context/avatar-cache-storage.md)
 for source/account fencing, result states and lifecycle rules.

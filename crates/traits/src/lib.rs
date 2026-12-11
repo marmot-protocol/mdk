@@ -109,9 +109,10 @@ pub use maintenance::{
     MaintenancePhase, MaintenanceRunSummary, MaintenanceTrigger, MonotonicClock, OsEntropy,
     PendingKeyPackageReplacement, PeriodicMaintenancePolicy, PostJoinHistoryFetch,
     PostJoinHistoryFetchCompletion, PostJoinHistoryFetchOutcome, ReInitAutoUpgrade,
-    ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep, RetainedKeyPackagePrivateMaterial,
-    SendMaintenanceDisposition, SignedPublicationArtifact, SystemWallClock,
-    TransportFanoutAttemptState, TransportFanoutSchedule, TransportFanoutTarget, WallClock,
+    ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep, ReInitPhase2Undeliverable,
+    RetainedKeyPackagePrivateMaterial, SendMaintenanceDisposition, SignedPublicationArtifact,
+    SystemWallClock, TransportFanoutAttemptState, TransportFanoutSchedule, TransportFanoutTarget,
+    WallClock,
 };
 pub use message::{
     MessageRecord, MessageState, OwnApplicationConvergenceStamp, OwnCommitConvergenceStamp,

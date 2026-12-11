@@ -111,7 +111,10 @@ async fn create_engine_only_group(
             name: name.to_owned(),
             description: String::new(),
             members: Vec::new(),
-            required_features: Vec::new(),
+            // Pinned as an app create pins it, so push v1 stays usable.
+            required_features: vec![
+                crate::client::push_v2_readiness::ACCOUNT_IDENTITY_PROOF_V2_FEATURE,
+            ],
             app_components: vec![AppComponentData {
                 component_id: NOSTR_ROUTING_COMPONENT_ID,
                 data: routing_bytes,

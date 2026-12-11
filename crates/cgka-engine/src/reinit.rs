@@ -60,6 +60,7 @@ use cgka_traits::message::{
 use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlobState, PendingRatchetTreeRef, RatchetTreeInviteCustodyRecord,
+    RatchetTreeLocator, RatchetTreeReference,
 };
 use cgka_traits::storage::{
     IssuedPrivateKeyPackage, MaintenanceStorage, PrivateKeyPackageKind, StorageProvider,
@@ -351,6 +352,19 @@ pub struct ReInitPhase2InlineMeasurement {
     pub all_support_ratchet_tree_ref: bool,
 }
 
+/// What Phase 2 of a `ReInit` not committed yet would send
+/// ([`Engine::measure_reinit_phase2_before_commit`], mdk#4199).
+#[derive(Clone, Debug)]
+pub struct ReInitPhase2DeliveryMeasurement {
+    /// Its Welcomes with the ratchet tree inline.
+    pub inline: ReInitPhase2InlineMeasurement,
+    /// The same Welcomes with the tree by reference, no smaller than Phase 2
+    /// can send them after an upload, whichever endpoints it uploads to;
+    /// `None` unless every offer takes the tree by reference and it was
+    /// asked for.
+    pub by_reference: Option<Vec<OutboundWelcome>>,
+}
+
 /// An external-tree Phase 2 staged by
 /// [`Engine::prepare_reinit_phase2_reference`], waiting for its blob's upload
 /// before [`Engine::commit_prepared_reinit_phase2`]. Dropping or aborting it
@@ -382,6 +396,15 @@ impl<S: StorageProvider> PreparedReInitPhase2<S> {
     pub fn welcomes(&self) -> &[OutboundWelcome] {
         &self.welcomes
     }
+}
+
+/// What [`Engine::plan_reinit_commit`] read and chose for a `ReInit` Commit.
+struct ReInitCommitPlan {
+    mls_group: MlsGroup,
+    staged_offers: Vec<StagedReInitCreatorOffer>,
+    reinit_proposal: ReInitProposal,
+    new_group_id: GroupId,
+    primary_creator_signature_key: Vec<u8>,
 }
 
 /// What a Phase 2 builds `G_new` from, read and checked before any write.
@@ -448,6 +471,50 @@ fn reinit_phase2_welcomes(
         });
     }
     Ok(welcomes)
+}
+
+/// Run `measure` in a storage savepoint that always rolls back, returning
+/// what it measured. A savepoint undoes `measure`'s writes even inside a
+/// caller's transaction, where a nested transaction would only join it, so
+/// a backend without atomic savepoints is refused before anything is written.
+fn measure_rolled_back<S: StorageProvider, T>(
+    storage: &S,
+    group_id: &GroupId,
+    measure: impl FnOnce(&S) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    if !storage.has_atomic_group_savepoints() {
+        return Err(EngineError::Backend(
+            "a ReInit measurement needs storage savepoints to roll back".into(),
+        ));
+    }
+    enum Exit<T> {
+        Measured(T),
+        Engine(EngineError),
+        Storage(cgka_traits::storage::StorageError),
+    }
+    impl<T> From<cgka_traits::storage::StorageError> for Exit<T> {
+        fn from(error: cgka_traits::storage::StorageError) -> Self {
+            Self::Storage(error)
+        }
+    }
+    let result = storage.with_group_savepoint(
+        group_id,
+        "reinit_measurement",
+        |storage| -> Result<(), Exit<T>> {
+            Err(match measure(storage) {
+                Ok(measured) => Exit::Measured(measured),
+                Err(error) => Exit::Engine(error),
+            })
+        },
+    );
+    match result {
+        Err(Exit::Measured(measured)) => Ok(measured),
+        Err(Exit::Engine(error)) => Err(error),
+        Err(Exit::Storage(error)) => Err(error.into()),
+        Ok(()) => Err(EngineError::Backend(
+            "rolled-back measurement exited without a result".into(),
+        )),
+    }
 }
 
 /// Snapshot of non-blank leaf signature keys keyed by MLS leaf index prior to a Commit merge.
@@ -2411,224 +2478,31 @@ impl<S: StorageProvider> Engine<S> {
             }));
         }
         let group = self.ensure_reinit_stageable(&group_id)?;
+        let ReInitCommitPlan {
+            mut mls_group,
+            staged_offers,
+            reinit_proposal,
+            new_group_id: chosen_new_group_id,
+            primary_creator_signature_key,
+        } = self.plan_reinit_commit(
+            self.storage.as_ref(),
+            &group,
+            target_ciphersuite,
+            new_group_id,
+            account_proof_transition,
+            &|bytes| self.entropy.fill_bytes(bytes),
+        )?;
+        let target_u16 = u16::from(target_ciphersuite);
+        let own_leaf_index = mls_group.own_leaf_index().u32();
+        let source_epoch = EpochId(mls_group.epoch().as_u64());
+        let new_epoch = EpochId(source_epoch.0.saturating_add(1));
 
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let mut mls_group = self
-            .load_mls_group_in(provider.storage(), &group_id)?
-            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
-        if !mls_group.is_active()
-            || crate::app_components::lifecycle_of_group(&mls_group)?
-                == Some(cgka_traits::app_components::GroupLifecycleV1::Disbanded)
-        {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: "Inactive",
-                to: "ReInit",
-                reason: "group is not active",
-            }));
-        }
-        if group_requires_device_roster(&mls_group)? {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_disallowed_on_device_group",
-            ));
-        }
-        if crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())
-            .is_err()
-        {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_sender_not_admin",
-            ));
-        }
-        if !is_allowed_reinit_upgrade(mls_group.ciphersuite(), target_ciphersuite) {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_ciphersuite_not_allowed_upgrade",
-            ));
-        }
-        self.ensure_ciphersuite_supported(target_ciphersuite)?;
-
-        let mut new_required = required_app_components_of_group(&mls_group)?;
-        new_required.insert(GROUP_REINIT_COMPONENT_ID);
-        match account_proof_transition {
-            ReInitAccountProofTransition::Preserve => {}
-            ReInitAccountProofTransition::RequireV3AndKeepV2 => {
-                if !new_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID) {
-                    return Err(EngineError::ReInitAuthorizationFailed(
-                        "reinit_cannot_readd_account_identity_proof_v2",
-                    ));
-                }
-                new_required.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
-            }
-            ReInitAccountProofTransition::RequireV3Only => {
-                new_required.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
-                new_required
-                    .ids
-                    .remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-            }
-        }
-        let creator_proofs = self
-            .identity
-            .account_proof_set_for_ciphersuite(target_ciphersuite);
-        let target_proofs = crate::account_identity_proof::AccountProofSet {
-            v2: new_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
-            v3: new_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
-        };
-        if !creator_proofs.satisfies(target_proofs) {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_creator_missing_required_account_proof",
-            ));
-        }
-
-        let target_u16 = u16::from(target_ciphersuite);
-        let now_secs = self.wall_clock.now().0;
-        let own_leaf_index = mls_group.own_leaf_index().u32();
-
-        // Select & strictly verify every non-creator surviving leaf's >=7-day offer
-        // against `ReInit.extensions` (`new_required`) before staging.
-        let mut staged_offers = Vec::new();
-        for (leaf_idx, leaf) in group_tree_leaves(&mls_group) {
-            if leaf_idx.u32() == own_leaf_index {
-                continue;
-            }
-            let account_identity = crate::identity::validated_member_id_of_leaf(leaf)?;
-            let leaf_pk = leaf.signature_key().as_slice();
-            let (chosen, parsed_kp) = select_and_validate_reinit_offer(
-                &self.crypto,
-                SelectReInitOfferQuery {
-                    mls_group: &mls_group,
-                    group: &group,
-                    leaf_idx: leaf_idx.u32(),
-                    leaf_pk,
-                    sender_id: &account_identity,
-                    target_u16,
-                    now_secs,
-                    target_required_components: Some(&new_required),
-                    allow_account_proof_fallback: account_proof_transition
-                        != ReInitAccountProofTransition::Preserve,
-                },
-            )?;
-            staged_offers.push(StagedReInitCreatorOffer {
-                old_leaf_index: leaf_idx.u32(),
-                account_identity,
-                key_package_ref: key_package_ref(&parsed_kp)?.as_slice().to_vec(),
-                key_package_bytes: chosen.key_package_bytes.clone(),
-                not_after: parsed_kp.life_time().not_after(),
-            });
-        }
-
-        let chosen_new_group_id = match new_group_id {
-            Some(gid) => {
-                if gid == group_id {
-                    return Err(EngineError::ReInitAuthorizationFailed(
-                        "reinit_new_group_id_not_distinct",
-                    ));
-                }
-                self.ensure_chosen_group_id_is_free(&gid)?;
-                gid
-            }
-            None => {
-                let mut picked = None;
-                for _ in 0..8 {
-                    let mut bytes = vec![0u8; 16];
-                    self.entropy.fill_bytes(&mut bytes);
-                    let candidate = GroupId::new(bytes);
-                    if candidate != group_id
-                        && self.ensure_chosen_group_id_is_free(&candidate).is_ok()
-                    {
-                        picked = Some(candidate);
-                        break;
-                    }
-                }
-                picked.ok_or_else(|| {
-                    EngineError::Other("failed to allocate unused successor group id".into())
-                })?
-            }
-        };
-
-        let new_creator_kp = self.signer_key_pair_for_ciphersuite(target_ciphersuite)?;
-        let primary_creator_signature_key = new_creator_kp.public().to_vec();
-
-        let source_epoch = EpochId(mls_group.epoch().as_u64());
-        let old_group_epoch = source_epoch.0.saturating_add(1);
-        let new_epoch = EpochId(old_group_epoch);
-
-        // Build ReInit extensions using `new_required`, rotating 0x8004, setting 0x8010.
-        let mut new_dict = mls_group
-            .extensions()
-            .app_data_dictionary()
-            .map(|ext| ext.dictionary().clone())
-            .unwrap_or_default();
-        new_dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&new_required.ids),
-        );
-        if let Some(old_routing_bytes) = new_dict
-            .get(&NOSTR_ROUTING_COMPONENT_ID)
-            .map(|b| b.to_vec())
-        {
-            let old_routing = decode_nostr_routing_v1(&old_routing_bytes)
-                .map_err(|e| EngineError::Serialize(format!("decode 0x8004: {e}")))?;
-            let mut new_route = [0u8; 32];
-            self.entropy.fill_bytes(&mut new_route);
-            if new_route == old_routing.nostr_group_id {
-                new_route[0] ^= 0xff;
-            }
-            let encoded_routing = encode_nostr_routing_v1(&NostrRoutingV1 {
-                nostr_group_id: new_route,
-                relays: old_routing.relays,
-            })
-            .map_err(|e| EngineError::Serialize(format!("encode 0x8004: {e}")))?;
-            new_dict.insert(NOSTR_ROUTING_COMPONENT_ID, encoded_routing);
-        }
-        let origin_bytes = encode_group_reinit_origin_v1(&GroupReInitOriginV1 {
-            old_group_id: group_id.as_slice().to_vec(),
-            old_group_epoch,
-            primary_creator_signature_key: primary_creator_signature_key.clone(),
-        })
-        .map_err(|e| EngineError::Serialize(format!("encode GroupReInitOriginV1: {e}")))?;
-        new_dict.insert(GROUP_REINIT_COMPONENT_ID, origin_bytes);
-
-        let (req_exts, req_props) = expected_required_capabilities_sets(&mls_group);
-        let req_exts: Vec<ExtensionType> = req_exts.into_iter().collect();
-        let req_props: Vec<ProposalType> = req_props.into_iter().collect();
-        let req_creds: Vec<openmls::prelude::CredentialType> = mls_group
-            .extensions()
-            .required_capabilities()
-            .map(|caps| caps.credential_types().to_vec())
-            .unwrap_or_default();
-        let req_caps_ext = Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
-            &req_exts, &req_props, &req_creds,
-        ));
-        let new_extensions = Extensions::from_vec(vec![
-            req_caps_ext,
-            openmls::prelude::Extension::AppDataDictionary(
-                openmls::prelude::AppDataDictionaryExtension::new(new_dict),
-            ),
-        ])
-        .map_err(|e| EngineError::Serialize(format!("ReInit extensions: {e:?}")))?;
-
-        let reinit_proposal = ReInitProposal::new(
-            openmls::group::GroupId::from_slice(chosen_new_group_id.as_slice()),
-            ProtocolVersion::Mls10,
-            target_ciphersuite,
-            new_extensions,
-        );
-        validate_reinit_proposal_against_parent(&mls_group, &reinit_proposal)?;
-
         self.epoch_manager.ensure_pending_space()?;
         let pending_commit_guard = self.arm_pending_commit_guard(group_id.clone());
         let pre_commit_ctx =
             crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
-        let old_signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
-        let bundle = mls_group
-            .commit_builder()
-            .consume_proposal_store(false)
-            .force_self_update(false)
-            .add_proposal(Proposal::re_init(reinit_proposal.clone()))
-            .load_psks(provider.storage())
-            .map_err(|e| EngineError::Backend(format!("reinit load_psks: {e:?}")))?
-            .build(provider.crypto(), &old_signer, |_| true)
-            .map_err(|e| EngineError::Backend(format!("reinit commit build: {e:?}")))?
-            .stage_commit(&provider)
-            .map_err(|e| EngineError::Backend(format!("reinit commit stage: {e:?}")))?;
+        let bundle = self.stage_reinit_commit(&provider, &mut mls_group, &reinit_proposal)?;
 
         let (commit_out, _welcome_opt, _gi_opt) = bundle.into_messages();
         let staged = mls_group.pending_commit().ok_or_else(|| {
@@ -2738,6 +2612,248 @@ impl<S: StorageProvider> Engine<S> {
             welcomes: Vec::new(),
             pending: pending_ref,
         })
+    }
+
+    /// What a `ReInit` Commit of `group` to `target_ciphersuite` proposes,
+    /// read and checked from `storage` without writing: `G_old`, every other
+    /// leaf's selected offer, the successor's group id and the `ReInit`
+    /// proposal. `fill_random` draws the successor's group id and Nostr
+    /// route.
+    fn plan_reinit_commit(
+        &self,
+        storage: &S,
+        group: &Group,
+        target_ciphersuite: Ciphersuite,
+        new_group_id: Option<GroupId>,
+        account_proof_transition: ReInitAccountProofTransition,
+        fill_random: &dyn Fn(&mut [u8]),
+    ) -> Result<ReInitCommitPlan, EngineError> {
+        let group_id = group.id.clone();
+        let mls_group = self
+            .load_mls_group_in(storage.mls_storage(), &group_id)?
+            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
+        if !mls_group.is_active()
+            || crate::app_components::lifecycle_of_group(&mls_group)?
+                == Some(cgka_traits::app_components::GroupLifecycleV1::Disbanded)
+        {
+            return Err(EngineError::InvalidTransition(InvalidTransition {
+                from: "Inactive",
+                to: "ReInit",
+                reason: "group is not active",
+            }));
+        }
+        if group_requires_device_roster(&mls_group)? {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_disallowed_on_device_group",
+            ));
+        }
+        if crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())
+            .is_err()
+        {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_sender_not_admin",
+            ));
+        }
+        if !is_allowed_reinit_upgrade(mls_group.ciphersuite(), target_ciphersuite) {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_ciphersuite_not_allowed_upgrade",
+            ));
+        }
+        self.ensure_ciphersuite_supported(target_ciphersuite)?;
+
+        let mut new_required = required_app_components_of_group(&mls_group)?;
+        new_required.insert(GROUP_REINIT_COMPONENT_ID);
+        match account_proof_transition {
+            ReInitAccountProofTransition::Preserve => {}
+            ReInitAccountProofTransition::RequireV3AndKeepV2 => {
+                if !new_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID) {
+                    return Err(EngineError::ReInitAuthorizationFailed(
+                        "reinit_cannot_readd_account_identity_proof_v2",
+                    ));
+                }
+                new_required.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+            }
+            ReInitAccountProofTransition::RequireV3Only => {
+                new_required.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+                new_required
+                    .ids
+                    .remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+            }
+        }
+        let creator_proofs = self
+            .identity
+            .account_proof_set_for_ciphersuite(target_ciphersuite);
+        let target_proofs = crate::account_identity_proof::AccountProofSet {
+            v2: new_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+            v3: new_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        };
+        if !creator_proofs.satisfies(target_proofs) {
+            return Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_creator_missing_required_account_proof",
+            ));
+        }
+
+        let target_u16 = u16::from(target_ciphersuite);
+        let now_secs = self.wall_clock.now().0;
+        let own_leaf_index = mls_group.own_leaf_index().u32();
+
+        // Select & strictly verify every non-creator surviving leaf's >=7-day offer
+        // against `ReInit.extensions` (`new_required`) before staging.
+        let mut staged_offers = Vec::new();
+        for (leaf_idx, leaf) in group_tree_leaves(&mls_group) {
+            if leaf_idx.u32() == own_leaf_index {
+                continue;
+            }
+            let account_identity = crate::identity::validated_member_id_of_leaf(leaf)?;
+            let leaf_pk = leaf.signature_key().as_slice();
+            let (chosen, parsed_kp) = select_and_validate_reinit_offer(
+                &self.crypto,
+                SelectReInitOfferQuery {
+                    mls_group: &mls_group,
+                    group,
+                    leaf_idx: leaf_idx.u32(),
+                    leaf_pk,
+                    sender_id: &account_identity,
+                    target_u16,
+                    now_secs,
+                    target_required_components: Some(&new_required),
+                    allow_account_proof_fallback: account_proof_transition
+                        != ReInitAccountProofTransition::Preserve,
+                },
+            )?;
+            staged_offers.push(StagedReInitCreatorOffer {
+                old_leaf_index: leaf_idx.u32(),
+                account_identity,
+                key_package_ref: key_package_ref(&parsed_kp)?.as_slice().to_vec(),
+                key_package_bytes: chosen.key_package_bytes.clone(),
+                not_after: parsed_kp.life_time().not_after(),
+            });
+        }
+
+        let chosen_new_group_id = match new_group_id {
+            Some(gid) => {
+                if gid == group_id {
+                    return Err(EngineError::ReInitAuthorizationFailed(
+                        "reinit_new_group_id_not_distinct",
+                    ));
+                }
+                self.ensure_chosen_group_id_is_free(&gid)?;
+                gid
+            }
+            None => {
+                let mut picked = None;
+                for _ in 0..8 {
+                    let mut bytes = vec![0u8; 16];
+                    fill_random(&mut bytes);
+                    let candidate = GroupId::new(bytes);
+                    if candidate != group_id
+                        && self.ensure_chosen_group_id_is_free(&candidate).is_ok()
+                    {
+                        picked = Some(candidate);
+                        break;
+                    }
+                }
+                picked.ok_or_else(|| {
+                    EngineError::Other("failed to allocate unused successor group id".into())
+                })?
+            }
+        };
+
+        let new_creator_kp = self.signer_key_pair_for_ciphersuite(target_ciphersuite)?;
+        let primary_creator_signature_key = new_creator_kp.public().to_vec();
+
+        let old_group_epoch = mls_group.epoch().as_u64().saturating_add(1);
+
+        // Build ReInit extensions using `new_required`, rotating 0x8004, setting 0x8010.
+        let mut new_dict = mls_group
+            .extensions()
+            .app_data_dictionary()
+            .map(|ext| ext.dictionary().clone())
+            .unwrap_or_default();
+        new_dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&new_required.ids),
+        );
+        if let Some(old_routing_bytes) = new_dict
+            .get(&NOSTR_ROUTING_COMPONENT_ID)
+            .map(|b| b.to_vec())
+        {
+            let old_routing = decode_nostr_routing_v1(&old_routing_bytes)
+                .map_err(|e| EngineError::Serialize(format!("decode 0x8004: {e}")))?;
+            let mut new_route = [0u8; 32];
+            fill_random(&mut new_route);
+            if new_route == old_routing.nostr_group_id {
+                new_route[0] ^= 0xff;
+            }
+            let encoded_routing = encode_nostr_routing_v1(&NostrRoutingV1 {
+                nostr_group_id: new_route,
+                relays: old_routing.relays,
+            })
+            .map_err(|e| EngineError::Serialize(format!("encode 0x8004: {e}")))?;
+            new_dict.insert(NOSTR_ROUTING_COMPONENT_ID, encoded_routing);
+        }
+        let origin_bytes = encode_group_reinit_origin_v1(&GroupReInitOriginV1 {
+            old_group_id: group_id.as_slice().to_vec(),
+            old_group_epoch,
+            primary_creator_signature_key: primary_creator_signature_key.clone(),
+        })
+        .map_err(|e| EngineError::Serialize(format!("encode GroupReInitOriginV1: {e}")))?;
+        new_dict.insert(GROUP_REINIT_COMPONENT_ID, origin_bytes);
+
+        let (req_exts, req_props) = expected_required_capabilities_sets(&mls_group);
+        let req_exts: Vec<ExtensionType> = req_exts.into_iter().collect();
+        let req_props: Vec<ProposalType> = req_props.into_iter().collect();
+        let req_creds: Vec<openmls::prelude::CredentialType> = mls_group
+            .extensions()
+            .required_capabilities()
+            .map(|caps| caps.credential_types().to_vec())
+            .unwrap_or_default();
+        let req_caps_ext = Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &req_exts, &req_props, &req_creds,
+        ));
+        let new_extensions = Extensions::from_vec(vec![
+            req_caps_ext,
+            openmls::prelude::Extension::AppDataDictionary(
+                openmls::prelude::AppDataDictionaryExtension::new(new_dict),
+            ),
+        ])
+        .map_err(|e| EngineError::Serialize(format!("ReInit extensions: {e:?}")))?;
+
+        let reinit_proposal = ReInitProposal::new(
+            openmls::group::GroupId::from_slice(chosen_new_group_id.as_slice()),
+            ProtocolVersion::Mls10,
+            target_ciphersuite,
+            new_extensions,
+        );
+        validate_reinit_proposal_against_parent(&mls_group, &reinit_proposal)?;
+        Ok(ReInitCommitPlan {
+            mls_group,
+            staged_offers,
+            reinit_proposal,
+            new_group_id: chosen_new_group_id,
+            primary_creator_signature_key,
+        })
+    }
+
+    /// Stage `G_old`'s sole-proposal `ReInit` Commit carrying `proposal`.
+    fn stage_reinit_commit(
+        &self,
+        provider: &EngineOpenMlsProvider<'_, S>,
+        mls_group: &mut MlsGroup,
+        proposal: &ReInitProposal,
+    ) -> Result<openmls::group::CommitMessageBundle, EngineError> {
+        let old_signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        mls_group
+            .commit_builder()
+            .consume_proposal_store(false)
+            .force_self_update(false)
+            .add_proposal(Proposal::re_init(proposal.clone()))
+            .load_psks(provider.storage())
+            .map_err(|e| EngineError::Backend(format!("reinit load_psks: {e:?}")))?
+            .build(provider.crypto(), &old_signer, |_| true)
+            .map_err(|e| EngineError::Backend(format!("reinit commit build: {e:?}")))?
+            .stage_commit(provider)
+            .map_err(|e| EngineError::Backend(format!("reinit commit stage: {e:?}")))
     }
 
     /// Settle `G_old` into terminal `Reinitialized` once bounded convergence selects
@@ -3023,44 +3139,161 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         old_group_id: &GroupId,
     ) -> Result<Option<ReInitPhase2InlineMeasurement>, EngineError> {
-        enum DryRun {
-            Measured(ReInitPhase2InlineMeasurement),
-            Engine(EngineError),
-            Storage(cgka_traits::storage::StorageError),
-        }
-        impl From<cgka_traits::storage::StorageError> for DryRun {
-            fn from(error: cgka_traits::storage::StorageError) -> Self {
-                Self::Storage(error)
-            }
-        }
         let plan = match self.plan_reinit_phase2(old_group_id)? {
             ReInitPhase2Start::Created(_) => return Ok(None),
             ReInitPhase2Start::Plan(plan) => plan,
         };
-        let result = self
-            .storage
-            .with_transaction(|storage| -> Result<(), DryRun> {
-                let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-                let (new_mls_group, welcome) = self
-                    .build_reinit_phase2_group(&provider, &plan, true)
-                    .map_err(DryRun::Engine)?;
-                let welcomes =
-                    reinit_phase2_welcomes(&plan, &new_mls_group, welcome).map_err(DryRun::Engine)?;
-                Err(DryRun::Measured(ReInitPhase2InlineMeasurement {
-                    welcomes,
-                    all_support_ratchet_tree_ref: plan.parsed_kps.iter().all(
-                        crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference,
-                    ),
-                }))
-            });
-        match result {
-            Err(DryRun::Measured(measurement)) => Ok(Some(measurement)),
-            Err(DryRun::Engine(error)) => Err(error),
-            Err(DryRun::Storage(error)) => Err(error.into()),
-            Ok(()) => Err(EngineError::Backend(
-                "dry ReInit Phase 2 exited without measurement".into(),
-            )),
+        measure_rolled_back(self.storage.as_ref(), &plan.new_group_id, |storage| {
+            let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+            self.measure_reinit_phase2_group(&provider, &plan)
+        })
+        .map(Some)
+    }
+
+    /// Phase 2's Welcomes for a `ReInit` of `group_id` to
+    /// `target_ciphersuite` that is not committed yet (mdk#4199), so an
+    /// automatic upgrade commits Phase 1 only when Phase 2 can reach every
+    /// member. Inside a savepoint it rolls back (no durable SQLite or OpenMLS
+    /// write, even within a caller's transaction) it stages and merges the
+    /// Phase 1 Commit [`Self::prepare_reinit_commit`] would stage, then
+    /// builds `G_new` from every other leaf's selected offer as Phase 2
+    /// would: with the ratchet tree inline, and also, when `by_reference` and
+    /// every offer takes it that way, by reference. It draws
+    /// nothing from the engine's entropy: the successor's group id and Nostr
+    /// route are zeroed placeholders the size of the real ones, so the
+    /// Welcomes measure the same.
+    pub fn measure_reinit_phase2_before_commit(
+        &self,
+        group_id: &GroupId,
+        target_ciphersuite: Ciphersuite,
+        by_reference: bool,
+    ) -> Result<ReInitPhase2DeliveryMeasurement, EngineError> {
+        let group = self.ensure_reinit_stageable(group_id)?;
+        measure_rolled_back(self.storage.as_ref(), group_id, |storage| {
+            let ReInitCommitPlan {
+                mut mls_group,
+                staged_offers,
+                reinit_proposal,
+                new_group_id,
+                ..
+            } = self.plan_reinit_commit(
+                storage,
+                &group,
+                target_ciphersuite,
+                None,
+                ReInitAccountProofTransition::Preserve,
+                &|bytes| bytes.fill(0),
+            )?;
+            let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+            let old_group_epoch = EpochId(mls_group.epoch().as_u64().saturating_add(1));
+            self.stage_reinit_commit(&provider, &mut mls_group, &reinit_proposal)?;
+            mls_group
+                .merge_pending_commit(&provider)
+                .map_err(|e| EngineError::Backend(format!("merge dry ReInit commit: {e:?}")))?;
+            let reinit_info = mls_group.reinit_info(reinit_proposal).ok_or_else(|| {
+                EngineError::Backend("dry ReInit commit left no ReInitInfo".into())
+            })?;
+            let now_secs = self.wall_clock.now().0;
+            let (parsed_kps, pq_wraps) =
+                self.parse_reinit_phase2_offers(&staged_offers, now_secs)?;
+            let (creator_leaf_exts, leaf_caps) =
+                self.reinit_phase2_creator_leaf(target_ciphersuite)?;
+            let plan = ReInitPhase2Plan {
+                old_group_id: group_id.clone(),
+                old_group_epoch,
+                staged_offers,
+                new_ciphersuite: target_ciphersuite,
+                parsed_kps,
+                pq_wraps,
+                reinit_info,
+                new_group_id,
+                creator_leaf_exts,
+                leaf_caps,
+                enrolled_at: Timestamp(now_secs),
+            };
+            let all_support = plan
+                .parsed_kps
+                .iter()
+                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
+            // Under the same placeholder id as the inline `G_new` below, so
+            // in a nested savepoint that undoes it before that one is built.
+            let by_reference = (all_support && by_reference)
+                .then(|| {
+                    measure_rolled_back(storage, &plan.new_group_id, |storage| {
+                        let provider =
+                            EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+                        self.reinit_phase2_referenced_welcomes(&provider, &plan)
+                    })
+                })
+                .transpose()?;
+            let inline = self.measure_reinit_phase2_group(&provider, &plan)?;
+            Ok(ReInitPhase2DeliveryMeasurement {
+                inline,
+                by_reference,
+            })
+        })
+    }
+
+    /// `plan`'s Welcomes with the ratchet tree by reference, writing through
+    /// `provider`. Their reference is the largest Phase 2 can attach: a
+    /// Blossom locator of the longest valid value for each of the most
+    /// endpoints a tree is uploaded to, and the widest size and expiry. So
+    /// they are no smaller than Phase 2's, whichever endpoints (a group's
+    /// policy or the deployment's) it uploads to.
+    fn reinit_phase2_referenced_welcomes(
+        &self,
+        provider: &EngineOpenMlsProvider<'_, S>,
+        plan: &ReInitPhase2Plan,
+    ) -> Result<Vec<OutboundWelcome>, EngineError> {
+        use cgka_traits::ratchet_tree_reference::{
+            RATCHET_TREE_MAX_LOCATOR_VALUE_LEN, RATCHET_TREE_MAX_UPLOAD_ENDPOINTS,
+            RATCHET_TREE_REFERENCE_VERSION,
+        };
+        let (new_mls_group, welcome) = self.build_reinit_phase2_group(provider, plan, false)?;
+        let locators = (0..RATCHET_TREE_MAX_UPLOAD_ENDPOINTS)
+            .map(|index| {
+                let mut value = format!("https://{index}.");
+                value.extend(std::iter::repeat_n(
+                    'a',
+                    RATCHET_TREE_MAX_LOCATOR_VALUE_LEN - value.len(),
+                ));
+                RatchetTreeLocator {
+                    kind: cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+                    value,
+                }
+            })
+            .collect();
+        let preview = RatchetTreeReference {
+            version: RATCHET_TREE_REFERENCE_VERSION,
+            blob_sha256: [0xff; 32],
+            blob_size: u32::MAX,
+            available_until: u64::MAX,
+            locators,
+        };
+        let mut welcomes = reinit_phase2_welcomes(plan, &new_mls_group, welcome)?;
+        for welcome in &mut welcomes {
+            if let Some(metadata) = welcome.metadata.as_mut() {
+                metadata.ratchet_tree_reference = Some(preview.clone());
+            }
         }
+        Ok(welcomes)
+    }
+
+    /// Build `plan`'s `G_new` with the ratchet tree inline and measure its
+    /// Welcomes, writing through `provider`.
+    fn measure_reinit_phase2_group(
+        &self,
+        provider: &EngineOpenMlsProvider<'_, S>,
+        plan: &ReInitPhase2Plan,
+    ) -> Result<ReInitPhase2InlineMeasurement, EngineError> {
+        let (new_mls_group, welcome) = self.build_reinit_phase2_group(provider, plan, true)?;
+        Ok(ReInitPhase2InlineMeasurement {
+            welcomes: reinit_phase2_welcomes(plan, &new_mls_group, welcome)?,
+            all_support_ratchet_tree_ref: plan
+                .parsed_kps
+                .iter()
+                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference),
+        })
     }
 
     /// First step of Phase 2 with an external ratchet tree (mdk#4191), as a
@@ -3389,10 +3622,51 @@ impl<S: StorageProvider> Engine<S> {
             return Err(self.lapse_reinit_phase2(old_group)?);
         }
 
-        // Parse every staged offer KeyPackage and extract its `0x8014` target before opening transaction.
+        let (parsed_kps, pq_wraps) = self.parse_reinit_phase2_offers(&staged_offers, now_secs)?;
+        let info_blob = tombstone
+            .openmls_reinit_info
+            .as_ref()
+            .ok_or(EngineError::ReInitAuthorizationFailed("reinit_psk_missing"))?;
+        let reinit_info: ReInitInfo = serde_json::from_slice(info_blob.as_slice())
+            .map_err(|e| EngineError::Serialize(format!("decode ReInitInfo: {e}")))?;
+
+        let new_group_id = tombstone.new_group_id.clone();
+        self.storage.with_transaction(|storage| {
+            self.discard_staged_reinit_successor_in(storage, &new_group_id)
+        })?;
+        self.ensure_chosen_group_id_is_free(&new_group_id)?;
+        let (creator_leaf_exts, leaf_caps) = self.reinit_phase2_creator_leaf(new_ciphersuite)?;
+        Ok(ReInitPhase2Start::Plan(Box::new(ReInitPhase2Plan {
+            old_group_id: old_group_id.clone(),
+            old_group_epoch: tombstone.old_group_epoch,
+            staged_offers,
+            new_ciphersuite,
+            parsed_kps,
+            pq_wraps,
+            reinit_info,
+            new_group_id,
+            creator_leaf_exts,
+            leaf_caps,
+            enrolled_at: Timestamp(now_secs),
+        })))
+    }
+
+    /// Each staged offer's KeyPackage, validated at `now_secs`, and its
+    /// `0x8014` Welcome wrap target.
+    fn parse_reinit_phase2_offers(
+        &self,
+        staged_offers: &[StagedReInitCreatorOffer],
+        now_secs: u64,
+    ) -> Result<
+        (
+            Vec<MlsKeyPackage>,
+            Vec<Option<cgka_traits::peeler::PqWelcomeWrapTarget>>,
+        ),
+        EngineError,
+    > {
         let mut parsed_kps = Vec::with_capacity(staged_offers.len());
         let mut pq_wraps = Vec::with_capacity(staged_offers.len());
-        for offer in &staged_offers {
+        for offer in staged_offers {
             let msg_in = MlsMessageIn::tls_deserialize_exact(&offer.key_package_bytes)
                 .map_err(|e| EngineError::Serialize(format!("decode staged KP: {e:?}")))?;
             let kp_in = match msg_in.extract() {
@@ -3414,16 +3688,14 @@ impl<S: StorageProvider> Engine<S> {
             pq_wraps.push(pq_wrap);
         }
 
-        let info_blob = tombstone
-            .openmls_reinit_info
-            .as_ref()
-            .ok_or(EngineError::ReInitAuthorizationFailed("reinit_psk_missing"))?;
-        let reinit_info: ReInitInfo = serde_json::from_slice(info_blob.as_slice())
-            .map_err(|e| EngineError::Serialize(format!("decode ReInitInfo: {e}")))?;
+        Ok((parsed_kps, pq_wraps))
+    }
 
-        let new_group_id = tombstone.new_group_id.clone();
-        self.discard_unowned_reinit_phase2_state(&new_group_id)?;
-        self.ensure_chosen_group_id_is_free(&new_group_id)?;
+    /// The creator's `G_new` leaf extensions and capabilities.
+    fn reinit_phase2_creator_leaf(
+        &self,
+        new_ciphersuite: Ciphersuite,
+    ) -> Result<(Extensions<LeafNode>, openmls::prelude::Capabilities), EngineError> {
         let own_device_tag = self
             .own_device_tag(&self.storage)
             .ok()
@@ -3449,19 +3721,7 @@ impl<S: StorageProvider> Engine<S> {
             new_ciphersuite,
             ProtocolProfile::Current,
         );
-        Ok(ReInitPhase2Start::Plan(Box::new(ReInitPhase2Plan {
-            old_group_id: old_group_id.clone(),
-            old_group_epoch: tombstone.old_group_epoch,
-            staged_offers,
-            new_ciphersuite,
-            parsed_kps,
-            pq_wraps,
-            reinit_info,
-            new_group_id,
-            creator_leaf_exts,
-            leaf_caps,
-            enrolled_at: Timestamp(now_secs),
-        })))
+        Ok((creator_leaf_exts, leaf_caps))
     }
 
     /// Abandon Phase 2 of `old_group` because a staged offer lapsed: erase
@@ -3473,42 +3733,62 @@ impl<S: StorageProvider> Engine<S> {
         mut old_group: cgka_traits::group::Group,
     ) -> Result<EngineError, EngineError> {
         self.storage
-            .with_transaction(|storage| -> Result<(), EngineError> {
-                if let Some(tomb) = old_group.reinitialized.as_mut() {
-                    tomb.openmls_reinit_info = None;
-                    tomb.resumption_psk_erased = true;
-                    tomb.staged_creator_offers = None;
-                }
-                storage.put_group_keeping_roster(&old_group)?;
-                delete_local_reinit_offers_for_group(storage, &old_group.id)?;
-                Ok(())
-            })?;
+            .with_transaction(|storage| self.abandon_reinit_phase2_in(storage, &mut old_group))?;
         if let Some(guards) = self.reinit_guard_groups.as_mut() {
             guards.remove(&old_group.id);
         }
         Ok(EngineError::ReInitOfferLapsed)
     }
 
-    /// Delete OpenMLS state and unreleased blobs a crashed
-    /// [`Self::prepare_reinit_phase2_reference`] left under `new_group_id`.
-    /// Only a still-owed Phase 2 calls this, and `G_new` has no record until
-    /// Phase 2 commits, so state under its id with no record is that leftover.
-    fn discard_unowned_reinit_phase2_state(
+    /// Erase `old_group`'s resumption secret, staged offers and unused
+    /// offers, and discard any `G_new` state a prepared Phase 2 staged, in
+    /// `storage`'s transaction. Every way a Phase 2 is abandoned (offer
+    /// lapse, the abandonment sweeps, dismissal) ends here, so no staged
+    /// successor outlives the secret it was built from (mdk#4199).
+    pub(crate) fn abandon_reinit_phase2_in(
         &self,
+        storage: &S,
+        old_group: &mut Group,
+    ) -> Result<(), EngineError> {
+        let Some(tomb) = old_group.reinitialized.as_mut() else {
+            return Ok(());
+        };
+        tomb.openmls_reinit_info = None;
+        tomb.resumption_psk_erased = true;
+        tomb.staged_creator_offers = None;
+        let new_group_id = tomb.new_group_id.clone();
+        storage.put_group_keeping_roster(old_group)?;
+        delete_local_reinit_offers_for_group(storage, &old_group.id)?;
+        self.discard_staged_reinit_successor_in(storage, &new_group_id)
+    }
+
+    /// Delete the `G_new` state a prepared external-tree Phase 2 staged under
+    /// `new_group_id` (its OpenMLS group; its unreleased ratchet tree blobs
+    /// condemned), in `storage`'s transaction. `G_new` has no record until
+    /// Phase 2 commits, so state under its id with no record is that
+    /// leftover, from a crash before commit or a Phase 2 abandoned since; a
+    /// committed `G_new` is left alone.
+    fn discard_staged_reinit_successor_in(
+        &self,
+        storage: &S,
         new_group_id: &GroupId,
     ) -> Result<(), EngineError> {
-        if self.stored_group_record(new_group_id)?.is_some() {
-            return Ok(());
+        match self.live_group_record_in(storage, new_group_id) {
+            Ok(_) => return Ok(()),
+            Err(EngineError::Storage(cgka_traits::storage::StorageError::NotFound)) => {}
+            Err(error) => return Err(error),
         }
-        let leftover = self.load_mls_group_in(self.storage.mls_storage(), new_group_id)?;
-        if leftover.is_some() {
-            drop(crate::group_lifecycle::NewGroupCleanupGuard::arm(
-                std::sync::Arc::clone(&self.storage),
-                std::sync::Arc::clone(&self.wall_clock),
-                new_group_id.clone(),
-            ));
+        if let Some(mut staged) = self.load_mls_group_in(storage.mls_storage(), new_group_id)? {
+            staged.delete(storage.mls_storage()).map_err(|error| {
+                EngineError::Backend(format!("delete staged ReInit successor: {error:?}"))
+            })?;
         }
-        Ok(())
+        crate::ratchet_tree_custody::condemn_all_unreleased_blobs_for_group(
+            storage,
+            new_group_id,
+            "reinit_phase2_abandoned",
+            self.wall_clock.now().0,
+        )
     }
 
     /// Build `G_new` and its Epoch-1 Commit (not yet merged) from `plan`, with
@@ -3736,15 +4016,8 @@ impl<S: StorageProvider> Engine<S> {
                 continue;
             }
             let old_group_id = group.id.clone();
-            tomb.openmls_reinit_info = None;
-            tomb.resumption_psk_erased = true;
-            tomb.staged_creator_offers = None;
             self.storage
-                .with_transaction(|storage| -> Result<(), EngineError> {
-                    storage.put_group_keeping_roster(&group)?;
-                    delete_local_reinit_offers_for_group(storage, &old_group_id)?;
-                    Ok(())
-                })?;
+                .with_transaction(|storage| self.abandon_reinit_phase2_in(storage, &mut group))?;
             if let Some(guards) = self.reinit_guard_groups.as_mut() {
                 guards.remove(&old_group_id);
             }
@@ -3773,15 +4046,8 @@ impl<S: StorageProvider> Engine<S> {
             ));
         };
         tomb.dismissed = true;
-        tomb.openmls_reinit_info = None;
-        tomb.resumption_psk_erased = true;
-        tomb.staged_creator_offers = None;
         self.storage
-            .with_transaction(|storage| -> Result<(), EngineError> {
-                storage.put_group_keeping_roster(&group)?;
-                delete_local_reinit_offers_for_group(storage, old_group_id)?;
-                Ok(())
-            })?;
+            .with_transaction(|storage| self.abandon_reinit_phase2_in(storage, &mut group))?;
         if let Some(guards) = self.reinit_guard_groups.as_mut() {
             guards.remove(old_group_id);
         }

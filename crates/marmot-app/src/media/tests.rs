@@ -3715,6 +3715,37 @@ fn large_file_upload_deadline_allows_progress_at_mobile_upload_rates() {
     assert!(super::blossom::file_upload_timeout(900 * 1024 * 1024) >= Duration::from_secs(3600));
 }
 
+/// mdk#4199: a ratchet-tree upload holds its account's worker, so an
+/// endpoint that takes the request and never answers fails it after a
+/// minute, not the 15 minutes a media file may take.
+#[tokio::test(start_paused = true)]
+async fn a_ratchet_tree_upload_to_a_stalled_endpoint_gives_up_after_a_minute() {
+    let (server, stalled) = spawn_stalled_http_server().await;
+    let ciphertext = bytes::Bytes::from_static(b"ratchet tree ciphertext");
+    let blob_sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
+    let started = tokio::time::Instant::now();
+
+    let result = super::blossom::upload_ratchet_tree_blob(
+        &server,
+        ciphertext,
+        &blob_sha256,
+        &[7; 32],
+        &BlossomHttpTransport::new(true),
+    )
+    .await;
+    stalled.abort();
+
+    assert!(
+        matches!(result, Err(AppError::MediaUploadTimedOut)),
+        "{result:?}"
+    );
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(60)..Duration::from_secs(62)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn file_upload_idle_watchdog_allows_setup_then_rejects_a_stalled_body() {
     let (progress, observer) = tokio::sync::watch::channel(());

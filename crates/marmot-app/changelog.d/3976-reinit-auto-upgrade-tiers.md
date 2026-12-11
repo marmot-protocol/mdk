@@ -1,6 +1,6 @@
 ### Breaking changes
 
-- Added `MarmotAppConfig::reinit_auto_upgrade_tiers` (`ReInitAutoUpgradeTiers`; direct messages on, multi-member groups off by default) and `with_reinit_auto_upgrade_tiers` (`Part of #3976`).
+- Added `MarmotAppConfig::reinit_auto_upgrade_tiers` (`ReInitAutoUpgradeTiers`; direct messages and multi-member groups both on by default) and `with_reinit_auto_upgrade_tiers` (`Part of #3976`).
 
 ### Added
 

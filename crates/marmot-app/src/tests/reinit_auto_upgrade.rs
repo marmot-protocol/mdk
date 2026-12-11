@@ -17,10 +17,10 @@ fn app(dir: &tempfile::TempDir, config: MarmotAppConfig) -> MarmotApp {
 
 /// With the gate off (the default `[0x0001]`), a device advertises no
 /// `0x8010`, so no group can find its leaf ready for an upgrade, and its
-/// runtime has no suite to upgrade to. The tiers default to 1:1 direct
-/// messages only.
+/// runtime has no suite to upgrade to. Both tiers default on, so the gate
+/// alone decides whether anything upgrades.
 #[tokio::test]
-async fn the_default_config_advertises_no_reinit_component_and_upgrades_only_direct_messages() {
+async fn the_default_config_advertises_no_reinit_component_and_enables_both_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(&dir, MarmotAppConfig::white_noise());
     assert!(
@@ -34,10 +34,7 @@ async fn the_default_config_advertises_no_reinit_component_and_upgrades_only_dir
     );
     assert_eq!(
         client.runtime.reinit_auto_upgrade_tiers(),
-        ReInitAutoUpgradeTiers {
-            direct_messages: true,
-            multi_member_groups: false,
-        }
+        ReInitAutoUpgradeTiers::all()
     );
 }
 
@@ -77,4 +74,43 @@ fn a_device_configured_for_a_post_quantum_suite_advertises_the_reinit_component(
         app.supported_app_component_ids()
             .contains(&GROUP_REINIT_COMPONENT_ID)
     );
+}
+
+/// mdk#4199: an automatic upgrade may commit a group whose inline Phase 2
+/// Welcome is too large for its relays only when the ratchet tree can go on
+/// Blossom, so the runtime learns whether the deployment has an endpoint it
+/// may upload to. A loopback endpoint counts only where the app allows one,
+/// and one no canonical `blossom-v1` locator can name (an upper-case host or
+/// a default port) not at all.
+#[tokio::test]
+async fn a_deployment_blossom_endpoint_lets_phase_2_take_the_tree_by_reference() {
+    let loopback = || vec!["http://127.0.0.1:9".to_owned()];
+    for (endpoints, allow_loopback, by_reference) in [
+        (
+            MarmotDeployment::white_noise().new_group_media_endpoints,
+            false,
+            true,
+        ),
+        (Vec::new(), false, false),
+        (loopback(), false, false),
+        (loopback(), true, true),
+        (vec!["https://BLOSSOM.example:443".to_owned()], false, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(
+            &dir,
+            MarmotAppConfig::white_noise()
+                .with_deployment(MarmotDeployment {
+                    new_group_media_endpoints: endpoints.clone(),
+                    ..MarmotDeployment::white_noise()
+                })
+                .with_allow_loopback_blob_endpoints(allow_loopback),
+        );
+        let client = app.client("alice").await.unwrap();
+        assert_eq!(
+            client.runtime.reinit_phase2_tree_by_reference(),
+            by_reference,
+            "{endpoints:?}, loopback allowed: {allow_loopback}"
+        );
+    }
 }

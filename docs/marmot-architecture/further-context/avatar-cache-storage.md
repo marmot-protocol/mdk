@@ -1,7 +1,7 @@
 ---
 title: "Avatar cache storage foundation"
 created: 2026-09-16
-updated: 2026-12-09
+updated: 2026-12-11
 status: implementation
 ---
 
@@ -58,9 +58,29 @@ not an additional runtime reset mechanism. Existing terminal close, encrypted WA
 ## Acquisition and maintenance (C7-B)
 
 Migration 0078 adds versioned selected descriptors and retry state in the account SQLCipher store. Selected chat
-presentation commits bind changed avatars and queue their acquisition in the same transaction, including pending
-invitations. No failure selects a lower-priority group URL. A one-time upgrade ledger initializes existing chats in
+presentation commits bind changed avatars and queue their acquisition in the same transaction, except for a held
+chat. No failure selects a lower-priority group URL. A one-time upgrade ledger initializes existing chats in
 batches of 64. It is consumed durably, so restart and unrelated title changes do not refill evicted entries.
+
+### Held chats
+
+A chat is **held** while it is a pending invitation, after this account's membership ended (declined, left or
+removed), or while its avatar is a blocked peer's picture. Someone the user has not accepted chose those pictures: a
+direct invitation's avatar is the inviter's kind:0 `picture`, a URL the inviter controls. Fetching it unasked would show
+that server the device's address and when it is active. So for a held chat, presentation maintenance, the bootstrap
+pass and identity maintenance bind the selected source (RemoteImage and EncryptedGroupImage alike) without queuing
+acquisition. A host request for that target (`request_avatar_assets`, the user's click) still queues it. After that
+request MDK treats the source as approved: it retries and refreshes it like any other until the source changes.
+
+Migration 0253's triggers keep queued work in step with the hold. Accepting an invitation, rejoining or unblocking
+puts the chat back in the bootstrap ledger, so the next avatar pass queues it as for any chat. A chat becoming held,
+or its membership ending, drops queued work for its avatar and its registered identities, keeping any bytes already
+published. A block also drops queued work for the blocked member's registered identities in every chat, and identity
+maintenance binds a blocked member's new source without queuing it. A decline records `left` before it clears the invitation, so it never looks like an acceptance. The
+migration also drops work already queued for held chats' avatars, so chats that existed before it stop fetching and
+refreshing too. A registered identity in an accepted chat whose source changed while the chat was held is queued by the
+host's next visible request, not by the acceptance. `disable_public_avatar_acquisition` is unchanged: it stops every
+RemoteImage fetch, held or not.
 
 `MarmotApp::request_identity_avatar` explicitly registers a conversation identity using local profile evidence.
 Maintenance revisits at most 64 registered identities per batch after shared profile versions change, never historical

@@ -34,6 +34,7 @@ mod nip46_restore;
 mod observed_operations;
 mod offline_queued_sends;
 mod pq_creator_selection;
+mod pq_push_v2_readiness;
 mod pq_welcome;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
@@ -55,6 +56,7 @@ mod reinit_continuity;
 mod reinit_lifecycle;
 mod relay_event_limits;
 mod relay_health_checks;
+mod relay_list_replication;
 mod relay_plane_runtime;
 mod replaceable_delivery;
 mod report_backfill;
@@ -752,6 +754,16 @@ pub(crate) struct ScriptedPushRelayClient {
     fail_publish_kind: std::sync::Mutex<Option<(u64, bool)>>,
     accept_first_endpoint_only: std::sync::atomic::AtomicBool,
     accepted_publish_routes: std::sync::Mutex<Vec<(u64, Vec<TransportEndpoint>)>>,
+    /// When set ([`Self::serve_per_relay`]), each relay keeps only what it
+    /// accepted and reads return only that relay's events.
+    relay_stores:
+        std::sync::Mutex<Option<std::collections::HashMap<String, Vec<NostrTransportEvent>>>>,
+    /// In per-relay mode: relays that fail every publish and never finish a
+    /// read.
+    down_relays: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// In per-relay mode: relays that acknowledge every publish and keep
+    /// nothing.
+    forgetful_relays: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Every completion read stops before its end of stored events, as a
     /// relay that timed out or closed the subscription.
     pub(crate) unfinished_directory_reads: std::sync::atomic::AtomicBool,
@@ -795,6 +807,9 @@ pub(crate) struct MemberResolutionDirectoryFetcher {
     pub(crate) empty_deletion_proofs: std::sync::atomic::AtomicBool,
     fetch_gate: std::sync::Mutex<Option<DirectoryFetchGate>>,
     fail_all: std::sync::atomic::AtomicBool,
+    /// Also serve the relay lists published through this relay, as generated
+    /// setup reads them back before it finishes (mdk#4202).
+    relay_lists_from: std::sync::Mutex<Option<Arc<ScriptedPushRelayClient>>>,
     /// Fetches left unanswered, as a relay that takes the REQ and never
     /// reaches EOSE. A held fetch stays pending until the test ends.
     never_answered: std::sync::Mutex<Option<Box<HeldFetch>>>,
@@ -809,6 +824,12 @@ struct DirectoryFetchGate {
 }
 
 impl MemberResolutionDirectoryFetcher {
+    /// Also serve the relay lists `relay` accepted, so generated setup's
+    /// readback finds them.
+    pub(crate) fn serve_relay_lists_published_through(&self, relay: Arc<ScriptedPushRelayClient>) {
+        *self.relay_lists_from.lock().unwrap() = Some(relay);
+    }
+
     /// Leave every later fetch that `held` matches unanswered.
     pub(crate) fn never_answer(
         &self,
@@ -997,6 +1018,28 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
             }
             request.queries.iter().any(|query| query.matches(event))
         };
+        let published_relay_lists = self
+            .relay_lists_from
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|relay| {
+                relay
+                    .published_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| {
+                        [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST].contains(&event.kind)
+                            && matches_query(event)
+                    })
+                    .map(|event| transport_nostr::DirectoryRelayEventRecord {
+                        endpoints: request.endpoints.clone(),
+                        event: event.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let endpoint_events = self.events_by_endpoint.lock().unwrap();
         if endpoint_events.is_empty() {
             return Ok(self
@@ -1009,6 +1052,7 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
                     endpoints: request.endpoints.clone(),
                     event: event.clone(),
                 })
+                .chain(published_relay_lists)
                 .collect());
         }
         Ok(request
@@ -1025,6 +1069,7 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
                         event: event.clone(),
                     })
             })
+            .chain(published_relay_lists)
             .collect())
     }
 
@@ -1555,6 +1600,124 @@ impl ScriptedPushRelayClient {
         self.fail_publish_kind.lock().unwrap().take();
     }
 
+    /// Model each relay on its own: a relay serves only what it accepted.
+    /// Every publish reports each down relay as failed and stores the event
+    /// on every other one that is not forgetful.
+    pub(crate) fn serve_per_relay(&self) {
+        *self.relay_stores.lock().unwrap() = Some(Default::default());
+    }
+
+    pub(crate) fn set_relay_down(&self, endpoint: &str, down: bool) {
+        let mut relays = self.down_relays.lock().unwrap();
+        if down {
+            relays.insert(endpoint.to_owned());
+        } else {
+            relays.remove(endpoint);
+        }
+    }
+
+    pub(crate) fn set_relay_forgetful(&self, endpoint: &str, forgetful: bool) {
+        let mut relays = self.forgetful_relays.lock().unwrap();
+        if forgetful {
+            relays.insert(endpoint.to_owned());
+        } else {
+            relays.remove(endpoint);
+        }
+    }
+
+    /// The events of `kind` the relay at `endpoint` serves in per-relay mode.
+    pub(crate) fn served_by(&self, endpoint: &str, kind: u64) -> Vec<NostrTransportEvent> {
+        self.relay_stores
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|stores| stores.get(endpoint))
+            .into_iter()
+            .flatten()
+            .filter(|event| event.kind == kind)
+            .cloned()
+            .collect()
+    }
+
+    /// Per-relay mode's publish: `None` outside it.
+    fn publish_to_separate_relays(
+        &self,
+        endpoints: &[TransportEndpoint],
+        event: &NostrTransportEvent,
+    ) -> Option<NostrPublishOutcome> {
+        let mut stores = self.relay_stores.lock().unwrap();
+        let stores = stores.as_mut()?;
+        let down = self.down_relays.lock().unwrap().clone();
+        let forgetful = self.forgetful_relays.lock().unwrap().clone();
+        let (failed, accepted): (Vec<_>, Vec<_>) = endpoints
+            .iter()
+            .cloned()
+            .partition(|endpoint| down.contains(&endpoint.0));
+        for endpoint in &accepted {
+            if !forgetful.contains(&endpoint.0) {
+                stores
+                    .entry(endpoint.0.clone())
+                    .or_default()
+                    .push(event.clone());
+            }
+        }
+        self.published_events.lock().unwrap().push(event.clone());
+        self.accepted_publish_routes
+            .lock()
+            .unwrap()
+            .push((event.kind, accepted.clone()));
+        Some(NostrPublishOutcome {
+            failed: failed
+                .into_iter()
+                .map(|endpoint| cgka_traits::TransportEndpointFailure {
+                    pre_send: true,
+                    size_class: None,
+                    required_pow_difficulty: None,
+                    endpoint,
+                    reason: "relay unavailable".into(),
+                    kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
+                    rejection_category: None,
+                })
+                .collect(),
+            ..NostrPublishOutcome::accepted(accepted)
+        })
+    }
+
+    /// Per-relay mode's read: `None` outside it.
+    fn read_separate_relays(
+        &self,
+        request: &transport_nostr::DirectoryFetchRequest,
+    ) -> Option<transport_nostr::DirectoryFetchOutcome> {
+        let stores = self.relay_stores.lock().unwrap();
+        let stores = stores.as_ref()?;
+        let down = self.down_relays.lock().unwrap().clone();
+        let answering = request
+            .endpoints
+            .iter()
+            .filter(|endpoint| !down.contains(&endpoint.0))
+            .cloned()
+            .collect::<Vec<_>>();
+        let records = answering
+            .iter()
+            .flat_map(|endpoint| {
+                stores
+                    .get(&endpoint.0)
+                    .into_iter()
+                    .flatten()
+                    .filter(|event| request.queries.iter().any(|query| query.matches(event)))
+                    .map(|event| transport_nostr::DirectoryRelayEventRecord {
+                        endpoints: vec![endpoint.clone()],
+                        event: event.clone(),
+                    })
+            })
+            .collect();
+        Some(transport_nostr::DirectoryFetchOutcome {
+            records,
+            complete: answering.len() == request.endpoints.len(),
+            complete_endpoints: answering,
+        })
+    }
+
     /// Model one-ack quorum cancellation: multi-endpoint publishes report only
     /// their first endpoint, and the others neither accept nor fail.
     pub(crate) fn accept_first_endpoint_only(&self) {
@@ -1660,6 +1823,9 @@ impl transport_nostr::DirectoryRelayFetcher for ScriptedPushRelayClient {
         &self,
         request: transport_nostr::DirectoryFetchRequest,
     ) -> Result<Vec<transport_nostr::DirectoryRelayEventRecord>, String> {
+        if let Some(outcome) = self.read_separate_relays(&request) {
+            return Ok(outcome.records);
+        }
         let slot_read = request.queries.iter().any(|query| {
             query.kind == KIND_MARMOT_KEY_PACKAGE
                 && query
@@ -1694,6 +1860,9 @@ impl transport_nostr::DirectoryRelayFetcher for ScriptedPushRelayClient {
         &self,
         request: transport_nostr::DirectoryFetchRequest,
     ) -> Result<transport_nostr::DirectoryFetchOutcome, String> {
+        if let Some(outcome) = self.read_separate_relays(&request) {
+            return Ok(outcome);
+        }
         let queries = request.queries.clone();
         let endpoints = request.endpoints.clone();
         let records = self.fetch_directory_events(request).await?;
@@ -1907,6 +2076,9 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             let released = registered_release(&self.indexer_publish_release);
             self.indexer_publish_started.notify_one();
             released.await;
+        }
+        if let Some(outcome) = self.publish_to_separate_relays(endpoints, event) {
+            return Ok(outcome);
         }
         let unavailable = self.unavailable_endpoints.lock().unwrap().clone();
         if self
@@ -6438,6 +6610,11 @@ async fn resumed_indexer_copy_preserves_directional_nip65_roles() {
         .await
         .unwrap()
         .status;
+    // A setup from before the replication record (mdk#4202) signs its copy
+    // from the cache.
+    app.account_home()
+        .set_relay_list_replication(&account.label, None)
+        .unwrap();
     status.nip65.read_relays = vec!["wss://read.example".into()];
     status.nip65.write_relays = vec!["wss://write.example".into()];
     status.nip65.relays = status.nip65.write_relays.clone();
@@ -6460,6 +6637,50 @@ async fn resumed_indexer_copy_preserves_directional_nip65_roles() {
         relays.write_relays,
         vec![TransportEndpoint("wss://write.example".into())]
     );
+}
+
+/// A resumed indexer copy carries the exact relay lists setup recorded, even
+/// when the cached declarations differ: lists signed again from the cache
+/// could supersede a newer one (mdk#4202).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_indexer_copy_carries_the_recorded_relay_lists() {
+    let directory = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(directory.path())
+        .create_nostr_account_for_setup()
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example")
+        .with_test_relay_client(relay);
+    let mut status = app
+        .publish_generated_account_bootstrap(
+            &account.label,
+            AccountRelayListBootstrap::new(
+                vec![TransportEndpoint("wss://relay.example".into())],
+                vec![TransportEndpoint("wss://relay.example".into())],
+            ),
+            &UserProfileMetadata::default(),
+        )
+        .await
+        .unwrap()
+        .status;
+    let recorded = app
+        .recorded_relay_lists(&account.label)
+        .unwrap()
+        .expect("setup records both lists");
+    status.nip65.read_relays = vec!["wss://read.example".into()];
+    status.nip65.write_relays = vec!["wss://write.example".into()];
+    status.nip65.relays = status.nip65.write_relays.clone();
+    let copy = app
+        .prepare_generated_account_indexer_copy(
+            &account.label,
+            &status,
+            &UserProfileMetadata::default(),
+            &[TransportEndpoint("wss://index.example".into())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.events[..2], recorded[..]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8672,6 +8893,14 @@ async fn fresh_key_package_with_components(
         )),
     )
     .account_identity_proof_signer(signer.as_proof_signer())
+    .account_identity_proof_v3_signer(
+        signer.as_v3_proof_signer(
+            *app.account_home()
+                .ensure_pq_identity_seed(&account.label)
+                .unwrap(),
+            Arc::new(cgka_traits::OsEntropy),
+        ),
+    )
     .feature_registry(app_feature_registry())
     .supported_app_components(components);
     if legacy {
@@ -11507,6 +11736,23 @@ impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestExt
     fn sign_account_identity_proof(
         &self,
         request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+    ) -> Result<[u8; 64], String> {
+        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
+            return Err("request account identity does not match test signer".into());
+        }
+        let event = request
+            .proof_event()
+            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+}
+
+impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner
+    for TestExternalAccountSigner
+{
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
     ) -> Result<[u8; 64], String> {
         if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
             return Err("request account identity does not match test signer".into());
@@ -29109,6 +29355,69 @@ fn group_create_relay_options_preserve_defaults_and_enforce_host_safety() {
             app.new_nostr_routing(Some(relays)),
             Err(AppError::InvalidNostrRouting(_))
         ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_key_packages_emit_dual_0x8009_and_0x8011_for_local_and_external_signers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let local_acc = home.create_account("alice").unwrap();
+    let ext_keys = nostr::prelude::Keys::generate();
+    let ext_acc = home
+        .add_external_signer_account(&ext_keys.public_key().to_hex())
+        .unwrap();
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    app.register_external_signer(
+        &ext_acc.account_id_hex,
+        TestExternalAccountSigner {
+            keys: ext_keys.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    for (label, account_id_hex) in [
+        ("alice", local_acc.account_id_hex.as_str()),
+        (&ext_acc.label, ext_acc.account_id_hex.as_str()),
+    ] {
+        let mut client = app.client(label).await.unwrap();
+        let kp = client.publish_key_package().await.unwrap();
+        let pq_seed = home
+            .pq_identity_seed(label)
+            .unwrap()
+            .expect("opening the account created its PQ identity seed");
+        let expected_pq = MlDsa44ProofKeyPair::from_seed(*pq_seed).public_key();
+        let meta = key_package_metadata(&kp).unwrap();
+        assert!(meta.app_components.contains(&0x8009));
+        assert!(meta.app_components.contains(&0x8011));
+        assert_eq!(meta.pq_pubkey.as_deref(), Some(expected_pq.as_slice()));
+
+        let published = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|event| event.kind == 30_443 && event.pubkey == account_id_hex)
+            .cloned()
+            .expect("published kind 30443 KeyPackage event present");
+        let app_components_tag = published
+            .tags
+            .iter()
+            .find(|tag| tag.first().map(String::as_str) == Some("app_components"))
+            .expect("app_components tag present");
+        assert!(
+            app_components_tag.iter().any(|v| v == "0x8009"),
+            "app_components tag must advertise 0x8009: {app_components_tag:?}"
+        );
+        assert!(
+            app_components_tag.iter().any(|v| v == "0x8011"),
+            "app_components tag must advertise 0x8011: {app_components_tag:?}"
+        );
     }
 }
 

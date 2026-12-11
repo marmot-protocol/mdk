@@ -73,9 +73,7 @@ use base64::Engine as _;
 use cgka_traits::app_components::{DeviceSlotId, valid_sibling_welcome_relays};
 use cgka_traits::engine::{EpochPin, ForwardedInvitation, SendIntent, SiblingKeyPackage};
 use cgka_traits::error::{EngineError, SiblingAddRefusal};
-use cgka_traits::ratchet_tree_reference::{
-    OutboundRatchetTreeMode, RATCHET_TREE_INLINE_THRESHOLD_BYTES,
-};
+use cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode;
 use cgka_traits::storage::{IssuedPrivateKeyPackage, MessageStorage as _};
 use cgka_traits::welcome::SiblingWelcomeJoin;
 use cgka_traits::{
@@ -1175,10 +1173,11 @@ impl AppClient {
             ) {
                 Ok((raw_inline_bytes, all_support_ref)) => {
                     let estimated = (raw_inline_bytes.saturating_mul(16) / 9).saturating_add(1_024);
+                    let inline_threshold = self.app.ratchet_tree_inline_threshold_bytes();
+                    // An unknown device-group limit takes the unknown-relay floor.
                     let threshold = device_group_limit
-                        .map_or(RATCHET_TREE_INLINE_THRESHOLD_BYTES, |lim| {
-                            lim.min(RATCHET_TREE_INLINE_THRESHOLD_BYTES)
-                        });
+                        .unwrap_or(transport_nostr::COMMIT_SIZE_FLOOR_BYTES)
+                        .min(inline_threshold);
                     (
                         estimated,
                         has_upload_endpoints && all_support_ref && estimated > threshold,

@@ -106,7 +106,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `TimelineUpdateTrigger::CustomEvent` (never folding onto a target message like reactions/deletes) and are queryable
   by kind through `AppMessageQuery::kinds`.
 - The automatic post-quantum `ReInit` upgrade (mdk#3976) is MDK policy. `MarmotAppConfig::reinit_auto_upgrade_tiers`
-  (default: direct messages only; multi-member groups wait for mdk#4199) goes to the session runtime at open; the upgrade and the `0x8010` capability both
+  (default: both tiers) goes to the session runtime at open, with whether the deployment has a Blossom endpoint for a
+  Phase 2 ratchet tree (`set_reinit_phase2_tree_by_reference`; the runtime holds a Phase 1 Commit whose Phase 2 could
+  not reach every member, mdk#4199); the upgrade and the `0x8010` capability both
   stay behind the `supported_ciphersuites` gate (#3973), so a device with no suite a `ReInit` may upgrade to
   advertises and upgrades nothing (`reinit_upgrades_configured`). `observe_event` drops kinds 462/463: no row,
   summary, unread count or notification. The device that runs Phase 2 learns of the successor only from maintenance
@@ -114,7 +116,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - The app, not the session runtime, completes owed `ReInit` Phase 2s (`src/client/reinit_phase2.rs`, mdk#4191):
   `set_reinit_phase2_by_host(true)` at open, then `run_due_maintenance` drives them after session maintenance. It
   picks the ratchet-tree mode the way a founding create does: inline unless the inline Welcomes pass
-  `RATCHET_TREE_INLINE_THRESHOLD_BYTES` or a relay's limit, every offer advertises `0xF2E1`, and a Blossom endpoint
+  `inline_welcome_threshold_for` (1 MiB, 128 KiB when a recipient's inbox limit is unknown) or a relay's limit, every
+  offer advertises `0xF2E1`, and a Blossom endpoint
   exists; by reference it prepares, uploads, attaches locators, then commits, and aborts (condemning the blob) on
   upload failure, falling back to inline only when inline fits the relays. A failure leaves the Phase 2 owed.
 - Never project the account's device group (mdk#2628 item 3.1, `src/client/device_group.rs`). A group is one when
@@ -1236,6 +1239,15 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   publish, setup publish and rotation runs first, leaves an open generated setup's lists to that setup (mdk#2359);
   otherwise it adopts the published lists through `resolve_account_relay_list_status_for_account_id` and publishes only
   a kind a complete read proved absent (mdk#2550).
+- Never count a relay-list acknowledgement as availability (mdk#4202). Generated setup records the exact signed lists
+  and their relays (`src/relay_list_replication.rs`, kept by `AccountHome::set_relay_list_replication`) before
+  sending them, and finishes only once a read shows a relay the current NIP-65 list advertises serving both current
+  lists. Setup owns the record while its journal exists and waits on it without an attempt limit; afterwards
+  maintenance runs the pass. A confirmed setup without a readable record (pre-#4202, or damaged) finishes unverified,
+  as before: do not rebuild one by signing lists from the cache. Every relay-list
+  signature passes through `sign_replaceable_identity_event*`, which records it as the one owed before anything sends
+  it. Never sign a list again from cached declarations where the recorded signed list will do; resend only the
+  recorded event, only to a relay whose read finished without it, and change the record only under its lock.
 - Keep CLI presentation out of this crate.
 - Keep the Nostr user directory app-facing and pubkey-keyed. It may cache local-account links, profile metadata, follow
   lists, relay lists, and KeyPackages. Web-of-trust search may traverse the live follow graph, but traversal is bounded

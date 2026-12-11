@@ -547,7 +547,8 @@ Delete one local JSONL audit log file (e.g. behind a "clear audit log" button).
 
 **Current.**
 
-Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP.
+Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP. This is the only way a held chat's
+avatar (a pending invitation, an ended membership, a blocked direct-chat peer) is fetched before the hold ends.
 
 ### `Marmot::read_avatar_assets`
 
@@ -2637,7 +2638,7 @@ Return the signer account public key as hex or npub.
 
 **Host callback.**  **C:** not exposed; external-signer callback vtable is not implemented.
 
-Sign a serialized unsigned Nostr event and return the signed event JSON.
+Sign a serialized unsigned Nostr event and return the signed event JSON. Account identity proofs arrive as local, never-published `kind 450` (`0x8009`) and `kind 490` (`0x8011`) events; a signer that allowlists kinds must allow both.
 
 ### `ExternalAccountSignerFfi::nip04_encrypt`
 
