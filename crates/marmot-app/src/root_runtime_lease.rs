@@ -5,7 +5,7 @@
 //! must not process and persist the same account root concurrently.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::AppError;
 
@@ -15,7 +15,27 @@ use crate::AppError;
 /// advisory locks attach to the inode, not the pathname.
 pub const MARMOT_ROOT_RUNTIME_LOCK_FILE: &str = ".marmot-runtime.lock";
 
-/// Exclusive, nonblocking ownership of one production Marmot root.
+/// Prepared installation directory for hosts that coordinate runtime ownership.
+/// The host must keep this directory in place while a runtime uses it.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct PreparedMarmotRoot(PathBuf);
+
+impl PreparedMarmotRoot {
+    pub fn prepare(path: &Path) -> Result<Self, AppError> {
+        crate::network_policy::resolve_root(path).map(Self)
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn install_network_policy(&self) -> Result<(), AppError> {
+        crate::network_policy::install_network_policy_at(self.as_path())
+    }
+}
+
+/// Nonblocking ownership of one production Marmot root (exclusive by default).
 ///
 /// The kernel releases the underlying advisory lock when this value is dropped
 /// or the process exits, including abrupt iOS termination. `MarmotApp` keeps the
@@ -38,7 +58,20 @@ impl MarmotRootRuntimeLease {
     /// their I/O classification. A missing root is created owner-only; the mode
     /// of an existing externally managed root is preserved.
     pub fn try_acquire(root: impl AsRef<Path>) -> Result<Self, AppError> {
-        let root = root.as_ref();
+        Self::try_acquire_with(root.as_ref(), false)
+    }
+
+    /// Admit a CLI command or daemon without excluding other CLI operations.
+    /// This does not coordinate sessions between CLI processes; it prevents
+    /// overlap with an exclusive root operation such as a reset.
+    #[cfg(unix)]
+    pub fn try_acquire_shared(root: impl AsRef<Path>) -> Result<Self, AppError> {
+        Self::try_acquire_with(root.as_ref(), true)
+    }
+
+    fn try_acquire_with(root: &Path, shared: bool) -> Result<Self, AppError> {
+        #[cfg(not(unix))]
+        let _ = shared;
         #[cfg(unix)]
         let prepared_root = fs_private::prepare_directory_path(
             root,
@@ -50,9 +83,13 @@ impl MarmotRootRuntimeLease {
 
         #[cfg(unix)]
         {
-            match prepared_root.try_acquire_private_exclusive_file_lease(std::ffi::OsStr::new(
-                MARMOT_ROOT_RUNTIME_LOCK_FILE,
-            )) {
+            let name = std::ffi::OsStr::new(MARMOT_ROOT_RUNTIME_LOCK_FILE);
+            let lease = if shared {
+                prepared_root.try_acquire_private_shared_file_lease(name)
+            } else {
+                prepared_root.try_acquire_private_exclusive_file_lease(name)
+            };
+            match lease {
                 Ok(lease) => Ok(Self { _lease: lease }),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     Err(AppError::RuntimeBusy)

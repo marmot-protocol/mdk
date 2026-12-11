@@ -20,8 +20,8 @@ these helpers is
   `create_missing_dirs_private` leaves existing directories as found. It also prepares directory paths
   descriptor-relatively without following symlinks (`prepare_directory_path`). `inspect_directory_path` runs the same
   checks without creating or changing anything, for read-only diagnostics.
-- Acquires nonblocking, kernel-released exclusive leases on private lock files
-  (`try_acquire_private_exclusive_file_lease`).
+- Acquires nonblocking, kernel-released leases on private lock files, including shared leases relative to a prepared
+  Unix directory. Keep the lock file in place so every holder uses the same inode.
 - Binds Unix sockets through a private staging directory and hard-links them into the final path
   (`bind_unix_listener_private`, `bind_unix_listener_private_tracked`, `verify_unix_socket_inode`).
 - Publishes a complete staging file without replacing a concurrent publisher's destination, on platforms that forbid

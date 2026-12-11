@@ -736,7 +736,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = marmot_account::AccountHome::open(root.path());
         let account = home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         let path = app
             .account_dir("alice")
             .join(format!("audit-{}-v4.jsonl", "a".repeat(32)));
@@ -782,7 +782,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = marmot_account::AccountHome::open(root.path());
         home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         assert_eq!(
             app.audit_log_retention().unwrap(),
             AuditLogRetention {
@@ -815,7 +815,8 @@ mod tests {
             root.path(),
             Vec::new(),
             marmot_account::AccountHome::open(root.path()),
-        );
+        )
+        .unwrap();
         assert_eq!(reopened.audit_log_retention().unwrap(), stored);
 
         let file = |name: &str, days_old: u64| {
@@ -850,7 +851,7 @@ mod tests {
         let home = marmot_account::AccountHome::open(root.path());
         home.create_account("alice").unwrap();
         home.create_account("bob").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         let recorder = app.build_audit_recorder("alice", true);
         recorder.record(marmot_forensics::AuditRecord::new(
             None,
@@ -953,7 +954,7 @@ mod tests {
         fs::write(&custom, b"keep").unwrap();
         age(&custom, UNIX_EPOCH);
         let home = marmot_account::AccountHome::open(root.path());
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         cleanup_expired_audit_logs(&app);
         assert!(target.exists());
         assert!(custom.exists());
@@ -963,7 +964,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = marmot_account::AccountHome::open(root.path());
         home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         let slot = app.audit_recorder_slot("alice");
         let recorder = marmot_forensics::SharedRecorder::new(
             app.open_audit_recorder("alice", &app.member_id("alice").unwrap())
@@ -993,7 +994,7 @@ mod tests {
     async fn audit_retention_background_sweeps_new_dormant_and_failed_wipe_directories_and_stops() {
         let root = tempfile::tempdir().unwrap();
         let home = marmot_account::AccountHome::open(root.path());
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         let lifecycle = crate::runtime::RuntimeSharedServices::default().lifecycle();
         let worker = AuditRetentionWorker::new(app.clone());
         worker.start_with_intervals(
@@ -1032,7 +1033,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = marmot_account::AccountHome::open(root.path());
         home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         app.set_audit_log_retention(AuditLogRetention {
             max_age_days: 30,
             max_bytes_per_account: 16 << 20,
@@ -1103,7 +1104,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = marmot_account::AccountHome::open(root.path());
         home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         let path = app
             .account_dir("alice")
             .join(format!("audit-{}-v5-seg000001.jsonl", "a".repeat(32)));
@@ -1122,7 +1123,7 @@ mod tests {
         let home = marmot_account::AccountHome::open(root.path());
         let alice = home.create_account("alice").unwrap();
         let bob = home.create_account("bob").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         let alice_dir = fs::canonicalize(app.account_dir("alice")).unwrap();
         let bob_dir = fs::canonicalize(app.account_dir("bob")).unwrap();
         let alice_attempt = app

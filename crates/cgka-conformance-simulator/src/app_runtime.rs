@@ -3077,6 +3077,8 @@ fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
         AppError::RuntimeBusy => "runtime_busy",
         AppError::RuntimeStopping => "runtime_stopping",
         AppError::RelayCheckRunning => "relay_check_running",
+        AppError::InvalidNetworkPolicy { .. } => "invalid_network_policy",
+        AppError::NetworkPolicyUnavailable { .. } => "network_policy_unavailable",
         AppError::TransportClosed => "transport_closed",
         AppError::Publish(_) => "publish",
         AppError::Storage(_) | AppError::Sqlite(_) | AppError::SqlcipherKeyDerivation(_) => {
@@ -3196,6 +3198,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::DirectConversationIndexNotReady
         | AppError::RuntimeStopping
         | AppError::RelayCheckRunning
+        | AppError::NetworkPolicyUnavailable { .. }
         | AppError::TransportClosed
         | AppError::AccountCatchUp(_)
         | AppError::GroupCatchingUp(_)
@@ -3223,6 +3226,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::InvalidCachedIdentityPage(_)
         | AppError::InvalidPublicEventReferences(_)
         | AppError::InvalidMessageDraft(_)
+        | AppError::InvalidNetworkPolicy { .. }
         | AppError::InvalidPublicKey
         | AppError::UnexpectedPrivateKey
         | AppError::IdentityKeyMismatch

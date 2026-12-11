@@ -254,8 +254,9 @@ pub(crate) fn daemon_account_ref(defaults: &DaemonDefaults, cli: &Cli) -> Result
     let secret_store =
         crate::resolve_secret_store(defaults.secret_store).map_err(|err| err.to_string())?;
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home = crate::open_account_home(&defaults.home, secret_store, &keychain_service)
-        .map_err(|err| err.to_string())?;
+    let account_home =
+        crate::open_account_home(defaults.root.as_path(), secret_store, &keychain_service)
+            .map_err(|err| err.to_string())?;
     let account = crate::resolve_account(&account_home, cli.account.clone())
         .map_err(|err| err.to_string())?;
     if !account.can_sign() {

@@ -5,7 +5,7 @@
     "crates/agent-connector": 2,
     "crates/cgka-engine": 43,
     "crates/cli": 3,
-    "crates/marmot-app": 5,
+    "crates/marmot-app": 6,
     "crates/marmot-c": 1,
     "crates/marmot-markdown": 1,
     "crates/marmot-observability": 1,

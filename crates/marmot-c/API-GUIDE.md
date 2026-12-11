@@ -2716,6 +2716,18 @@ Send one previously uploaded attachment as a message. Free with `marmot_send_sum
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsend_media_reference)
 
+### `marmot_client_set_network_policy`
+
+Save a network policy on this client's root while it is open, writing a `MarmotNetworkPolicySave` to `out_saved`. `marmot_client_shutdown_and_close` waits for a save in progress and refuses later ones, so no save holds the root once it returns.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_network_policy)
+
+### `marmot_client_load_network_policy`
+
+Read this client's saved network policy while it is open, writing a `MarmotNetworkStatus` or NULL (no saved override) to `out_policy`. Free a non-NULL result with `marmot_network_status_free`. `marmot_client_shutdown_and_close` waits for the storage read and refuses later loads.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotload_network_policy)
+
 ### `marmot_storage_is_closed`
 
 Whether this client's storage has been closed (by `marmot_client_shutdown_and_close`). Writes to `out_closed`.
@@ -3618,6 +3630,33 @@ Set the platform keychain service used for account secrets when no secret store 
 ### `marmot_deployment_set_relay_event_limits`
 
 Replace the largest event, in bytes of serialized event JSON, each listed relay accepts when it does not advertise it: `relays[i]` takes `max_event_bytes[i]`. MDK sends no group event or Welcome over a relay's known limit, and a send that fits none of its relays fails as `MARMOT_STATUS_EVENT_TOO_LARGE`. A blank relay or a zero limit is ignored, a relay listed twice keeps the smaller limit, and NULL with 0 clears the list.
+
+</details>
+
+<details>
+<summary>Network policy</summary>
+
+Set the policy before opening a client; a later change is saved for the next launch. Input records and strings are borrowed; returned records and strings are owned. Credentials are never returned: `authenticated` reports their presence.
+
+### `marmot_set_network_policy`
+
+Validate and save an installation-wide policy, then install it if this process has none yet, writing a `MarmotNetworkPolicySave` to `out_saved`: `INSTALLED`, or `SAVED_FOR_RESTART` when this process already has a different policy installed, or no usable one because an invalid `WN_SOCKS5_*` environment was latched. `MarmotNetworkPolicy.mode` is a `MarmotNetworkMode` discriminant; `tor_egress` is `uint8_t`. All strings must be non-NULL UTF-8. Required mode needs a numeric IP:port with a nonzero port; username/password must both be empty or both nonempty. Off ignores proxy fields. The save is one durable commit; credentials are sealed under the root's network policy key, the only keyring entry. Use this before a client is open on `root_path`: it refuses while a client holds the root. With a client open, use `marmot_client_set_network_policy`. Invalid policies return `MARMOT_STATUS_INVALID_NETWORK_POLICY`; storage or keyring failures return `MARMOT_STATUS_NETWORK_POLICY_UNAVAILABLE`.
+
+### `marmot_load_network_policy`
+
+Read the saved policy without installing it. Refused while a client is open on `root_path`; use `marmot_client_load_network_policy` then. A NULL result with OK means no saved override and the environment fallback still applies. The result is a `MarmotNetworkStatus`: credentials are never returned, and `authenticated` reports whether the saved policy has them. Saving replaces the saved credentials, so a host that edits a saved authenticated policy must supply the username and password again. Credentials are read from the keychain service that saved them, so this takes only the root. Free a non-NULL result with `marmot_network_status_free`.
+
+### `marmot_network_status`
+
+Report the policy installed in this process, without credentials or route state. A NULL result with OK means nothing is installed yet; this call never installs one. Free a non-NULL result with `marmot_network_status_free`.
+
+### `marmot_network_status_free`
+
+Deep-free a status returned by `marmot_network_status`. NULL is a no-op.
+
+### `marmot_check_network_policy`
+
+Probe a candidate without installing it, writing a `MarmotNetworkCheckOutcome` discriminant. As in UniFFI, an invalid candidate is the `INVALID_CANDIDATE` outcome on a successful call; only a malformed record (NULL, invalid UTF-8, out-of-range mode) or a NULL `out_outcome` returns an error status. Off does no I/O. A Required candidate never falls back to direct. The call blocks; run it off the UI thread.
 
 </details>
 

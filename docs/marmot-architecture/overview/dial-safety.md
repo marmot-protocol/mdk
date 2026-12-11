@@ -59,8 +59,9 @@ Collector and forensic-audit HTTP details — structural URL gates, per-attempt 
 redirects and system proxies, timeout budgets, retired-host rejection, and context-free errors — live in
 [Dial Safety Collector Inventory](../further-context/dial-safety-collector-inventory.md).
 
-The explicit [SOCKS5 policy](../../../crates/marmot-app/README.md#socks5-routing) sends validated HTTP IP pins through
-a trusted proxy without proxy-side DNS. Relay hostnames use proxy-side DNS and retain the Nostr residual below.
+The explicit [network policy](../../../crates/marmot-app/README.md#network-policy-and-socks5-routing) sends validated
+HTTP IP pins through the proxy. Generic SOCKS5 resolves locally; explicit Tor egress may use Tor RESOLVE, after which
+MDK validates and pins the returned address. Relay hostnames use proxy-side DNS and retain the Nostr residual below.
 Crate-local `clippy.toml` files reject direct client constructors so new clients cannot skip the policy: `marmot-app`
 and `nostr-directory` reject `nostr_sdk` and `reqwest` ones; `marmot-observability`, which has no `nostr_sdk` dependency, rejects `reqwest` ones; `marmot-c`,
 `transport-nostr`, and `transport-nostr-adapter`, which have no `reqwest` dependency, reject `nostr_sdk` ones. `Client::default()` and `ClientBuilder::default()` are trait impls clippy cannot target, so
@@ -79,4 +80,5 @@ This table documents the listed chokepoints; it is not an assurance that every o
 has been audited or hardened.
 
 SOCKS5 relay dials keep DNS at the configured proxy. MDK validates the URL and any IP literal before handing it to the
-proxy, but cannot validate the addresses the proxy resolves. The proxy must enforce its own address policy.
+proxy, but cannot validate the addresses the proxy resolves. The proxy must enforce its own address policy. Explicit
+Tor egress is a host assertion, not something a numeric endpoint or successful connectivity check can prove.

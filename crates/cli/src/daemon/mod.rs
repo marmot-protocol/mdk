@@ -24,7 +24,7 @@ use cgka_traits::app_event::{
 };
 
 use crate::{
-    Cli, CliOutput, DaemonCommand, SecretStoreKind, create_private_dir_all,
+    Cli, CliOutput, DaemonCommand, PreparedMarmotRoot, SecretStoreKind, create_private_dir_all,
     open_private_append_file, resolve_home, write_private_file,
 };
 
@@ -149,6 +149,10 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
         .or_else(|| discovery_relays.first().cloned())
         .or_else(|| default_account_relays.first().cloned())
         .ok_or(crate::WnError::MissingRelay)?;
+    let root = PreparedMarmotRoot::prepare(&home)?;
+    let _lease = marmot_app::MarmotRootRuntimeLease::try_acquire_shared(root.as_path())?;
+    // Reject an unusable policy before clients can see a listening daemon.
+    root.install_network_policy()?;
     let _socket_parent_guard = socket
         .parent()
         .map(|parent| prepare_socket_dir(parent, &home))
@@ -167,7 +171,7 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
     let listener = UnixListener::from_std(listener)?;
     write_pid_file(&pid_path)?;
     let defaults = DaemonDefaults {
-        home,
+        root,
         socket,
         pid_path,
         log_path,
@@ -611,7 +615,7 @@ async fn handle_execute_connection(
     }
     // run_cli_local opens its own account/session and touches no shared daemon state, so it runs
     // entirely off the workers lock — the core head-of-line fix (#633).
-    let output = crate::run_cli_local(*cli, import_nsec, import_bunker).await;
+    let output = crate::run_cli_local(*cli, Some(&defaults.root), import_nsec, import_bunker).await;
     if output.code == 0 {
         refresh_app_runtime(defaults, state.clone(), events.clone(), workers, refresh).await;
     }

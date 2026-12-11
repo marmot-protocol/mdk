@@ -783,6 +783,7 @@ async fn inventory_read_before_the_first_session_leaves_rotation_working() {
             home,
             MarmotAppConfig::white_noise().with_device_groups(device_groups),
         )
+        .unwrap()
         .with_test_relay_client(relay.clone());
         let runtime = MarmotAppRuntime::new(app.clone());
 

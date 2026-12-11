@@ -143,31 +143,68 @@ already-published KeyPackages. Host callback/NIP-55 login behavior is unchanged.
 See [external signer accounts](../../docs/external-signer-accounts.md#nip-46-sessions)
 for pairing, permission versions, recovery, cancellation, and credential storage.
 
-## SOCKS5 routing
+## Network policy and SOCKS5 routing
 
-Set the process environment before the first network-policy use (including runtime or NIP-46 client construction):
+Hosts install an installation-wide policy before constructing any runtime:
+
+- **Off** connects directly, with the existing DNS validation and pinning.
+- **Required** connects only through the configured numeric SOCKS5 endpoint. It never falls back to direct.
+
+`set_network_policy(root, keychain_service, policy)` stores the policy in the root's `shared.sqlite3` with one durable
+(`synchronous = FULL`) commit, so a save that returned survives a system crash. Proxy credentials are sealed there with
+ChaCha20-Poly1305 under the root's network policy key, bound to the endpoint and Tor flag. That key is the only secret in
+the platform keyring: the first authenticated save creates it under `keychain_service`, confirms it by reading it back,
+then records which entry holds it, and every later save reuses it. Saves therefore never write or delete keyring entries
+once the key exists, which keeps the stored policy and its credentials consistent across process kills, system crashes
+and Android's per-process keyring caches. Loading reads the key from the service that created it, so loading and
+installing take only the root.
+
+Every process opening that root, including notification extensions and background workers, loads and installs the
+policy before constructing a relay plane or HTTP client. An unreadable saved policy, a missing key or a credential that
+fails to open fails closed with `NetworkPolicyUnavailable`. No stored override preserves the legacy environment
+fallback, latched at startup so an invalid value fails client construction. A process routes by one policy for its
+lifetime: a change made after any client exists is saved and returns `NetworkPolicySave::SavedForRestart`,
+`network_status` keeps reporting the live policy, and the next launch starts from the saved one. Until then, clients
+that process opens on that root keep the live policy; a root whose saved policy differs for any other reason, or that
+has no saved policy and whose `WN_SOCKS5_*` fallback differs, fails to open with `NetworkPolicyUnavailable` rather than
+route by a policy it did not choose.
+
+Before opening a client, use the free `set_network_policy` and `load_network_policy`. Each takes the root's runtime
+lease and refuses while a client holds it. With a client open, use `MarmotApp::set_network_policy` and
+`MarmotApp::load_network_policy`: they hold the client's storage admission, so `close_storage` waits for them and refuses
+later calls, and a closed client holds no lock in the root. Loads finish their SQLite read before any keyring I/O. A
+recorded key the keyring no longer holds, after a restore without keychain items for example, fails loads closed; the
+next authenticated save replaces it. `reset_local_root(root)` removes the policy key and wipes the root's data while
+holding its exclusive runtime lease. It leaves the directory and lock file in place, refuses while the root is in use,
+and reports an unreadable store as `NetworkPolicyKeyForget::StoreUnreadable` after wiping the data. A save whose
+sealing key was replaced before commit fails rather than save a credential no key can open.
+
+`tor_egress: true` is an explicit declaration that the endpoint provides Tor egress. Only then may HTTP use Tor's
+`RESOLVE` extension instead of local DNS. The returned address is still validated and pinned, and the HTTP connection
+uses `socks5://` with that IP. Generic SOCKS5 always keeps local resolve/validate/pin behavior. A successful Tor check
+reports whether the connection arrived through Tor; it does not attest the proxy's destination policy.
+
+`check_network_policy(policy)` tests a candidate without installing it. Off does no I/O. Required performs one bounded
+HTTPS request to `check.torproject.org` through the candidate only, with no redirects and a 16 KiB response limit.
+
+SOCKS5 has no encryption of its own. RFC 1929 sends the username and password in cleartext on the TCP connection to
+the proxy, before any TLS to the destination starts; this is unchanged from the environment variables. On a loopback
+endpoint that connection never leaves the device. On a LAN endpoint, such as a Tor daemon on another machine, anyone
+on that network path can read the credentials, so treat them as a way to separate circuits (Tor's
+`IsolateSOCKSAuth`), not as a secret, or protect the link itself (a VPN or an SSH tunnel to the daemon).
+
+The policy covers relays, directory clients, NIP-46 sessions, media, Open Ranking, collectors and audit uploads.
+`ALL_PROXY` cannot replace it and `NO_PROXY` cannot bypass it. Invalid configuration, connection failure and
+authentication rejection never fall back to direct. `.onion` endpoints and Preferred mode are not part of this API.
+
+Legacy environment variables remain supported until a host installs a policy:
 
 | Variable | Value |
 | --- | --- |
-| `WN_SOCKS5_PROXY` | Numeric IP address and nonzero port, such as `127.0.0.1:9050` or `[::1]:9050`. |
-| `WN_SOCKS5_USERNAME` | Optional SOCKS5 username. |
-| `WN_SOCKS5_PASSWORD` | Optional SOCKS5 password. |
-
-Unset or empty values select direct routing when all three variables are empty. With a proxy endpoint, leave both
-credential variables empty for anonymous SOCKS5, or supply both for RFC 1929 username/password authentication. Each
-credential must contain 1 to 255 UTF-8 bytes without NUL. Partial credentials, credentials without an endpoint,
-hostnames, URL-form endpoints, and zero ports are rejected. The first use snapshots the policy for the entire process,
-including invalid configuration. Later environment changes, including clearing these variables, do not change routing
-or unblock an invalid policy. Restart the process to apply a different configuration.
-
-The policy covers relay publishing, account receive/history pools, directory relay clients (including completion-aware
-reads), shared NIP-46 signer sessions, and the shared HTTP clients for media, Open Ranking, and collectors (including audit
-uploads). Completion-aware reads retain pre-admission wire-event counts under the proxy transport. Relay hostnames are
-resolved by the proxy. HTTP clients still resolve and validate destinations locally, then send the pinned IP through
-SOCKS5 while retaining the original HTTP Host header and TLS identity. The proxy is an explicitly trusted egress.
-
-`ALL_PROXY` cannot replace this policy and `NO_PROXY` cannot bypass it. Invalid configuration, connection failure,
-and authentication rejection do not fall back to direct connections.
+| `WN_SOCKS5_PROXY` | Numeric IP and nonzero port, such as `127.0.0.1:9050` or `[::1]:9050`. |
+| `WN_SOCKS5_USERNAME` / `WN_SOCKS5_PASSWORD` | Both empty, or both 1–255 UTF-8 bytes without NUL. |
+| `WN_SOCKS5_TOR` | `1` explicitly enables Tor remote resolution; empty or `0` disables it. Any other value is a configuration error. |
+| `WN_NETWORK_MODE` | `off` selects direct routing before stale proxy settings are read; `required` requires an endpoint. |
 
 ## Local storage
 

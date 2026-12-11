@@ -620,10 +620,13 @@ impl BlossomHttpTransport {
 fn system_dns_resolver() -> DnsResolver {
     Arc::new(|domain, port| {
         Box::pin(async move {
-            tokio::net::lookup_host((domain.as_str(), port))
+            let addrs = transport_nostr_adapter::network_proxy::resolve_policy_host(&domain, port)
                 .await
-                .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))
-                .map(|addrs| addrs.collect())
+                .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))?
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, port))
+                .collect::<Vec<_>>();
+            Ok(addrs)
         })
     })
 }

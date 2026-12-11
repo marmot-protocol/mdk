@@ -10,7 +10,7 @@ use clap::Parser;
 use marmot_account::AccountHome;
 use marmot_app::{
     AccountRelayListStatus, AppError, AppGroupRecord, ChatListRow, MarmotApp, MarmotAppConfig,
-    SelfMembership, UserProfileMetadata,
+    MarmotRootRuntimeLease, PreparedMarmotRoot, SelfMembership, UserProfileMetadata,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -335,7 +335,7 @@ async fn run_cli_with_secrets(
         }
     }
 
-    run_cli_local(cli, import_nsec, import_bunker).await
+    run_cli_local(cli, None, import_nsec, import_bunker).await
 }
 
 fn reject_nip46_uri_arg(command: &'static str, value: Option<&str>) -> Result<(), WnError> {
@@ -646,13 +646,15 @@ fn is_notifications_subscribe(cli: &Cli) -> bool {
 
 pub(crate) async fn run_cli_local(
     cli: Cli,
+    hosted_root: Option<&PreparedMarmotRoot>,
     import_nsec: Option<ImportNsec>,
     import_bunker: Option<ImportBunkerUri>,
 ) -> CliOutput {
-    match execute(cli, import_nsec, import_bunker).await {
-        Ok((json_output, output)) => command_output_result(json_output, Ok(output)),
-        Err((json_output, err)) => command_output_result(json_output, Err(err)),
-    }
+    let json_output = cli.json;
+    command_output_result(
+        json_output,
+        execute_inner(cli, hosted_root, import_nsec, import_bunker).await,
+    )
 }
 
 pub(crate) fn command_output_result(
@@ -698,33 +700,57 @@ pub(crate) fn command_output_result(
     }
 }
 
-async fn execute(
-    cli: Cli,
-    import_nsec: Option<ImportNsec>,
-    import_bunker: Option<ImportBunkerUri>,
-) -> Result<(bool, CommandOutput), (bool, WnError)> {
-    let json_output = cli.json;
-    execute_inner(cli, import_nsec, import_bunker)
-        .await
-        .map(|output| (json_output, output))
-        .map_err(|err| (json_output, err))
-}
-
 async fn execute_inner(
     cli: Cli,
+    hosted_root: Option<&PreparedMarmotRoot>,
     mut import_nsec: Option<ImportNsec>,
     mut import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
-    let home = resolve_home(cli.home.clone());
+    let local_home;
+    let home = if let Some(root) = hosted_root {
+        root.as_path()
+    } else {
+        local_home = resolve_home(cli.home.clone());
+        local_home.as_path()
+    };
     let account_flag = cli.account.clone();
     let command = cli.command.clone();
+    // Offline commands never dial, so they run before the app exists: a saved
+    // network policy that cannot be read must not block viewing settings or
+    // wiping local data.
+    match command {
+        Command::Settings {
+            command: SettingsCommand::Show,
+        } => {
+            return commands::settings::settings_command(home, SettingsCommand::Show);
+        }
+        Command::Settings { command } => {
+            if hosted_root.is_some() {
+                return commands::settings::settings_command(home, command);
+            }
+            let root = PreparedMarmotRoot::prepare(home)?;
+            let _lease = MarmotRootRuntimeLease::try_acquire_shared(root.as_path())?;
+            return commands::settings::settings_command(root.as_path(), command);
+        }
+        Command::Reset { confirm } => return reset_command(home, confirm),
+        _ => {}
+    }
+    let local_root;
+    let _local_lease;
+    let root = if let Some(root) = hosted_root {
+        root
+    } else {
+        local_root = PreparedMarmotRoot::prepare(home)?;
+        _local_lease = MarmotRootRuntimeLease::try_acquire_shared(local_root.as_path())?;
+        &local_root
+    };
     let secret_store = resolve_secret_store(cli.secret_store)?;
     let keychain_service = resolve_keychain_service(cli.keychain_service);
     let runtime_info = CliRuntimeInfo {
         secret_store,
         keychain_service: keychain_service.clone(),
     };
-    let account_home = open_account_home(&home, secret_store, &keychain_service)?;
+    let account_home = open_account_home(root.as_path(), secret_store, &keychain_service)?;
     let command_relay = match &command {
         Command::Login { relay, .. } => relay.clone().or_else(|| cli.relay.clone()),
         Command::Account {
@@ -743,7 +769,7 @@ async fn execute_inner(
     };
     let relay = resolve_relay(command_relay)?;
     let app = app_for(
-        home.clone(),
+        root,
         relay
             .clone()
             .or_else(|| cli.daemon_discovery_relays.first().cloned())
@@ -906,7 +932,9 @@ async fn execute_inner(
             commands::relays::relays_command(&account_home, &app, command, account_flag, relay)
                 .await
         }
-        Command::Settings { command } => commands::settings::settings_command(&home, command),
+        Command::Settings { .. } | Command::Reset { .. } => {
+            unreachable!("offline commands are dispatched before the app is built")
+        }
         Command::Users { command } => {
             commands::users::users_command(&account_home, &app, command, account_flag).await
         }
@@ -923,7 +951,6 @@ async fn execute_inner(
             commands::sync::sync_command(&app, account).await
         }
         Command::RelayStats => commands::relay_stats::relay_stats_command(&app).await,
-        Command::Reset { confirm } => reset_command(&home, confirm),
     }
 }
 
@@ -1081,16 +1108,30 @@ fn reset_command(home: &Path, confirm: bool) -> Result<CommandOutput, WnError> {
             reason: "pass --confirm to delete all local White Noise data",
         });
     }
-    match std::fs::remove_dir_all(home) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+    // The root's network policy key is its one keyring entry; the sealed
+    // credentials go with the root's files. Remove the key first, so a reset
+    // whose keyring delete fails leaves the root intact to try again rather
+    // than a key nothing references. A shared store that cannot be read never
+    // blocks the wipe: the key, if any, protects nothing once the files go.
+    let warning = match marmot_app::reset_local_root(home)? {
+        marmot_app::NetworkPolicyKeyForget::NoKey | marmot_app::NetworkPolicyKeyForget::Removed => {
+            None
+        }
+        marmot_app::NetworkPolicyKeyForget::StoreUnreadable(details) => Some(format!(
+            "could not read the network policy store ({details}); a network policy key may remain in the platform keyring"
+        )),
+    };
+    let mut plain = format!("deleted local data in {}", home.display());
+    if let Some(warning) = &warning {
+        plain.push_str("\nwarning: ");
+        plain.push_str(warning);
     }
     Ok(CommandOutput {
-        plain: format!("deleted {}", home.display()),
+        plain,
         json: json!({
             "deleted": true,
             "home": home,
+            "warning": warning,
         }),
     })
 }
@@ -1403,16 +1444,16 @@ pub(crate) fn relay_lists_json(status: AccountRelayListStatus) -> Value {
 }
 
 fn app_for(
-    home: PathBuf,
+    root: &PreparedMarmotRoot,
     relay: Option<String>,
     directory_relays: Vec<String>,
     account_home: AccountHome,
 ) -> Result<MarmotApp, WnError> {
-    app_for_role(home, relay, directory_relays, account_home, true)
+    app_for_role(root, relay, directory_relays, account_home, true)
 }
 
 fn app_for_role(
-    home: PathBuf,
+    root: &PreparedMarmotRoot,
     relay: Option<String>,
     directory_relays: Vec<String>,
     account_home: AccountHome,
@@ -1443,12 +1484,8 @@ fn app_for_role(
         deployment.discovery_indexer_relays = value.split(',').map(str::to_owned).collect();
         config = config.with_deployment(deployment);
     }
-    Ok(MarmotApp::with_relays_and_account_home_and_config(
-        home,
-        relay.into_iter().collect(),
-        account_home,
-        config,
-    ))
+    MarmotApp::with_prepared_root(root, relay.into_iter().collect(), account_home, config)
+        .map_err(Into::into)
 }
 
 fn wn_allow_loopback_blob_endpoints() -> bool {
@@ -1682,6 +1719,85 @@ mod tests {
     };
 
     use serde_json::json;
+
+    /// Settings and reset never dial, so a shared store that cannot be read
+    /// (and so no network policy) must not block them: settings still show,
+    /// and reset wipes the root, warning that a keyring entry may remain.
+    #[tokio::test]
+    async fn offline_commands_run_with_an_unreadable_network_policy() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let home = parent.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::write(home.join("shared.sqlite3"), b"not a database").expect("corrupt store");
+        let args = |rest: &[&str]| {
+            let mut args = vec![
+                OsString::from("wn"),
+                OsString::from("--home"),
+                home.as_os_str().to_owned(),
+                OsString::from("--json"),
+            ];
+            args.extend(rest.iter().map(OsString::from));
+            args
+        };
+
+        let shown = run_from(args(&["settings", "show"])).await;
+        assert_eq!(shown.code, 0, "settings: {} {}", shown.stdout, shown.stderr);
+
+        let reset = run_from(args(&["reset", "--confirm"])).await;
+        assert_eq!(reset.code, 0, "reset: {} {}", reset.stdout, reset.stderr);
+        let value: serde_json::Value = serde_json::from_str(&reset.stdout).expect("json");
+        assert_eq!(value["result"]["deleted"], true, "{value}");
+        assert!(value["result"]["warning"].is_string(), "{value}");
+        assert!(!home.join("shared.sqlite3").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_refuses_an_owned_root_before_the_database_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+        let data = home.path().join("dev").join("settings.json");
+        super::write_private_file(&data, b"{}").unwrap();
+
+        assert!(super::reset_command(home.path(), true).is_err());
+        assert!(data.is_file());
+        assert!(matches!(
+            marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()),
+            Err(marmot_app::AppError::RuntimeBusy)
+        ));
+        drop(owner);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_preserves_the_runtime_lock_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+        let lock = home.path().join(marmot_app::MARMOT_ROOT_RUNTIME_LOCK_FILE);
+        let inode = lock.metadata().unwrap().ino();
+        drop(owner);
+        super::write_private_file(&home.path().join("dev").join("settings.json"), b"{}").unwrap();
+
+        super::reset_command(home.path(), true).unwrap();
+        assert!(!home.path().join("dev").exists());
+        let owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+        assert_eq!(lock.metadata().unwrap().ino(), inode);
+        drop(owner);
+    }
+
+    #[tokio::test]
+    async fn direct_command_cannot_open_a_root_during_exclusive_maintenance() {
+        let home = tempfile::tempdir().unwrap();
+        let _owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+        let cli = Cli::try_parse_from(account_list_args(home.path(), None)).unwrap();
+        assert!(matches!(
+            super::execute_inner(cli, None, None, None).await,
+            Err(WnError::App(marmot_app::AppError::RuntimeBusy))
+        ));
+        assert!(!home.path().join("shared.sqlite3").exists());
+    }
 
     /// `WN_DEVICE_GROUPS` turns device groups off only with an explicit off
     /// value; unset, `1`, `true` and anything unrecognized leave them on.

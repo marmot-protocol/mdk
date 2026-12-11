@@ -126,10 +126,10 @@ pub(crate) fn host_is_retired(host: &str) -> bool {
         .any(|retired| host.eq_ignore_ascii_case(retired))
 }
 
+/// Resolve under the installed policy: local DNS for direct/generic SOCKS5,
+/// Tor RESOLVE only for explicit Tor egress. Callers still vet and pin.
 pub async fn system_resolve(host: String, port: u16) -> std::io::Result<Vec<IpAddr>> {
-    tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+    transport_nostr_adapter::network_proxy::resolve_policy_host(&host, port).await
 }
 
 pub(crate) async fn resolve_with<F, Fut>(

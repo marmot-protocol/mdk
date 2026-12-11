@@ -8402,6 +8402,7 @@ async fn key_package_deletion_routes_endpoints_through_relay_safety_policy() {
         vec!["wss://relay.example".into()],
         AccountHome::open(directory.path()),
     )
+    .unwrap()
     .with_test_relay_client(relay.clone());
 
     let result = app
@@ -12729,7 +12730,8 @@ async fn register_external_signer_requires_matching_external_account() {
         dir.path(),
         vec!["wss://relay.example".into()],
         home,
-    );
+    )
+    .unwrap();
 
     let wrong_signer = TestExternalAccountSigner { keys: wrong_keys };
     assert!(matches!(
@@ -23853,7 +23855,7 @@ fn close_storage_waits_for_legacy_projection_import() {
     // Closing waits for the entire import, including its durable completion
     // marker. Verify both the imported data and the marker after encrypted reopen.
     let reopened =
-        MarmotApp::with_relays_and_account_home(root, Vec::new(), AccountHome::open(root));
+        MarmotApp::with_relays_and_account_home(root, Vec::new(), AccountHome::open(root)).unwrap();
     let storage = reopened
         .account_storage("legacy-racing")
         .unwrap()
@@ -23920,7 +23922,8 @@ fn close_storage_is_idempotent() {
         directory.path(),
         Vec::new(),
         AccountHome::open(directory.path()),
-    );
+    )
+    .unwrap();
     app.account_storage(&account.label).unwrap();
 
     app.close_storage().expect("first close should succeed");
@@ -23930,7 +23933,8 @@ fn close_storage_is_idempotent() {
         directory.path(),
         Vec::new(),
         AccountHome::open(directory.path()),
-    );
+    )
+    .unwrap();
     untouched
         .close_storage()
         .expect("closing an app that opened nothing should succeed");
@@ -23945,7 +23949,8 @@ async fn runtime_shutdown_and_close_is_idempotent_with_or_without_prior_shutdown
         directory.path(),
         Vec::new(),
         AccountHome::open(directory.path()),
-    );
+    )
+    .unwrap();
     let runtime = app.runtime();
     assert!(!runtime.storage_is_closed());
 

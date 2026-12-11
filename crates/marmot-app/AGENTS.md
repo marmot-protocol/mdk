@@ -1397,7 +1397,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   client through the `http_builder` that both `MarmotApp` constructors hand in (`hand_in_http_builder`); before that
   it builds none, so nothing dials, tests included: a test that dials hands in a builder itself. Endpoint parsers and the exporters' resolved config live in `marmot-observability`'s `export_config.rs`;
   `config.rs` keeps the settings that resolve against `MarmotServiceEndpoints`. Explicit SOCKS5 routing
-  must send the validated IP rather than delegate HTTP DNS to the proxy. Build every relay client with
+  must send the validated IP rather than delegate HTTP DNS to a generic proxy. Only explicit Tor egress may use Tor
+  RESOLVE; validate and pin its answer too. Build every relay client with
   `network_proxy::nostr_builder()` (in `transport-nostr`, its own `nostr_builder()`, which calls the same adapter
   builder; that crate's `clippy.toml` holds the same ban) and every HTTP client through `network_proxy::http_builder()`; `clippy.toml` rejects
   direct `nostr_sdk`/`reqwest` constructors. Allow that lint only where a fresh reqwest builder goes straight into

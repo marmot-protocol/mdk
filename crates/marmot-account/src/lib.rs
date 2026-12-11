@@ -18,4 +18,7 @@ pub use home::{
     EXTERNAL_SQLCIPHER_SECRET_FILE, ExternalSecretMode, Nip46Removal, Nip46SessionRecord,
     Nip46SessionWrite, NostrAccountImport, PendingCredentialCleanupReport,
 };
-pub use secret_store::{AccountSecretStore, KeychainSecretStore, LocalFileSecretStore};
+pub use secret_store::{
+    AccountSecretStore, KeychainSecretStore, LocalFileSecretStore, NetworkPolicyKey,
+    NetworkPolicyKeyStore,
+};

@@ -212,10 +212,13 @@ async fn resolve_open_ranking_host(url: &Url) -> Result<Option<(String, Vec<Sock
             let port = url
                 .port_or_known_default()
                 .ok_or_else(|| "Open Ranking provider URL is missing a port".to_owned())?;
-            let addresses = tokio::net::lookup_host((domain, port))
-                .await
-                .map_err(|_| "Open Ranking provider DNS lookup failed".to_owned())?
-                .collect::<Vec<_>>();
+            let addresses =
+                transport_nostr_adapter::network_proxy::resolve_policy_host(domain, port)
+                    .await
+                    .map_err(|_| "Open Ranking provider lookup failed".to_owned())?
+                    .into_iter()
+                    .map(|ip| std::net::SocketAddr::new(ip, port))
+                    .collect::<Vec<_>>();
             if addresses.is_empty() {
                 return Err("Open Ranking provider DNS lookup returned no addresses".to_owned());
             }

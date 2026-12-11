@@ -360,6 +360,10 @@ async fn socks5_pins_dns_fail_closed() {
                     },
                 )
                 .env("ALL_PROXY", "http://127.0.0.1:1")
+                // Ignore the developer's shell: an inherited `off` would turn
+                // the orphan case's credentials-without-endpoint into Off.
+                .env_remove("WN_NETWORK_MODE")
+                .env_remove("WN_SOCKS5_TOR")
                 .env("NO_PROXY", "*")
                 .output()
                 .unwrap()
