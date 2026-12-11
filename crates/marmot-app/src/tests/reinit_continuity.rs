@@ -48,9 +48,14 @@ async fn send_distinct_second_text(
     content: &str,
     last_sec: &mut u64,
 ) -> String {
-    while unix_now_seconds() <= *last_sec {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let next_second = async {
+        while unix_now_seconds() <= *last_sec {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), next_second)
+        .await
+        .expect("the wall clock reaches the next second");
     let id = send_text_msg(client, chat, content).await;
     *last_sec = unix_now_seconds();
     id
@@ -109,8 +114,10 @@ pub(in crate::tests) fn record_reinit_origin(
     storage.put_group(&new_group).unwrap();
 }
 
-/// Record an authenticated `old -> new` non-device `ReInit` transition in SQLite
-/// storage and stitch `client`'s continuity state without bypassing validation.
+/// Seed an `old -> new` non-device `ReInit` lineage edge in SQLite storage, as
+/// if MLS had authenticated the transition, and run the production stitch for
+/// `client`. The edge is written directly: tests using this cover continuity
+/// after authentication, not the authentication itself.
 pub(in crate::tests) fn record_and_stitch_reinit(
     client: &mut AppClient,
     old_group_id: &GroupId,
@@ -605,6 +612,36 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
             .unwrap();
         let _chats_sub = runtime.subscribe_chats("alice", false).await.unwrap();
         drop(window);
+
+        // Leave a live file-backed draft on the head for Phase 5's forget.
+        let head_draft = app.selected_message_draft("alice", &g3_hex).unwrap();
+        runtime
+            .stage_message_draft_attachment_file(
+                "alice",
+                head_draft.revision,
+                crate::MessageDraftAttachmentFileRequest {
+                    id: "clip-before-forget".into(),
+                    source_path: file_path.to_string_lossy().into_owned(),
+                    expected_size: Some(file_bytes.len() as u64),
+                    file_name: "note.mp4".into(),
+                    media_type: "video/mp4".into(),
+                    dim: None,
+                    thumbhash: None,
+                    duration_seconds: None,
+                    waveform_samples: vec![],
+                },
+                Arc::new(crate::MediaFileTransferControl::default()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !app.account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .message_draft_attachment_files(&g3_hex)
+                .unwrap()
+                .is_empty()
+        );
         runtime.shutdown_and_close().await.unwrap();
     }
 
@@ -1331,6 +1368,198 @@ async fn reinit_stale_local_submission_rejected_and_cross_hop_actions_route_via_
     drop(chats_sub);
     drop(client);
     runtime.shutdown_and_close().await.unwrap();
+}
+
+/// mdk#4181: a draft send accepted on a chat's predecessor and retried after a
+/// `ReInit` stitch returns the stored acceptance. The runtime resolves the
+/// retry to the head, which the draft revision taken before the stitch does
+/// not name, so the replay must be found before the revision is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_draft_send_retried_after_a_stitch_returns_the_stored_acceptance() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let mut create = async |name| {
+        client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    };
+    let g1 = create("Draft Retry").await;
+    let g2 = create("Draft Retry").await;
+    app.save_message_draft("alice", &hex_of(&g1), "sent from g1", None, Vec::new())
+        .unwrap();
+    let revision = app
+        .selected_message_draft("alice", &hex_of(&g1))
+        .unwrap()
+        .revision;
+    let admit = |group: &GroupId| {
+        app.admit_local_message_at(
+            "alice",
+            group,
+            "draft-tok".to_owned(),
+            crate::local_submissions::LocalMessageRequest::default(),
+            Some(revision.clone()),
+            unix_now_seconds(),
+        )
+    };
+    let (accepted, _) = admit(&g1).unwrap();
+    record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
+
+    let (retried, update) = admit(&g2).expect("the retry replays the stored acceptance");
+    assert_eq!(retried.message_id_hex, accepted.message_id_hex);
+    assert!(update.is_none());
+}
+
+/// mdk#4181: a caller that stops waiting on an archive cannot separate the
+/// commit from its notifications. The archive runs to completion and hosts
+/// still hear `ArchiveChanged` for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_whose_caller_stops_waiting_still_notifies_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let group = app
+        .client("alice")
+        .await
+        .unwrap()
+        .create_group("Archive", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex_of(&group);
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    let mut events = runtime.subscribe();
+
+    let call = runtime.set_group_archived("alice", &group_hex, true);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, call).await.is_err(),
+        "the caller stops waiting before the archive completes"
+    );
+
+    let announced = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::ProjectionUpdated(update))
+                    if update.update.chat_list_trigger == ChatListUpdateTrigger::ArchiveChanged =>
+                {
+                    return update.update.group_id_hex;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed")
+                }
+            }
+        }
+    })
+    .await
+    .expect("hosts hear the archive their caller stopped waiting on");
+    assert_eq!(announced, group_hex);
+    assert!(
+        app.chat_list_row("alice", &group_hex)
+            .unwrap()
+            .unwrap()
+            .archived
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// mdk#4181: discarding a failed send waits on the hop the send was made in.
+/// A send that failed on a chat's predecessor, with an intent the engine may
+/// still publish queued there, stays while that intent is queued, even when
+/// the discard names the chat's head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_failed_send_discard_waits_on_the_hop_the_send_was_made_in() {
+    use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let g1 = client
+        .create_group("Failed Send Discard", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G1");
+    let g1_hex = hex_of(&g1);
+    let failed = "44".repeat(32);
+    app.record_account_app_event(
+        "alice",
+        &AppMessageProjection {
+            authority: None,
+            message_id_hex: failed.clone(),
+            source_message_id_hex: None,
+            direction: "sent".to_owned(),
+            group_id_hex: g1_hex.clone(),
+            sender: account.account_id_hex.clone(),
+            plaintext: "never left g1".to_owned(),
+            kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: Vec::new(),
+            source_epoch: None,
+            retention: None,
+            recorded_at: Some(unix_now_seconds()),
+            origin_commit_id: None,
+            moderation_grant: false,
+        },
+    )
+    .unwrap();
+    app.invalidate_timeline_app_event(
+        "alice",
+        &g1_hex,
+        &failed,
+        crate::LOCAL_PUBLISH_FAILED_REASON,
+    )
+    .unwrap();
+    app.account_storage("alice")
+        .unwrap()
+        .put_queued_outbound_intent(&QueuedOutboundIntent {
+            id: cgka_traits::MessageId::new(vec![5; 32]),
+            group_id: g1.clone(),
+            intent: cgka_traits::SendIntent::AppMessage {
+                group_id: g1.clone(),
+                payload: b"held".to_vec(),
+                expected_epoch: None,
+                only_to_members: None,
+            },
+            created_at_ms: 1,
+            reissue_attempts: 0,
+        })
+        .unwrap();
+    let g2 = client
+        .create_group("Failed Send Discard", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G2");
+    record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
+
+    let refused = client
+        .discard_failed_send_with_local_projection(&g2, &failed, |_| {})
+        .unwrap();
+    assert_eq!(
+        refused.outcome,
+        crate::DiscardFailedSendOutcome::StillSending
+    );
+    assert!(
+        app.timeline_message("alice", &hex_of(&g2), &failed)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -4410,11 +4410,11 @@ impl MarmotAppRuntime {
             let row = self
                 .accounts
                 .app
-                .refresh_chat_list_row(&account.label, group_id_hex)?;
+                .refresh_chat_list_row(&account.label, &settings.group_id_hex)?;
             self.publish_chat_list_projection_update(
                 account.account_id_hex,
                 account.label,
-                group_id_hex.to_owned(),
+                settings.group_id_hex.clone(),
                 row,
                 ChatListUpdateTrigger::MuteChanged,
             );
@@ -4442,11 +4442,11 @@ impl MarmotAppRuntime {
             let row = self
                 .accounts
                 .app
-                .refresh_chat_list_row(&account.label, group_id_hex)?;
+                .refresh_chat_list_row(&account.label, &settings.group_id_hex)?;
             self.publish_chat_list_projection_update(
                 account.account_id_hex,
                 account.label,
-                group_id_hex.to_owned(),
+                settings.group_id_hex.clone(),
                 row,
                 ChatListUpdateTrigger::MuteChanged,
             );
@@ -6851,7 +6851,29 @@ impl MarmotAppRuntime {
         self.accounts.app.account_unread_summary()
     }
 
+    /// Archive or unarchive a chat, then tell hosts with `ArchiveChanged` and a
+    /// group-state update. The commit and its notifications run in a
+    /// runtime-owned task, so a caller that stops waiting (a dropped host-side
+    /// FFI future, say) cannot leave a committed archive unannounced.
     pub async fn set_group_archived(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        archived: bool,
+    ) -> Result<AppGroupRecord, AppError> {
+        let runtime = self.clone();
+        let account_ref = account_ref.to_owned();
+        let group_id_hex = group_id_hex.to_owned();
+        tokio::spawn(async move {
+            runtime
+                .set_group_archived_and_notify(&account_ref, &group_id_hex, archived)
+                .await
+        })
+        .await
+        .map_err(|err| AppError::BlockingTask(format!("archive task failed: {err}")))?
+    }
+
+    async fn set_group_archived_and_notify(
         &self,
         account_ref: &str,
         group_id_hex: &str,

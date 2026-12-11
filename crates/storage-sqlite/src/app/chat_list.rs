@@ -787,6 +787,16 @@ impl SqliteAppStorage {
         group_id_hex: &str,
         pinned: bool,
     ) -> Result<ChatPinState, ChatPinError> {
+        Ok(self.set_chat_pinned_at_head(group_id_hex, pinned)?.0)
+    }
+
+    /// [`Self::set_chat_pinned`], also returning the `ReInit` head the
+    /// transaction resolved `group_id_hex` to and pinned or unpinned.
+    pub fn set_chat_pinned_at_head(
+        &self,
+        group_id_hex: &str,
+        pinned: bool,
+    ) -> Result<(ChatPinState, String), ChatPinError> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let group_id_hex = group_id_hex.as_ref();
         self.connection.with_transaction(|| {
@@ -813,7 +823,7 @@ impl SqliteAppStorage {
                 .position(|candidate| candidate == &head_hex);
             match (pinned, existing) {
                 (true, None) => {
-                    ordered_group_ids.insert(0, head_hex);
+                    ordered_group_ids.insert(0, head_hex.clone());
                     rewrite_pinned_chat_order_tx(&mut conn, &ordered_group_ids)?;
                 }
                 (false, Some(position)) => {
@@ -822,7 +832,7 @@ impl SqliteAppStorage {
                 }
                 _ => {}
             }
-            Ok(ChatPinState { ordered_group_ids })
+            Ok((ChatPinState { ordered_group_ids }, head_hex))
         })
     }
 

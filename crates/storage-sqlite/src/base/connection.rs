@@ -965,6 +965,17 @@ impl SharedConnection {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    /// The read-only companion's own lock, with none of
+    /// [`Self::lock_read_only`]'s fallbacks to the primary connection: a
+    /// caller that already holds the primary lock would wait on itself there.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn lock_read_only_companion_for_test(
+        &self,
+    ) -> Option<StorageResult<ConnectionGuard<'_>>> {
+        self.inner.read_only.as_ref().map(|ro| ro.connection.lock())
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_read_only_companion(&self) -> bool {
         self.inner.read_only.is_some()
     }

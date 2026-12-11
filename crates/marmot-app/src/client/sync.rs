@@ -1087,6 +1087,13 @@ impl AppClient {
                 .expect("new batch")
                 .native_only = true;
         }
+        let successors_added = self.project_created_reinit_successors(&effects.events)?;
+        if successors_added {
+            // Projecting a successor retired its predecessor's chat row: write
+            // and stitch the successor before anything can suspend or fail, so
+            // the chat never drops off the list while its route is subscribed.
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        }
         // Queue the activity suffix behind native cleanup, before either phase
         // can suspend. Cancellation must not leave it owned by the command.
         self.queue_own_group_system_projection_updates(effects);
@@ -1095,10 +1102,34 @@ impl AppClient {
         self.queue_push_registration_shares_for_member_adds(&effects.events);
         let routes_dirty = self.retry_applied_effect_projections_buffered().await?;
         let routes_changed = self.refresh_group_routes()?.routing_changed;
-        if routes_dirty || routes_changed {
+        if routes_dirty || routes_changed || successors_added {
             self.sync_runtime_groups().await?;
         }
         self.save_state_with_pending_local_group_deletion_frontier_clears()
+    }
+
+    /// Project each `ReInit` successor this device created in Phase 2. Its
+    /// `GroupCreated` reaches the app only here, where native effects drop it,
+    /// so without this the device that won the upgrade kept the predecessor
+    /// chat until it reopened. Returns whether it added one, whose route the
+    /// transport then needs; the caller's save right after stitches the two chats.
+    fn project_created_reinit_successors(
+        &mut self,
+        events: &[cgka_traits::engine::GroupEvent],
+    ) -> Result<bool, AppError> {
+        let mut added = false;
+        for event in events {
+            let cgka_traits::engine::GroupEvent::GroupCreated { group_id } = event else {
+                continue;
+            };
+            if !self.state.groups.contains(group_id)
+                && self.verified_reinit_origin(group_id)?.is_some()
+            {
+                self.add_group(group_id)?;
+                added = true;
+            }
+        }
+        Ok(added)
     }
 
     /// Native decisions are already canonical. Projection and route refresh

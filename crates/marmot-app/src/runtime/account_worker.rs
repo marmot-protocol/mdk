@@ -2875,8 +2875,9 @@ async fn run_app_runtime_account_worker(
                 }
             }
             // A completed optional retry owes durable admission one turn once
-            // its finite command predecessors have drained. Keep the existing
-            // command/convergence alternation, including blocked predecessors.
+            // its finite command predecessors have drained: the commands that
+            // arrived before the cutoff, blocked ones aside. Newer commands
+            // wait behind it.
             _ = tokio::time::sleep_until(local_submission_retry_at),
                 if local_submission_service_owed && local_submission_due
                     && ready_command.is_none()

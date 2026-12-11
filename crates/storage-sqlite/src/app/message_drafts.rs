@@ -209,20 +209,22 @@ impl SqliteAppStorage {
         Ok(drafts)
     }
 
-    /// Load one fully hydrated draft for a group. A draft holding a
-    /// file-backed attachment is refused: its bytes are never hydrated.
+    /// Load one fully hydrated draft for a chat, by any id of its `ReInit`
+    /// chain. A draft holding a file-backed attachment is refused: its bytes
+    /// are never hydrated.
     pub fn message_draft(
         &self,
         group_id_hex: &str,
     ) -> Result<Option<StoredMessageDraft>, MessageDraftRevisionError> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
         let mut conn = self.lock()?;
         let tx = conn.transaction().storage()?;
+        let group_id_hex =
+            crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&tx, group_id_hex)?;
         let file_backed: bool = tx
             .query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM message_draft_attachments
                  WHERE group_id_hex = ?1 AND file_id IS NOT NULL)",
-                params![group_id_hex.as_ref()],
+                params![&group_id_hex],
                 |row| row.get(0),
             )
             .storage()?;
@@ -237,7 +239,8 @@ impl SqliteAppStorage {
     }
 
     /// Transactionally validate the group and upsert a draft plus its ordered
-    /// attachments, preserving unchanged attachment rows.
+    /// attachments, preserving unchanged attachment rows. Any id of a chat's
+    /// `ReInit` chain names its head, resolved in the write's transaction.
     pub fn save_message_draft(
         &self,
         group_id_hex: &str,
@@ -245,13 +248,16 @@ impl SqliteAppStorage {
         reply_to_message_id_hex: Option<&str>,
         media_attachments: &[StoredMessageDraftAttachment],
     ) -> StorageResult<StoredMessageDraft> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
         validate_waveform_samples(media_attachments)?;
         let media_attachments = media_attachments
             .iter()
             .map(DraftAttachmentInput::Inline)
             .collect::<Vec<_>>();
         self.connection.with_transaction(|| {
+            let group_id_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
+                &*self.lock()?,
+                group_id_hex,
+            )?;
             self.write_message_draft(
                 &group_id_hex,
                 content,
@@ -313,11 +319,20 @@ impl SqliteAppStorage {
         })
     }
 
-    /// Delete one draft and its cascading attachment rows.
+    /// Delete one chat's draft and its cascading attachment rows, by any id of
+    /// its `ReInit` chain.
     pub fn delete_message_draft(&self, group_id_hex: &str) -> StorageResult<()> {
+        self.delete_message_draft_at_head(group_id_hex).map(drop)
+    }
+
+    /// [`Self::delete_message_draft`], also returning the `ReInit` head the
+    /// transaction resolved `group_id_hex` to and deleted the draft from.
+    pub fn delete_message_draft_at_head(&self, group_id_hex: &str) -> StorageResult<String> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            revisioned::end_composition_tx(&conn, group_id_hex)
+            let head = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
+            revisioned::end_composition_tx(&conn, &head)?;
+            Ok(head)
         })
     }
 }
@@ -740,6 +755,33 @@ mod tests {
             reinitialized: false,
             components: vec![],
         }
+    }
+
+    /// mdk#4181: a caller resolves a chat's head, a `ReInit` stitch commits,
+    /// then the caller's draft call still names the predecessor. Each call
+    /// resolves the head inside its own transaction, so it reaches the
+    /// successor's draft instead of the hidden predecessor's.
+    #[test]
+    fn draft_calls_named_by_a_head_resolved_before_a_stitch_reach_the_successor() {
+        let storage = SqliteAccountStorage::in_memory().unwrap();
+        let app = storage.app_storage();
+        let (old, new) = ("a1".repeat(16), "b2".repeat(16));
+        let stale_head = app.resolve_reinit_lineage_head_hex_rw(&old).unwrap();
+        storage.stitch_reinit_chat_for_test(&old, &new);
+
+        let saved = app
+            .save_message_draft(&stale_head, "after the stitch", None, &[])
+            .unwrap();
+        assert_eq!(saved.group_id_hex, new);
+        let read = app.message_draft(&stale_head).unwrap().unwrap();
+        assert_eq!(
+            (read.group_id_hex, read.content),
+            (new.clone(), saved.content)
+        );
+        let selected = app.selected_message_draft(&stale_head).unwrap();
+        assert_eq!(selected.revision.group_id_hex(), new);
+        assert_eq!(app.delete_message_draft_at_head(&stale_head).unwrap(), new);
+        assert!(app.message_draft(&new).unwrap().is_none());
     }
 
     fn attachment_rowid(

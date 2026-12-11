@@ -153,17 +153,35 @@ impl MarmotApp {
         // potentially large synchronous transaction off the Tokio executor.
         let local_account_id = account.account_id_hex.clone();
         let app = self.clone();
+        let commit = self
+            .timeline_read_policy(label)
+            .block_commit
+            .clone()
+            .lock_owned()
+            .await;
         let label = label.to_owned();
         crate::blocking_app_task(move || {
-            if storage.adopt_block_list(
+            // A cache reopen can replace the connection without replacing the
+            // database. The on-disk epoch survives only the former.
+            let store_epoch = storage.chat_presentation_version()?.store_epoch;
+            let changed = storage.adopt_block_list(
                 &list,
                 &entries,
                 crate::notifications::unix_now_ms(),
                 &local_account_id,
                 &Self::chat_list_mention_classifier(&local_account_id),
-            )? {
-                // Commit and invalidation stay in the same blocking task even
-                // if its async caller is cancelled while the transaction runs.
+            )?;
+            if changed {
+                // Wakes readers of the same database even if their connection
+                // was reopened while this commit was pending.
+                app.inner.block_list_updates.send_modify(|revisions| {
+                    let revision = revisions.entry(store_epoch).or_default();
+                    *revision = revision.wrapping_add(1);
+                });
+            }
+            drop(commit);
+            if changed {
+                // The invalidation still runs if the async caller is cancelled.
                 if let Ok(version) = storage.chat_presentation_version() {
                     let _ = app.inner.presentation_signals.updates.send(
                         crate::chat_presentation::signals::PresentationInvalidation {
@@ -172,9 +190,6 @@ impl MarmotApp {
                         },
                     );
                 }
-                app.inner
-                    .block_list_updates
-                    .send_modify(|revision| *revision = revision.wrapping_add(1));
             }
             Ok(())
         })
@@ -405,6 +420,44 @@ mod tests {
     use super::*;
     use nostr::prelude::FinalizeEvent;
     use transport_nostr_peeler::MarmotNostrSigner;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn user_blocks_pending_commit_updates_timeline_after_store_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relays(dir.path(), vec![]);
+        app.account_home().create_account("alice").unwrap();
+        let keys = app.account_home().load_signing_keys("alice").unwrap();
+        let target = nostr::prelude::Keys::generate().public_key().to_hex();
+        let event = EventBuilder::new(Kind::MuteList, "")
+            .tags([Tag::parse(["p", target.as_str()]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        let event = NostrTransportEvent::from_nostr_event(&event).unwrap();
+
+        let commit = app
+            .timeline_read_policy("alice")
+            .block_commit
+            .clone()
+            .lock_owned()
+            .await;
+        let mut adopt = std::pin::pin!(app.adopt_block_event("alice", &event));
+        assert!(futures::poll!(&mut adopt).is_pending());
+        app.drop_account_caches("alice");
+
+        let runtime = app.runtime();
+        let mut timeline = runtime
+            .subscribe_timeline_messages("alice", crate::TimelineMessageQuery::default())
+            .await
+            .unwrap();
+        drop(commit);
+        adopt.await.unwrap();
+        assert!(runtime.is_user_blocked("alice", &target).unwrap());
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), timeline.recv()).await,
+            Ok(Some(crate::RuntimeTimelineMessageUpdate::Page { .. }))
+        ));
+        runtime.shutdown().await;
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn user_blocks_private_legacy_interop_and_unreadable_event_preserves_state() {
         let dir = tempfile::tempdir().unwrap();

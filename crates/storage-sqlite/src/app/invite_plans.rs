@@ -418,22 +418,25 @@ impl SqliteAppStorage {
         Ok(Some(assemble_plan(header, members)))
     }
 
-    /// List every invite plan recorded for `group_id_hex`, oldest first.
+    /// List every invite plan recorded for the chat `group_id_hex` names, on
+    /// any hop of its `ReInit` chain, oldest first.
     pub fn list_invite_plans_for_group(
         &self,
         group_id_hex: &str,
     ) -> StorageResult<Vec<StoredInvitePlan>> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
         let conn = self.lock()?;
+        // A chat's plans include those created on earlier hops of its `ReInit` chain.
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group_id_hex)?;
         let mut stmt = conn
             .prepare_cached(&format!(
                 "SELECT {PLAN_COLUMNS} FROM app_invite_plans
-                 WHERE group_id_hex = ?1
-                 ORDER BY created_at_ms ASC, plan_id ASC"
+                 WHERE {}
+                 ORDER BY created_at_ms ASC, plan_id ASC",
+                crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len())
             ))
             .storage()?;
         let headers = stmt
-            .query_map(params![group_id_hex.as_ref()], decode_plan_row)
+            .query_map(rusqlite::params_from_iter(&chain), decode_plan_row)
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?
@@ -1024,6 +1027,32 @@ mod tests {
                     updated_at_ms: created_at_ms,
                 },
             ],
+        }
+    }
+
+    /// mdk#4181: a chat's invite plans include those created before a `ReInit`
+    /// stitch, whichever hop of the chat the query names.
+    #[test]
+    fn invite_plans_for_a_stitched_chat_cover_every_hop() {
+        let account = SqliteAccountStorage::in_memory().unwrap();
+        let store = account.app_storage();
+        let (old, new) = ("a1".repeat(16), "b2".repeat(16));
+        store
+            .create_invite_plan(&sample_plan("before", &old, 1_000))
+            .unwrap();
+        account.stitch_reinit_chat_for_test(&old, &new);
+        store
+            .create_invite_plan(&sample_plan("after", &new, 2_000))
+            .unwrap();
+
+        for hop in [&old, &new] {
+            let ids = store
+                .list_invite_plans_for_group(hop)
+                .unwrap()
+                .into_iter()
+                .map(|plan| plan.plan_id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, ["before", "after"]);
         }
     }
 

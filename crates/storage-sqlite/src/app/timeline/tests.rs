@@ -6773,6 +6773,171 @@ fn reinit_lineage_hop_index_orders_canonical_key_across_epoch_reset_and_discard_
     assert!(app.timeline_message(&g3, "g1-failed").unwrap().is_none());
 }
 
+fn stitched_timeline_pair() -> (SqliteAccountStorage, String, String) {
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let old = "11".repeat(16);
+    let head = "44".repeat(16);
+    account
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 3, 32, 999)",
+            params![old, head],
+        )
+        .unwrap();
+    (account, old, head)
+}
+
+#[test]
+fn exact_timeline_rows_keep_tied_hops_and_apply_membership_filters() {
+    let (account, old, head) = stitched_timeline_pair();
+    let store = account.app_storage();
+    let other = "22".repeat(16);
+    for (group, id, sender, body) in [
+        (&old, "tied", "alice", "needle predecessor"),
+        (&head, "tied", "alice", "needle successor"),
+        (&other, "tied", "alice", "needle other group"),
+        (&head, "blocked", "bob", "needle but blocked"),
+        (&head, "different", "alice", "does not match"),
+        (&head, "unrequested", "alice", "needle but not requested"),
+    ] {
+        let mut event = chat(id, sender, 20, body);
+        event.group_id_hex.clone_from(group);
+        event.source_message_id_hex = Some(format!("source-{group}-{id}"));
+        store.record_app_event(&event).unwrap();
+    }
+    store
+        .adopt_block_list(
+            &crate::StoredBlockList {
+                event_id: "block-bob".into(),
+                event_created_at: 30,
+                ..Default::default()
+            },
+            &[("bob".into(), true)],
+            30,
+            "local",
+            &no_mentions,
+        )
+        .unwrap();
+
+    let query = TimelineMessageQuery {
+        group_id_hex: Some(head.clone()),
+        search: Some(" NEEDLE ".into()),
+        pagination: TimelinePagination {
+            before: Some(1),
+            limit: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let keys = [
+        (head.clone(), 0, "tied".into()),
+        (head.clone(), 1, "tied".into()),
+        (other.clone(), 0, "tied".into()),
+        (head.clone(), 1, "blocked".into()),
+        (head.clone(), 1, "different".into()),
+    ];
+    let rows = store
+        .message_timeline_for_rows(query.clone(), &keys)
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                row.group_id_hex.as_str(),
+                row.lineage_hop_index,
+                row.plaintext.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (head.as_str(), 0, "needle predecessor"),
+            (head.as_str(), 1, "needle successor"),
+        ]
+    );
+
+    let rows = store
+        .message_timeline_for_rows(
+            TimelineMessageQuery {
+                group_id_hex: None,
+                search_wall_clock: true,
+                ..query
+            },
+            &[keys[0].clone(), keys[2].clone()],
+        )
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                row.group_id_hex.as_str(),
+                row.lineage_hop_index,
+                row.plaintext.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (head.as_str(), 0, "needle predecessor"),
+            (other.as_str(), 0, "needle other group"),
+        ]
+    );
+}
+
+#[test]
+fn timeline_through_a_pruned_predecessor_uses_its_order_key_not_a_tied_copy() {
+    let (account, old, head) = stitched_timeline_pair();
+    let store = account.app_storage();
+    let other = "22".repeat(16);
+    for (group, id, at, epoch) in [
+        (&old, "tied", 20, 2),
+        (&old, "previous-epoch", 30, 1),
+        (&head, "tied", 20, 0),
+        (&other, "tied", 20, 1),
+        (&other, "earlier", 10, 1),
+        (&other, "oldest", 5, 1),
+    ] {
+        let mut event = chat(id, "alice", at, "message");
+        event.group_id_hex.clone_from(group);
+        event.source_epoch = Some(epoch);
+        event.source_message_id_hex = Some(format!("source-{group}-{id}"));
+        store.record_app_event(&event).unwrap();
+    }
+    let group_query = TimelineMessageQuery {
+        group_id_hex: Some(head.clone()),
+        ..Default::default()
+    };
+    let before = store.message_timeline(group_query.clone()).unwrap();
+    let upper = before
+        .messages
+        .iter()
+        .find(|row| row.message_id_hex == "tied" && row.lineage_hop_index == 0)
+        .unwrap();
+    store
+        .secure_prune_app_events_before(&old, 21, "local", &no_mentions)
+        .unwrap();
+    let through = |query| {
+        store
+            .message_timeline_through(
+                query,
+                &upper.group_id_hex,
+                upper.lineage_hop_index,
+                upper.timeline_at,
+                upper.canonical_order_key(),
+            )
+            .unwrap()
+    };
+    assert_eq!(ids(&through(group_query)), ["previous-epoch"]);
+    let page = through(TimelineMessageQuery {
+        search_wall_clock: true,
+        pagination: TimelinePagination {
+            after: Some(100),
+            limit: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(ids(&page), ["earlier"]);
+    assert!(page.has_more_before);
+}
+
 #[test]
 fn reinit_account_search_paginates_stitched_hops_and_stamps_head() {
     use cgka_traits::group::GroupReInitLineageEdge;

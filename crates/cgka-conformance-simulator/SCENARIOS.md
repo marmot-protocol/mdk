@@ -1249,6 +1249,10 @@ is excluded from required CI. The deterministic engine recovery regression remai
 The manual self-update journey runs with zeroed maintenance windows when built with `test-policy-overrides`
 (`just simulator-fast-maintenance`) and is ignored in ordinary builds, where the protocol's quiet window and jitter
 run on real time.
+The automatic post-quantum upgrade journey (`app_reinit_auto_upgrade`, mdk#3976) moves a direct message and a
+three-member group from `0x0001` to `0x0020` once every device has the gate on, with both co-admins running their passes together
+in the group (the session suite owns the deterministic two-commit race); it checks one successor per chat, unchanged chat lists and unread counts, no kind 462/463 in any
+timeline, and messaging afterwards (`just simulator-pq-auto-upgrade`; see `APP_PATH_COVERAGE.md`).
 
 `cgka-conformance-app-inventory` inventories unchanged generated inputs against the actual public adapter's action
 capabilities before spending runtime budget. Its bounded selection covers twelve engine families and six public

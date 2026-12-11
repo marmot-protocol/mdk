@@ -636,6 +636,11 @@ pub struct Engine<S: StorageProvider> {
     /// fixtures; `Some(set)` after `hydrate_stable_groups_from_storage`.
     pub(crate) reinitialized_group_ids: Option<HashSet<GroupId>>,
     pub(crate) ratchet_tree_custody_policy: RatchetTreeCustodyPolicy,
+    /// Predecessors whose external-tree Phase 2 has a live
+    /// `PreparedReInitPhase2`, which holds the strong side. Phase 2 of one is
+    /// refused while it lives, so another attempt cannot discard its staged
+    /// state, nor its later drop delete a successor that attempt committed.
+    pub(crate) reinit_phase2_in_flight: HashMap<GroupId, std::sync::Weak<()>>,
 }
 
 // ── Builder ─────────────────────────────────────────────────────────────────
@@ -1138,6 +1143,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             reinit_guard_groups: None,
             reinitialized_group_ids: None,
             ratchet_tree_custody_policy: RatchetTreeCustodyPolicy::default(),
+            reinit_phase2_in_flight: HashMap::new(),
         })
     }
 }
@@ -5878,11 +5884,21 @@ impl<S: StorageProvider> Engine<S> {
             } => !all_hops.contains(group),
         });
         // SQLite already dropped every wiped hop's ReInit offers inside the forget
-        // transaction; this sweep covers other providers. It runs after the
-        // in-memory cleanup so a failing scan cannot leave runtime state for
-        // a group whose rows are gone.
+        // transaction; this sweep covers other providers. The wipe has
+        // committed, so the sweep is best-effort: a failing scan must not
+        // report a failed forget that already happened. An offer it leaves
+        // names a group this device no longer holds.
         for hop in &all_hops {
-            crate::reinit::delete_local_reinit_offers_for_group(self.storage.as_ref(), hop)?;
+            if crate::reinit::delete_local_reinit_offers_for_group(self.storage.as_ref(), hop)
+                .is_err()
+            {
+                tracing::warn!(
+                    target: "cgka_engine::engine",
+                    method = "forget_group_chain_local",
+                    error_kind = "delete_local_reinit_offers_failed",
+                    "reinit offer sweep after a committed forget failed"
+                );
+            }
         }
         Ok(changed)
     }

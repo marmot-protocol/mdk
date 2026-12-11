@@ -265,8 +265,7 @@ mod pq_simulator {
         }
 
         let phase2 = alice
-            .engine_mut()
-            .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
+            .complete_reinit_phase2(&old_gid, inline_ratchet_tree)
             .expect("complete Phase-2 G_new creation");
         assert_eq!(phase2.new_ciphersuite, PQ_SUITE);
         assert_eq!(phase2.external_ratchet_tree.is_none(), inline_ratchet_tree);
@@ -283,7 +282,7 @@ mod pq_simulator {
         );
 
         alice
-            .publish_reinit_welcomes(&phase2.welcomes)
+            .publish_reinit_welcomes(&phase2)
             .await
             .expect("seal & publish ReInit Welcomes");
         bus.deliver_all();
@@ -471,7 +470,7 @@ mod pq_simulator {
             .expect("winner completes Phase 2");
         let new_gid = phase2.new_group_id.clone();
         winner
-            .publish_reinit_welcomes(&phase2.welcomes)
+            .publish_reinit_welcomes(&phase2)
             .await
             .expect("winner publishes Welcomes");
         bus.deliver_all();
@@ -553,7 +552,7 @@ mod pq_simulator {
             .expect("Alice creates Phase-2 G_new");
         let new_gid = phase2.new_group_id.clone();
         alice
-            .publish_reinit_welcomes(&phase2.welcomes)
+            .publish_reinit_welcomes(&phase2)
             .await
             .expect("Alice seals and broadcasts NIP-59 kind 444 Welcomes");
         bus.deliver_all();
@@ -827,8 +826,7 @@ mod pq_simulator {
             }
 
             let phase2 = alice
-                .engine_mut()
-                .complete_reinit_phase2_with_ratchet_tree_mode(&old_gid, inline_ratchet_tree)
+                .complete_reinit_phase2(&old_gid, inline_ratchet_tree)
                 .expect("complete Phase-2 G_new creation");
             let new_gid = phase2.new_group_id.clone();
 
@@ -859,7 +857,7 @@ mod pq_simulator {
             );
 
             alice
-                .publish_reinit_welcomes(&phase2.welcomes)
+                .publish_reinit_welcomes(&phase2)
                 .await
                 .expect("seal & publish kind 442 + fallback kind 444 ReInit Welcomes");
             bus.deliver_all();

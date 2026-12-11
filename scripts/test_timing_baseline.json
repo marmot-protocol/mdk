@@ -315,7 +315,7 @@
       "sleep": 6
     },
     "crates/marmot-app/src/tests/pq_welcome.rs": {
-      "sleep": 1
+      "sleep": 2
     },
     "crates/marmot-app/src/tests/push_announce.rs": {
       "sleep": 9

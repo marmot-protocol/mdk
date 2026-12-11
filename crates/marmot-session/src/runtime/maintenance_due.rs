@@ -132,7 +132,9 @@ where
                     }
                 }
                 due.at_opt(self.reinit_auto_upgrade_due_at(
+                    &group_id,
                     state.and_then(|state| state.reinit_auto_upgrade.as_ref()),
+                    held,
                 ));
                 let Some(state) = state.filter(|state| state.periodic_enrolled) else {
                     continue;

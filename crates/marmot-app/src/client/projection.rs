@@ -1087,7 +1087,16 @@ impl AppClient {
     ) -> Result<Vec<AppProjectionUpdate>, AppError> {
         let storage = self.app.account_storage(&self.state.label)?;
         let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
-        let stitched = storage.stitch_all_pending_reinit_continuity(stitched_at)?;
+        let policy = self.app.timeline_read_policy(&self.state.label);
+        let stitched = policy.commit_timeline_change(|| {
+            let result = storage.stitch_all_pending_reinit_continuity(stitched_at);
+            if !matches!(&result, Ok(stitched) if stitched.is_empty()) {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.lineage = revision.lineage.wrapping_add(1));
+            }
+            result
+        })?;
         let app_storage = storage.app_storage();
         if !stitched.is_empty() {
             self.note_reinit_lineage_changed();

@@ -100,10 +100,23 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   parent's row (`src/thread_placement.rs`) for both direct sends and durable admission. The client contract is
   `docs/marmot-architecture/overview/thread-messages.md`. Kinds MDK owns
   (`is_reserved_app_event_kind`: chat, reaction, edit, delete,
-  agent, group system, push token, and the device-group kinds `is_device_group_kind` lists) are rejected with `AppError::InvalidAppMessagePayload` so apps cannot forge
+  agent, group system, push token, the device-group kinds `is_device_group_kind` lists, and the `ReInit`
+  KeyPackage request and offer `is_reinit_kind` lists) are rejected with `AppError::InvalidAppMessagePayload` so apps cannot forge
   protocol-owned events. Custom kinds project as standalone timeline rows under
   `TimelineUpdateTrigger::CustomEvent` (never folding onto a target message like reactions/deletes) and are queryable
   by kind through `AppMessageQuery::kinds`.
+- The automatic post-quantum `ReInit` upgrade (mdk#3976) is MDK policy. `MarmotAppConfig::reinit_auto_upgrade_tiers`
+  (default: direct messages only; multi-member groups wait for mdk#4199) goes to the session runtime at open; the upgrade and the `0x8010` capability both
+  stay behind the `supported_ciphersuites` gate (#3973), so a device with no suite a `ReInit` may upgrade to
+  advertises and upgrades nothing (`reinit_upgrades_configured`). `observe_event` drops kinds 462/463: no row,
+  summary, unread count or notification. The device that runs Phase 2 learns of the successor only from maintenance
+  effects, which project native-only; `project_created_reinit_successors` projects it and has its route subscribed.
+- The app, not the session runtime, completes owed `ReInit` Phase 2s (`src/client/reinit_phase2.rs`, mdk#4191):
+  `set_reinit_phase2_by_host(true)` at open, then `run_due_maintenance` drives them after session maintenance. It
+  picks the ratchet-tree mode the way a founding create does: inline unless the inline Welcomes pass
+  `RATCHET_TREE_INLINE_THRESHOLD_BYTES` or a relay's limit, every offer advertises `0xF2E1`, and a Blossom endpoint
+  exists; by reference it prepares, uploads, attaches locators, then commits, and aborts (condemning the blob) on
+  upload failure, falling back to inline only when inline fits the relays. A failure leaves the Phase 2 owed.
 - Never project the account's device group (mdk#2628 item 3.1, `src/client/device_group.rs`). A group is one when
   `device_groups` records it or the engine says it requires the device roster (`is_device_group`). Every seam that
   could re-project a group absent from the projection checks that first and keeps only its route:

@@ -471,6 +471,11 @@ simulator-full: simulator-filter-contract
 simulator-fast-maintenance:
     cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_runtime_interaction_journeys::public_app_11_manual_self_update_advances_every_member)'
 
+# A direct message and a group, two co-admins firing together, upgrade to the
+# post-quantum suite through the public app runtime (mdk#3976).
+simulator-pq-auto-upgrade:
+    cargo nextest run -p cgka-conformance-simulator --features pq-ciphersuites-experimental,test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor)'
+
 # Production-policy public app catalog, including explicitly ignored journeys.
 app-stack-campaign out *args:
     python3 scripts/app_stack_campaign.py {{quote(out)}} {{args}}
@@ -548,7 +553,7 @@ focused-convergence-regressions:
 
 # Capability-level entry points used by the scheduled workflows. PR checks
 # remain split into separately named steps for useful failure attribution.
-convergence-nightly-lane: convergence-lane-policy convergence-failure-corpus simulator-full simulator-fast-maintenance adversarial-reliability-ci convergence-verification-ci
+convergence-nightly-lane: convergence-lane-policy convergence-failure-corpus simulator-full simulator-fast-maintenance simulator-pq-auto-upgrade adversarial-reliability-ci convergence-verification-ci
     cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked
     cargo nextest run -p convergence-campaign-runner --locked
 
@@ -820,11 +825,13 @@ test-convergence-policy-pin:
     cargo test -p cgka-engine --test convergence_policy_pin --locked
 
 # Exercise experimental multi-suite PQ engine tests behind the non-default
-# `pq-ciphersuites-experimental` feature (marmot-protocol/mdk#3974), and the
-# session runtime's automatic ReInit upgrade (mdk#3976).
+# `pq-ciphersuites-experimental` feature (marmot-protocol/mdk#3974), the
+# session runtime's automatic ReInit upgrade (mdk#3976), and the app's ReInit
+# Phase 2 with its ratchet tree inline or on Blossom (mdk#4191).
 test-pq-ciphersuites-experimental:
     cargo test -p cgka-engine --test engine --features pq-ciphersuites-experimental --locked -- multi_suite:: pq_provider_kats:: scaffold::
     cargo test -p marmot-session --test session --features pq-ciphersuites-experimental --locked -- runtime::reinit_auto_upgrade::
+    cargo test -p marmot-app --lib --features pq-ciphersuites-experimental --locked -- tests::pq_welcome::pq_reinit_ tests::reinit_auto_upgrade::
 
 apple-privacy-gate:
     python3 crates/marmot-uniffi/test-apple-privacy.py

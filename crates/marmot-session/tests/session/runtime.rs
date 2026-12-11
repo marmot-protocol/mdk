@@ -435,6 +435,18 @@ async fn welcome_for_key_package(
     key_package: cgka_traits::engine::KeyPackage,
     name: &str,
 ) -> TransportMessage {
+    welcome_for_key_package_with_admins(inviter, recipient, key_package, name, Vec::new()).await
+}
+
+/// [`welcome_for_key_package`] for a group whose admins are `initial_admins`
+/// besides the inviter.
+async fn welcome_for_key_package_with_admins(
+    inviter: &mut AccountDeviceSession,
+    recipient: &MemberId,
+    key_package: cgka_traits::engine::KeyPackage,
+    name: &str,
+    initial_admins: Vec<MemberId>,
+) -> TransportMessage {
     let created = inviter
         .create_group(CreateGroupRequest {
             name: name.into(),
@@ -442,7 +454,7 @@ async fn welcome_for_key_package(
             members: vec![key_package],
             required_features: Vec::new(),
             app_components: Vec::new(),
-            initial_admins: Vec::new(),
+            initial_admins,
         })
         .await
         .unwrap();

@@ -51,6 +51,7 @@ async fn launch(root: PathBuf, relay: &str, create_identity: bool) -> Participan
                 extra_relay_urls: Vec::new(),
                 settlement_ms: None,
                 immediate_maintenance: false,
+                post_quantum: None,
                 create_identity,
             })
             .unwrap(),

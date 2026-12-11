@@ -585,14 +585,18 @@ impl SqliteAppStorage {
         query: crate::ChatListQuery,
         group: Option<&str>,
     ) -> StorageResult<Option<PresentedChatListSnapshot>> {
-        let group = canonical_group_id_hex_opt(group);
-        let group = group.as_deref();
         let conn = self.lock()?;
         // Keep this guard until the read transaction ends and use only `tx` below:
         // never release/reacquire the account lock or call another storage method here.
         // A deferred read snapshot avoids with_transaction's BEGIN IMMEDIATE write
         // reservation, while the guard excludes interleaving users of this connection.
         let tx = conn.unchecked_transaction().storage()?;
+        // Any id of a chat's `ReInit` chain names its head, resolved once in
+        // this snapshot so the row and its presentation select the same chat.
+        let group = group
+            .map(|group| crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&tx, group))
+            .transpose()?;
+        let group = group.as_deref();
         let pending: bool = match group {
             Some(group) => tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM chat_presentation_row_work WHERE group_id_hex = ?1)",

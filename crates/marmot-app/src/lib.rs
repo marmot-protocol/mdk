@@ -191,7 +191,7 @@ pub use external_signer::{
 pub(crate) use groups::AppGroupImageInput;
 pub use marmot_session::{
     AccountError, AccountIdentityProofRequest, AccountIdentityProofSigner, MaintenanceTiming,
-    OversizedArtifact, OversizedEvent, SessionError,
+    OversizedArtifact, OversizedEvent, ReInitAutoUpgradeTiers, SessionError,
 };
 pub use root_runtime_lease::{MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease};
 use runtime::account_worker::{AccountOpenProgress, AccountStartupProgress, AccountStartupStage};
@@ -666,11 +666,83 @@ impl MarmotApp {
 
 const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<usize>());
 
+type AccountStorages = HashMap<String, SqliteAccountStorage>;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TimelineReadRevision {
+    prune: u64,
+    lineage: u64,
+}
+
+struct TimelineReadPolicy {
+    block_commit: Arc<tokio::sync::Mutex<()>>,
+    prune_commit: RwLock<()>,
+    prune_done: tokio::sync::Notify,
+    revision: tokio::sync::watch::Sender<TimelineReadRevision>,
+}
+
+impl Default for TimelineReadPolicy {
+    fn default() -> Self {
+        Self {
+            block_commit: Default::default(),
+            prune_commit: Default::default(),
+            prune_done: Default::default(),
+            revision: tokio::sync::watch::Sender::new(TimelineReadRevision::default()),
+        }
+    }
+}
+
+impl TimelineReadPolicy {
+    fn revision(&self) -> TimelineReadRevision {
+        *self.revision.borrow()
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<TimelineReadRevision> {
+        self.revision.subscribe()
+    }
+
+    fn pin_before_pruning(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.prune_commit
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn pin_for_publication(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        loop {
+            let done = self.prune_done.notified();
+            match self.prune_commit.try_read() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            done.await;
+        }
+    }
+
+    fn commit_timeline_change<T>(&self, apply: impl FnOnce() -> T) -> T {
+        struct WakeOnDrop<'a>(&'a tokio::sync::Notify);
+        impl Drop for WakeOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
+
+        // Drop the lock before waking publishers, even on an error.
+        let _wake = WakeOnDrop(&self.prune_done);
+        let _commit = self
+            .prune_commit
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        apply()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    timeline_read_policies: Arc<Mutex<HashMap<String, Arc<TimelineReadPolicy>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
-    pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<u64>>,
+    pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<Vec<u8>, u64>>>,
     /// The Welcome waves whose relay tasks run, across this app's clients:
     /// runtime shutdown keeps the relay plane up for them (mdk#3466 L3).
     pub(crate) welcome_waves_in_flight: client::welcome_waves::WelcomeWavesInFlight,
@@ -715,7 +787,7 @@ pub(crate) struct MarmotAppInner {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) unvouched_relay_replies: bool,
     pub(crate) config: MarmotAppConfig,
-    pub(crate) account_storages: Arc<Mutex<HashMap<String, SqliteAccountStorage>>>,
+    pub(crate) account_storages: Arc<Mutex<AccountStorages>>,
     /// Per account, when an open of its database last applied a migration;
     /// see [`MarmotApp::account_open_progress`].
     pub(crate) account_open_progress: Arc<Mutex<HashMap<String, Arc<AccountOpenProgress>>>>,
@@ -2072,8 +2144,9 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
+                timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
-                block_list_updates: Arc::new(tokio::sync::watch::channel(0).0),
+                block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
                 account_storages: Arc::new(Mutex::new(HashMap::new())),
                 account_open_progress: Arc::default(),
@@ -2208,8 +2281,9 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
+                timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
-                block_list_updates: Arc::new(tokio::sync::watch::channel(0).0),
+                block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
                 account_storages: Arc::new(Mutex::new(HashMap::new())),
                 account_open_progress: Arc::default(),
@@ -4475,10 +4549,10 @@ impl MarmotApp {
         pinned: bool,
     ) -> Result<(ChatPinState, String), AppError> {
         self.ensure_account_state(label)?;
-        let app_storage = self.account_storage(label)?.app_storage();
-        let resolved_hex = app_storage.resolve_reinit_lineage_head_hex_rw(group_id_hex)?;
-        let state = app_storage
-            .set_chat_pinned(&resolved_hex, pinned)
+        let (state, resolved_hex) = self
+            .account_storage(label)?
+            .app_storage()
+            .set_chat_pinned_at_head(group_id_hex, pinned)
             .map_err(chat_pin_error_from_storage)?;
         // The worker knows its account by label, whatever reference named it.
         // The pin is saved: a failed lookup only skips the wake.
@@ -6391,6 +6465,14 @@ impl MarmotApp {
         // take it, unasked, while this device uses several devices per account
         // (account-devices-v1.md, "Activation in an existing group").
         runtime.set_account_devices_auto_activation(self.device_groups_enabled());
+        // An admin's device upgrades the groups of the configured tiers to the
+        // strongest configured ciphersuite (mdk#3976); with only `0x0001`
+        // configured there is nothing to upgrade to.
+        runtime.set_reinit_auto_upgrade_tiers(self.inner.config.reinit_auto_upgrade_tiers);
+        // Phase 2 of a `ReInit` this device won runs in the app's maintenance
+        // pass, which can put a large successor's ratchet tree on Blossom
+        // (mdk#4191).
+        runtime.set_reinit_phase2_by_host(true);
         Ok(OpenAppAccount {
             runtime: Box::new(runtime),
             engine_storage,
@@ -7722,7 +7804,21 @@ impl MarmotApp {
         {
             return Err(AppError::GroupDisbanding(group_id_hex.to_owned()));
         }
-        let deleted = storage.delete_local_group_data(group_id_hex)?.did_delete();
+        let policy = self.timeline_read_policy(label);
+        let deleted = policy.commit_timeline_change(|| {
+            let stitched = storage
+                .app_storage()
+                .reinit_lineage_chain_hex(&normalized_group_id_hex)?
+                .len()
+                > 1;
+            let result = storage.delete_local_group_data(group_id_hex);
+            if stitched && !matches!(&result, Ok(outcome) if !outcome.did_delete()) {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.lineage = revision.lineage.wrapping_add(1));
+            }
+            Ok::<_, AppError>(result?.did_delete())
+        })?;
         self.inner.presentation_signals.wake_account(label);
         self.inner
             .chat_list_projection_stale
@@ -8589,36 +8685,52 @@ impl MarmotApp {
         links: &[history_bundle::ReInitLink],
     ) -> Result<(usize, Option<AppProjectionUpdate>, bool), AppError> {
         let storage = self.account_storage(label)?;
-        cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
-            let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
-            let mut linked = false;
-            for link in links.iter().rev() {
-                linked |= storage.ensure_hidden_reinit_predecessor_for_import(
-                    &link.predecessor,
-                    &link.successor,
-                    link.old_epoch,
-                    link.ciphersuite,
-                    stitched_at,
+        let import = || {
+            cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
+                let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
+                let mut linked = false;
+                for link in links.iter().rev() {
+                    linked |= storage.ensure_hidden_reinit_predecessor_for_import(
+                        &link.predecessor,
+                        &link.successor,
+                        link.old_epoch,
+                        link.ciphersuite,
+                        stitched_at,
+                    )?;
+                }
+                let import = storage.app_storage().import_app_events_with_provenance(
+                    group_id_hex,
+                    source,
+                    events,
+                    unix_now_seconds(),
                 )?;
+                if import.update.changes.is_empty() {
+                    return Ok((import.imported, None, linked));
+                }
+                let head_hex = storage
+                    .app_storage()
+                    .resolve_reinit_lineage_head_hex_rw(&import.update.group_id_hex)?;
+                let mut storage_update = import.update;
+                if head_hex != storage_update.group_id_hex {
+                    storage_update.group_id_hex = head_hex;
+                }
+                self.app_projection_update(label, storage_update)
+                    .map(|update| (import.imported, Some(update), linked))
+            })
+        };
+        if links.is_empty() {
+            return import();
+        }
+        // A prepended history hop shifts the display coordinates of existing rows.
+        let policy = self.timeline_read_policy(label);
+        policy.commit_timeline_change(|| {
+            let result = import()?;
+            if result.2 {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.lineage = revision.lineage.wrapping_add(1));
             }
-            let import = storage.app_storage().import_app_events_with_provenance(
-                group_id_hex,
-                source,
-                events,
-                unix_now_seconds(),
-            )?;
-            if import.update.changes.is_empty() {
-                return Ok((import.imported, None, linked));
-            }
-            let head_hex = storage
-                .app_storage()
-                .resolve_reinit_lineage_head_hex_rw(&import.update.group_id_hex)?;
-            let mut storage_update = import.update;
-            if head_hex != storage_update.group_id_hex {
-                storage_update.group_id_hex = head_hex;
-            }
-            self.app_projection_update(label, storage_update)
-                .map(|update| (import.imported, Some(update), linked))
+            Ok(result)
         })
     }
 
@@ -8958,6 +9070,20 @@ impl MarmotApp {
         })
     }
 
+    fn timeline_read_policy(&self, label: &str) -> Arc<TimelineReadPolicy> {
+        let mut policies = self
+            .inner
+            .timeline_read_policies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(policy) = policies.get(label) {
+            return policy.clone();
+        }
+        let policy = Arc::new(TimelineReadPolicy::default());
+        policies.insert(label.to_owned(), policy.clone());
+        policy
+    }
+
     pub(crate) fn secure_prune_expired_account_app_events(
         &self,
         label: &str,
@@ -8966,16 +9092,22 @@ impl MarmotApp {
     ) -> Result<SecureDeleteExpiredResult, AppError> {
         let account = self.account_home().account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
-        Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .secure_prune_expired_app_events(
+        let storage = self.account_storage(&account.label)?.app_storage();
+        let policy = self.timeline_read_policy(&account.label);
+        policy.commit_timeline_change(|| {
+            let result = storage.secure_prune_expired_app_events_with_commit(
                 group_id_hex,
                 now,
                 &account.account_id_hex,
                 &classifier,
-            )?
-            .into())
+                || {
+                    policy
+                        .revision
+                        .send_modify(|revision| revision.prune = revision.prune.wrapping_add(1));
+                },
+            )?;
+            Ok(result.into())
+        })
     }
 
     /// Drop one failed own send from storage; see
@@ -9216,12 +9348,22 @@ impl MarmotApp {
         label: &str,
         storage: &SqliteAccountStorage,
     ) -> bool {
-        self.inner
-            .account_storages
+        Self::lock_current_account_storage(&self.inner.account_storages, label, storage).is_some()
+    }
+
+    /// Hold the cache entry stable until the caller publishes its result.
+    fn lock_current_account_storage<'a>(
+        storages: &'a Mutex<AccountStorages>,
+        label: &str,
+        storage: &SqliteAccountStorage,
+    ) -> Option<std::sync::MutexGuard<'a, AccountStorages>> {
+        let storages = storages
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        storages
             .get(label)
             .is_some_and(|cached| cached.shares_connection_with(storage))
+            .then_some(storages)
     }
 
     /// Evict every in-memory handle and warm flag bound to `label`.
@@ -9551,15 +9693,30 @@ impl MarmotApp {
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
         components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         components.insert(LEAF_INSTANCE_COMPONENT_ID);
-        // Advertise 0x8010 so leaves are eligible for ReInit upgrades; founding
-        // 0x0001 groups do not require 0x8010 until an upgrade commits it.
-        components.insert(GROUP_REINIT_COMPONENT_ID);
+        // Advertise 0x8010 so leaves are eligible for ReInit upgrades, only
+        // behind the post-quantum gate: a device with nothing to upgrade to
+        // advertises nothing new. Founding 0x0001 groups do not require 0x8010
+        // until an upgrade commits it.
+        if self.reinit_upgrades_configured() {
+            components.insert(GROUP_REINIT_COMPONENT_ID);
+        }
         if self.device_groups_enabled() {
             components.insert(DEVICE_ROSTER_COMPONENT_ID);
         }
         #[cfg(test)]
         components.extend(self.inner.extra_supported_app_components.iter().copied());
         components.into_iter().collect()
+    }
+
+    /// Whether this device is configured for a ciphersuite a `ReInit` can
+    /// upgrade the classical default to: the post-quantum rollout gate
+    /// (#3973), off by default.
+    fn reinit_upgrades_configured(&self) -> bool {
+        marmot_session::reinit_upgrade_target(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &self.inner.config.supported_ciphersuites,
+        )
+        .is_some()
     }
 
     pub(crate) fn require_push_v2_only(&self) -> bool {

@@ -47,6 +47,7 @@ use super::{
 use crate::error::{AccountError, AccountResult};
 use crate::key_package::KeyPackagePublisher;
 use crate::routing::TransportRoutingPolicy;
+use crate::session::{ReInitPhase2InlineMeasurement, SessionPreparedReInitPhase2};
 
 /// How long an admin device waits for missing offers before it asks again
 /// with a new `kind 462`, while the group's epoch has not changed.
@@ -166,19 +167,7 @@ where
     /// The strongest configured ciphersuite `group_ciphersuite` may upgrade
     /// to, if any.
     fn reinit_auto_upgrade_target(&self, group_ciphersuite: u16) -> Option<u16> {
-        use cgka_engine::reinit::{ciphersuite_security_rank, is_allowed_reinit_upgrade};
-        let current = cgka_engine::Ciphersuite::try_from(group_ciphersuite).ok()?;
-        self.session
-            .supported_ciphersuite_ids()
-            .into_iter()
-            .filter_map(|id| {
-                let suite = cgka_engine::Ciphersuite::try_from(id).ok()?;
-                is_allowed_reinit_upgrade(current, suite)
-                    .then(|| ciphersuite_security_rank(suite).map(|rank| (rank, id)))
-                    .flatten()
-            })
-            .max()
-            .map(|(_, id)| id)
+        reinit_upgrade_target(group_ciphersuite, &self.session.supported_ciphersuite_ids())
     }
 
     /// The schedule `group_id` should have now, or `None` when this device
@@ -371,7 +360,23 @@ where
                             .session
                             .prepare_reinit_commit(&group_id, target)
                             .await?;
-                        self.publish_session_effects(effects).await
+                        let effects = self.publish_session_effects(effects).await?;
+                        // A publish that rolled the Commit back returns no
+                        // error and leaves no staged request: read the group
+                        // again so it keeps a countdown, after a new delay.
+                        // The Commit's effects stand whatever this read does.
+                        if let Err(error) = self.schedule_reinit_auto_upgrade(&group_id, now, true)
+                        {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "send_due_reinit_auto_upgrades",
+                                error_kind = error
+                                    .as_engine_error()
+                                    .map_or("other", EngineError::privacy_safe_kind),
+                                "ReInit schedule was not read after the Commit; the recheck reads it"
+                            );
+                        }
+                        Ok(effects)
                     })
                     .await
                     .map_err(|error| (error, schedule))
@@ -570,51 +575,151 @@ where
     }
 
     /// Complete Phase 2 of every settled `ReInit` this device won, while one
-    /// may be owed. A failed read or Phase 2 is retried on the next pass.
+    /// may be owed, with the ratchet tree inline. A failed read or Phase 2 is
+    /// retried on the next pass. A host that completes them itself
+    /// ([`Self::set_reinit_phase2_by_host`]) is left to.
     pub(super) async fn complete_owed_reinit_phase2(
         &mut self,
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
-        if !self.reinit_phase2_owed {
+        if self.reinit_phase2_by_host {
             return Ok(());
         }
-        // A failed read stays owed; it does not stop the rest of maintenance.
-        let owed = match self.session.reinit_phase2_owed_group_ids() {
-            Ok(owed) => owed,
-            Err(error) => {
-                tracing::warn!(
-                    target: TRACE_TARGET,
-                    method = "complete_owed_reinit_phase2",
-                    error_kind = error.as_engine_error().privacy_safe_kind(),
-                    "owed ReInit Phase 2s could not be read"
-                );
-                return Ok(());
-            }
-        };
-        self.reinit_phase2_owed = false;
-        for group_id in owed {
-            let completed = boxed(|| async {
-                let effects = self.session.complete_reinit_phase2(&group_id).await?;
-                self.note_founding_welcomes(&effects);
-                self.publish_session_effects(effects).await
-            })
-            .await;
-            match completed {
+        for group_id in self.take_owed_reinit_phase2() {
+            match boxed(|| self.complete_reinit_phase2(&group_id)).await {
                 Ok(effects) => output.absorb_account_effects(effects),
-                Err(error) => {
-                    self.reinit_phase2_owed = true;
-                    tracing::warn!(
-                        target: TRACE_TARGET,
-                        method = "complete_owed_reinit_phase2",
-                        error_kind = error
-                            .as_engine_error()
-                            .map_or("other", EngineError::privacy_safe_kind),
-                        "ReInit Phase 2 remains owed"
-                    );
-                }
+                Err(error) => self.reinit_phase2_failed(
+                    error
+                        .as_engine_error()
+                        .map_or("other", EngineError::privacy_safe_kind),
+                ),
             }
         }
         Ok(())
+    }
+
+    /// Have the host complete owed Phase 2s ([`Self::take_owed_reinit_phase2`])
+    /// instead of maintenance, so it can deliver a large `G_new`'s ratchet
+    /// tree by reference (mdk#4191). Maintenance still wakes while one is owed.
+    pub fn set_reinit_phase2_by_host(&mut self, by_host: bool) {
+        self.reinit_phase2_by_host = by_host;
+    }
+
+    /// The groups whose Phase 2 this device owes, if one may be: taking them
+    /// ends the wake, so the caller reports each failure through
+    /// [`Self::reinit_phase2_failed`] to have it retried. A failed read, or
+    /// paused maintenance, stays owed and returns none.
+    pub fn take_owed_reinit_phase2(&mut self) -> Vec<GroupId> {
+        if !self.reinit_phase2_owed || self.maintenance_paused {
+            return Vec::new();
+        }
+        match self.session.reinit_phase2_owed_group_ids() {
+            Ok(owed) => {
+                self.reinit_phase2_owed = false;
+                owed
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "take_owed_reinit_phase2",
+                    error_kind = error.as_engine_error().privacy_safe_kind(),
+                    "owed ReInit Phase 2s could not be read"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// A Phase 2 taken from [`Self::take_owed_reinit_phase2`] failed with
+    /// `error_kind` (a privacy-safe kind): retry it on the next pass.
+    pub fn reinit_phase2_failed(&mut self, error_kind: &'static str) {
+        self.reinit_phase2_owed = true;
+        tracing::warn!(
+            target: TRACE_TARGET,
+            method = "reinit_phase2_failed",
+            error_kind,
+            "ReInit Phase 2 remains owed"
+        );
+    }
+
+    /// Complete `old_group_id`'s Phase 2 with the ratchet tree inline and
+    /// publish `G_new`'s Welcomes.
+    pub async fn complete_reinit_phase2(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> AccountResult<AccountDeviceEffects> {
+        let effects = self.session.complete_reinit_phase2(old_group_id).await?;
+        self.note_founding_welcomes(&effects);
+        self.publish_session_effects(effects).await
+    }
+
+    /// `old_group_id`'s Phase 2 Welcomes with the ratchet tree inline,
+    /// measured without creating `G_new`; `None` once it exists.
+    pub fn measure_reinit_phase2_inline_welcomes(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> AccountResult<Option<ReInitPhase2InlineMeasurement>> {
+        Ok(self
+            .session
+            .measure_reinit_phase2_inline_welcomes(old_group_id)?)
+    }
+
+    /// Stage `old_group_id`'s Phase 2 with the ratchet tree by reference, for
+    /// the host to upload its blob, attach the locators
+    /// ([`Self::attach_staged_ratchet_tree_locators`]) and commit.
+    pub fn prepare_reinit_phase2_reference(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> AccountResult<SessionPreparedReInitPhase2> {
+        Ok(self.session.prepare_reinit_phase2_reference(old_group_id)?)
+    }
+
+    /// Create `G_new` from `prepared`, whose blob is uploaded, refusing
+    /// Welcomes the relays could not carry, and publish them with the
+    /// ratchet tree reference.
+    pub async fn commit_prepared_reinit_phase2(
+        &mut self,
+        prepared: SessionPreparedReInitPhase2,
+    ) -> AccountResult<AccountDeviceEffects> {
+        let recipients = prepared
+            .welcomes()
+            .iter()
+            .map(|welcome| welcome.recipient.clone())
+            .collect::<Vec<_>>();
+        self.warm_size_check_limits(None, &recipients).await;
+        let welcome_pow =
+            super::welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, &recipients);
+        let sealer = std::sync::Arc::clone(&self.session.sealer);
+        let limits = self.adapter.event_size_limits();
+        let welcome_sizes = super::WelcomeSizes {
+            limits: limits.as_ref(),
+            routing: &self.routing,
+            sealer: sealer.as_ref(),
+            pow_targets: &welcome_pow,
+        };
+        let effects = self
+            .session
+            .commit_prepared_reinit_phase2(
+                prepared,
+                crate::session::FoundingWelcomeOptions {
+                    size_check: Some(&welcome_sizes),
+                    pow_targets: &welcome_pow,
+                },
+            )
+            .await?;
+        self.note_founding_welcomes(&effects);
+        self.publish_session_effects(effects).await
+    }
+
+    /// Abandon `prepared`, condemning its blob; the Phase 2 stays owed.
+    pub fn abort_prepared_reinit_phase2(
+        &self,
+        prepared: SessionPreparedReInitPhase2,
+        reason: &str,
+    ) -> AccountResult<()> {
+        Ok(self
+            .session
+            .abort_prepared_reinit_phase2(prepared, reason)?)
     }
 
     /// Whether this module owes work with no stored time, for
@@ -623,16 +728,24 @@ where
         self.reinit_phase2_owed || !self.reinit_offers_owed.is_empty()
     }
 
-    /// The stored due time of `schedule`, for [`Self::maintenance_due`],
-    /// while any tier is on.
+    /// The stored due time of `group_id`'s `schedule`, for
+    /// [`Self::maintenance_due`], while any tier is on. A group the caller
+    /// holds (`held`) takes no Commit until its hold ends, so its step is due
+    /// no earlier than that.
     pub(super) fn reinit_auto_upgrade_due_at(
         &self,
+        group_id: &GroupId,
         schedule: Option<&ReInitAutoUpgrade>,
+        held: &[(GroupId, Timestamp)],
     ) -> Option<Timestamp> {
         if !self.reinit_auto_upgrade_tiers.any() {
             return None;
         }
-        schedule.map(|schedule| schedule.due_at)
+        let hold = held
+            .iter()
+            .find(|(held, _)| held == group_id)
+            .map(|(_, until)| *until);
+        schedule.map(|schedule| hold.map_or(schedule.due_at, |until| until.max(schedule.due_at)))
     }
 }
 
@@ -640,6 +753,24 @@ impl MaintenanceTiming {
     fn reinit_auto_upgrade_delay_max_ms(self) -> u64 {
         u64::try_from(self.reinit_auto_upgrade_delay_max.as_millis()).unwrap_or(u64::MAX)
     }
+}
+
+/// The strongest of the `supported` ciphersuite ids a `ReInit` may upgrade a
+/// group on `group_ciphersuite` to, if any. A device whose configured suites
+/// give the classical default no target never upgrades a group (#3973).
+pub fn reinit_upgrade_target(group_ciphersuite: u16, supported: &[u16]) -> Option<u16> {
+    use cgka_engine::reinit::{ciphersuite_security_rank, is_allowed_reinit_upgrade};
+    let current = cgka_engine::Ciphersuite::try_from(group_ciphersuite).ok()?;
+    supported
+        .iter()
+        .filter_map(|&id| {
+            let suite = cgka_engine::Ciphersuite::try_from(id).ok()?;
+            is_allowed_reinit_upgrade(current, suite)
+                .then(|| ciphersuite_security_rank(suite).map(|rank| (rank, id)))
+                .flatten()
+        })
+        .max()
+        .map(|(_, id)| id)
 }
 
 #[cfg(test)]

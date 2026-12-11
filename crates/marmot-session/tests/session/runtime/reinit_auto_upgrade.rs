@@ -253,6 +253,17 @@ mod reinit_auto_upgrade {
             bob_suites: &[u16],
             tiers: ReInitAutoUpgradeTiers,
         ) -> Self {
+            Self::direct_message_with_admins(alice_suites, bob_suites, tiers, false).await
+        }
+
+        /// [`Self::direct_message`], with Bob a second admin when
+        /// `bob_admin`.
+        async fn direct_message_with_admins(
+            alice_suites: &[u16],
+            bob_suites: &[u16],
+            tiers: ReInitAutoUpgradeTiers,
+            bob_admin: bool,
+        ) -> Self {
             let dir = relaxed_storage_dir().unwrap();
             let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
             let clock = || {
@@ -279,7 +290,15 @@ mod reinit_auto_upgrade {
             ))
             .unwrap();
             let bob_kp = bob.fresh_key_package().await.unwrap();
-            let welcome = welcome_for_key_package(&mut alice, &bob.self_id(), bob_kp, "direct message").await;
+            let admins = if bob_admin { vec![bob.self_id()] } else { Vec::new() };
+            let welcome = welcome_for_key_package_with_admins(
+                &mut alice,
+                &bob.self_id(),
+                bob_kp,
+                "direct message",
+                admins,
+            )
+            .await;
             let joined = bob.ingest(welcome).await.unwrap();
             let group_id = joined_group(&joined);
             let wall = Arc::new(TestWallClock::new(REINIT_START));
@@ -524,7 +543,101 @@ mod reinit_auto_upgrade {
         }
     }
 
+    /// A host that completes Phase 2 itself (mdk#4191) takes none while
+    /// maintenance is paused, and the Phase 2 stays owed for resume.
+    #[tokio::test]
+    async fn a_host_takes_no_owed_phase2_while_maintenance_is_paused() {
+        let (mut fixture, _, _) = settled_direct_message().await;
+        let group_id = fixture.group_id.clone();
+        let runtime = &mut fixture.alice.runtime;
+        runtime.set_reinit_phase2_by_host(true);
+        runtime.pause_maintenance();
+        assert!(runtime.take_owed_reinit_phase2().is_empty());
+        runtime.resume_maintenance();
+        assert_eq!(runtime.take_owed_reinit_phase2(), vec![group_id]);
+    }
+
     const BOTH_SUITES: [u16; 2] = [DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE];
+
+    /// Two admins that both upgrade a group commit their `ReInit`s at the
+    /// same epoch, before either sees the other's. Convergence keeps one;
+    /// only its committer completes Phase 2, and the other admin joins that
+    /// one successor from its Welcome.
+    #[tokio::test]
+    async fn co_admins_committing_at_once_settle_on_one_successor() {
+        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            true,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.exchange().await;
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        let (to_bob, to_alice) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        let answered = noticed + 2 * REINIT_DELAY_SECS;
+        fixture.run_at(answered).await;
+        let (to_bob, to_alice) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
+        assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
+        fixture.run_at(answered).await;
+
+        // Both Commit before either delivers: two staged ReInits at one epoch.
+        fixture.run_at(answered + REINIT_DELAY_SECS).await;
+        for device in [&fixture.alice, &fixture.bob] {
+            let maintenance = device
+                .runtime
+                .session()
+                .group_maintenance(&group_id)
+                .unwrap()
+                .unwrap();
+            assert!(maintenance.reinit_request.is_some(), "both admins committed");
+        }
+        fixture.exchange().await;
+        fixture.alice.settle(&group_id).await;
+        fixture.bob.settle(&group_id).await;
+        let tombstones = [&fixture.alice, &fixture.bob].map(|device| {
+            device
+                .runtime
+                .group_record(&group_id)
+                .unwrap()
+                .reinitialized
+                .expect("settled Reinitialized")
+        });
+        assert_eq!(tombstones[0].new_group_id, tombstones[1].new_group_id);
+        assert_eq!(tombstones[0].primary_creator, tombstones[1].primary_creator);
+
+        // Only the winner owes Phase 2; the other admin joins its successor.
+        let alice_id = fixture.alice.runtime.session().self_id();
+        let bob_id = fixture.bob.runtime.session().self_id();
+        let alice_won = tombstones[0].primary_creator == alice_id;
+        let (before_to_bob, before_to_alice) =
+            (fixture.alice.welcomes_to(&bob_id), fixture.bob.welcomes_to(&alice_id));
+        fixture.run_at(answered + REINIT_DELAY_SECS + 1).await;
+        let (winner, loser, loser_id, before) = if alice_won {
+            assert_eq!(fixture.bob.welcomes_to(&alice_id), before_to_alice);
+            (&fixture.alice, &mut fixture.bob, bob_id, before_to_bob)
+        } else {
+            assert_eq!(fixture.alice.welcomes_to(&bob_id), before_to_bob);
+            (&fixture.bob, &mut fixture.alice, alice_id, before_to_alice)
+        };
+        assert_eq!(winner.welcomes_to(&loser_id), before + 1);
+        let welcome = winner.adapter.publishes().into_iter().rev().find_map(|p| {
+            matches!(
+                &p.message.envelope,
+                TransportEnvelope::Welcome { recipient } if *recipient == loser_id
+            )
+            .then_some(p.message)
+        });
+        let joined = loser.join(welcome.expect("the G_new Welcome")).await;
+        assert_eq!(joined, tombstones[0].new_group_id);
+    }
 
     /// Run Alice's and Bob's passes well past every delay and assert Alice
     /// neither scheduled nor sent an upgrade.
@@ -695,6 +808,94 @@ mod reinit_auto_upgrade {
         let (to_bob, _) = fixture.exchange().await;
         assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
         let _ = &fixture.key;
+    }
+
+    /// Drive a direct message, every leaf ready, to Alice's Commit
+    /// countdown and return its schedule.
+    async fn commit_countdown(fixture: &mut ReInitFixture) -> cgka_traits::ReInitAutoUpgrade {
+        let group_id = fixture.group_id.clone();
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        fixture.exchange().await;
+        let answered = noticed + 2 * REINIT_DELAY_SECS;
+        fixture.run_at(answered).await;
+        fixture.exchange().await;
+        fixture.run_at(answered).await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        schedule
+    }
+
+    /// A Commit every relay rejects is rolled back without an error. The
+    /// group keeps a countdown, a new delay later, instead of waiting for the
+    /// next component recheck (mdk#3976 2.3c-1 follow-up).
+    #[tokio::test]
+    async fn a_rolled_back_commit_keeps_its_countdown() {
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+        let rejected = TransportEndpointFailureKind::TerminalRejected;
+        fixture.alice.adapter.fail_endpoints_as(vec![relay], rejected);
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture
+            .alice
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(maintenance.reinit_request, None, "the Commit rolled back");
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown survives the rollback");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(schedule.due_at, Timestamp(commit_due.0 + REINIT_DELAY_SECS));
+
+        fixture.alice.adapter.fail_endpoints_as(Vec::new(), rejected);
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture
+            .alice
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .unwrap();
+        assert!(maintenance.reinit_request.is_some(), "the retry committed");
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+    }
+
+    /// A step that comes due while the group is held at an epoch gap is due
+    /// when the hold ends, not on every 15-second retry until then
+    /// (mdk#3976 2.3c-1 follow-up).
+    #[tokio::test]
+    async fn a_held_group_is_due_when_its_hold_ends() {
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+        fixture.wall.set(commit_due.0 + 1);
+        let runtime = &fixture.alice.runtime;
+        assert_eq!(runtime.maintenance_due(&[]).unwrap().at, Some(commit_due));
+        let hold_ends = Timestamp(commit_due.0 + 600);
+        assert_eq!(
+            runtime
+                .maintenance_due(&[(group_id, hold_ends)])
+                .unwrap()
+                .at,
+            Some(hold_ends)
+        );
     }
 
     /// A group from before enrollment rows has no maintenance record; its

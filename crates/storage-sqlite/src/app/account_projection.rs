@@ -1865,21 +1865,7 @@ impl SqliteAppStorage {
                 )
                 .storage()?
                 > 0;
-            for table in [
-                "pending_push_registration_shares",
-                "pending_push_registration_removals",
-                "group_push_gossip_state",
-                "group_push_tokens",
-                "group_push_token_tombstones",
-                "group_push_tokens_v2",
-                "group_push_token_tombstones_v2",
-            ] {
-                conn.execute_cached(
-                    &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
-                    params![group_id_hex.as_ref()],
-                )
-                .storage()?;
-            }
+            retire_group_push_state_tx(&conn, group_id_hex.as_ref())?;
             Ok(updated)
         })
     }
@@ -2181,6 +2167,7 @@ impl SqliteAppStorage {
             SecurePruneAppEventsMode::RecordedBefore(cutoff_recorded_at),
             local_account_id_hex,
             mention_classifier,
+            || {},
         )
     }
 
@@ -2196,11 +2183,33 @@ impl SqliteAppStorage {
         local_account_id_hex: &str,
         mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
     ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
+        self.secure_prune_expired_app_events_with_commit(
+            group_id_hex,
+            now,
+            local_account_id_hex,
+            mention_classifier,
+            || {},
+        )
+    }
+
+    /// Like [`Self::secure_prune_expired_app_events`], but calls `on_commit`
+    /// as soon as a transaction that pruned messages commits, before restoring
+    /// `secure_delete` or checkpointing the WAL. The callback runs while the
+    /// storage connection is locked and must not call back into storage.
+    pub fn secure_prune_expired_app_events_with_commit(
+        &self,
+        group_id_hex: &str,
+        now: u64,
+        local_account_id_hex: &str,
+        mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
+        on_commit: impl Fn(),
+    ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
         self.secure_prune_app_events(
             group_id_hex,
             SecurePruneAppEventsMode::ExpiredAt(now),
             local_account_id_hex,
             mention_classifier,
+            on_commit,
         )
     }
 
@@ -2222,8 +2231,11 @@ impl SqliteAppStorage {
             crate::app::timeline::TimelineProjectionUpdate,
         )>,
     > {
-        let (outcome, update) =
-            self.secure_prune_with(group_id_hex, "discard_failed_send", |tx| {
+        let (outcome, update) = self.secure_prune_with(
+            group_id_hex,
+            "discard_failed_send",
+            || {},
+            |tx| {
                 Ok(
                     match crate::app::timeline::discard_failed_send_tx(
                         tx,
@@ -2236,7 +2248,8 @@ impl SqliteAppStorage {
                         None => (Default::default(), None),
                     },
                 )
-            })?;
+            },
+        )?;
         Ok(update.map(|update| (outcome, update)))
     }
 
@@ -2246,8 +2259,9 @@ impl SqliteAppStorage {
         mode: SecurePruneAppEventsMode,
         local_account_id_hex: &str,
         mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
+        on_commit: impl Fn(),
     ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
-        self.secure_prune_with(group_id_hex, mode.trace_method(), |tx| {
+        self.secure_prune_with(group_id_hex, mode.trace_method(), on_commit, |tx| {
             let outcome = match mode {
                 SecurePruneAppEventsMode::RecordedBefore(cutoff) => {
                     crate::app::timeline::secure_prune_app_events_before_tx(
@@ -2279,6 +2293,7 @@ impl SqliteAppStorage {
         &self,
         group_id_hex: &str,
         method: &'static str,
+        on_commit: impl Fn(),
         prune: impl Fn(
             &rusqlite::Connection,
         ) -> StorageResult<(crate::app::timeline::SecurePruneAppEventsResult, T)>,
@@ -2306,6 +2321,9 @@ impl SqliteAppStorage {
                     merge_secure_prune_intent_tx(&tx, &group_id_hex, &outcome)?;
                 }
                 tx.commit().storage()?;
+                if outcome.pruned_messages != 0 {
+                    on_commit();
+                }
                 Ok((outcome, value))
             })();
             let restore = restore_secure_delete_pragma(&conn, original);
@@ -2531,39 +2549,55 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Mute a chat, by any id of its `ReInit` chain: the head is resolved in
+    /// the write's transaction, so a stitch cannot leave the mute on a hidden
+    /// predecessor.
     pub fn set_chat_muted(
         &self,
         group_id_hex: &str,
         muted_until_ms: Option<i64>,
     ) -> StorageResult<AccountChatNotificationSettings> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
-        self.lock()?
-            .execute_cached(
-                "INSERT INTO chat_notification_settings (
-                    group_id_hex, muted_until_ms, updated_at_ms
-                 )
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(group_id_hex) DO UPDATE SET
-                    muted_until_ms = excluded.muted_until_ms,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![group_id_hex.as_ref(), muted_until_ms, unix_now_ms()],
-            )
-            .storage()?;
-        self.chat_notification_settings(&group_id_hex)
+        self.connection.with_transaction(|| {
+            let head = {
+                let conn = self.lock()?;
+                let head =
+                    crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
+                conn.execute_cached(
+                    "INSERT INTO chat_notification_settings (
+                        group_id_hex, muted_until_ms, updated_at_ms
+                     )
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(group_id_hex) DO UPDATE SET
+                        muted_until_ms = excluded.muted_until_ms,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![&head, muted_until_ms, unix_now_ms()],
+                )
+                .storage()?;
+                head
+            };
+            self.chat_notification_settings(&head)
+        })
     }
 
+    /// Unmute a chat, by any id of its `ReInit` chain, as [`Self::set_chat_muted`].
     pub fn clear_chat_muted(
         &self,
         group_id_hex: &str,
     ) -> StorageResult<AccountChatNotificationSettings> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
-        self.lock()?
-            .execute_cached(
-                "DELETE FROM chat_notification_settings WHERE group_id_hex = ?1",
-                params![group_id_hex.as_ref()],
-            )
-            .storage()?;
-        self.chat_notification_settings(&group_id_hex)
+        self.connection.with_transaction(|| {
+            let head = {
+                let conn = self.lock()?;
+                let head =
+                    crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
+                conn.execute_cached(
+                    "DELETE FROM chat_notification_settings WHERE group_id_hex = ?1",
+                    params![&head],
+                )
+                .storage()?;
+                head
+            };
+            self.chat_notification_settings(&head)
+        })
     }
 
     pub fn push_registration(
@@ -3035,43 +3069,12 @@ impl SqliteAppStorage {
     ) -> StorageResult<bool> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            let queued = conn
-                .execute_cached(
-                    "INSERT INTO pending_push_registration_shares (
-                        group_id_hex, token_fingerprint, registration_updated_at_ms,
-                        queued_at_ms, last_attempted_at_ms
-                     )
-                     SELECT account_groups.group_id_hex,
-                            push_registration.token_fingerprint,
-                            push_registration.updated_at_ms, ?3, NULL
-                     FROM account_groups
-                     CROSS JOIN push_registration
-                     JOIN notification_settings
-                       ON notification_settings.account_label = push_registration.account_label
-                     WHERE account_groups.group_id_hex = ?2
-                       AND account_groups.self_membership = 'member'
-                       AND account_groups.reinitialized = 0
-                       AND push_registration.account_label = ?1
-                       AND notification_settings.native_push_enabled = 1
-                     ON CONFLICT(group_id_hex) DO UPDATE SET
-                        token_fingerprint = excluded.token_fingerprint,
-                        registration_updated_at_ms = excluded.registration_updated_at_ms,
-                        queued_at_ms = excluded.queued_at_ms,
-                        last_attempted_at_ms = NULL",
-                    params![account_label, group_id_hex.as_ref(), queued_at_ms],
-                )
-                .storage()?
-                > 0;
-            if queued {
-                conn.execute_cached(
-                    "UPDATE push_registration SET last_shared_at_ms = NULL
-                     WHERE account_label = ?1",
-                    params![account_label],
-                )
-                .storage()?;
-            }
-            Ok(queued)
+            queue_push_registration_share_for_group_tx(
+                &*self.lock()?,
+                Some(account_label),
+                group_id_hex.as_ref(),
+                queued_at_ms,
+            )
         })
     }
 
@@ -5416,6 +5419,80 @@ pub(crate) fn load_account_groups(
     }
 
     Ok(groups)
+}
+
+/// Delete a reinitialized group's queued push shares and removals, gossip
+/// state, and cached tokens, so no push work stays owed to a group that no
+/// longer carries messages.
+pub(crate) fn retire_group_push_state_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+) -> StorageResult<()> {
+    for table in [
+        "pending_push_registration_shares",
+        "pending_push_registration_removals",
+        "group_push_gossip_state",
+        "group_push_tokens",
+        "group_push_token_tombstones",
+        "group_push_tokens_v2",
+        "group_push_token_tombstones_v2",
+    ] {
+        conn.execute_cached(
+            &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+            params![group_id_hex],
+        )
+        .storage()?;
+    }
+    Ok(())
+}
+
+/// Queue the current push registration's share with `group_id_hex` when that
+/// group is a live chat this account is a member of and native push is on.
+/// `account_label` narrows the registration; `None` takes the database's own
+/// (one account per database), for callers that run below the account layer,
+/// such as a `ReInit` stitch.
+pub(crate) fn queue_push_registration_share_for_group_tx(
+    conn: &Connection,
+    account_label: Option<&str>,
+    group_id_hex: &str,
+    queued_at_ms: i64,
+) -> StorageResult<bool> {
+    let queued = conn
+        .execute_cached(
+            "INSERT INTO pending_push_registration_shares (
+                group_id_hex, token_fingerprint, registration_updated_at_ms,
+                queued_at_ms, last_attempted_at_ms
+             )
+             SELECT account_groups.group_id_hex,
+                    push_registration.token_fingerprint,
+                    push_registration.updated_at_ms, ?3, NULL
+             FROM account_groups
+             CROSS JOIN push_registration
+             JOIN notification_settings
+               ON notification_settings.account_label = push_registration.account_label
+             WHERE account_groups.group_id_hex = ?2
+               AND account_groups.self_membership = 'member'
+               AND account_groups.reinitialized = 0
+               AND (?1 IS NULL OR push_registration.account_label = ?1)
+               AND notification_settings.native_push_enabled = 1
+             ON CONFLICT(group_id_hex) DO UPDATE SET
+                token_fingerprint = excluded.token_fingerprint,
+                registration_updated_at_ms = excluded.registration_updated_at_ms,
+                queued_at_ms = excluded.queued_at_ms,
+                last_attempted_at_ms = NULL",
+            params![account_label, group_id_hex, queued_at_ms],
+        )
+        .storage()?
+        > 0;
+    if queued {
+        conn.execute_cached(
+            "UPDATE push_registration SET last_shared_at_ms = NULL
+             WHERE ?1 IS NULL OR account_label = ?1",
+            params![account_label],
+        )
+        .storage()?;
+    }
+    Ok(queued)
 }
 
 #[cfg(test)]
