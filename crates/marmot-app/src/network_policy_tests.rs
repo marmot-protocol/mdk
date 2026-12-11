@@ -680,17 +680,20 @@ fn a_save_racing_close_finishes_or_is_refused() {
         crate::MarmotAppConfig::white_noise(),
     )
     .unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let saver = app.clone();
     let closer = app.clone();
     let save = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
         let result = saver.set_network_policy(&required()).map(|_| ());
         done_tx.send(()).unwrap();
         result
     });
-    // Let the save take its admission first, so the close queues behind it.
+    // Start close once the save thread is running so the two race on storage admission.
     let close = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        started_rx.recv().unwrap();
+        std::thread::yield_now();
         closer.close_storage()
     });
     done_rx

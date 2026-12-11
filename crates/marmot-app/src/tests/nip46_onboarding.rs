@@ -412,6 +412,7 @@ fn open_onboarding_app(
         home,
         config,
     )
+    .expect("test app")
     .with_test_relay_client(relay.clone());
     app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),

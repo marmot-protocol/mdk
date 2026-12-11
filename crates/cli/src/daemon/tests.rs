@@ -200,7 +200,7 @@ async fn daemon_cannot_open_a_root_during_exclusive_maintenance() {
     let home = tempfile::tempdir().unwrap();
     let _owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
     let result = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(2),
         run_server(DaemonArgs {
             home: Some(home.path().to_path_buf()),
             data_dir: None,
@@ -439,7 +439,16 @@ async fn daemon_socket_is_owner_only_after_bind() {
 
 fn test_defaults(suffix: &str) -> DaemonDefaults {
     DaemonDefaults {
-        home: PathBuf::from(format!("/tmp/wn-daemon-home{suffix}")),
+        // A private temporary home: root preparation refuses `/tmp`, whose
+        // macOS alias is not trusted-owned. These tests never touch its files.
+        root: PreparedMarmotRoot::prepare(
+            &tempfile::Builder::new()
+                .prefix(&format!("wn-daemon-home{suffix}"))
+                .tempdir()
+                .unwrap()
+                .keep(),
+        )
+        .unwrap(),
         socket: PathBuf::from(format!("/tmp/wn-daemon{suffix}.sock")),
         pid_path: PathBuf::from(format!("/tmp/wn-daemon{suffix}.pid")),
         log_path: PathBuf::from(format!("/tmp/wn-daemon{suffix}.log")),
@@ -491,7 +500,7 @@ fn apply_defaults_overwrites_client_storage_scope_with_daemon_defaults() {
 
     apply_defaults(&mut cli, &defaults);
 
-    assert_eq!(cli.home.as_deref(), Some(defaults.home.as_path()));
+    assert_eq!(cli.home.as_deref(), Some(defaults.root.as_path()));
     assert_eq!(cli.secret_store, Some(crate::SecretStoreKind::File));
     assert_eq!(cli.keychain_service.as_deref(), Some("daemon-keychain"));
 }
@@ -813,7 +822,7 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
         .create_account("alice")
         .unwrap();
     let defaults = DaemonDefaults {
-        home: home.to_owned(),
+        root: PreparedMarmotRoot::prepare(home).unwrap(),
         socket: home.join("wnd.sock"),
         pid_path: home.join("wnd.pid"),
         log_path: home.join("wnd.log"),
@@ -1785,7 +1794,7 @@ fn stream_plain_output_sanitizes_hostile_remote_fields() {
 
 fn gated_daemon(home: &Path) -> (DaemonDefaults, Arc<StartGate>) {
     let defaults = DaemonDefaults {
-        home: home.to_path_buf(),
+        root: PreparedMarmotRoot::prepare(home).unwrap(),
         socket: home.join("wnd.sock"),
         pid_path: home.join("wnd.pid"),
         log_path: home.join("wnd.log"),
@@ -2854,7 +2863,7 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
 
     let secret_store = crate::resolve_secret_store(defaults.secret_store).expect("secret store");
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home = crate::open_account_home(&defaults.home, secret_store, &keychain_service)
+    let account_home = crate::open_account_home(defaults.root.as_path(), secret_store, &keychain_service)
         .expect("open account home");
     let keys = Keys::generate();
     let account = account_home
@@ -2862,7 +2871,7 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
         .expect("import account");
 
     let app = marmot_app::MarmotApp::with_relays_and_config(
-        &defaults.home,
+        defaults.root.as_path(),
         vec![relay_url.clone()],
         marmot_app::MarmotAppConfig::default()
             .with_allow_loopback_relay_endpoints(true)

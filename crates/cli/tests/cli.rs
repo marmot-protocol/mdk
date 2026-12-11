@@ -6244,12 +6244,20 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
     let socket = home.path().join("dev").join("wnd.sock");
 
     let _daemon = DaemonGuard::detached(&socket);
-    successful_output(&mut daemon_start_command(home.path(), &socket));
+    // A relative `--home` resolves against the command's working directory.
+    successful_output(daemon_start_command(Path::new("."), &socket).current_dir(home.path()));
 
     let status = successful_output(wn_socket(&socket).args(["daemon", "status"]));
     let status_json: Value =
         serde_json::from_slice(&status.stdout).expect("status stdout should be JSON");
     assert_eq!(status_json["result"]["running"], true);
+    assert_eq!(
+        status_json["result"]["home"]
+            .as_str()
+            .map(std::path::Path::new),
+        Some(home.path().canonicalize().unwrap().as_path()),
+        "the daemon should report its resolved installation directory"
+    );
     assert!(status_json["result"]["pid"].as_u64().is_some());
     assert!(status_json["result"]["pid_file"].as_str().is_some());
     assert!(status_json["result"].get("sync_interval_ms").is_none());

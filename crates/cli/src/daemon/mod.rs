@@ -24,7 +24,7 @@ use cgka_traits::app_event::{
 };
 
 use crate::{
-    Cli, CliOutput, DaemonCommand, SecretStoreKind, create_private_dir_all,
+    Cli, CliOutput, DaemonCommand, PreparedMarmotRoot, SecretStoreKind, create_private_dir_all,
     open_private_append_file, resolve_home, write_private_file,
 };
 
@@ -115,16 +115,6 @@ fn server_output(
 
 async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let home = resolve_home(args.home.or(args.data_dir));
-    let socket = args
-        .socket
-        .clone()
-        .unwrap_or_else(|| default_socket_path(&home));
-    let pid_path = default_pid_path(&home);
-    let log_path = args
-        .logs_dir
-        .clone()
-        .map(|logs_dir| logs_dir.join("wnd.log"))
-        .unwrap_or_else(|| default_log_path(&home));
     // Resolve every fallible relay setting before binding the socket or
     // writing the pid file. Startup validation must not leave externally
     // visible artifacts behind on failure.
@@ -149,14 +139,27 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
         .or_else(|| discovery_relays.first().cloned())
         .or_else(|| default_account_relays.first().cloned())
         .ok_or(crate::WnError::MissingRelay)?;
-    let _lease = marmot_app::MarmotRootRuntimeLease::try_acquire_shared(&home)?;
+    let root = PreparedMarmotRoot::prepare(&home)?;
+    let _lease = marmot_app::MarmotRootRuntimeLease::try_acquire_shared(root.as_path())?;
+    // Derive every default path from the resolved installation, as
+    // `wn daemon start` does, so a relative `--home` names one directory.
+    let socket = args
+        .socket
+        .clone()
+        .unwrap_or_else(|| default_socket_path(root.as_path()));
+    let pid_path = default_pid_path(root.as_path());
+    let log_path = args
+        .logs_dir
+        .clone()
+        .map(|logs_dir| logs_dir.join("wnd.log"))
+        .unwrap_or_else(|| default_log_path(root.as_path()));
     // Reject an unusable policy before clients can see a listening daemon.
-    marmot_app::install_network_policy(&home)?;
+    root.install_network_policy()?;
     let socket_parent = socket
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let socket_directory = prepare_socket_dir(socket_parent, &home)?;
+    let socket_directory = prepare_socket_dir(socket_parent, root.as_path())?;
     // Keep ownership through shutdown, not just bind. Never unlink the lock
     // file: competing starts have to lock the same inode.
     let _socket_lease = claim_daemon_socket(&socket, &socket_directory).await?;
@@ -173,7 +176,7 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
     let listener = UnixListener::from_std(listener)?;
     write_pid_file(&pid_path)?;
     let defaults = DaemonDefaults {
-        home,
+        root,
         socket,
         pid_path,
         log_path,
@@ -577,7 +580,7 @@ async fn handle_execute_connection(
     }
     // run_cli_local opens its own account/session and touches no shared daemon state, so it runs
     // entirely off the workers lock — the core head-of-line fix (#633).
-    let output = crate::run_cli_local(*cli, import_nsec, import_bunker).await;
+    let output = crate::run_cli_local(*cli, Some(&defaults.root), import_nsec, import_bunker).await;
     if output.code == 0 {
         refresh_app_runtime(defaults, state.clone(), events.clone(), workers, refresh).await;
     }
