@@ -883,7 +883,8 @@ async fn send_execute_connect_failure_recovers_cli_and_import_nsec() {
         .expect_err("connect to missing socket must be recoverable");
 
     assert!(matches!(recover.err, DaemonClientError::Connect { .. }));
-    assert!(recover.cli.json);
+    let cli = *recover.cli;
+    assert!(cli.json);
     let recovered = recover
         .import_nsec
         .expect("import_nsec sidecar")

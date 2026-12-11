@@ -1783,7 +1783,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
             self.shared_storage_calls.fetch_add(1, Ordering::SeqCst);
             if self
                 .fail_shared_storage_calls
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok()

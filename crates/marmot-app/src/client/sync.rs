@@ -1646,13 +1646,17 @@ impl AppClient {
                 // Retain any already-checkpointed prefix for their next
                 // successful sync instead of consuming it with the error.
                 self.pending_failed_sync_summary
-                    .merge(failure.partial_summary);
+                    .merge(*failure.partial_summary);
                 Err(failure.source)
             }
         }
     }
 
     /// Synchronize while retaining the durably applied prefix on failure.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the public API returns SyncFailure with its partial summary by value"
+    )]
     pub async fn sync_with_partial_progress(&mut self) -> Result<SyncSummary, SyncFailure> {
         self.sync_with_classified_partial_progress()
             .await
@@ -1685,10 +1689,8 @@ impl AppClient {
 
     pub(crate) async fn sync_automatically_with_partial_progress(
         &mut self,
-    ) -> Result<SyncSummary, SyncFailure> {
-        self.sync_with_stage_telemetry(None, SyncMode::Drain)
-            .await
-            .map_err(SyncFailure::from)
+    ) -> Result<SyncSummary, ClassifiedSyncFailure> {
+        self.sync_with_stage_telemetry(None, SyncMode::Drain).await
     }
 
     /// Run one bounded live-queue drain slice for a managed worker catch-up
@@ -1849,8 +1851,8 @@ impl AppClient {
             match drained {
                 Ok(drained) => summary.merge(drained),
                 Err(mut failure) => {
-                    summary.merge(std::mem::take(&mut failure.partial_summary));
-                    failure.partial_summary = summary;
+                    summary.merge(std::mem::take(failure.partial_summary.as_mut()));
+                    *failure.partial_summary = summary;
                     return Err(failure);
                 }
             }
@@ -3234,7 +3236,7 @@ impl AppClient {
             Ok((_, RecoveredDelivery::AlreadyHeld, _, _)) => Ok(LiveDeliveryOutcome::Skipped),
             Ok((summary, _, _, _)) => Ok(LiveDeliveryOutcome::Ingested(summary)),
             Err((summary, ingested, routes_dirty, error, _stage)) => {
-                self.pending_applied_sync_summary.merge(summary);
+                self.pending_applied_sync_summary.merge(*summary);
                 self.pending_runtime_group_subscription_refresh |= routes_dirty;
                 if !ingested && error.is_transient_live_receive_error() {
                     if was_spilled {
@@ -3308,19 +3310,6 @@ impl AppClient {
         &mut self,
         delivery: cgka_traits::TransportDelivery,
     ) -> Result<SyncSummary, AppError> {
-        self.ingest_received_delivery_inner(delivery)
-            .await
-            .map_err(|(summary, _, _, error, _)| {
-                self.pending_applied_sync_summary.merge(summary);
-                error
-            })
-    }
-
-    #[cfg(test)]
-    async fn ingest_received_delivery_inner(
-        &mut self,
-        delivery: cgka_traits::TransportDelivery,
-    ) -> Result<SyncSummary, (SyncSummary, bool, bool, AppError, SyncFailureStage)> {
         // A spilled delivery gets exactly the live path's one ingest attempt.
         let result = self
             .ingest_received_delivery_once(
@@ -3332,7 +3321,12 @@ impl AppClient {
             )
             .await;
         self.settle_spilled_delivery_with(Some(&delivery));
-        result.map(|(summary, _, _, _)| summary)
+        result
+            .map(|(summary, _, _, _)| summary)
+            .map_err(|(summary, _, _, error, _)| {
+                self.pending_applied_sync_summary.merge(*summary);
+                error
+            })
     }
 
     /// Admit one delivery a comparison fetched through the ordinary ingest
@@ -3399,7 +3393,7 @@ impl AppClient {
         self.ingest_received_delivery_once(delivery, false, false, inventory_write, flush)
             .await
             .map_err(|(summary, _, routes_dirty, error, stage)| {
-                self.pending_applied_sync_summary.merge(summary);
+                self.pending_applied_sync_summary.merge(*summary);
                 self.pending_runtime_group_subscription_refresh |= routes_dirty;
                 (error, matches!(stage, SyncFailureStage::StatePersist))
             })
@@ -3449,7 +3443,7 @@ impl AppClient {
             Option<InventoryRecord>,
             bool,
         ),
-        (SyncSummary, bool, bool, AppError, SyncFailureStage),
+        (Box<SyncSummary>, bool, bool, AppError, SyncFailureStage),
     > {
         let cursor_before_secs = self.state.last_transport_timestamp;
         let mut summary = SyncSummary::default();
@@ -3457,7 +3451,7 @@ impl AppClient {
         let event_id = hex::encode(message_id.as_slice());
         let mut receipts = self.transport_receipts().map_err(|error| {
             (
-                SyncSummary::default(),
+                Box::default(),
                 false,
                 false,
                 error,
@@ -3467,7 +3461,7 @@ impl AppClient {
         if skip_already_held {
             let skipped = receipts.skips(delivery).map_err(|error| {
                 (
-                    SyncSummary::default(),
+                    Box::default(),
                     false,
                     false,
                     error,
@@ -3491,7 +3485,7 @@ impl AppClient {
                 // Projection may have repaired an older durable prefix before
                 // this delivery failed. Its caller owns that prefix now.
                 (
-                    std::mem::take(&mut summary),
+                    Box::new(std::mem::take(&mut summary)),
                     false,
                     false,
                     error,
@@ -3535,7 +3529,7 @@ impl AppClient {
             let promote = if live_cursor {
                 self.live_cursor_promotion_ready().await.map_err(|error| {
                     (
-                        summary.clone(),
+                        Box::new(std::mem::take(&mut summary)),
                         true,
                         routes_dirty,
                         error,
@@ -3557,7 +3551,7 @@ impl AppClient {
                         self.abandon_transport_cursor(sealed);
                     }
                     return Err((
-                        summary,
+                        Box::new(summary),
                         true,
                         routes_dirty,
                         error,
@@ -3575,7 +3569,7 @@ impl AppClient {
                 Ok(refresh) => refresh,
                 Err(error) => {
                     return Err((
-                        summary,
+                        Box::new(summary),
                         true,
                         routes_dirty,
                         error,
@@ -3598,7 +3592,7 @@ impl AppClient {
                         self.abandon_transport_cursor(sealed);
                     }
                     return Err((
-                        summary,
+                        Box::new(summary),
                         true,
                         routes_dirty,
                         error,
@@ -10272,7 +10266,7 @@ mod tests {
                 ..SyncSummary::default()
             };
             let error = incomplete_full_history_repair(partial.clone(), reason, false);
-            assert_eq!(error.partial_summary, partial);
+            assert_eq!(*error.partial_summary, partial);
             assert!(
                 error.source.to_string().contains(reason.as_str()),
                 "the caller must be able to distinguish why the repair stayed incomplete",
@@ -10310,7 +10304,7 @@ mod tests {
                     delivery_loss_pending: false,
                 } if reason == expected
             ));
-            assert_eq!(error.partial_summary, SyncSummary::default());
+            assert_eq!(*error.partial_summary, SyncSummary::default());
         }
     }
 
@@ -10347,7 +10341,7 @@ mod tests {
         );
         // The repair checkpoints nothing of the live tail: the durable prefix
         // stays buffered for the next checkpoint instead of being dropped.
-        let mut buffered = failure.partial_summary;
+        let mut buffered = *failure.partial_summary;
         buffered.merge(std::mem::take(&mut client.pending_failed_sync_summary));
         assert_eq!(buffered, ingested);
     }
