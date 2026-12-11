@@ -264,6 +264,12 @@ impl AppClient {
         if let Some(expiry) = self.runtime.private_key_packages_next_expiry()? {
             at(expiry);
         }
+        if !self.runtime.maintenance_is_paused()
+            && self.maintenance_passes()? == super::MaintenancePasses::Run
+            && let Some(next) = self.app.relay_list_replication_due_at(&self.state.label)?
+        {
+            at(next);
+        }
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         if let Some(expiry) = storage.received_private_key_packages_next_expiry()? {
             at(expiry);

@@ -584,6 +584,7 @@ impl MarmotAppRuntime {
                 return;
             }
             let started_at = Instant::now();
+            let started_unix = crate::unix_now_seconds();
             let Some(result) = gate
                 .attempt(
                     self.accounts.continue_generated_account_setup(
@@ -608,9 +609,22 @@ impl MarmotAppRuntime {
                 Err(_) if gate.end_if(gone) => return,
                 Err(error) => error,
             };
-            failures += 1;
-            let final_attempt = failures == GENERATED_SETUP_BACKGROUND_MAX_ATTEMPTS;
-            let status = if final_attempt {
+            // This attempt's relay-list pass found no advertised relay serving
+            // the lists (mdk#4202): no attempt limit, wait on its backoff.
+            let relay_wait = self
+                .accounts
+                .app
+                .relay_list_replication_retry_at(&account.label)
+                .filter(|at| *at > started_unix)
+                .map(|at| Duration::from_secs(at.saturating_sub(crate::unix_now_seconds())));
+            if relay_wait.is_none() {
+                failures += 1;
+            }
+            let final_attempt =
+                relay_wait.is_none() && failures == GENERATED_SETUP_BACKGROUND_MAX_ATTEMPTS;
+            let status = if relay_wait.is_some() {
+                "waiting for relays"
+            } else if final_attempt {
                 "deferred"
             } else {
                 "retry scheduled"
@@ -627,6 +641,10 @@ impl MarmotAppRuntime {
                 }));
             if final_attempt {
                 return;
+            }
+            if let Some(wait) = relay_wait {
+                tokio::time::sleep(wait).await;
+                continue;
             }
             let multiplier = 1_u32
                 .checked_shl(u32::try_from(failures - 1).unwrap_or(u32::MAX))

@@ -2299,6 +2299,47 @@ fn replaceable_record_floors_only_advance_and_survive_reopen() {
     }
 }
 
+/// Owed relay-list replication survives a reopen as owner-only bytes and
+/// is removed by `None` (mdk#4202).
+#[test]
+fn relay_list_replication_persists_privately_until_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(root.path());
+    let account = home.create_nostr_account().unwrap();
+    assert_eq!(home.relay_list_replication(&account.label).unwrap(), None);
+
+    home.set_relay_list_replication(&account.label, Some(b"owed"))
+        .unwrap();
+    let reopened = AccountHome::open(root.path());
+    assert_eq!(
+        reopened
+            .relay_list_replication(&account.account_id_hex)
+            .unwrap()
+            .as_deref(),
+        Some(&b"owed"[..])
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        file_mode(
+            &reopened
+                .account_dir(&account.label)
+                .join("relay-list-replication.json")
+        ),
+        0o600
+    );
+
+    reopened
+        .set_relay_list_replication(&account.label, None)
+        .unwrap();
+    reopened
+        .set_relay_list_replication(&account.label, None)
+        .unwrap();
+    assert_eq!(
+        reopened.relay_list_replication(&account.label).unwrap(),
+        None
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn wipe_tombstones_directory_is_created_owner_only() {

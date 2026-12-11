@@ -5261,6 +5261,12 @@ impl MarmotAppRuntime {
         self.accounts.run_due_maintenance(account_ref).await
     }
 
+    /// Wait for every background generated setup task to end on its own.
+    #[cfg(test)]
+    pub(crate) async fn join_generated_setup_tasks_for_test(&self) {
+        self.setup.join_generated_setup_tasks_for_test().await;
+    }
+
     pub async fn account_key_packages(
         &self,
         account_ref: &str,
@@ -10149,6 +10155,7 @@ impl AccountManager {
                         "could not prepare resumed public indexer copy"
                     ),
                 }
+                self.require_relay_lists_served(&account.label).await?;
                 return Ok((status, Some(profile)));
             }
             // The durable publication phase is authoritative, but the local
@@ -10206,7 +10213,26 @@ impl AccountManager {
         if let Some(copy) = publication.indexer_copy {
             self.app.spawn_public_indexer_copy(copy);
         }
+        self.require_relay_lists_served(&account.label).await?;
         Ok((publication.status, Some(publication.profile)))
+    }
+
+    /// Fail, leaving setup to retry, until an advertised relay is seen serving
+    /// both acknowledged relay lists (mdk#4202). Retries read back the same
+    /// signed lists; they never publish new ones.
+    async fn require_relay_lists_served(&self, label: &str) -> Result<(), AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        match self.app.replicate_relay_lists(label).await? {
+            // No record (a setup from before mdk#4202, or a damaged file)
+            // holds no signed lists to check: finish on the acknowledgements.
+            crate::relay_list_replication::RelayListAvailability::Served
+            | crate::relay_list_replication::RelayListAvailability::Untracked => Ok(()),
+            crate::relay_list_replication::RelayListAvailability::Unconfirmed => {
+                Err(AppError::Publish(
+                    "no advertised relay serves the account's relay lists yet".into(),
+                ))
+            }
+        }
     }
 
     fn setup_failure_can_roll_back(

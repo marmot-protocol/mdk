@@ -198,7 +198,13 @@ version.
 
 **New accounts.** Bootstrap publishes the required NIP-65 kind `10002` and inbox kind `10050` relay-list events, a
 kind `0` profile, and an initial last-resort Marmot kind `30443` KeyPackage from a default relay set. Account setup
-requires acknowledgements from its operational relays.
+requires acknowledgements from its operational relays. Generated setup also reads both relay lists back and stays
+`Publishing`, retrying without an attempt limit, until a relay its current NIP-65 list advertises serves both: an
+acknowledgement alone is not availability. Each relay on the route or in the NIP-65 list that has not been seen serving
+a list keeps owing it, across restarts: setup and then account maintenance resend the signed event to a relay whose read
+finished without it, read back once on each start and then at most hourly, and stop once every relay serves it. A newer
+list the account signs becomes the one owed. A setup already past its bootstrap publication when the app upgraded has
+no recorded lists, and finishes on its acknowledgements as before (mdk#4202).
 
 Interactive sign-in keeps a notice before initial KeyPackage publication: signing
 in alone does not restore existing chats or messages. The historical `SingleDevice`
