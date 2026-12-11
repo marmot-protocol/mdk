@@ -110,7 +110,11 @@ pub(crate) fn open_snapshot(
 /// connection before any keyring I/O. A root without a shared store has saved
 /// nothing; reading it neither creates the store nor touches the root.
 fn read_snapshot(root: &Path) -> Result<NetworkPolicySnapshot, AppError> {
-    if !root.join(SHARED_DB_FILE).exists() {
+    if !root
+        .join(SHARED_DB_FILE)
+        .try_exists()
+        .map_err(unavailable)?
+    {
         return Ok(NetworkPolicySnapshot {
             saved: None,
             key: None,
@@ -406,7 +410,7 @@ pub fn install_network_policy(root: impl AsRef<Path>) -> Result<(), AppError> {
     select_policy(root)
 }
 
-/// What [`forget_network_policy_key`] found.
+/// What [`reset_local_root`] could determine about the network policy key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetworkPolicyKeyForget {
     /// The root has no shared store or no key: nothing was in the keyring.
@@ -414,32 +418,52 @@ pub enum NetworkPolicyKeyForget {
     /// The key was deleted and no longer reads back.
     Removed,
     /// The shared store could not be read, so the key, if any, could not be
-    /// named. A caller wiping the root can go on and report that a keyring
-    /// entry may remain; it protects nothing once the root's files are gone.
+    /// named. The files were wiped, but a keyring entry may remain.
     StoreUnreadable(String),
 }
 
-/// Delete the root's network policy key from the keyring, confirming it is
-/// gone. Call before deleting the root: the sealed credentials go with the
-/// root's files, and nothing else of the policy lives outside them. Fails when
-/// a client holds the root (stop it first: deleting a live root is wrong
-/// anyway) or when the key was named and the keyring could not delete it, so
-/// a broken shared store never blocks wiping the root.
+/// Wipe the root's data and forget its network policy key. The directory and
+/// runtime lock file remain in place: replacing the lock inode would let an
+/// opener acquire a new lock while the wipe still holds the old one. A missing
+/// root is left alone. A busy lease or failure deleting a known key stops the
+/// wipe; an unreadable shared store is reported in the outcome.
 ///
-/// Confirmation reads back through this process's view of the keyring. On
-/// Android that view is cached per process, so another process's key could be
-/// missed; MDK opens a root from one process there, and a surviving key has no
-/// ciphertext left to open once the root is deleted.
-pub fn forget_network_policy_key(
-    root: impl AsRef<Path>,
-) -> Result<NetworkPolicyKeyForget, AppError> {
-    let _guard = persist_lock();
+/// Keyring confirmation reads this process's view. Android caches that view
+/// per process, so a wrapping key written by a different process may remain.
+pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget, AppError> {
     let root = root.as_ref();
-    if !root.join(SHARED_DB_FILE).exists() {
-        return Ok(NetworkPolicyKeyForget::NoKey);
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(NetworkPolicyKeyForget::NoKey);
+        }
+        result => result?,
+    };
+    let _lease = crate::MarmotRootRuntimeLease::try_acquire(root)?;
+    let root = root.canonicalize()?;
+    if root.parent().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the filesystem root is not a Marmot data directory",
+        )
+        .into());
     }
-    let root = &resolve_root(root)?;
-    let _lease = acquire_free_lease(root)?;
+    let outcome = forget_network_policy_key(&root)?;
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        if entry.file_name() == crate::MARMOT_ROOT_RUNTIME_LOCK_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(outcome)
+}
+
+fn forget_network_policy_key(root: &Path) -> Result<NetworkPolicyKeyForget, AppError> {
+    let _guard = persist_lock();
     let key_ref = read_snapshot(root).map(|snapshot| snapshot.key);
     let key_ref = match key_ref {
         Ok(Some(key_ref)) => key_ref,

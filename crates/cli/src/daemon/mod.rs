@@ -149,6 +149,7 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
         .or_else(|| discovery_relays.first().cloned())
         .or_else(|| default_account_relays.first().cloned())
         .ok_or(crate::WnError::MissingRelay)?;
+    let _lease = marmot_app::MarmotRootRuntimeLease::try_acquire_shared(&home)?;
     let _socket_parent_guard = socket
         .parent()
         .map(|parent| prepare_socket_dir(parent, &home))

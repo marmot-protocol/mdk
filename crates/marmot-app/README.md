@@ -174,11 +174,10 @@ lease and refuses while a client holds it. With a client open, use `MarmotApp::s
 `MarmotApp::load_network_policy`: they hold the client's storage admission, so `close_storage` waits for them and refuses
 later calls, and a closed client holds no lock in the root. Loads finish their SQLite read before any keyring I/O. A
 recorded key the keyring no longer holds, after a restore without keychain items for example, fails loads closed; the
-next authenticated save replaces it. `forget_network_policy_key(root)` deletes the key from the keyring and confirms it
-is gone; call it before deleting a root, as `wn reset` does. A shared store it cannot read is reported as
-`NetworkPolicyKeyForget::StoreUnreadable` instead of failing, so a broken store never blocks the wipe; it refuses
-while a client holds the root. A save whose sealing key was replaced by a concurrent save before it committed fails
-rather than commit a credential no key opens. An existing root keeps its permissions.
+next authenticated save replaces it. `reset_local_root(root)` removes the policy key and wipes the root's data while
+holding its exclusive runtime lease. It leaves the directory and lock file in place, refuses while the root is in use,
+and reports an unreadable store as `NetworkPolicyKeyForget::StoreUnreadable` after wiping the data. A save whose
+sealing key was replaced before commit fails rather than save a credential no key can open.
 
 `tor_egress: true` is an explicit declaration that the endpoint provides Tor egress. Only then may HTTP use Tor's
 `RESOLVE` extension instead of local DNS. The returned address is still validated and pinned, and the HTTP connection

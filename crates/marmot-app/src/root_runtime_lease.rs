@@ -15,7 +15,7 @@ use crate::AppError;
 /// advisory locks attach to the inode, not the pathname.
 pub const MARMOT_ROOT_RUNTIME_LOCK_FILE: &str = ".marmot-runtime.lock";
 
-/// Exclusive, nonblocking ownership of one production Marmot root.
+/// Nonblocking ownership of one production Marmot root (exclusive by default).
 ///
 /// The kernel releases the underlying advisory lock when this value is dropped
 /// or the process exits, including abrupt iOS termination. `MarmotApp` keeps the
@@ -38,7 +38,20 @@ impl MarmotRootRuntimeLease {
     /// their I/O classification. A missing root is created owner-only; the mode
     /// of an existing externally managed root is preserved.
     pub fn try_acquire(root: impl AsRef<Path>) -> Result<Self, AppError> {
-        let root = root.as_ref();
+        Self::try_acquire_with(root.as_ref(), false)
+    }
+
+    /// Admit a CLI command or daemon without excluding other CLI operations.
+    /// This does not coordinate sessions between CLI processes; it prevents
+    /// overlap with an exclusive root operation such as a reset.
+    #[cfg(unix)]
+    pub fn try_acquire_shared(root: impl AsRef<Path>) -> Result<Self, AppError> {
+        Self::try_acquire_with(root.as_ref(), true)
+    }
+
+    fn try_acquire_with(root: &Path, shared: bool) -> Result<Self, AppError> {
+        #[cfg(not(unix))]
+        let _ = shared;
         #[cfg(unix)]
         let prepared_root = fs_private::prepare_directory_path(
             root,
@@ -50,9 +63,13 @@ impl MarmotRootRuntimeLease {
 
         #[cfg(unix)]
         {
-            match prepared_root.try_acquire_private_exclusive_file_lease(std::ffi::OsStr::new(
-                MARMOT_ROOT_RUNTIME_LOCK_FILE,
-            )) {
+            let name = std::ffi::OsStr::new(MARMOT_ROOT_RUNTIME_LOCK_FILE);
+            let lease = if shared {
+                prepared_root.try_acquire_private_shared_file_lease(name)
+            } else {
+                prepared_root.try_acquire_private_exclusive_file_lease(name)
+            };
+            match lease {
                 Ok(lease) => Ok(Self { _lease: lease }),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     Err(AppError::RuntimeBusy)

@@ -6,8 +6,8 @@ use std::path::Path;
 use transport_nostr_adapter::network_proxy::{self as proxy, NetworkPolicy, ProxyConfig};
 
 use crate::network_policy::{
-    NetworkPolicyKeyForget, NetworkPolicySave, forget_network_policy_key, install_network_policy,
-    load_network_policy, set_network_policy,
+    NetworkPolicyKeyForget, NetworkPolicySave, install_network_policy, load_network_policy,
+    reset_local_root, set_network_policy,
 };
 
 const STEP: &str = "WN_NETWORK_POLICY_TEST_STEP";
@@ -482,7 +482,7 @@ fn forgetting_the_key_removes_it_from_the_keyring() {
     install_mock_keyring();
     let missing = root.join("never-created");
     assert_eq!(
-        forget_network_policy_key(&missing).unwrap(),
+        reset_local_root(&missing).unwrap(),
         NetworkPolicyKeyForget::NoKey
     );
     assert!(!missing.exists());
@@ -490,7 +490,7 @@ fn forgetting_the_key_removes_it_from_the_keyring() {
     let service = "mdk-test-network-policy-forget";
     set_network_policy(&root, service, &required()).unwrap();
     assert_eq!(
-        forget_network_policy_key(&root).unwrap(),
+        reset_local_root(&root).unwrap(),
         NetworkPolicyKeyForget::NoKey
     );
 
@@ -499,10 +499,11 @@ fn forgetting_the_key_removes_it_from_the_keyring() {
     let keys = marmot_account::NetworkPolicyKeyStore::new(service).unwrap();
     assert!(keys.read(&key.key_id).unwrap().is_some());
     assert_eq!(
-        forget_network_policy_key(&root).unwrap(),
+        reset_local_root(&root).unwrap(),
         NetworkPolicyKeyForget::Removed
     );
     assert!(keys.read(&key.key_id).unwrap().is_none());
+    assert!(!root.join("shared.sqlite3").exists());
 }
 
 /// A shared store that cannot be read must not block wiping the root: the
@@ -512,7 +513,7 @@ fn forgetting_reports_an_unreadable_store_instead_of_failing() {
     let dir = tempfile::tempdir().unwrap();
     fs_private::write_private(&dir.path().join("shared.sqlite3"), b"not a database").unwrap();
     assert!(matches!(
-        forget_network_policy_key(dir.path()).unwrap(),
+        reset_local_root(dir.path()).unwrap(),
         NetworkPolicyKeyForget::StoreUnreadable(_)
     ));
 }
@@ -675,12 +676,10 @@ fn an_existing_root_keeps_its_permissions() {
     );
 }
 
-/// Forgetting the key of a root a client holds is refused rather than
-/// reported as an unreadable store: deleting a live root is wrong, and the
-/// key could be named once the client stops.
+/// A reset must leave an exclusively owned root and its saved policy intact.
 #[test]
-fn forgetting_refuses_while_a_client_holds_the_root() {
-    const TEST: &str = "network_policy_tests::forgetting_refuses_while_a_client_holds_the_root";
+fn reset_refuses_while_a_client_holds_the_root() {
+    const TEST: &str = "network_policy_tests::reset_refuses_while_a_client_holds_the_root";
     let Some((_, root)) = step() else {
         let dir = tempfile::tempdir().unwrap();
         run_step(TEST, "run", dir.path());
@@ -689,12 +688,16 @@ fn forgetting_refuses_while_a_client_holds_the_root() {
     set_network_policy(&root, SERVICE, &NetworkPolicy::Off).unwrap();
     let lease = crate::MarmotRootRuntimeLease::try_acquire(&root).unwrap();
     assert!(matches!(
-        forget_network_policy_key(&root),
-        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+        reset_local_root(&root),
+        Err(crate::AppError::RuntimeBusy)
     ));
     drop(lease);
     assert_eq!(
-        forget_network_policy_key(&root).unwrap(),
+        load_network_policy(&root).unwrap(),
+        Some(NetworkPolicy::Off)
+    );
+    assert_eq!(
+        reset_local_root(&root).unwrap(),
         NetworkPolicyKeyForget::NoKey
     );
 }

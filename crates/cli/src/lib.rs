@@ -10,7 +10,7 @@ use clap::Parser;
 use marmot_account::AccountHome;
 use marmot_app::{
     AccountRelayListStatus, AppError, AppGroupRecord, ChatListRow, MarmotApp, MarmotAppConfig,
-    SelfMembership, UserProfileMetadata,
+    MarmotRootRuntimeLease, SelfMembership, UserProfileMetadata,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -722,12 +722,19 @@ async fn execute_inner(
     // network policy that cannot be read must not block viewing settings or
     // wiping local data.
     match command {
+        Command::Settings {
+            command: SettingsCommand::Show,
+        } => {
+            return commands::settings::settings_command(&home, SettingsCommand::Show);
+        }
         Command::Settings { command } => {
+            let _lease = MarmotRootRuntimeLease::try_acquire_shared(&home)?;
             return commands::settings::settings_command(&home, command);
         }
         Command::Reset { confirm } => return reset_command(&home, confirm),
         _ => {}
     }
+    let _lease = MarmotRootRuntimeLease::try_acquire_shared(&home)?;
     let secret_store = resolve_secret_store(cli.secret_store)?;
     let keychain_service = resolve_keychain_service(cli.keychain_service);
     let runtime_info = CliRuntimeInfo {
@@ -1097,7 +1104,7 @@ fn reset_command(home: &Path, confirm: bool) -> Result<CommandOutput, WnError> {
     // whose keyring delete fails leaves the root intact to try again rather
     // than a key nothing references. A shared store that cannot be read never
     // blocks the wipe: the key, if any, protects nothing once the files go.
-    let warning = match marmot_app::forget_network_policy_key(home)? {
+    let warning = match marmot_app::reset_local_root(home)? {
         marmot_app::NetworkPolicyKeyForget::NoKey | marmot_app::NetworkPolicyKeyForget::Removed => {
             None
         }
@@ -1105,12 +1112,7 @@ fn reset_command(home: &Path, confirm: bool) -> Result<CommandOutput, WnError> {
             "could not read the network policy store ({details}); a network policy key may remain in the platform keyring"
         )),
     };
-    match std::fs::remove_dir_all(home) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    let mut plain = format!("deleted {}", home.display());
+    let mut plain = format!("deleted local data in {}", home.display());
     if let Some(warning) = &warning {
         plain.push_str("\nwarning: ");
         plain.push_str(warning);
@@ -1745,7 +1747,55 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&reset.stdout).expect("json");
         assert_eq!(value["result"]["deleted"], true, "{value}");
         assert!(value["result"]["warning"].is_string(), "{value}");
-        assert!(!home.exists());
+        assert!(!home.join("shared.sqlite3").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_refuses_an_owned_root_before_the_database_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+        let data = home.path().join("dev").join("settings.json");
+        super::write_private_file(&data, b"{}").unwrap();
+
+        assert!(super::reset_command(home.path(), true).is_err());
+        assert!(data.is_file());
+        assert!(matches!(
+            marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()),
+            Err(marmot_app::AppError::RuntimeBusy)
+        ));
+        drop(owner);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_preserves_the_runtime_lock_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+        let lock = home.path().join(marmot_app::MARMOT_ROOT_RUNTIME_LOCK_FILE);
+        let inode = lock.metadata().unwrap().ino();
+        drop(owner);
+        super::write_private_file(&home.path().join("dev").join("settings.json"), b"{}").unwrap();
+
+        super::reset_command(home.path(), true).unwrap();
+        assert!(!home.path().join("dev").exists());
+        let owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+        assert_eq!(lock.metadata().unwrap().ino(), inode);
+        drop(owner);
+    }
+
+    #[tokio::test]
+    async fn direct_command_cannot_open_a_root_during_exclusive_maintenance() {
+        let home = tempfile::tempdir().unwrap();
+        let _owner = marmot_app::MarmotRootRuntimeLease::try_acquire(home.path()).unwrap();
+        let cli = Cli::try_parse_from(account_list_args(home.path(), None)).unwrap();
+        assert!(matches!(
+            super::execute_inner(cli, None, None).await,
+            Err(WnError::App(marmot_app::AppError::RuntimeBusy))
+        ));
+        assert!(!home.path().join("shared.sqlite3").exists());
     }
 
     /// `WN_DEVICE_GROUPS` turns device groups off only with an explicit off

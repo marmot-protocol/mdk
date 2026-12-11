@@ -337,6 +337,12 @@ pub(crate) async fn start_daemon(
         );
     }
 
+    // Keep reset out while preparing the log and handing ownership to wnd.
+    let _lease = match marmot_app::MarmotRootRuntimeLease::try_acquire_shared(home) {
+        Ok(lease) => lease,
+        Err(err) => return crate::command_output_result(cli.json, Err(err.into())),
+    };
+
     let executable = match daemon_executable() {
         Ok(path) => path,
         Err(err) => {
