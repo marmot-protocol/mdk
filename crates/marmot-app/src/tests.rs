@@ -12686,6 +12686,85 @@ fn cached_identity_page_acquires_directory_handles_once_for_100_ids() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_profiles_batches_single_query_and_routes_to_write_and_peer_relays() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut app = MarmotApp::with_relay(dir.path(), "wss://default-dir.example");
+    app.inner_mut().relay_plane =
+        MarmotRelayPlane::new_with_directory_fetcher_for_test(None, relay, fetcher.clone(), false);
+
+    // Seed alice's cached NIP-65 list with one write relay and one read-only relay:
+    // `nip65.relays` holds the write-capable subset, while `read_relays` is excluded.
+    let mut alice_entry = test_directory_record(&alice.account_id_hex, "Alice", 1);
+    alice_entry.relay_lists.nip65.relays = vec!["wss://alice-write.example".to_owned()];
+    alice_entry.relay_lists.nip65.read_relays = vec!["wss://alice-read-only.example".to_owned()];
+    app.directory()
+        .save_directory_entry_for_test(&alice_entry)
+        .unwrap();
+
+    // Seed peer_b with its own cached NIP-65 outbox relay.
+    let peer_a = format!("{:064x}", 0x11);
+    let peer_b = format!("{:064x}", 0x22);
+    let mut peer_b_entry = test_directory_record(&peer_b, "Peer B Cached", 1);
+    peer_b_entry.relay_lists.nip65.relays = vec![
+        "wss://peer-b-outbox.example".to_owned(),
+        "ws://127.0.0.1:9999".to_owned(),
+    ];
+    app.directory()
+        .save_directory_entry_for_test(&peer_b_entry)
+        .unwrap();
+
+    let runtime = app.runtime();
+    let rows = runtime
+        .refresh_profiles_for_account_ids(
+            &alice.label,
+            &[
+                peer_b.clone(),
+                "not-a-pubkey".to_owned(),
+                peer_a.clone(),
+                peer_b.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].account_id_hex.as_deref(), Some(peer_b.as_str()));
+    assert_eq!(rows[1].account_id_hex, None);
+    assert_eq!(rows[2].account_id_hex.as_deref(), Some(peer_a.as_str()));
+    assert_eq!(rows[3].account_id_hex.as_deref(), Some(peer_b.as_str()));
+
+    let requests = fetcher.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "batch must issue a single directory fetch, not one per peer"
+    );
+    let req = &requests[0];
+    assert_eq!(req.queries.len(), 1);
+    assert_eq!(req.queries[0].kind, 0);
+    assert_eq!(
+        req.queries[0].authors,
+        vec![peer_a.clone(), peer_b.clone()],
+        "authors must be sorted, deduplicated, and exclude invalid IDs"
+    );
+    let endpoints: Vec<&str> = req.endpoints.iter().map(|e| e.0.as_str()).collect();
+    assert!(endpoints.contains(&"wss://default-dir.example"));
+    assert!(endpoints.contains(&"wss://alice-write.example"));
+    assert!(endpoints.contains(&"wss://peer-b-outbox.example"));
+    assert!(
+        !endpoints.contains(&"wss://alice-read-only.example"),
+        "read-only NIP-65 relays must not be queried for kind:0"
+    );
+    assert!(
+        !endpoints.contains(&"ws://127.0.0.1:9999"),
+        "unsafe loopback peer relays must be filtered out"
+    );
+}
+
 #[test]
 fn warm_directory_storage_opens_shared_and_local_directory_handles() {
     let dir = tempfile::tempdir().unwrap();

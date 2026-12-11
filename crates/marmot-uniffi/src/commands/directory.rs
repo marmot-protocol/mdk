@@ -209,9 +209,10 @@ impl Marmot {
 
     /// Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in a
     /// single batched relay query using MDK-selected relays for `account_ref`
-    /// (configured directory/default relays plus the account's safe NIP-65
-    /// relays), then return the refreshed cached identity projections in input
-    /// order. Duplicates are preserved; invalid IDs become rows with
+    /// (configured directory/default relays, the account's safe NIP-65 write
+    /// relays, and cached safe NIP-65 write relays for the requested peers),
+    /// then return the refreshed cached identity projections in input order.
+    /// Duplicates are preserved; invalid IDs become rows with
     /// `account_id_hex = None` rather than failing the batch. Passing more
     /// than 100 IDs fails with `InvalidCachedIdentityPage`.
     pub async fn refresh_profiles(
@@ -219,11 +220,6 @@ impl Marmot {
         account_ref: String,
         account_id_hexes: Vec<String>,
     ) -> Result<Vec<CachedIdentityProjectionFfi>, MarmotKitError> {
-        if account_id_hexes.len() > marmot_app::MAX_CACHED_IDENTITY_PAGE_SIZE {
-            return Err(MarmotKitError::InvalidCachedIdentityPage {
-                max_accounts: marmot_app::MAX_CACHED_IDENTITY_PAGE_SIZE as u64,
-            });
-        }
         Ok(self
             .runtime
             .refresh_profiles_for_account_ids(&account_ref, &account_id_hexes)
@@ -821,15 +817,18 @@ mod tests {
     async fn refresh_profiles_batches_fetches_and_returns_ordered_projections() {
         let dir_relay = MockRelay::run().await.expect("start directory mock relay");
         let dir_url = dir_relay.url().await.to_string();
-        let nip65_relay = MockRelay::run().await.expect("start nip65 mock relay");
-        let nip65_url = nip65_relay.url().await.to_string();
+        let peer_outbox_relay = MockRelay::run()
+            .await
+            .expect("start peer outbox mock relay");
+        let peer_outbox_url = peer_outbox_relay.url().await.to_string();
 
-        let seed_peer = |relay_url: String, name: &'static str, display_name: &'static str| async move {
-            let root = tempfile::tempdir().expect("peer tempdir");
-            let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
+        // Bob publishes his kind:0 profile on the configured directory relay.
+        let bob_hex = {
+            let root = tempfile::tempdir().expect("bob tempdir");
+            let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
             let runtime = app.runtime();
             let kit = Marmot { app, runtime };
-            let endpoint = TransportEndpoint(relay_url.clone());
+            let endpoint = TransportEndpoint(dir_url.clone());
             let created = kit
                 .runtime
                 .create_identity(AccountSetupRequest {
@@ -840,25 +839,67 @@ mod tests {
                     ..AccountSetupRequest::default()
                 })
                 .await
-                .expect("create peer identity");
-            let peer_hex = created.account.account_id_hex;
+                .expect("create bob identity");
+            let hex = created.account.account_id_hex;
             kit.publish_user_profile(
-                peer_hex.clone(),
+                hex.clone(),
                 UserProfileMetadataFfi {
-                    name: Some(name.to_owned()),
-                    display_name: Some(display_name.to_owned()),
+                    name: Some("bob".to_owned()),
+                    display_name: Some("Bob Dir".to_owned()),
                     ..Default::default()
                 },
                 Vec::new(),
-                vec![relay_url],
+                vec![dir_url.clone()],
             )
             .await
-            .expect("publish peer profile");
-            peer_hex
+            .expect("publish bob profile");
+            hex
         };
 
-        let peer_dir_hex = seed_peer(dir_url.clone(), "bob", "Bob Dir").await;
-        let peer_nip65_hex = seed_peer(nip65_url.clone(), "carol", "Carol Nip65").await;
+        // Carol publishes her kind:0 profile ONLY on her own NIP-65 outbox relay
+        // (not on `dir_relay` and not on the requester's relays), and advertises
+        // that outbox relay in her NIP-65 relay list on `dir_relay`.
+        let carol_hex = {
+            let root = tempfile::tempdir().expect("carol tempdir");
+            let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
+            let runtime = app.runtime();
+            let kit = Marmot { app, runtime };
+            let endpoint = TransportEndpoint(dir_url.clone());
+            let created = kit
+                .runtime
+                .create_identity(AccountSetupRequest {
+                    default_relays: vec![endpoint.clone()],
+                    bootstrap_relays: vec![endpoint],
+                    publish_missing_relay_lists: false,
+                    publish_initial_key_package: false,
+                    ..AccountSetupRequest::default()
+                })
+                .await
+                .expect("create carol identity");
+            let label = created.account.label;
+            let hex = created.account.account_id_hex;
+            kit.runtime
+                .set_account_nip65_relays(
+                    &label,
+                    vec![TransportEndpoint(peer_outbox_url.clone())],
+                    vec![TransportEndpoint(dir_url.clone())],
+                )
+                .await
+                .expect("publish carol nip65 list to dir_relay");
+            kit.publish_user_profile(
+                hex.clone(),
+                UserProfileMetadataFfi {
+                    name: Some("carol".to_owned()),
+                    display_name: Some("Carol Outbox".to_owned()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                vec![peer_outbox_url.clone()],
+            )
+            .await
+            .expect("publish carol profile only to peer_outbox_relay");
+            hex
+        };
 
         let root = tempfile::tempdir().expect("tempdir");
         let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
@@ -874,14 +915,14 @@ mod tests {
             .await
             .expect("create account")
             .account;
-        kit.runtime
-            .set_account_nip65_relays(
-                &account.label,
-                vec![TransportEndpoint(nip65_url)],
-                vec![TransportEndpoint(dir_url)],
-            )
+
+        // Cache Carol's NIP-65 relay list in the requester's directory so MDK
+        // knows her outbox relay without the host passing any relay list.
+        let carol_lists = kit
+            .refresh_user_relay_lists(carol_hex.clone(), vec![dir_url])
             .await
-            .expect("set account nip65 relays");
+            .expect("cache carol nip65 relay list");
+        assert!(carol_lists.nip65.relays.contains(&peer_outbox_url));
 
         // Oversized page fails before network work.
         let oversized = vec!["00".repeat(32); marmot_app::MAX_CACHED_IDENTITY_PAGE_SIZE + 1];
@@ -906,7 +947,7 @@ mod tests {
         );
 
         let before = kit
-            .cached_identity_projections(vec![peer_dir_hex.clone(), peer_nip65_hex.clone()])
+            .cached_identity_projections(vec![bob_hex.clone(), carol_hex.clone()])
             .expect("cached before refresh");
         assert!(before[0].profile.is_none());
         assert!(before[1].profile.is_none());
@@ -915,20 +956,17 @@ mod tests {
             .refresh_profiles(
                 account.label.clone(),
                 vec![
-                    peer_dir_hex.clone(),
+                    bob_hex.clone(),
                     "not-a-pubkey".to_owned(),
-                    peer_nip65_hex.clone(),
-                    peer_dir_hex.clone(),
+                    carol_hex.clone(),
+                    bob_hex.clone(),
                 ],
             )
             .await
             .expect("batched refresh_profiles");
 
         assert_eq!(rows.len(), 4);
-        assert_eq!(
-            rows[0].account_id_hex.as_deref(),
-            Some(peer_dir_hex.as_str())
-        );
+        assert_eq!(rows[0].account_id_hex.as_deref(), Some(bob_hex.as_str()));
         assert_eq!(rows[0].resolved_name.as_deref(), Some("Bob Dir"));
         assert!(rows[0].profile.is_some());
 
@@ -936,17 +974,11 @@ mod tests {
         assert_eq!(rows[1].account_id_hex, None);
         assert!(rows[1].profile.is_none());
 
-        assert_eq!(
-            rows[2].account_id_hex.as_deref(),
-            Some(peer_nip65_hex.as_str())
-        );
-        assert_eq!(rows[2].resolved_name.as_deref(), Some("Carol Nip65"));
+        assert_eq!(rows[2].account_id_hex.as_deref(), Some(carol_hex.as_str()));
+        assert_eq!(rows[2].resolved_name.as_deref(), Some("Carol Outbox"));
         assert!(rows[2].profile.is_some());
 
-        assert_eq!(
-            rows[3].account_id_hex.as_deref(),
-            Some(peer_dir_hex.as_str())
-        );
+        assert_eq!(rows[3].account_id_hex.as_deref(), Some(bob_hex.as_str()));
         assert_eq!(rows[3].resolved_name.as_deref(), Some("Bob Dir"));
     }
 }
