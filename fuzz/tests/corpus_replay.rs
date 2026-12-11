@@ -687,7 +687,7 @@ fn marmot_markdown_corpus_replays_through_received_message_conversion() {
         "unexpected failure: {:?}",
         report.failure
     );
-    assert!(report.corpus_seeds >= 16);
+    assert!(report.corpus_seeds >= 17);
 }
 
 #[test]
