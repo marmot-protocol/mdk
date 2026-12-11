@@ -670,7 +670,7 @@ mod observer_tests {
 mod tests {
     use crate::MarmotApp;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_relays_keep_member_lookups_off_public_indexers() {
         let root = tempfile::tempdir().unwrap();
         let public = MarmotApp::with_relays(root.path(), vec!["wss://relay.example".into()]);
