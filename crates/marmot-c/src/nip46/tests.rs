@@ -667,7 +667,7 @@ fn nip46_live_lifecycle() {
         unsafe { account_snapshot(&client) },
         (user.public_key().to_hex(), true, false)
     );
-    for expected in [450, 30_443] {
+    for expected in [450, 490, 30_443] {
         assert!(
             observed
                 .lock()

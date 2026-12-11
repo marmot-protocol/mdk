@@ -3485,3 +3485,58 @@ fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
     assert!(alice_new_reqs.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
     assert_eq!(carol_new_reqs, alice_new_reqs);
 }
+
+#[test]
+fn key_package_metadata_exposes_pq_pubkey_and_push_v2_advertisement() {
+    let seed = b"kp-meta-v3";
+    let clock = FixedClock::at(TEST_EPOCH_REUSE_BASE);
+
+    let storage_no_push = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut engine_no_push = build_engine(
+        seed,
+        storage_no_push,
+        ProofMode::Dual,
+        default_group_components(),
+        base_registry(),
+        clock.clone(),
+    );
+    assert!(!engine_no_push.advertises_push_v2());
+    assert_eq!(
+        engine_no_push.own_account_proof_set(DEFAULT_CIPHERSUITE),
+        (true, true)
+    );
+    let expected_pq = engine_no_push
+        .own_account_pq_pubkey(DEFAULT_CIPHERSUITE)
+        .expect("dual engine exposes pq_pubkey");
+    let kp_no_push = engine_no_push.fresh_key_package().unwrap();
+    let meta_no_push = cgka_engine::key_package_metadata(&kp_no_push).unwrap();
+    assert_eq!(
+        meta_no_push.pq_pubkey.as_deref(),
+        Some(expected_pq.as_slice())
+    );
+    assert!(!meta_no_push.push_v2_advertised);
+
+    let mut push_registry = base_registry();
+    push_registry.register(
+        Feature("push-notifications-v2"),
+        CapabilityRequirement {
+            requires: cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY,
+            level: RequirementLevel::Optional,
+            description: "marmot-push-v2 leaf capability",
+        },
+    );
+    let storage_push = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut engine_push = build_engine(
+        seed,
+        storage_push,
+        ProofMode::Dual,
+        default_group_components(),
+        push_registry,
+        clock,
+    );
+    assert!(engine_push.advertises_push_v2());
+    let kp_push = engine_push.fresh_key_package().unwrap();
+    let meta_push = cgka_engine::key_package_metadata(&kp_push).unwrap();
+    assert!(meta_push.push_v2_advertised);
+    assert_eq!(meta_push.pq_pubkey.as_deref(), Some(expected_pq.as_slice()));
+}

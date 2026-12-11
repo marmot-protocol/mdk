@@ -461,7 +461,8 @@ async fn a_request_or_hand_off_that_reached_no_one_is_sent_again() {
     assert_eq!(group_messages_since(&devices.relay, before), 1);
     assert!(requested_at(&devices.laptop).is_some());
 
-    // The phone answers in two hand-offs; every relay refuses the first.
+    // The phone answers in several hand-offs (each within the 28 KiB raw
+    // cap); every relay refuses the first.
     deliver_all(&mut devices.phone, &devices.relay).await;
     let unqueued = |phone: &AppClient| {
         issued(phone)
@@ -473,12 +474,17 @@ async fn a_request_or_hand_off_that_reached_no_one_is_sent_again() {
     devices.relay.reject_next_publish();
     let before = devices.relay.published_events.lock().unwrap().len();
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(unqueued(&devices.phone), MAX_HAND_OFF_KEY_PACKAGES);
-    assert_eq!(group_messages_since(&devices.relay, before), 1);
+    let refused = unqueued(&devices.phone);
+    assert!(
+        (1..=MAX_HAND_OFF_KEY_PACKAGES).contains(&refused),
+        "{refused}"
+    );
+    let sent = group_messages_since(&devices.relay, before);
+    assert!(sent >= 1, "the other hand-offs went out");
     devices.phone.run_due_maintenance().await.unwrap();
     assert_eq!(unqueued(&devices.phone), 0);
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(group_messages_since(&devices.relay, before), 2);
+    assert_eq!(group_messages_since(&devices.relay, before), sent + 1);
 
     deliver_all(&mut devices.laptop, &devices.relay).await;
     assert_eq!(received_from(&devices.laptop, &phone_slot).len(), 40);

@@ -23,8 +23,9 @@ use crate::secret_store::{
 };
 
 const ACCOUNT_RECORD_FILE: &str = "account.json";
-const EXTERNAL_DATABASE_CREDENTIAL_PREFIX: &str = ".external-sqlcipher/";
-const NIP46_CREDENTIAL_PREFIX: &str = ".nip46-client/";
+pub(crate) const EXTERNAL_DATABASE_CREDENTIAL_PREFIX: &str = ".external-sqlcipher/";
+pub(crate) const NIP46_CREDENTIAL_PREFIX: &str = ".nip46-client/";
+pub(crate) const ACCOUNT_PQ_IDENTITY_CREDENTIAL_PREFIX: &str = ".pq-identity-mldsa44/";
 const NIP46_SESSION_FILE: &str = ".nip46-session.json";
 const NIP46_REMOVING_FILE: &str = ".nip46-session-removing.json";
 const MAX_NIP46_RECORD_BYTES: u64 = 128 * 1024;
@@ -392,6 +393,12 @@ struct PendingCredentialCleanup {
     tombstone_name: Option<String>,
     remove_signing_secret: bool,
     remove_external_database_secret: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    remove_pq_identity_secret: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl PendingCredentialCleanup {
@@ -399,6 +406,7 @@ impl PendingCredentialCleanup {
         self.tombstone_name.is_some()
             || self.remove_signing_secret
             || self.remove_external_database_secret
+            || self.remove_pq_identity_secret
     }
 
     fn is_valid(&self) -> bool {
@@ -463,6 +471,18 @@ struct StoredKeySecurity {
 
 fn external_database_credential(account: &AccountSummary) -> AccountSummary {
     synthetic_credential(account, EXTERNAL_DATABASE_CREDENTIAL_PREFIX)
+}
+
+/// Keyed by account id as well as label, so a later account that reuses a
+/// wiped account's label never finds, and adopts, that account's seed.
+fn pq_identity_credential(account: &AccountSummary) -> AccountSummary {
+    synthetic_credential(
+        account,
+        &format!(
+            "{ACCOUNT_PQ_IDENTITY_CREDENTIAL_PREFIX}{}-",
+            account.account_id_hex
+        ),
+    )
 }
 
 fn synthetic_credential(account: &AccountSummary, prefix: &str) -> AccountSummary {
@@ -1335,6 +1355,84 @@ impl AccountHome {
         Ok(Zeroizing::new(secret))
     }
 
+    /// The account's stored `ML-DSA-44` (`0x8011`) seed, or `None` when the
+    /// secret store holds none.
+    pub fn pq_identity_seed(
+        &self,
+        account_ref: &str,
+    ) -> AccountHomeResult<Option<Zeroizing<[u8; 32]>>> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let account = self.account(account_ref)?;
+        if !account.can_sign() {
+            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
+        }
+        self.load_pq_identity_seed_locked(&pq_identity_credential(&account))
+    }
+
+    /// Load this account's `ML-DSA-44` (`0x8011`) seed from the secret store,
+    /// or generate one from the OS CSPRNG (never from the `nsec`) when the
+    /// store holds none. A store that cannot answer, such as a locked vault,
+    /// fails the call instead of minting a key. A seed that is truly gone is
+    /// replaced, and peers that pinned the old key see a key change to accept.
+    pub fn ensure_pq_identity_seed(
+        &self,
+        account_ref: &str,
+    ) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let account = self.account(account_ref)?;
+        if !account.can_sign() {
+            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
+        }
+        let cred = pq_identity_credential(&account);
+        if let Some(seed) = self.load_pq_identity_seed_locked(&cred)? {
+            return Ok(seed);
+        }
+        let mut seed = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut *seed)
+            .map_err(|err| AccountHomeError::SecretStore(format!("OS CSPRNG failed: {err}")))?;
+        let stored = self
+            .secret_store
+            .write_raw_secret(&cred, &seed)
+            .and_then(|()| self.secret_store.load_raw_secret(&cred))
+            .and_then(|stored| {
+                if stored.as_slice() == seed.as_slice() {
+                    Ok(())
+                } else {
+                    Err(AccountHomeError::SecretStore(
+                        "stored account PQ identity seed did not read back".into(),
+                    ))
+                }
+            });
+        if let Err(err) = stored {
+            let _ = self.secret_store.remove_secret(&cred);
+            return Err(err);
+        }
+        Ok(seed)
+    }
+
+    fn pq_identity_seed_stored(&self, cred: &AccountSummary) -> AccountHomeResult<bool> {
+        Ok(self.secret_store.has_secret_for_label(&cred.label)?
+            || self
+                .secret_store
+                .has_secret_for_account_id(&cred.account_id_hex)?)
+    }
+
+    fn load_pq_identity_seed_locked(
+        &self,
+        cred: &AccountSummary,
+    ) -> AccountHomeResult<Option<Zeroizing<[u8; 32]>>> {
+        if !self.pq_identity_seed_stored(cred)? {
+            return Ok(None);
+        }
+        self.secret_store.load_raw_secret(cred).map(Some)
+    }
+
     /// Store a verified remote-signing session without storing its key in metadata.
     /// A confirmed missing key permits explicit re-pairing after an interrupted store.
     /// Replacing an existing key requires explicit session removal first.
@@ -1817,6 +1915,13 @@ impl AccountHome {
 
         let live_dir = self.account_dir(&account.label);
         let live_dir_exists = live_dir.exists();
+        // Decide by what the vault holds, not by the account's signing mode,
+        // which a demoted external-signer account no longer has. A lookup that
+        // fails (locked vault) must not block removal or lose a seed: journal
+        // the cleanup, since removing an absent credential succeeds.
+        let remove_pq_identity_secret = self
+            .pq_identity_seed_stored(&pq_identity_credential(&account))
+            .unwrap_or(true);
         let tombstone_name = self.allocate_tombstone_name(&account.label)?;
         let mut pending = PendingCredentialCleanup {
             version: PENDING_CREDENTIAL_CLEANUP_VERSION,
@@ -1825,6 +1930,7 @@ impl AccountHome {
             tombstone_name: live_dir_exists.then(|| tombstone_name.clone()),
             remove_signing_secret,
             remove_external_database_secret: account.external_signing,
+            remove_pq_identity_secret,
         };
         if live_dir_exists {
             fs_private::create_dir_all_private(&self.wipe_tombstones_dir())?;
@@ -1883,6 +1989,26 @@ impl AccountHome {
                         "failed to remove independent credential after wipe commit"
                     );
                     post_commit_secret_err = Some(err);
+                }
+            }
+        }
+
+        if pending.remove_pq_identity_secret {
+            match self
+                .secret_store
+                .remove_secret(&pq_identity_credential(&account))
+            {
+                Ok(()) => pending.remove_pq_identity_secret = false,
+                Err(err) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "remove_account",
+                        kind = "pq_identity",
+                        "failed to remove independent credential after wipe commit"
+                    );
+                    if post_commit_secret_err.is_none() {
+                        post_commit_secret_err = Some(err);
+                    }
                 }
             }
         }
@@ -2072,6 +2198,32 @@ impl AccountHome {
                         target: TRACE_TARGET,
                         method = "reconcile_pending_credential_cleanups",
                         kind = "external_database",
+                        "failed to remove independent credential during cleanup reconciliation"
+                    );
+                }
+            }
+
+            // The PQ credential is per account id and minted only on open, so
+            // only a live re-import of the same account can own it; an
+            // unfinished directory never does.
+            let pq_identity_still_owned = inventory.accounts.iter().any(|other| {
+                other.can_sign()
+                    && other.label == record.label
+                    && other.account_id_hex == record.account_id_hex
+            });
+            if record.remove_pq_identity_secret {
+                if pq_identity_still_owned
+                    || self
+                        .secret_store
+                        .remove_secret(&pq_identity_credential(&synthetic_summary))
+                        .is_ok()
+                {
+                    record.remove_pq_identity_secret = false;
+                } else {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "reconcile_pending_credential_cleanups",
+                        kind = "pq_identity",
                         "failed to remove independent credential during cleanup reconciliation"
                     );
                 }

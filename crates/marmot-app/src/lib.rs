@@ -18,9 +18,10 @@ use cgka_traits::agent_text_stream::{
     AGENT_TEXT_STREAM_QUIC_RECEIVE_CAPABILITY, AGENT_TEXT_STREAM_QUIC_RECEIVE_FEATURE,
 };
 use cgka_traits::app_components::{
-    ACCOUNT_DEVICES_COMPONENT_ID, AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID,
-    GROUP_REINIT_COMPONENT_ID, LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-    NostrRoutingV1, default_group_components,
+    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+    AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+    LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
+    default_group_components,
 };
 #[expect(
     deprecated,
@@ -190,8 +191,10 @@ pub use external_signer::{
 };
 pub(crate) use groups::AppGroupImageInput;
 pub use marmot_session::{
-    AccountError, AccountIdentityProofRequest, AccountIdentityProofSigner, MaintenanceTiming,
-    OversizedArtifact, OversizedEvent, ReInitAutoUpgradeTiers, SessionError,
+    AccountError, AccountIdentityProofRequest, AccountIdentityProofSigner,
+    AccountIdentityProofV3ClassicalSigner, AccountIdentityProofV3Request,
+    AccountIdentityProofV3Signer, MaintenanceTiming, MlDsa44ProofKeyPair, OversizedArtifact,
+    OversizedEvent, ReInitAutoUpgradeTiers, SessionError,
 };
 pub use root_runtime_lease::{MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease};
 use runtime::account_worker::{AccountOpenProgress, AccountStartupProgress, AccountStartupStage};
@@ -662,6 +665,24 @@ impl MarmotApp {
     pub(crate) fn inner_mut(&mut self) -> &mut MarmotAppInner {
         Arc::make_mut(&mut self.inner)
     }
+
+    /// Send ratchet trees by reference above `bytes`, so a test reaches an
+    /// external tree without a 1 MiB Welcome.
+    #[cfg(test)]
+    pub(crate) fn with_ratchet_tree_inline_threshold_for_test(mut self, bytes: usize) -> Self {
+        self.inner_mut().test_ratchet_tree_inline_threshold_bytes = Some(bytes);
+        self
+    }
+
+    /// The serialized Welcome size above which an invite whose invitees all
+    /// support `0xf2e1` sends its ratchet tree by reference.
+    pub(crate) fn ratchet_tree_inline_threshold_bytes(&self) -> usize {
+        #[cfg(test)]
+        if let Some(bytes) = self.inner.test_ratchet_tree_inline_threshold_bytes {
+            return bytes;
+        }
+        cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<usize>());
@@ -842,6 +863,12 @@ pub(crate) struct MarmotAppInner {
     pub(crate) test_sign_out_leaving_wait: Arc<Mutex<Option<Duration>>>,
     #[cfg(test)]
     pub(crate) extra_supported_app_components: Vec<u16>,
+    /// In place of
+    /// [`cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES`],
+    /// so a test reaches
+    /// an external ratchet tree with a small group.
+    #[cfg(test)]
+    pub(crate) test_ratchet_tree_inline_threshold_bytes: Option<usize>,
     pub(crate) shared_storage: Arc<Mutex<Option<SqliteSharedStorage>>>,
     pub(crate) presentation_signals: Arc<chat_presentation::signals::PresentationSignals>,
     /// Live KeyPackages of this app's accounts that their clients have not
@@ -2185,6 +2212,8 @@ impl MarmotApp {
                 test_sign_out_leaving_wait: Arc::default(),
                 #[cfg(test)]
                 extra_supported_app_components: Vec::new(),
+                #[cfg(test)]
+                test_ratchet_tree_inline_threshold_bytes: None,
                 shared_storage: Arc::new(Mutex::new(None)),
                 presentation_signals: Arc::new(Default::default()),
                 sign_in_nudges: Arc::new(Default::default()),
@@ -2322,6 +2351,8 @@ impl MarmotApp {
                 test_sign_out_leaving_wait: Arc::default(),
                 #[cfg(test)]
                 extra_supported_app_components: Vec::new(),
+                #[cfg(test)]
+                test_ratchet_tree_inline_threshold_bytes: None,
                 shared_storage: Arc::new(Mutex::new(None)),
                 presentation_signals: Arc::new(Default::default()),
                 sign_in_nudges: Arc::new(Default::default()),
@@ -6252,6 +6283,9 @@ impl MarmotApp {
                     .is_empty()
         };
         let signer = self.account_signer_for_summary(&account)?;
+        let pq_seed = self
+            .account_home()
+            .ensure_pq_identity_seed(&account.label)?;
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
         let nostr_signer = signer.as_nostr_signer();
         let entropy = Arc::new(cgka_traits::OsEntropy);
@@ -6329,6 +6363,7 @@ impl MarmotApp {
             sealer,
         )
         .account_identity_proof_signer(signer.as_proof_signer())
+        .account_identity_proof_v3_signer(signer.as_v3_proof_signer(*pq_seed, entropy.clone()))
         .welcome_author_block_checker(Arc::new(app_storage))
         .maintenance_sources(clock, entropy)
         .feature_registry(app_feature_registry())
@@ -9700,6 +9735,7 @@ impl MarmotApp {
         if self.reinit_upgrades_configured() {
             components.insert(GROUP_REINIT_COMPONENT_ID);
         }
+        components.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
         if self.device_groups_enabled() {
             components.insert(DEVICE_ROSTER_COMPONENT_ID);
         }
@@ -9946,6 +9982,26 @@ fn app_feature_registry() -> FeatureRegistry {
             requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
             level: RequirementLevel::Optional,
             description: "marmot-push-v2 leaf-authenticated PQ notification gossip",
+        },
+    );
+    // Optional, so a group requires neither unless a create asks for it: the
+    // push-v2 readiness check pins `0x8009` (client/push_v2_readiness.rs).
+    registry.register(
+        client::push_v2_readiness::ACCOUNT_IDENTITY_PROOF_V2_FEATURE,
+        CapabilityRequirement {
+            requires: Capability::AppComponent(
+                cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            ),
+            level: RequirementLevel::Optional,
+            description: "account identity proof v2 (0x8009) group requirement",
+        },
+    );
+    registry.register(
+        client::push_v2_readiness::ACCOUNT_IDENTITY_PROOF_V3_FEATURE,
+        CapabilityRequirement {
+            requires: Capability::AppComponent(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+            level: RequirementLevel::Optional,
+            description: "account identity proof v3 (0x8011) group requirement",
         },
     );
     registry

@@ -1819,6 +1819,28 @@ where
         self.session.own_signature_key_for_ciphersuite(ciphersuite)
     }
 
+    /// Whether the local engine currently holds valid `(0x8009, 0x8011)` account
+    /// proof material for `ciphersuite`.
+    pub fn own_account_proof_set(&self, ciphersuite: u16) -> SessionResult<(bool, bool)> {
+        self.session.own_account_proof_set(ciphersuite)
+    }
+
+    /// Whether freshly minted KeyPackages and replacement leaves advertise
+    /// `marmot-push-v2` (`0xf2e3`).
+    pub fn advertises_push_v2(&self) -> bool {
+        self.session.advertises_push_v2()
+    }
+
+    /// Summarize non-blank leaves in `group_id`'s canonical ratchet tree for
+    /// PQ key consistency, proof carriage, and `0xf2e3` push-v2 readiness.
+    pub fn group_member_pq_keys(
+        &self,
+        group_id: &GroupId,
+        roster: Option<&DeviceRosterV1>,
+    ) -> AccountResult<Vec<crate::GroupLeafPqKeyInfo>> {
+        Ok(self.session.group_member_pq_keys(group_id, roster)?)
+    }
+
     /// Pin original trust and destination expectation before a move Confirm.
     pub fn prepare_device_group_move(
         &mut self,
@@ -5705,6 +5727,35 @@ where
             output.maintenance_disposition =
                 SendMaintenanceDisposition::PostJoinRotationPendingRetryable;
         }
+        Ok(output)
+    }
+
+    /// Activate `marmot.member.account-identity-proof.v3` (`0x8011`) on an
+    /// existing current-profile group and publish the staged commit through
+    /// the normal session effect pipeline.
+    pub async fn enable_account_identity_proof_v3_with_audit_context(
+        &mut self,
+        group_id: &GroupId,
+        drop_v2: bool,
+        context: AuditEventContext,
+    ) -> AccountResult<AccountDeviceEffects> {
+        let accept_started = Instant::now();
+        let effects = self
+            .session
+            .enable_account_identity_proof_v3_with_audit_context(
+                group_id,
+                drop_v2,
+                Some(context.clone()),
+            )
+            .await?;
+        let local_accept_duration = accept_started.elapsed();
+        let publish_started = Instant::now();
+        let mut output = self
+            .publish_session_effects_with_audit_context(effects, Some(context))
+            .await?;
+        output.local_accept_duration =
+            Some(local_accept_duration + output.local_accept_duration.unwrap_or_default());
+        output.publish_duration = Some(publish_started.elapsed());
         Ok(output)
     }
 

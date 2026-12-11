@@ -6,7 +6,6 @@
 //! (`set_reinit_phase2_by_host`), because only the app uploads to Blossom.
 
 use cgka_traits::MemberId;
-use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
 
 use super::{AppClient, boxed};
 use crate::AppError;
@@ -27,7 +26,7 @@ impl AppClient {
     }
 
     /// Phase 2 of `old_group_id`: inline unless its inline Welcomes pass the
-    /// 64 KiB threshold or a relay's limit, every offer can take the tree by
+    /// inline threshold or a relay's limit, every offer can take the tree by
     /// reference, and a Blossom endpoint is configured. A failed upload falls
     /// back to inline only when inline fits the relays.
     async fn complete_reinit_phase2(
@@ -60,7 +59,7 @@ impl AppClient {
             .iter()
             .map(|welcome| self.runtime.sealed_welcome_len(welcome))
             .max()
-            .is_some_and(|len| len > RATCHET_TREE_INLINE_THRESHOLD_BYTES);
+            .is_some_and(|len| len > self.inline_welcome_threshold_for(&recipients));
         let inline_fits_relays = self
             .runtime
             .welcome_oversized_for_relays(&recipients, &measured.welcomes)

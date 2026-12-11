@@ -16,6 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cgka_engine::key_package::{KeyPackageRequirements, key_package_metadata};
 use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 use cgka_traits::TransportEndpoint;
+use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+};
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::group::ProtocolProfile;
 use futures::{Stream, StreamExt, future, stream};
@@ -177,12 +180,14 @@ mod tests {
         );
     }
 
-    fn founding_candidate(
+    fn founding_candidate_with_proofs(
         ciphersuite: u16,
         device: &str,
         fresh: bool,
         created_at: u64,
         slot: &str,
+        carries_v2: bool,
+        carries_v3: bool,
     ) -> FoundingCandidate {
         let fetched = FetchedKeyPackage {
             key_package: KeyPackage::new(vec![ciphersuite as u8; 4])
@@ -198,9 +203,21 @@ mod tests {
         FoundingCandidate {
             fetched,
             ciphersuite,
+            carries_v2,
+            carries_v3,
             logical_device_key: device.to_owned(),
             fresh,
         }
+    }
+
+    fn founding_candidate(
+        ciphersuite: u16,
+        device: &str,
+        fresh: bool,
+        created_at: u64,
+        slot: &str,
+    ) -> FoundingCandidate {
+        founding_candidate_with_proofs(ciphersuite, device, fresh, created_at, slot, true, false)
     }
 
     #[test]
@@ -362,6 +379,170 @@ mod tests {
         assert!(select_packages_for_chosen_suite(dave_pq_only, DEFAULT_CIPHERSUITE_ID).is_empty());
         assert_eq!(
             select_packages_for_chosen_suite(erin_classical_only, DEFAULT_CIPHERSUITE_ID).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn choose_founding_suite_and_proof_selects_coherent_v3_or_v2_sets() {
+        const PQ_128: u16 = 0x0020;
+        let preferred_multi = [PQ_128, DEFAULT_CIPHERSUITE_ID];
+        let preferred_single = [DEFAULT_CIPHERSUITE_ID];
+
+        // Single-suite `[0x0001]`: Dual + V2-only falls back to coherent V2 across both.
+        let bob_dual = vec![founding_candidate_with_proofs(
+            DEFAULT_CIPHERSUITE_ID,
+            "p:b1",
+            true,
+            100,
+            "b1-dual",
+            true,
+            true,
+        )];
+        let carol_v2_only = vec![founding_candidate_with_proofs(
+            DEFAULT_CIPHERSUITE_ID,
+            "p:c1",
+            true,
+            100,
+            "c1-v2",
+            true,
+            false,
+        )];
+        assert_eq!(
+            choose_founding_suite_and_proof(&preferred_single, &[&bob_dual, &carol_v2_only], true),
+            (DEFAULT_CIPHERSUITE_ID, FoundingProofPreference::V2)
+        );
+        // When both advertise Dual, prefer V3 cleanly.
+        let carol_dual = vec![founding_candidate_with_proofs(
+            DEFAULT_CIPHERSUITE_ID,
+            "p:c1",
+            true,
+            100,
+            "c1-dual",
+            true,
+            true,
+        )];
+        assert_eq!(
+            choose_founding_suite_and_proof(&preferred_single, &[&bob_dual, &carol_dual], true),
+            (DEFAULT_CIPHERSUITE_ID, FoundingProofPreference::V3)
+        );
+
+        // Multi-suite `[0x0020, 0x0001]`: both have PQ_128 Dual -> `(0x0020, V3)`;
+        // if PQ_128 is Dual on Bob + V2-only on Carol -> still `(0x0020, V2)` before
+        // downgrading ciphersuite; if Carol only has V3-only on 0x0020 and Bob has V2-only
+        // on 0x0020 + Dual on 0x0001 -> finds coherent `(0x0001, ...)` or covers most accounts.
+        let bob_multi_dual = vec![
+            founding_candidate_with_proofs(PQ_128, "p:b1", true, 100, "b1-128", true, true),
+            founding_candidate_with_proofs(
+                DEFAULT_CIPHERSUITE_ID,
+                "p:b1",
+                true,
+                100,
+                "b1-01",
+                true,
+                true,
+            ),
+        ];
+        let carol_pq_dual_v2 = vec![founding_candidate_with_proofs(
+            PQ_128,
+            "p:c1",
+            true,
+            100,
+            "c1-128-v2",
+            true,
+            false,
+        )];
+        assert_eq!(
+            choose_founding_suite_and_proof(
+                &preferred_multi,
+                &[&bob_multi_dual, &carol_pq_dual_v2],
+                true,
+            ),
+            (PQ_128, FoundingProofPreference::V2)
+        );
+
+        // Single device publishing distinct V3-only and V2-only slots on same suite:
+        // coherent selection picks the matching slot for `V3` vs `V2`.
+        let split_slots = vec![
+            founding_candidate_with_proofs(
+                DEFAULT_CIPHERSUITE_ID,
+                "p:d1",
+                true,
+                100,
+                "d1-v3",
+                false,
+                true,
+            ),
+            founding_candidate_with_proofs(
+                DEFAULT_CIPHERSUITE_ID,
+                "p:d1",
+                true,
+                90,
+                "d1-v2",
+                true,
+                false,
+            ),
+        ];
+        let chosen_v2 = select_packages_for_chosen_suite_and_proof(
+            split_slots.clone(),
+            DEFAULT_CIPHERSUITE_ID,
+            FoundingProofPreference::V2,
+        );
+        assert_eq!(chosen_v2.len(), 1);
+        assert_eq!(chosen_v2[0].key_package_id, "d1-v2");
+        let chosen_v3 = select_packages_for_chosen_suite_and_proof(
+            split_slots,
+            DEFAULT_CIPHERSUITE_ID,
+            FoundingProofPreference::V3,
+        );
+        assert_eq!(chosen_v3.len(), 1);
+        assert_eq!(chosen_v3[0].key_package_id, "d1-v3");
+
+        // Disjoint V3-only vs V2-only accounts never select both under one proof set:
+        // fallback prefers the coherent proof covering more accounts (or V3 on 1-vs-1).
+        let erin_v3_only = vec![founding_candidate_with_proofs(
+            DEFAULT_CIPHERSUITE_ID,
+            "p:e1",
+            true,
+            100,
+            "e1-v3",
+            false,
+            true,
+        )];
+        let frank_v2_only = vec![founding_candidate_with_proofs(
+            DEFAULT_CIPHERSUITE_ID,
+            "p:f1",
+            true,
+            100,
+            "f1-v2",
+            true,
+            false,
+        )];
+        let grace_v2_only = vec![founding_candidate_with_proofs(
+            DEFAULT_CIPHERSUITE_ID,
+            "p:g1",
+            true,
+            100,
+            "g1-v2",
+            true,
+            false,
+        )];
+        let (suite_2v1, pref_2v1) = choose_founding_suite_and_proof(
+            &preferred_single,
+            &[&erin_v3_only, &frank_v2_only, &grace_v2_only],
+            true,
+        );
+        assert_eq!(
+            (suite_2v1, pref_2v1),
+            (DEFAULT_CIPHERSUITE_ID, FoundingProofPreference::V2)
+        );
+        assert!(
+            select_packages_for_chosen_suite_and_proof(erin_v3_only, suite_2v1, pref_2v1)
+                .is_empty(),
+            "V3-only account must be filtered out when V2 coherent subset is chosen"
+        );
+        assert_eq!(
+            select_packages_for_chosen_suite_and_proof(frank_v2_only, suite_2v1, pref_2v1).len(),
             1
         );
     }
@@ -793,7 +974,10 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 member_outcomes: Vec::new(),
             });
         }
-        if preferred.len() == 1 && preferred[0] == u16::from(requirements.ciphersuite()) {
+        if preferred.len() == 1
+            && preferred[0] == u16::from(requirements.ciphersuite())
+            && !needs_coherent_proof_selection(requirements)
+        {
             let resolved = self
                 .resolve_compatible_member_key_packages(member_refs, requirements, purpose, policy)
                 .await?;
@@ -1094,7 +1278,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             }));
         }
 
-        let selected_ciphersuite = {
+        let require_coherent_proof = needs_coherent_proof_selection(requirements);
+        let (selected_ciphersuite, selected_proof) = {
             let surviving: Vec<&[FoundingCandidate]> = lookup_outcomes
                 .iter()
                 .filter_map(|outcome| match outcome {
@@ -1105,7 +1290,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     _ => None,
                 })
                 .collect();
-            choose_founding_ciphersuite(preferred, &surviving)
+            choose_founding_suite_and_proof(preferred, &surviving, require_coherent_proof)
         };
 
         let mut outcomes: Vec<Option<Result<MemberSelection, DirectoryError>>> = lookup_outcomes
@@ -1117,8 +1302,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         let LookupPayload::Founding(candidates) = selection.payload else {
                             unreachable!("founding lookup always returns founding candidates");
                         };
-                        let packages =
-                            select_packages_for_chosen_suite(candidates, selected_ciphersuite);
+                        let packages = select_packages_for_chosen_suite_and_proof(
+                            candidates,
+                            selected_ciphersuite,
+                            selected_proof,
+                        );
                         if packages.is_empty() {
                             return downgrade_unconfirmed_incompatibility(
                                 target,
@@ -2295,73 +2483,171 @@ fn founding_account_device_targets(candidates: &[FoundingCandidate]) -> (BTreeSe
     (selected_devices, has_fresh)
 }
 
-fn choose_founding_ciphersuite(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoundingProofPreference {
+    Any,
+    V3,
+    V2,
+}
+
+fn needs_coherent_proof_selection(requirements: &KeyPackageRequirements) -> bool {
+    requirements.protocol_profile() == ProtocolProfile::Current
+        && !requirements
+            .required_app_components()
+            .contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+        && !requirements
+            .required_app_components()
+            .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+}
+
+fn candidate_matches_proof(candidate: &FoundingCandidate, proof: FoundingProofPreference) -> bool {
+    match proof {
+        FoundingProofPreference::Any => true,
+        FoundingProofPreference::V3 => candidate.carries_v3,
+        FoundingProofPreference::V2 => candidate.carries_v2,
+    }
+}
+
+fn choose_founding_suite_and_proof(
     preferred_ciphersuites: &[u16],
     accounts: &[&[FoundingCandidate]],
-) -> u16 {
+    require_coherent_proof: bool,
+) -> (u16, FoundingProofPreference) {
+    let proof_order: &[FoundingProofPreference] = if require_coherent_proof {
+        &[FoundingProofPreference::V3, FoundingProofPreference::V2]
+    } else {
+        &[FoundingProofPreference::Any]
+    };
     if accounts.is_empty() {
-        return preferred_ciphersuites[0];
+        return (preferred_ciphersuites[0], proof_order[0]);
     }
     let account_targets: Vec<(BTreeSet<&str>, bool)> = accounts
         .iter()
         .map(|candidates| founding_account_device_targets(candidates))
         .collect();
 
-    // Pass 1: highest-preference suite covering EVERY selected logical device
-    // with freshness parity (`!*has_fresh || candidate.fresh`) across all accounts.
+    // Pass 1: highest-preference (ciphersuite, proof_set) covering EVERY selected
+    // logical device with freshness parity (`!*has_fresh || candidate.fresh`) across all accounts.
     for &suite_id in preferred_ciphersuites {
-        let covers_all_devices =
-            accounts
-                .iter()
-                .zip(&account_targets)
-                .all(|(candidates, (devices, has_fresh))| {
-                    devices.iter().all(|&device| {
-                        candidates.iter().any(|candidate| {
-                            candidate.ciphersuite == suite_id
-                                && candidate.logical_device_key == device
-                                && (!*has_fresh || candidate.fresh)
+        for &proof in proof_order {
+            let covers_all_devices =
+                accounts
+                    .iter()
+                    .zip(&account_targets)
+                    .all(|(candidates, (devices, has_fresh))| {
+                        devices.iter().all(|&device| {
+                            candidates.iter().any(|candidate| {
+                                candidate.ciphersuite == suite_id
+                                    && candidate_matches_proof(candidate, proof)
+                                    && candidate.logical_device_key == device
+                                    && (!*has_fresh || candidate.fresh)
+                            })
                         })
-                    })
-                });
-        if covers_all_devices {
-            return suite_id;
+                    });
+            if covers_all_devices {
+                return (suite_id, proof);
+            }
         }
     }
 
-    // Pass 2: highest-preference suite covering EVERY selected logical device
-    // across all accounts, allowing valid (stale) packages when an account's
-    // fresh package was in another suite.
+    // Pass 2: highest-preference (ciphersuite, proof_set) covering EVERY selected
+    // logical device across all accounts, allowing valid (stale) packages when an
+    // account's fresh package was in another suite or proof set.
     for &suite_id in preferred_ciphersuites {
-        let covers_all_devices_any_freshness =
-            accounts
-                .iter()
-                .zip(&account_targets)
-                .all(|(candidates, (devices, _))| {
-                    devices.iter().all(|&device| {
-                        candidates.iter().any(|candidate| {
-                            candidate.ciphersuite == suite_id
-                                && candidate.logical_device_key == device
+        for &proof in proof_order {
+            let covers_all_devices_any_freshness =
+                accounts
+                    .iter()
+                    .zip(&account_targets)
+                    .all(|(candidates, (devices, _))| {
+                        devices.iter().all(|&device| {
+                            candidates.iter().any(|candidate| {
+                                candidate.ciphersuite == suite_id
+                                    && candidate_matches_proof(candidate, proof)
+                                    && candidate.logical_device_key == device
+                            })
                         })
-                    })
-                });
-        if covers_all_devices_any_freshness {
-            return suite_id;
+                    });
+            if covers_all_devices_any_freshness {
+                return (suite_id, proof);
+            }
         }
     }
 
-    // Fallback (no single suite covers every selected logical device across all
+    // Fallback (no single (suite, proof) covers every selected logical device across all
     // surviving accounts): default toward `0x0001` so compliant classical peers
-    // stay reachable while partial/atomic handlers surface incompatibility.
-    if preferred_ciphersuites.contains(&DEFAULT_CIPHERSUITE_ID) {
+    // stay reachable while partial/atomic handlers surface incompatibility. When
+    // coherent proof selection is active, pick the `(suite, proof)` covering the
+    // largest coherent subset (ties broken by V3 > V2 and default-suite preference).
+    if require_coherent_proof {
+        let mut fallback_suites = Vec::with_capacity(preferred_ciphersuites.len());
+        if preferred_ciphersuites.contains(&DEFAULT_CIPHERSUITE_ID) {
+            fallback_suites.push(DEFAULT_CIPHERSUITE_ID);
+        }
+        for &suite_id in preferred_ciphersuites {
+            if !fallback_suites.contains(&suite_id) {
+                fallback_suites.push(suite_id);
+            }
+        }
+        let mut best: Option<(usize, u16, FoundingProofPreference)> = None;
+        for suite_id in fallback_suites {
+            for &proof in proof_order {
+                let covered_accounts = accounts
+                    .iter()
+                    .zip(&account_targets)
+                    .filter(|(candidates, (devices, _))| {
+                        !devices.is_empty()
+                            && devices.iter().all(|&device| {
+                                candidates.iter().any(|candidate| {
+                                    candidate.ciphersuite == suite_id
+                                        && candidate_matches_proof(candidate, proof)
+                                        && candidate.logical_device_key == device
+                                })
+                            })
+                    })
+                    .count();
+                if best.is_none_or(|(best_count, _, _)| covered_accounts > best_count) {
+                    best = Some((covered_accounts, suite_id, proof));
+                }
+            }
+        }
+        if let Some((_, suite_id, proof)) = best {
+            return (suite_id, proof);
+        }
+    }
+
+    let fallback_suite = if preferred_ciphersuites.contains(&DEFAULT_CIPHERSUITE_ID) {
         DEFAULT_CIPHERSUITE_ID
     } else {
         preferred_ciphersuites[0]
-    }
+    };
+    (fallback_suite, proof_order[0])
 }
 
+#[cfg(test)]
+fn choose_founding_ciphersuite(
+    preferred_ciphersuites: &[u16],
+    accounts: &[&[FoundingCandidate]],
+) -> u16 {
+    choose_founding_suite_and_proof(preferred_ciphersuites, accounts, false).0
+}
+
+#[cfg(test)]
 fn select_packages_for_chosen_suite(
     candidates: Vec<FoundingCandidate>,
     selected_ciphersuite: u16,
+) -> Vec<FetchedKeyPackage> {
+    select_packages_for_chosen_suite_and_proof(
+        candidates,
+        selected_ciphersuite,
+        FoundingProofPreference::Any,
+    )
+}
+
+fn select_packages_for_chosen_suite_and_proof(
+    candidates: Vec<FoundingCandidate>,
+    selected_ciphersuite: u16,
+    proof_pref: FoundingProofPreference,
 ) -> Vec<FetchedKeyPackage> {
     let target_devices: BTreeSet<String> = founding_account_device_targets(&candidates)
         .0
@@ -2375,6 +2661,7 @@ fn select_packages_for_chosen_suite(
     let mut selected = Vec::new();
     for candidate in candidates {
         if candidate.ciphersuite != selected_ciphersuite
+            || !candidate_matches_proof(&candidate, proof_pref)
             || !target_devices.contains(candidate.logical_device_key.as_str())
         {
             continue;

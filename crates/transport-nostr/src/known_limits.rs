@@ -77,9 +77,11 @@ impl EventSizeLimits for CachedEventLimits {
 /// The largest commit sent to a relay whose event limit is unknown
 /// (mdk#2332). A frame over a relay's limit closes the socket mid-send, which
 /// leaves the commit possibly seen and so pending for good; refused before
-/// sending, it rolls back instead. 64 KiB is strfry's default
-/// `events.maxEventSize`, the smallest event limit relays use.
-pub const COMMIT_SIZE_FLOOR_BYTES: usize = 64 * 1024;
+/// sending, it rolls back instead. strfry's default `events.maxEventSize` is
+/// 64 KiB, but relays in practice accept at least 128 KiB, and a relay that
+/// advertises a smaller limit has it looked up and honored for any event over
+/// 64 KiB.
+pub const COMMIT_SIZE_FLOOR_BYTES: usize = 128 * 1024;
 
 /// `,"sig":"` and a 64-byte hex signature with its closing quote: what
 /// signing adds to an unsigned event's JSON.

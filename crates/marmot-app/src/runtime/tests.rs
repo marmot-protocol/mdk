@@ -1363,6 +1363,19 @@ async fn an_unlinked_wipe_that_keeps_its_secret_still_lets_a_new_link_publish() 
         fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<nostr::prelude::Keys> {
             self.0.load_secret(account)
         }
+        fn write_raw_secret(
+            &self,
+            account: &AccountSummary,
+            secret: &[u8; 32],
+        ) -> AccountHomeResult<()> {
+            self.0.write_raw_secret(account, secret)
+        }
+        fn load_raw_secret(
+            &self,
+            account: &AccountSummary,
+        ) -> AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
+            self.0.load_raw_secret(account)
+        }
         fn remove_secret(&self, _account: &AccountSummary) -> AccountHomeResult<()> {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
         }

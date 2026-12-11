@@ -34,6 +34,7 @@ mod nip46_restore;
 mod observed_operations;
 mod offline_queued_sends;
 mod pq_creator_selection;
+mod pq_push_v2_readiness;
 mod pq_welcome;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
@@ -8648,6 +8649,14 @@ async fn fresh_key_package_with_components(
         )),
     )
     .account_identity_proof_signer(signer.as_proof_signer())
+    .account_identity_proof_v3_signer(
+        signer.as_v3_proof_signer(
+            *app.account_home()
+                .ensure_pq_identity_seed(&account.label)
+                .unwrap(),
+            Arc::new(cgka_traits::OsEntropy),
+        ),
+    )
     .feature_registry(app_feature_registry())
     .supported_app_components(components);
     if legacy {
@@ -11483,6 +11492,23 @@ impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestExt
     fn sign_account_identity_proof(
         &self,
         request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+    ) -> Result<[u8; 64], String> {
+        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
+            return Err("request account identity does not match test signer".into());
+        }
+        let event = request
+            .proof_event()
+            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+}
+
+impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner
+    for TestExternalAccountSigner
+{
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
     ) -> Result<[u8; 64], String> {
         if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
             return Err("request account identity does not match test signer".into());
@@ -29070,6 +29096,69 @@ fn group_create_relay_options_preserve_defaults_and_enforce_host_safety() {
             app.new_nostr_routing(Some(relays)),
             Err(AppError::InvalidNostrRouting(_))
         ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_key_packages_emit_dual_0x8009_and_0x8011_for_local_and_external_signers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let local_acc = home.create_account("alice").unwrap();
+    let ext_keys = nostr::prelude::Keys::generate();
+    let ext_acc = home
+        .add_external_signer_account(&ext_keys.public_key().to_hex())
+        .unwrap();
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    app.register_external_signer(
+        &ext_acc.account_id_hex,
+        TestExternalAccountSigner {
+            keys: ext_keys.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    for (label, account_id_hex) in [
+        ("alice", local_acc.account_id_hex.as_str()),
+        (&ext_acc.label, ext_acc.account_id_hex.as_str()),
+    ] {
+        let mut client = app.client(label).await.unwrap();
+        let kp = client.publish_key_package().await.unwrap();
+        let pq_seed = home
+            .pq_identity_seed(label)
+            .unwrap()
+            .expect("opening the account created its PQ identity seed");
+        let expected_pq = MlDsa44ProofKeyPair::from_seed(*pq_seed).public_key();
+        let meta = key_package_metadata(&kp).unwrap();
+        assert!(meta.app_components.contains(&0x8009));
+        assert!(meta.app_components.contains(&0x8011));
+        assert_eq!(meta.pq_pubkey.as_deref(), Some(expected_pq.as_slice()));
+
+        let published = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|event| event.kind == 30_443 && event.pubkey == account_id_hex)
+            .cloned()
+            .expect("published kind 30443 KeyPackage event present");
+        let app_components_tag = published
+            .tags
+            .iter()
+            .find(|tag| tag.first().map(String::as_str) == Some("app_components"))
+            .expect("app_components tag present");
+        assert!(
+            app_components_tag.iter().any(|v| v == "0x8009"),
+            "app_components tag must advertise 0x8009: {app_components_tag:?}"
+        );
+        assert!(
+            app_components_tag.iter().any(|v| v == "0x8011"),
+            "app_components tag must advertise 0x8011: {app_components_tag:?}"
+        );
     }
 }
 

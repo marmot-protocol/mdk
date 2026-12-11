@@ -8274,9 +8274,9 @@ fn floor_adapter(
     (adapter, request)
 }
 
-/// mdk#2332: a commit over 64 KiB is refused unsent at a relay whose limit is
-/// unknown, before and at its publication alike. Other events over 64 KiB (an
-/// application message and a Welcome), commits up to 64 KiB, and commits to a
+/// mdk#2332: a commit over the floor is refused unsent at a relay whose limit
+/// is unknown, before and at its publication alike. Other events over the
+/// floor (an application message and a Welcome), commits up to it, and commits to a
 /// relay whose known limit fits are sent as before. Refusals name each relay
 /// as the request spelled it.
 #[tokio::test]
@@ -8286,8 +8286,8 @@ async fn a_commit_over_the_floor_is_refused_unsent_where_the_limit_is_unknown() 
     let client = Arc::new(SizeRefusingClient::default());
     let (adapter, request) = floor_adapter(client.clone(), vec![(roomy.clone(), usize::MAX)]);
     let transport_group_id = vec![0xD4; 32];
-    let over = group_event_of_bytes(&transport_group_id, 64 * 1024 + 1);
-    let at_floor = group_event_of_bytes(&transport_group_id, 64 * 1024);
+    let over = group_event_of_bytes(&transport_group_id, COMMIT_SIZE_FLOOR_BYTES + 1);
+    let at_floor = group_event_of_bytes(&transport_group_id, COMMIT_SIZE_FLOOR_BYTES);
     let over_bytes = event_json_bytes(&over);
 
     let Err(TransportAdapterError::PublishEndpoints(failure)) = adapter
@@ -8394,7 +8394,7 @@ async fn a_commit_over_the_floor_waits_for_a_relay_it_cannot_reach() {
         ..SizeRefusingClient::default()
     });
     let (adapter, request) = floor_adapter(client.clone(), Vec::new());
-    let over = group_event_of_bytes(&[0xD4; 32], 70_000);
+    let over = group_event_of_bytes(&[0xD4; 32], COMMIT_SIZE_FLOOR_BYTES + 1);
 
     let Err(TransportAdapterError::PublishEndpoints(failure)) = adapter
         .publish_commit(request(&over, vec![offline.clone()]))

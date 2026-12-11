@@ -6173,6 +6173,21 @@ impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for Blockin
     }
 }
 
+impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner for BlockingSigner {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
+            return Err("request account identity does not match test signer".into());
+        }
+        let event = request
+            .proof_event()
+            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn repair_signature_timeout_preserves_approval_for_retry_after_reconnect() {
     let directory = tempfile::tempdir().unwrap();
@@ -9304,6 +9319,20 @@ impl marmot_account::AccountSecretStore for RecordingSecretStore {
     }
     fn remove_secret(&self, account: &AccountSummary) -> marmot_account::AccountHomeResult<()> {
         self.inner.remove_secret(account)
+    }
+    // The account's PQ identity seed is not an identity: record only nsecs.
+    fn write_raw_secret(
+        &self,
+        account: &AccountSummary,
+        secret: &[u8; 32],
+    ) -> marmot_account::AccountHomeResult<()> {
+        self.inner.write_raw_secret(account, secret)
+    }
+    fn load_raw_secret(
+        &self,
+        account: &AccountSummary,
+    ) -> marmot_account::AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.load_raw_secret(account)
     }
 }
 
@@ -12625,6 +12654,17 @@ async fn auto_create_missing_inbox_list_rechecks_after_delayed_external_signer_a
                 request.signature_from_signed_event(event)
             }
         }
+        impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner for DelayedSigner {
+            fn sign_account_identity_proof_v3(
+                &self,
+                request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
+            ) -> Result<[u8; 64], String> {
+                let event = request
+                    .proof_event()
+                    .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+                request.signature_from_signed_event(event)
+            }
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let network = Arc::new(Network::default());
@@ -13106,6 +13146,20 @@ impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for Countin
     fn sign_account_identity_proof(
         &self,
         request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+    ) -> Result<[u8; 64], String> {
+        let event = request
+            .proof_event()
+            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+}
+
+impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner
+    for CountingAutoInboxSigner
+{
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
     ) -> Result<[u8; 64], String> {
         let event = request
             .proof_event()

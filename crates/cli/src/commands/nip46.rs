@@ -716,6 +716,7 @@ mod tests {
             .expect("explicit y approves permissions");
         let rendered = String::from_utf8(out).expect("utf8");
         assert!(rendered.contains("sign_event:450"));
+        assert!(rendered.contains("sign_event:490"));
         assert!(rendered.contains("nip44_decrypt"));
 
         for input in [b"\n".as_slice(), b"n\n".as_slice(), b"maybe\n".as_slice()] {

@@ -2637,7 +2637,7 @@ Return the signer account public key as hex or npub.
 
 **Host callback.**  **C:** not exposed; external-signer callback vtable is not implemented.
 
-Sign a serialized unsigned Nostr event and return the signed event JSON.
+Sign a serialized unsigned Nostr event and return the signed event JSON. Account identity proofs arrive as local, never-published `kind 450` (`0x8009`) and `kind 490` (`0x8011`) events; a signer that allowlists kinds must allow both.
 
 ### `ExternalAccountSignerFfi::nip04_encrypt`
 

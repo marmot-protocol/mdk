@@ -1250,6 +1250,21 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
         proof_signer.as_ref(),
     )
     .unwrap();
+    // The leaf also carries `0x8011`, bound to the signature key as well.
+    let v3_proof_signer = crate::external_signer::AccountSigner::Local(bob_keys.clone())
+        .as_v3_proof_signer(
+            *app.account_home().ensure_pq_identity_seed("bob").unwrap(),
+            Arc::new(cgka_traits::OsEntropy),
+        );
+    let new_v3_proof = cgka_engine::account_identity_proof::account_identity_proof_v3_component(
+        &bob_member_id,
+        new_signer_kp.public(),
+        suite,
+        suite.signature_algorithm(),
+        unix_now_seconds(),
+        v3_proof_signer.as_ref(),
+    )
+    .unwrap();
     let updated_extensions = Extensions::from_vec(
         old_leaf
             .extensions()
@@ -1258,6 +1273,10 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
                 Extension::AppDataDictionary(existing) => {
                     let mut dict = existing.dictionary().clone();
                     dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, new_proof.clone());
+                    dict.insert(
+                        cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+                        new_v3_proof.clone(),
+                    );
                     Extension::AppDataDictionary(AppDataDictionaryExtension::new(dict))
                 }
                 other => other.clone(),

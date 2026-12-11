@@ -1492,6 +1492,15 @@ mod tests {
         }
     }
 
+    impl crate::AccountIdentityProofV3ClassicalSigner for RejectStickerSigner {
+        fn sign_account_identity_proof_v3(
+            &self,
+            _request: &crate::AccountIdentityProofV3Request,
+        ) -> Result<[u8; 64], String> {
+            Err(crate::external_signer::EXTERNAL_SIGNER_REJECTED.to_owned())
+        }
+    }
+
     async fn external_sticker_fixture() -> (
         tempfile::TempDir,
         MarmotApp,

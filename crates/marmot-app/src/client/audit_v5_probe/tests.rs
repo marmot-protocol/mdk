@@ -217,6 +217,21 @@ impl marmot_session::AccountIdentityProofSigner for OnceSigner {
     }
 }
 
+impl marmot_session::AccountIdentityProofV3ClassicalSigner for OnceSigner {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &marmot_session::AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        use nostr::prelude::FinalizeEvent;
+        let event = request.proof_event().and_then(|event| {
+            event
+                .finalize(&self.keys)
+                .map_err(|error| error.to_string())
+        })?;
+        request.signature_from_signed_event(event)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_inbox_single_unseal() {
     tokio::time::timeout(Duration::from_secs(60), async {

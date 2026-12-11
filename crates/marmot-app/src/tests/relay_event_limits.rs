@@ -708,17 +708,48 @@ fn queued_refusals(events: &[GroupEvent]) -> Vec<GroupEvent> {
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_commit_too_large_for_every_group_relay_is_retired() {
+    use super::push_token_reshare::Device;
     const QUIESCENCE_MS: u64 = 2_000;
+    const GROUP_RELAY: &str = "wss://group.example";
+    // Only Alice knows the group relay's 5,000-byte limit. KeyPackages (about
+    // 8 KB with the `0x8011` proof) go to the uncapped default relay, and Bob,
+    // on his own app, sends his self-update (about 6.5 KB, its leaf carrying
+    // the proof) to the group relay unchecked. Alice's 4,096-byte description
+    // makes her profile commit about 6 KB.
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = queueing_app_with_event_limits(
-        &dir,
-        relay.clone(),
-        &[("wss://relay.example", 5_000)],
-        QUIESCENCE_MS,
-    );
-    let (mut alice, _bob, group) = chat_with_an_open_settlement_window(&home, &app, &relay).await;
+    let app =
+        queueing_app_with_event_limits(&dir, relay.clone(), &[(GROUP_RELAY, 5_000)], QUIESCENCE_MS);
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob_home = AccountHome::open(bob_dir.path());
+    let bob_app = queueing_app_with_event_limits(&bob_dir, relay.clone(), &[], QUIESCENCE_MS);
+    let mut alice = Device::create(&home, &app, "alice").await;
+    let mut bob = Device::create(&bob_home, &bob_app, "bob").await;
+    remember_member_inbox_at(&app, &bob.account_id_hex, "wss://inbox.example", 2);
+    let group = alice
+        .client
+        .create_group_with_options(
+            "queued",
+            &[&bob.account_id_hex],
+            AppCreateGroupOptions {
+                relays: Some(vec![GROUP_RELAY.to_owned()]),
+                ..AppCreateGroupOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    bob.join(&relay, &group).await;
+    bob.client
+        .runtime
+        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    alice.receive(&relay).await;
     alice
         .client
         .update_group_profile(&group, None, Some(&"d".repeat(4_096)))
