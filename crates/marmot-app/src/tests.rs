@@ -6565,8 +6565,11 @@ async fn confirmed_bootstrap_retry_republishes_public_indexer_copies() {
     runtime.shutdown().await;
 }
 
+/// A resumed indexer copy carries the exact relay lists setup recorded, even
+/// when the cached declarations differ: lists signed again from the cache
+/// could supersede a newer one (mdk#4202).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn resumed_indexer_copy_preserves_directional_nip65_roles() {
+async fn resumed_indexer_copy_carries_the_recorded_relay_lists() {
     let directory = tempfile::tempdir().unwrap();
     let account = AccountHome::open(directory.path())
         .create_nostr_account_for_setup()
@@ -6586,6 +6589,10 @@ async fn resumed_indexer_copy_preserves_directional_nip65_roles() {
         .await
         .unwrap()
         .status;
+    let recorded = app
+        .recorded_relay_lists(&account.label)
+        .unwrap()
+        .expect("setup records both lists");
     status.nip65.read_relays = vec!["wss://read.example".into()];
     status.nip65.write_relays = vec!["wss://write.example".into()];
     status.nip65.relays = status.nip65.write_relays.clone();
@@ -6599,15 +6606,7 @@ async fn resumed_indexer_copy_preserves_directional_nip65_roles() {
         .await
         .unwrap()
         .unwrap();
-    let relays = parse_nip65_relay_set(&copy.events[0]);
-    assert_eq!(
-        relays.read_relays,
-        vec![TransportEndpoint("wss://read.example".into())]
-    );
-    assert_eq!(
-        relays.write_relays,
-        vec![TransportEndpoint("wss://write.example".into())]
-    );
+    assert_eq!(copy.events[..2], recorded[..]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

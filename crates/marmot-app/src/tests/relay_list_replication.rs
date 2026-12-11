@@ -413,3 +413,92 @@ async fn a_newer_list_decides_which_relays_establish_availability() {
             .all(|kind| relay.served_by(SECONDARY, *kind).len() == 1)
     );
 }
+
+/// Rebuilding a lost record signs no list while a relay that may hold the
+/// current one has not answered: one relay answering empty proves nothing
+/// about the silent one. Once it answers, the record holds what it serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuilding_signs_nothing_while_a_relay_is_silent() {
+    let (_directory, app, relay, label) = bootstrap_app();
+    relay.set_relay_forgetful(ADVERTISED, true);
+    let bootstrap = AccountRelayListBootstrap::new(
+        vec![endpoint(ADVERTISED)],
+        vec![endpoint(ADVERTISED), endpoint(SECONDARY)],
+    );
+    app.publish_generated_account_bootstrap(
+        &label,
+        bootstrap.clone(),
+        &UserProfileMetadata::default(),
+    )
+    .await
+    .unwrap();
+    let served = list_ids(&relay, SECONDARY);
+    app.account_home()
+        .set_relay_list_replication(&label, None)
+        .unwrap();
+    let status = app.account_relay_list_status(&label).unwrap();
+
+    relay.set_relay_down(SECONDARY, true);
+    assert!(
+        app.rebuild_relay_list_replication(&label, &bootstrap, &status)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.account_home()
+            .relay_list_replication(&label)
+            .unwrap()
+            .is_none(),
+        "nothing is recorded or signed from the cache"
+    );
+
+    relay.set_relay_down(SECONDARY, false);
+    app.rebuild_relay_list_replication(&label, &bootstrap, &status)
+        .await
+        .unwrap();
+    let recorded = app.recorded_relay_lists(&label).unwrap().unwrap();
+    assert_eq!(
+        LISTS
+            .iter()
+            .map(|kind| recorded
+                .iter()
+                .filter(|event| event.kind == *kind)
+                .map(|event| event.id.clone())
+                .collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+        served,
+        "the record holds the lists the relay serves"
+    );
+}
+
+/// Readback asks at most the relay plane's route limit of relays per
+/// request, so an account whose route and advertised relays together exceed
+/// it still has its lists confirmed everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_relays_than_one_read_allows_are_read_back_in_batches() {
+    let (_directory, app, _relay, label) = bootstrap_app();
+    let relays = |name: &str| {
+        (0..9)
+            .map(|index| endpoint(&format!("wss://{name}{index}.example")))
+            .collect::<Vec<_>>()
+    };
+    app.publish_generated_account_bootstrap(
+        &label,
+        AccountRelayListBootstrap::new(relays("advertised"), relays("route")),
+        &UserProfileMetadata::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        app.replicate_relay_lists(&label).await.unwrap(),
+        RelayListAvailability::Served
+    );
+    assert!(
+        app.account_home()
+            .relay_list_replication(&label)
+            .unwrap()
+            .is_none(),
+        "every one of the 18 relays was seen serving both lists"
+    );
+}

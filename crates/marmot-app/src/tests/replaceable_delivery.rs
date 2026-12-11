@@ -520,38 +520,26 @@ async fn reopened_app_authors_after_versions_from_failed_batches() {
     );
 }
 
+/// The relay lists in a resumed indexer copy are the recorded signed ones;
+/// the profile is signed again, after the persisted floor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resumed_indexer_copy_authors_after_the_persisted_floor() {
     let (_directory, app, relay, label) = quorum_app();
-    app.publish_account_relay_lists(&label, two_relay_bootstrap())
+    let saved = UserProfileMetadata {
+        name: Some("Saved".into()),
+        ..UserProfileMetadata::default()
+    };
+    app.publish_generated_account_bootstrap(&label, two_relay_bootstrap(), &saved)
         .await
         .unwrap();
-    app.publish_user_profile(
-        &label,
-        UserProfileMetadata {
-            name: Some("Saved".into()),
-            ..UserProfileMetadata::default()
-        },
-        two_relay_bootstrap(),
-    )
-    .await
-    .unwrap();
-    let floors = [
-        KIND_NOSTR_METADATA,
-        KIND_NIP65_RELAY_LIST,
-        KIND_MARMOT_INBOX_RELAY_LIST,
-    ]
-    .map(|kind| (kind, newest_authored(&relay, kind)));
+    let floor = newest_authored(&relay, KIND_NOSTR_METADATA);
     let status = app.account_relay_list_status(&label).unwrap();
 
     let copy = app
         .prepare_generated_account_indexer_copy(
             &label,
             &status,
-            &UserProfileMetadata {
-                name: Some("Saved".into()),
-                ..UserProfileMetadata::default()
-            },
+            &saved,
             &[endpoint("wss://index.example")],
         )
         .await
@@ -560,10 +548,8 @@ async fn resumed_indexer_copy_authors_after_the_persisted_floor() {
     copy.run().await;
 
     // A same-second tie would let an indexer keep this copy over a later edit.
-    for (kind, floor) in floors {
-        assert!(
-            newest_authored(&relay, kind) > floor,
-            "resumed indexer copy of kind {kind} must be authored after {floor}"
-        );
-    }
+    assert!(
+        newest_authored(&relay, KIND_NOSTR_METADATA) > floor,
+        "resumed indexer copy of the profile must be authored after {floor}"
+    );
 }

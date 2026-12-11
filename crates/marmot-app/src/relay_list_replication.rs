@@ -9,31 +9,39 @@
 //! them: the publication route and the relays the NIP-65 list advertises.
 //! A relay leaves the record only once a read shows it serving each list.
 //!
+//! - **The record holds the account's current signed lists.** Every relay
+//!   list this account signs passes through
+//!   [`MarmotApp::adopt_relay_list_replication_event`] before anything sends
+//!   it, and a newer list a read finds is adopted the same way: every relay
+//!   owes the newer list instead, and a newer NIP-65 list decides which
+//!   relays count as advertised. Nothing here signs a list from cached
+//!   declarations, except a kind no relay serves while rebuilding a lost
+//!   record. Resending an exact signed list is always safe: a relay holding
+//!   a newer one keeps it.
+//! - **One lock.** Every read-modify-write of the record and its backoff
+//!   holds `MarmotAppInner::relay_list_replication`, and network work runs
+//!   outside it: a pass applies what a read observed to the record as it is
+//!   then, so a list adopted meanwhile is never lost.
 //! - **Setup.** Setup stays unfinished, and the account `Publishing`, until
 //!   a relay the current NIP-65 list advertises serves both current lists
 //!   ([`MarmotApp::replicate_relay_lists`] answers
-//!   [`RelayListAvailability::Served`]). Its retries read back the recorded
-//!   lists rather than trust the acknowledged cache; a confirmed setup whose
-//!   record is missing rebuilds it from what the relays serve.
+//!   [`RelayListAvailability::Served`]). It waits on this pass's backoff, from
+//!   one second doubling to an hour, without an attempt limit. A confirmed
+//!   setup whose record is missing rebuilds it from what the relays serve.
 //! - **After setup.** The worker's maintenance runs the same pass at
 //!   [`MarmotApp::relay_list_replication_due_at`], so a relay that was down
 //!   at setup gets the lists when it comes back, across restarts. The
-//!   backoff between passes lives in memory: each start reads back once, then
-//!   waits up to an hour between passes (setup starts at seconds, not a
-//!   minute, and is not limited to a number of attempts). Setup owns the
-//!   record while its journal exists.
+//!   backoff lives in memory: each start reads back once, then waits from a
+//!   minute up to an hour between passes. Setup owns the record while its
+//!   journal exists.
 //! - **One pass.** Read the owed kinds back from the relays that still owe
-//!   them; resend the recorded signed event to each relay whose read finished
-//!   without it; read those relays again. A relay whose read did not finish
-//!   is unknown, not missing, and gets nothing sent.
-//! - **Newer lists win.** A newer list this account signed, found by a read
-//!   or signed here, replaces the recorded one: every relay owes it instead,
-//!   and a newer NIP-65 list decides which relays count as advertised. A
-//!   recorded list behind this account's timestamp floor, with the newer one
-//!   not in hand, is never sent again: setup waits until a read finds the
-//!   newer one, and maintenance leaves it to the publication that made it.
+//!   them, at most [`READ_BATCH`] relays per request; resend the recorded
+//!   signed event to each relay whose read finished without it; read those
+//!   relays again. A relay whose read did not finish is unknown, not
+//!   missing, and gets nothing sent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::MutexGuard;
 use std::time::Duration;
 
 use cgka_traits::{MemberId, TransportEndpoint};
@@ -52,23 +60,34 @@ use crate::{
 /// How long one read of the relays may take before what it has not heard is
 /// unknown.
 const READBACK_WAIT: Duration = Duration::from_secs(10);
+/// Relays per read: the relay plane refuses a route longer than this
+/// (`transport_nostr` relay safety policy).
+const READ_BATCH: usize = 16;
 /// First wait after a pass that left relays owing; doubles per such pass.
-/// Setup, which the user waits on, retries sooner.
 const RETRY_BASE_SECS: u64 = 60;
+/// Setup, which the user waits on, retries sooner.
 const SETUP_RETRY_BASE_SECS: u64 = 1;
 /// Longest wait between passes, so a relay that comes back is repaired
 /// within this long.
 const RETRY_MAX_SECS: u64 = 60 * 60;
 const LIST_KINDS: [u64; 2] = [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST];
 
+/// In-memory replication state, under the lock every record change holds.
+#[derive(Debug, Default)]
+pub(crate) struct RelayListReplicationState {
+    /// Per account label: passes in a row that left the lists owed, and the
+    /// unix second before which the next pass should not run.
+    backoff: HashMap<String, (u32, u64)>,
+}
+
 /// Whether the relays the account advertises can serve its relay lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RelayListAvailability {
     /// No replication is recorded.
     Untracked,
-    /// An advertised relay was seen serving every current list.
+    /// An advertised relay was seen serving both current lists.
     Served,
-    /// No advertised relay was seen serving every current list yet.
+    /// No advertised relay was seen serving both current lists yet.
     Unconfirmed,
 }
 
@@ -88,12 +107,16 @@ struct Target {
     owed: BTreeSet<u64>,
 }
 
+/// What one read of the relays showed.
+#[derive(Default)]
+struct Readback {
+    records: Vec<DirectoryRelayEventRecord>,
+    /// Relays whose read finished; what they did not return they lack.
+    finished: Vec<TransportEndpoint>,
+}
+
 impl Replication {
-    fn new(
-        events: Vec<NostrTransportEvent>,
-        route: &[TransportEndpoint],
-        advertised: &[TransportEndpoint],
-    ) -> Self {
+    fn new(route: &[TransportEndpoint], advertised: &[TransportEndpoint]) -> Self {
         let mut replication = Self {
             events: Vec::new(),
             targets: Vec::new(),
@@ -103,9 +126,6 @@ impl Replication {
         }
         for endpoint in advertised {
             replication.target(endpoint).advertised = true;
-        }
-        for event in events {
-            replication.adopt(event);
         }
         replication
     }
@@ -133,6 +153,13 @@ impl Replication {
 
     fn event(&self, kind: u64) -> Option<&NostrTransportEvent> {
         self.events.iter().find(|event| event.kind == kind)
+    }
+
+    fn endpoints(&self) -> Vec<TransportEndpoint> {
+        self.targets
+            .iter()
+            .map(|target| target.endpoint.clone())
+            .collect()
     }
 
     /// Record `event` when it is newer than the recorded list of its kind:
@@ -163,13 +190,6 @@ impl Replication {
         }
     }
 
-    fn drop_kind(&mut self, kind: u64) {
-        self.events.retain(|event| event.kind != kind);
-        for target in &mut self.targets {
-            target.owed.remove(&kind);
-        }
-    }
-
     fn owing(&self) -> Vec<TransportEndpoint> {
         self.targets
             .iter()
@@ -178,23 +198,8 @@ impl Replication {
             .collect()
     }
 
-    /// Kinds recorded behind `floors`: this account signed a newer list that
-    /// is not in hand.
-    fn stale(&self, floors: &BTreeMap<u64, u64>) -> BTreeSet<u64> {
-        self.events
-            .iter()
-            .filter(|event| {
-                floors
-                    .get(&event.kind)
-                    .is_some_and(|floor| *floor > event.created_at)
-            })
-            .map(|event| event.kind)
-            .collect()
-    }
-
-    fn availability(&self, stale: &BTreeSet<u64>) -> RelayListAvailability {
-        if stale.is_empty()
-            && LIST_KINDS.iter().all(|kind| self.event(*kind).is_some())
+    fn availability(&self) -> RelayListAvailability {
+        if LIST_KINDS.iter().all(|kind| self.event(*kind).is_some())
             && self
                 .targets
                 .iter()
@@ -236,12 +241,8 @@ impl Replication {
     }
 
     /// One recorded-event resend per (relay, kind) whose finished read did
-    /// not return it, leaving `stale` kinds unsent.
-    fn resends(
-        &self,
-        finished: &[TransportEndpoint],
-        stale: &BTreeSet<u64>,
-    ) -> Vec<NostrEventPublishRequest> {
+    /// not return it.
+    fn resends(&self, finished: &[TransportEndpoint]) -> Vec<NostrEventPublishRequest> {
         let finished = finished
             .iter()
             .map(relay_endpoint_key)
@@ -251,7 +252,7 @@ impl Replication {
             if !finished.contains(&relay_endpoint_key(&target.endpoint)) {
                 continue;
             }
-            for kind in target.owed.difference(stale) {
+            for kind in &target.owed {
                 if let Some(event) = self.event(*kind) {
                     requests.push(NostrEventPublishRequest {
                         endpoints: vec![target.endpoint.clone()],
@@ -303,6 +304,13 @@ impl crate::AppClient {
 }
 
 impl MarmotApp {
+    fn relay_list_replication_state(&self) -> MutexGuard<'_, RelayListReplicationState> {
+        self.inner
+            .relay_list_replication
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Record that `events`, already signed and about to be sent, are owed to
     /// every relay in `route` and in `advertised`. Replaces any earlier
     /// record: these lists supersede the ones it held.
@@ -313,16 +321,18 @@ impl MarmotApp {
         route: &[TransportEndpoint],
         advertised: &[TransportEndpoint],
     ) -> Result<(), AppError> {
-        self.store_relay_list_replication(
-            label,
-            Some(&Replication::new(events, route, advertised)),
-        )?;
-        self.relay_list_replication_backoff().remove(label);
+        let mut replication = Replication::new(route, advertised);
+        for event in events {
+            replication.adopt(event);
+        }
+        let mut state = self.relay_list_replication_state();
+        self.store_relay_list_replication(label, Some(&replication))?;
+        state.backoff.remove(label);
         Ok(())
     }
 
     /// Have a recorded replication follow `event` when it is a relay list
-    /// this account just signed: every newer list is the one owed. Nothing is
+    /// this account just signed, before anything sends it. Nothing is
     /// recorded when no replication is.
     pub(crate) fn adopt_relay_list_replication_event(
         &self,
@@ -332,6 +342,7 @@ impl MarmotApp {
         if !LIST_KINDS.contains(&event.kind) {
             return Ok(());
         }
+        let _state = self.relay_list_replication_state();
         let Some(mut replication) = self.load_relay_list_replication(label)? else {
             return Ok(());
         };
@@ -339,18 +350,35 @@ impl MarmotApp {
         self.store_relay_list_replication(label, Some(&replication))
     }
 
+    /// Both recorded signed lists, when a replication records both.
+    pub(crate) fn recorded_relay_lists(
+        &self,
+        label: &str,
+    ) -> Result<Option<Vec<NostrTransportEvent>>, AppError> {
+        let _state = self.relay_list_replication_state();
+        Ok(self
+            .load_relay_list_replication(label)?
+            .filter(|replication| {
+                LIST_KINDS
+                    .iter()
+                    .all(|kind| replication.event(*kind).is_some())
+            })
+            .map(|replication| replication.events))
+    }
+
     /// Whether a readable replication record exists; an unreadable one is
     /// removed, so setup rebuilds it.
     pub(crate) fn relay_list_replication_recorded(&self, label: &str) -> Result<bool, AppError> {
+        let _state = self.relay_list_replication_state();
         Ok(self.load_relay_list_replication(label)?.is_some())
     }
 
     /// Rebuild the record of a confirmed generated setup that has none (one
-    /// from before mdk#4202, or unreadable): record the newest lists the
-    /// route and advertised relays serve. A kind none of them serves is
-    /// signed afresh from the cached `status`, unless a list found is newer
-    /// than the cache. Fails, for setup to retry, when no read finished or the
-    /// cache is behind.
+    /// from before mdk#4202, or unreadable) from the newest lists the route
+    /// and advertised relays serve. A kind is signed afresh from the cached
+    /// `status` only when every one of those relays answered without it.
+    /// Fails, for setup to retry, while a kind is missing and some relay has
+    /// not answered.
     pub(crate) async fn rebuild_relay_list_replication(
         &self,
         label: &str,
@@ -362,70 +390,41 @@ impl MarmotApp {
             &account.account_id_hex,
             publish_endpoints_from_bootstrap(bootstrap),
         );
-        let mut replication = Replication::new(Vec::new(), &route, &bootstrap.default_relays);
-        let read = tokio::time::timeout(
-            READBACK_WAIT,
-            self.inner
-                .relay_plane
-                .fetch_directory_events_with_completion(
-                    replication
-                        .targets
-                        .iter()
-                        .map(|target| target.endpoint.clone())
-                        .collect(),
-                    list_queries(&account.account_id_hex),
-                ),
-        )
-        .await;
-        let Ok(Ok(outcome)) = read else {
-            self.back_off_relay_list_replication(label);
-            return Err(AppError::Publish(
-                "could not read the account's relay lists to resume setup".into(),
-            ));
-        };
-        replication.observe(&account.account_id_hex, &outcome.records);
-        if LIST_KINDS
+        let mut replication = Replication::new(&route, &bootstrap.default_relays);
+        let read = self
+            .read_relay_lists(&account.account_id_hex, replication.endpoints())
+            .await;
+        replication.observe(&account.account_id_hex, &read.records);
+        let missing = LIST_KINDS
+            .into_iter()
+            .filter(|kind| replication.event(*kind).is_none())
+            .collect::<Vec<_>>();
+        let finished = read
+            .finished
             .iter()
-            .any(|kind| replication.event(*kind).is_none())
-        {
-            let cached_behind = replication.events.iter().any(|event| {
-                let cached = if event.kind == KIND_NIP65_RELAY_LIST {
-                    &status.nip65
-                } else {
-                    &status.inbox
-                };
-                event.created_at > cached.created_at
-            });
-            if outcome.complete_endpoints.is_empty() || cached_behind {
-                self.back_off_relay_list_replication(label);
-                return Err(AppError::Publish(
-                    "could not establish the account's current relay lists to resume setup".into(),
-                ));
-            }
-            for event in self.sign_relay_lists_from_status(label, status).await? {
-                replication.adopt(event);
-            }
+            .map(relay_endpoint_key)
+            .collect::<BTreeSet<_>>();
+        let all_answered = replication
+            .targets
+            .iter()
+            .all(|target| finished.contains(&relay_endpoint_key(&target.endpoint)));
+        if !missing.is_empty() && !all_answered {
+            self.relay_list_replication_state().back_off(self, label);
+            return Err(AppError::Publish(
+                "could not establish the account's current relay lists to resume setup".into(),
+            ));
         }
-        self.store_relay_list_replication(label, Some(&replication))?;
-        self.relay_list_replication_backoff().remove(label);
+        {
+            let mut state = self.relay_list_replication_state();
+            if self.load_relay_list_replication(label)?.is_none() {
+                self.store_relay_list_replication(label, Some(&replication))?;
+            }
+            state.backoff.remove(label);
+        }
+        // Signing adopts each new list into the record just stored.
+        self.sign_relay_lists_from_status(label, status, &missing)
+            .await?;
         Ok(())
-    }
-
-    /// When a setup whose last pass left the relay lists unserved should read
-    /// them back again, in unix seconds.
-    pub(crate) fn relay_list_replication_retry_at(&self, label: &str) -> Option<u64> {
-        self.relay_list_replication_backoff()
-            .get(label)
-            .map(|(_, next_attempt_at)| *next_attempt_at)
-    }
-
-    fn relay_list_replication_backoff(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, (u32, u64)>> {
-        self.inner
-            .relay_list_replication_backoff
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// When maintenance should next run [`Self::replicate_relay_lists`], in
@@ -441,70 +440,67 @@ impl MarmotApp {
             return Ok(None);
         }
         Ok(Some(
-            self.relay_list_replication_backoff()
+            self.relay_list_replication_state()
+                .backoff
                 .get(label)
                 .map_or(0, |(_, next_attempt_at)| *next_attempt_at),
         ))
     }
 
+    /// When a setup whose last pass left the relay lists unserved should read
+    /// them back again, in unix seconds.
+    pub(crate) fn relay_list_replication_retry_at(&self, label: &str) -> Option<u64> {
+        self.relay_list_replication_state()
+            .backoff
+            .get(label)
+            .map(|(_, next_attempt_at)| *next_attempt_at)
+    }
+
     /// One bounded pass of reading back, resending and reading back again
     /// (module docs). Owed work stays recorded for the next pass; a pass that
-    /// fails or leaves relays owing pushes the next one back.
+    /// fails or leaves the lists owed pushes the next one back.
     pub(crate) async fn replicate_relay_lists(
         &self,
         label: &str,
     ) -> Result<RelayListAvailability, AppError> {
         let pass = self.replicate_relay_lists_once(label).await;
         if pass.is_err() {
-            self.back_off_relay_list_replication(label);
+            self.relay_list_replication_state().back_off(self, label);
         }
         pass
-    }
-
-    fn back_off_relay_list_replication(&self, label: &str) {
-        let base = match self.account_home().account_setup_state(label) {
-            Ok(Some(_)) => SETUP_RETRY_BASE_SECS,
-            _ => RETRY_BASE_SECS,
-        };
-        let mut backoff = self.relay_list_replication_backoff();
-        let (failed_passes, next_attempt_at) = backoff.entry(label.to_owned()).or_default();
-        *failed_passes = failed_passes.saturating_add(1);
-        let wait = base
-            .saturating_mul(1_u64 << failed_passes.saturating_sub(1).min(16))
-            .min(RETRY_MAX_SECS);
-        *next_attempt_at = crate::unix_now_seconds().saturating_add(wait);
     }
 
     async fn replicate_relay_lists_once(
         &self,
         label: &str,
     ) -> Result<RelayListAvailability, AppError> {
-        let Some(mut replication) = self.load_relay_list_replication(label)? else {
-            return Ok(RelayListAvailability::Untracked);
-        };
         let account = self.account_home().account(label)?;
-        let setup_open = self.account_home().account_setup_state(label)?.is_some();
-        let floors = self.account_home().replaceable_record_floors(label)?;
-        let owing = replication.owing();
+        let account_id_hex = account.account_id_hex.as_str();
+        let owing = {
+            let _state = self.relay_list_replication_state();
+            let Some(replication) = self.load_relay_list_replication(label)? else {
+                return Ok(RelayListAvailability::Untracked);
+            };
+            replication.owing()
+        };
         if !owing.is_empty() {
-            let finished = self
-                .read_back_relay_lists(&account.account_id_hex, &mut replication, owing)
-                .await;
-            let resends = replication.resends(&finished, &replication.stale(&floors));
+            let read = self.read_relay_lists(account_id_hex, owing).await;
+            let resends = self
+                .observe_relay_lists(label, account_id_hex, &read.records)?
+                .map(|replication| replication.resends(&read.finished))
+                .unwrap_or_default();
             if !resends.is_empty() {
                 let resent = resends
                     .iter()
                     .flat_map(|request| request.endpoints.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .collect::<Vec<_>>();
                 match self.resend_relay_lists(&account, &resends).await {
                     // An acknowledgement is not availability: read again.
                     Ok(()) => {
-                        self.read_back_relay_lists(
-                            &account.account_id_hex,
-                            &mut replication,
-                            resent,
-                        )
-                        .await;
+                        let read = self.read_relay_lists(account_id_hex, resent).await;
+                        self.observe_relay_lists(label, account_id_hex, &read.records)?;
                     }
                     // Still owed; the backoff below spaces the next try.
                     Err(error) => tracing::warn!(
@@ -516,43 +512,47 @@ impl MarmotApp {
                 }
             }
         }
-        // A list signed during this pass is recorded in the file; keep it.
-        let Some(current) = self.load_relay_list_replication(label)? else {
+        let setup_open = self.account_home().account_setup_state(label)?.is_some();
+        let mut state = self.relay_list_replication_state();
+        let Some(replication) = self.load_relay_list_replication(label)? else {
             return Ok(RelayListAvailability::Untracked);
         };
-        for event in current.events {
-            replication.adopt(event);
+        let availability = replication.availability();
+        let owing = replication.owing().len();
+        if owing == 0 && !setup_open {
+            self.store_relay_list_replication(label, None)?;
         }
-        let floors = self.account_home().replaceable_record_floors(label)?;
-        let stale = replication.stale(&floors);
-        if !setup_open {
-            // After setup, the publication that signed the newer list owns it.
-            for kind in &stale {
-                replication.drop_kind(*kind);
-            }
+        // Setup waits only while the lists are unserved; relays still owing
+        // once they are served are maintenance's, after setup.
+        if owing == 0 || (setup_open && availability == RelayListAvailability::Served) {
+            state.backoff.remove(label);
+        } else {
+            state.back_off(self, label);
         }
-        let availability = replication.availability(&stale);
-        if replication.events.is_empty()
-            || (replication.owing().is_empty() && (stale.is_empty() || !setup_open))
-        {
-            // Setup's retries tell an acknowledged bootstrap from one sent
-            // before this record existed by the record, so keep it until
-            // setup finishes; maintenance removes it after.
-            self.store_relay_list_replication(label, setup_open.then_some(&replication))?;
-            self.relay_list_replication_backoff().remove(label);
-            return Ok(availability);
-        }
-        self.back_off_relay_list_replication(label);
         tracing::debug!(
             target: "marmot_app",
             method = "replicate_relay_lists",
-            owing = replication.owing().len(),
-            stale = stale.len(),
+            owing,
             served = availability == RelayListAvailability::Served,
-            "relay lists still owed to some relays"
+            "relay-list replication pass finished"
         );
-        self.store_relay_list_replication(label, Some(&replication))?;
         Ok(availability)
+    }
+
+    /// Apply `records` to the record as it is now, and return it after.
+    fn observe_relay_lists(
+        &self,
+        label: &str,
+        account_id_hex: &str,
+        records: &[DirectoryRelayEventRecord],
+    ) -> Result<Option<Replication>, AppError> {
+        let _state = self.relay_list_replication_state();
+        let Some(mut replication) = self.load_relay_list_replication(label)? else {
+            return Ok(None);
+        };
+        replication.observe(account_id_hex, records);
+        self.store_relay_list_replication(label, Some(&replication))?;
+        Ok(Some(replication))
     }
 
     async fn resend_relay_lists(
@@ -580,39 +580,43 @@ impl MarmotApp {
         Ok(())
     }
 
-    /// Read both lists from `endpoints`, adopt newer ones and clear what they
-    /// serve. Returns the relays whose read finished; an error or timeout
-    /// finishes none.
-    async fn read_back_relay_lists(
+    /// Read both lists from `endpoints`, [`READ_BATCH`] relays per request.
+    /// A batch that errors or times out finishes none of its relays.
+    async fn read_relay_lists(
         &self,
         account_id_hex: &str,
-        replication: &mut Replication,
         endpoints: Vec<TransportEndpoint>,
-    ) -> Vec<TransportEndpoint> {
-        let read = tokio::time::timeout(
-            READBACK_WAIT,
-            self.inner
-                .relay_plane
-                .fetch_directory_events_with_completion(endpoints, list_queries(account_id_hex)),
-        )
-        .await;
-        match read {
-            Ok(Ok(outcome)) => {
-                replication.observe(account_id_hex, &outcome.records);
-                outcome.complete_endpoints
-            }
-            Ok(Err(_)) | Err(_) => {
-                tracing::debug!(
+    ) -> Readback {
+        let reads = endpoints.chunks(READ_BATCH).map(|batch| {
+            tokio::time::timeout(
+                READBACK_WAIT,
+                self.inner
+                    .relay_plane
+                    .fetch_directory_events_with_completion(
+                        batch.to_vec(),
+                        list_queries(account_id_hex),
+                    ),
+            )
+        });
+        let mut readback = Readback::default();
+        for read in futures::future::join_all(reads).await {
+            match read {
+                Ok(Ok(outcome)) => {
+                    readback.records.extend(outcome.records);
+                    readback.finished.extend(outcome.complete_endpoints);
+                }
+                Ok(Err(_)) | Err(_) => tracing::debug!(
                     target: "marmot_app",
-                    method = "read_back_relay_lists",
+                    method = "read_relay_lists",
                     timed_out = read.is_err(),
                     "relay-list readback did not finish"
-                );
-                Vec::new()
+                ),
             }
         }
+        readback
     }
 
+    /// Load the record; call with the replication lock held.
     fn load_relay_list_replication(&self, label: &str) -> Result<Option<Replication>, AppError> {
         let Some(bytes) = self.account_home().relay_list_replication(label)? else {
             return Ok(None);
@@ -633,6 +637,7 @@ impl MarmotApp {
         }
     }
 
+    /// Store the record; call with the replication lock held.
     fn store_relay_list_replication(
         &self,
         label: &str,
@@ -642,5 +647,22 @@ impl MarmotApp {
         Ok(self
             .account_home()
             .set_relay_list_replication(label, bytes.as_deref())?)
+    }
+}
+
+impl RelayListReplicationState {
+    /// Push `label`'s next pass back: from a second during setup, or a minute
+    /// after it, doubling per pass up to an hour.
+    fn back_off(&mut self, app: &MarmotApp, label: &str) {
+        let base = match app.account_home().account_setup_state(label) {
+            Ok(Some(_)) => SETUP_RETRY_BASE_SECS,
+            _ => RETRY_BASE_SECS,
+        };
+        let (failed_passes, next_attempt_at) = self.backoff.entry(label.to_owned()).or_default();
+        *failed_passes = failed_passes.saturating_add(1);
+        let wait = base
+            .saturating_mul(1_u64 << failed_passes.saturating_sub(1).min(16))
+            .min(RETRY_MAX_SECS);
+        *next_attempt_at = crate::unix_now_seconds().saturating_add(wait);
     }
 }

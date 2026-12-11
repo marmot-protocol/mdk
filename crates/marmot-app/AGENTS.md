@@ -1239,8 +1239,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   sending them, and finishes only once a read shows a relay the current NIP-65 list advertises serving both current
   lists. Setup owns the record while its journal exists, waits on it without an attempt limit, and rebuilds a missing
   one from what the relays serve instead of republishing; afterwards maintenance runs the pass. Every relay-list
-  signature passes through `sign_replaceable_identity_event*`, which makes a newer list the one owed. Resend only the
-  recorded signed event, and only to a relay whose read finished without it.
+  signature passes through `sign_replaceable_identity_event*`, which records it as the one owed before anything sends
+  it. Never sign a list again from cached declarations where the recorded signed list will do; resend only the
+  recorded event, only to a relay whose read finished without it, and change the record only under its lock.
 - Keep CLI presentation out of this crate.
 - Keep the Nostr user directory app-facing and pubkey-keyed. It may cache local-account links, profile metadata, follow
   lists, relay lists, and KeyPackages. Web-of-trust search may traverse the live follow graph, but traversal is bounded
