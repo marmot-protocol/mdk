@@ -231,11 +231,13 @@ async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
     let mut events = runtime.subscribe_events();
     runtime.reconcile_accounts().await.unwrap();
     let (respond, mut welcome_deliveries) = ReadReply::unobserved();
-    runtime
-        .accounts
-        .worker_commands("alice")
+    let commands = runtime.accounts.worker_commands("alice").await.unwrap();
+    let (catch_up, mut caught_up) = oneshot::channel();
+    commands
+        .send(AccountWorkerCommand::CatchUp { respond: catch_up })
         .await
-        .unwrap()
+        .unwrap();
+    commands
         .send(AccountWorkerCommand::PendingWelcomeDeliveries { respond })
         .await
         .unwrap();
@@ -265,12 +267,14 @@ async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
     })
     .await;
     let welcome_inventory_still_waiting = futures::poll!(&mut welcome_deliveries).is_pending();
+    let catch_up_still_waiting = futures::poll!(&mut caught_up).is_pending();
     runtime.shutdown_and_close().await.unwrap();
     assert_eq!(
         delivered.expect("publication waited for the held hydration batch"),
         1,
         "only the target chat should have hydrated"
     );
+    assert!(catch_up_still_waiting, "the initial drain has not settled");
     assert!(
         welcome_inventory_still_waiting,
         "the initial inventory has not settled"

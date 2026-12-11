@@ -772,10 +772,10 @@ impl WorkerInbox {
         self.submission_prefix = None;
     }
 
-    pub(super) fn has_buffered_predecessor(&self, admit_account: bool) -> bool {
-        self.submission_prefix
-            .as_ref()
-            .is_some_and(|p| p.own != 0 || p.group != 0 || (admit_account && p.account != 0))
+    pub(super) fn has_buffered_predecessor(&self, admit_group: bool, admit_account: bool) -> bool {
+        self.submission_prefix.as_ref().is_some_and(|p| {
+            p.own != 0 || (admit_group && p.group != 0) || (admit_account && p.account != 0)
+        })
     }
 
     /// The next command, the worker's own first. `None` once the host's
@@ -835,11 +835,15 @@ impl WorkerInbox {
         self.try_recv_admitting(true, true, true)
     }
 
-    pub(super) fn try_recv_predecessor(&mut self, admit_account: bool) -> Option<QueuedCommand> {
+    pub(super) fn try_recv_predecessor(
+        &mut self,
+        admit_group: bool,
+        admit_account: bool,
+    ) -> Option<QueuedCommand> {
         let prefix = self.submission_prefix.as_ref()?;
         self.try_recv_admitting(
             prefix.own != 0,
-            prefix.group != 0,
+            admit_group && prefix.group != 0,
             admit_account && prefix.account != 0,
         )
         .ok()
@@ -1688,12 +1692,12 @@ mod tests {
             AccountWorkerCommand::SetGroupArchived { archived: true, .. }
         ));
         inbox.owe_submission_turn(&mut pending);
-        assert!(inbox.try_recv_predecessor(false).is_none());
+        assert!(inbox.try_recv_predecessor(true, false).is_none());
         assert!(matches!(
-            inbox.try_recv_predecessor(true).unwrap().take_up(),
+            inbox.try_recv_predecessor(true, true).unwrap().take_up(),
             AccountWorkerCommand::CatchUp { .. }
         ));
-        assert!(inbox.try_recv_predecessor(true).is_none());
+        assert!(inbox.try_recv_predecessor(true, true).is_none());
         assert!(matches!(
             inbox.try_recv().unwrap().take_up(),
             AccountWorkerCommand::SetGroupArchived {

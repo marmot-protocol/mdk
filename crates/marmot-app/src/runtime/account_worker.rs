@@ -2270,7 +2270,8 @@ async fn run_app_runtime_account_worker(
                 .count()
                 < DEFERRED_COMMAND_LIMIT;
         let admit_account_commands = admit_group_commands && parked < sign_in_reads::PARKED_LIMIT;
-        let buffered_predecessor = commands.has_buffered_predecessor(admit_account_commands);
+        let buffered_predecessor =
+            commands.has_buffered_predecessor(admit_group_commands, admit_account_commands);
         let local_submission_can_run_now = local_submission_ready
             && (!local_submission_service_owed
                 || (ready_command.is_none() && !buffered_predecessor));
@@ -2687,7 +2688,9 @@ async fn run_app_runtime_account_worker(
             command = async {
                 match ready_command.and_then(|index| pending.remove(index)) {
                     Some(command) => Some(command),
-                    None if predecessors_only => commands.try_recv_predecessor(admit_account_commands),
+                    None if predecessors_only => {
+                        commands.try_recv_predecessor(admit_group_commands, admit_account_commands)
+                    }
                     None => commands.recv_admitting(admit_group_commands, admit_account_commands).await,
                 }
             }, if (!predecessors_only || ready_command.is_some() || buffered_predecessor)
@@ -5719,15 +5722,18 @@ async fn run_startup_hydration_pipeline(
         let now = TokioInstant::now();
         let force_batch = turns >= STARTUP_HYDRATION_TURN_BUDGET && now >= next_batch;
         let can_activate = activation.as_ref().is_none_or(Result::is_ok);
-        // Inventory reads wait for the initial drain, not the other way
-        // around. Deferred mutations still fence younger work.
-        let next_ordered = deferred.iter().position(|held| {
-            !matches!(held, DeferredStartupCommand::Command(queued) if matches!(
-                queued.command(),
-                AccountWorkerCommand::PendingWelcomeDeliveries { .. }
-                    | AccountWorkerCommand::NetworkStartupSettled { .. }
-            ))
-        });
+        // Commands parked until the initial drain do not delay foreground work.
+        let next_ordered = deferred
+            .iter()
+            .enumerate()
+            .find_map(|(index, held)| match held {
+                DeferredStartupCommand::Command(queued)
+                    if !waits_for_startup_drain(queued.command()) =>
+                {
+                    Some((index, queued.command()))
+                }
+                _ => None,
+            });
         let can_submit = can_activate && next_ordered.is_none();
         if can_submit && wakeups.has_changed().unwrap_or(false) {
             wakeups.borrow_and_update();
@@ -5741,10 +5747,7 @@ async fn run_startup_hydration_pipeline(
             // A later wake owes the new queue prefix, not that stale cutoff.
             context.commands.took_submission_turn();
         }
-        let next_command = next_ordered.and_then(|index| match &deferred[index] {
-            DeferredStartupCommand::Command(queued) => Some(queued.command()),
-            DeferredStartupCommand::CatchUp(_) => None,
-        });
+        let next_command = next_ordered.map(|(_, command)| command);
         let media_activates_transport =
             matches!(next_command, Some(AccountWorkerCommand::UploadMedia { .. }));
         let media_ready = next_command.is_some_and(|command| {
@@ -5755,7 +5758,9 @@ async fn run_startup_hydration_pipeline(
             ) && command_is_ready(command, media_http, false)
         });
         let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
-        let buffered_predecessor = context.commands.has_buffered_predecessor(admit_host);
+        let buffered_predecessor = context
+            .commands
+            .has_buffered_predecessor(admit_host, admit_host);
         if next_ordered.is_some() {
             // Do not reserve another account's transfer credit behind a
             // command that must wait for catch-up.
@@ -5781,7 +5786,8 @@ async fn run_startup_hydration_pipeline(
             _ = std::future::ready(()), if !force_batch && media_ready && (!media_activates_transport || can_activate) => {
                 if !media_activates_transport || activation.is_some() {
                     client.open_read_state_unit();
-                    let DeferredStartupCommand::Command(command) = deferred.remove(next_ordered.expect("ready transfer")) else {
+                    let (index, _) = next_ordered.expect("ready transfer");
+                    let DeferredStartupCommand::Command(command) = deferred.remove(index) else {
                         unreachable!("the ready transfer is at the head");
                     };
                     handle_account_worker_command(client, *command, AccountWorkerCommandContext {
@@ -5797,7 +5803,7 @@ async fn run_startup_hydration_pipeline(
             }
             command = async {
                 if predecessors_only {
-                    context.commands.try_recv_predecessor(admit_host)
+                    context.commands.try_recv_predecessor(admit_host, admit_host)
                 } else {
                     context.commands.recv_admitting(admit_host, admit_host).await
                 }
@@ -6935,8 +6941,8 @@ fn command_is_ready(
         && !(sign_in_held && command.waits_behind_sign_in_check())
 }
 
-// These commands need more than a quiescent slice. They observe the initial
-// live inventory or the network maintenance that follows it.
+// These commands cannot run until the initial drain settles. They do not
+// take precedence over foreground work during hydration or between slices.
 fn waits_for_startup_drain(command: &AccountWorkerCommand) -> bool {
     match command {
         AccountWorkerCommand::CatchUp { .. }

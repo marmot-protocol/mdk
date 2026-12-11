@@ -770,18 +770,11 @@ async fn startup_handoff_publishes_an_owed_send_before_later_commands() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn startup_drain_services_a_durable_send_before_going_quiet() {
-    let (_dir, _, relay, app, group, events, texts) =
-        setup_continuous_delivery_catch_up_fixture(128).await;
+    let (_dir, _, relay, app, group, events, _) =
+        setup_continuous_delivery_catch_up_fixture(2).await;
     let group_id_hex = hex::encode(group.as_slice());
-    relay.hold_replies(Some(|subscription, _| {
-        matches!(
-            subscription,
-            transport_nostr_adapter::NostrSubscription::Group { .. }
-                | transport_nostr_adapter::NostrSubscription::GroupBatch { .. }
-        )
-    }));
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let mut updates = runtime.subscribe_events();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -804,35 +797,45 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
     crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
         .await
         .unwrap();
+    // Pause the idle timer until publication. A slow test task must not
+    // let startup settle between two scripted deliveries.
+    tokio::time::pause();
+    let (release_clock, held_clock) = std::sync::mpsc::channel::<()>();
+    let (expired, deadline) = oneshot::channel();
+    let clock = tokio::task::spawn_blocking(move || {
+        if held_clock.recv_timeout(Duration::from_secs(5)).is_err() {
+            let _ = expired.send(());
+        }
+    });
     barrier.wait().await;
-    timeout(Duration::from_secs(5), async {
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let mut progress = "waiting for the startup subscription";
+    let during_drain = async {
         while !relay
             .accepted_subscriptions()
             .iter()
             .any(|subscription| subscription.carries_group(&group))
         {
-            tick.tick().await;
+            tokio::task::yield_now().await;
         }
-    })
-    .await
-    .unwrap();
-    let (endpoint, subscription_id) = active_group_subscription(&relay, &group);
-    let total = events.len();
-    let started = Arc::new(tokio::sync::Notify::new());
-    let producer = PacedNovelDeliveryStream::spawn(PacedNovelDeliveryConfig {
-        app: app.clone(),
-        relay: relay.clone(),
-        endpoint,
-        subscription_id,
-        group_id_hex: group_id_hex.clone(),
-        events,
-        batch_texts: texts.into_iter().collect(),
-        initial_sent: 0,
-        first_sent: Some(started.clone()),
-    });
-    let sent_during_startup = timeout(Duration::from_secs(5), async {
-        started.notified().await;
+        // Deliver to the live REQ. Stored replay can hold group events
+        // until EOSE, which would not exercise the active drain.
+        relay.replies_handled().await;
+        let (endpoint, subscription_id) = active_group_subscription(&relay, &group);
+        progress = "waiting for a foreground command to cross the startup drain";
+        let accounts = runtime.accounts();
+        let mut archive = Box::pin(accounts.set_group_archived("alice", &group, false));
+        assert!(futures::poll!(&mut archive).is_pending());
+        relay.deliver_relay_event(&endpoint, &subscription_id, &events[0]);
+        relay.replies_handled().await;
+        archive.await.unwrap();
+        assert!(
+            matches!(
+                network_settled.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the relay must still be draining when the send is accepted"
+        );
+        progress = "waiting for durable send admission";
         let send = runtime
             .submit_text(
                 "alice",
@@ -842,6 +845,9 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
             )
             .await
             .unwrap();
+        relay.deliver_relay_event(&endpoint, &subscription_id, &events[1]);
+        relay.replies_handled().await;
+        progress = "waiting for relay publication";
         loop {
             if let Some(source) = app
                 .timeline_message("alice", &group_id_hex, &send.message_id_hex)
@@ -849,32 +855,46 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
                 .and_then(|row| row.source_message_id_hex)
             {
                 assert!(relay.published_event_ids().contains(&source));
-                break matches!(
-                    network_settled.try_recv(),
-                    Err(oneshot::error::TryRecvError::Empty)
-                ) && matches!(
-                    caught_up.try_recv(),
-                    Err(oneshot::error::TryRecvError::Empty)
-                ) && producer.sent_count() < total;
+                break (
+                    matches!(
+                        network_settled.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ),
+                    matches!(
+                        caught_up.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ),
+                );
             }
             updates.recv().await.unwrap();
         }
-    })
-    .await;
-    producer.stop().await;
-    relay.hold_replies(None);
-    relay.answer_held_replies().await;
-    if matches!(sent_during_startup, Ok(true)) {
+    };
+    let sent_during_startup = tokio::select! {
+        observed = during_drain => Some(observed),
+        _ = deadline => None,
+    };
+    tokio::time::resume();
+    let _ = release_clock.send(());
+    clock.await.unwrap();
+    if matches!(sent_during_startup, Some((true, true))) {
+        timeout(Duration::from_secs(5), caught_up)
+            .await
+            .expect("catch-up did not settle once the relay went quiet")
+            .unwrap()
+            .unwrap();
         timeout(Duration::from_secs(5), network_settled)
             .await
             .expect("network startup did not settle once the relay went quiet")
             .unwrap();
     }
     runtime.shutdown_and_close().await.unwrap();
+    let (network_waiting, catch_up_waiting) = sent_during_startup
+        .unwrap_or_else(|| panic!("deadline during the held relay drain: {progress}"));
     assert!(
-        sent_during_startup.expect("send did not publish"),
-        "send waited for the initial drain"
+        network_waiting,
+        "network startup settled before publication"
     );
+    assert!(catch_up_waiting, "catch-up answered before publication");
 }
 
 /// Continuous deliveries arriving faster than `EOSE_QUIET_WAIT` (100ms) must
