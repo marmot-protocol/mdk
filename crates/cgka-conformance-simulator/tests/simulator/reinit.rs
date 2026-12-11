@@ -1,3 +1,8 @@
+// Every test here proposes a ReInit to `0x0020`, which is an upgrade only where this build
+// operates it (`pq-ciphersuites-experimental`, #4234). `just test-pq-ciphersuites-experimental`
+// runs them by the `pq_simulator` module name.
+#![cfg(feature = "pq-ciphersuites-experimental")]
+
 use cgka_conformance_simulator::{ClientBuilder, TransportBus};
 use cgka_engine::Ciphersuite;
 use cgka_traits::app_components::{
@@ -16,112 +21,6 @@ fn pad32(name: &[u8]) -> Vec<u8> {
     out
 }
 
-#[tokio::test]
-async fn reinit_readiness_and_authorization_guards_over_bus() {
-    let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"reinit-sim-alice"))
-        .protocol_profile(ProtocolProfile::Current)
-        .reinit_supported(true)
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"reinit-sim-bob"))
-        .protocol_profile(ProtocolProfile::Current)
-        .reinit_supported(false)
-        .attach(&bus);
-
-    let bob_kp = bob.fresh_key_package().await;
-    let (gid, pending) = alice
-        .create_group_with_admins_maybe_pending(
-            "ReInit Readiness Guard",
-            vec![bob_kp],
-            vec![],
-            vec![],
-        )
-        .await;
-    assert!(pending.is_none());
-    bus.deliver_all();
-    bob.tick().await;
-
-    let readiness = alice
-        .engine()
-        .reinit_readiness(&gid, PQ_SUITE)
-        .expect("reinit_readiness succeeds for live non-device group");
-    assert!(
-        !readiness.all_capabilities_ready,
-        "default [0x0001] peers and non-0x8010 Bob must not report capability readiness"
-    );
-    assert!(!readiness.all_offers_ready);
-
-    // Non-admin Bob is rejected across both `kind 462` request and Phase-1 `ReInit` Commit.
-    assert!(matches!(
-        bob.engine_mut()
-            .send_reinit_key_package_request(&gid, PQ_SUITE, None),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_request_sender_not_admin"
-        ))
-    ));
-    assert!(matches!(
-        bob.engine_mut().prepare_reinit_commit(&gid, PQ_SUITE, None),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_sender_not_admin"
-        ))
-    ));
-
-    // `0x800e` device groups unconditionally reject all `ReInit` surfaces.
-    let mut dev = ClientBuilder::new(pad32(b"reinit-sim-dev"))
-        .protocol_profile(ProtocolProfile::Current)
-        .device_roster_supported(true)
-        .reinit_supported(true)
-        .attach(&bus);
-    let mut roster = DeviceRosterV1 {
-        leaf_tag_key: [0x33; 32].into(),
-        ..Default::default()
-    };
-    roster.devices.insert(
-        [0x01; 32],
-        DeviceEntryV1 {
-            label: "primary".into(),
-            client: "sim".into(),
-            tag_signature_key: Some(dev.engine().own_signature_key()),
-            ..DeviceEntryV1::default()
-        },
-    );
-    let (dev_gid, _) = dev
-        .engine_mut()
-        .create_group(CreateGroupRequest {
-            name: String::new(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![cgka_traits::app_components::AppComponentData {
-                component_id: DEVICE_ROSTER_COMPONENT_ID,
-                data: encode_device_roster_v1(&roster).unwrap(),
-            }],
-            initial_admins: vec![],
-        })
-        .expect("found 0x800e device group");
-    assert!(matches!(
-        dev.engine().reinit_readiness(&dev_gid, PQ_SUITE),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
-    ));
-    assert!(matches!(
-        dev.engine_mut()
-            .send_reinit_key_package_request(&dev_gid, PQ_SUITE, None),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
-    ));
-    assert!(matches!(
-        dev.engine_mut()
-            .prepare_reinit_commit(&dev_gid, PQ_SUITE, None),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
-    ));
-}
-
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq_simulator {
     use super::*;
     use cgka_conformance_simulator::{HarnessClient, HarnessStorageMode};
@@ -131,6 +30,111 @@ mod pq_simulator {
     use cgka_traits::app_event::MarmotAppEvent;
     use cgka_traits::engine::{GroupEvent, SendIntent, SendResult};
     use cgka_traits::types::{EpochId, GroupId};
+
+    #[tokio::test]
+    async fn reinit_readiness_and_authorization_guards_over_bus() {
+        let bus = TransportBus::ordered();
+        let mut alice = ClientBuilder::new(pad32(b"reinit-sim-alice"))
+            .protocol_profile(ProtocolProfile::Current)
+            .reinit_supported(true)
+            .attach(&bus);
+        let mut bob = ClientBuilder::new(pad32(b"reinit-sim-bob"))
+            .protocol_profile(ProtocolProfile::Current)
+            .reinit_supported(false)
+            .attach(&bus);
+
+        let bob_kp = bob.fresh_key_package().await;
+        let (gid, pending) = alice
+            .create_group_with_admins_maybe_pending(
+                "ReInit Readiness Guard",
+                vec![bob_kp],
+                vec![],
+                vec![],
+            )
+            .await;
+        assert!(pending.is_none());
+        bus.deliver_all();
+        bob.tick().await;
+
+        let readiness = alice
+            .engine()
+            .reinit_readiness(&gid, PQ_SUITE)
+            .expect("reinit_readiness succeeds for live non-device group");
+        assert!(
+            !readiness.all_capabilities_ready,
+            "default [0x0001] peers and non-0x8010 Bob must not report capability readiness"
+        );
+        assert!(!readiness.all_offers_ready);
+
+        // Non-admin Bob is rejected across both `kind 462` request and Phase-1 `ReInit` Commit.
+        assert!(matches!(
+            bob.engine_mut()
+                .send_reinit_key_package_request(&gid, PQ_SUITE, None),
+            Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_request_sender_not_admin"
+            ))
+        ));
+        assert!(matches!(
+            bob.engine_mut().prepare_reinit_commit(&gid, PQ_SUITE, None),
+            Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_sender_not_admin"
+            ))
+        ));
+
+        // `0x800e` device groups unconditionally reject all `ReInit` surfaces.
+        let mut dev = ClientBuilder::new(pad32(b"reinit-sim-dev"))
+            .protocol_profile(ProtocolProfile::Current)
+            .device_roster_supported(true)
+            .reinit_supported(true)
+            .attach(&bus);
+        let mut roster = DeviceRosterV1 {
+            leaf_tag_key: [0x33; 32].into(),
+            ..Default::default()
+        };
+        roster.devices.insert(
+            [0x01; 32],
+            DeviceEntryV1 {
+                label: "primary".into(),
+                client: "sim".into(),
+                tag_signature_key: Some(dev.engine().own_signature_key()),
+                ..DeviceEntryV1::default()
+            },
+        );
+        let (dev_gid, _) = dev
+            .engine_mut()
+            .create_group(CreateGroupRequest {
+                name: String::new(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![cgka_traits::app_components::AppComponentData {
+                    component_id: DEVICE_ROSTER_COMPONENT_ID,
+                    data: encode_device_roster_v1(&roster).unwrap(),
+                }],
+                initial_admins: vec![],
+            })
+            .expect("found 0x800e device group");
+        assert!(matches!(
+            dev.engine().reinit_readiness(&dev_gid, PQ_SUITE),
+            Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_disallowed_on_device_group"
+            ))
+        ));
+        assert!(matches!(
+            dev.engine_mut()
+                .send_reinit_key_package_request(&dev_gid, PQ_SUITE, None),
+            Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_disallowed_on_device_group"
+            ))
+        ));
+        assert!(matches!(
+            dev.engine_mut()
+                .prepare_reinit_commit(&dev_gid, PQ_SUITE, None),
+            Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_disallowed_on_device_group"
+            ))
+        ));
+    }
 
     fn new_pq_client(seed: &[u8], bus: &TransportBus) -> HarnessClient {
         ClientBuilder::new(pad32(seed))
