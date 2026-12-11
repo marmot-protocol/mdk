@@ -276,6 +276,14 @@ pub(crate) use client::AppClient;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use groups::decode_received_event;
+/// Header checks that run on fetched image bytes before any tap: sticker and
+/// custom-emoji assets, and avatars. Exposed for the fuzz harness (mdk#4221).
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use image_inspect::{ImageRejection, InspectedImage, inspect_image};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use media::avatar::validate as validate_avatar_image;
 
 /// How many account read-state publishes the test oracle checked in this
 /// process (mdk#3273). The oracle runs only in marmot-app's own tests, so a

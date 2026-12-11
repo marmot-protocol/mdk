@@ -2,7 +2,7 @@
 //!
 //! Runs automatically in CI and `just dependents-nextest` whenever any of the
 //! fuzzed boundary crates (`transport-nostr-peeler`, `cgka-engine`,
-//! `marmot-markdown`, `marmot-app`, `marmot-uniffi`) change.
+//! `marmot-markdown`, `marmot-app`, `marmot-uniffi`, `nostr-directory`) change.
 
 #![expect(
     clippy::disallowed_methods,
@@ -28,6 +28,7 @@ use marmot_fuzz::targets::marmot_media_events::fuzz_raw_event_json_bytes as fuzz
 use marmot_fuzz::targets::mls_ingest::{
     fixture_determinism_snapshot, fuzz_stored_message_payload_bytes,
 };
+use marmot_fuzz::targets::nip19_references::{HRPS, bech32_encode, max_encoded_payload};
 use marmot_fuzz::targets::nostr_peeler::fuzz_raw_event_json_bytes as fuzz_peeler_raw_json_bytes;
 use marmot_fuzz::targets::uniffi_media::{
     OFFLINE_LOOPBACK_PORT, build_offline_template_for_port, fuzz_raw_public_event_json_bytes,
@@ -688,6 +689,218 @@ fn marmot_markdown_corpus_replays_through_received_message_conversion() {
         report.failure
     );
     assert!(report.corpus_seeds >= 17);
+}
+
+fn seed_files(target: &str) -> Vec<(String, Vec<u8>)> {
+    let dir = corpus_root().join(target).join("seeds");
+    let mut seeds: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|err| panic!("read {}: {err}", dir.display()))
+        .map(|entry| {
+            let path = entry.expect("seed entry").path();
+            let name = path
+                .file_name()
+                .expect("seed name")
+                .to_string_lossy()
+                .into_owned();
+            (name, std::fs::read(&path).expect("read seed"))
+        })
+        .collect();
+    seeds.sort();
+    seeds
+}
+
+/// Each seed's name says whether its header check admits it; a seed whose
+/// outcome flips no longer covers the branch it was written for.
+#[test]
+fn image_headers_corpus_replays_and_seeds_reach_their_branches() {
+    let report = replay_corpus(TargetId::ImageHeaders, &corpus_root())
+        .expect("image_headers corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    let seeds = seed_files("image_headers");
+    assert!(report.corpus_seeds >= 24 && seeds.len() >= 24);
+    let declared_types = [
+        None,
+        Some("image/png"),
+        Some("image/jpeg"),
+        Some("image/gif"),
+        Some("image/webp"),
+        Some("IMAGE/PNG"),
+        Some("image/tiff"),
+    ];
+    for (name, bytes) in &seeds {
+        let (mode, image) = bytes.split_first().expect("mode byte");
+        let admitted = if mode % 2 == 0 {
+            marmot_app::inspect_image(image).is_ok()
+        } else {
+            let declared = declared_types[usize::from(mode / 2) % declared_types.len()];
+            marmot_app::validate_avatar_image(image.to_vec(), declared).is_ok()
+        };
+        let rejected_by_name = [
+            "over_",
+            "truncated",
+            "without_frame",
+            "bad_block",
+            "not_an_image",
+            "declared_jpeg",
+            "declared_tiff",
+        ]
+        .iter()
+        .any(|marker| name.contains(marker));
+        assert_eq!(admitted, !rejected_by_name, "{name}: admitted = {admitted}");
+    }
+}
+
+/// Pins what each raw-text seed decodes to in its context, and that the
+/// harness's bech32 encoder agrees with nostr's for every NIP-19 family.
+#[test]
+fn nip19_references_corpus_replays_and_seeds_decode_as_named() {
+    use nostr::nips::nip19::{Nip19Event, Nip19Profile, ToBech32};
+    use nostr_directory::{ReferenceContext, ReferenceTarget, decode_reference};
+
+    let report = replay_corpus(TargetId::Nip19References, &corpus_root())
+        .expect("nip19_references corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    let seeds = seed_files("nip19_references");
+    assert!(report.corpus_seeds >= 30 && seeds.len() >= 30);
+
+    let expected: &[(&str, &str)] = &[
+        ("01_event_hex_id.bin", "event"),
+        ("02_event_note.bin", "event"),
+        ("03_event_nevent_with_hints.bin", "event"),
+        ("04_event_naddr_addressable.bin", "coordinate"),
+        ("05_event_naddr_replaceable_empty_d.bin", "coordinate"),
+        ("06_event_naddr_unsupported_kind.bin", "error"),
+        ("07_event_prefixed_padded.bin", "event"),
+        // rust-nostr's generic `Nip19` dispatch matches the prefix
+        // case-sensitively, so an all-uppercase note fails here even though
+        // BIP-173 allows it and the identity context accepts uppercase
+        // npub/nprofile. Pinned so a change in either direction is seen.
+        ("08_event_uppercase.bin", "error"),
+        ("09_event_bad_checksum.bin", "error"),
+        ("10_event_identity_family.bin", "error"),
+        ("11_event_over_length_budget.bin", "error"),
+        ("12_event_empty.bin", "error"),
+        ("13_identity_hex_key.bin", "identity"),
+        ("14_identity_nprofile.bin", "identity"),
+        ("15_identity_prefixed_nprofile.bin", "identity"),
+        ("16_identity_event_family.bin", "error"),
+        ("17_identity_over_1023.bin", "error"),
+    ];
+    for (name, outcome) in expected {
+        let bytes = &seeds
+            .iter()
+            .find(|(seed, _)| seed == name)
+            .unwrap_or_else(|| panic!("missing seed {name}"))
+            .1;
+        let (mode, text) = bytes.split_first().unwrap_or((&0, &[]));
+        let context = if mode % 3 == 0 {
+            ReferenceContext::Event
+        } else {
+            ReferenceContext::Identity
+        };
+        let decoded = decode_reference(&String::from_utf8_lossy(text), context);
+        let actual = match decoded.map(|decoded| decoded.target) {
+            Ok(ReferenceTarget::Event(_)) => "event",
+            Ok(ReferenceTarget::Coordinate(_)) => "coordinate",
+            Ok(ReferenceTarget::Identity(_)) => "identity",
+            Err(_) => "error",
+        };
+        assert_eq!(actual, *outcome, "{name}");
+    }
+
+    // Mode-2 seeds: (name, prefix) — the second byte picks the prefix.
+    let encoded: &[(&str, &str)] = &[
+        ("18_tlv_nevent_well_formed.bin", "nevent"),
+        ("19_tlv_nevent_length_past_end.bin", "nevent"),
+        ("20_tlv_nevent_short_id.bin", "nevent"),
+        ("21_tlv_naddr_long_identifier.bin", "naddr"),
+        ("22_tlv_naddr_kind_wrong_width.bin", "naddr"),
+        ("23_tlv_nprofile_many_relays.bin", "nprofile"),
+        ("24_tlv_nprofile_relay_not_utf8.bin", "nprofile"),
+        ("25_tlv_unknown_types.bin", "nevent"),
+        ("26_bare_secret_key_payload.bin", "nsec"),
+        ("27_bare_public_key_payload.bin", "npub"),
+        ("28_bare_note_short.bin", "note"),
+        ("29_nrelay_payload.bin", "nrelay"),
+        ("30_max_encoded_payload.bin", "nprofile"),
+    ];
+    for (name, hrp) in encoded {
+        let bytes = &seeds
+            .iter()
+            .find(|(seed, _)| seed == name)
+            .unwrap_or_else(|| panic!("missing seed {name}"))
+            .1;
+        assert_eq!(bytes[0] % 3, 2, "{name} is a mode-2 seed");
+        assert_eq!(HRPS[usize::from(bytes[1]) % HRPS.len()], *hrp, "{name}");
+    }
+    assert_eq!(
+        seeds.len(),
+        expected.len() + encoded.len(),
+        "every seed has a named outcome"
+    );
+    let at_cap = &seeds
+        .iter()
+        .find(|(seed, _)| seed == "30_max_encoded_payload.bin")
+        .expect("cap seed")
+        .1;
+    assert_eq!(at_cap.len() - 3, max_encoded_payload("nprofile"));
+    // The cap is tight: one more byte would cross the 1023-character ceiling.
+    for hrp in HRPS {
+        let cap = max_encoded_payload(hrp);
+        assert!(bech32_encode(hrp, &vec![0; cap]).len() <= 1023, "{hrp}");
+        assert!(bech32_encode(hrp, &vec![0; cap + 1]).len() > 1023, "{hrp}");
+    }
+
+    let keys = nostr::prelude::Keys::parse(&"33".repeat(32)).expect("synthetic key");
+    let public_key = keys.public_key();
+    let event_id = nostr::prelude::EventId::from_slice(&[0x11; 32]).expect("event id");
+    let relay = nostr::prelude::RelayUrl::parse("wss://relay.example").expect("relay");
+    let cases = [
+        (
+            "note",
+            event_id.to_bytes().to_vec(),
+            event_id.to_bech32().expect("note"),
+        ),
+        (
+            "npub",
+            public_key.to_bytes().to_vec(),
+            public_key.to_bech32().expect("npub"),
+        ),
+        (
+            "nsec",
+            keys.secret_key().to_secret_bytes().to_vec(),
+            keys.secret_key().to_bech32().expect("nsec"),
+        ),
+    ];
+    for (hrp, payload, reference) in cases {
+        assert_eq!(bech32_encode(hrp, &payload), reference, "{hrp}");
+    }
+    let profile = Nip19Profile::new(public_key, [relay.clone()]);
+    let mut profile_tlv = vec![0, 32];
+    profile_tlv.extend(public_key.to_bytes());
+    profile_tlv.extend([1, 19]);
+    profile_tlv.extend(b"wss://relay.example");
+    assert_eq!(
+        bech32_encode("nprofile", &profile_tlv),
+        profile.to_bech32().expect("nprofile")
+    );
+    let event = Nip19Event::new(event_id).relays([relay]);
+    let mut event_tlv = vec![0, 32];
+    event_tlv.extend(event_id.to_bytes());
+    event_tlv.extend([1, 19]);
+    event_tlv.extend(b"wss://relay.example");
+    assert_eq!(
+        bech32_encode("nevent", &event_tlv),
+        event.to_bech32().expect("nevent")
+    );
 }
 
 #[test]

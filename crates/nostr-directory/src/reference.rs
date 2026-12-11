@@ -37,7 +37,7 @@ pub enum ReferenceContext {
     /// Bare hex is ambiguous in prose (a bare 32 bytes is both an event id
     /// and a public key), so it is [`ReferenceDecodeError::Malformed`] here.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-support")),
         expect(
             dead_code,
             reason = "only tests decode prose until the binding that reads message prose lands"

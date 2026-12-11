@@ -3,7 +3,7 @@ use super::{blossom::BlossomHttpTransport, group_image};
 use crate::AppError;
 use storage_sqlite::{AvatarImage, AvatarImageFormat, MAX_AVATAR_BYTES, SelectedAvatar};
 
-pub(crate) fn validate(bytes: Vec<u8>, declared: Option<&str>) -> Result<AvatarImage, AppError> {
+pub fn validate(bytes: Vec<u8>, declared: Option<&str>) -> Result<AvatarImage, AppError> {
     let mut bytes = zeroize::Zeroizing::new(bytes);
     let (media_type, width, height) = group_image::inspect_group_image_input(&bytes, declared)?;
     let format = match media_type.as_str() {

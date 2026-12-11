@@ -10,14 +10,14 @@ pub(crate) const MAX_IMAGE_FRAMES: u32 = 200;
 /// Why an image was refused. `ExceedsLimits` is a well-formed image over a
 /// dimension or frame limit, so hosts can tell "too big" from "not an image".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ImageRejection {
+pub enum ImageRejection {
     Unsupported(&'static str),
     Malformed(&'static str),
     ExceedsLimits(&'static str),
 }
 
 impl ImageRejection {
-    pub(crate) fn reason(self) -> &'static str {
+    pub fn reason(self) -> &'static str {
         match self {
             Self::Unsupported(reason) | Self::Malformed(reason) | Self::ExceedsLimits(reason) => {
                 reason
@@ -41,17 +41,17 @@ fn too_large(reason: &'static str) -> ImageRejection {
 /// What a header walk found: the canonical MIME type for the bytes' format,
 /// the canvas size and the frame count (1 for a still image).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InspectedImage {
-    pub(crate) mime: &'static str,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) frames: u32,
+pub struct InspectedImage {
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
 }
 
 /// Identify the format from its magic bytes and enforce the shared limits.
 /// Only headers and chunk/frame structure are read; pixel data is never
 /// decoded, so the limits bound what a later decoder will be asked to do.
-pub(crate) fn inspect_image(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
+pub fn inspect_image(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
     let inspected = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         inspect_png(bytes)?
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
