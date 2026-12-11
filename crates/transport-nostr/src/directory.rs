@@ -2620,10 +2620,19 @@ fn reply_keeps_connection_healthy(reply: &FiniteReply) -> bool {
 }
 
 fn plain_reused_reply_needs_redial(reply: &FiniteReply, cancel: &CancellationToken) -> bool {
+    // Only replace a reply that received zero bytes: a mid-stream disconnect
+    // after events arrived is not a stale-on-arrival socket, and discarding
+    // it would leave its kept-event bytes charged against the shared budget.
     !cancel.is_cancelled()
-        && (matches!(reply.end, FiniteEnd::Disconnected | FiniteEnd::SetupFailed)
-            || (reply.fetched_bytes == 0
-                && matches!(reply.end, FiniteEnd::Cancelled | FiniteEnd::TimedOut)))
+        && reply.fetched_bytes == 0
+        && reply.kept_event_bytes == 0
+        && matches!(
+            reply.end,
+            FiniteEnd::Disconnected
+                | FiniteEnd::SetupFailed
+                | FiniteEnd::Cancelled
+                | FiniteEnd::TimedOut
+        )
 }
 
 async fn fetch_plain_query_on_endpoint(
@@ -4121,6 +4130,109 @@ mod tests {
                 !conns.contains(&2),
                 "sibling queries must share one redial rather than dialing twice"
             );
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_does_not_redial_after_mid_stream_disconnect() {
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let pubkey_hex = keys.public_key().to_hex();
+        let event = nostr_sdk::prelude::EventBuilder::new(Kind::from(10002_u16), "")
+            .finalize(&keys)
+            .unwrap();
+        let expected_id = event.id.to_hex();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (conn_seen_tx, mut conn_seen_rx) = unbounded_channel::<usize>();
+
+        let server = tokio::spawn({
+            let event = event.clone();
+            async move {
+                let mut conn_idx = 0usize;
+                let mut tasks = JoinSet::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    let connection = conn_idx;
+                    conn_idx += 1;
+                    let conn_seen_tx = conn_seen_tx.clone();
+                    let event = event.clone();
+                    tasks.spawn(async move {
+                        let mut socket = accept_async(stream).await.unwrap();
+                        let mut reqs = 0usize;
+                        while let Some(Ok(message)) = socket.next().await {
+                            let Message::Text(text) = message else {
+                                continue;
+                            };
+                            let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                            if frame[0] != "REQ" {
+                                continue;
+                            }
+                            reqs += 1;
+                            let _ = conn_seen_tx.send(connection);
+                            let id = frame[1].as_str().unwrap();
+                            socket
+                                .send(Message::Text(
+                                    serde_json::json!(["EVENT", id, &event]).to_string().into(),
+                                ))
+                                .await
+                                .unwrap();
+                            if connection == 0 && reqs == 2 {
+                                // Send one valid event then disconnect mid-stream before EOSE.
+                                break;
+                            }
+                            socket
+                                .send(Message::Text(
+                                    serde_json::json!(["EOSE", id]).to_string().into(),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                    });
+                }
+                while let Some(res) = tasks.join_next().await {
+                    res.unwrap();
+                }
+            }
+        });
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let make_request = || {
+            DirectoryFetchRequest::new(
+                vec![endpoint.clone()],
+                vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
+            )
+            .unwrap()
+        };
+
+        let result = timeout(Duration::from_secs(8), async {
+            assert_eq!(plane.fetch_events(make_request()).await.unwrap().len(), 1);
+            assert_eq!(conn_seen_rx.recv().await, Some(0));
+
+            // Second read reuses connection 0, receives an event, and sees a mid-stream
+            // disconnect. It must keep that partial reply without redialing or double-charging
+            // the shared query budget, and evict the unhealthy socket from the pool.
+            let mid_stream = plane.fetch_events(make_request()).await.unwrap();
+            assert_eq!(mid_stream.len(), 1);
+            assert_eq!(mid_stream[0].event.id, expected_id);
+            assert_eq!(conn_seen_rx.recv().await, Some(0));
+            assert!(
+                conn_seen_rx.try_recv().is_err(),
+                "mid-stream disconnect after kept bytes must not trigger a redial"
+            );
+
+            // A subsequent fetch must dial a fresh connection because connection 0 was evicted.
+            let next = plane.fetch_events(make_request()).await.unwrap();
+            assert_eq!(next.len(), 1);
+            assert_eq!(conn_seen_rx.recv().await, Some(1));
             plane.shutdown(Duration::from_secs(2)).await;
         })
         .await;
