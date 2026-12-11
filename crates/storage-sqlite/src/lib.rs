@@ -222,11 +222,13 @@ pub use protocol::storage::messages::MessageFormatPromotionProgress;
 #[cfg(feature = "storage-format-benchmarks")]
 pub use protocol::storage::messages::StorageFormatBenchSizes;
 pub use shared::{
-    DirectoryPresentation, DirectoryPresentationChanges, PublicDirectoryProfileRecord,
-    PublicDirectoryUserRecord, PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord,
-    PublicKeyPackageEvidenceSnapshot, PublicKeyPackageReplacementRecord, SqliteSharedStorage,
-    StoredAuditLogRetention, StoredAuditLogSettings, StoredRelayTelemetrySettings,
-    StoredUsageDiagnosticsSettings, public_key_package_evidence_retained,
+    DirectoryPresentation, DirectoryPresentationChanges, NetworkPolicyKeyRef,
+    NetworkPolicySnapshot, PublicDirectoryProfileRecord, PublicDirectoryUserRecord,
+    PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord, PublicKeyPackageEvidenceSnapshot,
+    PublicKeyPackageReplacementRecord, SealedNetworkPolicyCredential, SqliteSharedStorage,
+    StoredAuditLogRetention, StoredAuditLogSettings, StoredNetworkPolicy,
+    StoredRelayTelemetrySettings, StoredUsageDiagnosticsSettings,
+    public_key_package_evidence_retained,
 };
 
 pub(crate) use base::codec::{

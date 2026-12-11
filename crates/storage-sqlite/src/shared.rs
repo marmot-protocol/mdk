@@ -1,7 +1,11 @@
 mod directory_search;
 mod error;
 mod migrations;
+mod network_policy;
 mod presentation;
+pub use network_policy::{
+    NetworkPolicyKeyRef, NetworkPolicySnapshot, SealedNetworkPolicyCredential, StoredNetworkPolicy,
+};
 pub use presentation::{DirectoryPresentation, DirectoryPresentationChanges};
 
 use error::SharedSqliteResultExt;
@@ -4037,7 +4041,7 @@ mod migration_contract_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, (7, "0007_key_package_evidence_indexes".into()));
+        assert_eq!(row, (8, "0008_network_policy".into()));
     }
 
     #[test]

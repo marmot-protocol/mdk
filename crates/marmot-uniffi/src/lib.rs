@@ -45,6 +45,7 @@ pub use conversions::PendingWelcomeDeliveryFfi;
 mod errors;
 mod external_signer;
 mod markdown;
+pub mod network;
 mod nip46;
 mod secret_store;
 pub mod subscriptions;
@@ -63,6 +64,11 @@ pub use markdown::{
     MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkDestinationKindFfi, MarkdownListItemFfi,
     MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi, MarkdownTableCellFfi,
     MarkdownTimestampStyleFfi,
+};
+pub use network::{
+    NetworkCheckOutcomeFfi, NetworkModeFfi, NetworkPolicyFfi, NetworkPolicySaveFfi,
+    NetworkStatusFfi, check_network_policy, load_network_policy, network_status,
+    set_network_policy,
 };
 pub use nip46::{
     Nip46ErrorFfi, Nip46PermissionsFfi, Nip46SessionFfi, Nip46StateFfi, Nip46StatusFfi,
@@ -556,6 +562,28 @@ impl Marmot {
     pub async fn shutdown_and_close(&self) -> Result<(), MarmotKitError> {
         self.runtime.shutdown_and_close().await?;
         Ok(())
+    }
+
+    /// Save a network policy on this client's root while it is open. Use this
+    /// rather than the free `set_network_policy` once a client exists:
+    /// `shutdown_and_close` waits for a save in progress, so no save still
+    /// holds the root after it returns, and a save after it starts is
+    /// refused. Returns `SavedForRestart` when this process already routes by
+    /// a different policy.
+    pub fn set_network_policy(
+        &self,
+        policy: crate::NetworkPolicyFfi,
+    ) -> Result<crate::NetworkPolicySaveFfi, MarmotKitError> {
+        let policy = marmot_app::NetworkPolicy::try_from(&policy)?;
+        Ok(self.app.set_network_policy(&policy)?.into())
+    }
+
+    /// Load this client's saved network policy while it is open, as the free
+    /// `load_network_policy` does before a client exists. `None` means no
+    /// saved override. Credentials are never returned. `shutdown_and_close`
+    /// waits for the storage read, and a load after it starts is refused.
+    pub fn load_network_policy(&self) -> Result<Option<crate::NetworkStatusFfi>, MarmotKitError> {
+        Ok(self.app.load_network_policy()?.map(Into::into))
     }
 
     /// True once [`Marmot::shutdown_and_close`] has closed the store. A host

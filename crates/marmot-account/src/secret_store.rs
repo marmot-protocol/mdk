@@ -418,6 +418,98 @@ impl AccountSecretStore for KeychainSecretStore {
     }
 }
 
+/// The platform-keyring entry holding one root's network policy key. Proxy
+/// credentials are sealed under this key and stored in the root's own
+/// database, so the keyring holds a single long-lived secret per root rather
+/// than one entry per save.
+#[derive(Clone, Debug)]
+pub struct NetworkPolicyKeyStore {
+    service_name: String,
+}
+
+/// The 32-byte key, zeroed on drop.
+pub type NetworkPolicyKey = Zeroizing<[u8; 32]>;
+
+const NETWORK_POLICY_KEY_PREFIX: &str = "network-policy-key-v1:";
+
+impl NetworkPolicyKeyStore {
+    pub fn new(service_name: impl Into<String>) -> AccountHomeResult<Self> {
+        let service_name = service_name.into().trim().to_owned();
+        if service_name.is_empty() {
+            return Err(AccountHomeError::EmptySecretStoreService);
+        }
+        initialize_keyring_store()?;
+        Ok(Self { service_name })
+    }
+
+    /// Write `key` under `key_id`, then read it back: a write the backend did
+    /// not make durably visible fails here rather than at the next load.
+    pub fn write(&self, key_id: &str, key: &NetworkPolicyKey) -> AccountHomeResult<()> {
+        Self::validate_key_id(key_id)?;
+        let encoded = Zeroizing::new(format!(
+            "{NETWORK_POLICY_KEY_PREFIX}{}",
+            hex::encode(key.as_slice())
+        ));
+        write_keyring_secret(&self.service_name, key_id, encoded.as_str())?;
+        match self.read(key_id)? {
+            Some(read) if read.as_slice() == key.as_slice() => Ok(()),
+            _ => Err(AccountHomeError::SecretStore(
+                "network policy key did not read back after writing".into(),
+            )),
+        }
+    }
+
+    /// `None` when the keyring has no entry for `key_id`.
+    pub fn read(&self, key_id: &str) -> AccountHomeResult<Option<NetworkPolicyKey>> {
+        Self::validate_key_id(key_id)?;
+        let encoded = Zeroizing::new(
+            match build_keyring_entry(&self.service_name, key_id)?.get_password() {
+                Ok(encoded) => encoded,
+                Err(keyring_core::Error::NoEntry) => return Ok(None),
+                Err(error) => return Err(map_keyring_error(error)),
+            },
+        );
+        let hex = encoded
+            .strip_prefix(NETWORK_POLICY_KEY_PREFIX)
+            .ok_or_else(Self::invalid_encoding)?;
+        let mut key = Zeroizing::new([0_u8; 32]);
+        hex::decode_to_slice(hex, key.as_mut_slice()).map_err(|_| Self::invalid_encoding())?;
+        Ok(Some(key))
+    }
+
+    /// Delete the entry, then confirm it is gone by reading it back. Some
+    /// backends report a missing entry without consulting the persistent
+    /// store, so the absence is checked rather than inferred from the delete.
+    pub fn delete(&self, key_id: &str) -> AccountHomeResult<()> {
+        Self::validate_key_id(key_id)?;
+        KeychainSecretStore::remove_entry(build_keyring_entry(&self.service_name, key_id)?)?;
+        match self.read(key_id)? {
+            None => Ok(()),
+            Some(_) => Err(AccountHomeError::SecretStore(
+                "network policy key is still present after deleting it".into(),
+            )),
+        }
+    }
+
+    fn validate_key_id(key_id: &str) -> AccountHomeResult<()> {
+        if key_id.is_empty()
+            || key_id.len() > 128
+            || !key_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(AccountHomeError::SecretStore(
+                "invalid network policy key id".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn invalid_encoding() -> AccountHomeError {
+        AccountHomeError::SecretStore("invalid network policy key encoding".into())
+    }
+}
+
 pub(crate) fn stored_secret_version() -> u32 {
     1
 }
@@ -435,6 +527,60 @@ mod tests {
     use super::*;
     use crate::io::overwrite_file_with_zeros;
     use std::fs;
+
+    fn network_policy_key_store() -> NetworkPolicyKeyStore {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        NetworkPolicyKeyStore::new(format!(
+            "mdk-test-network-policy-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn network_policy_keys_round_trip_and_delete_with_confirmation() {
+        let store = network_policy_key_store();
+        assert!(store.read("key-1").unwrap().is_none());
+        let key = Zeroizing::new([7_u8; 32]);
+        store.write("key-1", &key).unwrap();
+        assert_eq!(
+            store.read("key-1").unwrap().unwrap().as_slice(),
+            key.as_slice()
+        );
+        store.delete("key-1").unwrap();
+        store.delete("key-1").unwrap();
+        assert!(store.read("key-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn network_policy_keys_reject_a_malformed_entry() {
+        let store = network_policy_key_store();
+        let entry = build_keyring_entry(&store.service_name, "key").unwrap();
+        for encoded in [
+            "not-a-key",
+            "network-policy-key-v1:zz",
+            "network-policy-key-v1:00",
+        ] {
+            entry.set_password(encoded).unwrap();
+            assert!(store.read("key").is_err(), "{encoded}");
+        }
+    }
+
+    #[test]
+    fn network_policy_keys_validate_service_and_ids() {
+        assert!(NetworkPolicyKeyStore::new("  ").is_err());
+        let store = network_policy_key_store();
+        let key = Zeroizing::new([1_u8; 32]);
+        for id in ["", "has space", "slash/id", "unicodé", &"a".repeat(129)] {
+            assert!(store.write(id, &key).is_err());
+            assert!(store.read(id).is_err());
+            assert!(store.delete(id).is_err());
+        }
+        let debug = format!("{store:?}");
+        assert!(!debug.contains("0101"));
+    }
 
     #[test]
     fn overwrite_file_with_zeros_replaces_all_bytes_in_place() {

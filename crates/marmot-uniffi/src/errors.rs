@@ -479,13 +479,15 @@ pub enum MarmotKitError {
     /// on its own. Prompt the user to resend once the group is sending again.
     #[error("group {group_id_hex} has too many messages waiting to be sent")]
     GroupSendQueueFull { group_id_hex: String },
-    /// The group is halted and cannot send until another member re-admits this
-    /// device with a replacement Welcome. Messages accepted before the halt are
-    /// still held and publish once the repair lands; only this new send was
-    /// refused. Typed rather than the untyped [`MarmotKitError::Runtime`] bucket
-    /// so the host can tell the user the conversation needs re-joining instead of
-    /// surfacing opaque error text (mdk#1177). Not worth an automatic retry: the
-    /// repair arrives on a remote member's schedule.
+    // Plain comment: this enum's UniFFI metadata is at its 16 KiB buffer
+    // limit (see `EmojiSetChanged`). The group is halted and cannot send until
+    // another member re-admits this device with a replacement Welcome.
+    // Messages accepted before the halt are still held and publish once the
+    // repair lands; only this new send was refused. Typed rather than the
+    // untyped [`MarmotKitError::Runtime`] bucket so the host can tell the user
+    // the conversation needs re-joining instead of surfacing opaque error text
+    // (mdk#1177). Not worth an automatic retry: the repair arrives on a remote
+    // member's schedule.
     #[error("group {group_id_hex} is unrecoverable and needs to be re-joined before sending")]
     GroupUnrecoverableRepairRequired { group_id_hex: String },
     #[error("invalid sticker data: {details}")]
@@ -605,6 +607,13 @@ pub enum MarmotKitError {
     /// Ask again once its rows stop saying `checking`.
     #[error("a relay check of this account is already running")]
     RelayCheckRunning,
+    // Plain comments (metadata limit): a policy failed validation; nothing
+    // was saved or installed.
+    #[error("invalid network policy: {details}")]
+    InvalidNetworkPolicy { details: String },
+    // The saved policy or its keyring credential could not be read or written.
+    #[error("network policy is unavailable: {details}")]
+    NetworkPolicyUnavailable { details: String },
 }
 
 impl From<AppError> for MarmotKitError {
@@ -654,6 +663,12 @@ impl From<&AppError> for MarmotKitError {
             AppError::InvalidEditTarget => Self::InvalidEditTarget,
             AppError::ReactionNotFound => Self::ReactionNotFound,
             AppError::RelayCheckRunning => Self::RelayCheckRunning,
+            AppError::InvalidNetworkPolicy { details } => Self::InvalidNetworkPolicy {
+                details: details.clone(),
+            },
+            AppError::NetworkPolicyUnavailable { details } => Self::NetworkPolicyUnavailable {
+                details: details.clone(),
+            },
             AppError::ProductAnalytics(marmot_app::ProductAnalyticsError::ConsentRequired) => {
                 Self::ConsentRequired
             }

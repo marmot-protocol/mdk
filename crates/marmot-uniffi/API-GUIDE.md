@@ -2726,6 +2726,18 @@ Tear the runtime down. Drops all subscriptions; long-lived `EventsSubscription` 
 
 Terminally stop work, close storage and release root ownership; reconstruct before further reads/work.
 
+### `Marmot::set_network_policy`
+
+**Current client method.** Generated Swift/Kotlin name: `setNetworkPolicy`. **C:** `marmot_client_set_network_policy`.
+
+Save a network policy on this client's root while it is open, with the same validation, sealing and outcome as `set_network_policy`. The save holds the client's storage admission: `shutdown_and_close` waits for a save in progress and refuses later ones, so no save holds the root once the close returns. Synchronous; run off the UI thread.
+
+### `Marmot::load_network_policy`
+
+**Current client method.** Generated Swift/Kotlin name: `loadNetworkPolicy`. **C:** `marmot_client_load_network_policy`.
+
+Load this client's saved network policy while it is open, as the free `load_network_policy` does before a client exists. `None` means no saved override; credentials are never returned. `shutdown_and_close` waits for the storage read and refuses later loads; the keychain read that opens sealed credentials holds nothing of the root. Synchronous; run off the UI thread.
+
 ### `Marmot::storage_is_closed`
 
 **Current.**
@@ -3181,6 +3193,35 @@ Network-free read of cached public Nostr events referenced from message content,
 
 Keep this synchronous SQLCipher read off the UI thread. `ready` means a current compatible KeyPackage has not expired, not that a particular client is installed. `unknown` covers missing, stale, incomplete, malformed, replaced, and expired results. A completed clean, deleted, or obsolete miss is `not_found` for 15 minutes.
 Fetch one referenced event from at most two safe relay hints plus the configured directory relays when it is missing or stale, store it if it verifies and matches, and return the resulting local state. An event-ID preview refetches after 30 minutes if relay coverage was incomplete or the preview predates relay hint retention. `naddr` previews also refetch after 30 minutes and keep the newest version. Author-signed NIP-09 deletions apply in either tag form: an `e` tag removes that event (an `naddr` falls back to the previous version), an `a` tag removes every version up to its timestamp. Calls within 30 seconds of a finished fetch for the same reference return local state without network I/O, as does any call while the row is fresh, so call it for every reference a screen shows. A failed or empty fetch keeps prior content and stores no miss.
+
+</details>
+
+<details>
+<summary>network.rs</summary>
+
+### `set_network_policy`
+
+**Current free function.** Generated Swift/Kotlin name: `setNetworkPolicy`. **C:** `marmot_set_network_policy`.
+
+Validate and save an installation-wide policy, then install it if this process has none yet. Returns `Installed`, or `SavedForRestart` when this process already has a different policy installed, or no usable one because an invalid `WN_SOCKS5_*` environment was latched: `network_status` keeps reporting the live policy and the saved one applies from the next launch, so a host can show "restart to apply". `Off` ignores the proxy fields. `Required` needs a numeric IP:port with a nonzero port; username/password must both be empty or both nonempty, and `tor_egress` enables Tor-specific remote resolution. The save is one durable commit. Credentials are sealed in the shared store under the root's network policy key, the only keychain entry; the first authenticated save creates it under `keychain_service`, and later saves reuse it. Use this before a client is open on `root_path`: it refuses while a client holds the root. With a client open, use `Marmot::set_network_policy`. A recorded key the keychain no longer holds fails loads closed; the next authenticated save replaces it. Invalid input throws `InvalidNetworkPolicy`; storage or keychain failures throw `NetworkPolicyUnavailable`. This synchronous storage/keychain call must run off the UI thread.
+
+### `load_network_policy`
+
+**Current free function.** Generated Swift/Kotlin name: `loadNetworkPolicy`. **C:** `marmot_load_network_policy`.
+
+Read the saved policy without installing it. `None` means no saved override and the legacy environment fallback still applies; it does not mean direct mode. The result is a `NetworkStatusFfi`: credentials are never returned, and `authenticated` reports whether the saved policy has them. Saving replaces the saved credentials, so a host that edits a saved authenticated policy must supply the username and password again. Credentials are read from the keychain service that saved them, so this takes only the root. Call this before opening a client; `network_status` reports only a policy already installed in this process. Storage or credential failures throw rather than silently selecting direct mode. Synchronous; run off the UI thread.
+
+### `network_status`
+
+**Current free function.** Generated Swift/Kotlin name: `networkStatus`. **C:** `marmot_network_status`.
+
+Report the policy installed in this process, or `None` when nothing is installed yet. This never reads the environment and never installs a policy, so it is safe before opening a client; it does not say whether a saved policy exists (use `load_network_policy`). No credentials are exposed and no route connectivity is implied. An installed invalid configuration is an error, never a direct-mode report.
+
+### `check_network_policy`
+
+**Current free function.** Generated Swift/Kotlin name: `checkNetworkPolicy`. **C:** `marmot_check_network_policy`.
+
+Probe a candidate without installing it. `Off` performs no I/O; invalid candidates return `InvalidCandidate`. A valid candidate uses only that proxy, never a direct fallback. `Tor`/`NotTor` report the fixed check origin's answer, not an attestation of the proxy's broader egress policy; timeouts and unexpected responses are distinct outcomes.
 
 </details>
 

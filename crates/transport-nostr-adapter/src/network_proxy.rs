@@ -3,7 +3,7 @@
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::task::{Context, Poll};
 
 use async_wsocket::Message;
@@ -13,7 +13,7 @@ use cgka_traits::app_components::{
 use futures::{Sink, SinkExt, StreamExt};
 use nostr_sdk::prelude::{Client, ClientBuilder, Error, Url};
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_socks::tcp::Socks5Stream;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -27,14 +27,18 @@ const SDK_USER_AGENT: &str = "nostr-sdk/0.45.6";
 pub const CONFIG_ERROR: &str = "invalid SOCKS5 configuration: WN_SOCKS5_PROXY requires a numeric IP and nonzero port; WN_SOCKS5_USERNAME and WN_SOCKS5_PASSWORD must both be empty or both be 1..255 UTF-8 bytes without NUL, with a proxy endpoint";
 
 /// Validated SOCKS5 endpoint and optional credentials.
+#[derive(Clone)]
 pub struct ProxyConfig {
     /// Numeric proxy endpoint; never resolved through DNS.
     pub addr: SocketAddr,
     /// RFC 1929 credentials, when authentication is enabled.
     pub credentials: Option<Credentials>,
+    /// Whether this endpoint explicitly provides Tor egress and remote DNS.
+    pub tor_egress: bool,
 }
 
 /// Validated RFC 1929 credentials, zeroized when released.
+#[derive(Clone)]
 pub struct Credentials {
     /// Username as 1..255 UTF-8 bytes without NUL.
     pub username: Zeroizing<String>,
@@ -42,53 +46,302 @@ pub struct Credentials {
     pub password: Zeroizing<String>,
 }
 
-fn env_value(name: &str) -> Result<Zeroizing<String>, &'static str> {
-    match std::env::var(name) {
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("addr", &self.addr)
+            .field(
+                "credentials",
+                &self.credentials.as_ref().map(|_| "[redacted]"),
+            )
+            .field("tor_egress", &self.tor_egress)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &"[redacted]")
+            .field("password", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Process-wide routing policy. Install it before constructing any clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkPolicy {
+    /// Route clients directly, retaining the existing DNS vetting and pinning.
+    Off,
+    /// Require the configured SOCKS5 proxy for every outbound connection. Its
+    /// `tor_egress` decides whether callers may use Tor-specific resolution.
+    Required(ProxyConfig),
+}
+
+const POLICY_CONFLICT_ERROR: &str = "network policy is already installed with a different policy";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StoredPolicy {
+    Off,
+    Required(Arc<ProxyConfig>),
+}
+
+impl StoredPolicy {
+    fn required(&self) -> Option<&Arc<ProxyConfig>> {
+        match self {
+            Self::Off => None,
+            Self::Required(proxy) => Some(proxy),
+        }
+    }
+
+    fn to_policy(&self) -> NetworkPolicy {
+        match self {
+            Self::Off => NetworkPolicy::Off,
+            Self::Required(proxy) => NetworkPolicy::Required((**proxy).clone()),
+        }
+    }
+}
+
+impl PartialEq for Credentials {
+    fn eq(&self, other: &Self) -> bool {
+        self.username == other.username && self.password == other.password
+    }
+}
+
+impl Eq for Credentials {}
+
+impl Credentials {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.username.is_empty() || self.password.is_empty() {
+            return Err(CONFIG_ERROR);
+        }
+        validate_credential_values(&self.username, &self.password)
+    }
+}
+
+impl ProxyConfig {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.addr.port() == 0
+            || matches!(self.addr, std::net::SocketAddr::V6(addr) if addr.scope_id() != 0)
+        {
+            return Err(CONFIG_ERROR);
+        }
+        if let Some(credentials) = &self.credentials {
+            credentials.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for ProxyConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.addr == other.addr
+            && self.tor_egress == other.tor_egress
+            && self.credentials == other.credentials
+    }
+}
+
+impl Eq for ProxyConfig {}
+
+impl NetworkPolicy {
+    fn validate(&self) -> Result<StoredPolicy, &'static str> {
+        match self {
+            Self::Off => Ok(StoredPolicy::Off),
+            Self::Required(proxy) => {
+                proxy.validate()?;
+                Ok(StoredPolicy::Required(Arc::new(proxy.clone())))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PolicyLatch {
+    policy: OnceLock<Result<StoredPolicy, &'static str>>,
+}
+
+impl PolicyLatch {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn current(&self) -> Option<Result<StoredPolicy, &'static str>> {
+        self.policy.get().cloned()
+    }
+
+    fn install(&self, candidate: Result<StoredPolicy, &'static str>) -> Result<(), &'static str> {
+        if let Some(current) = self.current() {
+            return match (&current, &candidate) {
+                (Ok(current), Ok(candidate)) if current == candidate => Ok(()),
+                (Err(current), _) => Err(*current),
+                _ => Err(POLICY_CONFLICT_ERROR),
+            };
+        }
+        let result = candidate.as_ref().err().copied();
+        if self.policy.set(candidate.clone()).is_ok() {
+            return match result {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+        let current = self.current().expect("policy installed");
+        match (&current, &candidate) {
+            (Ok(current), Ok(candidate)) if current == candidate => Ok(()),
+            (Err(current), Err(candidate)) if current == candidate => Err(*current),
+            _ => Err(POLICY_CONFLICT_ERROR),
+        }
+    }
+
+    fn set(&self, policy: &NetworkPolicy) -> Result<(), &'static str> {
+        self.install(policy.validate())
+    }
+
+    fn proxy(&self) -> Result<Option<Arc<ProxyConfig>>, &'static str> {
+        if self.current().is_none() {
+            let _ = self.install(read_proxy_env());
+        }
+        self.current()
+            .expect("policy installed")
+            .map(|policy| policy.required().cloned())
+    }
+}
+
+static POLICY: LazyLock<PolicyLatch> = LazyLock::new(PolicyLatch::new);
+
+/// Install the process-wide network policy exactly once.
+///
+/// Reinstalling the same policy is harmless; any different policy fails. An
+/// invalid installation is itself latched as an error and can never be rescued
+/// by a later environment change into direct routing.
+pub fn set_network_policy(policy: &NetworkPolicy) -> Result<(), &'static str> {
+    POLICY.set(policy)
+}
+
+/// Validate a candidate without installing it.
+pub fn validate_network_policy(policy: &NetworkPolicy) -> Result<(), &'static str> {
+    policy.validate().map(|_| ())
+}
+
+/// The policy installed in this process, or `None` when nothing has been
+/// installed yet. This never reads the environment and never installs
+/// anything, so a host can ask before opening a client without pinning Off.
+pub fn installed_network_policy() -> Option<Result<NetworkPolicy, &'static str>> {
+    POLICY
+        .current()
+        .map(|stored| stored.map(|stored| stored.to_policy()))
+}
+
+/// The policy the `WN_SOCKS5_*` environment selects, without installing it.
+/// A host that already routes by one policy uses this to check that a root
+/// with no saved policy would choose the same one.
+pub fn environment_network_policy() -> Result<NetworkPolicy, &'static str> {
+    read_proxy_env().map(|stored| stored.to_policy())
+}
+
+/// Resolve one destination under the installed policy. Off and generic SOCKS5
+/// use a local lookup and return its addresses unvetted: callers must apply
+/// their own destination policy before pinning, since some deliberately allow
+/// loopback. Explicit Tor uses Tor RESOLVE, whose answer is rejected here
+/// unless it is a public address.
+pub async fn resolve_policy_host(host: &str, port: u16) -> io::Result<Vec<std::net::IpAddr>> {
+    match POLICY
+        .proxy()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+    {
+        Some(proxy) if proxy.tor_egress => {
+            // This returns addresses only. Port 0 is an address-only lookup
+            // (reqwest's resolver passes it), but RESOLVE needs a real port,
+            // and Tor ignores it for name resolution.
+            let port = if port == 0 { 443 } else { port };
+            let addr = resolve_tor_host(&proxy, host, port).await?;
+            Ok(vec![addr.ip()])
+        }
+        _ => tokio::net::lookup_host((host, port))
+            .await
+            .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+            .map_err(|error| io::Error::new(error.kind(), "destination lookup failed")),
+    }
+}
+
+fn env_value_with(
+    name: &str,
+    mut read: impl for<'a> FnMut(&'a str) -> Result<String, std::env::VarError>,
+) -> Result<Zeroizing<String>, &'static str> {
+    match read(name) {
         Ok(value) => Ok(Zeroizing::new(value)),
         Err(std::env::VarError::NotPresent) => Ok(Zeroizing::new(String::new())),
         Err(std::env::VarError::NotUnicode(_)) => Err(CONFIG_ERROR),
     }
 }
 
-fn credentials(
-    username: Zeroizing<String>,
-    password: Zeroizing<String>,
-) -> Result<Option<Credentials>, &'static str> {
+fn validate_credential_values(username: &str, password: &str) -> Result<(), &'static str> {
     if username.is_empty() && password.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
-    if [&username, &password]
+    if [username, password]
         .iter()
         .any(|value| !(1..=255).contains(&value.len()) || value.as_bytes().contains(&0))
     {
         return Err(CONFIG_ERROR);
     }
-    Ok(Some(Credentials { username, password }))
+    Ok(())
+}
+
+fn credentials(
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+) -> Result<Option<Credentials>, &'static str> {
+    validate_credential_values(&username, &password)?;
+    Ok((!username.is_empty()).then(|| Credentials { username, password }))
 }
 
 /// Snapshot the process proxy policy on first use, including invalid settings.
 /// Later environment changes cannot alter any MDK consumer's routing.
 pub fn socks5_proxy() -> Result<Option<Arc<ProxyConfig>>, &'static str> {
-    static POLICY: LazyLock<Result<Option<Arc<ProxyConfig>>, &'static str>> =
-        LazyLock::new(read_proxy_env);
-    POLICY.clone()
+    POLICY.proxy()
 }
 
-fn read_proxy_env() -> Result<Option<Arc<ProxyConfig>>, &'static str> {
-    let endpoint = env_value("WN_SOCKS5_PROXY")?;
+fn read_proxy_env() -> Result<StoredPolicy, &'static str> {
+    read_proxy_env_with(|name: &str| std::env::var(name))
+}
+
+fn read_proxy_env_with(
+    mut read: impl for<'a> FnMut(&'a str) -> Result<String, std::env::VarError>,
+) -> Result<StoredPolicy, &'static str> {
+    let mode = env_value_with("WN_NETWORK_MODE", &mut read)?;
+    if mode.as_str() == "off" {
+        return Ok(StoredPolicy::Off);
+    }
+    if !mode.is_empty() && mode.as_str() != "required" {
+        return Err(CONFIG_ERROR);
+    }
+    let endpoint = env_value_with("WN_SOCKS5_PROXY", &mut read)?;
     let credentials = credentials(
-        env_value("WN_SOCKS5_USERNAME")?,
-        env_value("WN_SOCKS5_PASSWORD")?,
+        env_value_with("WN_SOCKS5_USERNAME", &mut read)?,
+        env_value_with("WN_SOCKS5_PASSWORD", &mut read)?,
     )?;
+    // Anything but empty, "0" or "1" is a typo for a privacy setting; treating
+    // it as off would silently resolve names locally.
+    let tor_egress = match env_value_with("WN_SOCKS5_TOR", &mut read)?.as_str() {
+        "" | "0" => false,
+        "1" => true,
+        _ => return Err(CONFIG_ERROR),
+    };
     if endpoint.is_empty() {
-        return if credentials.is_none() {
-            Ok(None)
+        return if credentials.is_none() && !tor_egress && mode.as_str() != "required" {
+            Ok(StoredPolicy::Off)
         } else {
             Err(CONFIG_ERROR)
         };
     }
     let addr = parse_proxy(&endpoint)?;
-    Ok(Some(Arc::new(ProxyConfig { addr, credentials })))
+    let proxy = ProxyConfig {
+        addr,
+        credentials,
+        tor_egress,
+    };
+    proxy.validate()?;
+    Ok(StoredPolicy::Required(Arc::new(proxy)))
 }
 
 fn parse_proxy(endpoint: &str) -> Result<SocketAddr, &'static str> {
@@ -99,27 +352,192 @@ fn parse_proxy(endpoint: &str) -> Result<SocketAddr, &'static str> {
         .ok_or(CONFIG_ERROR)
 }
 
+fn proxy_error(message: &'static str) -> io::Error {
+    io::Error::other(message)
+}
+
+async fn authenticate_tor_proxy(
+    mut stream: TcpStream,
+    proxy: &ProxyConfig,
+) -> io::Result<TcpStream> {
+    use tokio::io::AsyncReadExt;
+
+    let authenticated = proxy.credentials.is_some();
+    // Offer exactly one method: a proxy cannot then pick no-auth for a client
+    // that was configured with credentials.
+    let greeting: &[u8] = if authenticated {
+        b"\x05\x01\x02"
+    } else {
+        b"\x05\x01\x00"
+    };
+    stream.write_all(greeting).await?;
+    let mut method = [0; 2];
+    stream.read_exact(&mut method).await?;
+    let expected = if authenticated { 2 } else { 0 };
+    if method != [5, expected] {
+        return Err(proxy_error("Tor SOCKS5 authentication method rejected"));
+    }
+    if method[1] == 2 {
+        let credentials = proxy
+            .credentials
+            .as_ref()
+            .ok_or_else(|| proxy_error("Tor SOCKS5 credentials missing"))?;
+        let username = credentials.username.as_bytes();
+        let password = credentials.password.as_bytes();
+        let mut login = Zeroizing::new(Vec::with_capacity(3 + username.len() + password.len()));
+        login.push(1);
+        login.push(username.len() as u8);
+        login.extend_from_slice(username);
+        login.push(password.len() as u8);
+        login.extend_from_slice(password);
+        stream.write_all(&login).await?;
+        let mut status = [0; 2];
+        stream.read_exact(&mut status).await?;
+        if status != [1, 0] {
+            return Err(proxy_error("Tor SOCKS5 authentication failed"));
+        }
+    }
+    Ok(stream)
+}
+
+/// Resolve `host` through an explicitly Tor-enabled proxy using Tor RESOLVE.
+///
+/// The result must be an IP literal and must pass the same public-address gate
+/// as direct relay routing. No local DNS lookup or direct fallback is performed.
+pub async fn resolve_tor_host(
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+) -> io::Result<SocketAddr> {
+    if !proxy.tor_egress {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Tor resolution requires explicit Tor egress",
+        ));
+    }
+    proxy
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    if port == 0 || host.is_empty() || host.len() > 255 || host.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Tor resolution target",
+        ));
+    }
+    // One deadline covers connect, authentication and the reply: a proxy that
+    // accepts and stays silent would otherwise hold the caller before any HTTP
+    // timeout has started. Expiry is an error, never a local lookup.
+    tokio::time::timeout(TOR_RESOLVE_TIMEOUT, tor_resolve_exchange(proxy, host, port))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Tor SOCKS5 RESOLVE timed out"))?
+}
+
+/// Bound for one Tor RESOLVE, from TCP connect to the final reply byte.
+const TOR_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn tor_resolve_exchange(
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+) -> io::Result<SocketAddr> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = authenticate_tor_proxy(TcpStream::connect(proxy.addr).await?, proxy).await?;
+    // Tor RESOLVE (0xF0), domain target. Authentication is already complete;
+    // tokio-socks' helper would repeat negotiation on this connected socket.
+    let mut request = vec![5, 0xF0, 0, 3];
+    request.push(host.len() as u8);
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
+
+    let mut reply = [0u8; 4];
+    stream.read_exact(&mut reply).await?;
+    // RFC 1928: version 5 and a zero reserved byte.
+    if reply[0] != 5 || reply[2] != 0 {
+        return Err(proxy_error(
+            "Tor SOCKS5 RESOLVE returned an invalid response",
+        ));
+    }
+    if reply[1] != 0 {
+        return Err(proxy_error("Tor SOCKS5 RESOLVE failed"));
+    }
+    let ip: std::net::IpAddr = match reply[3] {
+        1 => {
+            let mut ip = [0u8; 4];
+            stream.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).into()
+        }
+        4 => {
+            let mut ip = [0u8; 16];
+            stream.read_exact(&mut ip).await?;
+            std::net::Ipv6Addr::from(ip).into()
+        }
+        _ => return Err(proxy_error("Tor SOCKS5 RESOLVE returned a non-IP address")),
+    };
+    let mut bound_port = [0u8; 2];
+    stream.read_exact(&mut bound_port).await?;
+    let addr = SocketAddr::new(ip, port);
+    reject_non_public_socket_addr(addr, false)
+        .map(|()| addr)
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
+}
+
+fn builder_proxy(
+    latch: &PolicyLatch,
+    config: Result<Option<Arc<ProxyConfig>>, &'static str>,
+) -> Result<Option<Arc<ProxyConfig>>, &'static str> {
+    match latch.current() {
+        None => match config {
+            Ok(Some(proxy)) => {
+                let policy = NetworkPolicy::Required((*proxy).clone());
+                latch.set(&policy)?;
+                Ok(Some(proxy))
+            }
+            Ok(None) => {
+                latch.set(&NetworkPolicy::Off)?;
+                Ok(None)
+            }
+            Err(error) => {
+                latch.install(Err(error))?;
+                Err(error)
+            }
+        },
+        Some(Err(error)) => Err(error),
+        Some(Ok(stored)) => match (stored.required(), config) {
+            (None, Ok(None)) => Ok(None),
+            (Some(installed), Ok(Some(caller))) if **installed == *caller => {
+                Ok(Some(installed.clone()))
+            }
+            (_, Err(error)) => Err(error),
+            _ => Err(POLICY_CONFLICT_ERROR),
+        },
+    }
+}
+
 /// Build an SDK client, refusing connections when configuration is invalid.
+///
+/// `Ok(None)` installs direct routing only when no policy has been observed yet.
+/// This preserves the legacy explicit-direct test hook. Once environment or an
+/// explicit policy has installed `Required`, `Ok(None)` is inconsistent and is
+/// blocked rather than bypassing the proxy. Tests should call this before any
+/// policy observation, or install [`NetworkPolicy::Off`] explicitly.
 #[expect(
     clippy::disallowed_methods,
     reason = "the one sanctioned SDK client constructor"
 )]
 pub fn nostr_builder(config: Result<Option<Arc<ProxyConfig>>, &'static str>) -> ClientBuilder {
     let builder = Client::builder();
-    let (builder, authenticated) = match config {
-        Ok(Some(config)) if config.credentials.is_none() => (
-            builder.proxy(nostr_sdk::proxy::Proxy::all(config.addr)),
-            None,
-        ),
-        Ok(config) => (builder, config),
+    let authenticated = match builder_proxy(&POLICY, config) {
+        Ok(proxy) => proxy,
         // Legacy infallible constructors must not silently dial directly.
-        Err(_) => return builder.websocket_transport(BlockedTransport),
+        Err(error) => return builder.websocket_transport(BlockedTransport(error)),
     };
     builder.websocket_transport(NativeRelayTransport { authenticated })
 }
 
 #[derive(Debug)]
-struct BlockedTransport;
+struct BlockedTransport(&'static str);
 
 impl WebSocketTransport for BlockedTransport {
     fn support_ping(&self) -> bool {
@@ -134,7 +552,7 @@ impl WebSocketTransport for BlockedTransport {
         Box::pin(async {
             Err(Error::transport(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                CONFIG_ERROR,
+                self.0,
             )))
         })
     }
@@ -241,25 +659,26 @@ impl NativeRelayTransport {
         // falls back to a direct connection.
         let tcp = match (&self.authenticated, proxy) {
             (Some(config), _) => {
-                let credentials = config.credentials.as_ref().ok_or_else(|| {
-                    Error::transport(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        CONFIG_ERROR,
-                    ))
-                })?;
-                Socks5Stream::connect_with_password(
-                    config.addr,
-                    target,
-                    &credentials.username,
-                    &credentials.password,
-                )
-                .await
-                .map_err(|_| {
-                    Error::transport(std::io::Error::other(
-                        "SOCKS5 connection or authentication failed",
-                    ))
-                })?
-                .into_inner()
+                let connected: futures::future::BoxFuture<
+                    '_,
+                    Result<Socks5Stream<TcpStream>, tokio_socks::Error>,
+                > = match &config.credentials {
+                    Some(credentials) => Box::pin(Socks5Stream::connect_with_password(
+                        config.addr,
+                        target,
+                        &credentials.username,
+                        &credentials.password,
+                    )),
+                    None => Box::pin(Socks5Stream::connect(config.addr, target)),
+                };
+                connected
+                    .await
+                    .map_err(|_| {
+                        Error::transport(std::io::Error::other(
+                            "SOCKS5 connection or authentication failed",
+                        ))
+                    })?
+                    .into_inner()
             }
             (None, Some(proxy)) => Socks5Stream::connect(proxy, target)
                 .await
@@ -430,8 +849,420 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn proxy_config(addr: SocketAddr, tor_egress: bool) -> ProxyConfig {
+        ProxyConfig {
+            addr,
+            credentials: None,
+            tor_egress,
+        }
+    }
+
+    fn required(addr: SocketAddr, tor_egress: bool) -> NetworkPolicy {
+        NetworkPolicy::Required(proxy_config(addr, tor_egress))
+    }
+
+    #[test]
+    fn absent_environment_keeps_direct_behavior() {
+        let latch = PolicyLatch::new();
+        latch
+            .install(read_proxy_env_with(|_| Err(std::env::VarError::NotPresent)))
+            .unwrap();
+        assert!(latch.proxy().unwrap().is_none());
+    }
+
+    #[test]
+    fn explicit_off_wins_before_stale_environment_is_read() {
+        let latch = PolicyLatch::new();
+        latch.set(&NetworkPolicy::Off).unwrap();
+        let stale = read_proxy_env_with(|name| match name {
+            "WN_SOCKS5_PROXY" => Ok("127.0.0.1:9050".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        });
+        assert_eq!(latch.install(stale), Err(POLICY_CONFLICT_ERROR));
+        assert!(latch.proxy().unwrap().is_none());
+    }
+
+    #[test]
+    fn required_environment_is_installed_once_with_tor_opt_in() {
+        // Exercise the parser without mutating the process environment.
+        let direct = read_proxy_env_with(|name| match name {
+            "WN_SOCKS5_PROXY" => Ok("127.0.0.1:9050".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(!direct.required().unwrap().tor_egress);
+        let tor = read_proxy_env_with(|name| match name {
+            "WN_SOCKS5_PROXY" => Ok("127.0.0.1:9050".to_owned()),
+            "WN_SOCKS5_TOR" => Ok("1".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(tor.required().unwrap().tor_egress);
+        let latch = PolicyLatch::new();
+        latch.install(Ok(tor)).unwrap();
+        assert!(latch.proxy().unwrap().unwrap().tor_egress);
+        assert_eq!(
+            latch.set(&required("127.0.0.1:9050".parse().unwrap(), false)),
+            Err(POLICY_CONFLICT_ERROR)
+        );
+    }
+
+    #[test]
+    fn malformed_tor_flag_is_a_configuration_error() {
+        for value in ["true", "yes", "2", " 1"] {
+            let parsed = read_proxy_env_with(|name| match name {
+                "WN_SOCKS5_PROXY" => Ok("127.0.0.1:9050".to_owned()),
+                "WN_SOCKS5_TOR" => Ok(value.to_owned()),
+                _ => Err(std::env::VarError::NotPresent),
+            });
+            assert_eq!(parsed, Err(CONFIG_ERROR), "WN_SOCKS5_TOR={value:?}");
+        }
+        let explicit_zero = read_proxy_env_with(|name| match name {
+            "WN_SOCKS5_PROXY" => Ok("127.0.0.1:9050".to_owned()),
+            "WN_SOCKS5_TOR" => Ok("0".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(!explicit_zero.required().unwrap().tor_egress);
+    }
+
+    #[test]
+    fn environment_off_precedes_stale_proxy_and_credentials() {
+        let policy = read_proxy_env_with(|name| match name {
+            "WN_NETWORK_MODE" => Ok("off".to_owned()),
+            "WN_SOCKS5_PROXY" => Ok("not-a-proxy".to_owned()),
+            "WN_SOCKS5_USERNAME" => Err(std::env::VarError::NotUnicode("username".into())),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(matches!(policy, StoredPolicy::Off));
+        let latch = PolicyLatch::new();
+        latch.install(Ok(policy)).unwrap();
+        assert!(latch.proxy().unwrap().is_none());
+    }
+
+    #[test]
+    fn required_environment_mode_never_becomes_direct() {
+        let read = |name: &str| match name {
+            "WN_NETWORK_MODE" => Ok("required".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        assert_eq!(read_proxy_env_with(read), Err(CONFIG_ERROR));
+        assert_eq!(
+            read_proxy_env_with(|name| match name {
+                "WN_NETWORK_MODE" => Ok("unknown".to_owned()),
+                _ => Err(std::env::VarError::NotPresent),
+            }),
+            Err(CONFIG_ERROR)
+        );
+    }
+
+    #[test]
+    fn required_policy_never_falls_back_to_direct() {
+        let latch = PolicyLatch::new();
+        latch
+            .set(&required("127.0.0.1:9050".parse().unwrap(), true))
+            .unwrap();
+        let proxy = latch.proxy().unwrap().unwrap();
+        assert_eq!(proxy.addr, "127.0.0.1:9050".parse().unwrap());
+        assert!(proxy.tor_egress);
+    }
+
+    #[test]
+    fn invalid_explicit_policy_latches_an_error_instead_of_direct() {
+        let latch = PolicyLatch::new();
+        let invalid = NetworkPolicy::Required(ProxyConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            credentials: None,
+            tor_egress: false,
+        });
+        assert_eq!(latch.set(&invalid), Err(CONFIG_ERROR));
+        assert_eq!(latch.proxy(), Err(CONFIG_ERROR));
+        assert_eq!(latch.set(&NetworkPolicy::Off), Err(CONFIG_ERROR));
+    }
+
+    #[test]
+    fn enabled_credentials_must_not_be_empty() {
+        let proxy = ProxyConfig {
+            addr: "127.0.0.1:9050".parse().unwrap(),
+            credentials: Some(Credentials {
+                username: Zeroizing::new(String::new()),
+                password: Zeroizing::new(String::new()),
+            }),
+            tor_egress: false,
+        };
+        let latch = PolicyLatch::new();
+        assert_eq!(
+            latch.set(&NetworkPolicy::Required(proxy)),
+            Err(CONFIG_ERROR)
+        );
+        assert_eq!(latch.proxy(), Err(CONFIG_ERROR));
+    }
+
+    #[test]
+    fn unreadable_environment_latches_an_error_instead_of_direct() {
+        let latch = PolicyLatch::new();
+        let unreadable = || Err::<String, _>(std::env::VarError::NotUnicode("proxy".into()));
+        assert_eq!(
+            latch.install(read_proxy_env_with(|name| match name {
+                "WN_SOCKS5_PROXY" => unreadable(),
+                _ => Err(std::env::VarError::NotPresent),
+            })),
+            Err(CONFIG_ERROR)
+        );
+        assert_eq!(latch.proxy(), Err(CONFIG_ERROR));
+    }
+
+    #[test]
+    fn reinstall_requires_the_same_policy() {
+        let latch = PolicyLatch::new();
+        let policy = required("127.0.0.1:9050".parse().unwrap(), false);
+        latch.set(&policy).unwrap();
+        latch.set(&policy).unwrap();
+        assert_eq!(
+            latch.set(&NetworkPolicy::Off),
+            Err("network policy is already installed with a different policy")
+        );
+        let different = required("127.0.0.1:9051".parse().unwrap(), false);
+        assert!(latch.set(&different).is_err());
+    }
+
+    #[test]
+    fn builder_rejects_configuration_inconsistent_with_installed_policy() {
+        let latch = PolicyLatch::new();
+        let proxy = Arc::new(proxy_config("127.0.0.1:9050".parse().unwrap(), false));
+        assert!(builder_proxy(&latch, Ok(Some(proxy.clone()))).is_ok());
+        assert_eq!(
+            builder_proxy(&latch, Ok(None)),
+            Err("network policy is already installed with a different policy")
+        );
+        assert_eq!(
+            builder_proxy(
+                &latch,
+                Ok(Some(Arc::new(proxy_config(
+                    "127.0.0.1:9051".parse().unwrap(),
+                    false
+                ))))
+            ),
+            Err("network policy is already installed with a different policy")
+        );
+        assert!(builder_proxy(&latch, Ok(Some(proxy))).is_ok());
+
+        let direct = PolicyLatch::new();
+        assert_eq!(builder_proxy(&direct, Ok(None)).unwrap(), None);
+        assert!(
+            builder_proxy(
+                &direct,
+                Ok(Some(Arc::new(proxy_config(
+                    "127.0.0.1:9050".parse().unwrap(),
+                    false
+                ))))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_builder_error_latches_closed() {
+        let latch = PolicyLatch::new();
+        assert_eq!(builder_proxy(&latch, Err(CONFIG_ERROR)), Err(CONFIG_ERROR));
+        assert_eq!(latch.proxy(), Err(CONFIG_ERROR));
+        assert_eq!(builder_proxy(&latch, Ok(None)), Err(CONFIG_ERROR));
+    }
+
+    #[test]
+    fn proxy_debug_redacts_credentials_and_policy() {
+        let username = "synthetic-username-sentinel";
+        let password = "synthetic-password-sentinel";
+        let proxy = ProxyConfig {
+            addr: "127.0.0.1:9050".parse().unwrap(),
+            credentials: credentials(
+                Zeroizing::new(username.to_owned()),
+                Zeroizing::new(password.to_owned()),
+            )
+            .unwrap(),
+            tor_egress: true,
+        };
+        for rendered in [
+            format!("{proxy:?}"),
+            format!("{:?}", proxy.credentials.as_ref().unwrap()),
+            format!("{:?}", NetworkPolicy::Required(proxy)),
+        ] {
+            assert!(!rendered.contains(username), "username must stay redacted");
+            assert!(!rendered.contains(password), "password must stay redacted");
+        }
+    }
+
+    #[tokio::test]
+    async fn tor_resolve_is_gated_and_does_not_dial() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = proxy_config(listener.local_addr().unwrap(), false);
+        let error = resolve_tor_host(&proxy, "relay.example", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(listener.accept().now_or_never().is_none());
+    }
+
+    async fn fake_tor_resolve(reply: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(&hello, b"\x05\x01\x02");
+            stream.write_all(b"\x05\x02").await.unwrap();
+            let mut login = [0; 5];
+            stream.read_exact(&mut login).await.unwrap();
+            assert_eq!(&login, b"\x01\x01u\x01p");
+            stream.write_all(b"\x01\x00").await.unwrap();
+            let mut request = [0; 5];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], b"\x05\xf0\x00\x03");
+            let mut host = vec![0; request[4] as usize];
+            stream.read_exact(&mut host).await.unwrap();
+            assert_eq!(host, b"relay.example");
+            let mut port = [0; 2];
+            stream.read_exact(&mut port).await.unwrap();
+            assert_eq!(port, [1, 187]);
+            stream.write_all(reply).await.unwrap();
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn tor_resolve_rejects_a_no_auth_reply_when_credentials_were_offered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            stream.write_all(b"\x05\x00").await.unwrap();
+        });
+        let proxy = ProxyConfig {
+            addr,
+            credentials: credentials(
+                Zeroizing::new("u".to_owned()),
+                Zeroizing::new("p".to_owned()),
+            )
+            .unwrap(),
+            tor_egress: true,
+        };
+        let error = resolve_tor_host(&proxy, "relay.example", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn tor_resolve_authenticates_and_accepts_only_public_ipv4() {
+        let (addr, server) = fake_tor_resolve(b"\x05\x00\x00\x01\x08\x08\x08\x08\x00\x00").await;
+        let proxy = ProxyConfig {
+            addr,
+            credentials: credentials(
+                Zeroizing::new("u".to_owned()),
+                Zeroizing::new("p".to_owned()),
+            )
+            .unwrap(),
+            tor_egress: true,
+        };
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resolve_tor_host(&proxy, "relay.example", 443),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved, "8.8.8.8:443".parse().unwrap());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tor_resolve_accepts_public_ipv6_and_rejects_private_ipv6() {
+        for (reply, expected) in [
+            (
+                &b"\x05\x00\x00\x04\x26\x06\x47\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x11\x11\x00\x00"[..],
+                true,
+            ),
+            (
+                // ::1, then a two-byte bound port.
+                &b"\x05\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00"[..],
+                false,
+            ),
+        ] {
+            let (addr, server) = fake_tor_resolve(reply).await;
+            let mut proxy = proxy_config(addr, true);
+            proxy.credentials = credentials(
+                Zeroizing::new("u".to_owned()),
+                Zeroizing::new("p".to_owned()),
+            )
+            .unwrap();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                resolve_tor_host(&proxy, "relay.example", 443),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), expected);
+            match result {
+                Ok(resolved) => assert_eq!(resolved, "[2606:4700::1111]:443".parse().unwrap()),
+                // Refused by the public-address check, not a short read.
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tor_resolve_gives_up_on_a_silent_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept the connection and never answer the greeting.
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(stream);
+        });
+        let error = resolve_tor_host(&proxy_config(addr, true), "relay.example", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tor_resolve_rejects_non_public_and_non_ip_replies() {
+        for reply in [
+            &b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00"[..],
+            &b"\x05\x00\x00\x01\x0a\x00\x00\x01\x00\x00"[..],
+            &b"\x05\x00\x00\x04\x00\x15"[..2],
+            &b"\x05\x00\x00\x03\x05relay"[..],
+            // A public IPv4 answer with a nonzero reserved byte.
+            &b"\x05\x00\x01\x01\x08\x08\x08\x08\x00\x00"[..],
+        ] {
+            let (addr, server) = fake_tor_resolve(reply).await;
+            let mut proxy = proxy_config(addr, true);
+            proxy.credentials = credentials(
+                Zeroizing::new("u".to_owned()),
+                Zeroizing::new("p".to_owned()),
+            )
+            .unwrap();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                resolve_tor_host(&proxy, "relay.example", 443),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_err(), "reply must be rejected: {reply:?}");
+            server.await.unwrap();
+        }
+    }
 
     #[tokio::test]
     #[expect(
@@ -498,12 +1329,11 @@ mod tests {
         ] {
             let auth = credentials.is_some();
             let transport = NativeRelayTransport {
-                authenticated: credentials.map(|credentials| {
-                    Arc::new(ProxyConfig {
-                        addr: address,
-                        credentials: Some(credentials),
-                    })
-                }),
+                authenticated: Some(Arc::new(ProxyConfig {
+                    addr: address,
+                    credentials,
+                    tor_egress: false,
+                })),
             };
             let negotiation = async {
                 let (mut client, _) = listener.accept().await.unwrap();
@@ -607,6 +1437,7 @@ mod tests {
                     Zeroizing::new(password.to_owned()),
                 )
                 .unwrap(),
+                tor_egress: false,
             })),
         };
 
@@ -649,6 +1480,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scoped_ipv6_proxy_endpoints_are_rejected() {
+        let scoped: std::net::SocketAddr = "[fe80::1%1]:9050".parse().unwrap();
+        let proxy = ProxyConfig {
+            addr: scoped,
+            credentials: None,
+            tor_egress: false,
+        };
+        assert!(proxy.validate().is_err());
+        assert!(parse_proxy("[fe80::1]:9050").is_ok());
+        let from_env = read_proxy_env_with(|name| match name {
+            "WN_SOCKS5_PROXY" => Ok("[fe80::1%1]:9050".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        });
+        assert_eq!(from_env.err(), Some(CONFIG_ERROR));
+    }
     #[tokio::test]
     async fn native_wss_client_hello_offers_x25519mlkem768_first() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

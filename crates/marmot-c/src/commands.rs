@@ -2951,6 +2951,67 @@ pub unsafe extern "C" fn marmot_upload_profile_image(
     })
 }
 
+/// Save a network policy on this client's root while it is open, writing a
+/// `MarmotNetworkPolicySave` to `out_saved`. `marmot_client_shutdown_and_close`
+/// waits for a save in progress, and a save after it starts is refused, so no
+/// save still holds the root once the close returns. Use this rather than
+/// `marmot_set_network_policy` once a client exists.
+///
+/// # Safety
+/// `client` must be a live handle; `policy` must point to a readable record
+/// whose strings are valid for the call; `out_saved` must be writable and is
+/// cleared before work begins.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_client_set_network_policy(
+    client: *const MarmotClient,
+    policy: *const crate::network::MarmotNetworkPolicy,
+    out_saved: *mut crate::network::MarmotNetworkPolicySave,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out(out_saved) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let policy = try_arg!(unsafe { crate::network::policy_from_c(policy) });
+        match client.marmot.set_network_policy(policy) {
+            Ok(saved) => match unsafe { write_out(out_saved, saved.into()) } {
+                Ok(()) => MarmotStatus::Ok,
+                Err(status) => status,
+            },
+            Err(error) => status_from_error(&error),
+        }
+    })
+}
+
+/// Read this client's saved network policy while it is open. NULL with OK
+/// means no saved override. Credentials are never returned. Free a non-NULL
+/// result with `marmot_network_status_free`.
+/// `marmot_client_shutdown_and_close` waits for the storage read, and a load
+/// after it starts is refused. Use this rather than
+/// `marmot_load_network_policy` once a client exists.
+///
+/// # Safety
+/// `client` must be a live handle; `out_policy` must be writable and is
+/// cleared before work begins.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_client_load_network_policy(
+    client: *const MarmotClient,
+    out_policy: *mut *mut crate::network::MarmotNetworkStatus,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out_policy) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        match client.marmot.load_network_policy() {
+            Ok(policy) => {
+                let policy = policy.map_or(std::ptr::null_mut(), |policy| {
+                    crate::memory::boxed(crate::network::MarmotNetworkStatus::from(policy))
+                });
+                unsafe { out_policy.write(policy) };
+                MarmotStatus::Ok
+            }
+            Err(error) => status_from_error(&error),
+        }
+    })
+}
+
 /// Whether this client's storage has been closed (by
 /// `marmot_client_shutdown_and_close`). Writes to `out_closed`.
 ///

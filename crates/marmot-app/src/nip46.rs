@@ -470,7 +470,8 @@ impl Nip46Session {
         let _admission = app
             .begin_storage_open("remote signer")
             .map_err(|_| Nip46Error::Unavailable)?;
-        let proxy = network_proxy::socks5_proxy().map_err(|_| Nip46Error::ProxyConfig)?;
+        let proxy = transport_nostr_adapter::network_proxy::socks5_proxy()
+            .map_err(|_| Nip46Error::ProxyConfig)?;
         let shared = Arc::new(Shared {
             data: Mutex::new(data),
             owner: Arc::downgrade(&app.inner.nip46_owner),

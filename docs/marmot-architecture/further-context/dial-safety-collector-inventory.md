@@ -37,7 +37,7 @@ OTLP export, product analytics, and v5 audit OTLP delivery.
 - Disable automatic redirects and system proxies. Proxy-side DNS would bypass the
   pin. A `3xx` is a non-success status; no request, body, or bearer token is sent to
   the `Location` target, regardless of original or target scheme.
-- The explicit [SOCKS5 policy](../../../crates/marmot-app/README.md#socks5-routing)
+- The explicit [SOCKS5 policy](../../../crates/marmot-app/README.md#network-policy-and-socks5-routing)
   sends the validated IP through the configured proxy, preserving the pin and
   Host/SNI. Proxy failure never falls back to a direct connection.
 - Keep TLS verification enabled, including for local HTTPS collectors.
