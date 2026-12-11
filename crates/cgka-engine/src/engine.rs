@@ -5751,6 +5751,11 @@ impl<S: StorageProvider> Engine<S> {
             convergence_max_rewind_commits: Some(
                 self.convergence_policy.convergence.max_rewind_commits,
             ),
+            // `admin_pubkeys` above just cached the group's OpenMLS state, so
+            // this reads the cached copy.
+            ciphersuite: self
+                .with_mls_group(group_id, |group| Ok(u16::from(group.ciphersuite())))
+                .ok(),
         })
     }
 

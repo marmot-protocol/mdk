@@ -1183,4 +1183,68 @@ mod tests {
             "EngineError::InvalidAppMessagePayload Display leaked plaintext token: {app_err}"
         );
     }
+
+    /// ReInit and post-quantum Welcome failures keep their category on a v5
+    /// `ingest_error` row instead of being redacted to `unclassified`
+    /// (mdk#4239), so audit records can say why an upgrade failed.
+    #[test]
+    fn reinit_and_pq_welcome_error_kinds_survive_v5_recording() {
+        use marmot_forensics::v5::{self, BuildProfile, Platform, Producer};
+        use marmot_forensics::{AuditRecord, ForensicRecorder, JsonlRecorder};
+
+        let errors = [
+            EngineError::ReInitPredecessorMismatch,
+            EngineError::ReInitLeafMismatch,
+            EngineError::ReInitDeferred,
+            EngineError::ReInitDeferredCapacity {
+                group_id: cgka_traits::types::GroupId::new(vec![7; 16]),
+            },
+            EngineError::ReInitOfferLapsed,
+            EngineError::ReInitAuthorizationFailed("test"),
+            EngineError::WelcomeAuthorBlocked,
+            EngineError::WelcomeRatchetTreeUnavailable,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let engine_id = "11".repeat(16);
+        let path = marmot_forensics::default_v5_jsonl_path(dir.path(), &engine_id);
+        let recorder = JsonlRecorder::open_v5_with_account_ref(
+            &path,
+            engine_id,
+            None,
+            Producer {
+                mdk_revision: None,
+                build_profile: BuildProfile::Debug,
+                platform: Platform::Other,
+                host_build: None,
+            },
+        )
+        .unwrap();
+        for error in &errors {
+            recorder.record(AuditRecord::new(
+                None,
+                AuditEventKind::IngestError {
+                    msg_id: "ab".repeat(32),
+                    error_kind: engine_error_kind(error).to_owned(),
+                    detail: None,
+                },
+            ));
+        }
+        drop(recorder);
+
+        let recorded: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                v5::Record::from_json(line.as_bytes()).unwrap();
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                (row["event"]["type"] == "ingest_error")
+                    .then(|| row["event"]["error_kind"].as_str().unwrap().to_owned())
+            })
+            .collect();
+        let expected: Vec<String> = errors
+            .iter()
+            .map(|error| error.privacy_safe_kind().to_owned())
+            .collect();
+        assert_eq!(recorded, expected);
+    }
 }

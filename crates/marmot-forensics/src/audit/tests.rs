@@ -572,6 +572,7 @@ fn sample_audit_event_kinds() -> Vec<AuditEventKind> {
                 required_app_component_count: Some(1),
                 admin_count: Some(1),
                 convergence_max_rewind_commits: Some(5),
+                ciphersuite: Some(0x0020),
             },
         },
         AuditEventKind::RecorderHealth {
@@ -3107,6 +3108,99 @@ fn only_a_v5_recorder_writes_a_publish_event_age() {
         .find(|row| row["event"]["type"] == "publish_outcome")
         .expect("the v5 recorder writes the outcome");
     assert_eq!(row["event"]["event_age_secs"], 5_700);
+}
+
+/// A group context's `ciphersuite` is audit v5 only (mdk#4239), on a
+/// `group_context` row and in a row's group record context alike: a v4
+/// recorder writes both without it, within the frozen v4 schema.
+#[test]
+fn only_a_v5_recorder_writes_a_group_ciphersuite() {
+    let group = || AuditGroupContext {
+        epoch: Some(1),
+        ciphersuite: Some(0x0020),
+        ..Default::default()
+    };
+    let records = || {
+        [
+            AuditRecord::new(
+                Some("ab".repeat(16)),
+                AuditEventKind::GroupContext {
+                    reason: "create_group".into(),
+                    context: group(),
+                },
+            ),
+            AuditRecord::new(
+                Some("ab".repeat(16)),
+                AuditEventKind::SendEntry {
+                    intent_kind: "app_message".into(),
+                },
+            )
+            .with_context(AuditEventContext {
+                group: Some(group()),
+                ..Default::default()
+            }),
+        ]
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let v4_path = dir.path().join("audit-v4.jsonl");
+    let v4 = JsonlRecorder::open_with_account_ref(&v4_path, "e".repeat(32), None).unwrap();
+    records().into_iter().for_each(|record| v4.record(record));
+    drop(v4);
+    let v4_schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
+    let v4_validator = jsonschema::validator_for(&v4_schema).unwrap();
+    let v4_rows: Vec<serde_json::Value> = fs::read_to_string(&v4_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let group_context = v4_rows
+        .iter()
+        .find(|row| row["kind"]["type"] == "group_context")
+        .expect("the v4 recorder writes the group_context row");
+    assert_eq!(
+        group_context["kind"]["context"],
+        serde_json::json!({"epoch": 1})
+    );
+    let send_entry = v4_rows
+        .iter()
+        .find(|row| row["kind"]["type"] == "send_entry")
+        .expect("the v4 recorder writes the send_entry row");
+    assert_eq!(
+        send_entry["context"]["group"],
+        serde_json::json!({"epoch": 1})
+    );
+    for row in &v4_rows {
+        assert!(
+            v4_validator.is_valid(row),
+            "{row} fits the frozen v4 schema"
+        );
+    }
+
+    let v5_path = default_v5_jsonl_path(dir.path(), &"11".repeat(16));
+    let v5 = JsonlRecorder::open_v5_with_account_ref(
+        &v5_path,
+        "11".repeat(16),
+        None,
+        v5_test_producer(),
+    )
+    .unwrap();
+    records().into_iter().for_each(|record| v5.record(record));
+    drop(v5);
+    let v5_rows = v5_rows(&v5_path);
+    let group_context = v5_rows
+        .iter()
+        .find(|row| row["event"]["type"] == "group_context")
+        .expect("the v5 recorder writes the group_context row");
+    assert_eq!(group_context["event"]["context"]["ciphersuite"], 0x0020);
+    let send_entry = v5_rows
+        .iter()
+        .find(|row| row["event"]["type"] == "send_entry")
+        .expect("the v5 recorder writes the send_entry row");
+    assert_eq!(
+        send_entry["event"]["record_context"]["group"]["ciphersuite"],
+        0x0020
+    );
 }
 
 #[test]

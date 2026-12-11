@@ -435,6 +435,23 @@ pub struct AuditGroupContext {
     pub admin_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence_max_rewind_commits: Option<u64>,
+    /// The group's own MLS ciphersuite id, read from its live state; the
+    /// engine context's `ciphersuite` is the engine's primary suite instead.
+    /// Audit v5 only (mdk#4239): a v4 recorder drops it. Absence is ambiguous
+    /// between a row from an older producer and a suite that was unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphersuite: Option<u16>,
+}
+
+impl AuditGroupContext {
+    /// This context without the fields only audit v5 carries, as a v4
+    /// recorder writes it.
+    fn without_v5_only_fields(self) -> Self {
+        Self {
+            ciphersuite: None,
+            ..self
+        }
+    }
 }
 
 /// What kind of artifact an outbound message is.
@@ -1655,6 +1672,10 @@ impl AuditEventKind {
                 transport,
                 event_age_secs: None,
             },
+            AuditEventKind::GroupContext { reason, context } => AuditEventKind::GroupContext {
+                reason,
+                context: context.without_v5_only_fields(),
+            },
             kind => kind,
         }
     }
@@ -2543,7 +2564,11 @@ impl JsonlRecorder {
         let body = match &inner.format {
             RecorderFormat::V4 => {
                 let kind = record.kind.without_v5_only_fields();
-                let context = stamp_system_human_action(record.context, &kind);
+                let context = record.context.map(|context| AuditEventContext {
+                    group: context.group.map(AuditGroupContext::without_v5_only_fields),
+                    ..context
+                });
+                let context = stamp_system_human_action(context, &kind);
                 let event = AuditEvent {
                     schema_version: AUDIT_LOG_SCHEMA_VERSION.to_string(),
                     seq,
