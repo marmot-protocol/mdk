@@ -610,6 +610,40 @@ fn an_open_client_saves_through_its_storage_lifecycle() {
     assert_eq!(load_network_policy(&root).unwrap(), Some(required()));
 }
 
+#[test]
+fn an_open_client_save_survives_a_working_directory_change() {
+    const TEST: &str =
+        "network_policy_tests::an_open_client_save_survives_a_working_directory_change";
+    let Some((_, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    let other = root.join("other");
+    fs_private::create_missing_dirs_private(&other).unwrap();
+    std::env::set_current_dir(&root).unwrap();
+    let open = |path: &Path| {
+        crate::MarmotApp::try_with_relays_and_account_home_and_config(
+            path,
+            Vec::new(),
+            marmot_account::AccountHome::open(path),
+            crate::MarmotAppConfig::white_noise(),
+        )
+    };
+    let app = open(Path::new("profile")).unwrap();
+    assert_eq!(app.load_network_policy().unwrap(), None);
+
+    std::env::set_current_dir(&other).unwrap();
+    assert_eq!(
+        app.set_network_policy(&required()).unwrap(),
+        NetworkPolicySave::SavedForRestart
+    );
+    app.close_storage().unwrap();
+    assert!(!other.join("profile").exists());
+    let reopened = open(&root.join("profile")).unwrap();
+    assert_eq!(reopened.load_network_policy().unwrap(), Some(required()));
+}
+
 /// A save racing the app's close must finish or be refused, never deadlock:
 /// the close's writer must not queue between two read acquisitions of the
 /// save, which starts with the shared store not yet opened.
@@ -700,4 +734,24 @@ fn reset_refuses_while_a_client_holds_the_root() {
         reset_local_root(&root).unwrap(),
         NetworkPolicyKeyForget::NoKey
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_cli_leases_coexist_but_exclude_reset() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("settings.json");
+    fs_private::write_private(&data, b"{}").unwrap();
+    let command = crate::MarmotRootRuntimeLease::try_acquire_shared(root.path()).unwrap();
+    let daemon = crate::MarmotRootRuntimeLease::try_acquire_shared(root.path()).unwrap();
+    drop(command);
+
+    assert!(matches!(
+        reset_local_root(root.path()),
+        Err(crate::AppError::RuntimeBusy)
+    ));
+    assert!(data.is_file());
+    drop(daemon);
+    reset_local_root(root.path()).unwrap();
+    assert!(!data.exists());
 }

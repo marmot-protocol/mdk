@@ -2410,15 +2410,17 @@ impl MarmotApp {
         account_home: AccountHome,
         config: MarmotAppConfig,
     ) -> Result<Self, AppError> {
-        let root = root.as_ref().to_path_buf();
+        let root = std::path::absolute(root.as_ref())?;
+        fs_private::create_missing_dirs_private(&root)?;
+        let root = root.canonicalize()?;
         let lease = MarmotRootRuntimeLease::try_acquire(&root)?;
         // Every process (including notification extensions and workers) loads
         // the installation policy before a relay plane or HTTP client exists.
         // An unreadable saved policy fails closed here. Saved credentials are
         // read from the keyring service recorded with them.
-        network_policy::install_network_policy(&root)?;
+        network_policy::install_network_policy_at(&root)?;
         audit_log::cleanup_legacy_audit_logs(&root);
-        if account_home.root() == root
+        if std::fs::canonicalize(account_home.root()).is_ok_and(|path| path == root)
             && let Err(_err) = account_home.reconcile_pending_credential_cleanups()
         {
             tracing::warn!(
