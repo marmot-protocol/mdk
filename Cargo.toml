@@ -53,6 +53,7 @@ allow_attributes_without_reason = "warn"
 [workspace.dependencies]
 # Offline audit-schema validation; never enable remote reference resolution.
 jsonschema = { version = "0.56.0", default-features = false }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 # OpenMLS family — exact-pinned to an upstream main commit. It carries the
 # draft-10 last-resort KeyPackage encoding (openmls#2133), the RustCrypto 0.14 /
 # HPKE 0.8 provider (openmls#2249 and #2261; fixes RUSTSEC-2026-0387 and
