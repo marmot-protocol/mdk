@@ -379,8 +379,7 @@ pub(crate) fn group_push_v2_context_from_mls_group(
     let epoch = mls_group.epoch().as_u64();
     let suite = mls_group.ciphersuite();
     let ciphersuite_id = u16::from(suite);
-    let is_pq_ciphersuite =
-        crate::reinit::ciphersuite_security_rank(suite).is_some_and(|rank| rank >= 2);
+    let is_pq_ciphersuite = crate::is_post_quantum_ciphersuite(suite);
     let requires_account_identity_proof_v3 =
         crate::capability_manager::required_capabilities_from_group(mls_group)
             .app_components

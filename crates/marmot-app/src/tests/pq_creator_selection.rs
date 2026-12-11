@@ -179,8 +179,6 @@ mod pq_suite_selection {
     use super::*;
 
     const PQ_128_ID: u16 = 0x0020;
-    const PQ_192_ID: u16 = 0x0021;
-    const PQ_256_ID: u16 = 0x0022;
     const PQ_128_SUITE: Ciphersuite =
         Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
@@ -580,7 +578,6 @@ mod pq_suite_selection {
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         home.create_account("alice_128").unwrap();
-        home.create_account("alice_256").unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
 
         let app_128 = MarmotApp::with_relay_and_config(
@@ -590,7 +587,7 @@ mod pq_suite_selection {
                 .with_dev_settlement_quiescence_ms(0)
                 .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]),
         )
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay);
         let mut c128 = app_128.client("alice_128").await.unwrap();
         let solo_128 = c128
             .create_group("solo pq 128", &[])
@@ -601,31 +598,6 @@ mod pq_suite_selection {
         assert_eq!(
             c128.runtime.group_ciphersuite_id(&solo_128).unwrap(),
             PQ_128_ID
-        );
-
-        let app_256 = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(0)
-                .with_supported_ciphersuites([
-                    DEFAULT_CIPHERSUITE_ID,
-                    PQ_128_ID,
-                    PQ_192_ID,
-                    PQ_256_ID,
-                ]),
-        )
-        .with_test_relay_client(relay);
-        let mut c256 = app_256.client("alice_256").await.unwrap();
-        let solo_256 = c256
-            .create_group("solo pq 256", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("solo 256 group created");
-        assert_eq!(
-            c256.runtime.group_ciphersuite_id(&solo_256).unwrap(),
-            PQ_256_ID
         );
     }
 

@@ -157,10 +157,9 @@ pub use storage::{
     CommittedRosterWrite, ConvergencePassStorage, DEFAULT_CIPHERSUITE_ID, DisbandCandidate,
     DisbandCandidateStorage, DisbandFailureReason, DisbandRequest, DisbandRequestStatus,
     DisbandRequestStorage, DisbandTombstoneStorage, ED25519_SIGNATURE_SCHEME_ID, GroupStorage,
-    KNOWN_SECONDARY_CIPHERSUITE_IDS, LeaveRequest, LeaveRequestStorage, MaintenanceStorage,
-    MessageStorage, OpenMlsContentFilter, OutboundFanoutStorage, OutboundIntentStorage,
-    QueuedOutboundIntent, RatchetTreeCustodyStorage, RosterRevision, StorageError, StorageProvider,
-    StorageResult, WelcomeStorage,
+    LeaveRequest, LeaveRequestStorage, MaintenanceStorage, MessageStorage, OpenMlsContentFilter,
+    OutboundFanoutStorage, OutboundIntentStorage, QueuedOutboundIntent, RatchetTreeCustodyStorage,
+    RosterRevision, StorageError, StorageProvider, StorageResult, WelcomeStorage,
 };
 pub use threads::{
     NIP22_COMMENT_KIND, is_chat_message, is_nip22_comment, thread_message_parent, thread_root_tag,
