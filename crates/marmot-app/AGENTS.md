@@ -139,8 +139,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   hydrated, and settle trust in one place (`settle_held_device_group`: the live join and the restart reconcile). A held
   device group with an `awaiting_welcome` row joined in time, whatever the row's age. A held device group with no row
   stays `untrusted`, and a group under a row that does not require the roster drops the row; neither arises through the
-  engine. A routing rebuild skips a device group a deferred open has not hydrated; the post-hydration reconcile installs
-  its route. The founding roster lists only this device and its sign-in rejections, never the linked slot's; the
+  engine. A routing rebuild skips a device group it has not hydrated. Managed startup prepares the route before ready.
+  The founding roster lists only this device and its sign-in rejections, never the linked slot's; the
   founding Add takes the account's own device only through the confirmed `KeyPackageRef` and sets its entry, as a later
   link does (D41). Confirmed links come from device pairing; the `test-policy-overrides` hooks
   (`dev_create_device_group`, `dev_record_confirmed_device_link`, `dev_withdraw_confirmed_device_link`) stay for tests.
@@ -159,8 +159,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   it, and its replacement cannot see that change. Startup and reconnect settle trust with no command after them, so a
   new seam that settles trust must reach one of those two.
 - Name the device group to tag from (mdk#2628 3.1d) with `sync_device_tag_group`, which picks the same group the
-  announcement does. Naming hydrates it, so never name it at an `Advance` deferred open's end: the post-hydration
-  reconcile does, as do settling a join, creating a group, maintenance and every KeyPackage publication. Under
+  announcement does. A managed `Advance` worker calls `prepare_managed_start_authority` before it reports ready:
+  settle device-group trust, establish the tag and route for the trusted group, and follow any recorded removal.
+  An unreadable roster tags nothing and cannot authorize KeyPackage publication. Ordinary chats can still send.
+  Settling a join, creating a group, maintenance and KeyPackage publication also refresh the tag. Under
   `CursorPersistence::Frozen` (iOS NSE / notification actions), user chats stay lazily hydrated on open and reconnect
   (0 user chats hydrated until targeted by an inbound push, send, or query), while `prepare_frozen_device_group` runs
   during open to reconcile durable device-group state, settle any held `AwaitingWelcome` join, call
@@ -1117,8 +1119,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   events without redelivering them on the open live REQ. Its request-local `PassBound::repair_until` changes debt
   reads only for that repair, including admission and the verdict; cancellation/drop leaves normal tail authority
   unchanged. Ordinary passes still subtract healthy live tails. The
-  worker spawns its runner after initial startup catch-up and before replaying deferred commands, and hands its
-  `SpawnedRunner` through the command context. A later successful paced preparation retry seats it at a loop boundary.
+  worker uses its normal scheduler for the initial catch-up, so commands and durable sends get turns between drain
+  slices. It seats its recovery runner before serving queued repairs, which wait for that initial drain.
+  A later successful paced preparation retry seats the runner at a loop boundary.
   Only the caller's cancel trips the bound's stop, which only preempts: the caller decides `Cancelled` first, as
   today (`serve_repair`). Verdicts are today's, never `Ok`, leave a suspended group's routes out, and need something
   judged: no covered window without a non-suspended route, each with a required relay. A verdict waits for a re-check

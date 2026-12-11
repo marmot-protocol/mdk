@@ -216,15 +216,17 @@ impl Schedule {
     pub(super) fn next_at(&self, now: Instant, now_wall: u64) -> Option<Instant> {
         Job::ALL
             .into_iter()
-            .filter_map(|job| {
-                let state = self.get(job);
-                if state.woken {
-                    return Some(now);
-                }
-                let wall = state.wall.map(|at| wall_deadline(at, now_wall, now));
-                state.deadline.into_iter().chain(wall).min()
-            })
+            .filter_map(|job| self.next_for_job_at(job, now, now_wall))
             .min()
+    }
+
+    pub(super) fn next_for_job_at(&self, job: Job, now: Instant, now_wall: u64) -> Option<Instant> {
+        let state = self.get(job);
+        if state.woken {
+            return Some(now);
+        }
+        let wall = state.wall.map(|at| wall_deadline(at, now_wall, now));
+        state.deadline.into_iter().chain(wall).min()
     }
 
     /// Whether an event woke `job` and it has not run since.

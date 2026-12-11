@@ -415,7 +415,7 @@ async fn spawn_stalled_http_server() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 /// Observe a complete real HTTP request, then hold its response until released.
-async fn spawn_observed_http_response(
+pub(crate) async fn spawn_observed_http_response(
     response: Vec<u8>,
 ) -> (
     String,
@@ -729,7 +729,7 @@ pub(super) fn http_redirect_response(location: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-pub(super) fn http_ok_response(body: &[u8]) -> Vec<u8> {
+pub(crate) fn http_ok_response(body: &[u8]) -> Vec<u8> {
     let mut response = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()

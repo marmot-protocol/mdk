@@ -2,8 +2,9 @@
 //! worker, serves the account's debt over its own relay pool, answers a pass,
 //! stops with `shutdown_and_close` even while a quantum waits on its relay,
 //! gives a preempted quantum's attempt back across a reconnect, serves an
-//! explicit repair, one queued during startup too, and announces what it
-//! catches up, across a reconnect too.
+//! explicit repair, one queued during startup too, announces what it catches
+//! up, across a reconnect too, and keeps no durable send waiting behind its
+//! sweeps.
 
 use super::*;
 use crate::runtime::account_worker::recovery_credits::{MAX_CONCURRENT_JOBS, available_credits};
@@ -1095,4 +1096,229 @@ async fn a_rejoin_the_survey_does_not_show_is_still_announced() {
         .collect::<Vec<_>>();
     assert_eq!(rejoins, [crate::HistoryNoticeCause::BeforeRejoin]);
     worker.runtime.shutdown_and_close().await.unwrap();
+}
+
+mod attachment;
+
+/// Counts the bounded history requests (sweeps) a relay answers; it holds
+/// none, so the runner's relay lanes return as fast as the relay replies.
+#[derive(Clone, Debug)]
+struct CountedSweeps {
+    before: u64,
+    observed: tokio::sync::watch::Sender<usize>,
+}
+
+impl QueryPolicy for CountedSweeps {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a RelayFilter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> BoxedFuture<'a, PolicyResult> {
+        if query
+            .until
+            .is_some_and(|until| until.as_secs() < self.before)
+            && query.ids.is_none()
+            && query
+                .generic_tags
+                .contains_key(&SingleLetterTag::from_char('h').unwrap())
+        {
+            self.observed.send_modify(|count| *count += 1);
+        }
+        Box::pin(async { PolicyResult::Accept })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_and_downloads_complete_during_recovery() {
+    const GROUPS: usize = 12;
+    const GAPS: u64 = 8;
+    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+    let (observed, mut sweeps) = tokio::sync::watch::channel(0);
+    let history = CountedSweeps {
+        before: crate::unix_now_seconds(),
+        observed,
+    };
+    let mut relays = Vec::new();
+    let mut urls = Vec::new();
+    for _ in 0..3 {
+        let relay = LocalRelay::new(RelayBuilder::default().query_policy(history.clone()));
+        relay.run().await.unwrap();
+        urls.push(relay.url().await.to_string());
+        relays.push(relay);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let label = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap()
+        .label;
+    let config = crate::MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged);
+    let app = MarmotApp::with_relay_and_config(dir.path(), urls[0].clone(), config);
+    let mut client = app.client(&label).await.unwrap();
+    let mut create = async |name: String, relay: &String| {
+        let group = client
+            .create_group_with_options(
+                &name,
+                &[],
+                AppCreateGroupOptions {
+                    relays: Some(vec![relay.clone()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let route = app
+            .group(&label, &hex::encode(&group))
+            .unwrap()
+            .unwrap()
+            .nostr_routing
+            .nostr_group_id_hex;
+        let route =
+            TransportReconciliationRoute::Group(hex::decode(route).unwrap().try_into().unwrap());
+        (group, route)
+    };
+    let (healthy, _) = create("healthy".into(), &urls[0]).await;
+    let mut owing = Vec::with_capacity(GROUPS);
+    for (index, relay) in urls.iter().cycle().take(GROUPS).enumerate() {
+        owing.push(create(format!("owing {index}"), relay).await.1);
+    }
+    let attachment = attachment::prepare(&client, &healthy).await;
+    drop(client);
+
+    // Stagger the missing hours so the runner cannot serve the whole relay
+    // in one query. Only pre-startup history requests count as sweeps.
+    let now = crate::unix_now_seconds();
+    let storage = app.account_storage(&label).unwrap();
+    for (index, (route, relay)) in owing.iter().zip(urls.iter().cycle()).enumerate() {
+        let relay = transport_nostr::canonical_relay(relay);
+        let floor = now - (2 * GAPS * HOUR + index as u64 * 60);
+        let storage = storage.app_storage();
+        storage
+            .widen_recovery_coverage_goals(
+                std::slice::from_ref(route),
+                floor,
+                storage_sqlite::CopyFloorReason::Clamp,
+            )
+            .unwrap();
+        let slices: Vec<_> = (0..GAPS)
+            .map(|i| storage_sqlite::RecoveryCoverageSlice {
+                route,
+                relay: &relay,
+                since_seconds: floor + (2 * i + 1) * HOUR,
+                until_seconds: if i + 1 == GAPS {
+                    now
+                } else {
+                    floor + (2 * i + 2) * HOUR
+                },
+                proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+            })
+            .collect();
+        storage.record_recovery_coverage(&slices, now).unwrap();
+    }
+    drop(storage);
+
+    let app = app.with_unvouched_relay_replies_for_test();
+    let runtime = super::super::super::MarmotAppRuntime::new(app.clone());
+    let _credits = runtime
+        .shared_services()
+        .use_private_recovery_credit_pool_for_test();
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(SETTLE, sweeps.wait_for(|count| *count >= 3))
+        .await
+        .expect("group sweeps started after reopening the account")
+        .unwrap();
+
+    let send = timeout(Duration::from_secs(5), async {
+        let accepted = runtime
+            .submit_text(
+                &label,
+                &healthy,
+                "while recovery sweeps".into(),
+                "storm".into(),
+            )
+            .await
+            .unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            if let Some(crate::LocalSendStatus::Completed(summary)) = runtime
+                .local_send_status(&label, &healthy, "storm")
+                .unwrap()
+            {
+                assert_eq!(
+                    summary.accept_disposition,
+                    cgka_traits::SendAcceptDisposition::Published
+                );
+                assert_eq!(summary.message_ids, [accepted.message_id_hex]);
+                break;
+            }
+            tick.tick().await;
+        }
+    })
+    .await;
+    let download = timeout(
+        Duration::from_secs(5),
+        attachment.download(&runtime, &label, &healthy),
+    )
+    .await;
+    sweeps.borrow_and_update();
+    let next_sweep = timeout(SETTLE, sweeps.changed()).await;
+    runtime.shutdown_and_close().await.unwrap();
+    send.expect("healthy-group send stalled during recovery");
+    download.expect("explicit download stalled during recovery");
+    next_sweep
+        .expect("group sweeps continued after foreground work")
+        .unwrap();
+}
+
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_dev_startup_hydration_batch_delay_ms(30_000)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged),
+    )
+    .with_test_relay_client(relay.clone());
+    let mut setup = app.client("alice").await.unwrap();
+    let chat = setup
+        .create_group("photo", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    setup
+        .create_group("unrelated", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let photo = attachment::prepare(&setup, &chat).await;
+    drop(setup);
+    relay.block_next_subscribe();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    runtime.reconcile_accounts().await.unwrap();
+    let acquired = timeout(Duration::from_secs(5), async {
+        photo.download(&runtime, "alice", &chat).await;
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    relay.release_subscribe();
+    runtime.shutdown_and_close().await.unwrap();
+    assert!(acquired.expect("explicit download waited for relay activation") > 0);
 }

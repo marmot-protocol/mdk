@@ -5949,6 +5949,8 @@ impl AppClient {
         let only_to_members = request.only_to_members()?;
         let (event, payload) = crate::local_submissions::retained_event(submission)?;
         if !request.attachments.is_empty() {
+            self.ensure_chat_hydrated(&group)?;
+            self.ensure_group_application_messages_allowed(&group)?;
             self.sync_runtime_groups_for_send("publish_local_submission", Some(&group))
                 .await?;
             self.validate_draft_media_references(&group, &request.attachments)?;
@@ -6051,11 +6053,7 @@ impl AppClient {
             .run_async(
                 boxed(move || async move {
             let group_id = &self.resolve_group_id(group_id)?;
-            self.ensure_group(group_id)?;
-            // Under lazy per-group hydration (`CursorPersistence::Frozen`),
-            // promote only the targeted group before reading its terminal or
-            // moderation state.
-            let _ = self.runtime.ensure_group_hydrated(group_id)?;
+            self.ensure_chat_hydrated(group_id)?;
             self.ensure_group_application_messages_allowed(group_id)?;
             // A retained sticker was authorized before its event was admitted.
             if prepared.is_none()
@@ -6728,6 +6726,7 @@ impl AppClient {
         F: FnMut(crate::AppProjectionUpdate),
     {
         let group_id = &self.resolve_group_id(group_id)?;
+        self.ensure_chat_hydrated(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         crate::messages::validate_reaction_content(emoji)?;
         if !attachments.is_empty() {
@@ -6959,6 +6958,7 @@ impl AppClient {
         F: FnMut(crate::AppProjectionUpdate),
     {
         let group = &self.resolve_group_id(group)?;
+        self.ensure_chat_hydrated(group)?;
         self.ensure_group_application_messages_allowed(group)?;
         let selected = self
             .app
@@ -7220,6 +7220,7 @@ impl AppClient {
         request: crate::media::file_transfer::MediaUploadPayload,
     ) -> Result<(EncryptedMediaUploadHttp, EncryptedMediaUploadFinish), AppError> {
         let group_id = &self.resolve_group_id(group_id)?;
+        self.ensure_chat_hydrated(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("prepare_encrypted_media_upload_payload", Some(group_id))
             .await?;
@@ -7570,7 +7571,7 @@ impl AppClient {
         reference: MediaAttachmentReference,
     ) -> Result<EncryptedMediaDownloadHttp, AppError> {
         let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        self.ensure_chat_hydrated(group_id)?;
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         // The current group policy governs fetch endpoints, but the retained
         // attachment's own version governs KDF/AAD and which versioned cache
@@ -7877,6 +7878,16 @@ impl AppClient {
                 marmot_observability::success_or_failure,
             )
             .await
+    }
+
+    fn ensure_chat_hydrated(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        self.ensure_group(group_id)?;
+        if !self.runtime.ensure_group_hydrated(group_id)?
+            || group_is_quarantined(&self.runtime, group_id)
+        {
+            return Err(AppError::UnknownGroup(hex::encode(group_id.as_slice())));
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve_group_id(&self, group_id: &GroupId) -> Result<GroupId, AppError> {
@@ -8786,6 +8797,19 @@ impl AppClient {
         Ok(Some(component))
     }
 
+    /// A projected chat keeps its current and prior routes from disk while it
+    /// is seeded, unless the durable engine record says this device departed.
+    /// Read the marker without loading MLS or draining any recovered work.
+    fn prune_seeded_terminal_routes(&self, routing: &AppTransportRouting) -> Result<(), AppError> {
+        use cgka_traits::storage::GroupStorage as _;
+        for group_id in self.runtime.unhydrated_group_ids() {
+            if self.engine_storage.get_group(&group_id)?.is_terminal() {
+                routing.replace_group_routes(&group_id, Vec::new());
+            }
+        }
+        Ok(())
+    }
+
     /// Reconcile every group's current and still-live prior transport
     /// subscriptions, returning whether any installed route changed.
     pub(crate) fn refresh_group_routes(&mut self) -> Result<GroupRouteRefresh, AppError> {
@@ -8806,17 +8830,18 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            if group_is_terminal(&self.runtime, &group_id) {
+            let Ok(record) = self.runtime.group_record(&group_id) else {
+                continue;
+            };
+            if record.is_terminal() || !group.has_expired_prior_nostr_routes(record.epoch.0) {
                 continue;
             }
             if !self
                 .runtime
                 .has_pending_convergence_inputs(&group_id)
                 .unwrap_or(true)
-                && let Ok(group_record) = self.runtime.group_record(&group_id)
-                && group.has_expired_prior_nostr_routes(group_record.epoch.0)
             {
-                to_prune.push((group_id, group_record.epoch.0));
+                to_prune.push((group_id, record.epoch.0));
             }
         }
         for (group_id, epoch) in to_prune {
@@ -8839,7 +8864,19 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            if group_is_terminal(&self.runtime, &group_id) {
+            let terminal = match self.runtime.group_record(&group_id) {
+                Ok(record) => record.is_terminal(),
+                Err(error)
+                    if matches!(
+                        error.as_engine_error(),
+                        Some(EngineError::GroupNotHydrated(_))
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => false,
+            };
+            if terminal {
                 if self.routing.replace_group_routes(&group_id, Vec::new()) {
                     refresh.routing_changed = true;
                 }
@@ -8870,8 +8907,8 @@ impl AppClient {
     /// which would re-subscribe the removed group.
     pub(crate) fn refresh_routing(&mut self) -> Result<(), AppError> {
         let routing = self.app.routing_for(&self.state)?;
-        self.preserve_local_deleted_group_routes(&routing)?;
-        self.preserve_device_group_routes(&routing)?;
+        self.restore_hidden_group_routes(&routing)?;
+        self.prune_seeded_terminal_routes(&routing)?;
         let mut snapshot = routing.snapshot();
         snapshot
             .group_routes

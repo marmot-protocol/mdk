@@ -184,6 +184,7 @@ async fn groups_with_stranded_commits(
     dir: &tempfile::TempDir,
     relay: Arc<ScriptedPushRelayClient>,
     count: usize,
+    mut first_chat_relays: Option<Vec<String>>,
 ) -> Vec<GroupId> {
     AccountHome::open(dir.path())
         .create_account("alice")
@@ -194,7 +195,14 @@ async fn groups_with_stranded_commits(
     let mut groups = Vec::new();
     for index in 0..count {
         let group = client
-            .create_group(&format!("group {index}"), &[])
+            .create_group_with_options(
+                &format!("group {index}"),
+                &[],
+                crate::AppCreateGroupOptions {
+                    relays: first_chat_relays.take(),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
             .operation
@@ -219,6 +227,348 @@ async fn groups_with_stranded_commits(
         .execute_batch_for_test("DELETE FROM cgka_group_evolutions;")
         .unwrap();
     groups
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let groups = groups_with_stranded_commits(&dir, relay.clone(), 2, None).await;
+    let app = held_app(&dir, relay.clone());
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe_events();
+    runtime.reconcile_accounts().await.unwrap();
+    let (respond, mut welcome_deliveries) = ReadReply::unobserved();
+    let commands = runtime.accounts.worker_commands("alice").await.unwrap();
+    let (catch_up, mut caught_up) = oneshot::channel();
+    commands
+        .send(AccountWorkerCommand::CatchUp { respond: catch_up })
+        .await
+        .unwrap();
+    commands
+        .send(AccountWorkerCommand::PendingWelcomeDeliveries { respond })
+        .await
+        .unwrap();
+
+    let target = &groups[0];
+    let delivered = timeout(Duration::from_secs(5), async {
+        let accepted = runtime
+            .submit_text("alice", target, "hello".into(), "startup-send".into())
+            .await
+            .unwrap();
+        let group = hex::encode(target.as_slice());
+        loop {
+            if let Some(source) = app
+                .timeline_message("alice", &group, &accepted.message_id_hex)
+                .unwrap()
+                .and_then(|row| row.source_message_id_hex)
+            {
+                assert!(relay.published_event_ids().contains(&source));
+                break;
+            }
+            events.recv().await.expect("runtime event stream closed");
+        }
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    let welcome_inventory_still_waiting = futures::poll!(&mut welcome_deliveries).is_pending();
+    let catch_up_still_waiting = futures::poll!(&mut caught_up).is_pending();
+    runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(
+        delivered.expect("publication waited for the held hydration batch"),
+        1,
+        "only the target chat should have hydrated"
+    );
+    assert!(catch_up_still_waiting, "the initial drain has not settled");
+    assert!(
+        welcome_inventory_still_waiting,
+        "the initial inventory has not settled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synchronous_sends_publish_during_hydration_without_waiting_for_secondary_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let groups = groups_with_stranded_commits(
+        &dir,
+        relay.clone(),
+        3,
+        Some(vec![
+            "wss://index.example".into(),
+            "wss://relay.example".into(),
+        ]),
+    )
+    .await;
+    let app = held_app(&dir, relay.clone());
+    let first = hex::encode(groups[0].as_slice());
+    app.record_group_push_gossip_announce(
+        "alice",
+        &first,
+        crate::notifications::unix_now_ms(),
+        None,
+    )
+    .unwrap();
+    let second = hex::encode(groups[1].as_slice());
+    let draft = app.selected_message_draft("alice", &second).unwrap();
+    let saved = app
+        .save_message_draft_if_revision("alice", &draft.revision, "startup draft", None, vec![])
+        .unwrap();
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe_events();
+    runtime.reconcile_accounts().await.unwrap();
+    relay
+        .block_indexer_publish
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let published_source = |group: &str, summary: crate::SendSummary| {
+        assert_eq!(
+            summary.accept_disposition,
+            cgka_traits::SendAcceptDisposition::Published
+        );
+        let [id] = summary.message_ids.as_slice() else {
+            panic!("expected one published message: {summary:?}");
+        };
+        let source = app
+            .timeline_message("alice", group, id)
+            .unwrap()
+            .unwrap()
+            .source_message_id_hex
+            .unwrap();
+        assert!(relay.published_event_ids().contains(&source));
+        source
+    };
+
+    let sent = timeout(Duration::from_secs(5), async {
+        let (direct, ()) = tokio::join!(
+            runtime.send_message("alice", &groups[0], b"send during hydration".to_vec()),
+            relay.wait_for_indexer_publish(),
+        );
+        let direct_source = published_source(&first, direct.unwrap());
+        assert_eq!(
+            runtime
+                .unhydrated_group_count_for_test("alice")
+                .await
+                .unwrap(),
+            2,
+            "the direct send must hydrate only its target"
+        );
+        assert!(
+            relay
+                .attempted_events()
+                .iter()
+                .filter(|event| event.id == direct_source)
+                .count()
+                >= 2,
+            "the secondary relay must hold the same publication"
+        );
+        let draft = runtime
+            .send_message_draft("alice", &groups[1], saved.revision, vec![])
+            .await
+            .unwrap();
+        published_source(&second, draft);
+        let tagged = runtime
+            .send_tagged_text("alice", &groups[1], "startup tagged".into(), vec![])
+            .await
+            .unwrap();
+        published_source(&second, tagged);
+
+        let accepted = runtime
+            .submit_text(
+                "alice",
+                &groups[1],
+                "startup queued".into(),
+                "after-direct".into(),
+            )
+            .await
+            .unwrap();
+        loop {
+            if let Some(source) = app
+                .timeline_message("alice", &second, &accepted.message_id_hex)
+                .unwrap()
+                .and_then(|row| row.source_message_id_hex)
+            {
+                assert!(relay.published_event_ids().contains(&source));
+                break;
+            }
+            events.recv().await.expect("runtime event stream closed");
+        }
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    relay.indexer_publish_release.notify_waiters();
+    runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(
+        sent.expect("foreground sends waited for unrelated hydration or a secondary ACK"),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_upload_reaches_blossom_before_an_unrelated_chat_hydrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let groups = groups_with_stranded_commits(&dir, relay.clone(), 2, None).await;
+    let runtime = crate::MarmotAppRuntime::new(
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise()
+                .with_dev_startup_hydration_batch_delay_ms(BATCH_HOLD_MS)
+                .with_allow_loopback_blob_endpoints(true),
+        )
+        .with_test_relay_client(relay),
+    );
+    let (url, puts, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
+    runtime.reconcile_accounts().await.unwrap();
+    let request = crate::MediaUploadRequest {
+        attachments: vec![crate::MediaUploadAttachmentRequest {
+            file_name: "note.txt".into(),
+            media_type: "text/plain".into(),
+            plaintext: b"attachment sent during startup".to_vec(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: true,
+        blossom_server: Some(url),
+        message_tags: Vec::new(),
+    };
+    let sent = timeout(Duration::from_secs(5), async {
+        let (_, receipt) = runtime
+            .upload_media_with_client_token("alice", &groups[0], request, "startup-media".into())
+            .await
+            .unwrap();
+        assert!(receipt.is_some(), "the uploaded message was not admitted");
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    server.abort();
+    assert_eq!(sent.expect("upload waited for unrelated hydration"), 1);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_media_reaction_publishes_while_another_chat_awaits_hydration() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_dev_startup_hydration_batch_delay_ms(BATCH_HOLD_MS)
+            .with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(relay.clone());
+    let (url, _, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
+    let (group, target, reference) = {
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group("emoji chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        client
+            .create_group("unrelated chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let target = client
+            .send(&group, b"react to this")
+            .await
+            .unwrap()
+            .message_ids
+            .remove(0);
+        let mut upload = client
+            .upload_media(
+                &group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "cat.png".into(),
+                        media_type: "image/png".into(),
+                        plaintext: b"custom emoji artwork".to_vec(),
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(url),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        (group, target, upload.attachments.remove(0).reference)
+    };
+    server.abort();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    runtime.reconcile_accounts().await.unwrap();
+    let observed = within_hold("a media reaction to an unhydrated chat", async {
+        assert_eq!(
+            runtime
+                .unhydrated_group_count_for_test("alice")
+                .await
+                .unwrap(),
+            2
+        );
+        let tags = vec![vec![
+            "emoji".into(),
+            "cat".into(),
+            reference.locators[0].value.clone(),
+        ]];
+        let digest = reference.ciphertext_sha256.clone();
+        let sent = runtime
+            .react_with_media("alice", &group, &target, ":cat:", tags, vec![reference])
+            .await
+            .expect("the prepared reaction must publish from a cold chat");
+        assert_eq!(
+            sent.accept_disposition,
+            cgka_traits::SendAcceptDisposition::Published
+        );
+        let [reaction_id] = sent.message_ids.as_slice() else {
+            panic!("expected one reaction: {sent:?}");
+        };
+        let artwork = runtime
+            .reaction_attachment("alice", &group, reaction_id)
+            .await
+            .unwrap()
+            .expect("the published reaction must carry its artwork");
+        let crate::MediaAttachmentOutcome::Accepted { reference, .. } = artwork.attachment else {
+            panic!(
+                "the reaction artwork was rejected: {:?}",
+                artwork.attachment
+            );
+        };
+        assert_eq!(reference.ciphertext_sha256, digest);
+        assert!(
+            relay
+                .published_event_ids()
+                .contains(&artwork.source_message_id_hex)
+        );
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(observed, 1, "only the reaction's chat should hydrate");
 }
 
 fn hydration_attempts(runtime: &crate::MarmotAppRuntime) -> u64 {
@@ -340,7 +690,7 @@ async fn a_forget_during_startup_hydration_runs_at_its_position() {
     let dir = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     // Seven groups take two batches of four, even after the first forget.
-    let groups = groups_with_stranded_commits(&dir, relay.clone(), 7).await;
+    let groups = groups_with_stranded_commits(&dir, relay.clone(), 7, None).await;
     let early = groups[0].clone();
 
     let runtime = crate::MarmotAppRuntime::new(paced_app(&dir, relay));
@@ -395,7 +745,7 @@ async fn a_forget_during_startup_hydration_runs_at_its_position() {
 async fn a_forget_that_fails_during_startup_hydration_leaves_its_group_whole() {
     let dir = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let groups = groups_with_stranded_commits(&dir, relay.clone(), 2).await;
+    let groups = groups_with_stranded_commits(&dir, relay.clone(), 2, None).await;
     let kept = groups[0].clone();
     let app = paced_app(&dir, relay);
     app.account_storage("alice")
@@ -532,7 +882,7 @@ async fn a_hydration_request_behind_a_forget_answers_its_group_gone() {
 async fn a_delete_during_startup_hydration_waits_for_the_phase_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let groups = groups_with_stranded_commits(&dir, relay.clone(), 1).await;
+    let groups = groups_with_stranded_commits(&dir, relay.clone(), 1, None).await;
     let deleted = groups[0].clone();
 
     let runtime = crate::MarmotAppRuntime::new(paced_app(&dir, relay));

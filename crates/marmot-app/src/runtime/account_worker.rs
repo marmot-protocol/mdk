@@ -55,8 +55,8 @@ use crate::client::history_recovery::recovery_runner::host::{
 };
 use crate::client::read_state::{ReadStateReader, ReadStateSender, UploadsInFlight};
 use crate::client::{
-    CommittedSyncProgress, EncryptedMediaUploadFinish, PreparedGroupImageUploadStart,
-    RetainedSendWake,
+    CommittedSyncProgress, DrainCompletion, EncryptedMediaUploadFinish,
+    PreparedGroupImageUploadStart, RetainedSendWake,
 };
 use crate::messages::AppMessageIntent;
 use crate::performance_timer::PerformanceTimer;
@@ -1337,14 +1337,25 @@ async fn run_app_runtime_account_worker(
             .observe(RuntimeOp::AccountStartup),
     );
     let opened = {
-        let mut open_client = crate::client::boxed(|| {
-            app.runtime_local_client(
-                &account_label,
-                &relay_plane,
-                lifecycle.clone(),
-                Some(&startup_progress),
-                None,
-            )
+        let mut open_client = crate::client::boxed(|| async {
+            let mut client = app
+                .runtime_local_client(
+                    &account_label,
+                    &relay_plane,
+                    lifecycle.clone(),
+                    Some(&startup_progress),
+                    None,
+                )
+                .await?;
+            if app.cursor_persistence() == crate::CursorPersistence::Frozen {
+                client.follow_device_group_removal().await;
+            } else {
+                let authority = client.prepare_managed_start_authority().await;
+                if !client.device_unlinked() {
+                    authority?;
+                }
+            }
+            Ok(client)
         });
         tokio::select! {
             _ = &mut shutdown => {
@@ -1390,6 +1401,16 @@ async fn run_app_runtime_account_worker(
             return;
         }
     };
+    if client.device_unlinked() {
+        stop_unlinked_worker(&mut client, unlinked).await;
+        startup_progress.finish(TelemetryOutcome::NotReady);
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(Err(AppError::AccountHome(
+                AccountHomeError::AccountUnlinked(account_label),
+            )));
+        }
+        return;
+    }
     #[cfg(any(test, feature = "app-performance-telemetry"))]
     install_storage_telemetry(&client, shared.observer.performance());
     client.runtime_telemetry = Some(shared.observer.performance().clone());
@@ -1408,18 +1429,9 @@ async fn run_app_runtime_account_worker(
     let mut scheduled_runtime_group_subscription_refresh =
         ScheduledRuntimeGroupSubscriptionRefresh::new();
 
-    // The session's cheap open pass has seeded every stored group. Signal
-    // command-readiness *now*: the hydration pipeline right below enters its
-    // command-serving loop immediately, so "ready" genuinely means "serving
-    // commands" — group reads (`Members` / `MemberIdsPage` / `GroupMlsState` /
-    // `GroupRoster` / `QuarantinedGroups`) issued from this point hydrate the
-    // group(s) they name and answer live; projection-only invite acceptance
-    // also runs immediately. Everything else joins the startup deferral.
-    // `AccountOpen` (recorded by `reconcile` as the ready-wait)
-    // measures the seeded open; the mdk#1161 stage telemetry attributes it
-    // (`AccountSessionOpen` / `AccountGroupHydration` for the open the
-    // worker just awaited, with the pipeline measured separately below).
-
+    // The local open has settled account authority and seeded the chats.
+    // Neither transport activation nor an unrelated chat's MLS load gates
+    // the host's local read state.
     {
         let open_timings = client.runtime.open_timings();
         let telemetry = shared.observer.performance().clone();
@@ -1495,65 +1507,89 @@ async fn run_app_runtime_account_worker(
         Err(error) => Some(Err(error)),
     };
 
-    // Background hydration pipeline (mdk#1161): the deferred open above only
-    // seeded stored groups, so fully hydrate them now — chat-list recency
-    // first — while serving commands. Group reads for a not-yet-hydrated
-    // group hydrate that one group and answer live ("waits for that group
-    // only"); projection-only invite acceptance also runs live. Other
-    // mutations and catch-ups join the same startup deferral the catch-up
-    // window has always used and replay in arrival order after it.
+    let (media_http_tx, mut media_http_rx) = mpsc::unbounded_channel();
+    let media_http = MediaHttpContext {
+        product: shared.observer.product().clone(),
+        tx: media_http_tx,
+        permits: Arc::new(Semaphore::new(MEDIA_HTTP_IN_FLIGHT_LIMIT)),
+        prepared_group_image_uploads,
+        history_blobs: HistoryBlobFlights::default(),
+        pending_confirm_rejoins: Mutex::new(VecDeque::new()),
+        backup_background_conditions: shared.backup_background_conditions.clone(),
+        tasks: worker_tasks.clone(),
+    };
+    // Keep recovery preparation behind the sweep. Interactive work needs
+    // only account authority, live transport and its target chat.
+    let mut startup_activation = None;
     let mut deferred: Vec<DeferredStartupCommand> = Vec::new();
-    match run_startup_hydration_pipeline(
-        &app,
-        &mut client,
-        &mut commands,
-        &mut deferred,
-        &events,
-        &account_id_hex,
-        &account_label,
-        &shared,
-        &mut setup_key_package_result,
-        &mut shutdown,
-        &lifecycle,
-    )
+    let mut pending = VecDeque::new();
+    let mut attachment_admission = attachments::Admission::with_tasks(worker_tasks);
+    let mut fanout_tail_runs = fanout_tails::FanoutTailRuns::default();
+    match crate::client::boxed(|| {
+        run_startup_hydration_pipeline(
+            &mut client,
+            AccountWorkerCommandContext {
+                commands: &mut commands,
+                pending: &mut pending,
+                app: &app,
+                events: &events,
+                account_id_hex: &account_id_hex,
+                account_label: &account_label,
+                shared: &shared,
+                media_http: &media_http,
+                scheduled_convergence: &mut scheduled_convergence,
+                recovery_runner: None,
+                unit: &unit,
+                sign_in_held: false,
+            },
+            &mut deferred,
+            &mut media_http_rx,
+            &mut attachment_admission,
+            &mut fanout_tail_runs,
+            &mut startup_activation,
+            &mut setup_key_package_result,
+            &mut shutdown,
+            &lifecycle,
+        )
+    })
     .await
     {
         StartupHydrationOutcome::Completed => {}
+        StartupHydrationOutcome::DeviceUnlinked => {
+            stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+            stop_unlinked_worker(&mut client, unlinked).await;
+            return;
+        }
         StartupHydrationOutcome::Shutdown { explicit } => {
+            stop_startup_fanout_tails(
+                &mut client,
+                &mut fanout_tail_runs,
+                lifecycle.welcome_wave_deadline(),
+            )
+            .await;
             if explicit {
                 client.finish_audit_recording();
             }
             return;
         }
     }
-    // A removal from the device group applied on an earlier run, which then
-    // ended before it was followed, stops the account before catch-up sends
-    // anything (mdk#2628 D67).
+    attachment_admission.release_transfer_wait();
+    // A hydration drain may have confirmed a removal.
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
+        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
 
-    // Group reads answer from A while the initial sync holds `&mut client`
-    // (mdk#3273 PR 4): publish what they will see, and keep a receiver for
-    // the hydration requests the sync acknowledges without hydrating.
+    // Keep the writer through transport preparation. The initial live drain
+    // then runs as a normal catch-up on the worker scheduler.
     client.publish_read_state();
     let published = client.subscribe_read_state();
-
-    // Start signer installation, transport activation, group-subscription
-    // registration, and initial catch-up only after local readiness has been
-    // signalled. Until a comparison network job is selected, the sync future
-    // holds `&mut client`: group reads answer from A, invite acceptance
-    // gets a typed definitely-not-started busy response, and other commands
-    // join the startup FIFO. During an off-worker comparison the worker can
-    // serve eligible live commands without passing ownership of `client` to
-    // the network job. Deferred commands replay in arrival order after catch-up.
     let mut local_submission_wakeups = shared.local_submission_wakeups.subscribe();
     let mut local_submission_due = true;
     let mut local_submission_retry_at = TokioInstant::now();
     let sync_started_at = Instant::now();
-    let startup_stage_telemetry = shared.observer.performance().clone();
     let mut startup_explicit_shutdown = false;
     let publish_startup_summary = |client: &mut AppClient, summary: &SyncSummary| {
         publish_app_runtime_summary_with_v5_at(
@@ -1599,27 +1635,39 @@ async fn run_app_runtime_account_worker(
                     SyncFailureStage::StatePersist,
                 )
             };
-            // Activation installs the complete current group set, so a routing
-            // change found here needs no separate refresh.
-            client.refresh_sync_routes().map_err(state_persist)?;
-            // The session's first live subscriptions, floored at the cursor,
-            // go out before recovery observations are flushed. A failed
-            // attempt has side effects, so it is startup's failure.
-            client
-                .activate_live_transport(Some(&startup_stage_telemetry))
-                .await?;
+            match startup_activation {
+                Some(Ok(activated_routes)) => {
+                    // Reconciliation can retire routes (for example after a
+                    // departure) that were still seeded at early activation.
+                    if client.routing.version() != activated_routes {
+                        client.sync_runtime_groups().await.map_err(|error| {
+                            ClassifiedSyncFailure::at_stage(
+                                SyncSummary::default(),
+                                error,
+                                SyncFailureStage::GroupSubscriptionSync,
+                            )
+                        })?;
+                    }
+                }
+                Some(Err(_)) | None => {
+                    activate_startup_transport(&mut client, &shared).await?;
+                }
+            }
             client
                 .prepare_startup_recovery()
                 .await
                 .map_err(state_persist)?;
+            if app.cursor_persistence() != crate::CursorPersistence::Frozen {
+                return Ok(None);
+            }
             let summary = client
-                .finish_deferred_comparison_sync(Some(&publish_startup_progress))
+                .drain_frozen_startup(&publish_startup_progress)
                 .await?;
             if !client.device_unlinked() {
                 app.finish_client_open_network_maintenance(&mut client)
                     .await;
             }
-            Ok::<_, ClassifiedSyncFailure>(summary)
+            Ok::<_, ClassifiedSyncFailure>(Some(summary))
         });
         loop {
             let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
@@ -1648,6 +1696,12 @@ async fn run_app_runtime_account_worker(
         }
     };
     let Some(startup_sync_result) = startup_sync_result else {
+        stop_startup_fanout_tails(
+            &mut client,
+            &mut fanout_tail_runs,
+            lifecycle.welcome_wave_deadline(),
+        )
+        .await;
         if startup_explicit_shutdown {
             client.finish_audit_recording();
         }
@@ -1657,22 +1711,26 @@ async fn run_app_runtime_account_worker(
     // A removal the catch-up applied stops the account before anything
     // else goes out (mdk#2628 D67).
     if client.device_unlinked() {
+        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
     if let Err(failure) = &mut startup_sync_result {
         client.drain_epoch_stall_escalations(&mut failure.partial_summary);
     }
-    shared.observer.performance().record_classified_result(
-        AppPerformanceOperation::AccountSync,
-        sync_started_at.elapsed(),
-        startup_sync_result
-            .as_ref()
-            .err()
-            .map(ClassifiedSyncFailure::classification),
-    );
+    if !matches!(startup_sync_result, Ok(None)) {
+        shared.observer.performance().record_classified_result(
+            AppPerformanceOperation::AccountSync,
+            sync_started_at.elapsed(),
+            startup_sync_result
+                .as_ref()
+                .err()
+                .map(ClassifiedSyncFailure::classification),
+        );
+    }
     let catch_up_result = match startup_sync_result {
-        Ok(summary) => {
+        Ok(None) => None,
+        Ok(Some(summary)) => {
             publish_app_runtime_summary_with_v5(
                 &mut client,
                 &events,
@@ -1694,14 +1752,10 @@ async fn run_app_runtime_account_worker(
                 &account_label,
             )
             .await;
-            // A start gets no host connectivity edge, so wake the sends a
-            // previous process left backed off (mdk#2762).
-            wake_retained_sends_after_transport_start(&mut client, "startup_retained_send_wake");
-            schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
             if sync_summary_triggers_audit_tracker_update(&summary) {
                 shared.schedule_audit_log_tracker_update("startup_sync");
             }
-            Ok(())
+            Some(Ok(()))
         }
         Err(failure) => {
             publish_sync_summary_with_audit(
@@ -1731,86 +1785,46 @@ async fn run_app_runtime_account_worker(
                 &account_label,
                 message.clone(),
             );
-            // Hydration may already have scheduled durable queued intents from
-            // a prior process. Initial transport activation failed before the
-            // normal sync path could drain those engine effects, so transfer
-            // their scheduling edge into the app client now. Queued intents do
-            // not require transport merely to drain; any incidental fanout
-            // failure remains retryable and is reported separately.
-            match client.drain_pending_session_events().await {
-                Ok(summary) => {
-                    publish_app_runtime_summary_with_v5(
-                        &mut client,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                        &summary,
-                    );
-                    publish_client_pending_projection_updates(
-                        &mut client,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                    );
-                    start_post_join_history_after_visibility(
-                        &mut client,
-                        &summary,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                    )
-                    .await;
-                }
-                Err(drain_error) => {
-                    publish_app_runtime_account_error(
-                        Emit::Quiescent(&client),
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                        account_error_message(
-                            "runtime startup queued-work wake failed",
-                            &drain_error,
-                        ),
-                    );
-                }
-            }
-            Err(AccountCatchUpFailure::new(
+            project_startup_open_events(&mut client, &events, &account_id_hex, &account_label)
+                .await;
+            Some(Err(AccountCatchUpFailure::new(
                 message,
                 failure.classification(),
-            ))
+            )))
         }
     };
-    // A removal from the device group that the catch-up applied stops the
-    // account before the deferred commands replay (mdk#2628 D67).
+    // Follow a stored removal even if transport preparation failed (mdk#2628 D67).
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
+        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
-    // Replay commands deferred during the initial catch-up in arrival order, now
-    // on live state. Coalesced `CatchUp` waiters are fulfilled at their position
-    // with the initial catch-up's result. Replay uses the live command queue so
-    // later commands can land while a deferred create/invite still owns
-    // Welcome fanout.
-    let (media_http_tx, mut media_http_rx) = mpsc::unbounded_channel();
-    let media_http = MediaHttpContext {
-        product: shared.observer.product().clone(),
-        tx: media_http_tx,
-        permits: Arc::new(Semaphore::new(MEDIA_HTTP_IN_FLIGHT_LIMIT)),
-        prepared_group_image_uploads,
-        history_blobs: HistoryBlobFlights::default(),
-        pending_confirm_rejoins: Mutex::new(VecDeque::new()),
-        backup_background_conditions: shared.backup_background_conditions.clone(),
-        tasks: worker_tasks.clone(),
+    let mut active_catch_up = match &catch_up_result {
+        None => Some(ActiveCatchUp::startup(sync_started_at)),
+        Some(result) => {
+            wake_retained_sends_after_transport_start(
+                &mut client,
+                &mut scheduled_convergence,
+                if result.is_ok() {
+                    RetainedSendWake::BelowQuorum
+                } else {
+                    RetainedSendWake::AtDeadline
+                },
+                "startup_retained_send_wake",
+            );
+            None
+        }
     };
     let mut backup_condition_updates = client
         .app
         .device_groups_enabled()
         .then(|| shared.backup_background_conditions.subscribe());
-    // The account's recovery runner (mdk#2660 phase 4). Spawned before the
-    // deferred commands replay, so a repair among them goes through it; its
-    // turns wait until a repair or the loop below serves them.
-    let mut recovery_runner = client.spawn_recovery_runner().await;
+    let mut recovery_runner = if active_catch_up.is_none() {
+        client.spawn_recovery_runner().await
+    } else {
+        None
+    };
     // What the runner's survey finds catching up; only a runner changes it.
     // Each client has its own, so a reconnect subscribes again.
     let mut recovery_catching_up = client.routing.subscribe_recovery_runner_catching_up();
@@ -1820,145 +1834,22 @@ async fn run_app_runtime_account_worker(
     let mut sign_in_reads = sign_in_reads::SignInReads::default();
     // The account's inbox relay check, beside the writer too.
     let mut relay_checks = relay_checks::RelayChecks::default();
-    let mut pending = deferred
-        .into_iter()
-        .map(|deferred_command| match deferred_command {
-            DeferredStartupCommand::CatchUp(respond) => {
-                QueuedCommand::unobserved(AccountWorkerCommand::StartupCatchUpResult {
-                    result: catch_up_result.clone(),
-                    respond,
-                })
-            }
-            DeferredStartupCommand::Command(command) => *command,
-        })
-        .collect::<VecDeque<_>>();
-    let mut active_catch_up: Option<ActiveCatchUp> = None;
-    let mut deferred_worker_stopped: Option<Result<(), oneshot::error::RecvError>> = None;
-    // Skip only media waiting for capacity; retain FIFO order among the rest.
-    while let Some(index) = ready_command_index(&pending, &media_http, sign_in_reads.holds_place())
-    {
-        let (command, wait) = pending
-            .remove(index)
-            .expect("selected pending command exists")
-            .into_parts();
-        match command {
-            AccountWorkerCommand::CatchUp { respond } => {
-                wait.take_up();
-                if let Some(active) = active_catch_up.as_mut() {
-                    active.coalesce(respond, shared.observer.performance());
-                } else {
-                    let active = ActiveCatchUp::start(respond, shared.observer.performance());
-                    let outcome = crate::client::boxed(|| {
-                        run_account_worker_catch_up_slice(
-                            &mut client,
-                            active,
-                            &mut commands,
-                            &mut pending,
-                            Some(&mut shutdown),
-                            AccountWorkerCatchUpContext {
-                                app: &app,
-                                lifecycle: &lifecycle,
-                                events: &events,
-                                account_id_hex: &account_id_hex,
-                                account_label: &account_label,
-                                shared: &shared,
-                                unit: &unit,
-                                media_http: &media_http,
-                                sign_in_held: sign_in_reads.holds_place(),
-                                local_submission_due,
-                                local_submission_service_owed: false,
-                                local_submission_retry_at,
-                            },
-                        )
+    pending.extend(
+        deferred
+            .into_iter()
+            .map(|deferred_command| match deferred_command {
+                DeferredStartupCommand::CatchUp(respond) => {
+                    QueuedCommand::unobserved(match &catch_up_result {
+                        Some(result) => AccountWorkerCommand::StartupCatchUpResult {
+                            result: result.clone(),
+                            respond,
+                        },
+                        None => AccountWorkerCommand::CatchUp { respond },
                     })
-                    .await;
-                    active_catch_up = outcome.active;
-                    // `outcome.local_submission_woke` is harmless to ignore during
-                    // startup deferred replay because `local_submission_due` starts
-                    // `true` at `now` before the steady `'worker` loop begins.
-                    if outcome.worker_stopped.is_some() {
-                        deferred_worker_stopped = outcome.worker_stopped;
-                        break;
-                    }
-                    if client.device_unlinked() {
-                        break;
-                    }
                 }
-            }
-            AccountWorkerCommand::CheckRelays { respond } => {
-                wait.take_up();
-                take_relay_check_request(
-                    &mut relay_checks,
-                    &client,
-                    &account_label,
-                    respond,
-                    &relay_check_state,
-                );
-            }
-            AccountWorkerCommand::CheckSignIns { respond } => {
-                wait.take_up();
-                if let Some(settled) = sign_in_reads.check_now(&mut client, respond) {
-                    finish_sign_in_check(
-                        &mut client,
-                        settled,
-                        &shared,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                    );
-                }
-            }
-            AccountWorkerCommand::PublishSetupKeyPackage { respond }
-                if setup_key_package_result.is_some() =>
-            {
-                // The durable setup lane may publish before background setup
-                // sends its worker command. Return that exact result even if
-                // the initial catch-up has already finished.
-                wait.take_up();
-                let _ = reply(
-                    respond,
-                    setup_key_package_result
-                        .take()
-                        .expect("cached setup result"),
-                    &client,
-                );
-            }
-            command => {
-                handle_account_worker_command(
-                    &mut client,
-                    QueuedCommand::from_parts(command, wait),
-                    AccountWorkerCommandContext {
-                        commands: &mut commands,
-                        pending: &mut pending,
-                        app: &app,
-                        events: &events,
-                        account_id_hex: &account_id_hex,
-                        account_label: &account_label,
-                        shared: &shared,
-                        media_http: &media_http,
-                        scheduled_convergence: &mut scheduled_convergence,
-                        recovery_runner: recovery_runner.as_mut(),
-                        unit: &unit,
-                        sign_in_held: sign_in_reads.holds_place(),
-                    },
-                )
-                .await;
-            }
-        }
-        schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
-    }
-    if let Some(stop) = deferred_worker_stopped {
-        if stop.is_ok() {
-            client.finish_audit_recording();
-        }
-        stop_recovery_runner(&mut recovery_runner, &mut client).await;
-        return;
-    }
-    if client.device_unlinked() {
-        stop_recovery_runner(&mut recovery_runner, &mut client).await;
-        stop_unlinked_worker(&mut client, unlinked).await;
-        return;
-    }
+                DeferredStartupCommand::Command(command) => *command,
+            }),
+    );
     scheduled_runtime_group_subscription_refresh.observe_pending(
         client.has_pending_runtime_group_subscription_refresh(),
         &command_tx,
@@ -1975,13 +1866,7 @@ async fn run_app_runtime_account_worker(
     );
     publish_client_pending_applied_summary(&mut client, &events, &account_id_hex, &account_label);
 
-    // #637: mutations replayed during deferred startup (e.g. a queued SendMessage
-    // / InviteMembers) can buffer convergence groups. The steady-state arms below
-    // drain `take_pending_convergence_groups()` after every command/event, but the
-    // deferred-replay loop above does not — so schedule them here before entering
-    // the loop, otherwise buffered groups stay stranded until the next unrelated
-    // command/event (a liveness gap). `schedule_groups` is an idempotent set
-    // insert, so this is safe even when the loop buffered nothing.
+    // Restore the deadlines of groups touched by hydration or early commands.
     schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
 
     let mut reconnect_backoff = AccountWorkerReconnectBackoff::default();
@@ -2002,8 +1887,6 @@ async fn run_app_runtime_account_worker(
         .subscribe_account_work(&account_label);
     let mut presentation_due = true;
     let mut avatar_due = true;
-    let mut attachment_due = true;
-    let mut attachment_admission = attachments::Admission::with_tasks(worker_tasks);
     // Recovery and post-join work run on their own wakes and deadlines;
     // the tick only checks that none was missed (mdk#2923 step B).
     let mut schedule = schedule::Schedule::opened();
@@ -2022,33 +1905,25 @@ async fn run_app_runtime_account_worker(
     let mut avatar_resumed = false;
     let mut avatar_identities = super::avatar::IdentityAvatarMaintenance::default();
 
-    // From here on every detachable Welcome wave runs beside the writer
-    // (mdk#3466); the deferred commands above published theirs inline. The
-    // writer prepares each wave and settles it below, so the worker stays
-    // available for deliveries, maintenance, media completions, timers and
-    // commands while a degraded relay is slow. The startup retry is the
-    // first wave.
+    // Detach Welcome waves before serving the ordinary command queue. Start
+    // the background retry only once initial catch-up has finished.
     client.detach_welcome_waves();
-    if app.cursor_persistence() != crate::CursorPersistence::Frozen {
+    if active_catch_up.is_none() && app.cursor_persistence() != crate::CursorPersistence::Frozen {
         client.start_startup_welcome_retry();
     }
     let mut welcome_runs = welcome_runs::WelcomeRuns::default();
-    let mut fanout_tail_runs = fanout_tails::FanoutTailRuns::default();
     // Lookups of invited recipients' inbox lists, beside the writer too
     // (mdk#2261).
     let mut welcome_route_lookups = welcome_route_lookups::WelcomeRouteLookups::default();
 
     let mut yield_to_convergence = false;
     let mut scheduled_starvation_turns: usize = 0;
-    let mut local_submission_service_owed = false;
-    // The arrival number of the first command after those queued when the
-    // worker came back to its loop owing the durable drain a turn. The drain
-    // waits behind the earlier ones only, so a steady stream of newer
-    // commands cannot starve it.
-    let mut local_submission_cutoff: Option<u64> = None;
     let mut replay_changes = client.adapter.replay_changes().await;
     let mut admission_retry = ReplayAdmissionRetry::default();
     'worker: loop {
+        let startup_draining = active_catch_up
+            .as_ref()
+            .is_some_and(|active| active.startup);
         // The previous unit has ended: publish what it wrote (mdk#3273).
         // Its marks go with this publish (mdk#3805); a turn whose work could
         // write opens a unit again, at the step that runs it or the select
@@ -2067,7 +1942,9 @@ async fn run_app_runtime_account_worker(
             &mut client,
         );
         #[cfg(test)]
-        tests::welcome_wave_tests::held_after_notice_drain(&account_id_hex).await;
+        if !startup_draining {
+            tests::welcome_wave_tests::held_after_notice_drain(&account_id_hex).await;
+        }
         // And run beside the writer the Welcome waves and secondary fanout tails it started.
         welcome_runs.adopt(&mut client);
         fanout_tail_runs.adopt(&mut client);
@@ -2184,7 +2061,7 @@ async fn run_app_runtime_account_worker(
         if !schedule.pending(schedule::Job::DevicePairing) && client.device_pairing_owed() {
             schedule.wake(schedule::Job::DevicePairing);
         }
-        if recovery_runner.is_none() && client.recovery_runner_due() {
+        if !startup_draining && recovery_runner.is_none() && client.recovery_runner_due() {
             client.open_read_state_unit();
             // A successful paced preparation retry starts the runner here,
             // even when that refresh failed afterwards. A failure re-arms
@@ -2365,7 +2242,32 @@ async fn run_app_runtime_account_worker(
         // A changes with no write when a time-bound answer in it expires: wake
         // then, and the loop top publishes it (mdk#3273).
         let read_state_deadline = client.read_state_deadline();
-        let ready_command = ready_command_index(&pending, &media_http, sign_in_reads.holds_place());
+        let draining_relay = active_catch_up.is_some();
+        let submission_woke =
+            draining_relay && local_submission_wakeups.has_changed().unwrap_or(false);
+        if submission_woke {
+            local_submission_wakeups.borrow_and_update();
+            local_submission_due = true;
+        }
+        let local_submission_ready =
+            local_submission_due && TokioInstant::now() >= local_submission_retry_at;
+        // The first drain can inherit an outbox row whose wake preceded this
+        // watch. Give it the same finite turn as a send woken during a slice.
+        if submission_woke || (draining_relay && local_submission_ready) {
+            commands.owe_submission_turn(&mut pending);
+        }
+        let local_submission_service_owed = commands.submission_owed();
+        // A yielded slice or convergence pass gives the durable send a place
+        // after its existing command prefix, not after every future window read.
+        // During contention backoff keep admitting commands as usual.
+        let predecessors_only = local_submission_ready && local_submission_service_owed;
+        let ready_command = ready_command_index(
+            &pending,
+            &media_http,
+            sign_in_reads.holds_place(),
+            predecessors_only,
+            startup_draining,
+        );
         // Commands parked behind a waiting host check are not waiting
         // commands: group commands and the worker's own work go ahead of them.
         // At the parked bound the worker pauses only account-wide host
@@ -2379,28 +2281,25 @@ async fn run_app_runtime_account_worker(
         } else {
             0
         };
-        let admit_account_commands = parked < sign_in_reads::PARKED_LIMIT;
-        // Blocked predecessors (a parked media command, an account-wide one
-        // behind the sign-in check) do not hold the drain back.
-        let local_submission_predecessors_ran = local_submission_service_owed && {
-            let cutoff = *local_submission_cutoff.get_or_insert_with(|| commands.next_seq());
-            !pending.iter().any(|queued| {
-                queued.seq() < cutoff
-                    && command_is_ready(queued.command(), &media_http, sign_in_reads.holds_place())
-            }) && !commands.holds_admitted_before(cutoff, true, admit_account_commands)
-        };
-        let local_submission_can_run_now = local_submission_due
-            && TokioInstant::now() >= local_submission_retry_at
-            && (!local_submission_service_owed || local_submission_predecessors_ran);
-        // An owed drain whose predecessors have run takes the next turn,
-        // ahead of any newer command.
-        let local_submission_turn_now = local_submission_predecessors_ran
-            && local_submission_can_run_now
-            && !lifecycle.is_stopping();
+        // A startup fence cannot run until the drain finishes. Bound the
+        // number parked on it even when the relay keeps delivering.
+        let admit_group_commands = !startup_draining
+            || pending
+                .iter()
+                .filter(|queued| waits_for_startup_drain(queued.command()))
+                .take(DEFERRED_COMMAND_LIMIT)
+                .count()
+                < DEFERRED_COMMAND_LIMIT;
+        let admit_account_commands = admit_group_commands && parked < sign_in_reads::PARKED_LIMIT;
+        let buffered_predecessor =
+            commands.has_buffered_predecessor(admit_group_commands, admit_account_commands);
+        let local_submission_can_run_now = local_submission_ready
+            && (!local_submission_service_owed
+                || (ready_command.is_none() && !buffered_predecessor));
         // Spaced, so a burst of deliveries reads it once, not once each.
         let due_read_ready =
             maintenance_due_read_at.is_none_or(|at| at.elapsed() >= MAINTENANCE_DUE_READ_SPACING);
-        if maintenance_due_dirty && due_read_ready {
+        if !startup_draining && maintenance_due_dirty && due_read_ready {
             maintenance_due_dirty = false;
             maintenance_due_read_at = Some(TokioInstant::now());
             let step = shared
@@ -2423,12 +2322,28 @@ async fn run_app_runtime_account_worker(
         }
         let now = TokioInstant::now();
         let now_wall = crate::unix_now_seconds();
-        let mut scheduled_at = schedule.next_at(now, now_wall);
-        if maintenance_due_dirty && let Some(read_at) = maintenance_due_read_at {
+        // Use the initial relay inventory before running background work.
+        // Explicit attachment requests still get a turn during the drain.
+        let (mut scheduled_at, job_due) = if startup_draining {
+            let job = schedule::Job::AttachmentPass;
+            (
+                schedule.next_for_job_at(job, now, now_wall),
+                schedule.due(job, now, now_wall),
+            )
+        } else {
+            (
+                schedule.next_at(now, now_wall),
+                schedule.has_due(now, now_wall),
+            )
+        };
+        if !startup_draining
+            && maintenance_due_dirty
+            && let Some(read_at) = maintenance_due_read_at
+        {
             let reread = read_at + MAINTENANCE_DUE_READ_SPACING;
             scheduled_at = Some(scheduled_at.map_or(reread, |at| at.min(reread)));
         }
-        let scheduled_due_now = !lifecycle.is_stopping() && schedule.has_due(now, now_wall);
+        let scheduled_due_now = !lifecycle.is_stopping() && job_due;
         if !scheduled_due_now {
             scheduled_starvation_turns = 0;
         }
@@ -2689,9 +2604,6 @@ async fn run_app_runtime_account_worker(
                         // media slots ahead of background work.
                         dispatch_pending_confirm_rejoins(&media_http);
                         dispatch_backup_restore(&mut client, &media_http);
-                        dispatch_backup_pass(&mut client, &media_http);
-                        dispatch_ratchet_tree_fetches(&mut client, &media_http);
-                        dispatch_ratchet_tree_custody(&mut client, &media_http);
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
                         // maintenance pass.
@@ -2725,35 +2637,15 @@ async fn run_app_runtime_account_worker(
                             &command_tx,
                         );
                         avatar_due = true;
-                        attachment_due = true;
+                        schedule.wake(schedule::Job::AttachmentPass);
                         if settled.ratchet_tree_joined {
                             schedule.wake(schedule::Job::PostJoin);
                             schedule.wake(schedule::Job::Recovery);
                         }
-                        if settled.ratchet_tree_completed
-                            || client
-                                .ratchet_tree_fetch_changed
-                                .swap(false, std::sync::atomic::Ordering::AcqRel)
-                        {
-                            schedule.arm_wall(
-                                schedule::Job::RatchetTreeFetch,
-                                client.ratchet_tree_fetch_next_at(),
-                                crate::unix_now_seconds(),
-                                TokioInstant::now(),
-                            );
-                        }
-                        if settled.ratchet_tree_custody_completed
-                            || client
-                                .ratchet_tree_custody_changed
-                                .swap(false, std::sync::atomic::Ordering::AcqRel)
-                        {
-                            schedule.arm_wall(
-                                schedule::Job::RatchetTreeCustody,
-                                client.ratchet_tree_custody_next_at(),
-                                crate::unix_now_seconds(),
-                                TokioInstant::now(),
-                            );
-                        }
+                        // A freed slot wakes background admission. The schedule
+                        // keeps these jobs pending until the initial relay drain ends.
+                        schedule.wake(schedule::Job::RatchetTreeFetch);
+                        schedule.wake(schedule::Job::RatchetTreeCustody);
                         // A slot freed, and a history transfer may have
                         // finished or backed off. One that failed and could
                         // not record its deferral is still due now: retry it
@@ -2780,6 +2672,7 @@ async fn run_app_runtime_account_worker(
                 }
             }
             // Settle ready media before a platform wake admits more work.
+            // Platform readiness wakes the same admission job as a freed slot.
             _ = async {
                 backup_condition_updates
                     .as_mut()
@@ -2787,8 +2680,7 @@ async fn run_app_runtime_account_worker(
                     .changed()
                     .await
             }, if backup_condition_updates.is_some() => {
-                client.open_read_state_unit();
-                dispatch_backup_pass(&mut client, &media_http);
+                schedule.wake(schedule::Job::HistoryDispatch);
             }
             // Alternate a command and a ready recovery quantum. A permanently
             // nonempty command channel must not starve group convergence.
@@ -2817,9 +2709,12 @@ async fn run_app_runtime_account_worker(
             command = async {
                 match ready_command.and_then(|index| pending.remove(index)) {
                     Some(command) => Some(command),
-                    None => commands.recv_admitting(true, admit_account_commands).await,
+                    None if predecessors_only => {
+                        commands.try_recv_predecessor(admit_group_commands, admit_account_commands)
+                    }
+                    None => commands.recv_admitting(admit_group_commands, admit_account_commands).await,
                 }
-            }, if !local_submission_turn_now
+            }, if (!predecessors_only || ready_command.is_some() || buffered_predecessor)
                 && (!yield_to_convergence || !scheduled_convergence.has_ready() || scheduled_convergence_held_for_test(&account_id_hex)) => {
                 yield_to_convergence = true;
                 let command = command.map(QueuedCommand::into_parts);
@@ -2839,7 +2734,9 @@ async fn run_app_runtime_account_worker(
                         // A host check waits: a command that names no group
                         // keeps its order behind it. Parked commands are not
                         // ready until the check is answered.
-                        if sign_in_reads.holds_place() && command.waits_behind_sign_in_check() {
+                        if (sign_in_reads.holds_place() && command.waits_behind_sign_in_check())
+                            || (startup_draining && waits_for_startup_drain(&command))
+                        {
                             pending.push_back(QueuedCommand::from_parts(command, wait));
                             continue;
                         }
@@ -2925,7 +2822,7 @@ async fn run_app_runtime_account_worker(
                                     .await;
                                     active_catch_up = outcome.active;
                                     if outcome.local_submission_woke {
-                                        local_submission_service_owed = true;
+                                        commands.owe_submission_turn(&mut pending);
                                         if !local_submission_due {
                                             local_submission_due = true;
                                             local_submission_retry_at = TokioInstant::now();
@@ -3007,9 +2904,16 @@ async fn run_app_runtime_account_worker(
             // wait behind it.
             _ = tokio::time::sleep_until(local_submission_retry_at),
                 if local_submission_service_owed && local_submission_due
-                    && local_submission_predecessors_ran
+                    && ready_command.is_none()
+                    && !buffered_predecessor
                     && !lifecycle.is_stopping() => {
                 client.open_read_state_unit();
+                // A media permit can become available while the timer is polled.
+                // No newly enqueued command can join the captured prefix.
+                if ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true, startup_draining).is_some()
+                {
+                    continue 'worker;
+                }
                 let retry = crate::client::boxed(|| {
                     publish_next_local_submission(
                         &mut client, &app, &shared, &unit, &events,
@@ -3017,8 +2921,7 @@ async fn run_app_runtime_account_worker(
                     )
                 })
                 .await;
-                local_submission_service_owed = false;
-                local_submission_cutoff = None;
+                commands.took_submission_turn();
                 local_submission_due = retry.is_some();
                 if let Some(delay) = retry {
                     local_submission_retry_at = TokioInstant::now() + delay;
@@ -3189,10 +3092,12 @@ async fn run_app_runtime_account_worker(
                     sign_in_reads.holds_place(),
                 ))
                 .await;
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::pass_tail(&account_id_hex).await;
                 // Durable work can arrive after a direct send ended the relay
                 // wait. Poll again before deciding whether it is owed a turn.
                 if yield_observation.now_or_never().is_some() {
-                    local_submission_service_owed = true;
+                    commands.owe_submission_turn(&mut pending);
                     // Never erase the ordinary drain's contention/completion
                     // backoff merely because another optional pass yielded.
                     if !local_submission_due {
@@ -3200,8 +3105,6 @@ async fn run_app_runtime_account_worker(
                         local_submission_retry_at = TokioInstant::now();
                     }
                 }
-                #[cfg(test)]
-                tests::secondary_retry_scheduler_tests::pass_tail(&account_id_hex).await;
 
                 phase.finish(TelemetryOutcome::Success);
             }
@@ -3272,11 +3175,24 @@ async fn run_app_runtime_account_worker(
                 .await;
                 active_catch_up = outcome.active;
                 if outcome.local_submission_woke {
-                    local_submission_service_owed = true;
+                    commands.owe_submission_turn(&mut pending);
                     if !local_submission_due {
                         local_submission_due = true;
                         local_submission_retry_at = TokioInstant::now();
                     }
+                }
+                if let Some(succeeded) = outcome.startup_finished
+                    && !client.device_unlinked()
+                    && !lifecycle.is_stopping()
+                    && outcome.worker_stopped.is_none()
+                {
+                    wake_retained_sends_after_transport_start(
+                        &mut client, &mut scheduled_convergence,
+                        if succeeded { RetainedSendWake::BelowQuorum } else { RetainedSendWake::AtDeadline },
+                        "startup_retained_send_wake",
+                    );
+                    client.start_startup_welcome_retry();
+                    schedule.wake(schedule::Job::AttachmentPass);
                 }
                 schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
                 scheduled_runtime_group_subscription_refresh.observe_pending(
@@ -3805,7 +3721,7 @@ async fn run_app_runtime_account_worker(
                                         app.finish_client_open_network_maintenance(&mut reopened)
                                     })
                                     .await;
-                                    match crate::client::boxed(|| reopened.drain_pending_session_events()).await {
+                                    match crate::client::boxed(|| reopened.drain_worker_open_events()).await {
                                         Ok(summary) => {
                                             publish_app_runtime_summary_with_v5(&mut reopened,
                                                 &events,
@@ -3843,14 +3759,6 @@ async fn run_app_runtime_account_worker(
                                             );
                                         }
                                     }
-                                    // A reopen while the host's network
-                                    // stayed up gets no connectivity edge to
-                                    // release sends backed off by the outage
-                                    // that closed the old transport (mdk#2762).
-                                    wake_retained_sends_after_transport_start(
-                                        &mut reopened,
-                                        "reopen_retained_send_wake",
-                                    );
                                     let pending = crate::client::boxed(|| {
                                         reopened.retry_pending_push_registration_shares_best_effort()
                                     })
@@ -3890,32 +3798,15 @@ async fn run_app_runtime_account_worker(
                         // the watchdog or counts as a missed wake.
                         schedule = schedule::Schedule::opened();
                         maintenance_paused = client.runtime.maintenance_is_paused();
-                        schedule_pending_convergence_groups(
-                            &mut scheduled_convergence,
+                        wake_retained_sends_after_transport_start(
                             &mut client,
+                            &mut scheduled_convergence,
+                            RetainedSendWake::BelowQuorum,
+                            "reopen_retained_send_wake",
                         );
                         continue 'worker;
                     }
                 }
-            }
-            // An idle worker waits for the runner's next turn here; the
-            // loop's top serves one per pass while other work is ready.
-            turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
-                #[cfg(any(test, feature = "app-performance-telemetry"))]
-                let _turn_unit = unit.time(UnitKind::RunnerTurn);
-                #[cfg(test)]
-                client.note_read_state_runner_turn();
-                crate::client::boxed(|| {
-                    serve_runner_turn(
-                        turn,
-                        &mut client,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                        &mut maintenance_due_dirty,
-                    )
-                })
-                .await;
             }
             Ok(()) = recovery_catching_up.changed() => {
                 #[cfg(test)]
@@ -3955,9 +3846,7 @@ async fn run_app_runtime_account_worker(
             }
             _ = local_submission_wakeups.changed() => { local_submission_due = true; }
             _ = tokio::time::sleep_until(local_submission_retry_at),
-                if local_submission_due && (!local_submission_service_owed
-                    || (ready_command.is_none()
-                        && commands.is_empty_admitting(true, admit_account_commands))) => {
+                if local_submission_due && !local_submission_service_owed => {
                 client.open_read_state_unit();
                 let retry = crate::client::boxed(|| {
                     publish_next_local_submission(
@@ -3966,8 +3855,6 @@ async fn run_app_runtime_account_worker(
                     )
                 })
                 .await;
-                local_submission_service_owed = false;
-                local_submission_cutoff = None;
                 local_submission_due = retry.is_some();
                 if let Some(delay) = retry {
                     local_submission_retry_at = TokioInstant::now() + delay;
@@ -3975,10 +3862,18 @@ async fn run_app_runtime_account_worker(
                 }
             }
             result = presentation_wakeups.changed() => {
-                if result.is_ok() { presentation_due = true; avatar_due = true; attachment_due = true; }
+                if result.is_ok() {
+                    presentation_due = true;
+                    avatar_due = true;
+                    schedule.wake(schedule::Job::AttachmentPass);
+                }
             }
             result = account_wakeups.changed() => {
-                if result.is_ok() { presentation_due = true; avatar_due = true; attachment_due = true; }
+                if result.is_ok() {
+                    presentation_due = true;
+                    avatar_due = true;
+                    schedule.wake(schedule::Job::AttachmentPass);
+                }
             }
             _ = tokio::task::yield_now(), if presentation_due => {
                 client.open_read_state_unit();
@@ -4004,38 +3899,8 @@ async fn run_app_runtime_account_worker(
                 }
             }
             more = attachment_admission.ready(), if attachment_admission.is_waiting() => {
-                attachment_due |= more;
-            }
-            _ = tokio::task::yield_now(), if attachment_due => {
-                client.open_read_state_unit();
-                if lifecycle.is_stopping() { continue 'worker; }
-                let step = shared.observer.performance().observe(RuntimeOp::WorkerAttachmentPass);
-                let attachment = attachments::schedule(&client, &shared, &media_http, &mut attachment_admission);
-                step.finish_app(&attachment);
-                let failed = attachment.is_err();
-                attachment_due = match attachment {
-                    Ok(more) => more,
-                    Err(_) => {
-                        tracing::warn!(target: "marmot_app::runtime", method = "attachment_acquisition",
-                            "attachment maintenance failed; retrying on next wakeup or in 15 s");
-                        false
-                    }
-                };
-                // A pass may have deleted media rows, which frees pages.
-                schedule.wake(schedule::Job::Housekeeping);
-                if !attachment_due {
-                    let (next, wall) = attachments::next_pass_at(&client, &attachment_admission);
-                    schedule.arm_timed(
-                        schedule::Job::AttachmentPass,
-                        Some(if failed {
-                            next.min(TokioInstant::now() + schedule::RETRY_WHILE_OWED)
-                        } else {
-                            next
-                        }),
-                        wall,
-                        crate::unix_now_seconds(),
-                        TokioInstant::now(),
-                    );
+                if more {
+                    schedule.wake(schedule::Job::AttachmentPass);
                 }
             }
             // Native input still being admitted takes its next turn as soon as
@@ -4051,7 +3916,7 @@ async fn run_app_runtime_account_worker(
             () = sleep_until_scheduled(scheduled_at), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
                 run_scheduled = true;
             }
-            _ = maintenance_tick.tick() => {
+            _ = maintenance_tick.tick(), if !startup_draining => {
                 client.open_read_state_unit();
                 // Every job runs on its own wakes and deadlines, session
                 // maintenance included (mdk#3265). The tick only runs the
@@ -4067,7 +3932,6 @@ async fn run_app_runtime_account_worker(
                 // pending was missed. Count it; it runs on the next turn.
                 let owed_jobs = {
                     let flags = WatchdogFlags {
-                        attachment_due,
                         avatar_due,
                         presentation_due,
                         local_submission_due,
@@ -4112,7 +3976,6 @@ async fn run_app_runtime_account_worker(
                             job = job.as_str(), "scheduled job had work with no wake pending");
                     }
                     match job {
-                        schedule::Job::AttachmentPass => attachment_due = true,
                         schedule::Job::AvatarPass => avatar_due = true,
                         schedule::Job::PresentationPass => presentation_due = true,
                         schedule::Job::LocalSubmission => local_submission_due = true,
@@ -4120,6 +3983,25 @@ async fn run_app_runtime_account_worker(
                     }
                 }
                 phase.finish(TelemetryOutcome::Success);
+            }
+            // Idle wake only. The loop top already serves one queued recovery
+            // turn before polling for sends and scheduled work.
+            turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
+                let _turn_unit = unit.time(UnitKind::RunnerTurn);
+                #[cfg(test)]
+                client.note_read_state_runner_turn();
+                crate::client::boxed(|| {
+                    serve_runner_turn(
+                        turn,
+                        &mut client,
+                        &events,
+                        &account_id_hex,
+                        &account_label,
+                        &mut maintenance_due_dirty,
+                    )
+                })
+                .await;
             }
         }
         if run_scheduled {
@@ -4136,6 +4018,51 @@ async fn run_app_runtime_account_worker(
                 account_label: &account_label,
                 shared: &shared,
             };
+            if schedule.due(schedule::Job::AttachmentPass, now, now_wall) {
+                let job = schedule::Job::AttachmentPass;
+                let step = shared
+                    .observer
+                    .performance()
+                    .observe(RuntimeOp::WorkerAttachmentPass);
+                let result = if startup_draining {
+                    attachments::run_transfer_pass(
+                        attachments::TransferPass::Startup(&mut client),
+                        &shared,
+                        &media_http,
+                        &mut attachment_admission,
+                    )
+                } else {
+                    attachments::schedule(&client, &shared, &media_http, &mut attachment_admission)
+                };
+                step.finish_app(&result);
+                if matches!(result, Ok(true)) {
+                    schedule.wake(job);
+                } else if startup_draining {
+                    schedule.ran(job, true, now);
+                } else {
+                    let (mut next, wall) =
+                        attachments::next_pass_at(&client, &attachment_admission);
+                    if result.is_err() {
+                        tracing::warn!(target: "marmot_app::runtime", method = "attachment_acquisition",
+                            "attachment maintenance failed; retrying on next wakeup or in 15 s");
+                        next = next.min(TokioInstant::now() + schedule::RETRY_WHILE_OWED);
+                    }
+                    schedule.arm_timed(
+                        job,
+                        Some(next),
+                        wall,
+                        crate::unix_now_seconds(),
+                        TokioInstant::now(),
+                    );
+                }
+                if !startup_draining {
+                    schedule.wake(schedule::Job::Housekeeping);
+                }
+            }
+            if startup_draining {
+                tokio::task::yield_now().await;
+                continue 'worker;
+            }
             if schedule.due(schedule::Job::Recovery, now, now_wall) {
                 // Recovery applies inbound state, which can change what
                 // session maintenance owes (mdk#3265).
@@ -4154,7 +4081,6 @@ async fn run_app_runtime_account_worker(
             // A pass's deadline sets it due; the pass arms its next one
             // when it runs.
             for (job, due) in [
-                (schedule::Job::AttachmentPass, &mut attachment_due),
                 (schedule::Job::AvatarPass, &mut avatar_due),
                 (schedule::Job::PresentationPass, &mut presentation_due),
                 (schedule::Job::LocalSubmission, &mut local_submission_due),
@@ -4647,7 +4573,6 @@ async fn run_key_package_catch_up(
 /// the worker keeps for its passes and local submissions, legacy
 /// promotion's state, and the attachment admission.
 struct WatchdogFlags<'a> {
-    attachment_due: bool,
     avatar_due: bool,
     presentation_due: bool,
     local_submission_due: bool,
@@ -4663,9 +4588,7 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
     match job {
         schedule::Job::Recovery => client.recovery_owed(),
         schedule::Job::PostJoin => client.post_join_owed(),
-        schedule::Job::AttachmentPass => {
-            !flags.attachment_due && attachments::pass_owed_now(client, flags.admission)
-        }
+        schedule::Job::AttachmentPass => attachments::pass_owed_now(client, flags.admission),
         schedule::Job::AvatarPass => !flags.avatar_due && avatar_pass_owed_now(client),
         schedule::Job::PresentationPass => {
             !flags.presentation_due && presentation_pass_owed_now(client)
@@ -5134,6 +5057,7 @@ struct ActiveCatchUp {
     observation: Option<marmot_observability::Observation>,
     activated: bool,
     first_wait: bool,
+    startup: bool,
 }
 
 impl ActiveCatchUp {
@@ -5147,6 +5071,18 @@ impl ActiveCatchUp {
             observation: Some(telemetry.observe(RuntimeOp::WorkerCatchUp)),
             activated: false,
             first_wait: true,
+            startup: false,
+        }
+    }
+
+    fn startup(started_at: Instant) -> Self {
+        Self {
+            responders: Vec::new(),
+            started_at,
+            observation: None,
+            activated: true,
+            first_wait: true,
+            startup: true,
         }
     }
 
@@ -5166,6 +5102,7 @@ impl ActiveCatchUp {
 
 struct CatchUpSliceOutcome {
     active: Option<ActiveCatchUp>,
+    startup_finished: Option<bool>,
     local_submission_woke: bool,
     worker_stopped: Option<Result<(), oneshot::error::RecvError>>,
 }
@@ -5178,7 +5115,16 @@ async fn run_account_worker_catch_up_slice(
     mut shutdown: Option<&mut oneshot::Receiver<()>>,
     context: AccountWorkerCatchUpContext<'_>,
 ) -> CatchUpSliceOutcome {
-    let _unit = context.unit.enter(WorkerUnit::CatchUp);
+    let _unit = context.unit.enter(if active.startup {
+        WorkerUnit::StartupSync
+    } else {
+        WorkerUnit::CatchUp
+    });
+    let method = if active.startup {
+        "startup_sync"
+    } else {
+        "catch_up"
+    };
     let telemetry = context.shared.observer.performance().clone();
     // Group reads answer from A while the sync holds the client (mdk#3273
     // PR 4): publish what they will see first.
@@ -5348,8 +5294,9 @@ async fn run_account_worker_catch_up_slice(
             }) else {
                 continue;
             };
-            let should_yield_for_command =
-                command_is_ready(command.command(), context.media_http, context.sign_in_held);
+            let should_yield_for_command = !(active.startup
+                && waits_for_startup_drain(command.command()))
+                && command_is_ready(command.command(), context.media_http, context.sign_in_held);
             deferred.push_back(command);
             if should_yield_for_command {
                 yield_signal.trigger();
@@ -5357,7 +5304,7 @@ async fn run_account_worker_catch_up_slice(
         }
     };
     if let Ok(slice) = &sync_result
-        && slice.completion == crate::client::DrainCompletion::Yielded
+        && slice.completion == DrainCompletion::Yielded
     {
         publish_app_runtime_summary_with_v5(
             client,
@@ -5381,7 +5328,7 @@ async fn run_account_worker_catch_up_slice(
         )
         .await;
         if sync_summary_triggers_audit_tracker_update(&slice.summary) {
-            context.shared.schedule_audit_log_tracker_update("catch_up");
+            context.shared.schedule_audit_log_tracker_update(method);
         }
         publish_account_level_changes(
             client,
@@ -5394,6 +5341,7 @@ async fn run_account_worker_catch_up_slice(
         pending.append(&mut deferred);
         return CatchUpSliceOutcome {
             active: Some(active),
+            startup_finished: None,
             local_submission_woke,
             worker_stopped,
         };
@@ -5423,7 +5371,7 @@ async fn run_account_worker_catch_up_slice(
             )
             .await;
             if sync_summary_triggers_audit_tracker_update(&slice.summary) {
-                context.shared.schedule_audit_log_tracker_update("catch_up");
+                context.shared.schedule_audit_log_tracker_update(method);
             }
             Ok(())
         }
@@ -5435,7 +5383,7 @@ async fn run_account_worker_catch_up_slice(
                 context.account_label,
                 &failure.partial_summary,
                 context.shared,
-                "catch_up",
+                method,
             );
             start_post_join_history_after_visibility(
                 client,
@@ -5445,7 +5393,12 @@ async fn run_account_worker_catch_up_slice(
                 context.account_label,
             )
             .await;
-            let message = account_error_message("runtime catch-up failed", &failure.source);
+            let operation = if active.startup {
+                "runtime startup receive failed"
+            } else {
+                "runtime catch-up failed"
+            };
+            let message = account_error_message(operation, &failure.source);
             publish_app_runtime_account_error(
                 Emit::Quiescent(client),
                 context.events,
@@ -5471,6 +5424,26 @@ async fn run_account_worker_catch_up_slice(
                 .err()
                 .map(AccountCatchUpFailure::classification),
         );
+    let stopped = *lifecycle_shutdown.borrow() || worker_stopped.is_some();
+    if active.startup && !stopped && !client.device_unlinked() {
+        client.follow_device_group_removal().await;
+        if !client.device_unlinked() {
+            if result.is_ok() {
+                context
+                    .app
+                    .finish_client_open_network_maintenance(client)
+                    .await;
+            } else {
+                project_startup_open_events(
+                    client,
+                    context.events,
+                    context.account_id_hex,
+                    context.account_label,
+                )
+                .await;
+            }
+        }
+    }
     let retry_after_response = result.is_ok();
     if let Some(observation) = active.observation.take() {
         observation.finish(if result.is_ok() {
@@ -5487,17 +5460,38 @@ async fn run_account_worker_catch_up_slice(
         context.account_id_hex,
         context.account_label,
     );
-    for respond in active.responders {
-        let _ = reply(respond, result.clone(), client);
+    if !active.startup || !client.device_unlinked() {
+        for respond in active.responders {
+            let _ = reply(respond, result.clone(), client);
+        }
     }
-    pending.append(&mut deferred);
-    if retry_after_response && !*lifecycle_shutdown.borrow() && worker_stopped.is_none() {
+    if active.startup {
+        // Keep waiters behind earlier commands that could not run during the
+        // drain, but use the completed drain rather than starting another.
+        pending.extend(deferred.into_iter().filter_map(|queued| {
+            queued.serve_or_keep(|command| {
+                Some(match command {
+                    AccountWorkerCommand::CatchUp { respond } => {
+                        AccountWorkerCommand::StartupCatchUpResult {
+                            result: result.clone(),
+                            respond,
+                        }
+                    }
+                    other => other,
+                })
+            })
+        }));
+    } else {
+        pending.append(&mut deferred);
+    }
+    if !active.startup && retry_after_response && !stopped {
         client
             .retry_pending_push_registration_shares_best_effort()
             .await;
     }
     CatchUpSliceOutcome {
         active: None,
+        startup_finished: active.startup.then_some(result.is_ok()),
         local_submission_woke,
         worker_stopped,
     }
@@ -5537,16 +5531,13 @@ impl LegacyMessagePromotionSchedule {
 #[cfg(test)]
 pub(crate) const STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST: usize = STARTUP_HYDRATION_BATCH_SIZE;
 
-/// Commands served between hydration batches. Bounded so sustained
-/// account-worker traffic cannot starve the pipeline: without a budget, an
-/// unbounded drain-until-empty could defer hydration (and the mutation
-/// replay behind it) indefinitely while the `deferred` vec grows. The
-/// command channel itself holds 8, so under continuous producers each batch
-/// interleaves one channel's worth of commands with one batch of hydration.
-const STARTUP_HYDRATION_COMMAND_BUDGET: usize = 8;
+/// Run a due batch after this many foreground turns, even under sustained
+/// command traffic.
+const STARTUP_HYDRATION_TURN_BUDGET: usize = 8;
 
 enum StartupHydrationOutcome {
     Completed,
+    DeviceUnlinked,
     Shutdown { explicit: bool },
 }
 
@@ -5636,33 +5627,67 @@ fn run_legacy_message_promotion_batch_with(
     TelemetryOutcome::Success
 }
 
-/// Fully hydrate every group the deferred session open only seeded, in
-/// chat-list recency order, while serving commands between batches
-/// (mdk#1161). Group reads hydrate their one group and answer live;
-/// projection-only invite acceptance runs immediately; other mutations and
-/// catch-ups join `deferred` and replay in arrival order after the initial
-/// catch-up, exactly like the catch-up window's own deferral.
-/// Recovery events surface incrementally after each batch. A storage-level
-/// pipeline failure stops the pipeline but not the worker: remaining groups
-/// stay gated with the retryable not-hydrated state and still promote on
-/// demand from send/ingest paths.
+async fn stop_startup_fanout_tails(
+    client: &mut AppClient,
+    tails: &mut fanout_tails::FanoutTailRuns,
+    deadline: Option<TokioInstant>,
+) {
+    tails.adopt(client);
+    if tails.is_running() {
+        client.open_read_state_unit();
+        if let Some(deadline) = deadline {
+            tails.settle_until(client, deadline).await;
+        }
+        tails.cancel_and_join(Some(client)).await;
+    }
+}
+
+async fn activate_startup_transport(
+    client: &mut AppClient,
+    shared: &RuntimeSharedServices,
+) -> Result<u64, ClassifiedSyncFailure> {
+    client.refresh_sync_routes().map_err(|error| {
+        ClassifiedSyncFailure::at_stage(
+            SyncSummary::default(),
+            error,
+            SyncFailureStage::StatePersist,
+        )
+    })?;
+    client
+        .activate_live_transport(Some(shared.observer.performance()))
+        .await?;
+    Ok(client.routing.version())
+}
+
+/// Hydrate chats in recency order. Sends hydrate their own chat on demand
+/// once transport is live. Sends and explicit transfers keep their order
+/// behind earlier mutations, but do not wait for the initial relay drain.
 #[expect(
     clippy::too_many_arguments,
     reason = "the worker loop state the hydration pipeline borrows while it runs"
 )]
 async fn run_startup_hydration_pipeline(
-    app: &MarmotApp,
     client: &mut AppClient,
-    commands: &mut WorkerInbox,
+    context: AccountWorkerCommandContext<'_>,
     deferred: &mut Vec<DeferredStartupCommand>,
-    events: &broadcast::Sender<MarmotAppEvent>,
-    account_id_hex: &str,
-    account_label: &str,
-    shared: &RuntimeSharedServices,
+    media_http_rx: &mut mpsc::UnboundedReceiver<MediaHttpDone>,
+    attachment_admission: &mut attachments::Admission,
+    fanout_tail_runs: &mut fanout_tails::FanoutTailRuns,
+    activation: &mut Option<Result<u64, ClassifiedSyncFailure>>,
     setup_key_package_result: &mut Option<Result<usize, AppError>>,
     shutdown: &mut oneshot::Receiver<()>,
     lifecycle: &RuntimeLifecycle,
 ) -> StartupHydrationOutcome {
+    let AccountWorkerCommandContext {
+        app,
+        events,
+        account_id_hex,
+        account_label,
+        shared,
+        media_http,
+        unit,
+        ..
+    } = context;
     if app.cursor_persistence() == crate::CursorPersistence::Frozen {
         if client.runtime.has_pending_deferred_reinit_welcomes() {
             match client.runtime.reevaluate_pending_reinit_welcomes() {
@@ -5719,82 +5744,209 @@ async fn run_startup_hydration_pipeline(
     let batch_delay = startup_hydration_batch_test_delay(app);
     let mut lifecycle_shutdown = lifecycle.subscribe_shutdown();
     let mut pipeline_ok = true;
+    let mut next_batch = TokioInstant::now() + batch_delay;
+    let mut turns = 0usize;
+    let mut wakeups = shared.local_submission_wakeups.subscribe();
+    let mut next_submission = Some(TokioInstant::now());
+    let gate = shared.local_submission_gate(account_id_hex);
+    let mut attachment_controls = shared.attachment_cancellations.subscribe();
+    let mut next_attachment = TokioInstant::now();
     loop {
-        // The previous batch or command has ended: publish what it changed.
-        client.publish_read_state();
-        // Test-only pre-batch hold (`test-policy-overrides` builds): keeps
-        // groups in the seeded state so integration tests can assert the
-        // persisted chat projection and per-group read behavior. Commands are
-        // still served while holding, and shutdown interrupts the hold so
-        // teardown exercises the graceful exit rather than the abort timeout.
-        if !batch_delay.is_zero() {
-            let hold_until = TokioInstant::now() + batch_delay;
-            loop {
-                let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
-                tokio::select! {
-                    _ = tokio::time::sleep_until(hold_until) => break,
-                    _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-                        return StartupHydrationOutcome::Shutdown {
-                            explicit: runtime_shutdown_requested(&lifecycle_shutdown),
-                        };
-                    }
-                    stop = &mut *shutdown => {
-                        return StartupHydrationOutcome::Shutdown { explicit: stop.is_ok() };
-                    }
-                    command = commands.recv_admitting(admit_host, admit_host) => match command {
-                        Some(command) => {
-                            handle_startup_hydration_command(
-                                client,
-                                command,
-                                deferred,
-                                events,
-                                account_id_hex,
-                                account_label,
-                                shared,
-                                setup_key_package_result,
-                            )
-                            .await;
-                        }
-                        None => return StartupHydrationOutcome::Shutdown { explicit: false },
-                    },
-                }
-            }
+        if client.device_unlinked() {
+            return StartupHydrationOutcome::DeviceUnlinked;
         }
-        let mut commands_served = 0usize;
-        while commands_served < STARTUP_HYDRATION_COMMAND_BUDGET {
-            let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
-            match commands.try_recv_admitting(admit_host, admit_host) {
-                Ok(command) => {
-                    commands_served += 1;
-                    handle_startup_hydration_command(
-                        client,
-                        command,
-                        deferred,
-                        events,
-                        account_id_hex,
-                        account_label,
-                        shared,
-                        setup_key_package_result,
-                    )
-                    .await;
+        client.publish_pending_read_state();
+        fanout_tail_runs.adopt(client);
+        let now = TokioInstant::now();
+        let force_batch = turns >= STARTUP_HYDRATION_TURN_BUDGET && now >= next_batch;
+        let can_activate = activation.as_ref().is_none_or(Result::is_ok);
+        // Commands parked until the initial drain do not delay foreground work.
+        let next_ordered = deferred
+            .iter()
+            .enumerate()
+            .find_map(|(index, held)| match held {
+                DeferredStartupCommand::Command(queued)
+                    if !waits_for_startup_drain(queued.command()) =>
+                {
+                    Some((index, queued.command()))
                 }
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return StartupHydrationOutcome::Shutdown { explicit: false };
-                }
-            }
+                _ => None,
+            });
+        let can_submit = can_activate && next_ordered.is_none();
+        if can_submit && wakeups.has_changed().unwrap_or(false) {
+            wakeups.borrow_and_update();
+            next_submission.get_or_insert(now);
         }
-        match shutdown.try_recv() {
-            Ok(()) => return StartupHydrationOutcome::Shutdown { explicit: true },
-            Err(oneshot::error::TryRecvError::Closed) => {
-                return StartupHydrationOutcome::Shutdown { explicit: false };
-            }
-            Err(oneshot::error::TryRecvError::Empty) => {}
+        let predecessors_only = can_submit && next_submission.is_some_and(|at| at <= now);
+        if predecessors_only {
+            context.commands.owe_submission_turn(context.pending);
+        } else {
+            // A deferred transfer can make a previously owed turn ineligible.
+            // A later wake owes the new queue prefix, not that stale cutoff.
+            context.commands.took_submission_turn();
         }
-        if lifecycle.ensure_running().is_err() {
-            return StartupHydrationOutcome::Shutdown {
-                explicit: runtime_shutdown_requested(&lifecycle_shutdown),
+        let next_foreground = next_ordered.and_then(|(index, command)| {
+            let needs_transport = match command {
+                AccountWorkerCommand::UploadMedia { .. }
+                | AccountWorkerCommand::SendMessage { .. }
+                | AccountWorkerCommand::SendMessageDraft { .. }
+                | AccountWorkerCommand::SendAppEvent { .. } => true,
+                AccountWorkerCommand::DownloadMedia { .. } => false,
+                _ => return None,
             };
+            ((!needs_transport || can_activate) && command_is_ready(command, media_http, false))
+                .then_some((index, needs_transport && activation.is_none()))
+        });
+        let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
+        let buffered_predecessor = context
+            .commands
+            .has_buffered_predecessor(admit_host, admit_host);
+        if next_ordered.is_some() {
+            // Do not reserve another account's transfer credit behind an
+            // earlier command that has not run.
+            attachment_admission.release_transfer_wait();
+            next_attachment = TokioInstant::now();
+        }
+        turns = turns.saturating_add(1);
+        let activate = tokio::select! {
+            biased;
+            _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
+                return StartupHydrationOutcome::Shutdown {
+                    explicit: runtime_shutdown_requested(&lifecycle_shutdown),
+                };
+            }
+            stop = &mut *shutdown => {
+                return StartupHydrationOutcome::Shutdown { explicit: stop.is_ok() };
+            }
+            Some(ended) = fanout_tail_runs.next(), if !force_batch && fanout_tail_runs.is_running() => {
+                client.open_read_state_unit();
+                fanout_tail_runs.settle(client, ended);
+                continue;
+            }
+            Some(done) = media_http_rx.recv(), if !force_batch => {
+                settle_startup_media(client, done, shared, media_http, events, account_id_hex, account_label).await;
+                next_attachment = TokioInstant::now();
+                continue;
+            }
+            _ = std::future::ready(()), if !force_batch && next_foreground.is_some() => {
+                let (index, activate) = next_foreground.expect("ready foreground command");
+                if !activate {
+                    client.open_read_state_unit();
+                    let DeferredStartupCommand::Command(command) = deferred.remove(index) else {
+                        unreachable!("foreground command index");
+                    };
+                    handle_account_worker_command(client, *command, AccountWorkerCommandContext {
+                        commands: context.commands,
+                        pending: context.pending,
+                        scheduled_convergence: context.scheduled_convergence,
+                        recovery_runner: None,
+                        ..context
+                    }).await;
+                    continue;
+                }
+                true
+            }
+            command = async {
+                if predecessors_only {
+                    context.commands.try_recv_predecessor(admit_host, admit_host)
+                } else {
+                    context.commands.recv_admitting(admit_host, admit_host).await
+                }
+            }, if !force_batch && (!predecessors_only || buffered_predecessor) => {
+                let Some(command) = command else {
+                    return StartupHydrationOutcome::Shutdown { explicit: false };
+                };
+                client.open_read_state_unit();
+                handle_startup_hydration_command(
+                    client, command, deferred, events, account_id_hex, account_label, shared,
+                    setup_key_package_result,
+                ).await;
+                continue;
+            }
+            _ = sleep_until_scheduled(next_submission), if !force_batch && can_submit && !buffered_predecessor => {
+                if activation.is_none() {
+                    // Do not install transport on behalf of an idle account
+                    // just because another account woke the shared watch.
+                    match local_submission_pending(app, account_label, &gate) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            context.commands.took_submission_turn();
+                            next_submission = None;
+                            continue;
+                        }
+                        Err(delay) => {
+                            context.commands.took_submission_turn();
+                            next_submission = Some(TokioInstant::now() + delay);
+                            continue;
+                        }
+                    }
+                    true
+                } else {
+                    client.open_read_state_unit();
+                    context.commands.took_submission_turn();
+                    let retry = crate::client::boxed(|| {
+                        publish_next_local_submission(
+                            client, app, shared, unit, events, account_id_hex, account_label,
+                        )
+                    }).await;
+                    next_submission = retry.map(|delay| TokioInstant::now() + delay);
+                    continue;
+                }
+            }
+            _ = wakeups.changed(), if !force_batch && can_submit => {
+                next_submission.get_or_insert_with(TokioInstant::now);
+                continue;
+            }
+            _ = tokio::time::sleep_until(next_attachment),
+                if !force_batch && next_ordered.is_none() => {
+                let result = attachments::run_transfer_pass(
+                    attachments::TransferPass::Startup(client),
+                    shared, media_http, attachment_admission,
+                );
+                match result {
+                    Ok(more) => {
+                        next_attachment = TokioInstant::now()
+                            + if more { Duration::ZERO } else { schedule::RETRY_WHILE_OWED };
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "marmot_app::runtime", method = "attachment_acquisition",
+                            error_kind = error.privacy_safe_kind(), "explicit attachment admission failed");
+                        next_attachment = TokioInstant::now() + schedule::RETRY_WHILE_OWED;
+                        continue;
+                    }
+                }
+            }
+            _ = attachment_admission.ready(), if !force_batch && attachment_admission.is_waiting() => {
+                next_attachment = TokioInstant::now();
+                continue;
+            }
+            _ = attachment_controls.changed(), if !force_batch && next_ordered.is_none() => {
+                next_attachment = TokioInstant::now();
+                continue;
+            }
+            _ = tokio::time::sleep_until(next_batch) => false,
+        };
+        client.open_read_state_unit();
+        if activate {
+            tokio::select! {
+                biased;
+                _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
+                    return StartupHydrationOutcome::Shutdown {
+                        explicit: runtime_shutdown_requested(&lifecycle_shutdown),
+                    };
+                }
+                stop = &mut *shutdown => {
+                    return StartupHydrationOutcome::Shutdown { explicit: stop.is_ok() };
+                }
+                result = crate::client::boxed(|| activate_startup_transport(client, shared)) => {
+                    if result.is_ok() {
+                        client.runtime.set_detached_outbound_fanout_tails(true);
+                    }
+                    *activation = Some(result);
+                }
+            }
+            continue;
         }
         let progress = match client
             .runtime
@@ -5817,48 +5969,8 @@ async fn run_startup_hydration_pipeline(
                 break;
             }
         };
-        // Naming can hydrate its target. Only name an already-live trusted
-        // group here: never move it ahead of the ordinary hydration order.
-        // The following drain may confirm an accepted SelfRemove, so use the
-        // available tag context before that confirmation consumes its leaf.
-        let tag_context = (|| -> Result<(), AppError> {
-            if !client.app.device_groups_enabled() {
-                return Ok(());
-            }
-            let Some(group) = client.trusted_device_group()? else {
-                return Ok(());
-            };
-            if client.runtime.device_tag_group() == Some(&group) {
-                return Ok(());
-            }
-            match client.runtime.group_record(&group) {
-                Ok(_) => client.sync_device_tag_group(),
-                Err(error)
-                    if matches!(
-                        error.as_engine_error(),
-                        Some(
-                            cgka_traits::EngineError::UnknownGroup(_)
-                                | cgka_traits::EngineError::GroupNotHydrated(_)
-                        )
-                    ) =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error.into()),
-            }
-        })();
-        if let Err(error) = tag_context {
-            tracing::warn!(
-                target: "marmot_app::runtime",
-                method = "startup_hydration_tag_context",
-                error_kind = error.privacy_safe_kind(),
-                "available device tag context could not be named"
-            );
-        }
-        // Surface this batch's recovery events (PendingCommitRecovered,
-        // hydration quarantines, restored leave requests) exactly as a live
-        // drain would, so the projection updates incrementally. Retained
-        // sends wait for the drain after transport activation (mdk#3367).
+        // Project recovery and quarantine events without retrying unrelated
+        // retained fanouts, even if a foreground send activated transport.
         if let Ok(summary) = client.drain_hydrated_session_events().await {
             publish_app_runtime_summary_with_v5(
                 client,
@@ -5872,7 +5984,10 @@ async fn run_startup_hydration_pipeline(
             break;
         }
         tokio::task::yield_now().await;
+        next_batch = TokioInstant::now() + batch_delay;
+        turns = 0;
     }
+    context.commands.took_submission_turn();
     hydration_observation.finish(if pipeline_ok {
         TelemetryOutcome::Success
     } else {
@@ -5888,6 +6003,62 @@ async fn run_startup_hydration_pipeline(
     finish_deferred_hydration_reconciliation(client);
     client.publish_read_state();
     StartupHydrationOutcome::Completed
+}
+
+async fn project_startup_open_events(
+    client: &mut AppClient,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    match client.drain_worker_open_events().await {
+        Ok(summary) => {
+            publish_app_runtime_summary_with_v5(
+                client,
+                events,
+                account_id_hex,
+                account_label,
+                &summary,
+            );
+            publish_client_pending_projection_updates(
+                client,
+                events,
+                account_id_hex,
+                account_label,
+            );
+            start_post_join_history_after_visibility(
+                client,
+                &summary,
+                events,
+                account_id_hex,
+                account_label,
+            )
+            .await;
+        }
+        Err(error) => publish_app_runtime_account_error(
+            Emit::Quiescent(client),
+            events,
+            account_id_hex,
+            account_label,
+            account_error_message("runtime startup queued-work wake failed", &error),
+        ),
+    }
+}
+
+async fn settle_startup_media(
+    client: &mut AppClient,
+    done: MediaHttpDone,
+    shared: &RuntimeSharedServices,
+    media_http: &MediaHttpContext,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    client.open_read_state_unit();
+    crate::client::boxed(|| complete_media_http(client, done, shared, media_http)).await;
+    publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
+    publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
+    publish_device_group_changes(client, events, account_id_hex, account_label);
 }
 
 fn finish_deferred_hydration_reconciliation(client: &mut AppClient) {
@@ -6818,20 +6989,39 @@ fn command_is_ready(
         && !(sign_in_held && command.waits_behind_sign_in_check())
 }
 
+// These commands cannot run until the initial drain settles. They do not
+// take precedence over foreground work during hydration or between slices.
+fn waits_for_startup_drain(command: &AccountWorkerCommand) -> bool {
+    match command {
+        AccountWorkerCommand::CatchUp { .. }
+        | AccountWorkerCommand::NetworkStartupSettled { .. }
+        | AccountWorkerCommand::PendingWelcomeDeliveries { .. }
+        | AccountWorkerCommand::RepairFullHistory { .. }
+        | AccountWorkerCommand::RunDueMaintenance { .. }
+        | AccountWorkerCommand::RunDueBackupPass { .. } => true,
+        #[cfg(test)]
+        AccountWorkerCommand::RecoveryRunnerPassForTest { .. } => true,
+        _ => false,
+    }
+}
+
 fn ready_command_index(
     pending: &VecDeque<QueuedCommand>,
     media_http: &MediaHttpContext,
     sign_in_held: bool,
+    predecessors_only: bool,
+    startup_draining: bool,
 ) -> Option<usize> {
-    pending
-        .iter()
-        .position(|queued| command_is_ready(queued.command(), media_http, sign_in_held))
+    pending.iter().position(|queued| {
+        (!predecessors_only || queued.precedes_submission())
+            && !(startup_draining && waits_for_startup_drain(queued.command()))
+            && command_is_ready(queued.command(), media_http, sign_in_held)
+    })
 }
 
 fn reserve_media_http(media_http: &MediaHttpContext) -> OwnedSemaphorePermit {
-    // Startup replay and the steady loop use ready_command_index; fresh
-    // commands pass handle_account_worker_command. All three gate capacity,
-    // and this worker alone acquires permits without yielding between gates.
+    // The queue and command handler gate capacity; only this worker acquires
+    // permits, without yielding between admission and reservation.
     debug_assert!(media_http.permits.available_permits() != 0);
     media_http
         .permits
@@ -6879,9 +7069,7 @@ type ConfirmRejoinReply = (
 #[derive(Default)]
 struct MediaHttpSettled {
     history_unsettled: bool,
-    ratchet_tree_completed: bool,
     ratchet_tree_joined: bool,
-    ratchet_tree_custody_completed: bool,
     confirm_rejoin_reply: Option<ConfirmRejoinReply>,
 }
 
@@ -6909,11 +7097,6 @@ async fn complete_media_http(
                 .history_blobs
                 .upload
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            // A failure waits for the retry the caller arms, so a deferral
-            // that could not be written never turns into a tight retry loop.
-            if settled {
-                dispatch_history_blobs(client, media_http);
-            }
             return MediaHttpSettled {
                 history_unsettled: !settled,
                 ..Default::default()
@@ -6926,11 +7109,6 @@ async fn complete_media_http(
                 .history_blobs
                 .fetch
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            // A failure waits for the retry the caller arms, so a deferral
-            // that could not be written never turns into a tight retry loop.
-            if settled {
-                dispatch_history_blobs(client, media_http);
-            }
             return MediaHttpSettled {
                 history_unsettled: !settled,
                 ..Default::default()
@@ -6958,9 +7136,7 @@ async fn complete_media_http(
         MediaHttpCompletion::RatchetTreeFetch(outcome) => {
             let joined = client.finish_ratchet_tree_fetch(outcome).await;
             drop(permit);
-            dispatch_ratchet_tree_fetches(client, media_http);
             return MediaHttpSettled {
-                ratchet_tree_completed: true,
                 ratchet_tree_joined: joined,
                 ..Default::default()
             };
@@ -6975,11 +7151,7 @@ async fn complete_media_http(
                 );
             }
             drop(permit);
-            dispatch_ratchet_tree_custody(client, media_http);
-            return MediaHttpSettled {
-                ratchet_tree_custody_completed: true,
-                ..Default::default()
-            };
+            return MediaHttpSettled::default();
         }
         MediaHttpCompletion::ConfirmRejoinFetch {
             state,
@@ -6992,7 +7164,6 @@ async fn complete_media_http(
             drop(permit);
             let joined = result.is_ok();
             return MediaHttpSettled {
-                ratchet_tree_completed: true,
                 ratchet_tree_joined: joined,
                 confirm_rejoin_reply: Some((respond, result)),
                 ..Default::default()
@@ -10021,6 +10192,24 @@ fn group_recovery_after_hydration(
     client.group_recovery_status(&resolved)
 }
 
+fn local_submission_pending(
+    app: &MarmotApp,
+    account_label: &str,
+    gate: &tokio::sync::Mutex<()>,
+) -> Result<bool, Duration> {
+    let _admission = gate.try_lock().map_err(|_| Duration::from_millis(100))?;
+    let submission = app
+        .account_storage(account_label)
+        .and_then(|storage| {
+            storage
+                .app_storage()
+                .next_local_submission()
+                .map_err(Into::into)
+        })
+        .map_err(|_| schedule::RETRY_WHILE_OWED)?;
+    Ok(submission.is_some())
+}
+
 /// Observe committed same-account work before waiting on its coalesced signal.
 /// The receiver is created before this future's first queue check, so an admission
 /// racing the check cannot be lost. Other accounts' wakes do not preempt this owner.
@@ -10037,24 +10226,8 @@ async fn wait_for_local_submission_or_shutdown(
         }
         // Storage failure also yields optional network work. The normal owner
         // retains error handling; this observer must never reopen after shutdown.
-        {
-            let Ok(_admission) = admission_gate.try_lock() else {
-                // Admission owns this account's storage; never park the owner
-                // behind it merely to decide whether optional work can wait.
-                return;
-            };
-            if !app
-                .account_storage(&account_label)
-                .and_then(|storage| {
-                    storage
-                        .app_storage()
-                        .next_local_submission()
-                        .map_err(Into::into)
-                })
-                .is_ok_and(|submission| submission.is_none())
-            {
-                return;
-            }
+        if local_submission_pending(&app, &account_label, &admission_gate).unwrap_or(true) {
+            return;
         }
         tokio::select! {
             biased;
@@ -10861,16 +11034,34 @@ impl ScheduledConvergence {
 /// transport does not prove a relay is reachable, as activation succeeds with every
 /// relay unreachable, so each start or reopen costs one retry of each woken send. A
 /// failed retry keeps its attempt count and resumes its backoff from it. Sends that
-/// met quorum keep their secondary replication schedule. A start whose sync failed
-/// gets no wake here; its sends wait out their backoff unless a reopen or a
-/// connectivity edge wakes them first.
-fn wake_retained_sends_after_transport_start(client: &mut AppClient, method: &'static str) {
+/// met quorum keep their secondary replication schedule. If startup failed, all
+/// sends keep their stored deadlines.
+fn wake_retained_sends_after_transport_start(
+    client: &mut AppClient,
+    scheduled: &mut ScheduledConvergence,
+    scope: RetainedSendWake,
+    method: &'static str,
+) {
     // A Frozen wake-collection runtime (NSE) must neither wake main-app
     // outbound fanouts nor hydrate unrelated groups to inspect them.
     if client.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        schedule_pending_convergence_groups(scheduled, client);
         return;
     }
-    if let Err(error) = client.wake_retained_sends(RetainedSendWake::BelowQuorum) {
+    let mut cleanup = HashSet::new();
+    let result = client.wake_retained_sends(scope, &mut cleanup);
+    schedule_pending_convergence_groups(scheduled, client);
+    for group_id in cleanup {
+        // Terminal records need local settlement even if resetting another
+        // group's retry clock failed.
+        scheduled.schedule_after_pass(
+            &group_id,
+            ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: None,
+            },
+        );
+    }
+    if let Err(error) = result {
         tracing::warn!(
             target: "marmot_app::account_worker",
             method = method,
@@ -14524,7 +14715,6 @@ mod tests {
             .expect("no members to resolve");
         let admission = attachments::Admission::default();
         let flags = WatchdogFlags {
-            attachment_due: false,
             avatar_due: false,
             presentation_due: false,
             local_submission_due: false,

@@ -1200,6 +1200,12 @@ by app deduplication (#1721). Both run in the required public recovery CI job.
 commit. After a cold restart it records latency, traffic and recovery time under live traffic, and asserts only that,
 within 600 seconds, the commit is applied and the later messages decrypt, and that every gap chat message is present
 exactly once. Bob's recovery runner owns the history debt, with both native backward pagers off.
+
+`large_account_send::public_app_sends_during_large_account_startup_and_recovery` reopens 396 groups on three local
+relays. A send after local readiness and another during bounded group history requests must each publish within five
+seconds. The relay must observe another history request after the second send. Run it explicitly:
+`cargo nextest run -p cgka-conformance-simulator --test app_runtime_journeys --run-ignored only -E 'test(public_app_sends_during_large_account_startup_and_recovery)'`.
+
 `public_app_runner_stalled_relay_does_not_loop` and `public_app_runner_finishes_five_thousand_owed_events` are
 the recovery-runner proofs. In the first, one relay endpoint never answers history while live traffic flows; the
 account must recover from the other endpoint, and attempts on the stalled one must thin out. That entry forces a

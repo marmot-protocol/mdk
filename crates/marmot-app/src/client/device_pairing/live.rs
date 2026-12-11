@@ -2346,7 +2346,9 @@ impl AppClient {
     /// removal undid tells its user that linking failed (D40), and its next
     /// Welcome is a first join. One unlinked was stopped and marked when the
     /// removal was noted (D67). Local work only.
-    pub(super) async fn follow_device_group_removal_live(&mut self) -> Result<bool, AppError> {
+    pub(in crate::client) async fn follow_device_group_removal_live(
+        &mut self,
+    ) -> Result<bool, AppError> {
         let Some(removal) = self.note_device_group_removal_live()? else {
             return Ok(false);
         };

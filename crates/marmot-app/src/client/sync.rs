@@ -694,7 +694,7 @@ struct EventProjectionProgress {
     terminal_cleanup: Option<Option<storage_sqlite::TimelineProjectionUpdate>>,
 }
 
-/// Which retained sends [`AppClient::wake_retained_sends`] wakes.
+/// Which retained sends have their retry clocks reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetainedSendWake {
     /// Every retryable target, as for a host connectivity edge.
@@ -702,6 +702,8 @@ pub(crate) enum RetainedSendWake {
     /// Only sends still below their required acknowledgements, the ones a
     /// user sees as unsent, and sends still awaiting MLS confirmation.
     BelowQuorum,
+    /// A failed startup arms the worker at the stored deadlines.
+    AtDeadline,
 }
 
 impl AppClient {
@@ -709,7 +711,7 @@ impl AppClient {
     /// retryable target, wake the recovery runner, then schedule its group for
     /// an immediate worker pass.
     pub(crate) fn note_connectivity_restored(&mut self) -> Result<usize, AppError> {
-        let woken = self.wake_retained_sends(RetainedSendWake::All);
+        let woken = self.wake_retained_sends(RetainedSendWake::All, &mut HashSet::new());
         let _woken_plans = self.wake_active_invite_plans_on_connectivity_restored();
         // Always wake the recovery runner on a connectivity-restored edge and
         // refresh its per-spell reconnect-probe allowance so overdue probes,
@@ -759,15 +761,15 @@ impl AppClient {
     /// process left behind. A group that fails to hydrate moves to quarantine
     /// and keeps its fanouts frozen, as at open.
     ///
-    /// [`RetainedSendWake::BelowQuorum`] leaves sends that met their required
-    /// acknowledgements, and await no MLS confirmation, to the secondary
-    /// replication schedule.
+    /// On worker open, also arm groups whose clocks need no reset. Keep
+    /// terminal cleanup separate from the result of saving retry clocks.
     pub(crate) fn wake_retained_sends(
         &mut self,
         scope: RetainedSendWake,
+        cleanup: &mut HashSet<GroupId>,
     ) -> Result<usize, AppError> {
         let unhydrated = self.runtime.unhydrated_group_ids();
-        if !unhydrated.is_empty() {
+        if scope != RetainedSendWake::AtDeadline && !unhydrated.is_empty() {
             for group_id in self.runtime.outbound_fanout_group_ids()? {
                 if unhydrated.contains(&group_id)
                     && let Err(error) = self.runtime.ensure_group_hydrated(&group_id)
@@ -785,15 +787,32 @@ impl AppClient {
         for mut fanout in self.runtime.outbound_fanouts()? {
             // A send that met quorum but still awaits MLS confirmation remains
             // a group barrier, so its clock must not hold the group either.
-            if scope == RetainedSendWake::BelowQuorum
-                && fanout.outcome().accepted_targets >= fanout.request().required_acks.max(1)
-                && !matches!(fanout.mls_state(), cgka_traits::FanoutMlsState::Pending(_))
-            {
-                continue;
-            }
-            let targets = fanout.wake_targets_for_restored_connectivity();
+            let reset_clock = if scope == RetainedSendWake::All {
+                true
+            } else {
+                let outcome = fanout.outcome();
+                let pending = matches!(fanout.mls_state(), cgka_traits::FanoutMlsState::Pending(_));
+                if outcome.fanout_complete
+                    && !pending
+                    && fanout.pending_post_confirmation_welcomes().is_empty()
+                    && let Some(group_id) = fanout.group_id()
+                {
+                    cleanup.insert(group_id.clone());
+                }
+                scope == RetainedSendWake::BelowQuorum
+                    && (outcome.accepted_targets < fanout.request().required_acks.max(1) || pending)
+            };
+            let targets = if reset_clock {
+                fanout.wake_targets_for_restored_connectivity()
+            } else {
+                0
+            };
             if targets > 0 {
                 woken.push((fanout, targets));
+            } else if scope != RetainedSendWake::All
+                && let Some(group_id) = fanout.group_id()
+            {
+                self.pending_convergence_groups.insert(group_id.clone());
             }
         }
         if woken.is_empty() {
@@ -1894,6 +1913,16 @@ impl AppClient {
     ) -> Result<(), ClassifiedSyncFailure> {
         if self.app.cursor_persistence() == CursorPersistence::Frozen {
             self.adapter.require_fresh_activation().await;
+        } else {
+            self.restore_hidden_group_routes(&self.routing)
+                .and_then(|()| self.prune_seeded_terminal_routes(&self.routing))
+                .map_err(|error| {
+                    ClassifiedSyncFailure::at_stage(
+                        SyncSummary::default(),
+                        error,
+                        SyncFailureStage::StatePersist,
+                    )
+                })?;
         }
         self.prepare_transport_for_sync(telemetry)
             .await
@@ -1927,13 +1956,13 @@ impl AppClient {
         (live_error, history_error)
     }
 
-    /// Startup already activated the live account subscriptions. Drain them
-    /// without rebuilding any subscription or replaying the account backlog.
-    pub(crate) async fn finish_deferred_comparison_sync(
+    /// Frozen opens keep their one-shot drain and do not enter the live
+    /// startup scheduler.
+    pub(crate) async fn drain_frozen_startup(
         &mut self,
-        on_progress: Option<&CommittedSyncProgress<'_>>,
+        progress: &CommittedSyncProgress<'_>,
     ) -> Result<SyncSummary, ClassifiedSyncFailure> {
-        let summary = self.sync_sdk_relay_to_completion(on_progress).await?;
+        let summary = self.sync_sdk_relay_to_completion(Some(progress)).await?;
         self.finish_prepared_sync_summary(summary).await
     }
 
@@ -2004,6 +2033,15 @@ impl AppClient {
     /// projection lookups are best-effort.
     pub(crate) async fn drain_pending_session_events(&mut self) -> Result<SyncSummary, AppError> {
         self.drain_pending_session_events_inner(true).await
+    }
+
+    /// The main worker schedules retained fanouts per group after open.
+    /// Frozen clients keep their existing drain of hydrated groups only.
+    pub(crate) async fn drain_worker_open_events(&mut self) -> Result<SyncSummary, AppError> {
+        self.drain_pending_session_events_inner(
+            self.app.cursor_persistence() == CursorPersistence::Frozen,
+        )
+        .await
     }
 
     async fn drain_pending_session_events_inner(

@@ -663,10 +663,14 @@ type HeldPublish = (u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 /// A one-shot callback paired with the 1-based `connection_reads` count that fires it.
 type ScheduledReadHook = (usize, Box<dyn FnOnce() + Send>);
 
+type PublishObserver = Box<dyn Fn(&NostrTransportEvent) + Send>;
+
 #[derive(Default)]
 pub(crate) struct ScriptedPushRelayClient {
     publish_results: std::sync::Mutex<std::collections::VecDeque<bool>>,
     pub(crate) published_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
+    /// Observe relay acceptance before the ACK returns to the worker.
+    pub(crate) on_published: std::sync::Mutex<Option<PublishObserver>>,
     attempted_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
     attempted_publish_routes: std::sync::Mutex<Vec<(u64, Vec<TransportEndpoint>)>>,
     pub(crate) block_indexer_publish: std::sync::atomic::AtomicBool,
@@ -799,15 +803,9 @@ pub(crate) struct MemberResolutionDirectoryFetcher {
     incomplete_query_kind: std::sync::Mutex<Option<u64>>,
     failing_endpoint: std::sync::Mutex<Option<String>>,
     failing_endpoint_kind: std::sync::Mutex<Option<u64>>,
-    fetch_gate_kind: std::sync::Mutex<Option<u64>>,
     /// Answer every deletion proof with nothing, as a relay that lost them.
     pub(crate) empty_deletion_proofs: std::sync::atomic::AtomicBool,
-    fetch_gate: std::sync::Mutex<
-        Option<(
-            std::sync::Arc<tokio::sync::Notify>,
-            std::sync::Arc<tokio::sync::Notify>,
-        )>,
-    >,
+    fetch_gate: std::sync::Mutex<Option<DirectoryFetchGate>>,
     fail_all: std::sync::atomic::AtomicBool,
     /// Also serve the relay lists published through this relay, as generated
     /// setup reads them back before it finishes (mdk#4202).
@@ -818,6 +816,12 @@ pub(crate) struct MemberResolutionDirectoryFetcher {
 }
 
 type HeldFetch = dyn Fn(&transport_nostr::DirectoryFetchRequest) -> bool + Send + Sync;
+
+struct DirectoryFetchGate {
+    matches: Box<HeldFetch>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
 
 impl MemberResolutionDirectoryFetcher {
     /// Also serve the relay lists `relay` accepted, so generated setup's
@@ -847,10 +851,25 @@ impl MemberResolutionDirectoryFetcher {
         &self,
         kind: u64,
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        self.hold_fetches_matching(move |request| {
+            request
+                .queries
+                .iter()
+                .any(|query| targets_kind(query, Some(kind)))
+        })
+    }
+
+    fn hold_fetches_matching(
+        &self,
+        matches: impl Fn(&transport_nostr::DirectoryFetchRequest) -> bool + Send + Sync + 'static,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        *self.fetch_gate_kind.lock().unwrap() = Some(kind);
-        *self.fetch_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+        *self.fetch_gate.lock().unwrap() = Some(DirectoryFetchGate {
+            matches: Box::new(matches),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
         (entered, release)
     }
 
@@ -919,20 +938,18 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
         }
         let gate = {
             let mut fetch_gate = self.fetch_gate.lock().unwrap();
-            let gate_kind = *self.fetch_gate_kind.lock().unwrap();
-            if request
-                .queries
-                .iter()
-                .any(|query| targets_kind(query, gate_kind))
+            if fetch_gate
+                .as_ref()
+                .is_some_and(|gate| (gate.matches)(&request))
             {
                 fetch_gate.take()
             } else {
                 None
             }
         };
-        if let Some((entered, release)) = gate {
-            entered.notify_one();
-            release.notified().await;
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
         if self.fail_all.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("directory fetch failed".to_owned());
@@ -1724,6 +1741,11 @@ impl ScriptedPushRelayClient {
         self.publish_started.notified().await;
     }
 
+    #[cfg(feature = "test-policy-overrides")]
+    pub(crate) async fn wait_for_indexer_publish(&self) {
+        self.indexer_publish_started.notified().await;
+    }
+
     fn block_next_publishes(&self, count: usize) {
         self.block_publish_count
             .store(count, std::sync::atomic::Ordering::SeqCst);
@@ -2291,6 +2313,9 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             .unwrap_or(true)
         {
             self.published_events.lock().unwrap().push(event.clone());
+            if let Some(observe) = self.on_published.lock().unwrap().as_ref() {
+                observe(event);
+            }
             let accepted = if self
                 .accept_first_endpoint_only
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -6059,6 +6084,10 @@ async fn push_registration_removal_retry_body() {
         .with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
+    // The scripted failures below belong to removal, not startup publishes.
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
     runtime
         .create_group("alice", "alpha", &[], None)
         .await
@@ -19670,6 +19699,21 @@ async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
         .local_client_with_relay_plane_and_hydration("bob", &plane, None, true, None)
         .await
         .unwrap();
+    reopened.prepare_managed_start_authority().await.unwrap();
+    reopened.refresh_sync_routes().unwrap();
+    reopened.activate_live_transport(None).await.unwrap();
+    assert!(
+        reopened
+            .runtime
+            .unhydrated_group_ids()
+            .contains(&kept_group)
+    );
+    assert_eq!(
+        group_subscriptions(&relay, &removed_group),
+        subscriptions_before_reopen,
+        "early activation must exclude the durable departure without hydrating other chats"
+    );
+    assert!(installed_group_routes(&reopened, &kept_group) > 0);
     // The worker's pipeline, run to completion the way a reconnect does.
     crate::runtime::account_worker::drain_deferred_hydration(&mut reopened)
         .await

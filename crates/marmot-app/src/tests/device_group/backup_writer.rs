@@ -1718,7 +1718,7 @@ async fn the_archive_key_never_reaches_storage() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_due_backup_request_waits_through_startup() {
     let blossom = local_blossom();
-    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (devices, chat, words) = lone_writer(&blossom).await;
     let Devices {
         _dirs,
         phone_app,
@@ -1727,10 +1727,23 @@ async fn a_due_backup_request_waits_through_startup() {
         ..
     } = devices;
     drop(phone);
-    let runtime = MarmotAppRuntime::new(phone_app);
-    runtime
-        .set_runtime_backup_background_conditions(true, true)
+    let ledger = storage(&phone_app);
+    let unfinished_run = [0xe1; 16];
+    ledger
+        .begin_backup_run(&unfinished_run, &words.public, 1)
         .unwrap();
+    relay.hold_replies(Some(|_, _| true));
+    let delivery = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
+        .unwrap()
+        .clone();
+    let previous_subscriptions = relay.subscription_count();
+    let runtime = MarmotAppRuntime::new(phone_app);
     let startup = Arc::new(tokio::sync::Barrier::new(2));
     runtime
         .shared_services()
@@ -1750,12 +1763,63 @@ async fn a_due_backup_request_waits_through_startup() {
     tokio::time::advance(crate::APP_RUNTIME_LOCAL_WORKER_RESPONSE_WAIT + Duration::from_millis(1))
         .await;
     let after_admission_bound = futures::poll!(&mut completion);
-    tokio::time::resume();
+    // A blocking task stops Tokio auto-advancing the relay's idle timer
+    // while the worker handles the foreground commands.
+    let (resume_clock, held_clock) = std::sync::mpsc::channel::<()>();
+    let clock =
+        tokio::task::spawn_blocking(move || held_clock.recv_timeout(Duration::from_secs(10)));
+    let mut catch_up = Box::pin(runtime.catch_up_accounts());
+    assert!(futures::poll!(&mut catch_up).is_pending());
+    // Start this command's normal response budget after advancing the clock.
+    let accounts = runtime.accounts();
+    let mut first = Box::pin(accounts.set_group_archived("alice", &chat, true));
+    assert!(futures::poll!(&mut first).is_pending());
     startup.wait().await;
     if after_admission_bound.is_ready() {
+        tokio::time::resume();
+        drop(resume_clock);
         upload.release();
         runtime.shutdown().await;
         panic!("backup request must keep waiting through held startup: {after_admission_bound:?}");
+    }
+    first.await.unwrap();
+    let admission_pending = futures::poll!(&mut completion).is_pending();
+    runtime
+        .set_runtime_backup_background_conditions(true, true)
+        .unwrap();
+    let mut later = Box::pin(accounts.set_group_archived("alice", &chat, false));
+    assert!(futures::poll!(&mut later).is_pending());
+    let route = relay
+        .accepted_subscriptions()
+        .into_iter()
+        .skip(previous_subscriptions)
+        .find(|sub| sub.carries_group(&chat))
+        .expect("startup installed the chat route");
+    relay.deliver_relay_event(&route.endpoints()[0], &route.subscription_id(), &delivery);
+    later.await.unwrap();
+    let run_present_before_settlement = ledger
+        .backup_runs()
+        .unwrap()
+        .iter()
+        .any(|run| run.backup_id == unfinished_run);
+    let still_draining = futures::poll!(&mut catch_up).is_pending();
+    tokio::time::resume();
+    resume_clock.send(()).unwrap();
+    clock.await.unwrap().unwrap();
+    relay.hold_replies(None);
+    relay.answer_held_replies().await;
+    if !still_draining || !admission_pending || !run_present_before_settlement {
+        upload.release();
+        runtime.shutdown().await;
+        assert!(
+            still_draining,
+            "the held relay must keep the initial drain active"
+        );
+        assert!(
+            admission_pending,
+            "the due backup request answered during the initial drain"
+        );
+        panic!("platform readiness admitted a backup during the initial drain");
     }
     tokio::time::timeout(Duration::from_secs(10), upload.entered())
         .await
@@ -1771,6 +1835,13 @@ async fn a_due_backup_request_waits_through_startup() {
         crate::BackgroundBackupOutcome::FinishedAttempt
     );
     assert_eq!(pointer(&relay, &words.public).len(), 1);
+    assert!(
+        !ledger
+            .backup_runs()
+            .unwrap()
+            .iter()
+            .any(|run| run.backup_id == unfinished_run)
+    );
 }
 
 /// Through the runtime, the account worker's maintenance pass runs a due

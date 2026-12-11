@@ -958,3 +958,140 @@ async fn send_during_secondary_retry(foreground: ForegroundSend) {
     assert!(observed.presentation.header.capabilities.can_send);
     assert!(relay.attempted_events.lock().unwrap().len() > attempts_before);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_start_publishes_another_groups_send_before_a_retained_secondary_ack() {
+    use cgka_traits::storage::OutboundFanoutStorage;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://healthy.example")
+        .with_test_relay_client(relay.clone());
+    let mut setup = app.client("alice").await.unwrap();
+    let a = setup
+        .create_group_with_options(
+            "retained secondary",
+            &[],
+            AppCreateGroupOptions {
+                relays: Some(vec![
+                    "wss://index.example".into(),
+                    "wss://primary.example".into(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let b = setup
+        .create_group("healthy", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    app.record_group_push_gossip_announce(
+        "alice",
+        &hex::encode(a.as_slice()),
+        crate::notifications::unix_now_ms(),
+        None,
+    )
+    .unwrap();
+    relay.make_endpoints_unavailable(&["wss://index.example"]);
+    let sent = setup.send(&a, b"accepted on the primary").await.unwrap();
+    let source = app
+        .timeline_message("alice", &hex::encode(a.as_slice()), &sent.message_ids[0])
+        .unwrap()
+        .unwrap()
+        .source_message_id_hex
+        .unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let mut fanout = storage
+        .list_outbound_fanouts_for_group(&a)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            f.published_message_id()
+                .is_some_and(|id| hex::encode(id.as_slice()) == source)
+        })
+        .expect("group A must retain the exact event its primary relay accepted");
+    assert_eq!(fanout.outcome().accepted_targets, 1);
+    assert_eq!(fanout.request().required_acks, 1);
+    assert_eq!(fanout.wake_targets_for_restored_connectivity(), 1);
+    setup.runtime.put_outbound_fanout(&fanout).unwrap();
+    drop(setup);
+
+    relay.make_endpoints_unavailable(&[]);
+    relay.block_indexer_publish.store(true, Ordering::SeqCst);
+    relay.block_next_subscribe();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe_events();
+    runtime.reconcile_accounts().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), relay.wait_for_blocked_subscribe())
+        .await
+        .expect("startup must reach activation");
+    let accepted = runtime
+        .submit_text(
+            "alice",
+            &b,
+            "send during startup".into(),
+            "startup-b".into(),
+        )
+        .await
+        .unwrap();
+    let attempts = relay.attempted_event_ids().len();
+    relay.release_subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        relay.indexer_publish_started.notified(),
+    )
+    .await
+    .expect("the due secondary must be retried after activation");
+    assert!(relay.attempted_event_ids()[attempts..].contains(&source));
+    let b_hex = hex::encode(b.as_slice());
+    let published = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(source) = app
+                .timeline_message("alice", &b_hex, &accepted.message_id_hex)
+                .unwrap()
+                .and_then(|row| row.source_message_id_hex)
+            {
+                break source;
+            }
+            events.recv().await.expect("runtime event stream closed");
+        }
+    })
+    .await;
+    let before_release = relay.published_event_ids();
+    relay.block_indexer_publish.store(false, Ordering::SeqCst);
+    relay.indexer_publish_release.notify_waiters();
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        // Tail retirement changes the outbox but does not emit a runtime event.
+        let mut probe = tokio::time::interval(Duration::from_millis(10));
+        while storage
+            .outbound_fanout(fanout.message_id())
+            .unwrap()
+            .is_some()
+        {
+            probe.tick().await;
+        }
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    let published = published.expect("group B must publish before group A's secondary ACK");
+    assert!(before_release.contains(&published));
+    assert_eq!(before_release.iter().filter(|id| *id == &source).count(), 1);
+    settled.expect("the secondary ACK must retire group A's retained fanout without a host wake");
+    assert_eq!(
+        relay
+            .published_event_ids()
+            .iter()
+            .filter(|id| *id == &source)
+            .count(),
+        2
+    );
+}

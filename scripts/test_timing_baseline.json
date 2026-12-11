@@ -193,7 +193,7 @@
       "sleep": 1
     },
     "crates/marmot-app/src/runtime/account_worker/tests/local_submission_queue_tests.rs": {
-      "sleep": 4,
+      "sleep": 3,
       "short_timeout": 1
     },
     "crates/marmot-app/src/runtime/account_worker/tests/publication_progress_tests.rs": {

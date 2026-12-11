@@ -533,9 +533,11 @@ impl PacedNovelDeliveryStream {
                         continue;
                     }
                     if let Some((index, event)) = events.next() {
-                        relay.deliver_relay_event(&endpoint, &subscription_id, &event);
+                        // Count the delivery before handing it to the relay: a concurrent
+                        // publication must not mistake the final event for remaining budget.
                         sent_in_batch += 1;
-                        sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        sent.store(sent_in_batch, std::sync::atomic::Ordering::Release);
+                        relay.deliver_relay_event(&endpoint, &subscription_id, &event);
                         if index == 1
                             && let Some(notify) = &first_sent
                         {
@@ -557,6 +559,348 @@ impl PacedNovelDeliveryStream {
         self.task.await.unwrap();
         self.sent.load(std::sync::atomic::Ordering::Acquire)
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_drain_services_commands_before_due_session_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let (chat, maintenance_group) = {
+        let fixture = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut client = fixture.client("alice").await.unwrap();
+        let chat = client
+            .create_group("send", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let maintenance_group = client
+            .create_group("maintenance", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        client
+            .schedule_manual_self_update(&maintenance_group)
+            .unwrap();
+        let session = client.runtime.session();
+        let mut owed = session
+            .maintenance_obligations_for_group(&maintenance_group)
+            .unwrap()
+            .pop()
+            .unwrap();
+        owed.phase = cgka_traits::MaintenancePhase::Retry;
+        session.put_maintenance_obligation(&owed).unwrap();
+        (chat, maintenance_group)
+    };
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let runtime = crate::MarmotAppRuntime::new(app);
+    let startup = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(startup.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), startup.wait())
+        .await
+        .unwrap();
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    // Fill the command prefix past the scheduled-work fairness threshold.
+    for index in 0..SCHEDULED_FAIRNESS_TURN_LIMIT + 2 {
+        let (respond, _response) = oneshot::channel();
+        commands
+            .send(AccountWorkerCommand::SetGroupArchived {
+                group_id: chat.clone(),
+                archived: index % 2 == 0,
+                respond,
+            })
+            .await
+            .unwrap();
+    }
+    let (respond, sent) = oneshot::channel();
+    commands
+        .send(AccountWorkerCommand::SendMessage {
+            enqueued_at: PerformanceTimer::start(),
+            queued: None,
+            group_id: chat.clone(),
+            payload: b"before background maintenance".to_vec(),
+            respond,
+        })
+        .await
+        .unwrap();
+    crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
+        .await
+        .unwrap();
+    startup.wait().await;
+    let sent = timeout(Duration::from_secs(5), sent)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
+        .unwrap()
+        .id
+        .clone();
+    let message = runtime
+        .timeline_message("alice", &hex::encode(&chat), &sent.message_ids[0])
+        .unwrap()
+        .unwrap();
+    let order = message.source_message_id_hex.as_deref() == Some(first.as_str());
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        let mut tick = interval(Duration::from_millis(10));
+        while runtime
+            .group_mls_state("alice", &maintenance_group)
+            .await
+            .unwrap()
+            .epoch
+            == 0
+        {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("the deferred self-update publishes after startup");
+    runtime.shutdown_and_close().await.unwrap();
+    assert!(
+        order,
+        "maintenance published ahead of a command during the initial drain"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_handoff_publishes_an_owed_send_before_later_commands() {
+    let (_dir, _, relay, app, group, _, _) = setup_continuous_delivery_catch_up_fixture(0).await;
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut updates = runtime.subscribe_events();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(barrier.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), barrier.wait())
+        .await
+        .unwrap();
+
+    // Model a committed outbox row whose wake predates the worker's watch.
+    app.admit_local_message(
+        "alice",
+        &group,
+        "owed-at-handoff".into(),
+        crate::local_submissions::LocalMessageRequest {
+            content: "owed at handoff".into(),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    let direct_send = |text: &str| {
+        let (respond, response) = oneshot::channel();
+        commands
+            .try_send(AccountWorkerCommand::SendMessage {
+                enqueued_at: PerformanceTimer::start(),
+                queued: None,
+                group_id: group.clone(),
+                payload: text.as_bytes().to_vec(),
+                respond,
+            })
+            .unwrap();
+        response
+    };
+    let (entered, release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    let earlier = direct_send("queued before handoff");
+    crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
+        .await
+        .unwrap();
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let later = direct_send("queued after handoff");
+    release.notify_one();
+
+    let publication_order = timeout(Duration::from_secs(5), async {
+        earlier.await.unwrap().unwrap();
+        later.await.unwrap().unwrap();
+        let query = crate::TimelineMessageQuery {
+            group_id_hex: Some(hex::encode(&group)),
+            ..Default::default()
+        };
+        loop {
+            let page = app
+                .timeline_messages_with_query("alice", query.clone())
+                .unwrap();
+            let source = |text| {
+                page.messages
+                    .iter()
+                    .find(|row| row.plaintext == text)
+                    .and_then(|row| row.source_message_id_hex.as_deref())
+            };
+            if let (Some(earlier), Some(owed), Some(later)) = (
+                source("queued before handoff"),
+                source("owed at handoff"),
+                source("queued after handoff"),
+            ) {
+                let ids = relay.published_event_ids();
+                let position = |id| ids.iter().position(|published| published == id).unwrap();
+                break [position(earlier), position(owed), position(later)];
+            }
+            updates.recv().await.unwrap();
+        }
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    let [earlier, owed, later] = publication_order.expect("all three sends publish");
+    assert!(
+        earlier < owed && owed < later,
+        "relay order: {earlier}, {owed}, {later}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_drain_services_a_durable_send_before_going_quiet() {
+    let (_dir, _, relay, app, group, events, texts) =
+        setup_continuous_delivery_catch_up_fixture(128).await;
+    let group_id_hex = hex::encode(group.as_slice());
+    // Leave the inbox reply incomplete so a temporary gap in the group
+    // stream cannot look like settled inventory. Answer group EOSE normally
+    // so the producer's messages arrive on a live group subscription.
+    relay.hold_replies(Some(|subscription, _| {
+        matches!(
+            subscription,
+            transport_nostr_adapter::NostrSubscription::AccountInbox { .. }
+        )
+    }));
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut updates = runtime.subscribe_events();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(barrier.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), barrier.wait())
+        .await
+        .unwrap();
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    let (respond, mut caught_up) = oneshot::channel();
+    commands
+        .try_send(AccountWorkerCommand::CatchUp { respond })
+        .unwrap();
+    let (respond, mut network_settled) = oneshot::channel();
+    commands
+        .try_send(AccountWorkerCommand::NetworkStartupSettled { respond })
+        .unwrap();
+    crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
+        .await
+        .unwrap();
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while !relay
+            .accepted_subscriptions()
+            .iter()
+            .any(|subscription| subscription.carries_group(&group))
+        {
+            tick.tick().await;
+        }
+    })
+    .await
+    .unwrap();
+    relay.replies_handled().await;
+    let (endpoint, subscription_id) = active_group_subscription(&relay, &group);
+    let total = events.len();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let producer = PacedNovelDeliveryStream::spawn(PacedNovelDeliveryConfig {
+        app: app.clone(),
+        relay: relay.clone(),
+        endpoint,
+        subscription_id,
+        group_id_hex: group_id_hex.clone(),
+        events,
+        batch_texts: texts.into_iter().collect(),
+        initial_sent: 0,
+        first_sent: Some(started.clone()),
+    });
+    let sent_during_startup = timeout(Duration::from_secs(5), async {
+        started.notified().await;
+        let send = runtime
+            .submit_text(
+                "alice",
+                &group,
+                "send during initial drain".into(),
+                "startup-drain".into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                network_settled.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "startup settled before durable send admission"
+        );
+        loop {
+            if let Some(source) = app
+                .timeline_message("alice", &group_id_hex, &send.message_id_hex)
+                .unwrap()
+                .and_then(|row| row.source_message_id_hex)
+            {
+                assert!(relay.published_event_ids().contains(&source));
+                break (
+                    matches!(
+                        network_settled.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ),
+                    matches!(
+                        caught_up.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ),
+                    producer.sent_count(),
+                );
+            }
+            updates.recv().await.unwrap();
+        }
+    })
+    .await;
+    producer.stop().await;
+    relay.hold_replies(None);
+    relay.answer_held_replies().await;
+    if matches!(sent_during_startup, Ok((true, true, _))) {
+        timeout(Duration::from_secs(5), caught_up)
+            .await
+            .expect("catch-up did not settle once the relay went quiet")
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), network_settled)
+            .await
+            .expect("network startup did not settle once the relay went quiet")
+            .unwrap();
+    }
+    runtime.shutdown_and_close().await.unwrap();
+    let (network_waiting, catch_up_waiting, delivered) =
+        sent_during_startup.expect("send did not publish during the initial relay drain");
+    assert!(
+        network_waiting,
+        "network startup settled before publication"
+    );
+    assert!(catch_up_waiting, "catch-up answered before publication");
+    assert!(
+        delivered < total,
+        "all relay deliveries ran before publication"
+    );
 }
 
 /// Continuous deliveries arriving faster than `EOSE_QUIET_WAIT` (100ms) must
@@ -789,10 +1133,11 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     runtime
         .shared_services()
         .set_next_catch_up_barrier(&alice, pin.clone());
-    let catch_up = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.catch_up_accounts().await }
-    });
+    let (respond, catch_up) = oneshot::channel();
+    let catch_up = Arc::new(catch_up);
+    commands
+        .try_send(AccountWorkerCommand::CatchUp { respond })
+        .unwrap();
     timeout(Duration::from_secs(15), pin.wait())
         .await
         .expect("catch-up enters its hold");
@@ -858,37 +1203,64 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     });
 
     let published_before = relay.published_events.lock().unwrap().len();
+    // Sample both independent clocks at relay acceptance. A window refresh can
+    // be NotReady during a slice, and a suspended receiver may wake even later.
+    let (report, mut publications) = tokio::sync::mpsc::unbounded_channel();
+    *relay.on_published.lock().unwrap() = Some(Box::new({
+        let sent = producer.sent.clone();
+        let catch_up = catch_up.clone();
+        move |event| {
+            if event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE {
+                let _ = report.send((
+                    event.id.clone(),
+                    sent.load(std::sync::atomic::Ordering::Acquire),
+                    catch_up.is_empty(),
+                ));
+            }
+        }
+    }));
     pin.wait().await;
 
-    // The durable local submission must publish while novel deliveries are
-    // still arriving and BEFORE the catch-up responder replies.
+    // The projected row identifies the durable send; it does not timestamp it.
     let durable_published = timeout(Duration::from_secs(15), async {
-        loop {
-            if window.snapshot.page.page().messages.iter().any(|row| {
-                row.message_id_hex == accepted.message_id_hex && row.source_message_id_hex.is_some()
-            }) {
-                break;
+        let source_id = loop {
+            if let Some(source_id) = window
+                .snapshot
+                .page
+                .page()
+                .messages
+                .iter()
+                .find(|row| row.message_id_hex == accepted.message_id_hex)
+                .and_then(|row| row.source_message_id_hex.as_ref())
+            {
+                break source_id;
             }
             window.snapshot = window.recv().await.unwrap().unwrap();
+        };
+        loop {
+            let (id, sent, catch_up_pending) = publications.recv().await.unwrap();
+            if &id == source_id {
+                break (id, sent, catch_up_pending);
+            }
         }
     })
     .await;
-    let sent_at_durable = producer.sent_count();
-    let catch_up_finished_before_durable = catch_up.is_finished();
     let observations = probe.observations.lock().unwrap().clone();
     drop(probe_guard);
+    *relay.on_published.lock().unwrap() = None;
+    let catch_up = Arc::try_unwrap(catch_up).unwrap();
 
     let total_sent = producer.stop().await;
     relay.replies_handled().await;
 
-    durable_published
+    let (durable_source_id, sent_at_durable, catch_up_pending_at_durable) = durable_published
         .expect("durable local send submitted mid-drain must publish between catch-up slices");
     assert!(
         sent_at_durable < total_novel_budget,
         "durable send must publish while novel deliveries are still arriving ({sent_at_durable}/{total_novel_budget})"
     );
     assert!(
-        !catch_up_finished_before_durable,
+        catch_up_pending_at_durable,
         "durable local send must publish before the catch-up responder replies"
     );
 
@@ -924,15 +1296,6 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     );
 
     // Verify #2849 same-group publish order: direct predecessor published before durable send.
-    let durable_source_id = window
-        .snapshot
-        .page
-        .page()
-        .messages
-        .iter()
-        .find(|row| row.message_id_hex == accepted.message_id_hex)
-        .and_then(|row| row.source_message_id_hex.clone())
-        .expect("durable send has published source message id");
     let direct_source_id = window
         .snapshot
         .page

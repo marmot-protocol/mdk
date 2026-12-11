@@ -3339,12 +3339,11 @@ impl<S: StorageProvider> Engine<S> {
         // Durable retirement: rows last observed current before the retained
         // horizon can no longer carry acceptable traffic. (The in-memory map
         // stays session-scoped; its growth is tracked separately as #896.)
-        if let Ok(policy) = self.convergence_policy_for_group_ungated(group_id) {
-            let cutoff = EpochId(
-                source_epoch
-                    .0
-                    .saturating_sub(policy.convergence.max_rewind_commits),
-            );
+        if source_epoch != EpochId(0)
+            && let Ok(policy) = self.convergence_policy_for_group_ungated(group_id)
+            && source_epoch.0 > policy.convergence.max_rewind_commits
+        {
+            let cutoff = EpochId(source_epoch.0 - policy.convergence.max_rewind_commits);
             let _ = self
                 .storage
                 .delete_transport_group_routes_below_epoch(group_id, cutoff);
