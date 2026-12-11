@@ -106,7 +106,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `TimelineUpdateTrigger::CustomEvent` (never folding onto a target message like reactions/deletes) and are queryable
   by kind through `AppMessageQuery::kinds`.
 - The automatic post-quantum `ReInit` upgrade (mdk#3976) is MDK policy. `MarmotAppConfig::reinit_auto_upgrade_tiers`
-  (default: both tiers) goes to the session runtime at open; the upgrade and the `0x8010` capability both
+  (default: direct messages only; multi-member groups wait for mdk#4199) goes to the session runtime at open; the upgrade and the `0x8010` capability both
   stay behind the `supported_ciphersuites` gate (#3973), so a device with no suite a `ReInit` may upgrade to
   advertises and upgrades nothing (`reinit_upgrades_configured`). `observe_event` drops kinds 462/463: no row,
   summary, unread count or notification. The device that runs Phase 2 learns of the successor only from maintenance

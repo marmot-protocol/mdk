@@ -5,9 +5,5 @@
 
 ### Added
 
-- **Post-quantum upgrade of multi-member groups (`marmot-app`)**: a `ReInit`'s Phase 2 now puts the successor's ratchet tree on Blossom when the inline Welcome would pass 64 KiB or a relay's limit, choosing the mode the way a founding create does, and members join through the existing ratchet-tree fetch. Large post-quantum groups can therefore upgrade themselves (#4191).
+- **Post-quantum upgrade of multi-member groups (`marmot-app`)**: a `ReInit`'s Phase 2 now puts the successor's ratchet tree on Blossom when the inline Welcome would pass 64 KiB or a relay's limit, choosing the mode the way a founding create does, and members join through the existing ratchet-tree fetch. Large post-quantum groups can therefore upgrade themselves once a host turns the multi-member tier on; it stays off by default until the automatic upgrade checks Phase 2 can be delivered before committing (#4199) (#4191).
 - `marmot-session`: `AccountDeviceRuntime::set_reinit_phase2_by_host` and the Phase 2 steps a host drives (`take_owed_reinit_phase2`, `measure_reinit_phase2_inline_welcomes`, `prepare_reinit_phase2_reference`, `commit_prepared_reinit_phase2`, `abort_prepared_reinit_phase2`, `reinit_phase2_failed`); `AccountDeviceEffects::absorb_account_effects` is public (#4191).
-
-### Changed
-
-- **`marmot-app`**: `MarmotAppConfig::reinit_auto_upgrade_tiers` now defaults to both tiers, so multi-member groups upgrade too once a device is configured for a post-quantum ciphersuite (the default-off #3973 gate) (#4191).

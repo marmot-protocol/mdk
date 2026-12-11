@@ -245,10 +245,12 @@ pub struct MarmotAppConfig {
     /// strongest suite in `supported_ciphersuites`, in the groups it
     /// administers (mdk#3976). Those suites are the post-quantum rollout gate
     /// (#3973): a device configured only for `0x0001` upgrades nothing, and
-    /// advertises no `0x8010`, whatever this says. Both tiers are on by
-    /// default: a multi-member group's Phase 2 Welcome carries the ratchet
-    /// tree by reference through Blossom when inline would pass 64 KiB or a
-    /// relay's limit, as a founding create's does (mdk#4191).
+    /// advertises no `0x8010`, whatever this says. By default 1:1 direct
+    /// messages upgrade and multi-member groups wait. A multi-member group's
+    /// Phase 2 Welcome carries the ratchet tree by reference through Blossom
+    /// when inline would pass 64 KiB or a relay's limit (mdk#4191), but the
+    /// automatic upgrade does not yet check before its Phase 1 Commit that
+    /// Phase 2 can be delivered (mdk#4199).
     pub reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers,
     /// Policy governing legacy `kind 444` Welcome rumors on receive.
     /// Defaults to [`cgka_traits::peeler::WelcomeReceivePolicy::Transitional`]
@@ -310,7 +312,10 @@ impl Default for MarmotAppConfig {
             dev_fail_published_app_message_acknowledgement: false,
             directory_search_fallback_seeds: Vec::new(),
             supported_ciphersuites: Vec::new(),
-            reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::all(),
+            reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers {
+                direct_messages: true,
+                multi_member_groups: false,
+            },
             welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy::Transitional,
             require_push_v2_only: false,
         }

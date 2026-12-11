@@ -17,10 +17,10 @@ fn app(dir: &tempfile::TempDir, config: MarmotAppConfig) -> MarmotApp {
 
 /// With the gate off (the default `[0x0001]`), a device advertises no
 /// `0x8010`, so no group can find its leaf ready for an upgrade, and its
-/// runtime has no suite to upgrade to. Both tiers default on, so the gate
-/// alone decides whether anything upgrades.
+/// runtime has no suite to upgrade to. The tiers default to 1:1 direct
+/// messages only.
 #[tokio::test]
-async fn the_default_config_advertises_no_reinit_component_and_enables_both_tiers() {
+async fn the_default_config_advertises_no_reinit_component_and_upgrades_only_direct_messages() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(&dir, MarmotAppConfig::white_noise());
     assert!(
@@ -34,7 +34,10 @@ async fn the_default_config_advertises_no_reinit_component_and_enables_both_tier
     );
     assert_eq!(
         client.runtime.reinit_auto_upgrade_tiers(),
-        ReInitAutoUpgradeTiers::all()
+        ReInitAutoUpgradeTiers {
+            direct_messages: true,
+            multi_member_groups: false,
+        }
     );
 }
 
