@@ -2581,6 +2581,7 @@ fn schedule_plain_reaper(state: &Arc<Mutex<DirectoryRelayPlaneState>>) {
                 }
                 (expired, next_wake)
             };
+            drop(state);
             shutdown_connections(expired).await;
             match next_wake {
                 Some(next) => wake_at = next,
@@ -2731,12 +2732,9 @@ async fn fetch_plain_query_on_endpoint(
         if !recovered {
             return None;
         }
-        let remaining = redial_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
         let guard = entry.slot.read().await;
-        if !guard.healthy {
+        let remaining = redial_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || !guard.healthy {
             return None;
         }
         reply_generation = guard.generation;
