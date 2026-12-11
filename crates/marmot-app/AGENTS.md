@@ -391,7 +391,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `retain_effect_projection`) and when read. Records go after a week or past 4,096, so a feature also acts on a
   withdrawn message with no record, which may be of any kind.
 - Share the account's `ML-DSA-44` seed with linked devices as kind 478 only through `src/client/account_pq_seed.rs`
-  (mdk#4174, marmot#556), only in a post-quantum device group (`0x0020..=0x0022`); a classical one never carries it.
+  (mdk#4174, marmot#556), only in a post-quantum device group (`marmot_session::is_post_quantum_ciphersuite_id`); a classical one never carries it.
   A device sends it, pinned to the epoch whose tags it read, only to the active devices it linked whose leaf carries
   another `0x8011` key, only while its own leaf carries the key the seed derives and it holds the account's key itself,
   and repeats it after an hour, backing off to a day. Accept one only from the slot the own entry names in `linked_by`,

@@ -872,7 +872,8 @@ impl MaintenanceTiming {
 /// group on `group_ciphersuite` to, if any. A device whose configured suites
 /// give the classical default no target never upgrades a group (#3973).
 pub fn reinit_upgrade_target(group_ciphersuite: u16, supported: &[u16]) -> Option<u16> {
-    use cgka_engine::reinit::{ciphersuite_security_rank, is_allowed_reinit_upgrade};
+    use cgka_engine::ciphersuite_security_rank;
+    use cgka_engine::reinit::is_allowed_reinit_upgrade;
     let current = cgka_engine::Ciphersuite::try_from(group_ciphersuite).ok()?;
     supported
         .iter()

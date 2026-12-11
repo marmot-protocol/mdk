@@ -64,6 +64,7 @@ pub use session::{AccountDeviceSession, IngestEffects};
 // the engine (mdk#2602).
 pub use cgka_engine::engine::preferred_ciphersuite_ids;
 pub use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+pub use cgka_engine::{is_post_quantum_ciphersuite_id, known_secondary_ciphersuite_ids};
 pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,
