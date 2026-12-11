@@ -14,10 +14,10 @@
 //!   [`MarmotApp::adopt_relay_list_replication_event`] before anything sends
 //!   it, and a newer list a read finds is adopted the same way: every relay
 //!   owes the newer list instead, and a newer NIP-65 list decides which
-//!   relays count as advertised. Nothing here signs a list from cached
-//!   declarations, except a kind no relay serves while rebuilding a lost
-//!   record. Resending an exact signed list is always safe: a relay holding
-//!   a newer one keeps it.
+//!   relays count as advertised. Newer means a later `created_at`, or the
+//!   lower id at the same one, as relays decide. Nothing here signs a list.
+//!   Resending an exact signed list is always safe: a relay holding a newer
+//!   one keeps it.
 //! - **One lock.** Every read-modify-write of the record and its backoff
 //!   holds `MarmotAppInner::relay_list_replication`, and network work runs
 //!   outside it: a pass applies what a read observed to the record as it is
@@ -26,8 +26,10 @@
 //!   a relay the current NIP-65 list advertises serves both current lists
 //!   ([`MarmotApp::replicate_relay_lists`] answers
 //!   [`RelayListAvailability::Served`]). It waits on this pass's backoff, from
-//!   one second doubling to an hour, without an attempt limit. A confirmed
-//!   setup whose record is missing rebuilds it from what the relays serve.
+//!   one second doubling to an hour, without an attempt limit.
+//! - **No record, no check.** A confirmed setup without a readable record
+//!   (one from before mdk#4202, or a damaged file) has no signed lists to
+//!   verify or resend, so it finishes on its acknowledgements as before.
 //! - **After setup.** The worker's maintenance runs the same pass at
 //!   [`MarmotApp::relay_list_replication_due_at`], so a relay that was down
 //!   at setup gets the lists when it comes back, across restarts. The
@@ -52,10 +54,7 @@ use transport_nostr_adapter::{
 };
 use transport_nostr_peeler::NostrTransportEvent;
 
-use crate::key_package_records::publish_endpoints_from_bootstrap;
-use crate::{
-    AccountRelayListBootstrap, AccountRelayListStatus, AppError, MarmotApp, relay_endpoint_key,
-};
+use crate::{AppError, MarmotApp, relay_endpoint_key};
 
 /// How long one read of the relays may take before what it has not heard is
 /// unknown.
@@ -155,20 +154,14 @@ impl Replication {
         self.events.iter().find(|event| event.kind == kind)
     }
 
-    fn endpoints(&self) -> Vec<TransportEndpoint> {
-        self.targets
-            .iter()
-            .map(|target| target.endpoint.clone())
-            .collect()
-    }
-
-    /// Record `event` when it is newer than the recorded list of its kind:
+    /// Record `event` when relays would keep it over the recorded list of
+    /// its kind (a later `created_at`, or the lower id at the same one):
     /// every relay owes it now, and a NIP-65 list names the advertised relays.
     fn adopt(&mut self, event: NostrTransportEvent) {
-        if self
-            .event(event.kind)
-            .is_some_and(|current| current.created_at >= event.created_at)
-        {
+        if self.event(event.kind).is_some_and(|current| {
+            (current.created_at, std::cmp::Reverse(&current.id))
+                >= (event.created_at, std::cmp::Reverse(&event.id))
+        }) {
             return;
         }
         let kind = event.kind;
@@ -364,67 +357,6 @@ impl MarmotApp {
                     .all(|kind| replication.event(*kind).is_some())
             })
             .map(|replication| replication.events))
-    }
-
-    /// Whether a readable replication record exists; an unreadable one is
-    /// removed, so setup rebuilds it.
-    pub(crate) fn relay_list_replication_recorded(&self, label: &str) -> Result<bool, AppError> {
-        let _state = self.relay_list_replication_state();
-        Ok(self.load_relay_list_replication(label)?.is_some())
-    }
-
-    /// Rebuild the record of a confirmed generated setup that has none (one
-    /// from before mdk#4202, or unreadable) from the newest lists the route
-    /// and advertised relays serve. A kind is signed afresh from the cached
-    /// `status` only when every one of those relays answered without it.
-    /// Fails, for setup to retry, while a kind is missing and some relay has
-    /// not answered.
-    pub(crate) async fn rebuild_relay_list_replication(
-        &self,
-        label: &str,
-        bootstrap: &AccountRelayListBootstrap,
-        status: &AccountRelayListStatus,
-    ) -> Result<(), AppError> {
-        let account = self.account_home().account(label)?;
-        let route = self.publish_route_including_requested(
-            &account.account_id_hex,
-            publish_endpoints_from_bootstrap(bootstrap),
-        );
-        let mut replication = Replication::new(&route, &bootstrap.default_relays);
-        let read = self
-            .read_relay_lists(&account.account_id_hex, replication.endpoints())
-            .await;
-        replication.observe(&account.account_id_hex, &read.records);
-        let missing = LIST_KINDS
-            .into_iter()
-            .filter(|kind| replication.event(*kind).is_none())
-            .collect::<Vec<_>>();
-        let finished = read
-            .finished
-            .iter()
-            .map(relay_endpoint_key)
-            .collect::<BTreeSet<_>>();
-        let all_answered = replication
-            .targets
-            .iter()
-            .all(|target| finished.contains(&relay_endpoint_key(&target.endpoint)));
-        if !missing.is_empty() && !all_answered {
-            self.relay_list_replication_state().back_off(self, label);
-            return Err(AppError::Publish(
-                "could not establish the account's current relay lists to resume setup".into(),
-            ));
-        }
-        {
-            let mut state = self.relay_list_replication_state();
-            if self.load_relay_list_replication(label)?.is_none() {
-                self.store_relay_list_replication(label, Some(&replication))?;
-            }
-            state.backoff.remove(label);
-        }
-        // Signing adopts each new list into the record just stored.
-        self.sign_relay_lists_from_status(label, status, &missing)
-            .await?;
-        Ok(())
     }
 
     /// When maintenance should next run [`Self::replicate_relay_lists`], in
@@ -624,7 +556,7 @@ impl MarmotApp {
         match serde_json::from_slice(&bytes) {
             Ok(replication) => Ok(Some(replication)),
             // Unreadable owed work cannot be done; drop it rather than fail
-            // every pass. Setup then rebuilds it.
+            // every pass.
             Err(_) => {
                 tracing::warn!(
                     target: "marmot_app",
@@ -664,5 +596,48 @@ impl RelayListReplicationState {
             .saturating_mul(1_u64 << failed_passes.saturating_sub(1).min(16))
             .min(RETRY_MAX_SECS);
         *next_attempt_at = crate::unix_now_seconds().saturating_add(wait);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inbox_list(id: &str, created_at: u64) -> NostrTransportEvent {
+        NostrTransportEvent {
+            id: id.repeat(32),
+            pubkey: "aa".repeat(32),
+            created_at,
+            kind: KIND_MARMOT_INBOX_RELAY_LIST,
+            tags: Vec::new(),
+            content: String::new(),
+            sig: None,
+        }
+    }
+
+    /// Relays keep the lower id of two lists signed in the same second, so
+    /// replication owes that one whichever it learns of first; a later list
+    /// still replaces either.
+    #[test]
+    fn a_same_second_tie_keeps_the_lower_id_in_either_order() {
+        let route = [TransportEndpoint("wss://relay.example".into())];
+        for order in [["bb", "aa"], ["aa", "bb"]] {
+            let mut replication = Replication::new(&route, &route);
+            for id in order {
+                replication.adopt(inbox_list(id, 100));
+            }
+            assert_eq!(
+                replication.event(KIND_MARMOT_INBOX_RELAY_LIST).unwrap().id,
+                "aa".repeat(32),
+                "learned in order {order:?}"
+            );
+        }
+        let mut replication = Replication::new(&route, &route);
+        replication.adopt(inbox_list("aa", 100));
+        replication.adopt(inbox_list("bb", 101));
+        assert_eq!(
+            replication.event(KIND_MARMOT_INBOX_RELAY_LIST).unwrap().id,
+            "bb".repeat(32)
+        );
     }
 }

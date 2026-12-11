@@ -203,7 +203,8 @@ requires acknowledgements from its operational relays. Generated setup also read
 acknowledgement alone is not availability. Each relay on the route or in the NIP-65 list that has not been seen serving
 a list keeps owing it, across restarts: setup and then account maintenance resend the signed event to a relay whose read
 finished without it, read back once on each start and then at most hourly, and stop once every relay serves it. A newer
-list the account signs becomes the one owed (mdk#4202).
+list the account signs becomes the one owed. A setup already past its bootstrap publication when the app upgraded has
+no recorded lists, and finishes on its acknowledgements as before (mdk#4202).
 
 Interactive sign-in keeps a notice before initial KeyPackage publication: signing
 in alone does not restore existing chats or messages. The historical `SingleDevice`

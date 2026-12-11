@@ -6565,6 +6565,56 @@ async fn confirmed_bootstrap_retry_republishes_public_indexer_copies() {
     runtime.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_indexer_copy_preserves_directional_nip65_roles() {
+    let directory = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(directory.path())
+        .create_nostr_account_for_setup()
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example")
+        .with_test_relay_client(relay);
+    let mut status = app
+        .publish_generated_account_bootstrap(
+            &account.label,
+            AccountRelayListBootstrap::new(
+                vec![TransportEndpoint("wss://relay.example".into())],
+                vec![TransportEndpoint("wss://relay.example".into())],
+            ),
+            &UserProfileMetadata::default(),
+        )
+        .await
+        .unwrap()
+        .status;
+    // A setup from before the replication record (mdk#4202) signs its copy
+    // from the cache.
+    app.account_home()
+        .set_relay_list_replication(&account.label, None)
+        .unwrap();
+    status.nip65.read_relays = vec!["wss://read.example".into()];
+    status.nip65.write_relays = vec!["wss://write.example".into()];
+    status.nip65.relays = status.nip65.write_relays.clone();
+    let copy = app
+        .prepare_generated_account_indexer_copy(
+            &account.label,
+            &status,
+            &UserProfileMetadata::default(),
+            &[TransportEndpoint("wss://index.example".into())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let relays = parse_nip65_relay_set(&copy.events[0]);
+    assert_eq!(
+        relays.read_relays,
+        vec![TransportEndpoint("wss://read.example".into())]
+    );
+    assert_eq!(
+        relays.write_relays,
+        vec![TransportEndpoint("wss://write.example".into())]
+    );
+}
+
 /// A resumed indexer copy carries the exact relay lists setup recorded, even
 /// when the cached declarations differ: lists signed again from the cache
 /// could supersede a newer one (mdk#4202).

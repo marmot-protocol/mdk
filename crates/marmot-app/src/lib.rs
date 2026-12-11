@@ -446,6 +446,8 @@ pub use transport_nostr::{
     RelayPlaneHealth, RelayRollupEntry, RelayTelemetryRollup, RelayTelemetrySnapshot,
     retired_relay_hosts,
 };
+#[cfg(test)]
+use transport_nostr_adapter::parse_nip65_relay_set;
 pub use transport_nostr_adapter::{
     DurationHistogramSnapshot, HistogramBucket, NostrAdapterMetrics, RelayDeliverySpread,
     RelayDeliveryStats, RelayLabelResolution, RelayLatencyStats, RelayRefusalStats,
@@ -3334,59 +3336,8 @@ impl MarmotApp {
         })
     }
 
-    /// Sign fresh lists of `kinds` (10002 and 10050) declaring `status`'s
-    /// relays, with their read and write roles, after this account's
-    /// timestamp floor.
-    pub(crate) async fn sign_relay_lists_from_status(
-        &self,
-        label: &str,
-        status: &AccountRelayListStatus,
-        kinds: &[u64],
-    ) -> Result<Vec<NostrTransportEvent>, AppError> {
-        let operational = status
-            .bootstrap_relays
-            .iter()
-            .cloned()
-            .map(TransportEndpoint)
-            .collect::<Vec<_>>();
-        let account = self.account_home().account(label)?;
-        let nostr_signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
-        let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
-        let mut events = Vec::with_capacity(kinds.len());
-        for kind in kinds {
-            let event = match *kind {
-                KIND_NIP65_RELAY_LIST => NostrNip65RelayListPublication {
-                    account_id: account_id.clone(),
-                    relays: nip65_relay_set_from_state(&status.nip65),
-                    publish_endpoints: operational.clone(),
-                }
-                .to_event()?,
-                _ => NostrAccountRelayListPublication {
-                    account_id: account_id.clone(),
-                    list_kind: NostrAccountRelayListKind::Inbox,
-                    relays: status
-                        .inbox
-                        .relays
-                        .iter()
-                        .cloned()
-                        .map(TransportEndpoint)
-                        .collect(),
-                    publish_endpoints: operational.clone(),
-                }
-                .to_event()?,
-            };
-            events.push(
-                self.sign_replaceable_identity_event(label, nostr_signer.clone(), &event)
-                    .await?,
-            );
-        }
-        Ok(events)
-    }
-
-    /// Copy the recorded relay lists and a freshly signed profile to public
-    /// indexers after a confirmed setup phase is resumed. This does not
-    /// republish the operational bootstrap. `None` when there are no indexers
-    /// or no recorded lists.
+    /// Rebuild replaceable public directory records after a confirmed setup
+    /// phase is resumed. This does not republish the operational bootstrap.
     pub(crate) async fn prepare_generated_account_indexer_copy(
         &self,
         label: &str,
@@ -3424,11 +3375,41 @@ impl MarmotApp {
         let signer = self.account_signer_for_summary(&account)?;
         let nostr_signer = signer.as_nostr_signer();
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
+        let mut events = Vec::with_capacity(3);
         // Copy the exact lists generated setup recorded (mdk#4202): lists
         // signed again from the cache could supersede a newer declaration.
-        let Some(mut events) = self.recorded_relay_lists(label)? else {
-            return Ok(None);
-        };
+        // Without a record (a setup from before it), sign them as before.
+        if let Some(recorded) = self.recorded_relay_lists(label)? {
+            events.extend(recorded);
+        } else {
+            let nip65_event = NostrNip65RelayListPublication {
+                account_id: account_id.clone(),
+                relays: nip65_relay_set_from_state(&status.nip65),
+                publish_endpoints: operational.clone(),
+            }
+            .to_event()?;
+            events.push(
+                self.sign_replaceable_identity_event(label, nostr_signer.clone(), &nip65_event)
+                    .await?,
+            );
+            let inbox_event = NostrAccountRelayListPublication {
+                account_id: account_id.clone(),
+                list_kind: NostrAccountRelayListKind::Inbox,
+                relays: status
+                    .inbox
+                    .relays
+                    .iter()
+                    .cloned()
+                    .map(TransportEndpoint)
+                    .collect(),
+                publish_endpoints: operational,
+            }
+            .to_event()?;
+            events.push(
+                self.sign_replaceable_identity_event(label, nostr_signer.clone(), &inbox_event)
+                    .await?,
+            );
+        }
         let profile_event = NostrTransportEvent::new_unsigned(
             account.account_id_hex.clone(),
             KIND_NOSTR_METADATA,

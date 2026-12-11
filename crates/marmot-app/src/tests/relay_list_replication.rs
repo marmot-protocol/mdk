@@ -162,65 +162,6 @@ fn assert_one_signature_per_list(relay: &ScriptedPushRelayClient) {
     }
 }
 
-/// A restarted setup whose acknowledged bootstrap left an unreadable
-/// replication record rebuilds the record from what the relays serve: it
-/// does not finish on the missing evidence, and does not sign the original
-/// request again. Once the advertised relay keeps what it accepts, it gets
-/// the lists the route relay served.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restarted_setup_rebuilds_an_unreadable_record_from_the_relays() {
-    let directory = tempfile::tempdir().unwrap();
-    let relay = per_relay_client();
-    relay.set_relay_forgetful(ADVERTISED, true);
-    let app =
-        MarmotApp::with_relay(directory.path(), ADVERTISED).with_test_relay_client(relay.clone());
-    let runtime = MarmotAppRuntime::new(app.clone());
-    let mut events = runtime.subscribe();
-    let local = runtime
-        .create_identity_local_ready(setup_request(&[ADVERTISED], &[ADVERTISED, SECONDARY]))
-        .await
-        .unwrap();
-    let label = local.account.label.clone();
-    wait_for_setup_failure(&mut events).await;
-    let acknowledged = list_ids(&relay, SECONDARY);
-    runtime.shutdown().await;
-    drop(runtime);
-    drop(app);
-    AccountHome::open(directory.path())
-        .set_relay_list_replication(&label, Some(b"{not a record"))
-        .unwrap();
-
-    let app =
-        MarmotApp::with_relay(directory.path(), ADVERTISED).with_test_relay_client(relay.clone());
-    let runtime = MarmotAppRuntime::new(app);
-    let mut events = runtime.subscribe();
-    runtime.start().await.unwrap();
-    wait_for_setup_failure(&mut events).await;
-    assert_eq!(
-        runtime.account_setup_readiness(&label).unwrap(),
-        AccountSetupReadiness::Publishing,
-        "a lost record is no evidence the advertised relay serves the lists"
-    );
-
-    relay.set_relay_forgetful(ADVERTISED, false);
-    wait_for(
-        "network readiness after the rebuilt record is served",
-        || runtime.account_setup_readiness(&label).unwrap() == AccountSetupReadiness::NetworkReady,
-    )
-    .await;
-    assert_eq!(list_ids(&relay, ADVERTISED), acknowledged);
-    assert_one_signature_per_list(&relay);
-    assert_eq!(
-        AccountHome::open(directory.path())
-            .accounts()
-            .unwrap()
-            .len(),
-        1,
-        "the rebuild keeps the one identity"
-    );
-    runtime.shutdown().await;
-}
-
 /// With one advertised relay healthy and another down, setup finishes on the
 /// healthy one. The down relay stays owed across a restart, and the worker's
 /// maintenance sends it the original lists once it returns.
@@ -411,63 +352,6 @@ async fn a_newer_list_decides_which_relays_establish_availability() {
         LISTS
             .iter()
             .all(|kind| relay.served_by(SECONDARY, *kind).len() == 1)
-    );
-}
-
-/// Rebuilding a lost record signs no list while a relay that may hold the
-/// current one has not answered: one relay answering empty proves nothing
-/// about the silent one. Once it answers, the record holds what it serves.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rebuilding_signs_nothing_while_a_relay_is_silent() {
-    let (_directory, app, relay, label) = bootstrap_app();
-    relay.set_relay_forgetful(ADVERTISED, true);
-    let bootstrap = AccountRelayListBootstrap::new(
-        vec![endpoint(ADVERTISED)],
-        vec![endpoint(ADVERTISED), endpoint(SECONDARY)],
-    );
-    app.publish_generated_account_bootstrap(
-        &label,
-        bootstrap.clone(),
-        &UserProfileMetadata::default(),
-    )
-    .await
-    .unwrap();
-    let served = list_ids(&relay, SECONDARY);
-    app.account_home()
-        .set_relay_list_replication(&label, None)
-        .unwrap();
-    let status = app.account_relay_list_status(&label).unwrap();
-
-    relay.set_relay_down(SECONDARY, true);
-    assert!(
-        app.rebuild_relay_list_replication(&label, &bootstrap, &status)
-            .await
-            .is_err()
-    );
-    assert!(
-        app.account_home()
-            .relay_list_replication(&label)
-            .unwrap()
-            .is_none(),
-        "nothing is recorded or signed from the cache"
-    );
-
-    relay.set_relay_down(SECONDARY, false);
-    app.rebuild_relay_list_replication(&label, &bootstrap, &status)
-        .await
-        .unwrap();
-    let recorded = app.recorded_relay_lists(&label).unwrap().unwrap();
-    assert_eq!(
-        LISTS
-            .iter()
-            .map(|kind| recorded
-                .iter()
-                .filter(|event| event.kind == *kind)
-                .map(|event| event.id.clone())
-                .collect::<Vec<_>>())
-            .collect::<Vec<_>>(),
-        served,
-        "the record holds the lists the relay serves"
     );
 }
 

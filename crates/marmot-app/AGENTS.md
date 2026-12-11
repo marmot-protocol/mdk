@@ -1237,8 +1237,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - Never count a relay-list acknowledgement as availability (mdk#4202). Generated setup records the exact signed lists
   and their relays (`src/relay_list_replication.rs`, kept by `AccountHome::set_relay_list_replication`) before
   sending them, and finishes only once a read shows a relay the current NIP-65 list advertises serving both current
-  lists. Setup owns the record while its journal exists, waits on it without an attempt limit, and rebuilds a missing
-  one from what the relays serve instead of republishing; afterwards maintenance runs the pass. Every relay-list
+  lists. Setup owns the record while its journal exists and waits on it without an attempt limit; afterwards
+  maintenance runs the pass. A confirmed setup without a readable record (pre-#4202, or damaged) finishes unverified,
+  as before: do not rebuild one by signing lists from the cache. Every relay-list
   signature passes through `sign_replaceable_identity_event*`, which records it as the one owed before anything sends
   it. Never sign a list again from cached declarations where the recorded signed list will do; resend only the
   recorded event, only to a relay whose read finished without it, and change the record only under its lock.
