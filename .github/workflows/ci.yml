@@ -1009,7 +1009,7 @@ jobs:
         run: |
           cargo test -p cgka-engine --test engine --features pq-ciphersuites-experimental --locked -- multi_suite:: pq_provider_kats:: scaffold::
           cargo test -p marmot-session --test session --features pq-ciphersuites-experimental --locked -- runtime::reinit_auto_upgrade::
-          cargo test -p marmot-app --lib --features pq-ciphersuites-experimental --locked -- tests::pq_welcome::pq_reinit_ tests::reinit_auto_upgrade::
+          cargo test -p marmot-app --lib --features pq-ciphersuites-experimental,test-policy-overrides --locked -- tests::pq_welcome::pq_reinit_ tests::reinit_auto_upgrade:: account_pq_seed::
 
       - name: Upload runner diagnostics
         if: always()

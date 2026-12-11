@@ -1351,6 +1351,21 @@ impl<S: StorageProvider> Engine<S> {
             .to_public_vec())
     }
 
+    /// Adopt the account's `ML-DSA-44` key from `signer` (mdk#4174): sign a
+    /// new `0x8011` proof for every ciphersuite that holds one. Leaves and
+    /// KeyPackages that carry the previous key then read as stale, so leaf
+    /// refresh and KeyPackage replacement put the new key on them. On failure
+    /// the previous proofs stay in use.
+    pub fn replace_account_identity_proof_v3_signer(
+        &mut self,
+        signer: &dyn crate::account_identity_proof::AccountIdentityProofV3Signer,
+    ) -> Result<(), EngineError> {
+        let created_at = self.wall_clock.now();
+        self.identity
+            .replace_v3_proofs(self.storage.as_ref(), &self.crypto, created_at, signer)
+            .map_err(EngineError::Other)
+    }
+
     /// Account-level `ML-DSA-44` public key encoded in the active `0x8011`
     /// proof for `ciphersuite`, when present.
     pub fn own_account_pq_pubkey(

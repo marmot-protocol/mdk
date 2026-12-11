@@ -428,6 +428,47 @@ impl Identity {
             .map_err(|err| err.0)
     }
 
+    /// Sign a new `0x8011` proof, under `v3_signer`'s `ML-DSA-44` key, for
+    /// every ciphersuite this identity holds one for, keeping each MLS
+    /// signing key and `0x8009` proof (mdk#4174). A stored proof that already
+    /// names that key is kept. On failure the proofs held before stay in
+    /// use; storage may already hold some new ones, which the next open under
+    /// the same key reuses.
+    pub(crate) fn replace_v3_proofs<S>(
+        &mut self,
+        storage: &S,
+        crypto: &impl OpenMlsCrypto,
+        created_at: Timestamp,
+        v3_signer: &dyn crate::account_identity_proof::AccountIdentityProofV3Signer,
+    ) -> Result<(), String>
+    where
+        S: CgkaStorageProvider,
+    {
+        if self.protocol_profile != ProtocolProfile::Current {
+            return Err("account identity proof v3 requires the current protocol profile".into());
+        }
+        let previous = std::mem::take(&mut self.account_identity_proofs_v3);
+        for &suite_id in previous.keys() {
+            let replaced = Ciphersuite::try_from(suite_id)
+                .map_err(|err| format!("stored ciphersuite: {err:?}"))
+                .and_then(|ciphersuite| {
+                    self.ensure_ciphersuite_with_v3(
+                        ciphersuite,
+                        storage,
+                        crypto,
+                        created_at,
+                        None,
+                        Some(v3_signer),
+                    )
+                });
+            if let Err(err) = replaced {
+                self.account_identity_proofs_v3 = previous;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     fn persist_current_proof<S: CgkaStorageProvider>(
         &self,
         scheme_id: u16,

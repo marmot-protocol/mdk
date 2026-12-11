@@ -2524,6 +2524,126 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
     );
 }
 
+/// Adopting the account's `ML-DSA-44` key while running (mdk#4174) signs new
+/// `0x8011` proofs under it, so the leaf and KeyPackages that carry the old key
+/// read as stale for maintenance to replace; a signer that fails leaves the
+/// old proofs in use.
+#[test]
+fn a_replaced_v3_signer_re_proofs_and_stales_old_key_material() {
+    struct AdoptedV3Signer {
+        classical: Arc<dyn AccountIdentityProofV3Signer>,
+        pq: MlDsa44ProofKeyPair,
+        fail: bool,
+    }
+    impl AccountIdentityProofV3Signer for AdoptedV3Signer {
+        fn pq_public_key(&self) -> [u8; ML_DSA_44_PUBLIC_KEY_LEN] {
+            self.pq.public_key()
+        }
+
+        fn sign_classical_v3_proof(
+            &self,
+            request: &AccountIdentityProofV3Request,
+        ) -> Result<[u8; 64], String> {
+            self.classical.sign_classical_v3_proof(request)
+        }
+
+        fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_LEN], String> {
+            if self.fail {
+                return Err("signer unavailable".into());
+            }
+            self.pq.sign_hedged(tbs, &OsEntropy)
+        }
+    }
+
+    let seed = b"adopt-v3";
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut engine = build_engine(
+        seed,
+        storage.clone(),
+        ProofMode::Dual,
+        default_group_components(),
+        base_registry(),
+        FixedClock::at(TEST_EPOCH_REUSE_BASE),
+    );
+    let own_key = engine.own_account_pq_pubkey(DEFAULT_CIPHERSUITE).unwrap();
+    let (gid, created) = engine
+        .create_group(CreateGroupRequest {
+            name: "adopt".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    if let SendResult::GroupCreated { pending, .. } = created {
+        engine.confirm_published(pending).unwrap();
+    }
+    let published = engine.fresh_key_package().unwrap();
+    let suite = u16::from(DEFAULT_CIPHERSUITE);
+    assert!(
+        engine
+            .key_package_advertises_current_capabilities_for_ciphersuite_id(&published, suite)
+            .unwrap()
+    );
+
+    let adopted = MlDsa44ProofKeyPair::from_seed([0x47; 32]);
+    let adopted_key = adopted.public_key();
+    let failing = AdoptedV3Signer {
+        classical: v3_proof_signer(seed),
+        pq: adopted.clone(),
+        fail: true,
+    };
+    assert!(
+        engine
+            .replace_account_identity_proof_v3_signer(&failing)
+            .is_err()
+    );
+    assert_eq!(
+        engine.own_account_pq_pubkey(DEFAULT_CIPHERSUITE),
+        Some(own_key)
+    );
+    assert!(
+        engine
+            .own_leaf_missing_app_components(&gid)
+            .unwrap()
+            .is_empty()
+    );
+
+    engine
+        .replace_account_identity_proof_v3_signer(&AdoptedV3Signer {
+            classical: v3_proof_signer(seed),
+            pq: adopted,
+            fail: false,
+        })
+        .unwrap();
+    assert_eq!(
+        engine.own_account_pq_pubkey(DEFAULT_CIPHERSUITE),
+        Some(adopted_key)
+    );
+    let stored = storage
+        .account_device_signer(&engine.self_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode_account_identity_proof_v3(stored.account_identity_proof_v3(suite).unwrap())
+            .unwrap()
+            .pq_pubkey,
+        adopted_key
+    );
+    assert!(
+        engine
+            .own_leaf_missing_app_components(&gid)
+            .unwrap()
+            .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+    );
+    assert!(
+        !engine
+            .key_package_advertises_current_capabilities_for_ciphersuite_id(&published, suite)
+            .unwrap()
+    );
+}
+
 #[test]
 fn reinit_v3_anti_downgrade_checks() {
     let clock = FixedClock::at(TEST_EPOCH_REUSE_BASE);

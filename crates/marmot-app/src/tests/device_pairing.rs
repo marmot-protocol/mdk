@@ -25,6 +25,7 @@ use cgka_traits::app_components::{
 use cgka_traits::engine::SendIntent;
 use storage_sqlite::{DeviceGroupTrust, DeviceLinkOutcome};
 
+mod account_pq_seed;
 mod device_group_moves;
 mod linked_device_chats;
 mod three_device_journeys;
