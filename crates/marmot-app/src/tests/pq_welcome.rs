@@ -3250,16 +3250,35 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
     }
 }
 
-/// mdk#4191: once a post-quantum `ReInit` settles, Phase 2 of a group whose
-/// inline successor Welcome passes 64 KiB runs in the creator app's
-/// maintenance and puts `G_new`'s ratchet tree on Blossom, and a member's app
-/// joins `G_new` by fetching it. Alice's group is built and moved through
-/// Phase 1 with an engine on her app's storage; 24 bare engines stand in for
-/// the other members and only answer the `kind 462`.
+/// A post-quantum `ReInit` that Alice's app owes Phase 2 of: Alice's group of
+/// Bob and `synthetic_members` bare engines is built and moved through Phase 1
+/// with an engine on her app's storage. The bare engines stand in for the
+/// other members and only answer the `kind 462`.
 #[cfg(feature = "pq-ciphersuites-experimental")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_blossom_and_a_member_joins()
- {
+struct OwedPqReInitPhase2 {
+    blossom: LocalBlossomServer,
+    relay: Arc<ScriptedPushRelayClient>,
+    _alice_dir: tempfile::TempDir,
+    _bob_dir: tempfile::TempDir,
+    alice_app: MarmotApp,
+    bob_app: MarmotApp,
+    old_gid: GroupId,
+    phase1: cgka_traits::transport::TransportMessage,
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+const OWED_PHASE2_PQ_SUITE_ID: u16 = 0x0020;
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn owed_pq_reinit_phase2(
+    synthetic_members: usize,
+) -> impl std::future::Future<Output = OwedPqReInitPhase2> {
+    crate::client::boxed(move || owed_pq_reinit_phase2_unboxed(synthetic_members))
+}
+
+/// [`owed_pq_reinit_phase2`]'s body, which callers await boxed.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+async fn owed_pq_reinit_phase2_unboxed(synthetic_members: usize) -> OwedPqReInitPhase2 {
     use cgka_engine::{EngineBuilder, OsEntropy};
     use cgka_traits::CgkaEngine as _;
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -3274,11 +3293,8 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
     use cgka_traits::ingest::IngestOutcome;
     use transport_nostr_peeler::NostrMlsPeeler;
 
-    use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
-    use transport_nostr::COMMIT_SIZE_FLOOR_BYTES;
-
-    const PQ_SUITE_ID: u16 = 0x0020;
-    const SYNTHETIC_MEMBERS: usize = 24;
+    const PQ_SUITE_ID: u16 = OWED_PHASE2_PQ_SUITE_ID;
+    let synthetic_members_count = synthetic_members;
 
     let blossom = LocalBlossomServer::start().await;
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -3360,9 +3376,9 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
 
     let mut member_components = default_group_components();
     member_components.extend([GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID]);
-    let mut members = Vec::with_capacity(SYNTHETIC_MEMBERS);
+    let mut members = Vec::with_capacity(synthetic_members_count);
     let mut member_kps = vec![bob_kp];
-    for index in 0..SYNTHETIC_MEMBERS {
+    for index in 0..synthetic_members_count {
         let keys = Keys::generate();
         let mut engine = engine_on(
             SqliteAccountStorage::in_memory_for_test().unwrap(),
@@ -3422,6 +3438,12 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
     bob.sync().await.unwrap();
     bob.accept_group_invite(&old_gid).unwrap();
     drop(bob);
+    // Alice's app projects the chat, as it would for a group it created.
+    drop(
+        crate::client::boxed(|| alice_app.client("alice"))
+            .await
+            .unwrap(),
+    );
 
     // Every member answers Alice's kind 462 with a 0x0020 offer.
     let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
@@ -3487,6 +3509,40 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
         .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
         .unwrap();
     drop(alice);
+    OwedPqReInitPhase2 {
+        blossom,
+        relay,
+        _alice_dir: alice_dir,
+        _bob_dir: bob_dir,
+        alice_app,
+        bob_app,
+        old_gid,
+        phase1,
+    }
+}
+
+/// mdk#4191: once a post-quantum `ReInit` settles, Phase 2 of a group whose
+/// inline successor Welcome passes 64 KiB runs in the creator app's
+/// maintenance and puts `G_new`'s ratchet tree on Blossom, and a member's app
+/// joins `G_new` by fetching it. 24 bare engines make the Welcome that large.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_blossom_and_a_member_joins()
+ {
+    use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
+    use transport_nostr::COMMIT_SIZE_FLOOR_BYTES;
+
+    const PQ_SUITE_ID: u16 = OWED_PHASE2_PQ_SUITE_ID;
+    let OwedPqReInitPhase2 {
+        blossom,
+        relay,
+        _alice_dir,
+        _bob_dir,
+        alice_app,
+        bob_app,
+        old_gid,
+        phase1,
+    } = owed_pq_reinit_phase2(24).await;
 
     let mut alice = crate::client::boxed(|| alice_app.client("alice"))
         .await
@@ -3557,5 +3613,72 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
     assert_eq!(
         bob.runtime.group_ciphersuite_id(&new_gid).unwrap(),
         PQ_SUITE_ID
+    );
+}
+
+/// mdk#4195: when projecting the successor its own Phase 2 created fails,
+/// the creator's app retries it from the retained maintenance batch on its
+/// next sync rather than only on reopen, so it does not stay on the
+/// predecessor chat, whose sends now fail. The successor's founding
+/// invitation decision, the first write of its projection, fails once.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_successor_projection_after_phase_2_is_retried_without_reopening() {
+    let owed = owed_pq_reinit_phase2(0).await;
+    let alice_app = &owed.alice_app;
+    let old_gid_hex = hex::encode(owed.old_gid.as_slice());
+    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
+        .await
+        .unwrap();
+    let path = alice_app.account_storage_path("alice");
+    let keys = alice_app.account_home().load_signing_keys("alice").unwrap();
+    let key = alice_app
+        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
+        .unwrap();
+    storage_sqlite::expect_uncounted_writes_for_test(&path);
+    let connection = rusqlite::Connection::open(path).unwrap();
+    storage_sqlite::open_hardened_sqlcipher(
+        &connection,
+        &key,
+        storage_sqlite::SqlCipherHardening::cipher_only(),
+    )
+    .unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_successor_projection BEFORE INSERT ON invitation_decisions
+             WHEN NEW.group_id_hex != '{old_gid_hex}'
+             BEGIN SELECT RAISE(ABORT, 'injected successor projection failure'); END;"
+        ))
+        .unwrap();
+    assert!(
+        alice.run_due_maintenance().await.is_err(),
+        "projecting the successor fails after Phase 2 commits"
+    );
+    let new_gid_hex = hex::encode(
+        alice
+            .runtime
+            .reinit_successor(&owed.old_gid)
+            .unwrap()
+            .expect("Phase 2 created G_new")
+            .successor_group_id
+            .as_slice(),
+    );
+    assert!(
+        alice_app
+            .exact_group("alice", &new_gid_hex)
+            .unwrap()
+            .is_none()
+    );
+
+    connection
+        .execute_batch("DROP TRIGGER fail_successor_projection")
+        .unwrap();
+    alice.sync().await.unwrap();
+    assert!(
+        alice_app
+            .exact_group("alice", &new_gid_hex)
+            .unwrap()
+            .is_some(),
+        "the retained batch retries the successor projection: Alice's chat moves to G_new"
     );
 }
