@@ -547,7 +547,8 @@ Delete one local JSONL audit log file (e.g. behind a "clear audit log" button).
 
 **Current.**
 
-Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP.
+Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP. This is the only way a held chat's
+avatar (a pending invitation, an ended membership, a blocked direct-chat peer) is fetched before the hold ends.
 
 ### `Marmot::read_avatar_assets`
 
