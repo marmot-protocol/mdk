@@ -1929,6 +1929,7 @@ impl AppClient {
         boxed(|| self.drive_device_removals()).await;
         boxed(|| self.device_rename_upkeep()).await;
         boxed(|| self.drive_history_deliveries()).await;
+        boxed(|| self.drive_relay_list_replication()).await;
         let prepared = self.epoch_gap_held_groups().and_then(|held| {
             // Safety net for direct AppClient callers and any missed worker
             // relay-config signals; no-op when endpoints are unchanged.

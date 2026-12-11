@@ -10127,7 +10127,16 @@ impl AccountManager {
             {
                 profile = cached;
             }
-            if status.complete {
+            // An acknowledged bootstrap whose replication record is gone (one
+            // from before mdk#4202, or lost) proves nothing a relay serves:
+            // republish it below as for a lost projection.
+            if status.complete
+                && self
+                    .app
+                    .account_home()
+                    .relay_list_replication(&account.label)?
+                    .is_some()
+            {
                 // A prior attempt may have failed after confirming bootstrap
                 // but before scheduling its best-effort indexer copy.
                 match self
@@ -10149,6 +10158,7 @@ impl AccountManager {
                         "could not prepare resumed public indexer copy"
                     ),
                 }
+                self.require_relay_lists_served(&account.label).await?;
                 return Ok((status, Some(profile)));
             }
             // The durable publication phase is authoritative, but the local
@@ -10206,7 +10216,24 @@ impl AccountManager {
         if let Some(copy) = publication.indexer_copy {
             self.app.spawn_public_indexer_copy(copy);
         }
+        self.require_relay_lists_served(&account.label).await?;
         Ok((publication.status, Some(publication.profile)))
+    }
+
+    /// Fail, leaving setup to retry, until an advertised relay is seen serving
+    /// both acknowledged relay lists (mdk#4202). Retries read back the same
+    /// signed lists; they never publish new ones.
+    async fn require_relay_lists_served(&self, label: &str) -> Result<(), AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        match self.app.replicate_relay_lists(label).await? {
+            crate::relay_list_replication::RelayListAvailability::Unconfirmed => {
+                Err(AppError::Publish(
+                    "no advertised relay serves the account's relay lists yet".into(),
+                ))
+            }
+            crate::relay_list_replication::RelayListAvailability::Served
+            | crate::relay_list_replication::RelayListAvailability::Untracked => Ok(()),
+        }
     }
 
     fn setup_failure_can_roll_back(

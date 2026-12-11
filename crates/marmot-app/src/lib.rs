@@ -148,6 +148,7 @@ mod projection;
 mod relay_caps;
 mod relay_event_limits;
 mod relay_health;
+mod relay_list_replication;
 mod root_closers;
 mod root_runtime_lease;
 mod runtime;
@@ -906,6 +907,10 @@ pub(crate) struct MarmotAppInner {
     /// In-memory view of the persisted per-kind authoring floors; see
     /// `sign_replaceable_identity_event`.
     pub(crate) replaceable_identity_created_at: Arc<Mutex<HashMap<(String, u64), u64>>>,
+    /// Per account label, the relay-list replication pass backoff: passes in a
+    /// row that left a relay owing, and the unix second before which
+    /// maintenance runs no pass. In memory, so every start reads back once.
+    pub(crate) relay_list_replication_backoff: Arc<Mutex<HashMap<String, (u32, u64)>>>,
     /// Per-account serialization for public sticker-pack/install mutations.
     /// The mutex values are lifecycle-only; protocol truth and pending intent
     /// remain in the account SQLCipher database.
@@ -2234,6 +2239,7 @@ impl MarmotApp {
                 nip46_adoptions: Arc::default(),
                 public_indexer_copy_tasks: Arc::new(Mutex::new(PublicIndexerCopyTasks::default())),
                 replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
+                relay_list_replication_backoff: Arc::default(),
                 sticker_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
                 emoji_set_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
                 emoji_install_stop: tokio_util::sync::CancellationToken::new(),
@@ -2373,6 +2379,7 @@ impl MarmotApp {
                 nip46_adoptions: Arc::default(),
                 public_indexer_copy_tasks: Arc::new(Mutex::new(PublicIndexerCopyTasks::default())),
                 replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
+                relay_list_replication_backoff: Arc::default(),
                 sticker_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
                 emoji_set_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
                 emoji_install_stop: tokio_util::sync::CancellationToken::new(),
@@ -3180,6 +3187,18 @@ impl MarmotApp {
                 .sign_replaceable_identity_event(label, nostr_signer.clone(), &request.event)
                 .await?;
         }
+        // Owe these exact lists to the route and to the relays the NIP-65
+        // list advertises before any relay sees them; setup finishes only
+        // once one advertised relay is seen serving both (mdk#4202).
+        self.begin_relay_list_replication(
+            label,
+            requests[..2]
+                .iter()
+                .map(|request| request.event.clone())
+                .collect(),
+            &endpoints,
+            &bootstrap.default_relays,
+        )?;
         let relay_client = self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
         let record_kinds = [
             "NIP-65 relay list",

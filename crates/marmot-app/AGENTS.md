@@ -1234,6 +1234,11 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   publish, setup publish and rotation runs first, leaves an open generated setup's lists to that setup (mdk#2359);
   otherwise it adopts the published lists through `resolve_account_relay_list_status_for_account_id` and publishes only
   a kind a complete read proved absent (mdk#2550).
+- Never count a relay-list acknowledgement as availability (mdk#4202). Generated setup records the exact signed lists
+  and their relays (`src/relay_list_replication.rs`, kept by `AccountHome::set_relay_list_replication`) before
+  sending them, and finishes only once a read shows an advertised relay serving both. Setup owns the record while its
+  journal exists; afterwards maintenance runs the pass. Resend only the recorded signed event, only to a relay whose
+  read finished without it, and never once the account signed a newer list.
 - Keep CLI presentation out of this crate.
 - Keep the Nostr user directory app-facing and pubkey-keyed. It may cache local-account links, profile metadata, follow
   lists, relay lists, and KeyPackages. Web-of-trust search may traverse the live follow graph, but traversal is bounded

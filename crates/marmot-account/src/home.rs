@@ -1050,6 +1050,37 @@ impl AccountHome {
         write_private_json(self.replaceable_record_floors_path(&account.label), &floors)
     }
 
+    /// App-owned relay-list replication still owed: published records some
+    /// relay has not yet been seen serving. It outlives setup and is removed
+    /// with the account. Bytes are private and atomically replaced; this layer
+    /// assigns no meaning to their schema.
+    pub fn relay_list_replication(&self, account_ref: &str) -> AccountHomeResult<Option<Vec<u8>>> {
+        let account = self.account(account_ref)?;
+        match fs::read(self.relay_list_replication_path(&account.label)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Replace the owed relay-list replication, or remove it with `None`.
+    pub fn set_relay_list_replication(
+        &self,
+        account_ref: &str,
+        bytes: Option<&[u8]>,
+    ) -> AccountHomeResult<()> {
+        let account = self.account(account_ref)?;
+        let path = self.relay_list_replication_path(&account.label);
+        match bytes {
+            Some(bytes) => write_private_bytes(path, bytes),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            },
+        }
+    }
+
     /// Retain the last cancelled checkpoint while removing its active gate.
     /// The caller must first durably sign out and retain any setup journal.
     /// A later cancellation replaces this evidence even if publication is uncertain.
@@ -2726,6 +2757,10 @@ impl AccountHome {
 
     fn replaceable_record_floors_path(&self, label: &str) -> PathBuf {
         self.account_dir(label).join("replaceable-floors.json")
+    }
+
+    fn relay_list_replication_path(&self, label: &str) -> PathBuf {
+        self.account_dir(label).join("relay-list-replication.json")
     }
 
     fn account_setup_state_path(&self, label: &str) -> PathBuf {
