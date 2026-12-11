@@ -1,6 +1,6 @@
 //! Local verified attachment access. Blocking calls must run off the host UI thread.
 use crate::commands::{deliver, deliver_opt, deliver_unit, try_arg};
-use crate::macros::c_mirror;
+use crate::macros::{c_enum, c_mirror};
 use crate::memory::required_str;
 use crate::{MarmotClient, MarmotStatus, client_ref, ffi_guard, preflight_out_ptr};
 use marmot_uniffi::conversions::*;
@@ -14,13 +14,89 @@ pub struct MarmotAttachmentLocalTarget {
     pub source_message_id_hex: *const c_char,
     pub attachment_index: u32,
 }
+c_enum! {
+    /// The kind of file an attachment's bytes are, from their own signature.
+    /// Decode and present by this, never by the declared media type. The set
+    /// only grows.
+    MarmotAttachmentKind from AttachmentKindFfi {
+        Jpeg,
+        Png,
+        Gif,
+        Webp,
+        /// HEIC or another HEIF image.
+        Heic,
+        Avif,
+        /// MP4 or QuickTime video.
+        Mp4,
+        /// MPEG-4 audio (M4A) or a raw AAC stream.
+        M4a,
+        Mp3,
+        /// Ogg (Vorbis or Opus) audio.
+        Ogg,
+        Wave,
+        Pdf,
+        PlainText,
+        /// A ZIP archive that is not an Android package.
+        Zip,
+        /// An Android package.
+        Apk,
+        /// A program, script, installer package, disk image or shortcut.
+        Executable,
+        /// No signature MDK recognizes.
+        Unknown,
+    }
+}
+c_enum! {
+    /// Whether the bytes are the kind of file the sender declared.
+    MarmotAttachmentDeclaredMatch from AttachmentDeclaredMatchFfi {
+        /// The declared family, or only application/octet-stream declared.
+        Matches,
+        /// A recognized kind the declared type does not name.
+        Differs,
+        /// No recognized kind, or a declaration that could not be read back, so
+        /// the declared type is unconfirmed.
+        Unrecognized,
+    }
+}
+c_enum! {
+    /// What a file is when it comes to opening it; the host decides what it
+    /// does with each class.
+    MarmotAttachmentOpenClass from AttachmentOpenClassFfi {
+        /// An image, audio or video format the app decodes and shows itself.
+        Media,
+        /// A document another app's viewer opens without running anything.
+        Document,
+        /// An archive: opening it hands its contents to an unarchiver, and
+        /// what it unpacks is not vouched for.
+        Archive,
+        /// Opening it can run code, install software or change settings.
+        RunsCode,
+    }
+}
 c_mirror! {
-    /// NULL reference means unavailable, with byte_count zero. A non-NULL reference
-    /// with byte_count zero is a verified empty file. References are opaque.
+    /// What an attachment's verified bytes really are. file_name names any
+    /// file written from them: the display-safe name with the verified
+    /// kind's extension.
+    MarmotAttachmentVerification from AttachmentVerificationFfi {
+        copy kind: MarmotAttachmentKind,
+        /// The media type the sender declared, unchecked.
+        str declared_media_type,
+        copy declared_match: MarmotAttachmentDeclaredMatch,
+        copy open_class: MarmotAttachmentOpenClass,
+        str file_name,
+    }
+}
+c_mirror! {
+    /// NULL reference means unavailable, with byte_count zero and a NULL
+    /// verification. A non-NULL reference with byte_count zero is a verified
+    /// empty file. References are opaque.
     MarmotAttachmentLocalAsset from AttachmentLocalAssetFfi,
     list(MarmotAttachmentLocalAssetList, marmot_attachment_local_asset_list_free) {
         opt_str reference,
         copy byte_count: u64,
+        /// Sniffed from the bytes' header when looked up; NULL exactly when
+        /// reference is.
+        opt_rec verification: MarmotAttachmentVerification,
     }
 }
 c_mirror! {
@@ -40,8 +116,12 @@ c_mirror! {
         str lease,
         str path,
         copy byte_count: u64,
+        /// The media type the sender declared, unchecked.
         str media_type,
+        /// The copy's name, with the verified kind's extension.
         str file_name,
+        /// What the copied bytes really are.
+        rec verification: MarmotAttachmentVerification,
     }
 }
 /// Write a plaintext copy of one retained attachment for an OS surface that
@@ -114,7 +194,9 @@ pub unsafe extern "C" fn marmot_release_attachment_handoff(
     })
 }
 /// Look up up to 64 original slots in one group, preserving input order/duplicates.
-/// Does not load bytes, enqueue demand, start a worker or perform network work.
+/// Each available asset carries a `MarmotAttachmentVerification` sniffed from a
+/// bounded header of its bytes. Does not enqueue demand, start a worker or perform
+/// network work.
 /// # Safety
 /// Client/strings and targets[0..targets_len] must be live. Targets may be NULL only
 /// with zero length. Out must be writable. Inputs are borrowed, outputs owned.
@@ -169,6 +251,16 @@ mod tests {
     use crate::commands::marmot_read_attachment_asset;
     use crate::memory::{audit, boxed};
     use std::ptr;
+
+    fn verification() -> AttachmentVerificationFfi {
+        AttachmentVerificationFfi {
+            kind: AttachmentKindFfi::Apk,
+            declared_media_type: "image/jpeg".into(),
+            declared_match: AttachmentDeclaredMatchFfi::Differs,
+            open_class: AttachmentOpenClassFfi::RunsCode,
+            file_name: "file.apk".into(),
+        }
+    }
     /// With a real client: NULL inputs are refused before any work, an
     /// unknown account is an error rather than a lease, and release is
     /// idempotent for unknown leases but rejects malformed ones.
@@ -342,15 +434,25 @@ mod tests {
                 AttachmentLocalAssetFfi {
                     reference: Some("opaque".into()),
                     byte_count: 0,
+                    verification: Some(verification()),
                 },
                 AttachmentLocalAssetFfi {
                     reference: None,
                     byte_count: 0,
+                    verification: None,
                 },
             ]
             .into();
             assert!(!(*list.items).reference.is_null());
+            let verified = &*(*list.items).verification;
+            assert_eq!(verified.kind, MarmotAttachmentKind::Apk);
+            assert_eq!(
+                verified.declared_match,
+                MarmotAttachmentDeclaredMatch::Differs
+            );
+            assert_eq!(verified.open_class, MarmotAttachmentOpenClass::RunsCode);
             assert!((*list.items.add(1)).reference.is_null());
+            assert!((*list.items.add(1)).verification.is_null());
             marmot_attachment_local_asset_list_free(boxed(list));
             let bytes: MarmotAttachmentLocalBytes = AttachmentLocalBytesFfi {
                 available: true,
@@ -388,9 +490,12 @@ mod tests {
                 byte_count: 9,
                 media_type: "application/vnd.android.package-archive".into(),
                 file_name: "file.apk".into(),
+                verification: verification(),
             }
             .into();
             assert_eq!(handoff.byte_count, 9);
+            assert_eq!(handoff.verification.kind, MarmotAttachmentKind::Apk);
+            assert!(!handoff.verification.file_name.is_null());
             assert!(!handoff.path.is_null());
             marmot_attachment_handoff_free(boxed(handoff));
             marmot_attachment_handoff_free(ptr::null_mut());

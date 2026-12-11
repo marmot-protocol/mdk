@@ -6,49 +6,6 @@
 use super::*;
 
 #[test]
-fn copies_are_named_after_the_attachment_safely_with_an_extension() {
-    let apk = "application/vnd.android.package-archive";
-    for (name, media_type, expected) in [
-        ("photo.jpg", "image/jpeg", "photo.jpg"),
-        ("installer", apk, "installer.apk"),
-        ("../../etc/passwd", "text/plain", "passwd.txt"),
-        ("C:\\Users\\me\\report.pdf", "application/pdf", "report.pdf"),
-        ("..hidden.png", "image/png", "hidden.png"),
-        ("...", "image/png", "attachment.png"),
-        ("", "application/octet-stream", "attachment.bin"),
-        ("tab\tand\nnewline.txt", "text/plain", "tabandnewline.txt"),
-        ("a:b.mp4", "video/mp4", "ab.mp4"),
-        ("voice", "audio/mp4; codecs=mp4a", "voice.m4a"),
-        ("notes.", "text/plain", "notes.txt"),
-        (
-            "safe\u{202E}txt.apk",
-            "application/vnd.android.package-archive",
-            "safetxt.apk",
-        ),
-        (
-            "\u{2067}invoice\u{2069}.pdf",
-            "application/pdf",
-            "invoice.pdf",
-        ),
-    ] {
-        assert_eq!(handoff_name(name, media_type), expected, "{name:?}");
-    }
-    let long = format!("{}.apk", "x".repeat(300));
-    let named = handoff_name(&long, apk);
-    assert!(named.len() <= MAX_NAME_BYTES);
-    assert!(named.ends_with(".apk"));
-    let wide = "é".repeat(200);
-    let named = handoff_name(&wide, "image/png");
-    assert!(
-        named.len() <= MAX_NAME_BYTES,
-        "the extension counts toward the cap"
-    );
-    assert!(named.ends_with(".png"));
-    let bare = "y".repeat(300);
-    assert_eq!(handoff_name(&bare, "image/png").len(), MAX_NAME_BYTES);
-}
-
-#[test]
 fn release_accepts_unknown_leases_and_refuses_malformed_ones() {
     assert!(release(&"ab".repeat(16)).is_ok());
     assert!(release(&"AB".repeat(16)).is_ok());
@@ -150,6 +107,11 @@ fn an_undelivered_copy_is_discarded_on_the_blocking_pool() {
         byte_count: 9,
         media_type: "application/octet-stream".into(),
         file_name: "left.bin".into(),
+        verification: AttachmentVerification::of_bytes(
+            b"plaintext",
+            "application/octet-stream",
+            "left.bin",
+        ),
     };
     // Made on the blocking pool, as `open` does.
     let pending = runtime
@@ -207,6 +169,11 @@ fn a_discard_lost_with_its_runtime_leaves_the_copy_to_the_wipe() {
         byte_count: 9,
         media_type: "application/octet-stream".into(),
         file_name: "left.bin".into(),
+        verification: AttachmentVerification::of_bytes(
+            b"plaintext",
+            "application/octet-stream",
+            "left.bin",
+        ),
     };
     let pending = runtime
         .block_on(runtime.spawn_blocking(move || PendingHandoff::new(handoff)))

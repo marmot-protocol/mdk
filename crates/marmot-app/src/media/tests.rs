@@ -217,6 +217,43 @@ fn retained_media_version_selects_its_historical_component_cache() {
     );
 }
 
+/// `dim` and `thumbhash` are sender-controlled render hints: a hint out of
+/// bounds is dropped before it reaches a host, and never rejects the
+/// attachment it rides on.
+#[test]
+fn render_hints_out_of_bounds_are_dropped_not_the_attachment() {
+    let parsed = |extra: &[&str]| {
+        let mut tag = valid_imeta_tag();
+        tag.extend(extra.iter().map(|field| (*field).to_owned()));
+        let reference = parse_media_attachment(&tag, Some(1), false).expect("accepted");
+        (reference.dim, reference.thumbhash)
+    };
+    let kept = "1QcSHQRnh493V4dIh4eXh1h4kJUI";
+    assert_eq!(
+        parsed(&["dim 1920x1080", &format!("thumbhash {kept}")]),
+        (Some("1920x1080".to_owned()), Some(kept.to_owned()))
+    );
+    assert_eq!(
+        parsed(&["dim 65535x1", "thumbhash ab-_+/=="]),
+        (Some("65535x1".to_owned()), Some("ab-_+/==".to_owned()))
+    );
+    for (dim, thumbhash) in [
+        ("0x10", "a b"),
+        ("65536x10", &"A".repeat(65)),
+        ("99999999999999999999x1", "abc==="),
+        ("-1x10", "=abc"),
+        ("10X10", "<script>"),
+        ("10x10x10", "\u{202E}"),
+        ("1e3x10", "==="),
+    ] {
+        assert_eq!(
+            parsed(&[&format!("dim {dim}"), &format!("thumbhash {thumbhash}")]),
+            (None, None),
+            "{dim:?} {thumbhash:?}"
+        );
+    }
+}
+
 #[test]
 fn checked_imeta_builder_preserves_version_and_present_empty_optional_fields() {
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
@@ -228,18 +265,18 @@ fn checked_imeta_builder_preserves_version_and_present_empty_optional_fields() {
 
     let mut v2 = media_attachment_from_imeta_tag(&valid_v2_imeta_tag(), Some(2), false).unwrap();
     v2.dim = Some(String::new());
-    v2.thumbhash = Some(" ".to_owned());
+    v2.thumbhash = Some(String::new());
     let v2_tag = v2
         .build_imeta_tag(EncryptedMediaVersion::V2, &allowed, false)
         .unwrap();
     assert!(v2_tag.iter().any(|field| field == "v encrypted-media-v2"));
     assert!(v2_tag.iter().any(|field| field == "dim "));
-    assert!(v2_tag.iter().any(|field| field == "thumbhash  "));
+    assert!(v2_tag.iter().any(|field| field == "thumbhash "));
 
     let round_trip = media_attachment_from_imeta_tag(&v2_tag, Some(2), false).unwrap();
     assert_eq!(round_trip.version, ENCRYPTED_MEDIA_FORMAT_V2);
     assert_eq!(round_trip.dim.as_deref(), Some(""));
-    assert_eq!(round_trip.thumbhash.as_deref(), Some(" "));
+    assert_eq!(round_trip.thumbhash.as_deref(), Some(""));
 }
 
 #[test]

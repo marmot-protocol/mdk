@@ -365,6 +365,10 @@ pub use marmot_observability::{
     audit_otlp_sender, build_export_batch, build_export_batch_with_app_performance, metric_names,
     product_analytics, product_count_bucket, product_duration_bucket,
 };
+pub use media::attachment_type::{
+    AttachmentDeclaredMatch, AttachmentKind, AttachmentOpenClass, AttachmentVerification,
+    display_file_name,
+};
 pub use media::file_transfer::{
     MAX_FILE_MEDIA_CIPHERTEXT_BYTES, MediaFileTransferControl, MediaFileUploadAttachmentRequest,
     MediaFileUploadRequest,
@@ -11129,8 +11133,8 @@ pub use runtime::{
     AttachmentAssetRef, AttachmentAutomaticPermission, AttachmentBodyRemoval,
     AttachmentBodyRemovalPage, AttachmentBodyRemovalState, AttachmentCategory, AttachmentControl,
     AttachmentDownloadPolicy, AttachmentEntry, AttachmentHistoryCursor, AttachmentHistoryVersion,
-    AttachmentLocalTarget, AttachmentPage, AttachmentPageRead, AttachmentRole,
-    AttachmentTransferState, AttachmentTransferStatus, AutomaticAttachmentRequest,
+    AttachmentLocalAsset, AttachmentLocalTarget, AttachmentPage, AttachmentPageRead,
+    AttachmentRole, AttachmentTransferState, AttachmentTransferStatus, AutomaticAttachmentRequest,
     MAX_ATTACHMENT_ASSET_LOOKUPS, MAX_ATTACHMENT_HISTORY_PAGE, MAX_ATTACHMENT_LOCAL_READ_BYTES,
     RetainedAttachmentAsset, RuntimeAttachmentTransferSubscription,
 };

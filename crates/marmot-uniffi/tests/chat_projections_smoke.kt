@@ -46,7 +46,9 @@ fun main() {
     check(FfiConverterTypeAttachmentTransferSnapshotFfi.lift(FfiConverterTypeAttachmentTransferSnapshotFfi.lower(transferFrame)) == transferFrame)
     val localTarget = AttachmentLocalTargetFfi("message", "source", UInt.MAX_VALUE)
     check(FfiConverterTypeAttachmentLocalTargetFfi.lift(FfiConverterTypeAttachmentLocalTargetFfi.lower(localTarget)) == localTarget)
-    for (asset in listOf(AttachmentLocalAssetFfi(null, 0uL), AttachmentLocalAssetFfi("opaque", ULong.MAX_VALUE))) {
+    val verification = AttachmentVerificationFfi(AttachmentKindFfi.APK, "image/jpeg",
+        AttachmentDeclaredMatchFfi.DIFFERS, AttachmentOpenClassFfi.RUNS_CODE, "cat.apk")
+    for (asset in listOf(AttachmentLocalAssetFfi(null, 0uL, null), AttachmentLocalAssetFfi("opaque", ULong.MAX_VALUE, verification))) {
         check(FfiConverterTypeAttachmentLocalAssetFfi.lift(FfiConverterTypeAttachmentLocalAssetFfi.lower(asset)) == asset)
     }
     for (chunk in listOf(AttachmentLocalBytesFfi(false, byteArrayOf()), AttachmentLocalBytesFfi(true, byteArrayOf()), AttachmentLocalBytesFfi(true, byteArrayOf(0,-1,0,42)))) {

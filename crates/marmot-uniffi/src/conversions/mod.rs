@@ -125,6 +125,7 @@ mod tests {
                         source_epoch_identity: Some("PRIVATE_EPOCH_IDENTITY".into()),
                         dim: Some("PRIVATE_DIM".into()),
                         thumbhash: Some("PRIVATE_THUMBHASH".into()),
+                        display_name: "PRIVATE_DISPLAY_NAME".into(),
                     },
                 },
             },
@@ -136,6 +137,20 @@ mod tests {
                 byte_count: 3,
                 media_type: "PRIVATE_MEDIA_TYPE".into(),
                 file_name: "PRIVATE_FILE_NAME".into(),
+                verification: AttachmentVerificationFfi {
+                    kind: AttachmentKindFfi::Pdf,
+                    declared_media_type: "PRIVATE_DECLARED_TYPE".into(),
+                    declared_match: AttachmentDeclaredMatchFfi::Matches,
+                    open_class: AttachmentOpenClassFfi::Document,
+                    file_name: "PRIVATE_VERIFIED_NAME".into(),
+                },
+            }),
+            Box::new(AttachmentVerificationFfi {
+                kind: AttachmentKindFfi::Zip,
+                declared_media_type: "PRIVATE_DECLARED_TYPE".into(),
+                declared_match: AttachmentDeclaredMatchFfi::Differs,
+                open_class: AttachmentOpenClassFfi::Archive,
+                file_name: "PRIVATE_VERIFIED_NAME".into(),
             }),
             Box::new(AttachmentLocalTargetFfi {
                 message_id_hex: "PRIVATE_MESSAGE".into(),
@@ -145,6 +160,7 @@ mod tests {
             Box::new(AttachmentLocalAssetFfi {
                 reference: Some("PRIVATE_ASSET".into()),
                 byte_count: 3,
+                verification: None,
             }),
             Box::new(AttachmentLocalBytesFfi {
                 available: true,

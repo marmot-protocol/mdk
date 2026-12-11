@@ -328,11 +328,8 @@ impl MarmotAppRuntime {
             let source = HandoffSource {
                 body,
                 byte_count: attachment.plaintext_size,
-                file_name: crate::media::handoff::handoff_name(
-                    &attachment.file_name,
-                    &attachment.media_type,
-                ),
-                media_type: attachment.media_type,
+                file_name: attachment.file_name,
+                media_type: Some(attachment.media_type),
             };
             crate::media::handoff::open(app, label, &storage, source, &control)
         })

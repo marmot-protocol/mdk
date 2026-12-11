@@ -679,6 +679,7 @@ async fn media_binding_records_are_public_and_methods_validate_group_hex() {
         source_epoch_identity: None,
         dim: None,
         thumbhash: None,
+        display_name: String::new(),
     };
     let request = MediaUploadRequestFfi {
         message_tags: Vec::new(),
