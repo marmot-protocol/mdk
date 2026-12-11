@@ -3,7 +3,7 @@ set -euo pipefail
 
 if [[ $# -lt 3 ]]; then
   echo "usage: $0 <target> <crash-file> <regression-slug>" >&2
-  echo "targets: nostr_peeler | mls_ingest | marmot_media_events | uniffi_media" >&2
+  echo "targets: nostr_peeler | mls_ingest | marmot_media_events | uniffi_media | marmot_markdown" >&2
   exit 2
 fi
 

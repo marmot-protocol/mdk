@@ -1,0 +1,24 @@
+| Left | Center | Right | Extra |
+|:-----|:------:|------:|
+| a | **b** | `c|d` | e | f | g |
+| \| escaped | [l](https://t.example/) | ~~s~~ |
+|only one cell
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+
+Header without separator | x
+not | a | table
+
+- [ ] todo
+- [x] done
+- [X] Done upper
+* [ ]
+1. [x] numbered
+- [y] not a task
+
+Inline $x^2 + y^2$ and $$display$$ and $ not math $ and \$escaped$.
+
+$$
+\int_0^1 f(x)\,dx
+$$
+
+~~strike~~ ~single~ ~~~triple~~~ ~~*mixed* **bold**~~

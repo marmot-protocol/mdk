@@ -1,0 +1,27 @@
+```python
+def never_closed():
+    pass
+~~~~
+`code span with no end
+[link text with no close
+[text](https://open.example/no-close
+![img](
+<https://angle.example/never-closed
+<details>
+<summary>summary never closed
+<details>
+<!-- comment never closed
+&#x1F600 &#99999999999; &unknownentity; &
+<t:1700000000
+<t:-
+<t:99999999999999999999999:R>
+$$
+math never closed
+[ref]: https://ref.example/def "unclosed title
+| a | b
+|---
+> quote
+continued lazily
+* list
+  ```
+  fence in list

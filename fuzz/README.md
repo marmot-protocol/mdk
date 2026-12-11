@@ -9,6 +9,7 @@ Bounded native fuzzing harnesses, synthetic regression corpora, and local triage
 | `nostr_peeler` | `transport-nostr-peeler` | `NostrTransportEvent` JSON/tag/hex conversions, `NostrMlsPeeler::{prepare_group_message, peel_group_message, wrap_group_message}`, `NostrInboxSealer::{open_account_gift_wrap, unseal_with_provenance, seal_welcome, sealed_welcome_event_len}` |
 | `mls_ingest` | `cgka-engine` | `openmls_projection::{project_mls_message, replay_openmls_messages, materialize_openmls_candidate_paths, canonicalize_openmls_batch, canonicalize_stored_openmls_messages}`, `StoredMessagePayload::decode`, `Engine::{ingest_with_audit_context, retry_deferred_peels, advance_convergence_inputs}` |
 | `marmot_media_events` | `marmot-app` | `parse_media_attachment`, `media_attachment_from_imeta_tag`, `media_attachment_outcomes_from_tags`, `media_attachment_outcomes_from_media_json`, `MediaAttachmentReference::build_imeta_tag`, `decode_received_event` |
+| `marmot_markdown` | `marmot-markdown` via `marmot-uniffi` | `TimelineMessageRecordFfi::from` for a received kind-9 record (FFI input cap, native Odin parse, both AST conversions) on a thread sized like a host thread (512 KiB optimized, 2 MiB debug); a native trap ends the worker and is recorded as `worker_aborted` |
 | `uniffi_media` | `marmot-uniffi` | `parse_media_imeta_tag`, `TimelineMessageRecordFfi::from`, `TimelineReplyPreviewFfi::from`, `MediaAttachmentReferenceFfi::{try_from, into}`, `MediaAttachmentOutcomeFfi::from`, `verify_public_nostr_event_json` |
 
 ## Resource bounds and privacy rules

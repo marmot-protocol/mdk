@@ -78,6 +78,7 @@ const ALLOWED_TARGETS: &[&str] = &[
     "mls_ingest",
     "marmot_media_events",
     "uniffi_media",
+    "marmot_markdown",
 ];
 const ALLOWED_STATUSES: &[&str] = &["ok", "failed"];
 const ALLOWED_ERROR_CLASSES: &[&str] = &[
