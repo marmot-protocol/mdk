@@ -75,7 +75,8 @@ request MDK treats the source as approved: it retries and refreshes it like any 
 Migration 0253's triggers keep queued work in step with the hold. Accepting an invitation, rejoining or unblocking
 puts the chat back in the bootstrap ledger, so the next avatar pass queues it as for any chat. A chat becoming held,
 or its membership ending, drops queued work for its avatar and its registered identities, keeping any bytes already
-published. A decline records `left` before it clears the invitation, so it never looks like an acceptance. The
+published. A block also drops queued work for the blocked member's registered identities in every chat, and identity
+maintenance binds a blocked member's new source without queuing it. A decline records `left` before it clears the invitation, so it never looks like an acceptance. The
 migration also drops work already queued for held chats' avatars, so chats that existed before it stop fetching and
 refreshing too. A registered identity in an accepted chat whose source changed while the chat was held is queued by the
 host's next visible request, not by the acceptance. `disable_public_avatar_acquisition` is unchanged: it stops every

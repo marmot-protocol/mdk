@@ -181,19 +181,31 @@ fn blocked_peer_avatar_waits_until_unblocked() {
     let app = store.app_storage();
     seed(&store, false);
     select(&app, remote("peer"), 1);
-    let block = || {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-                [peer()],
-            )
-            .unwrap()
+    // The host also registered the peer's own avatar, as a conversation
+    // header does.
+    let version = ChatPresentationVersion {
+        store_epoch: vec![3; 16],
+        revision: 1,
     };
-    block();
+    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
+        .unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+            [peer()],
+        )
+        .unwrap();
     assert!(claimable(&app).is_none());
     select(&app, remote("changed"), 2);
+    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
+    let newer = ChatPresentationVersion {
+        revision: 2,
+        ..version
+    };
+    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
+        .unwrap();
     assert!(claimable(&app).is_none());
     store
         .lock()
@@ -201,6 +213,38 @@ fn blocked_peer_avatar_waits_until_unblocked() {
         .execute("DELETE FROM user_blocks", [])
         .unwrap();
     assert!(claimable(&app) == Some(remote("changed")));
+}
+
+#[test]
+fn blocked_member_identity_waits_in_an_unheld_chat() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed(&store, false);
+    // A group image, so the chat itself is not held by the block.
+    select(&app, encrypted("group"), 1);
+    assert!(claimable(&app) == Some(encrypted("group")));
+    let version = ChatPresentationVersion {
+        store_epoch: vec![3; 16],
+        revision: 1,
+    };
+    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
+        .unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+            [peer()],
+        )
+        .unwrap();
+    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
+    let newer = ChatPresentationVersion {
+        revision: 2,
+        ..version
+    };
+    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
+        .unwrap();
+    assert!(claimable(&app).is_none());
 }
 
 #[test]

@@ -6606,6 +6606,44 @@ mod poll_response_edge_tests {
             )
             .unwrap();
         }
+        // Registered identities: a member of the pending invitation, a blocked
+        // member of the accepted chat, and an unblocked one there.
+        conn.execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES ('blocked', 0, 1)",
+            [],
+        )
+        .unwrap();
+        for (token, group, member) in [
+            (3_u8, "aa", "member"),
+            (4, "cc", "blocked"),
+            (5, "cc", "member"),
+        ] {
+            let owner: String = conn
+                .query_row(
+                    "SELECT 'identity:chat:' || lower(hex(presentation_row_epoch)) || ':' || ?2
+                     FROM chat_list_rows WHERE group_id_hex = ?1",
+                    params![group, member],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO avatar_assets(owner_key, source_key, token) VALUES (?1, 'source', ?2)",
+                params![owner, vec![token; 16]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO avatar_identity_demand(owner_key, group_id_hex, member_id_hex,
+                     profile_epoch, profile_revision, accessed)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![owner, group, member, vec![9_u8; 16], token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO avatar_acquisition(token, descriptor, due) VALUES (?1, X'01', 0)",
+                [vec![token; 16]],
+            )
+            .unwrap();
+        }
         run_through(&mut conn, 253).unwrap();
         let queued: Vec<Vec<u8>> = conn
             .prepare("SELECT token FROM avatar_acquisition ORDER BY token")
@@ -6614,11 +6652,11 @@ mod poll_response_edge_tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(queued, vec![vec![2_u8; 16]]);
+        assert_eq!(queued, vec![vec![2_u8; 16], vec![5_u8; 16]]);
         let assets: i64 = conn
             .query_row("SELECT count(*) FROM avatar_assets", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(assets, 3, "held chats keep their bound sources");
+        assert_eq!(assets, 6, "held chats keep their bound sources");
     }
 
     #[test]

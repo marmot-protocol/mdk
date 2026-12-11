@@ -14,13 +14,15 @@
 //!   (a decline records `left` before it clears the invitation), drops queued
 //!   work for the chat's avatar and its registered identities. Bytes stay.
 //! - `avatar_peer_blocked` / `avatar_peer_unblocked`: the same for chats whose
-//!   avatar is a blocked or unblocked peer's.
+//!   avatar is a blocked or unblocked peer's; a block also drops queued work
+//!   for every registered identity of that peer.
 //!
 //! A trigger's `INSERT OR IGNORE` takes the outer statement's conflict policy
 //! (an upsert's `ABORT`), so the bootstrap inserts skip existing rows by query.
 //!
-//! The body also drops work already queued for held chats' avatars, so chats
-//! that existed before this migration stop fetching (or refreshing) too.
+//! The body also drops work already queued for held chats' avatars and their
+//! registered identities, and for blocked members' identities, so chats that
+//! existed before this migration stop fetching (or refreshing) too.
 
 use crate::SqliteResultExt;
 use cgka_traits::storage::StorageResult;
@@ -62,7 +64,10 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
                     SELECT 'chat:' || lower(hex(r.presentation_row_epoch))
                         FROM chat_presentation_dependencies d
                         JOIN chat_list_rows r ON r.group_id_hex = d.group_id_hex
-                        WHERE d.member_id_hex = NEW.public_key AND (d.roles & 2) != 0));
+                        WHERE d.member_id_hex = NEW.public_key AND (d.roles & 2) != 0
+                    UNION ALL
+                    SELECT owner_key FROM avatar_identity_demand
+                        WHERE member_id_hex = NEW.public_key));
         END;
         CREATE TRIGGER avatar_peer_unblocked AFTER DELETE ON user_blocks BEGIN
             INSERT INTO avatar_acquisition_bootstrap(group_id_hex)
@@ -71,17 +76,23 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
                     AND NOT EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap b
                         WHERE b.group_id_hex = d.group_id_hex);
         END;
+        WITH held_avatar_chats AS (
+            SELECT r.group_id_hex, 'chat:' || lower(hex(r.presentation_row_epoch)) AS owner_key
+            FROM chat_list_rows r
+            LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
+            WHERE COALESCE(g.pending_confirmation, r.pending_confirmation) != 0
+                OR COALESCE(g.self_membership, r.self_membership)
+                    IN ('left', 'removed', 'device_removed')
+                OR EXISTS(SELECT 1 FROM chat_presentation_dependencies d
+                    JOIN user_blocks b ON b.public_key = d.member_id_hex
+                    WHERE d.group_id_hex = r.group_id_hex AND (d.roles & 2) != 0))
         DELETE FROM avatar_acquisition WHERE token IN (
             SELECT a.token FROM avatar_assets a WHERE a.owner_key IN (
-                SELECT 'chat:' || lower(hex(r.presentation_row_epoch))
-                FROM chat_list_rows r
-                LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
-                WHERE COALESCE(g.pending_confirmation, r.pending_confirmation) != 0
-                    OR COALESCE(g.self_membership, r.self_membership)
-                        IN ('left', 'removed', 'device_removed')
-                    OR EXISTS(SELECT 1 FROM chat_presentation_dependencies d
-                        JOIN user_blocks b ON b.public_key = d.member_id_hex
-                        WHERE d.group_id_hex = r.group_id_hex AND (d.roles & 2) != 0)));",
+                SELECT owner_key FROM held_avatar_chats
+                UNION ALL
+                SELECT i.owner_key FROM avatar_identity_demand i
+                    WHERE i.group_id_hex IN (SELECT group_id_hex FROM held_avatar_chats)
+                        OR i.member_id_hex IN (SELECT public_key FROM user_blocks)));",
     )
     .storage()
 }

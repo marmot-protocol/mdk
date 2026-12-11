@@ -4,4 +4,4 @@
 
 ### Changed
 
-- Chat avatar maintenance, the avatar bootstrap pass and identity avatar maintenance no longer queue automatic acquisition for a held chat: a pending invitation, a chat whose membership ended (declined, left or removed), or a chat whose avatar is a blocked peer's picture. They still bind the selected source, so `request_avatar_target` queues it when the host asks. Accepting an invitation, rejoining or unblocking queues the chat's avatar as for any other chat; a decline, removal or block drops queued work for it.
+- Chat avatar maintenance, the avatar bootstrap pass and identity avatar maintenance no longer queue automatic acquisition for a held chat: a pending invitation, a chat whose membership ended (declined, left or removed), or a chat whose avatar is a blocked peer's picture. They still bind the selected source, so `request_avatar_target` queues it when the host asks. Accepting an invitation, rejoining or unblocking queues the chat's avatar as for any other chat; a decline, removal or block drops queued work for it. A blocked member's registered identity avatars are held the same way in every chat.

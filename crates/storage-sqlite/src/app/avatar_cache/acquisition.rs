@@ -549,8 +549,18 @@ impl SqliteAppStorage {
                     .storage()?;
                 let group = canonical_group_id_hex(&identity.group);
                 // A registration is the host's request for the source it saw;
-                // a held chat's new source waits for the next one.
-                let demand = (!self.avatar_chat_held(&group)?).then_some(false);
+                // a held chat's or a blocked member's new source waits for the
+                // next one.
+                let blocked: bool = self
+                    .lock()?
+                    .query_row_cached(
+                        "SELECT EXISTS(SELECT 1 FROM user_blocks WHERE public_key = ?1)",
+                        [&identity.member],
+                        |r| r.get(0),
+                    )
+                    .storage()?;
+                let held = blocked || self.avatar_chat_held(&group)?;
+                let demand = (!held).then_some(false);
                 self.bind_avatar_demand(&identity.owner, selected, demand)?;
                 self.lock()?
                     .execute(
