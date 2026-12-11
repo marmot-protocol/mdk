@@ -615,7 +615,7 @@ fn an_open_client_save_survives_a_working_directory_change() {
     const TEST: &str =
         "network_policy_tests::an_open_client_save_survives_a_working_directory_change";
     let Some((step, root)) = step() else {
-        for mode in ["leased", "external"] {
+        for mode in ["leased", "external", "external-cold"] {
             let dir = tempfile::tempdir().unwrap();
             run_step(TEST, mode, dir.path());
         }
@@ -633,7 +633,7 @@ fn an_open_client_save_survives_a_working_directory_change() {
         )
     };
     let relative = Path::new("profile");
-    let app = if step == "external" {
+    let app = if step.starts_with("external") {
         install_network_policy(relative).unwrap();
         crate::MarmotApp::with_relays_and_account_home_and_config(
             relative,
@@ -641,10 +641,13 @@ fn an_open_client_save_survives_a_working_directory_change() {
             marmot_account::AccountHome::open(relative),
             crate::MarmotAppConfig::white_noise(),
         )
+        .unwrap()
     } else {
         open(relative).unwrap()
     };
-    assert_eq!(app.load_network_policy().unwrap(), None);
+    if step != "external-cold" {
+        assert_eq!(app.load_network_policy().unwrap(), None);
+    }
 
     std::env::set_current_dir(&other).unwrap();
     assert_eq!(
