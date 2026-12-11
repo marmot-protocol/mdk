@@ -310,6 +310,7 @@ impl AccountWorkerCommand {
             Self::HoldMediaHttp { .. }
             | Self::UnhydratedGroupCount { .. }
             | Self::UnlinkDeviceForTest { .. }
+            | Self::ReInitForTest { .. }
             | Self::OverdueComponentRecheckForTest { .. }
             | Self::RecoveryRunnerPassForTest { .. }
             | Self::SubscribeReadStateForTest { .. } => false,

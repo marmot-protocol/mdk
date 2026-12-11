@@ -1,6 +1,6 @@
 ### Added
 
-- `SqliteAppStorage::rebind_attachment_uploads` rebinds staged outgoing uploads to the descriptors of a re-encryption at a newer epoch, moving each row's `slot_json` and `source_epoch` together so ownership and promotion still match the sent message (`#2158`).
+- `SqliteAppStorage::rebind_attachment_uploads` rebinds staged outgoing uploads to the descriptors of a re-encryption at a newer epoch, or for the ReInit successor that replaced their group, moving each row's `group_id_hex`, `slot_json` and `source_epoch` together so ownership and promotion still match the sent message (`#2158`, `#4194`).
 
 ### Fixed
 

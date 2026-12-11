@@ -165,7 +165,9 @@ has moved to another epoch or branch by the time the upload finishes, MDK
 encrypts the staged bodies again at the current epoch and uploads them again,
 up to twice, before it replies or sends, under the same server rules as the first
 upload. The returned references, and a `send` message, then use the epoch current
-when the upload finished. Each re-upload asks the signer for a new Blossom
+when the upload finished. When a ReInit replaced the group meanwhile and this
+device has joined the successor, that is the successor's current epoch, and the
+references and the message belong to the successor. Each re-upload asks the signer for a new Blossom
 authorization per attachment, and `processed_bytes` keeps its maximum meanwhile.
 A signer that does not answer an authorization fails the upload with
 `ExternalSignerUnanswered`. A commit still held in convergence when the upload

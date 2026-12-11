@@ -106,30 +106,33 @@ impl SqliteAppStorage {
         self.bind_uploads(tokens, None, slots)
     }
 
-    /// Rebind uploads encrypted again at `source_epoch` to their new
-    /// descriptors, as [`Self::bind_attachment_uploads`]. Ownership and
-    /// promotion match a row on its epoch and slot together, so both move in
-    /// one savepoint: a failed row moves none of the batch, even inside a
-    /// caller's transaction that goes on to commit.
+    /// Rebind uploads encrypted again for `group` at `source_epoch` to their
+    /// new descriptors, as [`Self::bind_attachment_uploads`]. `group` is the
+    /// staged one, or the `ReInit` successor that replaced it. Ownership and
+    /// promotion match a row on its group, epoch and slot together, so all
+    /// three move in one savepoint: a failed row moves none of the batch,
+    /// even inside a caller's transaction that goes on to commit.
     pub fn rebind_attachment_uploads(
         &self,
         tokens: &[Vec<u8>],
+        group: &str,
         source_epoch: u64,
         slots: &[(serde_json::Value, [u8; 32])],
     ) -> StorageResult<()> {
-        self.bind_uploads(tokens, Some(source_epoch), slots)
+        self.bind_uploads(tokens, Some((group, source_epoch)), slots)
     }
 
     fn bind_uploads(
         &self,
         tokens: &[Vec<u8>],
-        source_epoch: Option<u64>,
+        rebind: Option<(&str, u64)>,
         slots: &[(serde_json::Value, [u8; 32])],
     ) -> StorageResult<()> {
         if tokens.len() != slots.len() {
             return Err(invalid("outgoing attachment completion mismatch"));
         }
-        let source_epoch = source_epoch.map(u64_to_i64).transpose()?;
+        let group = rebind.map(|(group, _)| canonical_group_id_hex(group));
+        let source_epoch = rebind.map(|(_, epoch)| u64_to_i64(epoch)).transpose()?;
         // A savepoint, so a failed row undoes the batch even inside a
         // caller's transaction that goes on to commit.
         self.connection.with_savepoint(|| {
@@ -137,7 +140,7 @@ impl SqliteAppStorage {
             for (token,(slot,digest)) in tokens.iter().zip(slots) {
                 let slot=serde_json::to_string(slot).map_err(|_|invalid("invalid outgoing attachment slot"))?;
                 if slot.len()>MAX_DESCRIPTOR_BYTES {return Err(invalid("outgoing attachment descriptor exceeds bound"));}
-                if conn.execute("UPDATE outgoing_attachment_uploads SET slot_json=?2,source_epoch=coalesce(?4,source_epoch) WHERE token=?1 AND plaintext_digest=?3",params![token,slot,&digest[..],source_epoch]).storage()?!=1 {
+                if conn.execute("UPDATE outgoing_attachment_uploads SET slot_json=?2,source_epoch=coalesce(?4,source_epoch),group_id_hex=coalesce(?5,group_id_hex) WHERE token=?1 AND plaintext_digest=?3",params![token,slot,&digest[..],source_epoch,group.as_deref()]).storage()?!=1 {
                     return Err(invalid("outgoing attachment reservation unavailable"));
                 }
             }
