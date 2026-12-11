@@ -757,6 +757,24 @@ impl Slot {
     }
 }
 
+/// Shared kept-event and queued-frame budget that can be bound across multiple
+/// [`FiniteRequests`] instances participating in one multi-relay read.
+#[derive(Clone)]
+pub struct FiniteSharedBudget(Arc<SharedBudget>);
+
+impl fmt::Debug for FiniteSharedBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FiniteSharedBudget").finish_non_exhaustive()
+    }
+}
+
+impl FiniteSharedBudget {
+    /// Allocate a shared budget of `max_kept_event_bytes`.
+    pub fn new(max_kept_event_bytes: usize) -> Self {
+        Self(Arc::new(SharedBudget::new(max_kept_event_bytes)))
+    }
+}
+
 impl FiniteRequests {
     /// `builder` with finite requests installed under its transport, and
     /// those requests, for a client that is not a `NostrSdkRelayClient`.
@@ -771,10 +789,13 @@ impl FiniteRequests {
     /// budget, however its relays' replies divide it. A request that would
     /// keep more ends [`FiniteEnd::ByteLimit`].
     pub fn sharing(&self, max_kept_event_bytes: usize) -> Self {
-        Self(
-            self.0.clone(),
-            Some(Arc::new(SharedBudget::new(max_kept_event_bytes))),
-        )
+        self.with_shared_budget(&FiniteSharedBudget::new(max_kept_event_bytes))
+    }
+
+    /// These requests bound to an existing [`FiniteSharedBudget`] shared with
+    /// sibling per-relay clients in the same query.
+    pub fn with_shared_budget(&self, budget: &FiniteSharedBudget) -> Self {
+        Self(self.0.clone(), Some(budget.0.clone()))
     }
 
     /// The finite requests of the client `builder` builds, under its
