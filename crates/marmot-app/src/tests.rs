@@ -12740,33 +12740,63 @@ async fn refresh_profiles_batches_single_query_and_routes_to_write_and_peer_rela
     let requests = fetcher.requests.lock().unwrap();
     assert_eq!(
         requests.len(),
-        1,
-        "batch must issue a single directory fetch, not one per peer"
+        2,
+        "batch must issue 1 trusted-relay batch query plus 1 scoped peer-outbox query"
     );
-    let req = &requests[0];
-    assert_eq!(req.queries.len(), 1);
-    assert_eq!(req.queries[0].kind, 0);
+
+    let trusted_req = requests
+        .iter()
+        .find(|req| {
+            req.endpoints
+                .iter()
+                .any(|e| e.0 == "wss://default-dir.example")
+        })
+        .expect("trusted relay batch request");
+    assert_eq!(trusted_req.queries.len(), 1);
+    assert_eq!(trusted_req.queries[0].kind, 0);
     assert_eq!(
-        req.queries[0].authors,
+        trusted_req.queries[0].authors,
         vec![peer_a.clone(), peer_b.clone()],
-        "authors must be sorted, deduplicated, and exclude invalid IDs"
+        "trusted relays must receive sorted, deduplicated valid authors"
     );
-    let endpoints: Vec<&str> = req.endpoints.iter().map(|e| e.0.as_str()).collect();
-    assert!(endpoints.contains(&"wss://default-dir.example"));
-    assert!(endpoints.contains(&"wss://alice-write.example"));
-    assert!(endpoints.contains(&"wss://peer-b-outbox.example"));
+    let trusted_endpoints: Vec<&str> = trusted_req.endpoints.iter().map(|e| e.0.as_str()).collect();
+    assert!(trusted_endpoints.contains(&"wss://default-dir.example"));
+    assert!(trusted_endpoints.contains(&"wss://alice-write.example"));
     assert!(
-        !endpoints.contains(&"wss://alice-read-only.example"),
+        !trusted_endpoints.contains(&"wss://alice-read-only.example"),
         "read-only NIP-65 relays must not be queried for kind:0"
     );
     assert!(
-        !endpoints.contains(&"ws://127.0.0.1:9999"),
+        !trusted_endpoints.contains(&"wss://peer-b-outbox.example"),
+        "peer outboxes must not be mixed into the trusted-relay wave"
+    );
+
+    let peer_req = requests
+        .iter()
+        .find(|req| {
+            req.endpoints
+                .iter()
+                .any(|e| e.0 == "wss://peer-b-outbox.example")
+        })
+        .expect("peer_b outbox request");
+    assert_eq!(peer_req.endpoints.len(), 1);
+    assert_eq!(peer_req.queries.len(), 1);
+    assert_eq!(peer_req.queries[0].kind, 0);
+    assert_eq!(
+        peer_req.queries[0].authors,
+        vec![peer_b.clone()],
+        "peer outbox must only receive authors who named it, never unrelated batch peers"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|req| req.endpoints.iter().any(|e| e.0 == "ws://127.0.0.1:9999")),
         "unsafe loopback peer relays must be filtered out"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
+async fn refresh_profiles_isolates_failed_peer_outbox_and_bounds_oversized_peer_lists() {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let alice = home.create_account("alice").unwrap();
@@ -12776,10 +12806,11 @@ async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
     app.inner_mut().relay_plane =
         MarmotRelayPlane::new_with_directory_fetcher_for_test(None, relay, fetcher.clone(), false);
 
-    // Seed 18 peers with distinct cached NIP-65 outboxes (and give the first peer
-    // extra backup outboxes to prove round-robin puts every peer's primary outbox
-    // ahead of one peer's secondary relays). Total distinct endpoints = 19 + 2 = 21,
-    // which exceeds the 16-endpoint per-wave bound.
+    // Seed 18 peers with distinct cached NIP-65 outboxes:
+    // - Peer 0 advertises 40 safe relays (attacker-sized NIP-65 list), capped to 4.
+    // - Peer 1 advertises a dead/hostile outbox that returns an error.
+    // - Peers 2..18 each advertise their own distinct primary outbox, with peer 17's
+    //   profile existing ONLY on its outbox relay.
     let mut peer_keys = Vec::new();
     for _ in 0..18 {
         let keys = nostr::prelude::Keys::generate();
@@ -12788,6 +12819,7 @@ async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
     }
     peer_keys.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let failing_outbox = "wss://peer-01-broken.example".to_owned();
     for (idx, (peer_hex, _)) in peer_keys.iter().enumerate() {
         let mut entry = UserDirectoryRecord {
             account_id_hex: peer_hex.clone(),
@@ -12801,11 +12833,11 @@ async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
             key_package: None,
         };
         entry.relay_lists.nip65.relays = if idx == 0 {
-            vec![
-                format!("wss://peer-{idx:02}-primary.example"),
-                "wss://peer-00-backup-a.example".to_owned(),
-                "wss://peer-00-backup-b.example".to_owned(),
-            ]
+            (0..40)
+                .map(|r| format!("wss://peer-00-spam-{r:02}.example"))
+                .collect()
+        } else if idx == 1 {
+            vec![failing_outbox.clone()]
         } else {
             vec![format!("wss://peer-{idx:02}-primary.example")]
         };
@@ -12814,8 +12846,6 @@ async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
             .unwrap();
     }
 
-    // The 18th peer's profile lives ONLY on its own outbox relay, which lands
-    // past the first 16 endpoints and must still be fetched in wave 2.
     let (last_peer_hex, last_peer_keys) = &peer_keys[17];
     let last_peer_outbox = "wss://peer-17-primary.example".to_owned();
     let signed = nostr::prelude::EventBuilder::new(
@@ -12832,8 +12862,9 @@ async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
     let requested: Vec<String> = peer_keys.iter().map(|(hex, _)| hex.clone()).collect();
     let runtime = app.runtime();
 
-    // First verify that relay selection across all 18 peers + requester acquires
-    // directory handles only once (on the blocking pool, before any fetch).
+    // When every fetch fails, refresh_profiles returns Err before final projection,
+    // confirming relay selection across all 18 peers + requester acquired directory
+    // handles only once (on the blocking pool).
     fetcher
         .fail_all
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -12854,10 +12885,15 @@ async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     fetcher.requests.lock().unwrap().clear();
 
+    // Make peer 1's outbox fail: the batch must isolate that failure, keep
+    // peer 17's fetched profile, and cap peer 0 to 4 relays.
+    *fetcher.failing_endpoint.lock().unwrap() = Some(failing_outbox.clone());
+    *fetcher.failing_endpoint_kind.lock().unwrap() = Some(0);
+
     let rows = runtime
         .refresh_profiles_for_account_ids(&alice.label, &requested)
         .await
-        .unwrap();
+        .expect("a single failing peer outbox must not fail the batch");
 
     assert_eq!(rows.len(), 18);
     assert_eq!(
@@ -12867,22 +12903,28 @@ async fn refresh_profiles_reaches_overflow_peer_outboxes_in_bounded_waves() {
     assert_eq!(rows[17].resolved_name.as_deref(), Some("Tail Outbox Peer"));
 
     let requests = fetcher.requests.lock().unwrap();
+    let peer_00_relays_queried = requests
+        .iter()
+        .filter(|req| {
+            req.endpoints
+                .iter()
+                .any(|e| e.0.starts_with("wss://peer-00-spam-"))
+        })
+        .count();
     assert_eq!(
-        requests.len(),
-        2,
-        "21 endpoints should run in 2 waves of <=16"
+        peer_00_relays_queried, 4,
+        "oversized peer NIP-65 list must be capped to 4 relays per author"
     );
-    assert_eq!(requests[0].endpoints.len(), 16);
-    assert_eq!(requests[1].endpoints.len(), 5);
 
-    let wave0: Vec<&str> = requests[0].endpoints.iter().map(|e| e.0.as_str()).collect();
-    let wave1: Vec<&str> = requests[1].endpoints.iter().map(|e| e.0.as_str()).collect();
-    assert!(
-        !wave0.contains(&"wss://peer-00-backup-a.example"),
-        "round-robin must schedule other peers' primary outboxes before peer 0's backups"
+    let peer_17_req = requests
+        .iter()
+        .find(|req| req.endpoints.iter().any(|e| e.0 == last_peer_outbox))
+        .expect("peer 17 outbox must be queried");
+    assert_eq!(
+        peer_17_req.queries[0].authors,
+        vec![last_peer_hex.clone()],
+        "peer 17 outbox must only receive peer 17's author id"
     );
-    assert!(wave1.contains(&last_peer_outbox.as_str()));
-    assert!(wave1.contains(&"wss://peer-00-backup-a.example"));
 }
 
 #[test]
