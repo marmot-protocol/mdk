@@ -394,10 +394,35 @@ fn phone_named(devices: &Devices, label: &str) -> HistoryImportSource {
     }
 }
 
-/// The phone adds the laptop's tagged KeyPackage to `chat`; the laptop joins.
+/// The phone adds the laptop's tagged KeyPackage in `chat`'s ciphersuite to
+/// `chat`; the laptop joins. A post-quantum chat takes the laptop's
+/// KeyPackage at its derived suite slot, as the app's own sibling Adds do.
 pub(super) async fn add_laptop(devices: &mut Devices, chat: &GroupId) {
     let mut cursor = published_count(&devices.relay);
-    let key_package = published_key_package(&mut devices.laptop, &devices.relay).await;
+    let suite = devices.phone.runtime.group_ciphersuite_id(chat).unwrap();
+    let key_package = if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        published_key_package(&mut devices.laptop, &devices.relay).await
+    } else {
+        let fresh = devices
+            .laptop
+            .runtime
+            .session_mut()
+            .fresh_key_package_for_ciphersuite(suite)
+            .unwrap();
+        let slot = cgka_traits::app_components::derive_suite_slot(&slot_of(&devices.laptop), suite);
+        let (mut key_package, event_id, _) = sign_and_publish_key_package_event(
+            &devices.laptop_app,
+            &devices.laptop.state.label,
+            &devices.relay,
+            fresh,
+            slot,
+            unix_now_seconds(),
+        );
+        key_package.source = Some(cgka_traits::engine::KeyPackageSource {
+            event_id: MessageId::new(event_id.to_vec()),
+        });
+        key_package
+    };
     let effects = devices
         .phone
         .runtime

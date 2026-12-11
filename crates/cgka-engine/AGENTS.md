@@ -743,7 +743,7 @@ Deliberately deferred: **H2** (AAD-binding transport wraps to group_id + epoch) 
 cargo test -p cgka-engine
 cargo test -p cgka-engine --features test-policy-overrides   # suites that install custom policies
 just test-convergence-policy-pin                            # default-build v1 policy pin; never with overrides
-just test-pq-ciphersuites-experimental                      # opt-in PQ multi-suite engine tests (#3974)
+just test-pq-ciphersuites-experimental                      # engine, session and app suites with the PQ feature on
 ```
 
 For convergence, delivery, branch-selection, group-data, or multi-client changes, also run the simulator's Canary smoke

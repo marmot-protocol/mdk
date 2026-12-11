@@ -216,9 +216,11 @@ just dependents-nextest                                                        #
 
 - `just dependents-nextest` runs the full suites of every crate you changed and of every crate that depends on one,
   with the Canary's test features, so a change to a lower crate cannot break `marmot-session` or `marmot-app` unseen.
-  When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it once per push, and record it in
-  `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it. Both `just dependents-nextest` and
-  `just simulator-smoke` build their test binaries first, then run the tests in one of a machine-wide pool of slots
+  When `wn-cli` is affected it also runs its CLI end-to-end suite, and when a changed file names
+  `pq-ciphersuites-experimental` it also runs the affected engine, session and app suites with that feature on. Run it
+  once per push, and record it in `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it.
+  `just dependents-nextest`, `just simulator-smoke` and `just test-pq-ciphersuites-experimental` build their test
+  binaries first, then run the tests in one of a machine-wide pool of slots
   (one per 5 CPUs; `MDK_VERIFY_SLOTS=<n>` overrides it, `MDK_VERIFY_LOCK=0` disables it) at
   `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock*`, so a few suites run at once across worktrees and the rest queue.
   Run every other check (`cargo check`, `cargo clippy`, `cargo fmt`, `just fast-ci`, `just wasm-check`,

@@ -1032,9 +1032,11 @@ mod pq_suite_selection {
             .unwrap()
             .secret_key()
             .to_secret_hex();
-        AccountHome::open(bob_d2_dir.path())
-            .import_account("bob", &bob_secret)
-            .unwrap();
+        let bob_d2_home = AccountHome::open(bob_d2_dir.path());
+        bob_d2_home.import_account("bob", &bob_secret).unwrap();
+        // Bob's devices are linked, so both KeyPackages carry the key Alice
+        // pins for him (mdk#4157).
+        crate::tests::share_account_pq_key(&bob_home, &bob_d2_home, "bob");
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let pq_cfg = MarmotAppConfig::white_noise()

@@ -651,6 +651,22 @@ class MergeGatePolicyTests(unittest.TestCase):
         self.assertEqual(sorted(needs),
                          sorted(jobs - {"archive-layout-experiment", "required-ci"}))
 
+    def test_pq_job_runs_the_justfile_pq_suites_unfiltered(self):
+        # mdk#4233: name filters let gated PQ tests go unrun; CI and `just
+        # test-pq-ciphersuites-experimental` share one feature list and filter.
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        justfile = (ROOT / "Justfile").read_text()
+        features = re.search(r'(?m)^pq-test-features := "([^"]+)"$', justfile).group(1)
+        simulator = re.search(r'(?m)^pq-simulator-filter := "([^"]+)"$', justfile).group(1)
+        job = workflow.split("\n  pq-ciphersuites:\n", 1)[1].split("\n  rust-test-build:\n", 1)[0]
+        suites = job.split("- name: Run experimental PQ ciphersuites tests\n", 1)[1].split("\n      - name:", 1)[0]
+        # Full runs only: warm master pushes refresh caches, and Canary saves this job's.
+        self.assertIn("    if: needs.changes.outputs.ci_mode == 'full'\n", job)
+        self.assertIn(f"--features {features}\n", suites)
+        self.assertNotIn("-E ", suites)
+        self.assertIn(f"-E '{simulator}'", job)
+        self.assertIn("{{pq-test-features}}", justfile.split("\ntest-pq-ciphersuites-experimental:\n", 1)[1])
+
     def test_full_runs_use_nextest_profiles_without_a_default_filter(self):
         profiles = tomllib.loads((ROOT / ".config/nextest.toml").read_text())["profile"]
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

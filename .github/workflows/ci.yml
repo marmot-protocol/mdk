@@ -1004,12 +1004,78 @@ jobs:
         # Keep in sync with `just test-convergence-policy-pin`.
         run: cargo test -p cgka-engine --test convergence_policy_pin --locked
 
+      - name: Upload runner diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ci-runner-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mdk-ci-reports
+          retention-days: 7
+
+  # Tests gated on the non-default `pq-ciphersuites-experimental` feature run
+  # only in a build that enables it, so this job runs the whole engine, session
+  # and app suites with it on, in three slices, and the simulator's PQ module
+  # (mdk#4233). Team PRs run it locally through `just dependents-nextest`.
+  pq-ciphersuites:
+    name: PQ ciphersuites (${{ matrix.partition }}/3)
+    needs: changes
+    if: needs.changes.outputs.ci_mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Prepare runner disk
+        env:
+          MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 scripts/ci_runner.py prepare
+
+      - name: Install pinned Odin
+        uses: ./.github/actions/setup-odin
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5 # nextest
+        with:
+          tool: cargo-nextest@0.9.132
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
       - name: Run experimental PQ ciphersuites tests
         # Keep in sync with `just test-pq-ciphersuites-experimental`.
-        run: |
-          cargo test -p cgka-engine --test engine --features pq-ciphersuites-experimental --locked -- multi_suite:: pq_provider_kats:: scaffold::
-          cargo test -p marmot-session --test session --features pq-ciphersuites-experimental --locked -- runtime::reinit_auto_upgrade::
-          cargo test -p marmot-app --lib --features pq-ciphersuites-experimental,test-policy-overrides --locked -- tests::pq_welcome::pq_reinit_ tests::reinit_auto_upgrade:: account_pq_seed::
+        run: >-
+          cargo nextest run --locked --profile ci --no-fail-fast
+          -p cgka-engine -p marmot-session -p marmot-app
+          --features cgka-engine/pq-ciphersuites-experimental,marmot-session/pq-ciphersuites-experimental,marmot-app/pq-ciphersuites-experimental,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks,marmot-app/test-policy-overrides
+          --partition "slice:${{ matrix.partition }}/3"
+
+      - name: Run simulator PQ module tests
+        if: matrix.partition == 1
+        # Keep in sync with `just test-pq-ciphersuites-experimental`.
+        run: >-
+          cargo nextest run --locked --profile ci
+          -p cgka-conformance-simulator --features pq-ciphersuites-experimental
+          --test simulator -E 'test(/::pq_simulator::/)'
 
       - name: Upload runner diagnostics
         if: always()
@@ -2185,6 +2251,7 @@ jobs:
       - ios-account-clippy
       - marmotkit-native-host
       - convergence-policy-pin
+      - pq-ciphersuites
       - rust-test-build
       - rust-test
       - rust-test-extras

@@ -228,7 +228,7 @@ outside the shell on those hosts, or install the client through Nix on the host.
 ```sh
 just fast-ci                         # formatting, static gates, CI's two clippy passes, pin & PQ tests
 cargo test -p <crate>                # targeted tests for the crate you changed
-just test-pq-ciphersuites-experimental # opt-in PQ multi-suite engine tests (#3974)
+just test-pq-ciphersuites-experimental # engine, session and app suites with the PQ feature on (#4233)
 just ci                              # full local parity with GitHub CI (slow)
 ```
 
