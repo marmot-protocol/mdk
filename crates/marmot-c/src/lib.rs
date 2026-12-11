@@ -33,6 +33,7 @@ pub mod emoji_set_install;
 pub mod file_media;
 pub(crate) mod macros;
 pub mod memory;
+pub mod network;
 pub mod nip46;
 pub mod secret_store;
 pub mod status;

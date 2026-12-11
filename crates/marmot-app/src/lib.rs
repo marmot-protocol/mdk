@@ -83,7 +83,17 @@ mod user_blocks;
 pub use runtime::RuntimeBlockListSubscription;
 pub use user_blocks::{BlockListSnapshot, BlockedUser};
 mod app_outcome;
+mod network_check;
+mod network_policy;
+#[cfg(test)]
+mod network_policy_tests;
 mod network_proxy;
+pub use network_check::{NetworkCheckOutcome, check_network_policy};
+pub use network_policy::{
+    NetworkPolicyKeyForget, NetworkPolicySave, forget_network_policy_key, install_network_policy,
+    load_network_policy, set_network_policy,
+};
+pub use transport_nostr_adapter::network_proxy::NetworkPolicy;
 mod performance_timer;
 mod usage_diagnostics;
 pub use usage_diagnostics::configure_product_analytics_from_environment;
@@ -2210,6 +2220,13 @@ impl MarmotApp {
     /// Constructor for tests and embeddings that coordinate root ownership
     /// externally.
     ///
+    /// Like [`Self::with_relays`] and [`Self::with_relays_and_config`], this
+    /// does not load the root's saved network policy: without an installed
+    /// policy, clients follow the `WN_SOCKS5_*` environment, and with none set
+    /// they connect directly. Production hosts open through
+    /// [`Self::try_with_relays_and_account_home_and_config`] or
+    /// [`Self::with_prepared_root`], which install the saved policy first.
+    ///
     /// Independently scheduled processes must use
     /// [`Self::try_with_relays_and_account_home_and_config`].
     #[doc(hidden)]
@@ -2365,9 +2382,13 @@ impl MarmotApp {
         account_home: AccountHome,
         config: MarmotAppConfig,
     ) -> Result<Self, AppError> {
-        network_proxy::socks5_proxy().map_err(network_proxy::config_error)?;
         let root = root.as_ref().to_path_buf();
         let lease = MarmotRootRuntimeLease::try_acquire(&root)?;
+        // Every process (including notification extensions and workers) loads
+        // the installation policy before a relay plane or HTTP client exists.
+        // An unreadable saved policy fails closed here. Saved credentials are
+        // read from the keyring service recorded with them.
+        network_policy::install_network_policy(&root)?;
         audit_log::cleanup_legacy_audit_logs(&root);
         if account_home.root() == root
             && let Err(_err) = account_home.reconcile_pending_credential_cleanups()
@@ -8431,6 +8452,45 @@ impl MarmotApp {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Save a network policy on this app's root while the app is open.
+    ///
+    /// The save holds this app's storage admission for its whole duration,
+    /// including any keyring I/O, so [`Self::close_storage`] waits for it and
+    /// a host told that storage is closed knows no save still holds the root.
+    /// After the close starts, this refuses. The policy applies as
+    /// [`set_network_policy`] describes: an app already routes by one policy,
+    /// so a different one is saved for the next launch.
+    pub fn set_network_policy(
+        &self,
+        policy: &NetworkPolicy,
+    ) -> Result<NetworkPolicySave, AppError> {
+        // Open the shared store before taking admission: opening it takes
+        // admission itself, and a close queued between two read acquisitions
+        // would deadlock with this save.
+        let storage = self.shared_storage()?;
+        let _admission = self.begin_storage_open("network policy")?;
+        network_policy::set_network_policy_on_open_root(
+            &self.inner.root,
+            &storage,
+            &self.inner.config.deployment.keychain_service,
+            policy,
+        )
+    }
+
+    /// Read this app's saved network policy while the app is open, as
+    /// [`load_network_policy`] does for a root with no client. The SQLite read
+    /// holds this app's storage admission, so [`Self::close_storage`] waits
+    /// for it; the keyring read that opens a sealed credential happens after,
+    /// holding nothing of the root.
+    pub fn load_network_policy(&self) -> Result<Option<NetworkPolicy>, AppError> {
+        let storage = self.shared_storage()?;
+        let snapshot = {
+            let _admission = self.begin_storage_open("network policy")?;
+            network_policy::snapshot_on_open_root(&storage)?
+        };
+        Ok(network_policy::open_snapshot(snapshot)?.map(|(policy, _)| policy))
     }
 
     /// Whether [`Self::close_storage`] has finished closing every database and

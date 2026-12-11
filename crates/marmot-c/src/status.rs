@@ -278,6 +278,11 @@ pub enum MarmotStatus {
     /// path, NUL hosts are refused at parse) and the author hint is
     /// lowercase hex. The uniffi surface is unaffected (mdk#2362).
     ReferenceUnrepresentable = 140,
+    /// The saved network policy or its keyring credential could not be read or
+    /// written. Client construction fails rather than connect under another policy.
+    NetworkPolicyUnavailable = 141,
+    /// A network policy failed validation. Nothing was saved or installed.
+    InvalidNetworkPolicy = 142,
 }
 
 thread_local! {
@@ -473,6 +478,8 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::ReactionNotFound => MarmotStatus::ReactionNotFound,
         MarmotKitError::IncompatibleKeyPackage => MarmotStatus::IncompatibleKeyPackage,
         MarmotKitError::RelayCheckRunning => MarmotStatus::RelayCheckRunning,
+        MarmotKitError::NetworkPolicyUnavailable { .. } => MarmotStatus::NetworkPolicyUnavailable,
+        MarmotKitError::InvalidNetworkPolicy { .. } => MarmotStatus::InvalidNetworkPolicy,
     }
 }
 
@@ -693,6 +700,12 @@ mod tests {
             MarmotKitError::IncompatibleKeyPackage,
             MarmotKitError::RelayCheckRunning,
             MarmotKitError::RatchetTreeBlobUploadFailed,
+            MarmotKitError::NetworkPolicyUnavailable {
+                details: "d".into(),
+            },
+            MarmotKitError::InvalidNetworkPolicy {
+                details: "d".into(),
+            },
             MarmotKitError::MemberNotInGroup {
                 group_id_hex: "aa".into(),
                 member_id_hex: "bb".into(),
@@ -923,6 +936,22 @@ mod tests {
         assert_eq!(
             status_from_error(&MarmotKitError::HeldForBlockedAccount) as i32,
             139
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::NetworkPolicyUnavailable {
+                details: "keyring locked".into()
+            }) as i32,
+            141
+        );
+        assert_eq!(
+            take_last_error().as_deref(),
+            Some("network policy is unavailable: keyring locked")
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::InvalidNetworkPolicy {
+                details: "zero port".into()
+            }) as i32,
+            142
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {
