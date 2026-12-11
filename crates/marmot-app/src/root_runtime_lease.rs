@@ -5,7 +5,7 @@
 //! must not process and persist the same account root concurrently.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::AppError;
 
@@ -14,6 +14,26 @@ use crate::AppError;
 /// This file must never be unlinked or replaced while a runtime may hold it:
 /// advisory locks attach to the inode, not the pathname.
 pub const MARMOT_ROOT_RUNTIME_LOCK_FILE: &str = ".marmot-runtime.lock";
+
+/// Prepared installation directory for hosts that coordinate runtime ownership.
+/// The host must keep this directory in place while a runtime uses it.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct PreparedMarmotRoot(PathBuf);
+
+impl PreparedMarmotRoot {
+    pub fn prepare(path: &Path) -> Result<Self, AppError> {
+        crate::network_policy::resolve_root(path).map(Self)
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn install_network_policy(&self) -> Result<(), AppError> {
+        crate::network_policy::install_network_policy_at(self.as_path())
+    }
+}
 
 /// Nonblocking ownership of one production Marmot root (exclusive by default).
 ///
