@@ -207,6 +207,32 @@ impl Marmot {
         Ok(())
     }
 
+    /// Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in a
+    /// single batched relay query using MDK-selected relays for `account_ref`
+    /// (configured directory/default relays plus the account's safe NIP-65
+    /// relays), then return the refreshed cached identity projections in input
+    /// order. Duplicates are preserved; invalid IDs become rows with
+    /// `account_id_hex = None` rather than failing the batch. Passing more
+    /// than 100 IDs fails with `InvalidCachedIdentityPage`.
+    pub async fn refresh_profiles(
+        &self,
+        account_ref: String,
+        account_id_hexes: Vec<String>,
+    ) -> Result<Vec<CachedIdentityProjectionFfi>, MarmotKitError> {
+        if account_id_hexes.len() > marmot_app::MAX_CACHED_IDENTITY_PAGE_SIZE {
+            return Err(MarmotKitError::InvalidCachedIdentityPage {
+                max_accounts: marmot_app::MAX_CACHED_IDENTITY_PAGE_SIZE as u64,
+            });
+        }
+        Ok(self
+            .runtime
+            .refresh_profiles_for_account_ids(&account_ref, &account_id_hexes)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     /// Cached NIP-65 and inbox relay lists for any account id — no network.
     /// An account with nothing cached yet returns an empty status with both
     /// kinds in `missing` rather than erroring; call
@@ -789,5 +815,138 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_profiles_batches_fetches_and_returns_ordered_projections() {
+        let dir_relay = MockRelay::run().await.expect("start directory mock relay");
+        let dir_url = dir_relay.url().await.to_string();
+        let nip65_relay = MockRelay::run().await.expect("start nip65 mock relay");
+        let nip65_url = nip65_relay.url().await.to_string();
+
+        let seed_peer = |relay_url: String, name: &'static str, display_name: &'static str| async move {
+            let root = tempfile::tempdir().expect("peer tempdir");
+            let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
+            let runtime = app.runtime();
+            let kit = Marmot { app, runtime };
+            let endpoint = TransportEndpoint(relay_url.clone());
+            let created = kit
+                .runtime
+                .create_identity(AccountSetupRequest {
+                    default_relays: vec![endpoint.clone()],
+                    bootstrap_relays: vec![endpoint],
+                    publish_missing_relay_lists: false,
+                    publish_initial_key_package: false,
+                    ..AccountSetupRequest::default()
+                })
+                .await
+                .expect("create peer identity");
+            let peer_hex = created.account.account_id_hex;
+            kit.publish_user_profile(
+                peer_hex.clone(),
+                UserProfileMetadataFfi {
+                    name: Some(name.to_owned()),
+                    display_name: Some(display_name.to_owned()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                vec![relay_url],
+            )
+            .await
+            .expect("publish peer profile");
+            peer_hex
+        };
+
+        let peer_dir_hex = seed_peer(dir_url.clone(), "bob", "Bob Dir").await;
+        let peer_nip65_hex = seed_peer(nip65_url.clone(), "carol", "Carol Nip65").await;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
+        let runtime = app.runtime();
+        let kit = Marmot { app, runtime };
+        let account = kit
+            .runtime
+            .create_identity_local_ready(AccountSetupRequest {
+                default_relays: vec![TransportEndpoint(dir_url.clone())],
+                bootstrap_relays: vec![TransportEndpoint(dir_url.clone())],
+                ..AccountSetupRequest::default()
+            })
+            .await
+            .expect("create account")
+            .account;
+        kit.runtime
+            .set_account_nip65_relays(
+                &account.label,
+                vec![TransportEndpoint(nip65_url)],
+                vec![TransportEndpoint(dir_url)],
+            )
+            .await
+            .expect("set account nip65 relays");
+
+        // Oversized page fails before network work.
+        let oversized = vec!["00".repeat(32); marmot_app::MAX_CACHED_IDENTITY_PAGE_SIZE + 1];
+        assert!(matches!(
+            kit.refresh_profiles(account.label.clone(), oversized).await,
+            Err(MarmotKitError::InvalidCachedIdentityPage { max_accounts: 100 })
+        ));
+
+        // Unknown account_ref fails even on empty input.
+        assert!(
+            kit.refresh_profiles("no-such-account".to_owned(), Vec::new())
+                .await
+                .is_err()
+        );
+
+        // Empty batch for valid account returns empty immediately.
+        assert!(
+            kit.refresh_profiles(account.label.clone(), Vec::new())
+                .await
+                .expect("empty batch")
+                .is_empty()
+        );
+
+        let before = kit
+            .cached_identity_projections(vec![peer_dir_hex.clone(), peer_nip65_hex.clone()])
+            .expect("cached before refresh");
+        assert!(before[0].profile.is_none());
+        assert!(before[1].profile.is_none());
+
+        let rows = kit
+            .refresh_profiles(
+                account.label.clone(),
+                vec![
+                    peer_dir_hex.clone(),
+                    "not-a-pubkey".to_owned(),
+                    peer_nip65_hex.clone(),
+                    peer_dir_hex.clone(),
+                ],
+            )
+            .await
+            .expect("batched refresh_profiles");
+
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows[0].account_id_hex.as_deref(),
+            Some(peer_dir_hex.as_str())
+        );
+        assert_eq!(rows[0].resolved_name.as_deref(), Some("Bob Dir"));
+        assert!(rows[0].profile.is_some());
+
+        assert_eq!(rows[1].requested_id, "not-a-pubkey");
+        assert_eq!(rows[1].account_id_hex, None);
+        assert!(rows[1].profile.is_none());
+
+        assert_eq!(
+            rows[2].account_id_hex.as_deref(),
+            Some(peer_nip65_hex.as_str())
+        );
+        assert_eq!(rows[2].resolved_name.as_deref(), Some("Carol Nip65"));
+        assert!(rows[2].profile.is_some());
+
+        assert_eq!(
+            rows[3].account_id_hex.as_deref(),
+            Some(peer_dir_hex.as_str())
+        );
+        assert_eq!(rows[3].resolved_name.as_deref(), Some("Bob Dir"));
     }
 }

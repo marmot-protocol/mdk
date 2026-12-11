@@ -1381,6 +1381,11 @@ c_cmd! {
     /// Refresh the cached profile for an account id from `relays`.
     async fn marmot_refresh_profile(account_id_hex: str, relays/relays_len: str_arr) -> unit = refresh_profile;
 
+    /// Batch-refresh up to 100 profiles using MDK-selected relays for `account_ref`
+    /// and return one cached identity projection row per input in order. Free with
+    /// `marmot_cached_identity_projection_list_free`.
+    async fn marmot_refresh_profiles(account_ref: str, account_id_hexes/account_id_hexes_len: str_arr) -> rec(MarmotCachedIdentityProjectionList) = refresh_profiles;
+
     /// Cached NIP-65 and inbox relay lists for any account id; no network.
     /// Free with `marmot_account_relay_lists_free`.
     sync fn marmot_user_relay_lists(account_id_hex: str) -> rec(MarmotAccountRelayLists) = user_relay_lists;

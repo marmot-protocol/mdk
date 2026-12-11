@@ -1137,6 +1137,42 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(())
     }
 
+    /// Fetch and cache Nostr kind:0 profiles for up to [`MAX_CACHED_IDENTITY_PAGE_SIZE`]
+    /// account IDs in a single batched relay read, then return one cached identity
+    /// projection row per input in order (duplicates preserved; invalid IDs become
+    /// rows with `account_id_hex = None` rather than aborting the batch).
+    pub async fn refresh_profiles_for_account_ids(
+        &self,
+        account_id_hexes: &[String],
+        source_relays: Vec<TransportEndpoint>,
+    ) -> Result<Vec<CachedIdentityProjection>, DirectoryError> {
+        if account_id_hexes.len() > MAX_CACHED_IDENTITY_PAGE_SIZE {
+            return Err(DirectoryError::InvalidCachedIdentityPage(format!(
+                "requested {} accounts; maximum page size is {MAX_CACHED_IDENTITY_PAGE_SIZE}",
+                account_id_hexes.len()
+            )));
+        }
+        if account_id_hexes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut valid_ids = account_id_hexes
+            .iter()
+            .filter_map(|id| parse_account_id_hex(id).ok())
+            .collect::<Vec<_>>();
+        valid_ids.sort();
+        valid_ids.dedup();
+        if !valid_ids.is_empty() {
+            self.refresh_directory_profiles(&valid_ids, &source_relays)
+                .await?;
+        }
+        let directory = self.clone();
+        let requested = account_id_hexes.to_vec();
+        blocking_directory_task(move || {
+            directory.cached_identity_projections_for_account_ids(&requested)
+        })
+        .await
+    }
+
     pub fn directory_entries(&self) -> Result<Vec<UserDirectoryRecord>, DirectoryError> {
         let local_accounts = self.local_accounts_by_id()?;
         let mut entries_by_id = BTreeMap::new();

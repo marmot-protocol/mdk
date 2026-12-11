@@ -527,6 +527,7 @@
     "marmot_refresh_account_key_packages": "MarmotStatus marmot_refresh_account_key_packages(const struct MarmotClient *client, const char *account_ref, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, struct MarmotAccountKeyPackageInventoryEntryList **out);",
     "marmot_refresh_follow_availability": "MarmotStatus marmot_refresh_follow_availability(const struct MarmotClient *client, const char *account_ref, struct MarmotFollowAvailabilityRefreshStatus **out);",
     "marmot_refresh_profile": "MarmotStatus marmot_refresh_profile(const struct MarmotClient *client, const char *account_id_hex, const char *const *relays, uintptr_t relays_len);",
+    "marmot_refresh_profiles": "MarmotStatus marmot_refresh_profiles(const struct MarmotClient *client, const char *account_ref, const char *const *account_id_hexes, uintptr_t account_id_hexes_len, struct MarmotCachedIdentityProjectionList **out);",
     "marmot_refresh_user_relay_lists": "MarmotStatus marmot_refresh_user_relay_lists(const struct MarmotClient *client, const char *account_id_hex, const char *const *relays, uintptr_t relays_len, struct MarmotAccountRelayLists **out);",
     "marmot_relay_endpoint_classification_free": "void marmot_relay_endpoint_classification_free(struct MarmotRelayEndpointClassification *ptr);",
     "marmot_relay_endpoint_classification_list_free": "void marmot_relay_endpoint_classification_list_free(struct MarmotRelayEndpointClassificationList *list);",
