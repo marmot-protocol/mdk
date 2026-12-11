@@ -964,9 +964,10 @@ async fn discovery_indexers_are_not_read_when_runtime_relays_serve_the_inbox() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-/// An indexer read that does not complete proves no absence: the member's
-/// missing inbox stays a retryable incomplete lookup.
-async fn unanswered_indexer_read_leaves_a_missing_inbox_retryable() {
+/// The indexers only add routes: when they do not answer, the member's
+/// verdict is the one the relays that answered support, not a lookup to
+/// retry forever.
+async fn unanswered_indexers_leave_the_answered_relays_verdict() {
     use nostr_directory::error::DirectoryError;
 
     let (_directory, app, account_id, fetcher) = member_with_relay_lists_only_on_indexer().await;
@@ -976,139 +977,13 @@ async fn unanswered_indexer_read_leaves_a_missing_inbox_retryable() {
         .directory()
         .resolve_member_key_packages(&[account_id.as_str()])
         .await
-        .expect_err("an unread inbox list must not admit the member");
+        .expect_err("no relay that answered serves an inbox list");
     assert!(
         matches!(
             &error,
-            DirectoryError::DirectoryLookupIncomplete(recipient) if recipient == &account_id
+            DirectoryError::MissingMemberInboxRoute(recipient) if recipient == &account_id
         ),
         "{error:?}"
     );
     assert!(asked_indexer_for_relay_lists(&fetcher));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-/// An indexer's NIP-65 list can name an outbox this lookup never read for
-/// relay lists. A missing inbox is then no verdict: the lookup is
-/// incomplete, and the remembered list lets the retry read that outbox.
-async fn inbox_on_an_outbox_only_the_indexer_names_is_found_on_retry() {
-    use nostr_directory::error::DirectoryError;
-    use transport_nostr_adapter::{KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST};
-    use transport_nostr_peeler::NostrTransportEvent;
-
-    let (_directory, mut app, accounts, fetcher) =
-        crate::tests::member_resolution_fixture(1, false).await;
-    app.inner_mut().config.deployment.discovery_indexer_relays =
-        vec!["wss://indexer.example".into()];
-    let account_id = accounts[0].account_id_hex.clone();
-    let outbox_events = fetcher
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|event| event.kind != KIND_NIP65_RELAY_LIST)
-        .cloned()
-        .map(|mut event| {
-            if event.kind != KIND_MARMOT_KEY_PACKAGE {
-                event = NostrTransportEvent::new_unsigned(
-                    account_id.clone(),
-                    event.kind,
-                    vec![vec!["relay".into(), "wss://outbox.example".into()]],
-                    String::new(),
-                    &cgka_traits::SystemWallClock,
-                );
-            }
-            event
-        })
-        .collect::<Vec<_>>();
-    let indexer_nip65 = NostrTransportEvent::new_unsigned(
-        account_id.clone(),
-        KIND_NIP65_RELAY_LIST,
-        vec![vec!["r".into(), "wss://outbox.example".into()]],
-        String::new(),
-        &cgka_traits::SystemWallClock,
-    );
-    fetcher.events_by_endpoint.lock().unwrap().extend([
-        ("wss://directory.example".to_owned(), Vec::new()),
-        ("wss://indexer.example".to_owned(), vec![indexer_nip65]),
-        ("wss://outbox.example".to_owned(), outbox_events),
-    ]);
-
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("the outbox the indexer names was not read for relay lists");
-    assert!(
-        matches!(
-            &error,
-            DirectoryError::DirectoryLookupIncomplete(recipient) if recipient == &account_id
-        ),
-        "{error:?}"
-    );
-    let resolved = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect("the retry reads the remembered list's outbox");
-    assert_eq!(resolved.len(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-/// When a member's outboxes leave no room under the route limit for the
-/// indexers, the indexers go unread, so a missing inbox is no verdict.
-async fn indexers_left_out_by_the_route_limit_leave_a_missing_inbox_retryable() {
-    use nostr_directory::error::DirectoryError;
-    use transport_nostr_adapter::{KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST};
-    use transport_nostr_peeler::NostrTransportEvent;
-
-    let (_directory, mut app, accounts, fetcher) =
-        crate::tests::member_resolution_fixture(1, false).await;
-    app.inner_mut().config.deployment.discovery_indexer_relays = (0..5)
-        .map(|index| format!("wss://indexer-{index}.example"))
-        .collect();
-    let account_id = accounts[0].account_id_hex.clone();
-    // 12 outboxes and 5 indexers exceed the 16-relay route limit.
-    let outboxes = (0..12)
-        .map(|index| format!("wss://outbox-{index}.example"))
-        .collect::<Vec<_>>();
-    let packages = fetcher
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-        .cloned()
-        .collect::<Vec<_>>();
-    let nip65 = NostrTransportEvent::new_unsigned(
-        account_id.clone(),
-        KIND_NIP65_RELAY_LIST,
-        outboxes
-            .iter()
-            .map(|outbox| vec!["r".into(), outbox.clone()])
-            .collect(),
-        String::new(),
-        &cgka_traits::SystemWallClock,
-    );
-    let mut first_hop = packages.clone();
-    first_hop.push(nip65);
-    let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-    by_endpoint.insert("wss://directory.example".to_owned(), first_hop);
-    for outbox in &outboxes {
-        by_endpoint.insert(outbox.clone(), packages.clone());
-    }
-    drop(by_endpoint);
-
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("no inbox list was found");
-    assert!(
-        matches!(
-            &error,
-            DirectoryError::DirectoryLookupIncomplete(recipient) if recipient == &account_id
-        ),
-        "{error:?}"
-    );
 }

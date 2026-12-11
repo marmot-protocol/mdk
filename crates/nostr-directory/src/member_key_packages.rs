@@ -1765,17 +1765,17 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     /// and bounded per-author fallback on both discovery and advertised relays.
     /// Completion belongs to this hop only; callers reconcile hops separately.
     /// Each member's result is kept as it arrives, and at `cut_off` the hop
-    /// stops waiting for the rest. A group that may not settle waits for
-    /// every relay even when it reads one member.
+    /// stops waiting for the rest.
     async fn resolve_relay_list_hop(
         &self,
         targets: &mut [MemberTarget],
-        groups: Vec<(Vec<TransportEndpoint>, Vec<usize>, RelayListRead)>,
+        groups: Vec<(Vec<TransportEndpoint>, Vec<usize>)>,
+        read: RelayListRead,
         cut_off: Option<tokio::time::Instant>,
     ) -> Result<HopProgress, DirectoryError> {
         let specs = groups
             .into_iter()
-            .flat_map(|(endpoints, indices, read)| {
+            .flat_map(|(endpoints, indices)| {
                 indices
                     .chunks(MEMBER_RESOLUTION_AUTHORS_PER_QUERY)
                     .map(|chunk| {
@@ -1783,7 +1783,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             .iter()
                             .map(|index| (*index, targets[*index].account_id_hex.clone()))
                             .collect::<Vec<_>>();
-                        (endpoints.clone(), members, read)
+                        (endpoints.clone(), members)
                     })
                     .collect::<Vec<_>>()
             })
@@ -1792,7 +1792,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         // One item per reply: a batch that answered, or one member's
         // single-author retry. A read that would start after the cut-off does
         // not start, and its members are left uncleared.
-        let work = specs.into_iter().map(move |(endpoints, members, read)| {
+        let work = specs.into_iter().map(move |(endpoints, members)| {
             let directory = directory.clone();
             Box::pin(
                 stream::once(started_before(cut_off, async move {
@@ -1807,9 +1807,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             )
                         })
                         .collect();
-                    // One member's read settles on the relays that answered.
-                    // A batch waits for every relay: an incomplete batch is
-                    // read again member by member.
+                    // One member's read waits as `read` says. A batch waits
+                    // for every relay: an incomplete batch is read again
+                    // member by member.
                     let read = if members.len() == 1 {
                         read
                     } else {
@@ -1918,6 +1918,60 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(progress)
     }
 
+    /// Read `members`' relay lists on the deployment's discovery indexers,
+    /// less the directory relays the first hop read. A member left with a
+    /// safe inbox is no longer confirmed: its lists came from beyond the
+    /// sources that confirm them.
+    async fn supplement_relay_lists_from_indexers(
+        &self,
+        targets: &mut [MemberTarget],
+        members: Vec<usize>,
+        first_hop_relays: &BTreeSet<RelayUrl>,
+        cut_off: Option<tokio::time::Instant>,
+    ) {
+        if members.is_empty() {
+            return;
+        }
+        let mut named = BTreeSet::new();
+        let indexers = self
+            .relay_plane
+            .retain_safe_discovered_endpoints(
+                self.config.discovery_indexers.clone(),
+                "member relay list indexer discovery",
+            )
+            .into_iter()
+            .filter(|endpoint| {
+                RelayUrl::parse(endpoint.as_str())
+                    .is_ok_and(|relay| !first_hop_relays.contains(&relay) && named.insert(relay))
+            })
+            .collect::<Vec<_>>();
+        let Ok(indexers) = self
+            .relay_plane
+            .sanitize_relay_endpoints(indexers, "member relay list indexer admission")
+        else {
+            return;
+        };
+        if indexers.is_empty() {
+            return;
+        }
+        let read = self
+            .resolve_relay_list_hop(
+                targets,
+                vec![(indexers, members.clone())],
+                RelayListRead::Complete,
+                cut_off,
+            )
+            .await;
+        if read.is_err() {
+            return;
+        }
+        for index in members {
+            if self.has_safe_inbox(&targets[index], "member invite inbox discovery") {
+                targets[index].relay_list_coverage = RelayListCoverage::Unconfirmed;
+            }
+        }
+    }
+
     async fn resolve_missing_relay_lists(
         &self,
         targets: &mut [MemberTarget],
@@ -1935,11 +1989,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let first_hop = self
             .resolve_relay_list_hop(
                 targets,
-                vec![(
-                    endpoints.clone(),
-                    needs_discovery.clone(),
-                    RelayListRead::Settling,
-                )],
+                vec![(endpoints.clone(), needs_discovery.clone())],
+                RelayListRead::Settling,
                 cut_offs.map(|cut_offs| cut_offs.first_hop),
             )
             .await?;
@@ -1982,65 +2033,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             outboxes.sort();
             outboxes
         };
-        // The deployment's safe discovery indexers, each once, less the
-        // directory relays the first hop read.
-        let mut named = BTreeSet::new();
-        let indexers = self
-            .relay_plane
-            .retain_safe_discovered_endpoints(
-                self.config.discovery_indexers.clone(),
-                "member relay list indexer discovery",
-            )
-            .into_iter()
-            .filter(|endpoint| {
-                RelayUrl::parse(endpoint.as_str())
-                    .is_ok_and(|relay| !first_hop_relays.contains(&relay) && named.insert(relay))
-            })
-            .collect::<Vec<_>>();
         // Group the same safe outbox sets before querying. This remains pure:
         // only commit-purpose resolution persists the observed metadata.
         let mut by_outboxes = BTreeMap::<Vec<TransportEndpoint>, Vec<usize>>::new();
-        let mut on_indexers = HashSet::new();
-        let mut indexers_unread = HashSet::new();
         for index in needs_discovery.iter().copied() {
             if unfinished.contains(&index) {
                 continue;
             }
-            let mut outbox_endpoints = outboxes(index, &targets[index].relay_lists.nip65.relays);
-            // A member the first hop left without an inbox route is also read
-            // on the indexers, which may hold lists the directory relays lack
-            // (mdk#4201). Indexers only add reads: when they push the outboxes
-            // past the route limit, the outboxes are read alone and a missing
-            // inbox is no verdict.
-            if !indexers.is_empty()
-                && !self.has_safe_inbox(&targets[index], "member invite inbox discovery")
-            {
-                let listed = endpoint_identities(&outbox_endpoints);
-                let mut with_indexers = outbox_endpoints.clone();
-                with_indexers.extend(
-                    indexers
-                        .iter()
-                        .filter(|endpoint| {
-                            RelayUrl::parse(endpoint.as_str())
-                                .is_ok_and(|relay| !listed.contains(&relay))
-                        })
-                        .cloned(),
-                );
-                with_indexers.sort();
-                if self
-                    .relay_plane
-                    .sanitize_relay_endpoints(
-                        with_indexers.clone(),
-                        "member inbox outbox admission",
-                    )
-                    .is_ok()
-                {
-                    outbox_endpoints = with_indexers;
-                    on_indexers.insert(index);
-                } else {
-                    indexers_unread.insert(index);
-                }
-            }
+            let outbox_endpoints = outboxes(index, &targets[index].relay_lists.nip65.relays);
             if !outbox_endpoints.is_empty() {
                 by_outboxes.entry(outbox_endpoints).or_default().push(index);
             }
@@ -2074,23 +2074,19 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     .is_ok_and(|relay| first_hop_relays.contains(&relay))
             });
             if !endpoints.is_empty() {
-                let read = if indices.iter().any(|index| on_indexers.contains(index)) {
-                    RelayListRead::Complete
-                } else {
-                    RelayListRead::Settling
-                };
-                outbox_groups.push((endpoints, indices, read));
+                outbox_groups.push((endpoints, indices));
             }
         }
         let attempted_outbox = outbox_groups
             .iter()
-            .flat_map(|(_, indices, _)| indices)
+            .flat_map(|(_, indices)| indices)
             .copied()
             .collect::<HashSet<_>>();
         let outbox_hop = self
             .resolve_relay_list_hop(
                 targets,
                 outbox_groups,
+                RelayListRead::Settling,
                 cut_offs.map(|cut_offs| cut_offs.outbox_hop),
             )
             .await?;
@@ -2161,6 +2157,26 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 RelayListCoverage::Unconfirmed
             };
         }
+        // The deployment's discovery indexers can hold relay lists the
+        // directory relays and outboxes lack (mdk#4201). They only add
+        // routes: a member they give a safe inbox is admitted, and a read
+        // that fails or is cut off changes no verdict.
+        let supplement = needs_discovery
+            .iter()
+            .copied()
+            .filter(|index| {
+                !unfinished.contains(index)
+                    && !invalid_outboxes.contains(index)
+                    && !self.has_safe_inbox(&targets[*index], "member invite inbox discovery")
+            })
+            .collect::<Vec<_>>();
+        self.supplement_relay_lists_from_indexers(
+            targets,
+            supplement,
+            &first_hop_relays,
+            cut_offs.map(|cut_offs| cut_offs.outbox_hop),
+        )
+        .await;
         let errors = needs_discovery
             .into_iter()
             .filter(|index| {
@@ -2169,15 +2185,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 }
                 !self.has_safe_inbox(&targets[*index], "member invite inbox completion")
                     && (incomplete_discovery.contains(index)
-                        || (attempted_outbox.contains(index) && !completed_outbox.contains(index))
-                        || indexers_unread.contains(index)
-                        || targets[*index].relay_list_coverage
-                            == RelayListCoverage::UnqueriedOutbox)
+                        || (attempted_outbox.contains(index) && !completed_outbox.contains(index)))
             })
-            // The known list may be a stale cache or partial snapshot, or a
-            // source this lookup never read may hold the inbox list, so a
-            // retry can still find usable relays; claim no verdict. Completed lookups report
-            // MissingMemberInboxRoute.
+            // The known list may be a stale cache or partial snapshot, so a
+            // retry can still find usable relays; claim no verdict. Completed
+            // lookups report MissingMemberInboxRoute.
             .map(|index| {
                 let account = targets[index].account_id_hex.clone();
                 (index, DirectoryError::DirectoryLookupIncomplete(account))
