@@ -4265,13 +4265,9 @@ pub(crate) mod push_v2 {
             ));
         }
         Ok(decoded
-            .chunks_exact(PUSH_ENCRYPTED_TOKEN_V2_LEN)
-            .map(|chunk| {
-                let mut buf = [0_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
-                buf.copy_from_slice(chunk);
-                buf
-            })
-            .collect())
+            .as_chunks::<PUSH_ENCRYPTED_TOKEN_V2_LEN>()
+            .0
+            .to_vec())
     }
 
     /// Parse and validate an unwrapped `marmot-push-v2` kind `446` rumor into `2,170`-byte chunks.

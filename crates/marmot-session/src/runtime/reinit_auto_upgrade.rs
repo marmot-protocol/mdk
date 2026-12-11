@@ -383,6 +383,10 @@ where
     /// resumption secret and a member who cannot join `G_new` is stranded.
     /// Otherwise the group stays on its ciphersuite and the step retries
     /// after a new delay, its schedule recording why.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the owned schedule for retry without allocating a box on failure"
+    )]
     async fn commit_reinit_auto_upgrade(
         &mut self,
         group_id: &GroupId,
@@ -503,6 +507,10 @@ where
     /// Record the request under its id, then send it. A request recorded by
     /// a pass that stopped before the send returned goes out again under the
     /// same id.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the owned schedule for retry without allocating a box on failure"
+    )]
     async fn send_reinit_auto_upgrade_request(
         &mut self,
         group_id: &GroupId,

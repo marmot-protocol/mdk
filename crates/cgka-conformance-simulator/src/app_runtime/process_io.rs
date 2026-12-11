@@ -333,18 +333,16 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Vec<u8>, WireError> {
     Ok(bytes)
 }
 fn resolve_node() -> std::io::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("MDK_APP_PROCESS_NODE") {
+    // Cargo sets this in integration tests; nextest remaps it for test archives.
+    if let Some(path) = std::env::var_os("MDK_APP_PROCESS_NODE")
+        .or_else(|| std::env::var_os("CARGO_BIN_EXE_cgka-conformance-node"))
+    {
         return std::fs::canonicalize(path);
     }
     let exe = std::env::current_exe()?;
-    let mut parent = exe
+    let parent = exe
         .parent()
         .ok_or_else(|| std::io::Error::other("executable has no parent"))?;
-    if parent.file_name().is_some_and(|name| name == "deps") {
-        parent = parent
-            .parent()
-            .ok_or_else(|| std::io::Error::other("deps has no parent"))?;
-    }
     std::fs::canonicalize(parent.join(format!(
         "cgka-conformance-node{}",
         std::env::consts::EXE_SUFFIX

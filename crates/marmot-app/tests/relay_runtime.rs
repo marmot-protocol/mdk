@@ -874,7 +874,7 @@ impl WritePolicy for BlockNextGroupMessages {
             let should_block = event.kind == OldKind::MlsGroupMessage
                 && self
                     .remaining
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                         remaining.checked_sub(1)
                     })
                     .is_ok();
@@ -936,7 +936,7 @@ impl WritePolicy for BlockNextGiftWraps {
             let should_block = event.kind == OldKind::GiftWrap
                 && self
                     .remaining
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                         remaining.checked_sub(1)
                     })
                     .is_ok();

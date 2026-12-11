@@ -1211,7 +1211,7 @@ impl From<AppError> for SyncFailure {
 /// two-field struct remains constructible by downstream callers.
 #[derive(Debug)]
 pub(crate) struct ClassifiedSyncFailure {
-    pub(crate) partial_summary: SyncSummary,
+    pub(crate) partial_summary: Box<SyncSummary>,
     pub(crate) source: AppError,
     classification: marmot_observability::SyncFailureClassification,
 }
@@ -1224,7 +1224,7 @@ impl ClassifiedSyncFailure {
     ) -> Self {
         let error_class = source.sync_error_class();
         Self {
-            partial_summary,
+            partial_summary: Box::new(partial_summary),
             source,
             classification: marmot_observability::SyncFailureClassification::new(
                 failure_stage,
@@ -1241,7 +1241,7 @@ impl ClassifiedSyncFailure {
 impl From<ClassifiedSyncFailure> for SyncFailure {
     fn from(failure: ClassifiedSyncFailure) -> Self {
         Self {
-            partial_summary: failure.partial_summary,
+            partial_summary: *failure.partial_summary,
             source: failure.source,
         }
     }
@@ -2079,10 +2079,13 @@ impl MarmotApp {
     /// fixtures that opt out.
     pub(crate) fn vouches_for_relay_replies(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
-        if self.inner.unvouched_relay_replies {
-            return false;
+        {
+            !self.inner.unvouched_relay_replies
         }
-        true
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            true
+        }
     }
 
     pub fn telemetry_install_id(&self) -> Result<String, AppError> {

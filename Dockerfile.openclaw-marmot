@@ -1,4 +1,4 @@
-FROM rust:1.97.1-bookworm AS rust-toolchain
+FROM rust:1.100.1-bookworm AS rust-toolchain
 
 FROM node:24.22.1-bookworm AS openclaw-runtime
 

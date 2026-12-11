@@ -64,7 +64,7 @@ The script runs:
 
 `marmot-fuzz` runs as a single stable-Rust, offline `--locked` fuzzing engine without nightly dependencies:
 
-- `rust-toolchain.toml` pins stable Rust `1.97.1`.
+- [`rust-toolchain.toml`](../rust-toolchain.toml) pins the stable Rust version.
 - Root builds forbid unlocked nightly `Cargo.lock` drift.
 - The 15-minute nightly workflow (`.github/workflows/fuzz-nightly.yml`) relies on warm `shared-key: rust-test` stable cache reuse from `.github/workflows/ci.yml`.
 - Both 10,000-iteration campaigns (with killable worker subprocesses) and out-of-process delta-debugging minimization run deterministically offline without nightly toolchains.
