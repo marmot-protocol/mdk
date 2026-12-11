@@ -6694,6 +6694,7 @@ impl AppClient {
         F: FnMut(crate::AppProjectionUpdate),
     {
         let group_id = &self.resolve_group_id(group_id)?;
+        self.ensure_chat_hydrated(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         crate::messages::validate_reaction_content(emoji)?;
         if !attachments.is_empty() {
@@ -6925,6 +6926,7 @@ impl AppClient {
         F: FnMut(crate::AppProjectionUpdate),
     {
         let group = &self.resolve_group_id(group)?;
+        self.ensure_chat_hydrated(group)?;
         self.ensure_group_application_messages_allowed(group)?;
         let selected = self
             .app
@@ -6974,7 +6976,6 @@ impl AppClient {
                 ),
             }
         } else {
-            self.ensure_chat_hydrated(group)?;
             self.sync_runtime_groups_for_send(
                 "send_message_draft_with_local_projection",
                 Some(group),

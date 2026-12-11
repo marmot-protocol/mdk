@@ -1741,6 +1741,7 @@ impl ScriptedPushRelayClient {
         self.publish_started.notified().await;
     }
 
+    #[cfg(feature = "test-policy-overrides")]
     pub(crate) async fn wait_for_indexer_publish(&self) {
         self.indexer_publish_started.notified().await;
     }

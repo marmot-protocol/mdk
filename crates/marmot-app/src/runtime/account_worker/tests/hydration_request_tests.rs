@@ -458,6 +458,119 @@ async fn composer_upload_reaches_blossom_before_an_unrelated_chat_hydrates() {
     assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_media_reaction_publishes_while_another_chat_awaits_hydration() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_dev_startup_hydration_batch_delay_ms(BATCH_HOLD_MS)
+            .with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(relay.clone());
+    let (url, _, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
+    let (group, target, reference) = {
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group("emoji chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        client
+            .create_group("unrelated chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let target = client
+            .send(&group, b"react to this")
+            .await
+            .unwrap()
+            .message_ids
+            .remove(0);
+        let mut upload = client
+            .upload_media(
+                &group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "cat.png".into(),
+                        media_type: "image/png".into(),
+                        plaintext: b"custom emoji artwork".to_vec(),
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(url),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        (group, target, upload.attachments.remove(0).reference)
+    };
+    server.abort();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    runtime.reconcile_accounts().await.unwrap();
+    let observed = within_hold("a media reaction to an unhydrated chat", async {
+        assert_eq!(
+            runtime
+                .unhydrated_group_count_for_test("alice")
+                .await
+                .unwrap(),
+            2
+        );
+        let tags = vec![vec![
+            "emoji".into(),
+            "cat".into(),
+            reference.locators[0].value.clone(),
+        ]];
+        let digest = reference.ciphertext_sha256.clone();
+        let sent = runtime
+            .react_with_media("alice", &group, &target, ":cat:", tags, vec![reference])
+            .await
+            .expect("the prepared reaction must publish from a cold chat");
+        assert_eq!(
+            sent.accept_disposition,
+            cgka_traits::SendAcceptDisposition::Published
+        );
+        let [reaction_id] = sent.message_ids.as_slice() else {
+            panic!("expected one reaction: {sent:?}");
+        };
+        let artwork = runtime
+            .reaction_attachment("alice", &group, reaction_id)
+            .await
+            .unwrap()
+            .expect("the published reaction must carry its artwork");
+        let crate::MediaAttachmentOutcome::Accepted { reference, .. } = artwork.attachment else {
+            panic!(
+                "the reaction artwork was rejected: {:?}",
+                artwork.attachment
+            );
+        };
+        assert_eq!(reference.ciphertext_sha256, digest);
+        assert!(
+            relay
+                .published_event_ids()
+                .contains(&artwork.source_message_id_hex)
+        );
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(observed, 1, "only the reaction's chat should hydrate");
+}
+
 fn hydration_attempts(runtime: &crate::MarmotAppRuntime) -> u64 {
     runtime
         .shared_services()
