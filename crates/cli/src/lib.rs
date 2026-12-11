@@ -1479,12 +1479,13 @@ fn app_for_role(
     // it for hosted commands, so this keeps the unleased constructor. It must
     // still load the saved network policy before any client exists.
     marmot_app::install_network_policy(&home)?;
-    Ok(MarmotApp::with_relays_and_account_home_and_config(
+    MarmotApp::with_relays_and_account_home_and_config(
         home,
         relay.into_iter().collect(),
         account_home,
         config,
-    ))
+    )
+    .map_err(Into::into)
 }
 
 fn wn_allow_loopback_blob_endpoints() -> bool {

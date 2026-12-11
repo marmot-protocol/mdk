@@ -223,6 +223,35 @@ async fn daemon_cannot_open_a_root_during_exclusive_maintenance() {
     assert!(!default_socket_path(home.path()).exists());
 }
 
+#[tokio::test]
+async fn daemon_rejects_unreadable_policy_before_advertising_readiness() {
+    let home = tempfile::tempdir().unwrap();
+    fs_private::write_private(&home.path().join("shared.sqlite3"), b"not sqlite").unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_server(DaemonArgs {
+            home: Some(home.path().to_path_buf()),
+            data_dir: None,
+            logs_dir: None,
+            socket: None,
+            relay: Some("wss://relay.example".into()),
+            discovery_relays: Vec::new(),
+            default_account_relays: Vec::new(),
+            secret_store: Some(crate::SecretStoreKind::File),
+            keychain_service: None,
+        }),
+    )
+    .await
+    .expect("invalid policy must stop startup rather than leave the daemon serving")
+    .expect_err("invalid policy must not start the daemon");
+    assert!(matches!(
+        result.downcast_ref::<marmot_app::AppError>(),
+        Some(marmot_app::AppError::NetworkPolicyUnavailable { .. })
+    ));
+    assert!(!default_socket_path(home.path()).exists());
+    assert!(!default_pid_path(home.path()).exists());
+}
+
 const HOSTILE_INVALID_RELAY: &str = "not-a-relay\u{1b}]52;c;YXR0YWNr\u{7}\u{202e}";
 const SANITIZED_INVALID_RELAY: &str = "not-a-relay]52;c;YXR0YWNr";
 

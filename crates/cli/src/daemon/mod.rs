@@ -150,6 +150,8 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
         .or_else(|| default_account_relays.first().cloned())
         .ok_or(crate::WnError::MissingRelay)?;
     let _lease = marmot_app::MarmotRootRuntimeLease::try_acquire_shared(&home)?;
+    // Reject an unusable policy before clients can see a listening daemon.
+    marmot_app::install_network_policy(&home)?;
     let _socket_parent_guard = socket
         .parent()
         .map(|parent| prepare_socket_dir(parent, &home))

@@ -9263,6 +9263,7 @@ fn generated_setup_runtime(
         vec!["wss://default.example".into()],
         AccountHome::open_with_secret_store(path, secrets),
     )
+    .unwrap()
     .with_test_relay_client(network.clone());
     app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),

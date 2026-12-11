@@ -820,7 +820,8 @@ async fn fixture() -> Fixture {
         crate::MarmotAppConfig::default()
             .with_allow_loopback_relay_endpoints(true)
             .with_allow_loopback_blob_endpoints(true),
-    );
+    )
+    .unwrap();
     Fixture {
         _directory: directory,
         _relay: relay,

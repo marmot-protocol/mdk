@@ -1,6 +1,7 @@
 ### Breaking changes
 
 - `transport_nostr_adapter::network_proxy::nostr_builder` now installs and follows the process network policy instead of accepting a proxy snapshot. Use `set_network_policy` before constructing clients. `ProxyConfig` gains `tor_egress`, and `NetworkPolicy::Required` wraps a `ProxyConfig`. `WN_SOCKS5_TOR` values other than empty, `0` or `1` are now a configuration error instead of silently disabling Tor resolution.
+- Externally coordinated Rust hosts using `MarmotApp::with_relays_and_account_home` or `with_relays_and_account_home_and_config` must handle an error if MDK cannot prepare the installation root at construction. The root for shared storage is no longer resolved at first use.
 
 ### Added
 

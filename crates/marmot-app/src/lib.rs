@@ -2273,7 +2273,7 @@ impl MarmotApp {
         root: impl AsRef<Path>,
         relay_urls: Vec<String>,
         account_home: AccountHome,
-    ) -> Self {
+    ) -> Result<Self, AppError> {
         Self::with_relays_and_account_home_and_config(
             root,
             relay_urls,
@@ -2283,7 +2283,8 @@ impl MarmotApp {
     }
 
     /// Constructor for tests and embeddings that coordinate ownership
-    /// externally.
+    /// externally. Resolves the root before constructing the app so later
+    /// changes to the working directory cannot redirect its storage.
     ///
     /// Independently scheduled processes sharing a root must use
     /// [`Self::try_with_relays_and_account_home_and_config`] so independently
@@ -2291,6 +2292,21 @@ impl MarmotApp {
     #[doc(hidden)]
     pub fn with_relays_and_account_home_and_config(
         root: impl AsRef<Path>,
+        relay_urls: Vec<String>,
+        account_home: AccountHome,
+        config: MarmotAppConfig,
+    ) -> Result<Self, AppError> {
+        let root = network_policy::resolve_root(root.as_ref())?;
+        Ok(Self::with_resolved_root(
+            root,
+            relay_urls,
+            account_home,
+            config,
+        ))
+    }
+
+    fn with_resolved_root(
+        root: PathBuf,
         relay_urls: Vec<String>,
         account_home: AccountHome,
         mut config: MarmotAppConfig,
@@ -2316,7 +2332,7 @@ impl MarmotApp {
             inner: Arc::new(MarmotAppInner {
                 #[cfg(test)]
                 notification_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                root: root.as_ref().to_path_buf(),
+                root,
                 root_runtime_lease: Arc::new(Mutex::new(None)),
                 onboarding_transactions: Arc::default(),
                 storage_closed: Arc::new(AtomicBool::new(false)),
@@ -2435,8 +2451,7 @@ impl MarmotApp {
                 "failed to reconcile pending credential cleanups on startup"
             );
         }
-        let app =
-            Self::with_relays_and_account_home_and_config(&root, relay_urls, account_home, config);
+        let app = Self::with_resolved_root(root, relay_urls, account_home, config);
         *app.inner
             .root_runtime_lease
             .lock()
@@ -9592,10 +9607,16 @@ impl MarmotApp {
             method = "shared_storage"
         )
         .entered();
-        // Cache the root with the connection. Externally coordinated apps can
-        // supply relative paths; a save must not resolve them again later.
-        let root = network_policy::resolve_root(&self.inner.root)?;
+        // Open at the path captured by the host constructor. The private
+        // store opener refuses an untrusted alias at that path.
+        let root = &self.inner.root;
         let storage = SqliteSharedStorage::open(root.join(SHARED_DB_FILE))?;
+        // Relay-only development constructors can still supply relative paths.
+        let root = if root.is_absolute() {
+            Arc::from(root.as_path())
+        } else {
+            Arc::from(root.canonicalize()?)
+        };
         self.inner
             .root_closers
             .register(&lifecycle, storage.closer());
@@ -9605,10 +9626,7 @@ impl MarmotApp {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(shared
-            .get_or_insert_with(|| OpenSharedStorage {
-                root: root.into(),
-                storage,
-            })
+            .get_or_insert_with(|| OpenSharedStorage { root, storage })
             .clone())
     }
 
