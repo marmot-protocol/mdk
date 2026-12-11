@@ -857,12 +857,13 @@ async fn locally_created_reinit_successor_crash_between_membership_restore_and_c
 }
 
 /// A reinitialized group whose successor never joins tells the host so
-/// (mdk#4185): `group` and `groups` both name the successor and read
-/// `Awaiting`, then `NotReceived` once the notice delay has passed since the
-/// group settled, and dismissing the notice erases the engine's resumption
-/// secret and reads `Dismissed`. Catches a status missing from either read
-/// path, a delay the reads ignore, and a dismissal that never reaches the
-/// engine.
+/// (mdk#4185): `group`, `groups` and the runtime's conversation snapshot all
+/// name the successor and read `Awaiting`, then `NotReceived` once the notice
+/// delay has passed since the group settled, and dismissing the notice
+/// through the runtime erases the engine's resumption secret and reads
+/// `Dismissed`. Catches a status missing from any read path, a delay the
+/// reads ignore, a published snapshot that keeps the old status, and a
+/// dismissal that never reaches the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_successor_not_received_reads_on_the_group_record_until_dismissed() {
     let dir = tempfile::tempdir().unwrap();
@@ -907,19 +908,20 @@ async fn reinit_successor_not_received_reads_on_the_group_record_until_dismissed
         .save_state_with_pending_local_group_deletion_frontier_clears()
         .unwrap();
 
+    let assert_status = |record: AppGroupRecord, expected: AppReInitSuccessorStatus| {
+        assert!(record.reinitialized);
+        assert_eq!(record.successor_group_id_hex, Some(hex_of(&g2)));
+        assert_eq!(record.successor_status, Some(expected));
+    };
     let read = |expected: AppReInitSuccessorStatus| {
-        let exact = app.group("alice", &g1_hex).unwrap().unwrap();
+        assert_status(app.group("alice", &g1_hex).unwrap().unwrap(), expected);
         let listed = app
             .groups("alice")
             .unwrap()
             .into_iter()
             .find(|group| group.group_id_hex == g1_hex)
             .expect("an unjoined successor keeps G1 listed");
-        for record in [exact, listed] {
-            assert!(record.reinitialized);
-            assert_eq!(record.successor_group_id_hex, Some(hex_of(&g2)));
-            assert_eq!(record.successor_status, Some(expected));
-        }
+        assert_status(listed, expected);
     };
     read(AppReInitSuccessorStatus::Awaiting);
 
@@ -928,9 +930,27 @@ async fn reinit_successor_not_received_reads_on_the_group_record_until_dismissed
         unix_now_seconds() - crate::REINIT_SUCCESSOR_NOTICE_DELAY_SECS;
     storage.put_group(&stored_g1).unwrap();
     read(AppReInitSuccessorStatus::NotReceived);
+    drop(client);
 
-    client.dismiss_reinit_successor_notice(&g1).unwrap();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    let snapshot = runtime
+        .group_conversation_snapshot("alice", &g1)
+        .await
+        .unwrap();
+    assert_status(snapshot.group, AppReInitSuccessorStatus::NotReceived);
+
+    runtime
+        .dismiss_reinit_successor_notice("alice", &g1)
+        .await
+        .unwrap();
     let tombstone = storage.get_group(&g1).unwrap().reinitialized.unwrap();
     assert!(tombstone.dismissed && tombstone.resumption_psk_erased);
     read(AppReInitSuccessorStatus::Dismissed);
+    let snapshot = runtime
+        .group_conversation_snapshot("alice", &g1)
+        .await
+        .unwrap();
+    assert_status(snapshot.group, AppReInitSuccessorStatus::Dismissed);
+    runtime.shutdown_and_close().await.unwrap();
 }

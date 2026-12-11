@@ -3793,11 +3793,30 @@ impl AppClient {
         {
             group_record.self_membership = membership;
         }
+        let wait = self.reinit_successor_wait(group_id, &self.runtime.group_record(group_id)?)?;
+        group_record.stamp_reinit_successor_wait(wait.as_ref(), crate::unix_now_seconds());
         let mls_state = self.group_mls_state_unchecked(group_id)?;
         Ok(crate::groups::AppGroupRosterSession {
             group_record,
             members,
             mls_state,
+        })
+    }
+
+    /// `group`'s wait for its `ReInit` successor, as
+    /// `SqliteAppStorage::reinit_successor_wait` reads it: its tombstone
+    /// while no successor is recorded.
+    pub(crate) fn reinit_successor_wait(
+        &self,
+        group_id: &GroupId,
+        group: &cgka_traits::group::Group,
+    ) -> Result<Option<storage_sqlite::StoredReInitSuccessorWait>, AppError> {
+        let Some(tombstone) = group.reinitialized.clone() else {
+            return Ok(None);
+        };
+        Ok(match self.runtime.reinit_successor(group_id)? {
+            Some(_) => None,
+            None => Some(tombstone.without_secrets().into()),
         })
     }
 
