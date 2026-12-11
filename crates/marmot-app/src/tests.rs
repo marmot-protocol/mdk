@@ -1741,6 +1741,10 @@ impl ScriptedPushRelayClient {
         self.publish_started.notified().await;
     }
 
+    pub(crate) async fn wait_for_indexer_publish(&self) {
+        self.indexer_publish_started.notified().await;
+    }
+
     fn block_next_publishes(&self, count: usize) {
         self.block_publish_count
             .store(count, std::sync::atomic::Ordering::SeqCst);

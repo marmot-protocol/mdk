@@ -6974,6 +6974,7 @@ impl AppClient {
                 ),
             }
         } else {
+            self.ensure_chat_hydrated(group)?;
             self.sync_runtime_groups_for_send(
                 "send_message_draft_with_local_projection",
                 Some(group),

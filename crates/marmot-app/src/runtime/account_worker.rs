@@ -1520,6 +1520,7 @@ async fn run_app_runtime_account_worker(
     let mut deferred: Vec<DeferredStartupCommand> = Vec::new();
     let mut pending = VecDeque::new();
     let mut attachment_admission = attachments::Admission::with_tasks(worker_tasks);
+    let mut fanout_tail_runs = fanout_tails::FanoutTailRuns::default();
     match crate::client::boxed(|| {
         run_startup_hydration_pipeline(
             &mut client,
@@ -1540,6 +1541,7 @@ async fn run_app_runtime_account_worker(
             &mut deferred,
             &mut media_http_rx,
             &mut attachment_admission,
+            &mut fanout_tail_runs,
             &mut startup_activation,
             &mut setup_key_package_result,
             &mut shutdown,
@@ -1550,10 +1552,17 @@ async fn run_app_runtime_account_worker(
     {
         StartupHydrationOutcome::Completed => {}
         StartupHydrationOutcome::DeviceUnlinked => {
+            stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
             stop_unlinked_worker(&mut client, unlinked).await;
             return;
         }
         StartupHydrationOutcome::Shutdown { explicit } => {
+            stop_startup_fanout_tails(
+                &mut client,
+                &mut fanout_tail_runs,
+                lifecycle.welcome_wave_deadline(),
+            )
+            .await;
             if explicit {
                 client.finish_audit_recording();
             }
@@ -1564,6 +1573,7 @@ async fn run_app_runtime_account_worker(
     // A hydration drain may have confirmed a removal.
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
+        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1682,6 +1692,12 @@ async fn run_app_runtime_account_worker(
         }
     };
     let Some(startup_sync_result) = startup_sync_result else {
+        stop_startup_fanout_tails(
+            &mut client,
+            &mut fanout_tail_runs,
+            lifecycle.welcome_wave_deadline(),
+        )
+        .await;
         if startup_explicit_shutdown {
             client.finish_audit_recording();
         }
@@ -1691,6 +1707,7 @@ async fn run_app_runtime_account_worker(
     // A removal the catch-up applied stops the account before anything
     // else goes out (mdk#2628 D67).
     if client.device_unlinked() {
+        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1775,6 +1792,7 @@ async fn run_app_runtime_account_worker(
     // Follow a stored removal even if transport preparation failed (mdk#2628 D67).
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
+        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1890,7 +1908,6 @@ async fn run_app_runtime_account_worker(
         client.start_startup_welcome_retry();
     }
     let mut welcome_runs = welcome_runs::WelcomeRuns::default();
-    let mut fanout_tail_runs = fanout_tails::FanoutTailRuns::default();
     // Lookups of invited recipients' inbox lists, beside the writer too
     // (mdk#2261).
     let mut welcome_route_lookups = welcome_route_lookups::WelcomeRouteLookups::default();
@@ -5606,6 +5623,21 @@ fn run_legacy_message_promotion_batch_with(
     TelemetryOutcome::Success
 }
 
+async fn stop_startup_fanout_tails(
+    client: &mut AppClient,
+    tails: &mut fanout_tails::FanoutTailRuns,
+    deadline: Option<TokioInstant>,
+) {
+    tails.adopt(client);
+    if tails.is_running() {
+        client.open_read_state_unit();
+        if let Some(deadline) = deadline {
+            tails.settle_until(client, deadline).await;
+        }
+        tails.cancel_and_join(Some(client)).await;
+    }
+}
+
 async fn activate_startup_transport(
     client: &mut AppClient,
     shared: &RuntimeSharedServices,
@@ -5623,9 +5655,9 @@ async fn activate_startup_transport(
     Ok(client.routing.version())
 }
 
-/// Hydrate ordinary chats in recency order. A durable send or an explicit
-/// transfer can activate transport between batches. Catch-up and deferred
-/// mutations keep their FIFO positions until the final reconciliation.
+/// Hydrate chats in recency order. Sends hydrate their own chat on demand
+/// once transport is live. Sends and explicit transfers keep their order
+/// behind earlier mutations, but do not wait for the initial relay drain.
 #[expect(
     clippy::too_many_arguments,
     reason = "the worker loop state the hydration pipeline borrows while it runs"
@@ -5636,6 +5668,7 @@ async fn run_startup_hydration_pipeline(
     deferred: &mut Vec<DeferredStartupCommand>,
     media_http_rx: &mut mpsc::UnboundedReceiver<MediaHttpDone>,
     attachment_admission: &mut attachments::Admission,
+    fanout_tail_runs: &mut fanout_tails::FanoutTailRuns,
     activation: &mut Option<Result<u64, ClassifiedSyncFailure>>,
     setup_key_package_result: &mut Option<Result<usize, AppError>>,
     shutdown: &mut oneshot::Receiver<()>,
@@ -5719,6 +5752,7 @@ async fn run_startup_hydration_pipeline(
             return StartupHydrationOutcome::DeviceUnlinked;
         }
         client.publish_pending_read_state();
+        fanout_tail_runs.adopt(client);
         let now = TokioInstant::now();
         let force_batch = turns >= STARTUP_HYDRATION_TURN_BUDGET && now >= next_batch;
         let can_activate = activation.as_ref().is_none_or(Result::is_ok);
@@ -5747,23 +5781,25 @@ async fn run_startup_hydration_pipeline(
             // A later wake owes the new queue prefix, not that stale cutoff.
             context.commands.took_submission_turn();
         }
-        let next_command = next_ordered.map(|(_, command)| command);
-        let media_activates_transport =
-            matches!(next_command, Some(AccountWorkerCommand::UploadMedia { .. }));
-        let media_ready = next_command.is_some_and(|command| {
-            matches!(
-                command,
+        let next_foreground = next_ordered.and_then(|(index, command)| {
+            let needs_transport = match command {
                 AccountWorkerCommand::UploadMedia { .. }
-                    | AccountWorkerCommand::DownloadMedia { .. }
-            ) && command_is_ready(command, media_http, false)
+                | AccountWorkerCommand::SendMessage { .. }
+                | AccountWorkerCommand::SendMessageDraft { .. }
+                | AccountWorkerCommand::SendAppEvent { .. } => true,
+                AccountWorkerCommand::DownloadMedia { .. } => false,
+                _ => return None,
+            };
+            ((!needs_transport || can_activate) && command_is_ready(command, media_http, false))
+                .then_some((index, needs_transport && activation.is_none()))
         });
         let admit_host = deferred.len() < DEFERRED_COMMAND_LIMIT;
         let buffered_predecessor = context
             .commands
             .has_buffered_predecessor(admit_host, admit_host);
         if next_ordered.is_some() {
-            // Do not reserve another account's transfer credit behind a
-            // command that must wait for catch-up.
+            // Do not reserve another account's transfer credit behind an
+            // earlier command that has not run.
             attachment_admission.release_transfer_wait();
             next_attachment = TokioInstant::now();
         }
@@ -5778,17 +5814,22 @@ async fn run_startup_hydration_pipeline(
             stop = &mut *shutdown => {
                 return StartupHydrationOutcome::Shutdown { explicit: stop.is_ok() };
             }
+            Some(ended) = fanout_tail_runs.next(), if !force_batch && fanout_tail_runs.is_running() => {
+                client.open_read_state_unit();
+                fanout_tail_runs.settle(client, ended);
+                continue;
+            }
             Some(done) = media_http_rx.recv(), if !force_batch => {
                 settle_startup_media(client, done, shared, media_http, events, account_id_hex, account_label).await;
                 next_attachment = TokioInstant::now();
                 continue;
             }
-            _ = std::future::ready(()), if !force_batch && media_ready && (!media_activates_transport || can_activate) => {
-                if !media_activates_transport || activation.is_some() {
+            _ = std::future::ready(()), if !force_batch && next_foreground.is_some() => {
+                let (index, activate) = next_foreground.expect("ready foreground command");
+                if !activate {
                     client.open_read_state_unit();
-                    let (index, _) = next_ordered.expect("ready transfer");
                     let DeferredStartupCommand::Command(command) = deferred.remove(index) else {
-                        unreachable!("the ready transfer is at the head");
+                        unreachable!("foreground command index");
                     };
                     handle_account_worker_command(client, *command, AccountWorkerCommandContext {
                         commands: context.commands,
@@ -5895,6 +5936,9 @@ async fn run_startup_hydration_pipeline(
                     return StartupHydrationOutcome::Shutdown { explicit: stop.is_ok() };
                 }
                 result = crate::client::boxed(|| activate_startup_transport(client, shared)) => {
+                    if result.is_ok() {
+                        client.runtime.set_detached_outbound_fanout_tails(true);
+                    }
                     *activation = Some(result);
                 }
             }
