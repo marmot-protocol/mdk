@@ -1092,17 +1092,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(Some(current))
     }
 
-    async fn refresh_directory_profiles(
+    async fn persist_refreshed_directory_profiles(
         &self,
         account_ids: &[String],
-        source_relays: &[TransportEndpoint],
+        records: Vec<transport_nostr::DirectoryRelayEventRecord>,
     ) -> Result<usize, DirectoryError> {
-        if account_ids.is_empty() {
-            return Ok(0);
-        }
-        let records = self
-            .fetch_events_for_account_ids(account_ids, KIND_NOSTR_METADATA, source_relays)
-            .await?;
         let profiles =
             latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
         {
@@ -1123,6 +1117,21 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(profiles.len())
     }
 
+    async fn refresh_directory_profiles(
+        &self,
+        account_ids: &[String],
+        source_relays: &[TransportEndpoint],
+    ) -> Result<usize, DirectoryError> {
+        if account_ids.is_empty() {
+            return Ok(0);
+        }
+        let records = self
+            .fetch_events_for_account_ids(account_ids, KIND_NOSTR_METADATA, source_relays)
+            .await?;
+        self.persist_refreshed_directory_profiles(account_ids, records)
+            .await
+    }
+
     /// Fetch and cache a single account's own Nostr kind:0 profile from
     /// relays. Unlike `refresh_user_directory_for_account_id` (which refreshes
     /// the account's *follows'* profiles), this targets the account itself, so
@@ -1138,14 +1147,19 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     }
 
     /// Fetch and cache Nostr kind:0 profiles for up to [`MAX_CACHED_IDENTITY_PAGE_SIZE`]
-    /// account IDs in a single batched relay read, then return one cached identity
-    /// projection row per input in order (duplicates preserved; invalid IDs become
-    /// rows with `account_id_hex = None` rather than aborting the batch).
+    /// account IDs using MDK-selected relays for `account_id_hex` (configured
+    /// directory/default relays, the account's cached safe NIP-65 write relays,
+    /// and cached safe NIP-65 write relays for the requested peers, queried in
+    /// bounded 16-endpoint waves), then return one cached identity projection row
+    /// per input in order (duplicates preserved; invalid IDs become rows with
+    /// `account_id_hex = None` rather than aborting the batch).
     pub async fn refresh_profiles_for_account_ids(
         &self,
+        account_id_hex: &str,
         account_id_hexes: &[String],
-        source_relays: Vec<TransportEndpoint>,
     ) -> Result<Vec<CachedIdentityProjection>, DirectoryError> {
+        const MAX_BATCH_PROFILE_REFRESH_RELAYS_PER_WAVE: usize = 16;
+
         if account_id_hexes.len() > MAX_CACHED_IDENTITY_PAGE_SIZE {
             return Err(DirectoryError::InvalidCachedIdentityPage(format!(
                 "requested {} accounts; maximum page size is {MAX_CACHED_IDENTITY_PAGE_SIZE}",
@@ -1161,8 +1175,85 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .collect::<Vec<_>>();
         valid_ids.sort();
         valid_ids.dedup();
-        self.refresh_directory_profiles(&valid_ids, &source_relays)
+        if !valid_ids.is_empty() {
+            let directory = self.clone();
+            let requester_id = parse_account_id_hex(account_id_hex)?;
+            let peer_ids = valid_ids.clone();
+            let (account_relays, peer_relay_lists) = blocking_directory_task(move || {
+                let caches = directory.resources.current_caches()?;
+                let shared_storage = directory.resources.shared_storage()?;
+                let local_accounts = directory.local_accounts_by_id()?;
+                let account_relays = directory
+                    .directory_entry_for_account_id_with_handles(
+                        &requester_id,
+                        &caches,
+                        &shared_storage,
+                        &local_accounts,
+                    )?
+                    .map(|entry| entry.relay_lists.nip65.relays)
+                    .unwrap_or_default();
+                let mut peer_relay_lists = Vec::with_capacity(peer_ids.len());
+                for peer_id in &peer_ids {
+                    if let Some(entry) = directory.directory_entry_for_account_id_with_handles(
+                        peer_id,
+                        &caches,
+                        &shared_storage,
+                        &local_accounts,
+                    )? && !entry.relay_lists.nip65.relays.is_empty()
+                    {
+                        peer_relay_lists.push(entry.relay_lists.nip65.relays);
+                    }
+                }
+                Ok((account_relays, peer_relay_lists))
+            })
             .await?;
+
+            let mut all_relays = Vec::new();
+            let push_unique = |relays: &mut Vec<TransportEndpoint>, endpoint: TransportEndpoint| {
+                if !relays.contains(&endpoint) {
+                    relays.push(endpoint);
+                }
+            };
+            for endpoint in self.directory_source_relays(&[]) {
+                push_unique(&mut all_relays, endpoint);
+            }
+            for endpoint in self.relay_plane.retain_safe_discovered_endpoints(
+                account_relays.into_iter().map(TransportEndpoint).collect(),
+                "profile refresh",
+            ) {
+                push_unique(&mut all_relays, endpoint);
+            }
+            let safe_peer_lists: Vec<Vec<TransportEndpoint>> = peer_relay_lists
+                .into_iter()
+                .map(|list| {
+                    self.relay_plane.retain_safe_discovered_endpoints(
+                        list.into_iter().map(TransportEndpoint).collect(),
+                        "profile refresh",
+                    )
+                })
+                .filter(|list| !list.is_empty())
+                .collect();
+            let max_depth = safe_peer_lists.iter().map(Vec::len).max().unwrap_or(0);
+            for slot in 0..max_depth {
+                for list in &safe_peer_lists {
+                    if let Some(endpoint) = list.get(slot) {
+                        push_unique(&mut all_relays, endpoint.clone());
+                    }
+                }
+            }
+
+            let mut all_records = Vec::new();
+            for chunk in all_relays.chunks(MAX_BATCH_PROFILE_REFRESH_RELAYS_PER_WAVE) {
+                all_records.extend(
+                    self.fetch_events_for_account_ids(&valid_ids, KIND_NOSTR_METADATA, chunk)
+                        .await?,
+                );
+            }
+            if !all_relays.is_empty() {
+                self.persist_refreshed_directory_profiles(&valid_ids, all_records)
+                    .await?;
+            }
+        }
         let directory = self.clone();
         let requested = account_id_hexes.to_vec();
         blocking_directory_task(move || {
