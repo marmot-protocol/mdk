@@ -153,7 +153,18 @@ impl ProcessGroupGuard {
         if result == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(unsafe { info.si_pid() } != 0)
+        // `libc`'s OpenBSD `si_pid()` accessor reads the wrong union offset
+        // (it returns 0 even after waitid reports the direct child exited).
+        // `si_signo` is populated for the SIGCHLD exit record and stays zero
+        // when WNOHANG finds no exited child.
+        #[cfg(target_os = "openbsd")]
+        {
+            Ok(info.si_signo != 0)
+        }
+        #[cfg(not(target_os = "openbsd"))]
+        {
+            Ok(unsafe { info.si_pid() } != 0)
+        }
     }
 
     fn terminate(&self) {

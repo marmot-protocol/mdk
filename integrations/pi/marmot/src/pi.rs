@@ -1225,8 +1225,14 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
 
     #[cfg(unix)]
     fn process_group_alive(pid: &str) -> bool {
-        std::process::Command::new("kill")
-            .args(["-0", "--", &format!("-{pid}")])
+        let mut command = std::process::Command::new("kill");
+        command.arg("-0");
+        // OpenBSD's /bin/kill rejects the GNU `--` separator; GNU/BSD kill
+        // accepts it, so keep the explicit end-of-options on other platforms.
+        #[cfg(not(target_os = "openbsd"))]
+        command.arg("--");
+        command
+            .arg(format!("-{pid}"))
             .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
