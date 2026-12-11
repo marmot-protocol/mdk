@@ -194,6 +194,38 @@ pub struct ReInitAutoUpgrade {
     /// The `kind 462` KeyPackage request this device last made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<ReInitAutoUpgradeRequest>,
+    /// Why the last `Commit` step did not commit: Phase 2 could not have
+    /// delivered `G_new` to every member, so the group stayed on its
+    /// ciphersuite and the step retries at `due_at` (mdk#4199).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undeliverable: Option<ReInitPhase2Undeliverable>,
+}
+
+/// Why an automatic `ReInit` held its Phase 1 Commit: the Phase 2 Welcome it
+/// would send is too large for a member's relays, inline because the ratchet
+/// tree cannot go by reference through Blossom, or even by reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReInitPhase2Undeliverable {
+    /// A member's offer does not advertise `0xF2E1`, so that member's client
+    /// cannot take a ratchet tree by reference.
+    MemberCannotTakeTreeByReference,
+    /// This device has no Blossom endpoint to put the ratchet tree on.
+    NoRatchetTreeEndpoint,
+    /// Even with the ratchet tree by reference, a member's Welcome is too
+    /// large for their relays.
+    ReferencedWelcomeTooLarge,
+}
+
+impl ReInitPhase2Undeliverable {
+    /// A stable, privacy-safe name for logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MemberCannotTakeTreeByReference => "member_cannot_take_tree_by_reference",
+            Self::NoRatchetTreeEndpoint => "no_ratchet_tree_endpoint",
+            Self::ReferencedWelcomeTooLarge => "referenced_welcome_too_large",
+        }
+    }
 }
 
 /// The next step of a [`ReInitAutoUpgrade`].

@@ -3436,21 +3436,9 @@ impl<S: StorageProvider> Engine<S> {
                     && now_secs >= reinit_tombstone.abandonment_deadline
                 {
                     let mut erased_group = group.clone();
-                    if let Some(tomb) = erased_group.reinitialized.as_mut() {
-                        tomb.openmls_reinit_info = None;
-                        tomb.resumption_psk_erased = true;
-                        tomb.staged_creator_offers = None;
-                    }
-                    let erase_res =
-                        self.storage
-                            .with_transaction(|storage| -> Result<(), EngineError> {
-                                storage.put_group_keeping_roster(&erased_group)?;
-                                crate::reinit::delete_local_reinit_offers_for_group(
-                                    storage,
-                                    &erased_group.id,
-                                )?;
-                                Ok(())
-                            });
+                    let erase_res = self.storage.with_transaction(|storage| {
+                        self.abandon_reinit_phase2_in(storage, &mut erased_group)
+                    });
                     if erase_res.is_ok() {
                         group = erased_group;
                     } else {

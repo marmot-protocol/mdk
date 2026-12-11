@@ -33,7 +33,9 @@ pub use cgka_engine::engine::{
 pub use cgka_engine::group_lifecycle::{FoundingInlineMeasurement, PreparedFoundingCreate};
 pub use cgka_engine::ratchet_tree_custody::RatchetTreeCustodyReconcileSummary;
 pub type SessionPreparedFoundingCreate = PreparedFoundingCreate<SqliteAccountStorage>;
-pub use cgka_engine::reinit::{PreparedReInitPhase2, ReInitPhase2InlineMeasurement};
+pub use cgka_engine::reinit::{
+    PreparedReInitPhase2, ReInitPhase2DeliveryMeasurement, ReInitPhase2InlineMeasurement,
+};
 pub type SessionPreparedReInitPhase2 = PreparedReInitPhase2<SqliteAccountStorage>;
 
 /// Size check and per-recipient NIP-13 PoW targets for sealing founding Welcomes.
@@ -1763,6 +1765,23 @@ impl AccountDeviceSession {
         let result = self.engine.prepare_reinit_commit(group_id, target, None);
         self.refresh_welcome_holds();
         Ok(self.collect_effects(vec![result?]))
+    }
+
+    /// Phase 2's Welcomes for a `ReInit` of `group_id` to
+    /// `target_ciphersuite` that is not committed yet, inline and, when
+    /// `by_reference` and every offer takes it, with the tree by reference,
+    /// measured without a durable write (mdk#4199); see
+    /// [`cgka_engine::engine::Engine::measure_reinit_phase2_before_commit`].
+    pub fn measure_reinit_phase2_before_commit(
+        &self,
+        group_id: &GroupId,
+        target_ciphersuite: u16,
+        by_reference: bool,
+    ) -> SessionResult<ReInitPhase2DeliveryMeasurement> {
+        let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
+        Ok(self
+            .engine
+            .measure_reinit_phase2_before_commit(group_id, target, by_reference)?)
     }
 
     /// Create `G_new` as the `primary_creator` of `old_group_id`'s settled

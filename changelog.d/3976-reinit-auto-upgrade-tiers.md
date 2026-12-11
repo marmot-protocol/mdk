@@ -1,10 +1,10 @@
 ### Breaking changes
 
-- `marmot_app::MarmotAppConfig`: added `reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers` (re-exported from `marmot-session`), which selects the chats a device upgrades on its own: 1:1 direct messages on, multi-member groups off by default. Struct literals must set it; `with_reinit_auto_upgrade_tiers` sets it on a built config (`Part of #3976`).
+- `marmot_app::MarmotAppConfig`: added `reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers` (re-exported from `marmot-session`), which selects the chats a device upgrades on its own: 1:1 direct messages and multi-member groups, both on by default. Struct literals must set it; `with_reinit_auto_upgrade_tiers` sets it on a built config (`Part of #3976`).
 
 ### Added
 
-- **Automatic post-quantum upgrade in the app runtime (`marmot-app`)**: devices configured for a post-quantum ciphersuite (the `supported_ciphersuites` gate, #3973) now move their direct messages to it automatically through a staged `ReInit`; multi-member groups follow once a host turns their tier on. The upgrade's `kind 462` requests and `kind 463` offers never appear as messages, chat-list previews, unread counts or notifications, and apps cannot send them as custom kinds (`Part of #3976`).
+- **Automatic post-quantum upgrade in the app runtime (`marmot-app`)**: devices configured for a post-quantum ciphersuite (the `supported_ciphersuites` gate, #3973) now move their direct messages and groups to it automatically through a staged `ReInit`. The upgrade's `kind 462` requests and `kind 463` offers never appear as messages, chat-list previews, unread counts or notifications, and apps cannot send them as custom kinds (`Part of #3976`).
 - `marmot_session::reinit_upgrade_target`, and the `KIND_REINIT_KEY_PACKAGE_REQUEST` and `KIND_REINIT_KEY_PACKAGE_OFFER` re-exports (`Part of #3976`).
 
 ### Changed

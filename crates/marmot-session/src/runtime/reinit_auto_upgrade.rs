@@ -37,8 +37,12 @@ use std::collections::HashSet;
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::maintenance::{
     GroupMaintenanceState, ReInitAutoUpgrade, ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep,
+    ReInitPhase2Undeliverable,
 };
-use cgka_traits::{EngineError, EpochId, GroupId, MemberId, Timestamp, TransportAdapter};
+use cgka_traits::{
+    EngineError, EpochId, GroupId, MemberId, RATCHET_TREE_INLINE_THRESHOLD_BYTES, Timestamp,
+    TransportAdapter,
+};
 
 use super::{
     AccountDeviceEffects, AccountDeviceRuntime, MaintenanceTiming, TRACE_TARGET, boxed,
@@ -117,6 +121,7 @@ pub(super) fn next_reinit_auto_upgrade(
         step,
         due_at: Timestamp(now.0.saturating_add(delay_secs())),
         request,
+        undeliverable: None,
     };
     match current {
         Some(current) if all_offers_ready && current.step == ReInitAutoUpgradeStep::Commit => {
@@ -349,37 +354,7 @@ where
                     boxed(|| self.send_reinit_auto_upgrade_request(&group_id, schedule, now)).await
                 }
                 ReInitAutoUpgradeStep::Commit => {
-                    let target = schedule.target_ciphersuite;
-                    boxed(|| async {
-                        // The engine's staged `ReInit` request is the record
-                        // from here on, so the schedule goes first: a failed
-                        // staging or publish stores it again below, and a
-                        // staged Commit is never left without its publication.
-                        self.store_reinit_auto_upgrade(&group_id, None)?;
-                        let effects = self
-                            .session
-                            .prepare_reinit_commit(&group_id, target)
-                            .await?;
-                        let effects = self.publish_session_effects(effects).await?;
-                        // A publish that rolled the Commit back returns no
-                        // error and leaves no staged request: read the group
-                        // again so it keeps a countdown, after a new delay.
-                        // The Commit's effects stand whatever this read does.
-                        if let Err(error) = self.schedule_reinit_auto_upgrade(&group_id, now, true)
-                        {
-                            tracing::warn!(
-                                target: TRACE_TARGET,
-                                method = "send_due_reinit_auto_upgrades",
-                                error_kind = error
-                                    .as_engine_error()
-                                    .map_or("other", EngineError::privacy_safe_kind),
-                                "ReInit schedule was not read after the Commit; the recheck reads it"
-                            );
-                        }
-                        Ok(effects)
-                    })
-                    .await
-                    .map_err(|error| (error, schedule))
+                    boxed(|| self.commit_reinit_auto_upgrade(&group_id, schedule, now)).await
                 }
             };
             match result {
@@ -393,15 +368,7 @@ where
                             .map_or("other", EngineError::privacy_safe_kind),
                         "automatic ReInit step was not sent; it retries after a new delay"
                     );
-                    let delay_max_ms = self.maintenance_timing.reinit_auto_upgrade_delay_max_ms();
-                    schedule.due_at = Timestamp(
-                        now.0.saturating_add(
-                            self.entropy
-                                .sample_inclusive(0, delay_max_ms)
-                                .div_ceil(1_000)
-                                .max(1),
-                        ),
-                    );
+                    schedule.due_at = self.reinit_auto_upgrade_retry_at(now);
                     if skips_group_this_tick(self.session.group_maintenance(&group_id))?.is_some() {
                         self.store_reinit_auto_upgrade(&group_id, Some(schedule))?;
                     }
@@ -409,6 +376,128 @@ where
             }
         }
         Ok(())
+    }
+
+    /// The `Commit` step: commit the `ReInit` only when its Phase 2 could
+    /// reach every member (mdk#4199), since Phase 2 erases `G_old`'s
+    /// resumption secret and a member who cannot join `G_new` is stranded.
+    /// Otherwise the group stays on its ciphersuite and the step retries
+    /// after a new delay, its schedule recording why.
+    async fn commit_reinit_auto_upgrade(
+        &mut self,
+        group_id: &GroupId,
+        mut schedule: ReInitAutoUpgrade,
+        now: Timestamp,
+    ) -> Result<AccountDeviceEffects, (AccountError, ReInitAutoUpgrade)> {
+        let target = schedule.target_ciphersuite;
+        match boxed(|| self.reinit_phase2_undeliverable(group_id, target)).await {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "commit_reinit_auto_upgrade",
+                    reason = reason.as_str(),
+                    "automatic ReInit held: its Phase 2 could not reach every member"
+                );
+                schedule.due_at = self.reinit_auto_upgrade_retry_at(now);
+                schedule.undeliverable = Some(reason);
+                return match self.store_reinit_auto_upgrade(group_id, Some(schedule.clone())) {
+                    Ok(()) => Ok(AccountDeviceEffects::default()),
+                    Err(error) => Err((error, schedule)),
+                };
+            }
+            Err(error) => return Err((error, schedule)),
+        }
+        boxed(|| async {
+            // The engine's staged `ReInit` request is the record from here
+            // on, so the schedule goes first: a failed staging or publish
+            // stores it again, and a staged Commit is never left without its
+            // publication.
+            self.store_reinit_auto_upgrade(group_id, None)?;
+            let effects = self.session.prepare_reinit_commit(group_id, target).await?;
+            let effects = self.publish_session_effects(effects).await?;
+            // A publish that rolled the Commit back returns no error and
+            // leaves no staged request: read the group again so it keeps a
+            // countdown, after a new delay. The Commit's effects stand
+            // whatever this read does.
+            if let Err(error) = self.schedule_reinit_auto_upgrade(group_id, now, true) {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "commit_reinit_auto_upgrade",
+                    error_kind = error
+                        .as_engine_error()
+                        .map_or("other", EngineError::privacy_safe_kind),
+                    "ReInit schedule was not read after the Commit; the recheck reads it"
+                );
+            }
+            Ok(effects)
+        })
+        .await
+        .map_err(|error| (error, schedule))
+    }
+
+    /// Why Phase 2 of a `ReInit` of `group_id` to `target` committed now
+    /// could not reach every member, or `None` when it could. It decides as
+    /// the host's Phase 2 does: by reference when every offer takes the
+    /// ratchet tree that way (`0xF2E1`), the host can put it on Blossom, and
+    /// the inline Welcomes pass 64 KiB or a relay's limit; inline otherwise.
+    /// Whichever it sends must fit each member's relays.
+    async fn reinit_phase2_undeliverable(
+        &mut self,
+        group_id: &GroupId,
+        target: u16,
+    ) -> AccountResult<Option<ReInitPhase2Undeliverable>> {
+        let measured = self.session.measure_reinit_phase2_before_commit(
+            group_id,
+            target,
+            self.reinit_phase2_by_host && self.reinit_phase2_tree_by_reference,
+        )?;
+        let inline = &measured.inline.welcomes;
+        let recipients = inline
+            .iter()
+            .map(|welcome| welcome.recipient.clone())
+            .collect::<Vec<_>>();
+        let inline_fits = self
+            .welcome_oversized_for_relays(&recipients, inline)
+            .await
+            .is_none();
+        if let Some(referenced) = &measured.by_reference {
+            let past_threshold = inline
+                .iter()
+                .map(|welcome| self.sealed_welcome_len(welcome))
+                .max()
+                .is_some_and(|len| len > RATCHET_TREE_INLINE_THRESHOLD_BYTES);
+            if past_threshold || !inline_fits {
+                let referenced_fits = self
+                    .welcome_oversized_for_relays(&recipients, referenced)
+                    .await
+                    .is_none();
+                return Ok((!referenced_fits)
+                    .then_some(ReInitPhase2Undeliverable::ReferencedWelcomeTooLarge));
+            }
+        }
+        if inline_fits {
+            return Ok(None);
+        }
+        Ok(Some(if measured.inline.all_support_ratchet_tree_ref {
+            ReInitPhase2Undeliverable::NoRatchetTreeEndpoint
+        } else {
+            ReInitPhase2Undeliverable::MemberCannotTakeTreeByReference
+        }))
+    }
+
+    /// When a step that did not go out retries: a new random delay from
+    /// `now`, at least a second.
+    fn reinit_auto_upgrade_retry_at(&self, now: Timestamp) -> Timestamp {
+        let delay_max_ms = self.maintenance_timing.reinit_auto_upgrade_delay_max_ms();
+        Timestamp(
+            now.0.saturating_add(
+                self.entropy
+                    .sample_inclusive(0, delay_max_ms)
+                    .div_ceil(1_000)
+                    .max(1),
+            ),
+        )
     }
 
     /// Record the request under its id, then send it. A request recorded by
@@ -603,6 +692,22 @@ where
     /// tree by reference (mdk#4191). Maintenance still wakes while one is owed.
     pub fn set_reinit_phase2_by_host(&mut self, by_host: bool) {
         self.reinit_phase2_by_host = by_host;
+    }
+
+    /// Whether the host that completes Phase 2s
+    /// ([`Self::set_reinit_phase2_by_host`]) can put a ratchet tree on
+    /// Blossom for every group, as a deployment endpoint lets it. An
+    /// automatic `ReInit` commits Phase 1 only when Phase 2 can reach every
+    /// member (mdk#4199): with this off, only when the inline Welcomes fit
+    /// the relays.
+    pub fn set_reinit_phase2_tree_by_reference(&mut self, available: bool) {
+        self.reinit_phase2_tree_by_reference = available;
+    }
+
+    /// Whether the Phase 2 host can put a ratchet tree on Blossom
+    /// ([`Self::set_reinit_phase2_tree_by_reference`]).
+    pub fn reinit_phase2_tree_by_reference(&self) -> bool {
+        self.reinit_phase2_tree_by_reference
     }
 
     /// The groups whose Phase 2 this device owes, if one may be: taking them
@@ -800,6 +905,7 @@ mod tests {
                 epoch: EpochId(epoch),
                 sent_at: sent.then_some(Timestamp(900)),
             }),
+            undeliverable: None,
         }
     }
 

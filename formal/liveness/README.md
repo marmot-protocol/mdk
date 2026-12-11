@@ -98,7 +98,9 @@ losing `ReInit` is never re-issued (`settle_reinit_after_convergence` clears its
 abandons. The checked configs use `MaxOwnCommitReissues = 2`, so TLC does not check this instance separately; with
 the bound at 0 the re-issue branch is never enabled, and `OwnCommitReissueBounded` holds with `reissueAttempts = 0`.
 The scheduler's later attempt, after a fresh random delay and a fresh readiness read, is a new administrative change,
-as if a user had asked again. At most one automatic upgrade step is sent per maintenance pass
+as if a user had asked again. Before staging, the Commit step measures its Phase 2 in a storage savepoint it rolls back
+(`measure_reinit_phase2_before_commit`, mdk#4199); when Phase 2 could not reach every member nothing is staged,
+`adminPending` stays `FALSE`, and the step waits for that later attempt. At most one automatic upgrade step is sent per maintenance pass
 (`MAX_REINIT_AUTO_UPGRADE_SENDS_PER_PASS`), behind the same `device_group_takes_commit` gate as other maintenance
 commits. Its due time is durable in `GroupMaintenanceState`, and nothing frozen depends on it. Phase 2 creates
 `G_new` from a settled, terminal `G_old` and runs no convergence in `G_old`.
