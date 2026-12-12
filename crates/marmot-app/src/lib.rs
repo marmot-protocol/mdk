@@ -120,6 +120,11 @@ mod image_inspect;
 mod invite_deliveries;
 mod invite_plans;
 mod key_package_records;
+mod link_safety;
+pub use link_safety::{
+    LinkConfirmationReason, LinkDisplayHost, LinkVerdict, markdown_autolink_verdict,
+    markdown_link_verdict,
+};
 #[cfg(test)]
 mod local_open_test_gate;
 mod media;

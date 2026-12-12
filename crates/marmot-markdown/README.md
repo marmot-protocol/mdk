@@ -69,6 +69,10 @@ Renderers **must inspect `classification` before making a destination actionable
 The same classification is present on the MarmotKit/UniFFI Markdown types. Clients may still display the original
 destination or link text when policy keeps it inert.
 
+For links and autolinks, the bindings derive one verdict from this classification and the link's label: inert, an
+in-app route, or an external URL with the reasons it needs confirmation. App clients act on that verdict instead of
+the classification; see [Link safety](../marmot-uniffi/README.md#link-safety).
+
 ## What it does not do
 
 - No CGKA engine, storage, transport, or runtime state.
