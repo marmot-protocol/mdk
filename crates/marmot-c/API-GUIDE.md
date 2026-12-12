@@ -3262,7 +3262,8 @@ NULL is permitted; embedded acceptances belong to their parent upload result.
 
 Look up a retained token's local state without relay I/O. A NULL result means no
 association. While MDK holds the send (state `0` or `1`), `message_id_hex` names its
-event. State `4` means a send limited to member accounts was refused because the
+event. State `4` means a send limited to member accounts
+(`marmot_send_custom_event_to_members_with_client_token`) was refused because the
 group has a member it leaves out. Free a non-NULL result with `marmot_local_send_status_free`. Follow
 timeline updates for subsequent delivery; see [local sends](../marmot-uniffi/LOCAL-SENDS.md).
 
@@ -3304,6 +3305,16 @@ Block until a custom application event is durably admitted under
 answer or a control sent to an agent (kind 1202): repeating the token after a restart
 returns the same event and sends nothing. Free with `marmot_local_send_acceptance_free`.
 See [local sends](../marmot-uniffi/LOCAL-SENDS.md).
+
+### `marmot_send_custom_event_to_members_with_client_token`
+
+`marmot_send_custom_event_with_client_token` limited to the listed member accounts
+(`members`, `members_len`: 64-character hex account public keys, including the sending
+account's). All inputs are borrowed; case, order, and duplicates in `members` are ignored,
+and the normalized list is part of the request bound to `client_token`. If an unlisted
+account is in the group when the engine encrypts the event, nothing is sent and
+`marmot_local_send_status` reports state `4` (`RefusedNewMembers`). Free with
+`marmot_local_send_acceptance_free`. See [local sends](../marmot-uniffi/LOCAL-SENDS.md).
 
 ### `marmot_send_text_with_client_token`
 

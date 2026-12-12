@@ -35,6 +35,20 @@ no optimistic bubble and steps 3 and 4 below do not apply to it. Allocate its to
 as in step 1. `local_send_status` reports its admission and send attempt, not a later
 delivery confirmation.
 
+`send_custom_event_to_members_with_client_token` adds an audience check for an
+app-defined event that must not reach unlisted accounts, such as a secret answer
+(kind 1202) to an agent question. Pass the allowed member accounts as 64-character hex
+account public keys, including the sending account's. The list limits accounts, not
+individual devices, and history delivery to a device linked later is governed separately.
+Case, order, and duplicates are ignored.
+Admission checks that the list is non-empty and valid hex; the engine enforces the roster
+when encrypting the event, so an unlisted account joining while the send is queued causes
+`local_send_status` to settle to `RefusedNewMembers` (C state `4`) rather than failing
+admission synchronously. The normalized member list is part of the request bound to
+`client_token`: retrying with the same accounts (regardless of case or order) returns the
+original acceptance, a different list with the same token is rejected, and retrying after
+`RefusedNewMembers` requires re-checking the group roster and using a fresh token.
+
 ## Host integration
 
 1. Allocate an opaque token for each logical submission and insert its optimistic

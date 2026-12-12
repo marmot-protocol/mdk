@@ -3586,6 +3586,66 @@ pub unsafe extern "C" fn marmot_send_custom_event_with_client_token(
     })
 }
 
+/// `marmot_send_custom_event_with_client_token` for an event only `members`
+/// may receive: account pubkeys in hex, the sending account's included.
+/// The engine checks the group's member accounts when it encrypts the event;
+/// if an unlisted account is in the group, it is not sent and
+/// `marmot_local_send_status` reports state `4` (refused). The list limits
+/// accounts, not devices; history delivery to a device linked later is governed
+/// separately. The list is part of the request (case and order ignored). Free
+/// with `marmot_local_send_acceptance_free`.
+///
+/// # Safety
+/// `client` must be a live handle; strings valid; `tags` must point to
+/// `tags_len` valid rows (or be NULL with length 0), each row's values
+/// pointer holding its stated length; `members` must point to `members_len`
+/// valid strings (or be NULL with length 0); `out` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_send_custom_event_to_members_with_client_token(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    kind: u64,
+    tags: *const MarmotStringArray,
+    tags_len: usize,
+    content: *const c_char,
+    members: *const *const c_char,
+    members_len: usize,
+    client_token: *const c_char,
+    out: *mut *mut MarmotLocalSendAcceptance,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let content = try_arg!(unsafe { required_str(content) });
+        let members = try_arg!(unsafe { str_array(members, members_len) });
+        let client_token = try_arg!(unsafe { required_str(client_token) });
+        let tags = try_arg!(unsafe {
+            struct_array(tags, tags_len, |row| str_array(row.values, row.values_len))
+        });
+        unsafe {
+            deliver(
+                client.block_on(
+                    client
+                        .marmot
+                        .send_custom_event_to_members_with_client_token(
+                            account_ref,
+                            group_id_hex,
+                            kind,
+                            tags,
+                            content,
+                            members,
+                            client_token,
+                        ),
+                ),
+                out,
+            )
+        }
+    })
+}
+
 /// Create an encrypted NIP-88 poll in a direct or group conversation. Option ids use `"0"`
 /// through `"9"`. Free `out` with `marmot_send_summary_free`.
 ///
