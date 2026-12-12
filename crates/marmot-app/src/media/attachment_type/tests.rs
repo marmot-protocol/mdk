@@ -797,6 +797,10 @@ fn a_cut_display_name_invents_no_extension() {
     // Every dot-suffix a cut leaves is dropped, not only the last.
     let nested = format!("{}.tar.command.notes-z", "b".repeat(110));
     assert_eq!(display_file_name(&nested), "b".repeat(110));
+    // A space before an inner dot neither stops the dropping nor is left
+    // at the end of the name.
+    let spaced = format!("{}.command .notes-backup", "a".repeat(113));
+    assert_eq!(display_file_name(&spaced), "a".repeat(113));
     // A name that fits is shown whole, dots and all.
     assert_eq!(
         display_file_name("notes.command-notes"),
