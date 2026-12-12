@@ -1218,8 +1218,9 @@ c_cmd! {
     async fn marmot_secure_delete_expired(account_ref: str, group_id_hex: str) -> rec(MarmotSecureDeleteExpiredResult) = secure_delete_expired;
 
     /// One-time catch-up across every running account (e.g. after a push
-    /// wake).
-    async fn marmot_catch_up_accounts() -> unit = catch_up_accounts;
+    /// wake). Writes the monotonic `catch_up_id` published on the event stream
+    /// once all running workers have answered.
+    async fn marmot_catch_up_accounts() -> scalar(u64) = catch_up_accounts;
 
     /// Per-account notification switches. Free with
     /// `marmot_notification_settings_free`.

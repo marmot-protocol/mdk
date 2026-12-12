@@ -64,6 +64,7 @@ These are not new Rust exports or Kotlin methods. See
 | `GroupStateSubscription` | `func nextCancellable() async throws -> AppGroupRecordFfi?` |
 | `MessagesSubscription` | `func nextCancellable() async throws -> MessageUpdateFfi?` |
 | `NotificationsSubscription` | `func nextCancellable() async throws -> NotificationUpdateFfi?` |
+| `NotificationsSubscription` | `func nextEventCancellable() async throws -> NotificationSubscriptionEventFfi?` |
 | `OnboardingSubscription` | `func nextCancellable() async throws -> OnboardingSnapshotFfi?` |
 | `TimelineMessagesSubscription` | `func nextCancellable() async throws -> TimelinePageFfi?` |
 | `TimelineMessagesSubscription` | `func nextUpdateCancellable() async throws -> TimelineSubscriptionUpdateFfi?` |
@@ -1927,7 +1928,7 @@ Set native push preference.
 
 **Current.**
 
-Run bounded account catch-up work.
+Run bounded account catch-up across every running account worker and return a monotonically increasing `catch_up_id` (`u64`) after publishing `MarmotEventFfi::CatchUpCompleted { catch_up_id }` on the runtime event broadcast. Pair this id with `NotificationsSubscription::next_event` (`NotificationSubscriptionEventFfi::DrainedThrough { catch_up_id }`) to tell when every event from that catch-up pass has been resolved (emitted or dropped) on the notification stream.
 
 ### `Marmot::notify_connectivity_restored`
 
@@ -1939,7 +1940,7 @@ Interrupt retry backoff for durable outbound work after the host has observed us
 
 **Current.**
 
-Collect notifications after bounded wake/catch-up processing.
+Collect notifications after bounded wake/catch-up processing, returning as soon as the wake's `catch_up_id` is drained (unless the wake lagged, in which case it waits out the budget) instead of waiting out the full `max_wait_ms` budget when no candidates are emitted.
 
 </details>
 
@@ -3002,7 +3003,13 @@ Wait for the next value; None means the observation ended. Bind one receive loop
 
 **Current.**
 
-Wait for the next value; None means the observation ended. Bind one receive loop to this handle.
+Wait for the next local-notification candidate, skipping catch-up drain markers; `None` means the observation ended. Bind one receive loop to this handle and do not mix `next` with `next_event` on the same subscription.
+
+### `NotificationsSubscription::next_event`
+
+**Current.**
+
+Wait for the next notification stream event (`NotificationSubscriptionEventFfi::Notification` or `NotificationSubscriptionEventFfi::DrainedThrough { catch_up_id }`); `None` means the observation ended. Every candidate from a `catch_up_accounts` pass that started after this subscription attached arrives before its `DrainedThrough` marker while the stream keeps up. Complete a wake wait only on the marker whose `catch_up_id` equals the ID returned by your `catch_up_accounts` call on the same runtime; a later clean pass's `DrainedThrough` does not certify an earlier withheld pass. If the stream falls behind and the runtime's event buffer overflows, the lag handler sets the uncertainty boundary when overflow is observed and rebuilds candidates from storage (at most 64 recent messages per account, and no group invitations), withholding `DrainedThrough` for any pass completed before or already in flight at that point (and for passes already in flight when the subscription attached); keep your bounded wake timer as the fallback when that exact marker does not arrive. Passes that start after recovery are reported normally. Bind one receive loop to this handle and do not mix `next_event` with `next` on the same subscription.
 
 ### `UserSearchSubscription::next_update`
 

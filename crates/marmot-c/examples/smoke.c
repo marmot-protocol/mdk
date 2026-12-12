@@ -426,6 +426,25 @@ int main(int argc, char **argv) {
         marmot_account_attention_subscription_free(attention);
     }
 
+    MarmotNotificationsSubscription *notif_sub = NULL;
+    st = marmot_subscribe_notifications(client, &notif_sub);
+    check(st == MARMOT_STATUS_OK && notif_sub != NULL, "notifications subscription opens");
+    if (notif_sub != NULL) {
+        uint64_t catch_up_id = 0;
+        st = marmot_catch_up_accounts(client, &catch_up_id);
+        check(st == MARMOT_STATUS_OK && catch_up_id >= 1, "catch_up_accounts returns monotonic id");
+        MarmotNotificationSubscriptionEvent *notif_event = NULL;
+        st = marmot_notifications_subscription_next_event(notif_sub, 5000, &notif_event);
+        check(st == MARMOT_STATUS_OK && notif_event != NULL, "notification drain marker arrives");
+        if (notif_event != NULL) {
+            check(notif_event->tag == MARMOT_NOTIFICATION_SUBSCRIPTION_EVENT_DRAINED_THROUGH &&
+                      notif_event->DRAINED_THROUGH.catch_up_id == catch_up_id,
+                  "drain marker matches catch_up_id");
+            marmot_notification_subscription_event_free(notif_event);
+        }
+        marmot_notifications_subscription_free(notif_sub);
+    }
+
     /* Directory lookups for an unknown id resolve to absent (NULL out). */
     char *npub = NULL;
     const char *unknown_id =

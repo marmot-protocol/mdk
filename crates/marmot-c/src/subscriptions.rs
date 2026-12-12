@@ -66,7 +66,7 @@ use crate::types::directory::MarmotUserSearchUpdate;
 use crate::types::event::MarmotEvent;
 use crate::types::group::MarmotAppGroupRecord;
 use crate::types::message::{MarmotAppMessageRecordList, MarmotMessageUpdate};
-use crate::types::notification::MarmotNotificationUpdate;
+use crate::types::notification::{MarmotNotificationSubscriptionEvent, MarmotNotificationUpdate};
 use crate::types::onboarding::MarmotOnboardingSnapshot;
 use crate::types::timeline::{MarmotTimelinePage, MarmotTimelineSubscriptionUpdate};
 use crate::{MarmotClient, block_on_handle, client_ref, ffi_guard, preflight_out_ptr, write_out};
@@ -94,6 +94,7 @@ impl CallbackCtx {
 // threads is sound.
 unsafe impl Send for MarmotTimelinePage {}
 unsafe impl Send for MarmotNotificationUpdate {}
+unsafe impl Send for MarmotNotificationSubscriptionEvent {}
 unsafe impl Send for MarmotAppGroupRecord {}
 unsafe impl Send for MarmotChatListRow {}
 unsafe impl Send for MarmotMessageUpdate {}
@@ -607,6 +608,30 @@ pub unsafe extern "C" fn marmot_subscribe_notifications(
             },
             Err(err) => status_from_error(&err),
         }
+    })
+}
+
+/// Block until the next notification stream event (either a notification
+/// candidate or a `DrainedThrough` catch-up marker). Free with
+/// `marmot_notification_subscription_event_free`.
+///
+/// Do not mix with `marmot_notifications_subscription_next` or an installed
+/// callback on the same subscription handle.
+///
+/// # Safety
+/// `sub` must be a live handle; `out_event` must be a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_notifications_subscription_next_event(
+    sub: *const MarmotNotificationsSubscription,
+    timeout_ms: u32,
+    out_event: *mut *mut MarmotNotificationSubscriptionEvent,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { preflight_out_ptr(out_event) });
+        let sub = try_arg!(unsafe { sub_ref(sub) });
+        let inner = sub.inner.clone();
+        let result = sub.core.block_next(timeout_ms, inner.next_event());
+        unsafe { deliver_next(result, out_event) }
     })
 }
 

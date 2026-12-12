@@ -4,8 +4,8 @@
 use crate::conversions::StickerRefFfi;
 use marmot_app::{
     CursorPersistence, NotificationCollectionStatus, NotificationSettings,
-    NotificationTrafficClass, NotificationTrigger, NotificationUpdate, NotificationUser,
-    NotificationWakeSource,
+    NotificationSubscriptionEvent, NotificationTrafficClass, NotificationTrigger,
+    NotificationUpdate, NotificationUser, NotificationWakeSource,
 };
 
 /// Durable transport-cursor persistence policy, chosen at [`crate::Marmot`]
@@ -188,6 +188,29 @@ impl From<NotificationUpdate> for NotificationUpdateFfi {
             reacted_to_preview: value.reacted_to_preview,
             timestamp_ms: value.timestamp_ms,
             is_from_self: value.is_from_self,
+        }
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI enums cross the FFI by value; boxing changes the binding shape"
+)]
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum NotificationSubscriptionEventFfi {
+    Notification { update: NotificationUpdateFfi },
+    DrainedThrough { catch_up_id: u64 },
+}
+
+impl From<NotificationSubscriptionEvent> for NotificationSubscriptionEventFfi {
+    fn from(value: NotificationSubscriptionEvent) -> Self {
+        match value {
+            NotificationSubscriptionEvent::Notification(update) => Self::Notification {
+                update: (*update).into(),
+            },
+            NotificationSubscriptionEvent::DrainedThrough { catch_up_id } => {
+                Self::DrainedThrough { catch_up_id }
+            }
         }
     }
 }

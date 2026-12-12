@@ -940,6 +940,7 @@ pub(crate) fn handle_app_runtime_event(
         // The runtime has already stopped the account; the CLI does not link
         // devices.
         marmot_app::MarmotAppEvent::DeviceUnlinked { .. } => {}
+        marmot_app::MarmotAppEvent::CatchUpCompleted { .. } => {}
     }
 }
 

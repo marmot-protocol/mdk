@@ -221,6 +221,12 @@ pub enum MarmotEventFfi {
         account_id_hex: String,
         account_label: String,
     },
+    /// One `catch_up_accounts` pass finished across every running account
+    /// worker and published all of its summary events ahead of this marker
+    /// (mdk#3863).
+    CatchUpCompleted {
+        catch_up_id: u64,
+    },
 }
 
 /// FFI projection of [`cgka_traits::engine::GroupEvent`]. The previous FFI
@@ -689,6 +695,9 @@ impl From<MarmotAppEvent> for MarmotEventFfi {
                 account_id_hex,
                 account_label,
             },
+            MarmotAppEvent::CatchUpCompleted { catch_up_id } => {
+                Self::CatchUpCompleted { catch_up_id }
+            }
         }
     }
 }
@@ -1249,6 +1258,10 @@ mod tests {
         notice!(DeviceLinkChanged);
         notice!(ChatHistoryImportsChanged);
         notice!(DeviceUnlinked);
+        assert!(matches!(
+            MarmotEventFfi::from(MarmotAppEvent::CatchUpCompleted { catch_up_id: 7 }),
+            MarmotEventFfi::CatchUpCompleted { catch_up_id: 7 }
+        ));
         assert!(
             matches!(MarmotEventFfi::from(MarmotAppEvent::GroupStateUpdated {
             account_id_hex: CHOICE_ACCOUNT.into(), account_label: "alice".into(),

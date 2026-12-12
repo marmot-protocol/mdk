@@ -393,6 +393,19 @@ pub struct NotificationUpdate {
     pub(crate) delivery_key: String,
 }
 
+/// One event yielded by [`crate::RuntimeNotificationsSubscription::recv_event`].
+///
+/// Emits resolved local-notification candidates in broadcast order and emits
+/// [`Self::DrainedThrough`] once every event published before that catch-up
+/// completed has been resolved (emitted or dropped) on the subscription
+/// (mdk#3863). After broadcast lag, recovery cannot prove it rebuilt every
+/// dropped candidate, so passes completed before the lag emit no marker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationSubscriptionEvent {
+    Notification(Box<NotificationUpdate>),
+    DrainedThrough { catch_up_id: u64 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundNotificationCollection {
     pub status: NotificationCollectionStatus,
@@ -1814,12 +1827,25 @@ impl NotificationResolver {
 /// second-resolution units as `recorded_at` / `received_at`; rows strictly
 /// before it are pre-subscription history and must not become fresh OS alerts.
 /// Same-second rows stay eligible so in-session events are not dropped.
+pub(crate) struct RecoveredNotificationUpdates {
+    pub(crate) updates: Vec<NotificationUpdate>,
+    pub(crate) complete: bool,
+}
+
 pub(crate) fn recover_notification_updates(
     app: &MarmotApp,
     min_observed_at: Option<u64>,
 ) -> Result<Vec<NotificationUpdate>, AppError> {
+    Ok(recover_notification_updates_with_status(app, min_observed_at)?.updates)
+}
+
+pub(crate) fn recover_notification_updates_with_status(
+    app: &MarmotApp,
+    min_observed_at: Option<u64>,
+) -> Result<RecoveredNotificationUpdates, AppError> {
     let mut resolver = NotificationResolver::default();
     let mut updates = Vec::new();
+    let mut complete = true;
     for account in app.account_home().accounts()? {
         let records = app.messages_with_query(
             &account.label,
@@ -1874,6 +1900,7 @@ pub(crate) fn recover_notification_updates(
                 Ok(Some(update)) => updates.push(update),
                 Ok(None) | Err(AppError::NotificationsDisabled) => {}
                 Err(_) => {
+                    complete = false;
                     tracing::warn!(
                         target: "marmot_app::notifications",
                         method = "recover_notification_updates",
@@ -1884,7 +1911,10 @@ pub(crate) fn recover_notification_updates(
             }
         }
     }
-    Ok(dedupe_notification_updates(updates))
+    Ok(RecoveredNotificationUpdates {
+        updates: dedupe_notification_updates(updates),
+        complete,
+    })
 }
 
 pub(crate) fn notification_recovery_is_fresh(
@@ -1946,6 +1976,7 @@ pub(crate) fn notification_update_from_event_cached(
         | MarmotAppEvent::DeviceLinkChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
+        | MarmotAppEvent::CatchUpCompleted { .. }
         | MarmotAppEvent::AccountError(_) => Ok(None),
     }
 }

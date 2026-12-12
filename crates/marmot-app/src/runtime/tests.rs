@@ -575,6 +575,716 @@ mod live_notifications {
         );
         runtime.shutdown().await;
     }
+
+    fn catch_up_fixture() -> (tempfile::TempDir, MarmotApp, AccountSummary, GroupId) {
+        let root = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relay(root.path(), "wss://relay.example")
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let account = app.account_home().create_account("alice").unwrap();
+        let group = GroupId::new(vec![0xEE; 16]);
+        let mut state = app.load_state("alice").unwrap();
+        state.groups.push(AppGroupRecord::new(
+            hex::encode(group.as_slice()),
+            crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
+                nostr_group_id: [0xDD; 32],
+                relays: vec!["wss://relay.example".into()],
+            })
+            .unwrap(),
+            "Before".into(),
+            String::new(),
+            crate::AppGroupImageInput::default(),
+            crate::groups::AppGroupAdminPolicyComponent::new(Vec::new()),
+            crate::groups::AppGroupMessageRetentionComponent::disabled(),
+        ));
+        app.save_state(&state).unwrap();
+        (root, app, account, group)
+    }
+
+    async fn next_event(
+        subscription: &mut RuntimeNotificationsSubscription,
+    ) -> crate::NotificationSubscriptionEvent {
+        timeout(Duration::from_secs(5), subscription.recv_event())
+            .await
+            .expect("notification stream event must arrive")
+            .expect("subscription must remain open")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catch_up_emits_drain_marker_without_candidates_for_silent_events() {
+        let (_root, app, account, group) = catch_up_fixture();
+        let group_hex = hex::encode(group.as_slice());
+        let sender = "bb".repeat(32);
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+
+        // 1) Muted chat message produces no candidate, only DrainedThrough.
+        app.set_chat_muted("alice", &group_hex, None).unwrap();
+        runtime.events.send(message(&account, &group, 1)).unwrap();
+        let id1 = runtime.catch_up_accounts().await.unwrap();
+        assert!(id1 >= 1);
+        assert_eq!(
+            next_event(&mut subscription).await,
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id1 }
+        );
+        app.clear_chat_muted("alice", &group_hex).unwrap();
+
+        // 2) Blocked sender produces no candidate, only DrainedThrough.
+        runtime.block_user("alice", &sender).await.unwrap();
+        runtime.events.send(message(&account, &group, 2)).unwrap();
+        let id2 = runtime.catch_up_accounts().await.unwrap();
+        assert!(id2 > id1);
+        assert_eq!(
+            next_event(&mut subscription).await,
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id2 }
+        );
+        runtime.unblock_user("alice", &sender).await.unwrap();
+
+        // 3) Non-notifying commit/state update produces no candidate, only DrainedThrough.
+        runtime
+            .events
+            .send(MarmotAppEvent::GroupStateUpdated {
+                account_id_hex: account.account_id_hex.clone(),
+                account_label: account.label.clone(),
+                group_id: group.clone(),
+            })
+            .unwrap();
+        let id3 = runtime.catch_up_accounts().await.unwrap();
+        assert!(id3 > id2);
+        assert_eq!(
+            next_event(&mut subscription).await,
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id3 }
+        );
+
+        // 4) Disabled-account notifications produce no candidate, only DrainedThrough.
+        app.set_local_notifications_enabled("alice", false).unwrap();
+        runtime.events.send(message(&account, &group, 3)).unwrap();
+        let id4 = runtime.catch_up_accounts().await.unwrap();
+        assert!(id4 > id3);
+        assert_eq!(
+            next_event(&mut subscription).await,
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id4 }
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catch_up_emits_candidate_strictly_before_drain_marker() {
+        let (_root, app, account, group) = catch_up_fixture();
+        let runtime = app.runtime();
+        let manager = runtime.accounts();
+        let (commands, mut received) = crate::runtime::test_worker_channel(1);
+        let (shutdown, mut stopped) = oneshot::channel();
+        let events_for_worker = runtime.events.clone();
+        let account_for_worker = account.clone();
+        let group_for_worker = group.clone();
+        let worker_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    cmd = received.recv() => match cmd {
+                        Some(AccountWorkerCommand::CatchUp { respond }) => {
+                            let _ = events_for_worker.send(message(
+                                &account_for_worker,
+                                &group_for_worker,
+                                10,
+                            ));
+                            let _ = respond.send(Ok(()));
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                }
+            }
+        });
+        manager.workers.lock().await.insert(
+            account.account_id_hex.clone(),
+            ManagedAccountWorker {
+                ready: true,
+                handle: worker_handle,
+                commands,
+                media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
+                shutdown,
+                unit: Default::default(),
+                read_state: Default::default(),
+                relay_checks: tokio::sync::watch::channel(Default::default()).1,
+                tasks: Default::default(),
+            },
+        );
+
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+        let catch_up_id = runtime.catch_up_accounts().await.unwrap();
+
+        match next_event(&mut subscription).await {
+            crate::NotificationSubscriptionEvent::Notification(update) => {
+                assert_eq!(update.message_id_hex, Some(format!("{:064x}", 10)));
+                assert_eq!(update.preview_text.as_deref(), Some("Message 10"));
+            }
+            other => panic!("expected candidate before drain marker, got {other:?}"),
+        }
+        assert_eq!(
+            next_event(&mut subscription).await,
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id }
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_flight_pass_started_before_subscription_withholds_drain_marker() {
+        let (_root, app, account, group) = catch_up_fixture();
+        let runtime = app.runtime();
+
+        // A pass starts and broadcasts a candidate before the subscriber attaches.
+        let in_flight_start = runtime.accounts.begin_catch_up_pass_for_test();
+        let _ = runtime.events.send(message(&account, &group, 90));
+
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+        // The pre-existing pass finishes after attachment; its marker must be
+        // withheld because this subscriber missed its pre-attachment candidate.
+        let in_flight_id = runtime
+            .accounts
+            .publish_catch_up_completed_for_test(in_flight_start);
+
+        // A fresh pass started after attachment emits DrainedThrough normally.
+        let clean_id = runtime.catch_up_accounts().await.unwrap();
+        assert!(clean_id > in_flight_id);
+        assert_eq!(
+            next_event(&mut subscription).await,
+            crate::NotificationSubscriptionEvent::DrainedThrough {
+                catch_up_id: clean_id,
+            }
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_recv_ignores_drain_markers_and_keeps_receiving_notifications() {
+        let (_root, app, account, group) = catch_up_fixture();
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+
+        let _ = runtime.catch_up_accounts().await.unwrap();
+        let _ = runtime.catch_up_accounts().await.unwrap();
+        runtime.events.send(message(&account, &group, 42)).unwrap();
+        let _ = runtime.catch_up_accounts().await.unwrap();
+
+        let update = next(&mut subscription).await;
+        assert_eq!(update.message_id_hex, Some(format!("{:064x}", 42)));
+        runtime.shutdown().await;
+    }
+
+    // Single-thread runtime keeps the notification task parked while flooding the broadcast ring.
+    #[tokio::test]
+    async fn lagged_subscription_recovers_candidates_but_withholds_lost_pass_marker() {
+        let (_root, app, account, group) = catch_up_fixture();
+        let runtime = app.runtime();
+
+        // A catch-up completed before subscribing must not produce a spurious
+        // drain marker on a later unrelated lag.
+        let pre_sub_id = runtime.catch_up_accounts().await.unwrap();
+        assert!(pre_sub_id >= 1);
+
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+        // Record a fresh message in storage (matching normal worker commit-before-publish)
+        // and publish its event and the pass marker, then flood the broadcast
+        // channel past capacity without yielding. The current-thread runtime
+        // keeps the notification task parked, so both the message and the
+        // CatchUpCompleted marker are dropped by lag and only storage
+        // recovery can surface the candidate.
+        let now_secs = crate::notifications::unix_now_seconds();
+        app.notification_settings("alice").unwrap();
+        app.record_account_app_event_at(
+            "alice",
+            &crate::AppMessageProjection {
+                authority: None,
+                message_id_hex: format!("{:064x}", 77),
+                source_message_id_hex: Some(format!("{:064x}", 77)),
+                direction: "received".to_owned(),
+                group_id_hex: hex::encode(group.as_slice()),
+                sender: "bb".repeat(32),
+                plaintext: "Recovered before marker".to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: Vec::new(),
+                source_epoch: Some(1),
+                retention: None,
+                recorded_at: Some(now_secs),
+                origin_commit_id: None,
+                moderation_grant: false,
+            },
+            now_secs,
+        )
+        .unwrap();
+        // Precondition: storage alone rebuilds the candidate, so the
+        // assertions below prove recovery rather than live delivery.
+        assert_eq!(
+            crate::notifications::recover_notification_updates(&app, Some(now_secs))
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut msg = message(&account, &group, 77);
+        if let MarmotAppEvent::MessageReceived(event) = &mut msg {
+            event.message.plaintext = "Recovered before marker".to_owned();
+            event.message.recorded_at = now_secs;
+            event.message.received_at = now_secs;
+        }
+        runtime.events.send(msg).unwrap();
+        let catch_up_id = runtime.accounts.publish_catch_up_completed();
+        assert!(catch_up_id > pre_sub_id);
+
+        // Flood well past RUNTIME_EVENT_CAPACITY with non-notifying events so
+        // the notification task hits RecvError::Lagged, then append one
+        // retained message so awaiting it proves the full ring has drained
+        // before the next pass publishes into it.
+        for _ in 0..(RUNTIME_EVENT_CAPACITY + 64) {
+            let _ = runtime.events.send(MarmotAppEvent::GroupStateUpdated {
+                account_id_hex: account.account_id_hex.clone(),
+                account_label: account.label.clone(),
+                group_id: group.clone(),
+            });
+        }
+        let mut tail_msg = message(&account, &group, 78);
+        if let MarmotAppEvent::MessageReceived(event) = &mut tail_msg {
+            event.message.plaintext = "Ring drained fence".to_owned();
+            event.message.recorded_at = now_secs;
+            event.message.received_at = now_secs;
+        }
+        runtime.events.send(tail_msg).unwrap();
+
+        // Recovery cannot prove it covered everything the lag dropped, so the
+        // lost pass is never certified; its candidate still arrives, followed
+        // by the retained tail message, and the next complete pass is reported
+        // normally.
+        let first = timeout(Duration::from_secs(5), subscription.recv_event())
+            .await
+            .expect("storage recovery must emit the dropped candidate")
+            .expect("subscription must remain open");
+        match first {
+            crate::NotificationSubscriptionEvent::Notification(update) => {
+                assert_eq!(update.message_id_hex, Some(format!("{:064x}", 77)));
+            }
+            other => panic!("lag recovery must emit the candidate first, got {other:?}"),
+        }
+        match next_event(&mut subscription).await {
+            crate::NotificationSubscriptionEvent::Notification(update) => {
+                assert_eq!(update.message_id_hex, Some(format!("{:064x}", 78)));
+            }
+            other => panic!("expected retained tail message before next pass, got {other:?}"),
+        }
+        let next_id = runtime.accounts.publish_catch_up_completed();
+        assert!(next_id > catch_up_id);
+        match next_event(&mut subscription).await {
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id } => {
+                assert_eq!(id, next_id, "the lost pass must not be certified");
+            }
+            other => panic!("expected the next pass marker, got {other:?}"),
+        }
+        runtime.shutdown().await;
+    }
+
+    // Single-thread runtime keeps the notification task parked while flooding the broadcast ring.
+    #[tokio::test]
+    async fn lagged_subscription_delivers_over_64_retained_messages_without_certifying() {
+        let (_root, app, account, group) = catch_up_fixture();
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+
+        // Single-threaded runtime keeps the spawned notification task parked
+        // until we await below, so the broadcast ring deterministically drops
+        // earlier non-notifying events while retaining all 70 messages + marker.
+        for _ in 0..(RUNTIME_EVENT_CAPACITY + 16) {
+            let _ = runtime.events.send(MarmotAppEvent::GroupStateUpdated {
+                account_id_hex: account.account_id_hex.clone(),
+                account_label: account.label.clone(),
+                group_id: group.clone(),
+            });
+        }
+
+        let now_secs = crate::notifications::unix_now_seconds();
+        let total_messages: u64 = 70;
+        let expected_ids: std::collections::HashSet<String> = (1..=total_messages)
+            .map(|id| format!("{id:064x}"))
+            .collect();
+        for id in 1..=total_messages {
+            let msg_id = format!("{id:064x}");
+            app.account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .record_app_event(&storage_sqlite::StoredAppEvent {
+                    group_id_hex: hex::encode(group.as_slice()),
+                    message_id_hex: msg_id.clone(),
+                    source_message_id_hex: Some(msg_id),
+                    source_epoch: Some(1),
+                    direction: "received".to_owned(),
+                    sender: "bb".repeat(32),
+                    plaintext: format!("retained message {id}"),
+                    kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                    tags: Vec::new(),
+                    recorded_at: now_secs + id,
+                    received_at: now_secs + id,
+                    origin_commit_id: None,
+                    moderation_grant: false,
+                })
+                .unwrap();
+            let mut msg = message(&account, &group, id);
+            if let MarmotAppEvent::MessageReceived(event) = &mut msg {
+                event.message.plaintext = format!("retained message {id}");
+                event.message.recorded_at = now_secs + id;
+                event.message.received_at = now_secs + id;
+            }
+            runtime.events.send(msg).unwrap();
+        }
+        let catch_up_id = runtime.accounts.publish_catch_up_completed();
+
+        let mut seen_before_marker = std::collections::HashSet::new();
+        while seen_before_marker != expected_ids {
+            match next_event(&mut subscription).await {
+                crate::NotificationSubscriptionEvent::Notification(update) => {
+                    if let Some(id) = update.message_id_hex {
+                        seen_before_marker.insert(id);
+                    }
+                }
+                crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id } => {
+                    panic!("the lagged pass {catch_up_id} must not be certified (got {id})");
+                }
+            }
+        }
+        // The lag is fully handled; the next complete pass is reported.
+        let next_id = runtime.accounts.publish_catch_up_completed();
+        assert!(next_id > catch_up_id);
+        match next_event(&mut subscription).await {
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id } => {
+                assert_eq!(id, next_id);
+            }
+            other => panic!("expected the next pass marker, got {other:?}"),
+        }
+        assert_eq!(
+            seen_before_marker, expected_ids,
+            "all 70 retained messages (exceeding SQLite's 64-row lag recovery limit) must still arrive"
+        );
+        runtime.shutdown().await;
+    }
+
+    // Single-thread runtime keeps the notification task parked while flooding the broadcast ring.
+    #[tokio::test]
+    async fn lagged_subscription_delivers_retained_group_joined_without_certifying() {
+        let (_root, app, account, group) = catch_up_fixture();
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+
+        for _ in 0..(RUNTIME_EVENT_CAPACITY + 16) {
+            let _ = runtime.events.send(MarmotAppEvent::GroupStateUpdated {
+                account_id_hex: account.account_id_hex.clone(),
+                account_label: account.label.clone(),
+                group_id: group.clone(),
+            });
+        }
+
+        let invited_group = GroupId::new(vec![0x42; 32]);
+        let invited_group_hex = hex::encode(invited_group.as_slice());
+        runtime
+            .events
+            .send(MarmotAppEvent::GroupJoined {
+                account_id_hex: account.account_id_hex.clone(),
+                account_label: account.label.clone(),
+                group_id: invited_group,
+            })
+            .unwrap();
+        let catch_up_id = runtime.accounts.publish_catch_up_completed();
+
+        loop {
+            match next_event(&mut subscription).await {
+                crate::NotificationSubscriptionEvent::Notification(update) => {
+                    if update.group_id_hex == invited_group_hex
+                        && update.trigger == crate::NotificationTrigger::GroupInvite
+                    {
+                        break;
+                    }
+                }
+                crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id } => {
+                    panic!("the lagged pass {catch_up_id} must not be certified (got {id})");
+                }
+            }
+        }
+        let next_id = runtime.accounts.publish_catch_up_completed();
+        assert!(next_id > catch_up_id);
+        match next_event(&mut subscription).await {
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id } => {
+                assert_eq!(id, next_id);
+            }
+            other => panic!("expected the next pass marker, got {other:?}"),
+        }
+        runtime.shutdown().await;
+    }
+
+    // Single-thread runtime keeps the notification task parked while flooding the broadcast ring.
+    #[tokio::test]
+    async fn lagged_subscription_withholds_in_flight_pass_whose_candidate_was_dropped() {
+        let (_root, app, account, group) = catch_up_fixture();
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+
+        // Start a catch-up pass before the overflow, record a recoverable
+        // message so we can fence deterministically on lag recovery, and
+        // publish a GroupJoined that storage recovery cannot rebuild.
+        let in_flight_start = runtime.accounts.begin_catch_up_pass_for_test();
+        let now_secs = crate::notifications::unix_now_seconds();
+        app.notification_settings("alice").unwrap();
+        app.record_account_app_event_at(
+            "alice",
+            &crate::AppMessageProjection {
+                authority: None,
+                message_id_hex: format!("{:064x}", 88),
+                source_message_id_hex: Some(format!("{:064x}", 88)),
+                direction: "received".to_owned(),
+                group_id_hex: hex::encode(group.as_slice()),
+                sender: "bb".repeat(32),
+                plaintext: "fence after lag".to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: Vec::new(),
+                source_epoch: Some(1),
+                retention: None,
+                recorded_at: Some(now_secs),
+                origin_commit_id: None,
+                moderation_grant: false,
+            },
+            now_secs,
+        )
+        .unwrap();
+        let invited_group = GroupId::new(vec![0x43; 32]);
+        runtime
+            .events
+            .send(MarmotAppEvent::GroupJoined {
+                account_id_hex: account.account_id_hex.clone(),
+                account_label: account.label.clone(),
+                group_id: invited_group,
+            })
+            .unwrap();
+        // Overflow the ring so the unrecoverable GroupJoined is dropped while
+        // the in-flight pass has not yet published its completion marker, then
+        // append a retained tail message so awaiting it proves the full ring
+        // has drained before publishing the markers below.
+        for _ in 0..(RUNTIME_EVENT_CAPACITY + 64) {
+            let _ = runtime.events.send(MarmotAppEvent::GroupStateUpdated {
+                account_id_hex: account.account_id_hex.clone(),
+                account_label: account.label.clone(),
+                group_id: group.clone(),
+            });
+        }
+        let mut tail_msg = message(&account, &group, 89);
+        if let MarmotAppEvent::MessageReceived(event) = &mut tail_msg {
+            event.message.plaintext = "ring drained fence".to_owned();
+            event.message.recorded_at = now_secs;
+            event.message.received_at = now_secs;
+        }
+        runtime.events.send(tail_msg).unwrap();
+        // Receiving the recovered message and the retained tail message proves
+        // the subscription task has already handled `RecvError::Lagged`,
+        // recorded the in-flight start watermark, and emptied the ring before
+        // the in-flight pass completes below.
+        match next_event(&mut subscription).await {
+            crate::NotificationSubscriptionEvent::Notification(update) => {
+                assert_eq!(update.message_id_hex, Some(format!("{:064x}", 88)));
+            }
+            other => panic!("expected lag-recovered fence message, got {other:?}"),
+        }
+        match next_event(&mut subscription).await {
+            crate::NotificationSubscriptionEvent::Notification(update) => {
+                assert_eq!(update.message_id_hex, Some(format!("{:064x}", 89)));
+            }
+            other => panic!("expected retained tail fence message, got {other:?}"),
+        }
+
+        let in_flight_id = runtime
+            .accounts
+            .publish_catch_up_completed_for_test(in_flight_start);
+        let clean_id = runtime.accounts.publish_catch_up_completed();
+        assert!(clean_id > in_flight_id);
+        match next_event(&mut subscription).await {
+            crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id } => {
+                assert_eq!(
+                    id, clean_id,
+                    "in-flight pass {in_flight_id} whose candidate was dropped by lag must be withheld"
+                );
+            }
+            other => panic!("expected clean post-lag pass marker, got {other:?}"),
+        }
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_catch_up_accounts_emit_strictly_monotonic_markers() {
+        let (_root, app, _account, _group) = catch_up_fixture();
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+
+        let mut tasks = JoinSet::new();
+        for _ in 0..8 {
+            let runtime = runtime.clone();
+            tasks.spawn(async move { runtime.catch_up_accounts().await.unwrap() });
+        }
+        let mut returned_ids = Vec::new();
+        while let Some(res) = tasks.join_next().await {
+            returned_ids.push(res.unwrap());
+        }
+        returned_ids.sort_unstable();
+        returned_ids.dedup();
+        assert_eq!(returned_ids.len(), 8);
+        let mut emitted = Vec::new();
+        while emitted.len() < returned_ids.len() {
+            match next_event(&mut subscription).await {
+                crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id } => {
+                    emitted.push(catch_up_id);
+                }
+                crate::NotificationSubscriptionEvent::Notification(other) => {
+                    panic!("unexpected notification in empty concurrent catch-up: {other:?}");
+                }
+            }
+        }
+        assert_eq!(
+            emitted, returned_ids,
+            "the stream must carry every returned id once, in strictly increasing order"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collect_notifications_after_wake_returns_before_budget_when_no_candidates() {
+        let (_root, app, _account, _group) = catch_up_fixture();
+        let runtime = app.runtime();
+
+        let started = Instant::now();
+        let collected = runtime
+            .collect_notifications_after_wake(10_000, NotificationWakeSource::FcmDataMessage)
+            .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(collected.error, None);
+        assert_eq!(collected.status, NotificationCollectionStatus::NoData);
+        assert!(collected.notifications.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "empty wake must return on drain marker instead of sleeping through 10s budget (took {elapsed:?})"
+        );
+
+        runtime.shutdown().await;
+    }
+
+    /// Wake-drain latency benchmark comparing actual quiet-wake hold time
+    /// against the 10-second Android wake budget (mdk#3863).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "benchmark; run with cargo test -p marmot-app bench_wake_notification_drain_latency -- --ignored --nocapture"]
+    async fn bench_wake_notification_drain_latency() {
+        const ITERATIONS: usize = 20;
+        const BUDGET_MS: u32 = 10_000;
+
+        let (_root, app, account, group) = catch_up_fixture();
+        let group_hex = hex::encode(group.as_slice());
+        let sender = "bb".repeat(32);
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+
+        // Measure quiet collect_notifications_after_wake against a 10s budget.
+        let mut wake_samples_us = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            let collected = runtime
+                .collect_notifications_after_wake(BUDGET_MS, NotificationWakeSource::FcmDataMessage)
+                .await;
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            assert_eq!(collected.error, None);
+            assert_eq!(collected.status, NotificationCollectionStatus::NoData);
+            wake_samples_us.push(elapsed_us);
+        }
+        // Drain markers accumulated by the collect_notifications_after_wake calls.
+        let flush_id = runtime.catch_up_accounts().await.unwrap();
+        loop {
+            if let crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id } =
+                next_event(&mut subscription).await
+                && catch_up_id >= flush_id
+            {
+                break;
+            }
+        }
+
+        // Measure subscription drain-marker round-trip for muted, blocked, commit, and disabled wakes.
+        let blocked_sender = "bc".repeat(32);
+        runtime.block_user("alice", &blocked_sender).await.unwrap();
+        let mut sub_samples_us = Vec::with_capacity(ITERATIONS);
+        for i in 0..ITERATIONS {
+            match i % 4 {
+                0 => {
+                    app.set_chat_muted("alice", &group_hex, None).unwrap();
+                    runtime
+                        .events
+                        .send(message(&account, &group, 1000 + i as u64))
+                        .unwrap();
+                }
+                1 => {
+                    app.clear_chat_muted("alice", &group_hex).unwrap();
+                    let mut blocked_msg = message(&account, &group, 1000 + i as u64);
+                    if let MarmotAppEvent::MessageReceived(event) = &mut blocked_msg {
+                        event.message.sender = blocked_sender.clone();
+                    }
+                    runtime.events.send(blocked_msg).unwrap();
+                }
+                2 => {
+                    runtime
+                        .events
+                        .send(MarmotAppEvent::GroupStateUpdated {
+                            account_id_hex: account.account_id_hex.clone(),
+                            account_label: account.label.clone(),
+                            group_id: group.clone(),
+                        })
+                        .unwrap();
+                }
+                _ => {
+                    app.set_local_notifications_enabled("alice", false).unwrap();
+                    runtime
+                        .events
+                        .send(message(&account, &group, 1000 + i as u64))
+                        .unwrap();
+                }
+            }
+            let started = Instant::now();
+            let id = runtime.catch_up_accounts().await.unwrap();
+            let ev = next_event(&mut subscription).await;
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            assert_eq!(
+                ev,
+                crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id: id }
+            );
+            sub_samples_us.push(elapsed_us);
+            app.set_local_notifications_enabled("alice", true).unwrap();
+        }
+        let _ = sender;
+
+        wake_samples_us.sort_unstable();
+        sub_samples_us.sort_unstable();
+        let p50 = |s: &[u64]| s[s.len() / 2] as f64 / 1000.0;
+        let p95 = |s: &[u64]| s[(s.len() * 95).div_ceil(100) - 1] as f64 / 1000.0;
+        let max = |s: &[u64]| *s.last().unwrap() as f64 / 1000.0;
+        let saved_pct = 100.0 * (1.0 - (p50(&wake_samples_us) / f64::from(BUDGET_MS)));
+        println!(
+            "MDK_BENCH notification_wake_drain case=collect_after_wake_quiet iterations={ITERATIONS} budget_ms={BUDGET_MS} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} wake_hold_saved_pct={:.2}",
+            p50(&wake_samples_us),
+            p95(&wake_samples_us),
+            max(&wake_samples_us),
+            saved_pct,
+        );
+        println!(
+            "MDK_BENCH notification_wake_drain case=subscription_silent_marker iterations={ITERATIONS} budget_ms={BUDGET_MS} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} wake_hold_saved_pct={:.2}",
+            p50(&sub_samples_us),
+            p95(&sub_samples_us),
+            max(&sub_samples_us),
+            100.0 * (1.0 - (p50(&sub_samples_us) / f64::from(BUDGET_MS))),
+        );
+
+        runtime.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

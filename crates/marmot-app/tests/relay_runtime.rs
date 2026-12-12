@@ -6597,18 +6597,28 @@ async fn live_muted_chat_notifies_direct_mentions_but_not_ordinary_messages() {
 /// Foreground and cold wake consumers share one typed mention identity even while the chat is muted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_wake_collection_and_foreground_subscription_share_notification_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_relay, app, url) = mock_app(&dir).await;
-    let runtime = MarmotAppRuntime::new(app.clone());
+    storage_sqlite::relax_storage_for_test_process();
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (_relay, url) = mock_relay().await;
+    let config = || {
+        MarmotAppConfig::white_noise()
+            .with_allow_loopback_blob_endpoints(true)
+            .with_allow_loopback_relay_endpoints(true)
+    };
+    let alice_app = MarmotApp::with_relay_and_config(alice_dir.path(), url.clone(), config());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), url.clone(), config());
+    let alice_runtime = MarmotAppRuntime::new(alice_app.clone());
+    let bob_runtime = MarmotAppRuntime::new(bob_app.clone());
     let setup = AccountSetupRequest {
         default_relays: vec![endpoint(&url)],
         bootstrap_relays: vec![endpoint(&url)],
         publish_initial_key_package: true,
         ..AccountSetupRequest::default()
     };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
+    let alice = create_network_ready_identity(&alice_runtime, setup.relay_options_only()).await;
+    let bob = create_network_ready_identity(&bob_runtime, setup).await;
+    let group_id = alice_runtime
         .create_group(
             &alice.account.account_id_hex,
             "concurrent wake",
@@ -6621,31 +6631,58 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
         .expect("eligible fixture members");
     // The create's Welcome wave runs beside the worker (mdk#3466): wait for
     // it to publish before Bob catches up and mutes the chat.
-    timeout(Duration::from_secs(10), runtime.drain_in_flight_work())
-        .await
-        .expect("the create's Welcome wave settles")
-        .unwrap();
+    timeout(
+        Duration::from_secs(10),
+        alice_runtime.drain_in_flight_work(),
+    )
+    .await
+    .expect("the create's Welcome wave settles")
+    .unwrap();
 
-    app.set_local_notifications_enabled(&bob.account.account_id_hex, true)
-        .unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-
-    let mut subscription = runtime.subscribe_notifications().unwrap();
     let bob_ref = bob.account.account_id_hex.clone();
     let bob_npub = marmot_app::npub_for_account_id(&bob_ref).unwrap();
-    runtime
-        .set_chat_muted(&bob_ref, &hex::encode(group_id.as_slice()), None)
+    let group_hex = hex::encode(group_id.as_slice());
+    bob_app
+        .set_local_notifications_enabled(&bob_ref, true)
+        .unwrap();
+    let mut bob_events = bob_runtime.subscribe();
+    bob_runtime.catch_up_accounts().await.unwrap();
+    timeout(Duration::from_secs(20), async {
+        while !bob_app
+            .group(&bob_ref, &group_hex)
+            .unwrap()
+            .is_some_and(|group| group.self_membership == SelfMembership::Member)
+        {
+            let _ = bob_events.recv().await;
+        }
+    })
+    .await
+    .expect("Bob must install the Welcome before muting the chat");
+    bob_runtime
+        .set_chat_muted(&bob_ref, &group_hex, None)
         .unwrap();
 
-    let runtime_for_wake = runtime.clone();
-    let wake_handle = tokio::spawn(async move {
-        runtime_for_wake
-            .collect_notifications_after_wake(8_000, NotificationWakeSource::ApnsNse)
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Reopen Bob under `CursorPersistence::Frozen` (which keeps a runtime-owned
+    // `WakeNotificationListener` attached from creation) so both the live
+    // foreground subscription and the cold-wake collector observe the exact
+    // same `MessageReceived` broadcast once Bob's worker projects Alice's
+    // mention.
+    bob_runtime.shutdown_and_close().await.unwrap();
+    drop(bob_app);
 
-    runtime
+    let bob_wake_app = MarmotApp::with_relay_and_config(
+        bob_dir.path(),
+        url.clone(),
+        config().with_cursor_persistence(marmot_app::CursorPersistence::Frozen),
+    );
+    let bob_wake_runtime = MarmotAppRuntime::new(bob_wake_app.clone());
+    bob_wake_runtime.start().await.unwrap();
+    bob_wake_runtime.catch_up_accounts().await.unwrap();
+
+    let mut bob_wake_events = bob_wake_runtime.subscribe();
+    let mut subscription = bob_wake_runtime.subscribe_notifications().unwrap();
+
+    alice_runtime
         .send_message(
             &alice.account.account_id_hex,
             &group_id,
@@ -6654,15 +6691,52 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
         .await
         .unwrap();
 
-    let wake = wake_handle.await.unwrap();
+    // Fence until Bob's worker has projected and broadcast the mention before
+    // the wake catch-up completes, so `collect_notifications_after_wake` cannot
+    // race ahead of relay delivery and return `NoData` on an early drain marker.
+    timeout(Duration::from_secs(15), async {
+        loop {
+            match bob_wake_events.recv().await {
+                Ok(MarmotAppEvent::MessageReceived(received))
+                    if received.account_id_hex == bob_ref
+                        && received.message.group_id == group_id =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("Bob's runtime event stream closed before mention arrived");
+                }
+            }
+        }
+    })
+    .await
+    .expect("Bob's worker must project Alice's mention before wake collection");
+
+    let wake = bob_wake_runtime
+        .collect_notifications_after_wake(8_000, NotificationWakeSource::ApnsNse)
+        .await;
+    let covering_id = bob_wake_runtime.catch_up_accounts().await.unwrap();
+
     let mut subscription_updates = Vec::new();
-    let drain_deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < drain_deadline {
-        match timeout(Duration::from_millis(250), subscription.recv()).await {
-            Ok(Some(update)) => subscription_updates.push(update),
-            Ok(None) => break,
-            Err(_) if !subscription_updates.is_empty() => break,
-            Err(_) => continue,
+    let mut saw_covering_marker = false;
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !saw_covering_marker {
+        let remaining = drain_deadline.saturating_duration_since(std::time::Instant::now());
+        match timeout(remaining, subscription.recv_event())
+            .await
+            .expect("subscription must report Bob's mention and the covering drain marker in time")
+            .expect("notification subscription must stay open")
+        {
+            marmot_app::NotificationSubscriptionEvent::Notification(update) => {
+                subscription_updates.push(*update);
+            }
+            marmot_app::NotificationSubscriptionEvent::DrainedThrough { catch_up_id } => {
+                if catch_up_id >= covering_id {
+                    saw_covering_marker = true;
+                }
+            }
         }
     }
 
@@ -6680,7 +6754,8 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
     assert!(
         wake.notifications
             .iter()
-            .any(|update| update.account_ref == bob_ref && update.is_mention)
+            .any(|update| update.account_ref == bob_ref && update.is_mention),
+        "wake collection must report Bob's mention: {wake:?}"
     );
     assert!(
         subscription_updates
@@ -6708,7 +6783,8 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
         "at least one notification_key must appear in both consumers (stable identity across wake + subscription)"
     );
 
-    runtime.shutdown().await;
+    bob_wake_runtime.shutdown().await;
+    alice_runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
