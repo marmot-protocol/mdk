@@ -356,6 +356,90 @@ mod post_quantum {
         assert!(!linked.other_pq_key);
     }
 
+    /// Whether `slot` is an active device in `device`'s roster of `group`,
+    /// with a tagged leaf in the group, and with syncing off: added to no
+    /// chats and brought no history.
+    fn active_with_syncing_off(device: &Device, group: &GroupId, slot: &str) -> bool {
+        let roster = device.roster(group);
+        let slot_id: [u8; 32] = hex::decode(slot).unwrap().try_into().unwrap();
+        let entry = &roster.devices[&slot_id];
+        let has_leaf = device
+            .client
+            .runtime
+            .group_member_pq_keys(group, Some(&roster))
+            .unwrap()
+            .iter()
+            .any(|leaf| leaf.device_slot == Some(slot_id));
+        has_leaf
+            && entry.status == cgka_traits::app_components::DeviceStatusV1::Active
+            && !entry.settings.add_to_all_chats
+            && !entry.settings.bring_history
+    }
+
+    /// A device linked with syncing off, as a Marmot app that mirrors no
+    /// chats links, takes the account's key from its linker (mdk#4242).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_linked_with_syncing_off_takes_the_account_key() {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+        let choices = DeviceLinkChoices {
+            add_to_all_chats: false,
+            bring_history: false,
+            ..DeviceLinkChoices::new("Laptop")
+        };
+        let group = link_with(&relay, &mut phone, &mut laptop, choices).await;
+        assert!(active_with_syncing_off(&phone, &group, &laptop.slot_hex()));
+
+        passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+        assert_eq!(stored_seed(&laptop), stored_seed(&phone));
+    }
+
+    /// A device that turns its syncing off before its linker's first seed
+    /// stays an active member of the device group: the linker sends it the
+    /// seed and keeps a repeat due, and it takes the account's key
+    /// (mdk#4242).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turning_syncing_off_keeps_the_device_group_and_the_seed_repeats() {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        assert!(
+            phone.client.account_pq_seed.next_due().is_none(),
+            "no seed has gone out yet"
+        );
+
+        let laptop_slot = laptop.slot_hex();
+        boxed(|| {
+            laptop.client.update_linked_device_settings(
+                &laptop_slot,
+                Some(false),
+                Some(false),
+                None,
+            )
+        })
+        .await
+        .unwrap();
+        phone.step(&relay).await;
+        assert!(active_with_syncing_off(&phone, &group, &laptop_slot));
+
+        passes(&relay, &mut [&mut phone], 1).await;
+        assert!(
+            phone.client.account_pq_seed.next_due().is_some(),
+            "the seed went out with a repeat due"
+        );
+        passes(&relay, &mut [&mut laptop, &mut phone], 1).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+        for device in [&phone, &laptop] {
+            assert!(active_with_syncing_off(device, &group, &laptop_slot));
+        }
+        // Until the laptop's leaf carries the account's key, the phone keeps
+        // the repeat; the leaf refresh is a jittered self-update.
+        assert!(phone.client.account_pq_seed.next_due().is_some());
+    }
+
     /// A linked device refuses a seed for any key but its linker's leaf key,
     /// and a malformed one; the founder refuses any seed. Each keeps its key
     /// until its linker's own seed arrives.
