@@ -286,6 +286,10 @@ pub enum MarmotKitError {
     // recover.
     #[error("ratchet tree blob upload failed")]
     RatchetTreeBlobUploadFailed,
+    // A device in the chat cannot apply session titles yet, so a title write
+    // was refused before sending. Retry once every device has updated.
+    #[error("member state unsupported")]
+    MemberStateUnsupported,
     /// No current kind-3 event was found on the account's known outbox/default
     /// relays. Retrying after directory/relay recovery is safe; publishing from
     /// an assumed empty list is not.
@@ -838,6 +842,7 @@ impl From<&AppError> for MarmotKitError {
             },
             AppError::NoUsableRelay => Self::NoUsableRelay,
             AppError::RatchetTreeBlobUploadFailed => Self::RatchetTreeBlobUploadFailed,
+            AppError::MemberStateUnsupported => Self::MemberStateUnsupported,
             AppError::FollowListUnavailable => Self::FollowListUnavailable,
             AppError::FollowListTooLarge => Self::FollowListTooLarge,
             AppError::TransportClosed => Self::TransportClosed,

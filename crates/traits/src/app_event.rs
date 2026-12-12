@@ -80,6 +80,11 @@ pub use crate::agent_events::{
     MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_AGENT_REQUEST,
 };
 pub const MARMOT_APP_EVENT_KIND_GROUP_SYSTEM: u64 = 1210;
+/// Per-member last-writer-wins state, such as a member's session title. Only
+/// sent into an epoch whose every leaf advertises
+/// [`MEMBER_STATE_COMPONENT_ID`](crate::app_components::MEMBER_STATE_COMPONENT_ID):
+/// a client without it would show the write as a chat row.
+pub const MARMOT_APP_EVENT_KIND_MEMBER_STATE: u64 = 491;
 
 /// Tag names. `e`/`q` are standard Nostr reference tags.
 pub const EVENT_REF_TAG: &str = "e";

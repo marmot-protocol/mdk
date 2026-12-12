@@ -20,8 +20,8 @@ use cgka_traits::agent_text_stream::{
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
     AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
-    LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
-    default_group_components,
+    LEAF_INSTANCE_COMPONENT_ID, MEMBER_STATE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    NostrRoutingV1, default_group_components,
 };
 #[expect(
     deprecated,
@@ -99,6 +99,11 @@ pub use deployment::{
 pub mod conversation_presentation;
 mod conversions;
 mod directory_resources;
+mod member_state;
+pub use member_state::{
+    MARMOT_APP_EVENT_KIND_MEMBER_STATE, MEMBER_STATE_SESSION_TITLE_KEY,
+    MEMBER_STATE_VALUE_MAX_BYTES,
+};
 #[cfg(test)]
 mod directory_tests;
 mod drafts;
@@ -460,11 +465,12 @@ pub use relay_health::{
 pub use storage_sqlite::{
     BackupHistorySource, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,
     ChatListMessageDeliveryState, ChatListMessagePreview, ChatListQuery, ChatListRow,
-    DeletionSource, ExistingDirectConversation, HistoryImportProvenance, HistoryImportSource,
-    MAX_TIMELINE_LIMIT, SelfMembership, TimelineAttachmentType, TimelineEditHistoryPage,
-    TimelineEditSummary, TimelineEditVersion, TimelineMessageQuery, TimelineMessageRecord,
-    TimelinePage, TimelinePagination, TimelineReactionSummary, TimelineReplyPreview,
-    TimelineThreadRef, TimelineUserReaction, select_reusable_direct_conversation,
+    ChatSessionTitle, DeletionSource, ExistingDirectConversation, HistoryImportProvenance,
+    HistoryImportSource, MAX_TIMELINE_LIMIT, SelfMembership, TimelineAttachmentType,
+    TimelineEditHistoryPage, TimelineEditSummary, TimelineEditVersion, TimelineMessageQuery,
+    TimelineMessageRecord, TimelinePage, TimelinePagination, TimelineReactionSummary,
+    TimelineReplyPreview, TimelineThreadRef, TimelineUserReaction,
+    select_reusable_direct_conversation,
 };
 #[cfg(test)]
 use transport_nostr::DirectoryRelayEventRecord as RelayEventRecord;
@@ -892,6 +898,10 @@ pub(crate) struct MarmotAppInner {
     pub(crate) test_sign_out_leaving_wait: Arc<Mutex<Option<Duration>>>,
     #[cfg(test)]
     pub(crate) extra_supported_app_components: Vec<u16>,
+    /// Components this device stops advertising, to stand in for a peer on
+    /// a build without them.
+    #[cfg(test)]
+    pub(crate) withheld_supported_app_components: Vec<u16>,
     /// In place of
     /// [`cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES`],
     /// so a test reaches
@@ -2249,6 +2259,8 @@ impl MarmotApp {
                 #[cfg(test)]
                 extra_supported_app_components: Vec::new(),
                 #[cfg(test)]
+                withheld_supported_app_components: Vec::new(),
+                #[cfg(test)]
                 test_ratchet_tree_inline_threshold_bytes: None,
                 shared_storage: Arc::new(Mutex::new(None)),
                 presentation_signals: Arc::new(Default::default()),
@@ -2388,6 +2400,8 @@ impl MarmotApp {
                 test_sign_out_leaving_wait: Arc::default(),
                 #[cfg(test)]
                 extra_supported_app_components: Vec::new(),
+                #[cfg(test)]
+                withheld_supported_app_components: Vec::new(),
                 #[cfg(test)]
                 test_ratchet_tree_inline_threshold_bytes: None,
                 shared_storage: Arc::new(Mutex::new(None)),
@@ -2836,6 +2850,7 @@ impl MarmotApp {
             device_unlinked: false,
             cursor_audit_placements,
             pending_projection_updates: Vec::new(),
+            pending_member_state_rows: Default::default(),
             pending_stitch_projection_updates: Vec::new(),
             pending_stitch_retire_hops: Vec::new(),
             pending_stitch_head_syncs: Vec::new(),
@@ -2892,6 +2907,8 @@ impl MarmotApp {
             strict_quarantined_group_reads: false,
             #[cfg(test)]
             fail_drained_effect_checkpoints: false,
+            #[cfg(test)]
+            fail_next_send_after_accept: false,
             #[cfg(test)]
             test_sent_push_gossip: Vec::new(),
             #[cfg(test)]
@@ -2954,6 +2971,9 @@ impl MarmotApp {
         // it repairs a crash-lost branch-selection announcement on every open,
         // deferred ones included.
         client.reconcile_branch_selection_withdrawals();
+        // The same repair for member-state writes whose delivered message the
+        // engine invalidated: a lost announcement would leave a losing title.
+        client.reconcile_member_state_withdrawals();
         // Durable cancel replay reads only the account-dir sidecar and durable
         // storage tables, so it runs across eager, deferred, and Frozen opens
         // before any Welcome can be admitted. Keep open best-effort like the
@@ -9670,6 +9690,17 @@ impl MarmotApp {
         self
     }
 
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) fn without_supported_app_components_for_test(
+        mut self,
+        components: impl IntoIterator<Item = u16>,
+    ) -> Self {
+        self.inner_mut()
+            .withheld_supported_app_components
+            .extend(components);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_extra_supported_app_components_for_test(
         mut self,
@@ -9813,6 +9844,9 @@ impl MarmotApp {
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
         components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         components.insert(LEAF_INSTANCE_COMPONENT_ID);
+        // This device applies member-state writes, so peers may send them
+        // into groups where every leaf says so.
+        components.insert(MEMBER_STATE_COMPONENT_ID);
         // Advertise 0x8010 so leaves are eligible for ReInit upgrades, only
         // behind the post-quantum gate: a device with nothing to upgrade to
         // advertises nothing new. Founding 0x0001 groups do not require 0x8010
@@ -9826,6 +9860,8 @@ impl MarmotApp {
         }
         #[cfg(test)]
         components.extend(self.inner.extra_supported_app_components.iter().copied());
+        #[cfg(test)]
+        components.retain(|id| !self.inner.withheld_supported_app_components.contains(id));
         components.into_iter().collect()
     }
 

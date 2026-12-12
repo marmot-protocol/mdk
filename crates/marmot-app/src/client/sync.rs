@@ -1458,6 +1458,7 @@ impl AppClient {
             || !self.pending_group_projection_updates.is_empty()
             || !self.pending_local_group_deletion_frontier_clears.is_empty()
             || !self.pending_projection_updates.is_empty()
+            || !self.pending_member_state_rows.is_empty()
             || !self.pending_application_event_acks.is_empty()
             || self
                 .pending_resumed_message_notifications
@@ -2608,6 +2609,7 @@ impl AppClient {
             .get(pending.failed_message_cursor)
         {
             if pending.failed_message_update.is_none() {
+                self.discard_held_member_state(&failed.group_id, &failed.app_event_id);
                 self.history_delivery_failed(&failed.app_event_id)?;
                 pending.failed_message_update = Some(
                     self.app
@@ -5462,6 +5464,9 @@ impl AppClient {
             self.ingest_push_gossip_for_group(&message, sender_leaf, group_metadata);
             return Ok(());
         }
+        if message.kind == crate::MARMOT_APP_EVENT_KIND_MEMBER_STATE {
+            return self.apply_received_member_state(&message, group_metadata);
+        }
         let retains_encrypted_media =
             (matches!(
                 message.kind,
@@ -5983,6 +5988,13 @@ impl AppClient {
             summary.projection_updates.push(projection_update);
         }
         match event {
+            // A write delivered on a branch that lost is withdrawn, and the
+            // sender's best surviving write takes its place.
+            cgka_traits::engine::GroupEvent::AppMessageInvalidated {
+                group_id,
+                message_id,
+                ..
+            } => self.retract_member_state_source(group_id, message_id)?,
             cgka_traits::engine::GroupEvent::GroupMemberLeavesRemoved {
                 group_id,
                 leaves,
@@ -5995,6 +6007,12 @@ impl AppClient {
                     leaves,
                     departed_members,
                 )?;
+                // A departed member's title drops out of the chat's title by
+                // the committed roster; it is kept, since a removal that loses
+                // convergence restores the member.
+                if !departed_members.is_empty() {
+                    self.publish_member_state_chat_list_row(hex::encode(group_id.as_slice()))?;
+                }
                 let leaves = leaves
                     .iter()
                     .map(|leaf| leaf.leaf_index)
@@ -6049,6 +6067,10 @@ impl AppClient {
         | cgka_traits::engine::GroupEvent::CommitRolledBack { group_id, .. } = event
         {
             self.cleanup_stale_push_v2_tokens_best_effort(group_id);
+        }
+        // A rolled-back removal brings the member's title back.
+        if let cgka_traits::engine::GroupEvent::CommitRolledBack { group_id, .. } = event {
+            self.publish_member_state_chat_list_row(hex::encode(group_id.as_slice()))?;
         }
         if let cgka_traits::engine::GroupEvent::GroupStateChanged {
             group_id, change, ..

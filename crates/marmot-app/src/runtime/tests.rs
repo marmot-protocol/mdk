@@ -3814,6 +3814,7 @@ fn chat_list_expiry_tracking_includes_new_interaction_state() {
 fn chat_list_test_row(group_id_hex: &str, title: &str) -> ChatListRow {
     ChatListRow {
         group_id_hex: group_id_hex.to_owned(),
+        session_title: None,
         pinned: false,
         pinned_position: None,
         archived: false,

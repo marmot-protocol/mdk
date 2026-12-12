@@ -443,6 +443,20 @@ pub struct ChatListRow {
     /// only ever true while that is `Some`.
     #[serde(default)]
     pub leave_blocked: bool,
+    /// The session title an agent in this chat last set (well-known member
+    /// state key `session_title`): the non-null value this device most
+    /// recently applied among current members. `None` when no member has one, in which case
+    /// hosts show `title`. Derived at read time from `group_member_state`; it
+    /// never changes `title`, activity order, previews or unread state.
+    #[serde(default)]
+    pub session_title: Option<ChatSessionTitle>,
+}
+
+/// A member-set session title and the member that set it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatSessionTitle {
+    pub title: String,
+    pub member_id_hex: String,
 }
 
 impl ChatListRow {
@@ -3863,6 +3877,18 @@ fn hydrate_lineage_row_overlays_tx(
         superseded_predecessors.insert(edge.predecessor_group_id_hex);
         stitched_heads.insert(edge.successor_group_id_hex);
     }
+    // Member state stays under the group it was written in, so a successor
+    // without a title of its own shows its nearest predecessor's.
+    for row in rows.iter_mut() {
+        if row.session_title.is_none() && stitched_heads.contains(&row.group_id_hex) {
+            let mut chain = crate::app::reinit_lineage::reinit_predecessors_up_to_hex_tx(
+                tx,
+                &row.group_id_hex,
+            )?;
+            chain.reverse();
+            row.session_title = crate::app::member_state::lineage_session_title_tx(tx, &chain)?;
+        }
+    }
     if rows.iter().all(|row| row.last_message.is_none()) {
         return Ok(superseded_predecessors);
     }
@@ -3958,6 +3984,7 @@ macro_rules! chat_list_columns {
                 AND system_source.plaintext = row.last_message_preview
                 AND system_source.recorded_at = row.last_message_timeline_at
             ) ELSE 0 END AS authenticated_group_system,
+            ", crate::app::member_state::session_title_sql!("row.group_id_hex"), " AS session_title_json,
             row.last_message_deletion_source AS deletion_source,
             preview_source.retention_seconds, preview_source.retention_expires_at,"
         )
@@ -4128,6 +4155,13 @@ fn chat_list_row_from_row(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Res
         // `cgka_leave_requests` after the row is decoded.
         leave_requested_at_ms: None,
         leave_blocked: false,
+        session_title: row
+            .get::<_, Option<String>>("session_title_json")?
+            .and_then(|json| serde_json::from_str::<(String, String)>(&json).ok())
+            .map(|(title, member_id_hex)| ChatSessionTitle {
+                title,
+                member_id_hex,
+            }),
     })
 }
 

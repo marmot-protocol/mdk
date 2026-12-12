@@ -188,6 +188,17 @@ pub enum EngineError {
     #[error("application message refused: the group has members it is not for")]
     AppMessageNewMembers,
 
+    /// An application message of a kind only clients advertising
+    /// `component_id` can apply reached encryption in an epoch with a leaf
+    /// that does not advertise it. Such a client would show the message as a
+    /// chat row. Nothing was prepared or published; sending it again gives
+    /// the same answer until every leaf advertises the component.
+    #[error("application message refused: a member's client does not support kind {kind}")]
+    AppMessageUnsupportedByMembers {
+        kind: u64,
+        component_id: AppComponentId,
+    },
+
     /// A [`SendIntent::LinkDevice`](crate::engine::SendIntent::LinkDevice),
     /// [`SendIntent::UnlinkDevice`](crate::engine::SendIntent::UnlinkDevice)
     /// or [`SendIntent::RecordRemovedSlot`](crate::engine::SendIntent::RecordRemovedSlot)
@@ -466,6 +477,9 @@ impl EngineError {
             EngineError::AppMessageEpochMismatch { .. } => "app_message_epoch_mismatch",
             EngineError::AppMessageEpochUnsettled { .. } => "app_message_epoch_unsettled",
             EngineError::AppMessageNewMembers => "app_message_new_members",
+            EngineError::AppMessageUnsupportedByMembers { .. } => {
+                "app_message_unsupported_by_members"
+            }
             EngineError::LinkDeviceUnsettled { .. } => "link_device_unsettled",
             EngineError::SiblingAddUnsettled { .. } => "sibling_add_unsettled",
             EngineError::DeviceEntryChanged { .. } => "device_entry_changed",

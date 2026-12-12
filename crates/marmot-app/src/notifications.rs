@@ -2596,6 +2596,7 @@ pub(crate) fn tags_mention_account(tags: &[Vec<String>], account_id_hex: &str) -
 /// notification payload.
 fn preview_text_for_kind(kind: u64, plaintext: &str) -> Option<String> {
     if is_push_gossip_kind(kind)
+        || kind == crate::MARMOT_APP_EVENT_KIND_MEMBER_STATE
         || crate::client::device_group::is_device_group_kind(kind)
         || kind == MARMOT_APP_EVENT_KIND_POLL
         || plaintext.trim().is_empty()

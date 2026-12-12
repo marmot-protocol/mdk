@@ -29,6 +29,7 @@ pub(crate) mod invite_plans;
 pub(crate) mod link_chat_progress;
 pub(crate) mod local_submissions;
 pub(crate) mod media_catalog;
+pub(crate) mod member_state;
 pub(crate) mod message_drafts;
 pub(crate) mod peer_pq_keys;
 pub(crate) mod pending_welcome_delivery;

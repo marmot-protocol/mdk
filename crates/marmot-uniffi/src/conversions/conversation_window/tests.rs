@@ -714,6 +714,7 @@ fn assert_conversation_debug_redacts(mut draft: SelectedMessageDraftFfi) {
     };
     let header = ConversationHeaderFfi {
         selected: ConversationPresentationFfi {
+            session_title: None,
             title: PresentationTextFfi::Literal {
                 text: "PRIVATE_TITLE".into(),
             },

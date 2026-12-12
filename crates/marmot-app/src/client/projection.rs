@@ -757,6 +757,7 @@ impl AppClient {
             }
         }
         self.reconcile_disband_drafts();
+        self.sweep_member_state_rosters();
         // A crash between the engine refusing a queued send and the host
         // seeing the refusal leaves its row to retract here.
         let refused = self
@@ -1338,11 +1339,33 @@ impl AppClient {
                         // Revive after the source write, so the revival reprojects the
                         // finalized row and its update supersedes the finalize update.
                         let revived = self.revive_published_local_send(published, &group_id_hex)?;
-                        Ok::<_, AppError>(finalized.into_iter().chain(revived))
+                        // A member-state write held for this send applies now,
+                        // from the durable result, in the same transaction as
+                        // the rest of the finalization. A failure keeps the
+                        // accepted fanout durable, so the replay applies it.
+                        let settled = self.app.settle_member_state_write(
+                            &self.state.label,
+                            &group_id_hex,
+                            &published.app_event_id,
+                            &source_message_id_hex,
+                        )?;
+                        Ok::<_, AppError>((finalized.into_iter().chain(revived), settled))
                     })
                 });
             match finalized {
-                Ok(row_updates) => updates.extend(row_updates),
+                Ok((row_updates, settled)) => {
+                    updates.extend(row_updates);
+                    if settled
+                        && let Err(error) = self.publish_member_state_chat_list_row(group_id_hex)
+                    {
+                        tracing::warn!(
+                            target: "marmot_app::client::projection",
+                            method = "finalize_published_app_message_source_retention",
+                            error_kind = error.privacy_safe_kind(),
+                            "member state chat-list row refresh deferred",
+                        );
+                    }
+                }
                 Err(error) => {
                     // Keep the accepted fanouts durable until projection can
                     // be repaired. Replaying them does not publish again.
@@ -1562,7 +1585,10 @@ impl AppClient {
     }
 
     pub(crate) fn take_pending_projection_updates(&mut self) -> Vec<crate::AppProjectionUpdate> {
-        std::mem::take(&mut self.pending_projection_updates)
+        let mut updates = std::mem::take(&mut self.pending_projection_updates);
+        // Read last, so each row is at least as new as every update before it.
+        updates.extend(self.take_member_state_chat_list_rows());
+        updates
     }
 
     /// Synthesize a durable kind-1210 group system row for each
@@ -2009,6 +2035,7 @@ fn read_marker_error_code(error: &AppError) -> &'static str {
         AppError::RatchetTreeBlobUploadFailed => {
             "read_marker_failed:ratchet_tree_blob_upload_failed"
         }
+        AppError::MemberStateUnsupported => "read_marker_failed:member_state_unsupported",
         AppError::MediaUploadTimedOut => "read_marker_failed:media_upload_timed_out",
         AppError::UnsafeMediaFetch(_) => "read_marker_failed:unsafe_media_fetch",
         AppError::InvalidSticker(_) => "read_marker_failed:invalid_sticker",

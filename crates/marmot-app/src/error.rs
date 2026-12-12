@@ -363,6 +363,12 @@ pub enum AppError {
         "media reference was encrypted at epoch {source_epoch} but the group epoch is unsettled; sync and retry, or upload it again if the epoch advanced"
     )]
     MediaReferenceEpochUnsettled { source_epoch: u64 },
+    /// A session title write was refused because a device in the chat runs
+    /// a build that does not apply member state and would show the write as
+    /// a chat message. Nothing was sent. It succeeds once every device in
+    /// the chat has updated.
+    #[error("a device in this chat cannot apply session titles yet; nothing was sent")]
+    MemberStateUnsupported,
     /// An inbound or host-supplied encrypted-media `imeta` reference failed the
     /// shared strict parser. Carries the stable rejection category plus
     /// privacy-safe presentation text so bindings can surface a typed reason
@@ -855,6 +861,7 @@ impl AppError {
             Self::InvalidEncryptedMedia(_) => "invalid_encrypted_media",
             Self::MediaReferenceStaleEpoch { .. } => "media_reference_stale_epoch",
             Self::MediaReferenceEpochUnsettled { .. } => "media_reference_epoch_unsettled",
+            Self::MemberStateUnsupported => "member_state_unsupported",
             Self::MediaAttachmentRejected(_) => "media_attachment_rejected",
             Self::MediaUnfetchable(_) => "media_unfetchable",
             Self::MediaDownloadFailed(_) => "media_download_failed",

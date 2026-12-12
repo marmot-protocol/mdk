@@ -304,6 +304,12 @@ pub(crate) enum AppMessageIntent {
         version: crate::notifications::PushGossipVersion,
         content: String,
     },
+    /// This account's session title write (kind 491). The sending worker stamps
+    /// `updated_at` from its own slot before the event is built.
+    MemberState {
+        value: Option<String>,
+        updated_at: Option<u64>,
+    },
     /// An event with an arbitrary non-reserved kind. Tags and content pass
     /// through unchanged, except NIP-22 comments (1111 with a numeric lowercase
     /// `k` tag or a lowercase `e` tag) gain missing mention `p` tags.
@@ -693,6 +699,20 @@ pub(crate) fn build_inner_event_with_media_reply(
             vec![vec!["v".to_owned(), version.as_str().to_owned()]],
             content.clone(),
         )),
+        AppMessageIntent::MemberState { value, updated_at } => {
+            let updated_at = updated_at.ok_or_else(|| {
+                AppError::InvalidAppMessagePayload("member state write is unstamped".into())
+            })?;
+            Ok(event(
+                crate::MARMOT_APP_EVENT_KIND_MEMBER_STATE,
+                Vec::new(),
+                crate::member_state::encode(&crate::member_state::MemberStateWrite {
+                    key: crate::MEMBER_STATE_SESSION_TITLE_KEY.to_owned(),
+                    value: value.clone(),
+                    updated_at,
+                })?,
+            ))
+        }
         AppMessageIntent::PushTokenList { version, content } => Ok(event(
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
             vec![vec!["v".to_owned(), version.as_str().to_owned()]],
@@ -749,6 +769,7 @@ const RESERVED_APP_EVENT_KINDS: &[u64] = &[
     MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
     MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
     MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+    crate::MARMOT_APP_EVENT_KIND_MEMBER_STATE,
 ];
 
 /// True when `kind` is one MDK owns (chat, reactions, edits, group system,

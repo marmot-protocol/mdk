@@ -184,6 +184,7 @@ pub(crate) fn select_chat_presentation(
         avatar_source,
         peer_id: peer,
         resolution,
+        session_title: None,
     }
 }
 

@@ -155,3 +155,14 @@ empty/whitespace/reply-only drafts, incoming messages while a draft is selected,
 clear/failure/newer-edit races, invite indicators, mute expiry, archived/Left gestures,
 offline reopen, paging/anchor retention and live changes on both clients. Keep the
 C9 device performance/adoption record separate from host binding round trips.
+
+## Session title
+
+`row.session_title` is `None` or `{ title, member_id_hex }`: the non-cleared
+`session_title` slot this device most recently applied among the group's members, as set through
+`Marmot::set_session_title` (internal kind 491, one last-writer-wins slot per member).
+It is read with an indexed lookup, never by scanning messages. Hosts show it in place
+of the selected title in the list and conversation header (`ConversationPresentation.session_title`)
+and fall back to the existing `title` field when it is `None`. It does not change activity order,
+unread counts, previews or the group name. Titles from blocked members are hidden, and
+a member's title disappears when that member leaves or is removed.

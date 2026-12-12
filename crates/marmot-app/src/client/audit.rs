@@ -212,7 +212,8 @@ impl AppClient {
             | AppMessageIntent::GroupSystem { .. }
             | AppMessageIntent::PushTokenUpdate { .. }
             | AppMessageIntent::PushTokenList { .. }
-            | AppMessageIntent::PushTokenRemoval { .. } => return None,
+            | AppMessageIntent::PushTokenRemoval { .. }
+            | AppMessageIntent::MemberState { .. } => return None,
         };
         Some(Self::local_human_action_context(
             action,

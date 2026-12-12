@@ -505,6 +505,8 @@ mod migration_0256_leaf_pq_key_incarnation;
 mod migration_0257_leaf_pq_key_held;
 #[path = "migrations/0258_peer_pq_key_pin_sets.rs"]
 mod migration_0258_peer_pq_key_pin_sets;
+#[path = "migrations/0259_group_member_state.rs"]
+mod migration_0259_group_member_state;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1908,6 +1910,12 @@ const MIGRATIONS: &[Migration] = &[
         suspend_foreign_keys: &[],
         apply: migration_0258_peer_pq_key_pin_sets::apply,
     },
+    Migration {
+        version: 259,
+        name: "0259_group_member_state",
+        suspend_foreign_keys: &[],
+        apply: migration_0259_group_member_state::apply,
+    },
 ];
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
@@ -3262,6 +3270,7 @@ mod tests {
         run(&mut conn, &MIGRATIONS[..77]).unwrap();
         let value = crate::StoredChatPresentation {
             presentation: crate::ConversationPresentation {
+                session_title: None,
                 title: crate::PresentationText::Literal("Chat".into()),
                 avatar: crate::SelectedAvatar::RemoteImage {
                     url: "https://example.com/avatar.png".into(),
@@ -6790,5 +6799,25 @@ mod poll_response_edge_tests {
             params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_sig, &hex_32],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_0259_creates_group_member_state_at_version_259() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 259).unwrap();
+        // A second application is a no-op rather than an error.
+        let tx = conn.transaction().unwrap();
+        super::migration_0259_group_member_state::apply(&tx).unwrap();
+        tx.commit().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN
+                    ('group_member_state', 'group_member_state_latest_idx', 'group_member_state_group_deleted',
+                     'group_member_state_writes', 'group_member_state_pending')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 5);
     }
 }

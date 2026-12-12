@@ -210,9 +210,16 @@ pub const LEAF_INSTANCE_COMPONENT_ID: AppComponentId = 0x8013;
 /// `GroupContext`.
 pub const NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID: AppComponentId = 0x8014;
 
+/// `marmot.group.member-state.v1`: a no-data capability a client advertises in
+/// its KeyPackages and LeafNodes when it applies member-state messages
+/// ([`MARMOT_APP_EVENT_KIND_MEMBER_STATE`](crate::app_event::MARMOT_APP_EVENT_KIND_MEMBER_STATE))
+/// instead of showing them as chat rows. A client sends that kind only into an
+/// epoch whose every leaf advertises it. Never required in `GroupContext`.
+pub const MEMBER_STATE_COMPONENT_ID: AppComponentId = 0x8015;
+
 /// First component id applications may allocate for themselves.
 ///
-/// The protocol registry allocates upward from `0x8001` and is at `0x8014`
+/// The protocol registry allocates upward from `0x8001` and is at `0x8015`
 /// today, so "any private-use id the registry has not taken yet" is not a
 /// safe rule for applications: an id chosen that way can be assigned by a
 /// later registry entry, stranding state already committed in live groups.
@@ -259,6 +266,7 @@ pub const PROTOCOL_OWNED_APP_COMPONENT_IDS: &[AppComponentId] = &[
     ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
     LEAF_INSTANCE_COMPONENT_ID,
     NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    MEMBER_STATE_COMPONENT_ID,
 ];
 
 /// Lookup key for the encrypted-media secret in the
@@ -288,6 +296,7 @@ pub const GROUP_REINIT_COMPONENT: &str = "marmot.group.reinit.v1";
 pub const ACCOUNT_IDENTITY_PROOF_V3_COMPONENT: &str = "marmot.member.account-identity-proof.v3";
 pub const LEAF_INSTANCE_COMPONENT: &str = "marmot.member.leaf-instance.v1";
 pub const NOSTR_WELCOME_WRAP_KEY_COMPONENT: &str = "marmot.transport.nostr.welcome-wrap-key.v1";
+pub const MEMBER_STATE_COMPONENT: &str = "marmot.group.member-state.v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V1: &str = "encrypted-media-v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V2: &str = "encrypted-media-v2";
 pub const BLOSSOM_LOCATOR_KIND_V1: &str = "blossom-v1";

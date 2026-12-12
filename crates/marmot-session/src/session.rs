@@ -1245,13 +1245,6 @@ impl AccountDeviceSession {
 
     /// Accounts with a leaf in `group_id` that does not advertise
     /// `component_id`; empty when every leaf does.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(
-            dead_code,
-            reason = "only test-support callers query component support blockers"
-        )
-    )]
     pub fn app_component_support_blockers(
         &self,
         group_id: &GroupId,

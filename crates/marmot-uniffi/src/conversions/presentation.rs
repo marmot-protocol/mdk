@@ -46,6 +46,9 @@ pub struct ConversationPresentationFfi {
     pub avatar_source: PresentationSourceFfi,
     pub peer_id: Option<String>,
     pub resolution: PresentationResolutionFfi,
+    /// The chat's session title, the same value as
+    /// `ChatListRowFfi::session_title`.
+    pub session_title: Option<super::SessionTitleFfi>,
 }
 #[derive(Clone, uniffi::Record)]
 pub struct PresentationVersionFfi {
@@ -225,6 +228,7 @@ impl From<app::ConversationPresentation> for ConversationPresentationFfi {
             avatar_source: v.avatar_source.into(),
             peer_id: v.peer_id,
             resolution: v.resolution.into(),
+            session_title: v.session_title.map(Into::into),
         }
     }
 }
@@ -401,6 +405,7 @@ mod tests {
             revision: 1,
         };
         let presentation = ConversationPresentationFfi {
+            session_title: None,
             title: text.clone(),
             avatar: avatar.clone(),
             title_source: PresentationSourceFfi::Group,
@@ -425,6 +430,7 @@ mod tests {
             },
             actions: ChatListRowActionsFfi::default(),
             row: ChatListRowFfi::from(app::ChatListRow {
+                session_title: None,
                 group_id_hex: "PRIVATE_GROUP".into(),
                 pinned: false,
                 pinned_position: None,

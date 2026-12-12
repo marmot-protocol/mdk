@@ -97,7 +97,7 @@ pub use app::chat_list::{
     ChatListMessageDeliveryState, ChatListMessagePreview, ChatListPage, ChatListPageDirection,
     ChatListPageError, ChatListQuery, ChatListQueryError, ChatListRow, ChatListSelectionError,
     ChatListView, ChatListViewQuery, ChatListWindowQuery, ChatListWindowRead, ChatPinError,
-    ChatPinState, ExistingDirectConversation, MAX_CHAT_LIST_FILTER_DEPTH,
+    ChatPinState, ChatSessionTitle, ExistingDirectConversation, MAX_CHAT_LIST_FILTER_DEPTH,
     MAX_CHAT_LIST_FILTER_GROUP_IDS, MAX_CHAT_LIST_FILTER_NODES, MAX_CHAT_LIST_FILTER_TEXT_BYTES,
     MAX_SMALL_STATE_NUMBER, MuteSetting, ReadPosition, RetentionExpiryScan, SmallStateBroadcast,
     SmallStateItem, SmallStateItemName, SmallStateRule, SmallStateSchedule, SmallStateSync,
@@ -134,6 +134,7 @@ pub use app::invite_plans::{
     StoredInvitePlanStatus, StoredInviteTreeMode,
 };
 pub use app::link_chat_progress::{LinkChatPage, LinkChatReport, ReceivedLinkChatReport};
+pub use app::member_state::{MemberStateApply, MemberStateEntry};
 pub use app::message_drafts::{
     ChatListDraftVersion, MessageDraftAttachmentFileMeta, MessageDraftAttachmentRead,
     MessageDraftAttachmentStage, MessageDraftRevision, MessageDraftRevisionError,

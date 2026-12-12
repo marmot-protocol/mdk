@@ -12,7 +12,7 @@ use cgka_traits::app_components::{
     GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GROUP_LIFECYCLE_COMPONENT_ID,
     GROUP_MESSAGE_RETENTION_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
     GroupLifecycleV1, GroupProfileV1, GroupReInitOriginV1, LEAF_INSTANCE_COMPONENT_ID,
-    LeafInstanceV1, MAX_LEAVES_PER_ACCOUNT, NOSTR_ROUTING_COMPONENT_ID,
+    LeafInstanceV1, MAX_LEAVES_PER_ACCOUNT, MEMBER_STATE_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
     NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, PROTOCOL_OWNED_APP_COMPONENT_IDS,
     SAFE_AAD_COMPONENT_ID, apply_device_roster_update_v1, decode_components_list,
     decode_device_roster_v1, decode_encrypted_media_policy_v1, decode_encrypted_media_policy_v2,
@@ -80,15 +80,16 @@ pub const CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS: [AppComponentId; 2] = [
 /// under its id means.
 const NO_DATA_APP_COMPONENTS: [AppComponentId; 1] = [ACCOUNT_DEVICES_COMPONENT_ID];
 
-/// Protocol components whose data lives only in LeafNodes and that no group
-/// may require (`device-tag-v1.md`, `leaf-instance-v1.md`). Unlike the account
-/// proof, a GroupContext entry under one of these ids is unknown data, not an
+/// Protocol components that no group may require and whose data, if any,
+/// lives only in LeafNodes (`device-tag-v1.md`, `leaf-instance-v1.md`;
+/// `member-state-v1.md` carries none). Unlike the account proof, a GroupContext entry under one of these ids is unknown data, not an
 /// error. Requiring one fails as an unsupported requirement, which is also how a
 /// client that does not know the id rejects it, so both kinds of client agree.
-const NEVER_REQUIRED_APP_COMPONENTS: [AppComponentId; 3] = [
+const NEVER_REQUIRED_APP_COMPONENTS: [AppComponentId; 4] = [
     DEVICE_TAG_COMPONENT_ID,
     LEAF_INSTANCE_COMPONENT_ID,
     NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    MEMBER_STATE_COMPONENT_ID,
 ];
 
 /// MLS custom extension types that act solely as per-leaf capability markers
@@ -100,7 +101,7 @@ const NEVER_REQUIRED_GROUP_CONTEXT_EXTENSIONS: [u16; 1] = [PUSH_NOTIFICATIONS_V2
 /// its KeyPackages and leaves. A protocol id outside this list is refused by
 /// [`validate_supported_app_components`]: advertising a component tells other
 /// clients this one enforces its rules, and a group may then require it.
-const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 18] = [
+const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 19] = [
     APP_COMPONENTS_COMPONENT_ID,
     GROUP_PROFILE_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
@@ -119,6 +120,7 @@ const ADVERTISABLE_PROTOCOL_APP_COMPONENTS: [AppComponentId; 18] = [
     GROUP_REINIT_COMPONENT_ID,
     LEAF_INSTANCE_COMPONENT_ID,
     NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    MEMBER_STATE_COMPONENT_ID,
 ];
 
 /// Refuse to advertise a protocol-owned component this engine does not

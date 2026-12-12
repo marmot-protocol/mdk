@@ -485,7 +485,7 @@ fn filtered_page_query_work_stays_bounded_with_unrelated_rows_and_history() {
                         read(&app, query(view, limit, direction, cursor.clone())).unwrap()
                     });
                     assert!(
-                        steps < if limit == 10 { 2200 } else { 19000 },
+                        steps < if limit == 10 { 2200 } else { 20500 },
                         "{count} pins={pin_cap} limit={limit} {view:?} {direction:?}: {steps} VM steps"
                     );
                     assert!(!result.rows.is_empty() && result.rows.len() <= limit);
@@ -862,6 +862,7 @@ fn prepare_window_fixture(store: &SqliteAppStorage, id: &str) {
             &input,
             &StoredChatPresentation {
                 presentation: ConversationPresentation {
+                    session_title: None,
                     title: PresentationText::Literal("Fixture".into()),
                     avatar: SelectedAvatar::Placeholder {
                         stable_seed: "fixture".into(),

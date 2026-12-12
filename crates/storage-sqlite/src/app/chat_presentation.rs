@@ -66,6 +66,12 @@ pub struct ConversationPresentation {
     pub avatar_source: PresentationSource,
     pub peer_id: Option<String>,
     pub resolution: PresentationResolution,
+    /// The group's member-set session title (mdk#3892), the value its chat-list
+    /// row carries. Never stored with the cached presentation: it changes with
+    /// member state rather than profile or group evidence, so each read takes
+    /// it from the chat-list row.
+    #[serde(skip)]
+    pub session_title: Option<crate::ChatSessionTitle>,
 }
 impl std::fmt::Debug for ConversationPresentation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -202,9 +208,11 @@ impl SqliteAppStorage {
         match row {
             None => Ok(ChatPresentationRead::Missing),
             Some((None, _)) => Ok(ChatPresentationRead::Pending),
-            Some((Some(bytes), dirty)) => Ok(ChatPresentationRead::Ready(Box::new(
-                decode_retained(&bytes, dirty)?,
-            ))),
+            Some((Some(bytes), dirty)) => {
+                let mut stored = decode_retained(&bytes, dirty)?;
+                stored.presentation.session_title = self.session_title(&group)?;
+                Ok(ChatPresentationRead::Ready(Box::new(stored)))
+            }
         }
     }
     /// Whether the presentation pass has rows left: a legacy row to
@@ -647,7 +655,8 @@ impl SqliteAppStorage {
             let Some((Some(bytes), dirty)) = selections.remove(&row.group_id_hex) else {
                 return Ok(None);
             };
-            let presentation = decode_retained(&bytes, dirty)?.presentation;
+            let mut presentation = decode_retained(&bytes, dirty)?.presentation;
+            presentation.session_title.clone_from(&row.session_title);
             let avatar_asset = crate::app::avatar_cache::access::target_presentation(
                 &tx,
                 &row.group_id_hex,
