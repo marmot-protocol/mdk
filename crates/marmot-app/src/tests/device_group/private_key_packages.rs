@@ -3992,15 +3992,20 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
                 .unwrap();
 
             let relay = Arc::new(ScriptedPushRelayClient::default());
-            let phone_app = MarmotApp::with_relay_and_config(
-                dirs[0].path(),
-                "wss://relay.example",
+            let phone_config = |suites: &[u16]| {
                 MarmotAppConfig::white_noise()
                     .with_dev_settlement_quiescence_ms(0)
                     .with_dev_scheduled_convergence_delay_ms(0)
                     .with_device_groups(true)
                     .with_allow_loopback_blob_endpoints(true)
-                    .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+                    .with_supported_ciphersuites(suites.iter().copied())
+            };
+            // The phone founds the classical device group before it enables
+            // post-quantum: a post-quantum device founds none (mdk#4237).
+            let phone_app = MarmotApp::with_relay_and_config(
+                dirs[0].path(),
+                "wss://relay.example",
+                phone_config(&[cgka_traits::DEFAULT_CIPHERSUITE_ID]),
             )
             .with_test_relay_client(relay.clone());
             let laptop_app = MarmotApp::with_relay_and_config(
@@ -4043,6 +4048,16 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
             for client in [&mut phone, &mut laptop] {
                 boxed(|| client.drive_small_state()).await;
             }
+            drop(phone);
+            drop(phone_app);
+            let phone_app = MarmotApp::with_relay_and_config(
+                dirs[0].path(),
+                "wss://relay.example",
+                phone_config(&[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+            )
+            .with_test_relay_client(relay.clone());
+            remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
+            let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
             let start = relay.published_events.lock().unwrap().len();
             let (mut phone_cursor, mut laptop_cursor) = (start, start);
             boxed(|| laptop.run_due_maintenance()).await.unwrap();

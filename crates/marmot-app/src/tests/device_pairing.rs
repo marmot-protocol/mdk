@@ -3505,7 +3505,7 @@ async fn send_pq_pairing_request_and_assert_refusal(
     relay: &ScriptedPushRelayClient,
     slot_byte: u8,
     paired_with_primary: bool,
-    expected_missing: &[&str],
+    expected: DeviceLinkPromptState,
 ) {
     let account = phone.app.account_home().account("alice").unwrap();
     let account_bytes: [u8; 32] = hex::decode(&account.account_id_hex)
@@ -3548,12 +3548,7 @@ async fn send_pq_pairing_request_and_assert_refusal(
     let prompt = snap
         .prompt_for_slot(&slot_hex)
         .expect("prompt for PQ sign-in");
-    assert_eq!(
-        prompt.state,
-        DeviceLinkPromptState::CannotLink {
-            missing: expected_missing.iter().map(|m| (*m).to_owned()).collect(),
-        }
-    );
+    assert_eq!(prompt.state, expected);
 
     let outbound: Vec<NostrTransportEvent> =
         relay.published_events.lock().unwrap()[before_len..].to_vec();
@@ -3582,6 +3577,12 @@ async fn send_pq_pairing_request_and_assert_refusal(
     );
 }
 
+fn cannot_link(missing: &[&str]) -> DeviceLinkPromptState {
+    DeviceLinkPromptState::CannotLink {
+        missing: missing.iter().map(|m| (*m).to_owned()).collect(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_refuses_unsupported_ciphersuite_before_answering() {
     let (relay, [mut phone]) = alice_devices::<1>().await;
@@ -3590,7 +3591,9 @@ async fn pairing_refuses_unsupported_ciphersuite_before_answering() {
         &relay,
         0xa1,
         true,
-        &["mls_ciphersuite:0x0020"],
+        // A device without the sign-in's post-quantum suite names itself as
+        // the one to update (mdk#4237).
+        DeviceLinkPromptState::UpdateThisDevice,
     )
     .await;
 }
@@ -3606,7 +3609,7 @@ async fn pairing_refuses_ciphersuite_mismatch_with_existing_device_group() {
         true,
         // The hand-built KeyPackage carries only `0x8009`; the device group
         // the phone founded requires `0x8011` too.
-        &["mls_ciphersuite:0x0001", "app_component:0x8011"],
+        cannot_link(&["mls_ciphersuite:0x0001", "app_component:0x8011"]),
     )
     .await;
 }
@@ -3665,7 +3668,9 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
         &relay,
         0xa3,
         false,
-        &["primary_key_package_slot"],
+        // The hand-built KeyPackage lacks the v3 proof a post-quantum device
+        // group requires (`0x8011`), and the prompt names every gap.
+        cannot_link(&["app_component:0x8011", "primary_key_package_slot"]),
     )
     .await;
 
@@ -3859,6 +3864,20 @@ async fn default_config_device_pairing_selects_classical_ciphersuite() {
     );
 }
 
+/// A new account for Alice: its directory, account id and secret key.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn new_alice_account() -> (tempfile::TempDir, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    (dir, alice_id, secret)
+}
+
 #[cfg(feature = "pq-ciphersuites-experimental")]
 async fn multi_suite_alice_device(
     relay: &Arc<ScriptedPushRelayClient>,
@@ -3876,6 +3895,18 @@ async fn multi_suite_alice_device(
             .create_account("alice")
             .unwrap();
     }
+    open_alice_device(relay, dir, alice_id, supported_ciphersuites).await
+}
+
+/// Open Alice's account in `dir`, configured for `supported_ciphersuites`,
+/// and publish its KeyPackages.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+async fn open_alice_device(
+    relay: &Arc<ScriptedPushRelayClient>,
+    dir: tempfile::TempDir,
+    alice_id: &str,
+    supported_ciphersuites: &[u16],
+) -> Device {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
@@ -3897,196 +3928,73 @@ async fn multi_suite_alice_device(
     }
 }
 
+/// Once post-quantum is enabled, a first link founds the device group at
+/// `0x0020` and requires the whole device-group profile: the v3 account proof
+/// (`0x8011`), account-devices (`0x800d`) and the roster (`0x800e`)
+/// (mdk#4237, marmot#562 §1).
 #[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_device_pairing_founds_pq_device_group_from_start() {
+    use cgka_traits::app_components::{
+        ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+    };
     const PQ_SUITE: u16 = 0x0020;
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let phone_dir = tempfile::tempdir().unwrap();
-    let phone_home = AccountHome::open(phone_dir.path());
-    let alice_id = phone_home.create_account("alice").unwrap().account_id_hex;
-    let secret = phone_home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    let phone_app = MarmotApp::with_relay_and_config(
-        phone_dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true)
-            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
-    )
-    .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
-    let mut phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
-    boxed(|| phone_client.run_due_maintenance()).await.unwrap();
-    let mut phone = Device {
-        _dir: phone_dir,
-        app: phone_app,
-        client: phone_client,
-        cursor: 0,
-    };
+    let (phone_dir, alice_id, secret) = new_alice_account();
+    let both = [cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE];
+    let mut phone = open_alice_device(&relay, phone_dir, &alice_id, &both).await;
     let mut laptop = multi_suite_alice_device(
         &relay,
         tempfile::tempdir().unwrap(),
         &alice_id,
         Some(&secret),
-        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        &both,
     )
     .await;
 
     let group = link(&relay, &mut phone, &mut laptop, "PQ Laptop").await;
-    assert_eq!(
-        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
-        PQ_SUITE
-    );
-    assert_eq!(
-        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
-        PQ_SUITE
-    );
+    for device in [&phone, &laptop] {
+        assert_eq!(
+            device.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+        let required = device
+            .client
+            .runtime
+            .session()
+            .group_record(&group)
+            .unwrap()
+            .required_capabilities
+            .app_components;
+        for component in [
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+        ] {
+            assert!(required.contains(component), "requires {component:#06x}");
+        }
+    }
 }
 
+/// A post-quantum device founds no classical device group: a sign-in that
+/// offers only a `0x0001` KeyPackage is told to update, and the refusal
+/// creates no group and leaves that KeyPackage unused (mdk#4237).
 #[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pq_new_device_pairing_falls_back_to_classical_when_existing_is_classical_only() {
+async fn pq_first_link_refuses_a_classical_only_sign_in_and_names_it_to_update() {
     const PQ_SUITE: u16 = 0x0020;
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let phone_dir = tempfile::tempdir().unwrap();
-    let phone_home = AccountHome::open(phone_dir.path());
-    let alice_id = phone_home.create_account("alice").unwrap().account_id_hex;
-    let secret = phone_home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    let phone_app = MarmotApp::with_relay_and_config(
-        phone_dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true),
-    )
-    .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
-    let mut phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
-    boxed(|| phone_client.run_due_maintenance()).await.unwrap();
-    let mut phone = Device {
-        _dir: phone_dir,
-        app: phone_app,
-        client: phone_client,
-        cursor: 0,
-    };
-    let mut laptop = multi_suite_alice_device(
+    let (phone_dir, alice_id, secret) = new_alice_account();
+    let mut phone = open_alice_device(
         &relay,
-        tempfile::tempdir().unwrap(),
+        phone_dir,
         &alice_id,
-        Some(&secret),
         &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
     )
     .await;
-
-    // 1. Laptop starts with PQ 0x0020. Phone rejects CannotLink because phone is [0x0001] only.
-    let started = laptop.op(DeviceLinkOp::Start).await;
-    assert_eq!(
-        started.new_device,
-        Some(NewDeviceLinkState::WaitingForAnswer)
-    );
-    let refused_snap = phone.step(&relay).await;
-    assert!(
-        refused_snap.prompts.iter().any(|p| matches!(
-            &p.state,
-            DeviceLinkPromptState::CannotLink { missing }
-                if missing.iter().any(|m| m == "mls_ciphersuite:0x0020")
-        )),
-        "phone must surface initial CannotLink for 0x0020"
-    );
-
-    // 2. Laptop receives Cancel(CannotLink), automatically falls back to 0x0001 Request.
-    let fell_back = laptop.step(&relay).await;
-    assert_eq!(
-        fell_back.new_device,
-        Some(NewDeviceLinkState::WaitingForAnswer)
-    );
-
-    // 3. Phone answers 0x0001 and prunes its stale CannotLink prompt for Laptop.
-    let answered_snap = phone.step(&relay).await;
-    assert!(
-        !answered_snap
-            .prompts
-            .iter()
-            .any(|p| matches!(p.state, DeviceLinkPromptState::CannotLink { .. })),
-        "phone must prune superseded CannotLink prompt once fallback request is answered"
-    );
-    let revealed = laptop.step(&relay).await;
-    let new_code = comparing_code(revealed.new_device.as_ref().unwrap());
-    let prompt_snap = phone.step(&relay).await;
-    let (prompt_id, existing_code) = prompt_code(&prompt_snap, &laptop.slot_hex());
-    assert_eq!(existing_code, new_code);
-
-    let _ = laptop.op(DeviceLinkOp::ConfirmMatch).await;
-    let _ = phone
-        .op(DeviceLinkOp::Link {
-            prompt_id,
-            choices: DeviceLinkChoices::new("PQ Laptop on 0x0001"),
-        })
-        .await;
-    let _ = laptop.step(&relay).await;
-    let _ = phone.step(&relay).await;
-    join_then_linked(&relay, &mut phone, &mut laptop).await;
-
-    let group = phone.client.trusted_device_group().unwrap().unwrap();
-    assert_eq!(
-        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
-        cgka_traits::DEFAULT_CIPHERSUITE_ID
-    );
-    assert_eq!(
-        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
-        cgka_traits::DEFAULT_CIPHERSUITE_ID
-    );
-}
-
-#[cfg(feature = "pq-ciphersuites-experimental")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pq_new_device_pairing_falls_back_to_classical_for_existing_classical_device_group() {
-    const PQ_SUITE: u16 = 0x0020;
-
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let phone_dir = tempfile::tempdir().unwrap();
-    let phone_home = AccountHome::open(phone_dir.path());
-    let alice_id = phone_home.create_account("alice").unwrap().account_id_hex;
-    let secret = phone_home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    let phone_app = MarmotApp::with_relay_and_config(
-        phone_dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true)
-            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
-    )
-    .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
-    let mut phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
-    boxed(|| phone_client.run_due_maintenance()).await.unwrap();
-    let mut phone = Device {
-        _dir: phone_dir,
-        app: phone_app,
-        client: phone_client,
-        cursor: 0,
-    };
-
-    // Tablet is [0x0001]-only, so linking phone + tablet creates an existing 0x0001 device group.
-    let mut tablet = multi_suite_alice_device(
+    let mut laptop = multi_suite_alice_device(
         &relay,
         tempfile::tempdir().unwrap(),
         &alice_id,
@@ -4094,18 +4002,63 @@ async fn pq_new_device_pairing_falls_back_to_classical_for_existing_classical_de
         &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
     )
     .await;
-    let existing_group = link(&relay, &mut phone, &mut tablet, "Classical Tablet").await;
+
+    let started = laptop.op(DeviceLinkOp::Start).await;
     assert_eq!(
-        phone
-            .client
-            .runtime
-            .group_ciphersuite_id(&existing_group)
-            .unwrap(),
-        cgka_traits::DEFAULT_CIPHERSUITE_ID
+        started.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+    let refused = phone.step(&relay).await;
+    assert_eq!(
+        refused.prompt_for_slot(&laptop.slot_hex()).unwrap().state,
+        DeviceLinkPromptState::UpdateNewDevice
+    );
+    let ended = laptop.step(&relay).await;
+    assert_eq!(
+        ended.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::CannotLink,
+        })
     );
 
-    // Dual-suite laptop starts pairing; phone supports 0x0020 globally but must reject 0x0020
-    // against its existing 0x0001 device group so laptop falls back and joins `existing_group`.
+    assert_eq!(phone.client.trusted_device_group().unwrap(), None);
+    assert_eq!(laptop.client.trusted_device_group().unwrap(), None);
+    let phone_storage = phone.app.account_storage("alice").unwrap();
+    assert!(
+        phone_storage
+            .app_storage()
+            .device_groups()
+            .unwrap()
+            .is_empty()
+    );
+    let laptop_key_package = laptop
+        .app
+        .account_storage("alice")
+        .unwrap()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(laptop_key_package.last_consumed_key_package_ref, None);
+}
+
+/// A post-quantum sign-in never retries with its classical KeyPackage
+/// (marmot#562 §1): a device without `0x0020` names itself to update, the new
+/// device is told to update the other one, and no device group is founded
+/// (mdk#4237).
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_sign_in_does_not_fall_back_to_classical_when_the_approver_lacks_pq() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (phone_dir, alice_id, secret) = new_alice_account();
+    let mut phone = open_alice_device(
+        &relay,
+        phone_dir,
+        &alice_id,
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+    )
+    .await;
     let mut laptop = multi_suite_alice_device(
         &relay,
         tempfile::tempdir().unwrap(),
@@ -4114,54 +4067,120 @@ async fn pq_new_device_pairing_falls_back_to_classical_for_existing_classical_de
         &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
     )
     .await;
-    let _ = laptop.op(DeviceLinkOp::Start).await;
+
+    let started = laptop.op(DeviceLinkOp::Start).await;
+    assert_eq!(
+        started.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
     let refused = phone.step(&relay).await;
-    assert!(refused.prompts.iter().any(|p| matches!(
-        &p.state,
+    assert_eq!(refused.prompts.len(), 1);
+    assert_eq!(
+        refused.prompts[0].state,
+        DeviceLinkPromptState::UpdateThisDevice
+    );
+    let ended = laptop.step(&relay).await;
+    assert_eq!(
+        ended.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::UpdateOtherDevice,
+        })
+    );
+    // No classical request follows.
+    let after = phone.step(&relay).await;
+    assert_eq!(after.prompts, refused.prompts);
+
+    assert_eq!(phone.client.trusted_device_group().unwrap(), None);
+    assert_eq!(laptop.client.trusted_device_group().unwrap(), None);
+    let phone_storage = phone.app.account_storage("alice").unwrap();
+    assert!(
+        phone_storage
+            .app_storage()
+            .device_groups()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A device group founded classical before post-quantum was enabled keeps
+/// working once its device enables it: that device still links a
+/// classical-only device into it, and refuses a post-quantum sign-in instead
+/// of letting it fall back (marmot#562 §2 relinks such groups) (mdk#4237).
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_classical_device_group_keeps_linking_after_its_device_enables_pq() {
+    const PQ_SUITE: u16 = 0x0020;
+    let classical = [cgka_traits::DEFAULT_CIPHERSUITE_ID];
+    let both = [cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE];
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (phone_dir, alice_id, secret) = new_alice_account();
+    let mut phone = open_alice_device(&relay, phone_dir, &alice_id, &classical).await;
+    let mut tablet = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &classical,
+    )
+    .await;
+    let group = link(&relay, &mut phone, &mut tablet, "Classical Tablet").await;
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+
+    // The phone's app now enables post-quantum.
+    let Device {
+        _dir,
+        app,
+        client,
+        cursor,
+    } = phone;
+    drop(client);
+    drop(app);
+    let mut phone = open_alice_device(&relay, _dir, &alice_id, &both).await;
+    phone.cursor = cursor;
+
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &classical,
+    )
+    .await;
+    let joined = link(&relay, &mut phone, &mut laptop, "Classical Laptop").await;
+    assert_eq!(joined, group);
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+
+    let mut desktop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &both,
+    )
+    .await;
+    let _ = desktop.op(DeviceLinkOp::Start).await;
+    let refused = phone.step(&relay).await;
+    assert!(refused.prompts.iter().any(|prompt| matches!(
+        &prompt.state,
         DeviceLinkPromptState::CannotLink { missing }
             if missing.iter().any(|m| m == "mls_ciphersuite:0x0001")
     )));
-    let fell_back = laptop.step(&relay).await;
+    let ended = desktop.step(&relay).await;
     assert_eq!(
-        fell_back.new_device,
-        Some(NewDeviceLinkState::WaitingForAnswer)
-    );
-    let answered = phone.step(&relay).await;
-    assert!(
-        !answered
-            .prompts
-            .iter()
-            .any(|p| matches!(p.state, DeviceLinkPromptState::CannotLink { .. }))
-    );
-    let revealed = laptop.step(&relay).await;
-    let new_code = comparing_code(revealed.new_device.as_ref().unwrap());
-    let prompt_snap = phone.step(&relay).await;
-    let (prompt_id, existing_code) = prompt_code(&prompt_snap, &laptop.slot_hex());
-    assert_eq!(existing_code, new_code);
-
-    let _ = laptop.op(DeviceLinkOp::ConfirmMatch).await;
-    let _ = phone
-        .op(DeviceLinkOp::Link {
-            prompt_id,
-            choices: DeviceLinkChoices::new("Dual-suite Laptop"),
+        ended.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::UpdateOtherDevice,
         })
-        .await;
-    let _ = laptop.step(&relay).await;
-    let _ = phone.step(&relay).await;
-    join_then_linked(&relay, &mut phone, &mut laptop).await;
-
-    assert_eq!(
-        laptop.client.trusted_device_group().unwrap(),
-        Some(existing_group.clone())
     );
-    assert_eq!(
-        laptop
-            .client
-            .runtime
-            .group_ciphersuite_id(&existing_group)
-            .unwrap(),
-        cgka_traits::DEFAULT_CIPHERSUITE_ID
-    );
+    assert_eq!(desktop.client.trusted_device_group().unwrap(), None);
+    assert_eq!(phone.client.trusted_device_group().unwrap(), Some(group));
 }
 
 #[cfg(feature = "pq-ciphersuites-experimental")]
@@ -4543,7 +4562,9 @@ async fn pq_device_pairing_retries_incomplete_primary_discovery_on_prompt_and_re
         &relay2,
         0xa4,
         false,
-        &["primary_key_package_slot"],
+        // The hand-built KeyPackage lacks the v3 proof a post-quantum device
+        // group requires (`0x8011`), and the prompt names every gap.
+        cannot_link(&["app_component:0x8011", "primary_key_package_slot"]),
     )
     .await;
 }

@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 use cgka_traits::app_components::{
     AppComponentSet, DEVICE_ROSTER_COMPONENT_ID, DEVICE_ROSTER_TEXT_MAX_LEN, DeviceEntryV1,
     DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSettingsV1, DeviceSlotId,
-    MAX_LEAVES_PER_ACCOUNT, NOSTR_ROUTING_COMPONENT_ID, decode_device_roster_v1,
-    encode_device_roster_update_v1,
+    MAX_LEAVES_PER_ACCOUNT, decode_device_roster_v1, encode_device_roster_update_v1,
 };
 use cgka_traits::engine::SendIntent;
 use cgka_traits::storage::{MaintenanceStorage as _, StorageError};
@@ -43,7 +42,7 @@ use super::{
 };
 use crate::client::device_group::{
     CanonicalSlotResolution, ConfirmedDeviceLink, LINK_DEADLINE_SECS, WELCOME_WAIT_SECS,
-    device_slot,
+    device_group_founding_ciphersuite, device_group_founding_profile, device_slot,
 };
 use crate::client::device_renames::fresh_rename_id;
 use crate::client::{AppClient, WelcomeDelivery};
@@ -210,12 +209,11 @@ impl DevicePairing {
 struct NewDeviceLink {
     pairing: NewDevicePairing,
     key_package_event_id: KeyPackageEventId,
-    /// Lower-preference published KeyPackages ordered best-first, tried if a
-    /// peer rejects a higher-preference suite with `CancelReason::CannotLink`.
-    fallback_candidates: VecDeque<(KeyPackageEventId, KeyPackageRef)>,
-    /// Previous pairing session IDs replaced by a suite fallback, so late
-    /// echoes of our own superseded request never raise an existing-device prompt.
-    prior_session_ids: Vec<SessionId>,
+    /// The request names a post-quantum KeyPackage and no answer came yet.
+    /// Such a request is never retried with a classical one (marmot#562 §1),
+    /// so a `cannot_link` refusal now means the other device must update
+    /// (mdk#4237).
+    post_quantum_unanswered: bool,
     user_confirmed: bool,
     /// Once both users confirmed: the device group whose Welcome to wait
     /// for, and until when.
@@ -229,7 +227,7 @@ struct NewDeviceLink {
 
 impl NewDeviceLink {
     fn owns_session(&self, session_id: &SessionId) -> bool {
-        self.pairing.session_id() == session_id || self.prior_session_ids.contains(session_id)
+        self.pairing.session_id() == session_id
     }
 }
 
@@ -326,6 +324,8 @@ enum Stage {
     },
     Answered,
     CannotLink(Vec<String>),
+    UpdateNewDevice,
+    UpdateThisDevice,
     TooManyDevices,
     Rejected,
     Linking(DeviceLinkChoices),
@@ -334,10 +334,23 @@ enum Stage {
 }
 
 impl Stage {
+    /// A refusal the new device hears as `cannot_link`.
+    fn tells_new_device(&self) -> bool {
+        matches!(
+            self,
+            Self::CannotLink(_)
+                | Self::UpdateNewDevice
+                | Self::UpdateThisDevice
+                | Self::TooManyDevices
+        )
+    }
+
     fn is_terminal(&self) -> bool {
         matches!(
             self,
             Self::CannotLink(_)
+                | Self::UpdateNewDevice
+                | Self::UpdateThisDevice
                 | Self::TooManyDevices
                 | Self::Rejected
                 | Self::Linked
@@ -640,45 +653,37 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("pairing_in_progress"));
         }
         let storage = self.app.account_storage(&self.state.label)?;
-        let preferred_suites =
-            marmot_session::preferred_ciphersuite_ids(&self.runtime.supported_ciphersuite_ids());
+        // Only this device's strongest suite: a post-quantum device never
+        // retries with its classical KeyPackage (marmot#562 §1, mdk#4237).
+        let suite_id = device_group_founding_ciphersuite(&self.runtime.supported_ciphersuite_ids());
+        // A secondary suite needs a published primary `0x0001` slot so the
+        // existing device can resolve the canonical roster slot.
         let has_published_primary = storage
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .is_some_and(|lifecycle| {
                 lifecycle.authored_event_id.is_some() && lifecycle.current_key_package_ref.is_some()
             });
+        let lifecycle = if suite_id == cgka_traits::DEFAULT_CIPHERSUITE_ID || has_published_primary
+        {
+            storage.key_package_lifecycle(suite_id)?
+        } else {
+            None
+        };
         // Never a KeyPackage this device already joined by: the link binds
         // its Welcome by KeyPackage alone, so a used one would also admit the
         // Welcome that installed a discarded copy of the same device group.
-        // Secondary suites also require a published primary `0x0001` slot so
-        // the existing device can resolve the canonical roster slot.
-        let mut candidates = VecDeque::new();
-        for suite_id in preferred_suites {
-            if suite_id != cgka_traits::DEFAULT_CIPHERSUITE_ID && !has_published_primary {
-                continue;
-            }
-            let Some(lifecycle) = storage.key_package_lifecycle(suite_id)? else {
-                continue;
-            };
-            let unused = lifecycle.last_consumed_key_package_ref.is_none()
-                || lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref;
-            if !unused {
-                continue;
-            }
-            if let (Some(event_id), Some(key_package_ref)) = (
-                lifecycle
-                    .authored_event_id
-                    .as_ref()
-                    .and_then(|id| <[u8; 32]>::try_from(id.as_slice()).ok()),
-                lifecycle
-                    .current_key_package_ref
-                    .clone()
-                    .and_then(KeyPackageRef::new),
-            ) {
-                candidates.push_back((KeyPackageEventId::new(event_id), key_package_ref));
-            }
-        }
-        let Some((key_package_event_id, key_package_ref)) = candidates.pop_front() else {
+        let Some((key_package_event_id, key_package_ref)) = lifecycle
+            .filter(|lifecycle| {
+                lifecycle.last_consumed_key_package_ref.is_none()
+                    || lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref
+            })
+            .and_then(|lifecycle| {
+                let event_id =
+                    <[u8; 32]>::try_from(lifecycle.authored_event_id?.as_slice()).ok()?;
+                let key_package_ref = KeyPackageRef::new(lifecycle.current_key_package_ref?)?;
+                Some((KeyPackageEventId::new(event_id), key_package_ref))
+            })
+        else {
             return Err(AppError::DeviceGroupRefused("key_package_not_published"));
         };
         let account_key = self.account_key()?;
@@ -688,8 +693,7 @@ impl AppClient {
         self.device_pairing.new_device = Some(NewDeviceLink {
             pairing,
             key_package_event_id,
-            fallback_candidates: candidates,
-            prior_session_ids: Vec::new(),
+            post_quantum_unanswered: marmot_session::is_post_quantum_ciphersuite_id(suite_id),
             user_confirmed: false,
             joining: None,
             cancelling: false,
@@ -698,34 +702,6 @@ impl AppClient {
         self.device_pairing
             .send(PairingMessage::Request(request), now);
         Ok(())
-    }
-
-    fn try_fallback_new_device_link(&mut self, now: u64) -> bool {
-        let Ok(account_key) = self.account_key() else {
-            return false;
-        };
-        let Some(link) = self.device_pairing.new_device.as_mut() else {
-            return false;
-        };
-        if link.outcome.is_some()
-            || link.joining.is_some()
-            || link.user_confirmed
-            || link.pairing.existing_device_slot().is_some()
-        {
-            return false;
-        }
-        let Some((key_package_event_id, key_package_ref)) = link.fallback_candidates.pop_front()
-        else {
-            return false;
-        };
-        link.prior_session_ids.push(*link.pairing.session_id());
-        let (pairing, request) =
-            NewDevicePairing::start(account_key, key_package_event_id, key_package_ref, now);
-        link.pairing = pairing;
-        link.key_package_event_id = key_package_event_id;
-        self.device_pairing
-            .send(PairingMessage::Request(request), now);
-        true
     }
 
     fn confirm_new_device_match(&mut self, now: u64) -> Result<(), AppError> {
@@ -837,7 +813,7 @@ impl AppClient {
             NewDeviceEvent::Ignored(_) | NewDeviceEvent::PeerConfirmed => {}
             NewDeviceEvent::Reveal(reveal) => {
                 if let Some(link) = self.device_pairing.new_device.as_mut() {
-                    link.fallback_candidates.clear();
+                    link.post_quantum_unanswered = false;
                 }
                 self.device_pairing
                     .send(PairingMessage::Reveal(reveal), now);
@@ -845,15 +821,10 @@ impl AppClient {
             NewDeviceEvent::Linked { confirm, link } => {
                 self.on_new_device_linked(confirm, link, now);
             }
-            NewDeviceEvent::Ended { reason, cancel } => {
+            NewDeviceEvent::Ended { reason: _, cancel } => {
                 if let Some(cancel) = cancel {
                     self.device_pairing
                         .send(PairingMessage::Cancel(cancel), now);
-                }
-                if matches!(reason, EndReason::Cancelled(CancelReason::CannotLink))
-                    && self.try_fallback_new_device_link(now)
-                {
-                    return;
                 }
                 self.end_new_device_if_over(now);
             }
@@ -970,7 +941,13 @@ impl AppClient {
             return;
         }
         if let Some(reason) = link.pairing.end_reason() {
-            link.outcome = Some(NewDeviceOutcome::Ended(end_reason(reason)));
+            let refused_post_quantum = link.post_quantum_unanswered
+                && matches!(reason, EndReason::Cancelled(CancelReason::CannotLink));
+            link.outcome = Some(NewDeviceOutcome::Ended(if refused_post_quantum {
+                DeviceLinkEndReason::UpdateOtherDevice
+            } else {
+                end_reason(reason)
+            }));
         }
     }
 
@@ -1167,7 +1144,7 @@ impl AppClient {
                     CanonicalSlotResolution::MissingPrimary => {
                         if is_own {
                             own_sessions_to_drop.push(prompt.session_id);
-                        } else if missing_ciphersuite(
+                        } else if ciphersuite_refusal(
                             existing_group_ciphersuite,
                             &supported_ciphersuites,
                             matched.ciphersuite,
@@ -1214,7 +1191,7 @@ impl AppClient {
                 } else {
                     None
                 }
-            }) && let Some(missing_suite) = missing_ciphersuite(
+            }) && let Some(refusal) = ciphersuite_refusal(
                 existing_group_ciphersuite,
                 &supported_ciphersuites,
                 ciphersuite,
@@ -1234,7 +1211,7 @@ impl AppClient {
                     own_sessions_to_drop.push(prompt.session_id);
                 } else {
                     prompt.unsupported_ciphersuite_slot = pub_slot.map(|slot| (slot, ciphersuite));
-                    prompt.stage = Stage::CannotLink(vec![missing_suite]);
+                    prompt.stage = refusal.into_stage(Vec::new());
                     prompt.updated_at = now;
                     unsupported_cancels.push(prompt.session_id);
                 }
@@ -1307,7 +1284,9 @@ impl AppClient {
                 .stored_group(group_id)?
                 .map(|group| group.required_capabilities)
                 .unwrap_or_default(),
-            None => first_link_requirements(),
+            None => device_group_founding_profile(device_group_founding_ciphersuite(
+                &supported_ciphersuites,
+            )),
         };
         let roster = device_group.map(|(_, roster)| roster);
         let Some(found) = self
@@ -1360,18 +1339,17 @@ impl AppClient {
             // This device rejected the slot itself, or the roster rejects it.
             Some(Stage::Rejected)
         } else {
-            let mut missing: Vec<String> = missing_ciphersuite(
+            let mut missing = missing_capabilities(&required, &metadata);
+            if let Some(refusal) = ciphersuite_refusal(
                 existing_group_ciphersuite,
                 &supported_ciphersuites,
                 metadata.ciphersuite,
-            )
-            .into_iter()
-            .collect();
-            missing.extend(missing_capabilities(&required, &metadata));
-            if missing.is_empty() && found.canonical_slot.is_none() {
-                missing.push("primary_key_package_slot".to_string());
-            }
-            if !missing.is_empty() {
+            ) {
+                Some(refusal.into_stage(missing))
+            } else if !missing.is_empty() || found.canonical_slot.is_none() {
+                if found.canonical_slot.is_none() {
+                    missing.push("primary_key_package_slot".to_string());
+                }
                 Some(Stage::CannotLink(missing))
             } else if roster
                 .as_ref()
@@ -1383,7 +1361,7 @@ impl AppClient {
             }
         };
         if let Some(stage) = refusal {
-            let tell_new_device = matches!(stage, Stage::CannotLink(_) | Stage::TooManyDevices);
+            let tell_new_device = stage.tells_new_device();
             let canonical_slot = found.canonical_slot;
             prompt.stage = stage;
             prompt.updated_at = now;
@@ -1448,7 +1426,7 @@ impl AppClient {
     ) {
         self.device_pairing.prompts.retain(|other| {
             &other.session_id == keep_session
-                || !matches!(other.stage, Stage::CannotLink(_) | Stage::TooManyDevices)
+                || !other.stage.tells_new_device()
                 || !prompt_matches_device(other, canonical_slot)
         });
     }
@@ -2695,6 +2673,8 @@ fn prompt_state(
         Stage::CannotLink(missing) => DeviceLinkPromptState::CannotLink {
             missing: missing.clone(),
         },
+        Stage::UpdateNewDevice => DeviceLinkPromptState::UpdateNewDevice,
+        Stage::UpdateThisDevice => DeviceLinkPromptState::UpdateThisDevice,
         Stage::TooManyDevices => DeviceLinkPromptState::TooManyDevices,
         Stage::Rejected => DeviceLinkPromptState::Ended {
             reason: DeviceLinkEndReason::Rejected,
@@ -2829,18 +2809,6 @@ fn device_settings(choices: &DeviceLinkChoices) -> DeviceSettingsV1 {
     }
 }
 
-/// What a first link's device group requires of the new device, before the
-/// group exists: its two app components. Creation checks the rest.
-fn first_link_requirements() -> GroupCapabilities {
-    GroupCapabilities {
-        app_components: AppComponentSet::new([
-            DEVICE_ROSTER_COMPONENT_ID,
-            NOSTR_ROUTING_COMPONENT_ID,
-        ]),
-        ..GroupCapabilities::default()
-    }
-}
-
 /// What `metadata`'s KeyPackage lacks of `required`, by name.
 fn missing_capabilities(
     required: &GroupCapabilities,
@@ -2872,30 +2840,56 @@ fn missing_capabilities(
         .collect()
 }
 
-/// Which MLS ciphersuite a link uses when joining an existing device group or
-/// founding a new one matching the confirmed KeyPackage.
+/// Which MLS ciphersuite a link uses: the existing device group's, or for a
+/// first link this device's founding suite, and only when the confirmed
+/// KeyPackage is at that suite (mdk#4237).
 fn resolve_link_ciphersuite(
     existing_group_ciphersuite: Option<u16>,
     supported_ciphersuites: &[u16],
     key_package_ciphersuite: u16,
 ) -> Option<u16> {
-    match existing_group_ciphersuite {
-        Some(group_ciphersuite) => (key_package_ciphersuite == group_ciphersuite
-            && supported_ciphersuites.contains(&group_ciphersuite))
-        .then_some(group_ciphersuite),
-        None => supported_ciphersuites
-            .contains(&key_package_ciphersuite)
-            .then_some(key_package_ciphersuite),
+    let link_ciphersuite = match existing_group_ciphersuite {
+        Some(group_ciphersuite) => supported_ciphersuites
+            .contains(&group_ciphersuite)
+            .then_some(group_ciphersuite)?,
+        None => device_group_founding_ciphersuite(supported_ciphersuites),
+    };
+    (key_package_ciphersuite == link_ciphersuite).then_some(link_ciphersuite)
+}
+
+/// Why a sign-in's KeyPackage ciphersuite can't be linked.
+#[derive(Debug, PartialEq, Eq)]
+enum CiphersuiteRefusal {
+    /// The `mls_ciphersuite:0x....` capability the link needs.
+    Missing(String),
+    /// A first link founds at this device's post-quantum suite, which the
+    /// sign-in's KeyPackage is not at.
+    UpdateNewDevice,
+    /// The sign-in's KeyPackage is at a newer suite this device doesn't
+    /// support.
+    UpdateThisDevice,
+}
+
+impl CiphersuiteRefusal {
+    /// The prompt's stage, naming `missing` capabilities alongside a missing
+    /// suite.
+    fn into_stage(self, missing: Vec<String>) -> Stage {
+        match self {
+            Self::Missing(suite) => {
+                Stage::CannotLink(std::iter::once(suite).chain(missing).collect())
+            }
+            Self::UpdateNewDevice => Stage::UpdateNewDevice,
+            Self::UpdateThisDevice => Stage::UpdateThisDevice,
+        }
     }
 }
 
-/// If the confirmed KeyPackage's ciphersuite cannot be linked, return the
-/// required `mls_ciphersuite:0x....` capability label.
-fn missing_ciphersuite(
+/// Why the confirmed KeyPackage's ciphersuite can't be linked, if it can't.
+fn ciphersuite_refusal(
     existing_group_ciphersuite: Option<u16>,
     supported_ciphersuites: &[u16],
     key_package_ciphersuite: u16,
-) -> Option<String> {
+) -> Option<CiphersuiteRefusal> {
     if resolve_link_ciphersuite(
         existing_group_ciphersuite,
         supported_ciphersuites,
@@ -2905,8 +2899,23 @@ fn missing_ciphersuite(
     {
         return None;
     }
-    let needed = existing_group_ciphersuite.unwrap_or(key_package_ciphersuite);
-    Some(format!("mls_ciphersuite:{needed:#06x}"))
+    if let Some(group_ciphersuite) = existing_group_ciphersuite {
+        return Some(CiphersuiteRefusal::Missing(format!(
+            "mls_ciphersuite:{group_ciphersuite:#06x}"
+        )));
+    }
+    let founding = device_group_founding_ciphersuite(supported_ciphersuites);
+    if !supported_ciphersuites.contains(&key_package_ciphersuite)
+        && marmot_session::known_secondary_ciphersuite_ids().any(|id| id == key_package_ciphersuite)
+    {
+        Some(CiphersuiteRefusal::UpdateThisDevice)
+    } else if marmot_session::is_post_quantum_ciphersuite_id(founding) {
+        Some(CiphersuiteRefusal::UpdateNewDevice)
+    } else {
+        Some(CiphersuiteRefusal::Missing(format!(
+            "mls_ciphersuite:{key_package_ciphersuite:#06x}"
+        )))
+    }
 }
 
 fn parse_mls_ciphersuite_tag(raw: &str) -> Option<u16> {
@@ -3027,60 +3036,61 @@ mod tests {
         );
     }
 
+    /// A link takes the device group's suite or, for a first link, only this
+    /// device's founding suite, and a refusal says which device to update
+    /// (mdk#4237).
     #[test]
-    fn missing_ciphersuite_and_resolve_link_ciphersuite_match_device_group_or_supported_suites() {
+    fn a_link_takes_the_device_groups_suite_or_founds_at_the_strongest() {
+        use CiphersuiteRefusal::{Missing, UpdateThisDevice};
         const CLASSICAL: u16 = cgka_traits::DEFAULT_CIPHERSUITE_ID;
         const PQ: u16 = 0x0020;
+        let missing = |suite: &str| Some(Missing(format!("mls_ciphersuite:{suite}")));
 
-        assert_eq!(missing_ciphersuite(None, &[CLASSICAL], CLASSICAL), None);
+        // A classical-only device founds at 0x0001 and cannot take a
+        // post-quantum sign-in.
         assert_eq!(
             resolve_link_ciphersuite(None, &[CLASSICAL], CLASSICAL),
             Some(CLASSICAL)
         );
-        assert_eq!(
-            missing_ciphersuite(None, &[CLASSICAL], PQ),
-            Some("mls_ciphersuite:0x0020".to_string())
-        );
+        assert_eq!(ciphersuite_refusal(None, &[CLASSICAL], CLASSICAL), None);
         assert_eq!(resolve_link_ciphersuite(None, &[CLASSICAL], PQ), None);
-
-        assert_eq!(missing_ciphersuite(None, &[CLASSICAL, PQ], PQ), None);
         assert_eq!(
-            resolve_link_ciphersuite(None, &[CLASSICAL, PQ], PQ),
-            Some(PQ)
-        );
-        assert_eq!(missing_ciphersuite(None, &[CLASSICAL, PQ], CLASSICAL), None);
-        assert_eq!(
-            resolve_link_ciphersuite(None, &[CLASSICAL, PQ], CLASSICAL),
-            Some(CLASSICAL)
-        );
-
-        assert_eq!(
-            missing_ciphersuite(Some(CLASSICAL), &[CLASSICAL, PQ], PQ),
-            Some("mls_ciphersuite:0x0001".to_string())
+            ciphersuite_refusal(None, &[CLASSICAL], PQ),
+            Some(UpdateThisDevice)
         );
         assert_eq!(
-            resolve_link_ciphersuite(Some(CLASSICAL), &[CLASSICAL, PQ], PQ),
-            None
+            ciphersuite_refusal(Some(CLASSICAL), &[CLASSICAL], PQ),
+            missing("0x0001")
+        );
+        assert_eq!(
+            ciphersuite_refusal(Some(PQ), &[CLASSICAL], PQ),
+            missing("0x0020")
         );
 
-        assert_eq!(missing_ciphersuite(Some(PQ), &[CLASSICAL, PQ], PQ), None);
-        assert_eq!(
-            resolve_link_ciphersuite(Some(PQ), &[CLASSICAL, PQ], PQ),
-            Some(PQ)
-        );
-        assert_eq!(
-            missing_ciphersuite(Some(PQ), &[CLASSICAL, PQ], CLASSICAL),
-            Some("mls_ciphersuite:0x0020".to_string())
-        );
-        assert_eq!(
-            resolve_link_ciphersuite(Some(PQ), &[CLASSICAL, PQ], CLASSICAL),
-            None
-        );
-
-        assert_eq!(
-            missing_ciphersuite(Some(PQ), &[CLASSICAL], PQ),
-            Some("mls_ciphersuite:0x0020".to_string())
-        );
-        assert_eq!(resolve_link_ciphersuite(Some(PQ), &[CLASSICAL], PQ), None);
+        #[cfg(feature = "pq-ciphersuites-experimental")]
+        {
+            // A post-quantum device founds only at 0x0020.
+            let both = [CLASSICAL, PQ];
+            assert_eq!(resolve_link_ciphersuite(None, &both, PQ), Some(PQ));
+            assert_eq!(resolve_link_ciphersuite(None, &both, CLASSICAL), None);
+            assert_eq!(
+                ciphersuite_refusal(None, &both, CLASSICAL),
+                Some(CiphersuiteRefusal::UpdateNewDevice)
+            );
+            // An existing device group keeps its suite.
+            assert_eq!(
+                resolve_link_ciphersuite(Some(CLASSICAL), &both, CLASSICAL),
+                Some(CLASSICAL)
+            );
+            assert_eq!(
+                ciphersuite_refusal(Some(CLASSICAL), &both, PQ),
+                missing("0x0001")
+            );
+            assert_eq!(resolve_link_ciphersuite(Some(PQ), &both, PQ), Some(PQ));
+            assert_eq!(
+                ciphersuite_refusal(Some(PQ), &both, CLASSICAL),
+                missing("0x0020")
+            );
+        }
     }
 }

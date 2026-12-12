@@ -809,8 +809,9 @@ approver's chats that take no device of this account, which `total` leaves out; 
 `marmot_device_link_snapshot` each block on the account worker and write an owned `MarmotDeviceLinkSnapshot`; free it
 with `marmot_device_link_snapshot_free`. `new_device` is NULL unless this device asked to be linked. Both
 `MarmotNewDeviceLinkState` and each prompt's `MarmotDeviceLinkPromptState` are tagged unions: `Comparing` carries
-`code`/`code_len` emoji with screen-reader descriptions, `CannotLink` carries `missing`/`missing_len`, and
-`AddedElsewhere` carries both labels. `marmot_link_device` takes the label and two `uint8_t` setting flags. Re-read on
+`code`/`code_len` emoji with screen-reader descriptions, `CannotLink` carries `missing`/`missing_len`,
+`UpdateNewDevice`/`UpdateThisDevice` (and the end reason `UpdateOtherDevice`) name the device whose
+app must update for post-quantum linking, and `AddedElsewhere` carries both labels. `marmot_link_device` takes the label and two `uint8_t` setting flags. Re-read on
 `MARMOT_EVENT_DEVICE_LINK_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#linking-a-new-device).
 
 ## History may be incomplete notices

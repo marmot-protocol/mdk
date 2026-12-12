@@ -51,7 +51,8 @@ mod messages;
 pub(crate) use messages::{Exchange, KIND_DEVICE_HEARTBEAT, is_device_group_kind};
 
 use cgka_traits::app_components::{
-    AppComponentData, DEVICE_ROSTER_COMPONENT_ID, DEVICE_ROSTER_TEXT_MAX_LEN, DeviceEntryV1,
+    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, AppComponentData,
+    AppComponentSet, DEVICE_ROSTER_COMPONENT_ID, DEVICE_ROSTER_TEXT_MAX_LEN, DeviceEntryV1,
     DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSettingsV1, DeviceSlotId,
     DeviceStatusV1, NOSTR_ROUTING_COMPONENT_ID, decode_device_roster_v1,
     encode_device_roster_update_v1, encode_device_roster_v1, encode_nostr_routing_v1,
@@ -61,7 +62,9 @@ use cgka_traits::storage::{
     DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage as _, GroupStorage as _,
     MaintenanceStorage as _, StorageError,
 };
-use cgka_traits::{EpochId, Group, GroupId, KeyPackage, Timestamp, TransportGroupSubscription};
+use cgka_traits::{
+    EpochId, Group, GroupCapabilities, GroupId, KeyPackage, Timestamp, TransportGroupSubscription,
+};
 use marmot_session::DeviceSelfReport;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
@@ -301,11 +304,11 @@ impl AppClient {
         {
             return Err(AppError::DeviceGroupRefused("key_package_not_confirmed"));
         }
+        // A first link founds only at this device's strongest suite: never a
+        // classical device group once post-quantum is enabled (mdk#4237).
         let target_ciphersuite = metadata.ciphersuite;
-        if !self
-            .runtime
-            .supported_ciphersuite_ids()
-            .contains(&target_ciphersuite)
+        if target_ciphersuite
+            != device_group_founding_ciphersuite(&self.runtime.supported_ciphersuite_ids())
         {
             return Err(AppError::DeviceGroupRefused("unsupported_ciphersuite"));
         }
@@ -328,6 +331,15 @@ impl AppClient {
                 return Err(AppError::DeviceGroupRefused("slot_unavailable"));
             }
         };
+        let profile = device_group_founding_profile(target_ciphersuite);
+        let sibling_components = AppComponentSet::new(metadata.app_components.iter().copied());
+        if !profile
+            .app_components
+            .missing_from(&sibling_components)
+            .is_empty()
+        {
+            return Err(AppError::DeviceGroupRefused("missing_capabilities"));
+        }
         let own_lifecycle = self
             .app
             .account_storage(&self.state.label)?
@@ -414,7 +426,14 @@ impl AppClient {
             name: String::new(),
             description: String::new(),
             members: vec![sibling.key_package],
-            required_features: Vec::new(),
+            // A post-quantum device group requires the v3 account proof by
+            // name rather than by negotiation (marmot#562 §1).
+            required_features: if marmot_session::is_post_quantum_ciphersuite_id(target_ciphersuite)
+            {
+                vec![crate::client::push_v2_readiness::ACCOUNT_IDENTITY_PROOF_V3_FEATURE]
+            } else {
+                Vec::new()
+            },
             app_components: vec![
                 AppComponentData {
                     component_id: NOSTR_ROUTING_COMPONENT_ID,
@@ -1517,6 +1536,35 @@ fn requires_roster(group: &Group) -> bool {
         .required_capabilities
         .app_components
         .contains(DEVICE_ROSTER_COMPONENT_ID)
+}
+
+/// The only ciphersuite a first link founds the device group at: this
+/// device's strongest supported suite. Once post-quantum is enabled (`0x0020`
+/// supported, which needs the `pq-ciphersuites-experimental` feature) that is
+/// `0x0020`, with no classical fallback; otherwise it is `0x0001`, as before
+/// (mdk#4237).
+pub(crate) fn device_group_founding_ciphersuite(supported_ciphersuites: &[u16]) -> u16 {
+    marmot_session::preferred_ciphersuite_ids(supported_ciphersuites)
+        .first()
+        .copied()
+        .unwrap_or(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+}
+
+/// What a device group founded at `ciphersuite` requires of the device a
+/// first link adds, before the group exists: routing and the roster, and at a
+/// post-quantum suite also account-devices (`0x800d`) and the v3 account proof
+/// (`0x8011`) (marmot#562 §1). Creation checks the rest.
+pub(crate) fn device_group_founding_profile(ciphersuite: u16) -> GroupCapabilities {
+    let mut app_components =
+        AppComponentSet::new([DEVICE_ROSTER_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID]);
+    if marmot_session::is_post_quantum_ciphersuite_id(ciphersuite) {
+        app_components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+        app_components.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+    }
+    GroupCapabilities {
+        app_components,
+        ..GroupCapabilities::default()
+    }
 }
 
 /// Outcome of resolving a published KeyPackage slot to its canonical device

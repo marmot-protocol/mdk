@@ -37,6 +37,10 @@ c_enum! {
         /// first Commit was not observed on the selected branch in time. Cleanup may
         /// still be pending; this reason alone does not establish current membership.
         LinkFailed,
+        /// The device that answered can't add this device with the post-quantum
+        /// suite linking requires: ask the user to update the app there. Only a
+        /// device that asked with a post-quantum KeyPackage ends this way.
+        UpdateOtherDevice,
     }
 }
 
@@ -145,6 +149,12 @@ pub enum MarmotDeviceLinkPromptState {
     Ended {
         reason: MarmotDeviceLinkEndReason,
     },
+    /// Linking needs the post-quantum suite and the sign-in's app doesn't
+    /// offer it: ask the user to update the app on the new device.
+    UpdateNewDevice,
+    /// The sign-in asked to link with a post-quantum suite this device
+    /// doesn't support: ask the user to update the app here.
+    UpdateThisDevice,
 }
 
 impl From<DeviceLinkPromptStateFfi> for MarmotDeviceLinkPromptState {
@@ -165,6 +175,8 @@ impl From<DeviceLinkPromptStateFfi> for MarmotDeviceLinkPromptState {
                     missing_len,
                 }
             }
+            DeviceLinkPromptStateFfi::UpdateNewDevice => Self::UpdateNewDevice,
+            DeviceLinkPromptStateFfi::UpdateThisDevice => Self::UpdateThisDevice,
             DeviceLinkPromptStateFfi::TooManyDevices => Self::TooManyDevices,
             DeviceLinkPromptStateFfi::Linking => Self::Linking,
             DeviceLinkPromptStateFfi::Linked => Self::Linked,
@@ -340,6 +352,9 @@ mod tests {
             NewDeviceLinkStateFfi::Ended {
                 reason: Reason::LinkFailed,
             },
+            NewDeviceLinkStateFfi::Ended {
+                reason: Reason::UpdateOtherDevice,
+            },
         ];
         for (expected, new_device) in new_device_states.into_iter().enumerate() {
             let snapshot = boxed(MarmotDeviceLinkSnapshot::from(DeviceLinkSnapshotFfi {
@@ -378,6 +393,9 @@ mod tests {
                     (5, MarmotNewDeviceLinkState::Ended { reason }) => {
                         assert_eq!(*reason, MarmotDeviceLinkEndReason::LinkFailed)
                     }
+                    (6, MarmotNewDeviceLinkState::Ended { reason }) => {
+                        assert_eq!(*reason, MarmotDeviceLinkEndReason::UpdateOtherDevice)
+                    }
                     _ => panic!("new-device tag does not match source row {expected}"),
                 }
                 marmot_device_link_snapshot_free(snapshot);
@@ -403,6 +421,8 @@ mod tests {
                 prompt(DeviceLinkPromptStateFfi::Ended {
                     reason: Reason::CodesDiffer,
                 }),
+                prompt(DeviceLinkPromptStateFfi::UpdateNewDevice),
+                prompt(DeviceLinkPromptStateFfi::UpdateThisDevice),
             ],
             moves: vec![DeviceGroupMoveViewFfi {
                 move_id: "move".into(),
@@ -425,7 +445,7 @@ mod tests {
         }));
         unsafe {
             assert!((*snapshot).new_device.is_null());
-            assert_eq!((*snapshot).prompts_len, 10);
+            assert_eq!((*snapshot).prompts_len, 12);
             assert_eq!((*snapshot).moves_len, 1);
             assert!((*snapshot).device_group_stalled);
             assert_eq!((*(*snapshot).chat_progress).closed, 3);
@@ -442,7 +462,9 @@ mod tests {
                     | (5, MarmotDeviceLinkPromptState::TooManyDevices)
                     | (6, MarmotDeviceLinkPromptState::Linking)
                     | (7, MarmotDeviceLinkPromptState::Linked)
-                    | (8, MarmotDeviceLinkPromptState::AddedElsewhere { .. }) => {}
+                    | (8, MarmotDeviceLinkPromptState::AddedElsewhere { .. })
+                    | (10, MarmotDeviceLinkPromptState::UpdateNewDevice)
+                    | (11, MarmotDeviceLinkPromptState::UpdateThisDevice) => {}
                     (3, MarmotDeviceLinkPromptState::RateLimited { retry_at }) => {
                         assert_eq!(*retry_at, 9)
                     }

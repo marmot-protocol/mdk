@@ -133,6 +133,7 @@ fn reason(reason: DeviceLinkEndReason) -> &'static str {
         DeviceLinkEndReason::TimedOut => "timed_out",
         DeviceLinkEndReason::AnsweredElsewhere => "answered_elsewhere",
         DeviceLinkEndReason::CannotLink => "cannot_link",
+        DeviceLinkEndReason::UpdateOtherDevice => "update_other_device",
         DeviceLinkEndReason::Rejected => "rejected",
         DeviceLinkEndReason::LinkFailed => "link_failed",
     }
@@ -164,6 +165,8 @@ fn snapshot_json(snapshot: DeviceLinkSnapshot) -> Value {
             DeviceLinkPromptState::CompetingRequests=>json!({"state":"competing_requests"}),
             DeviceLinkPromptState::RateLimited {retry_at}=>json!({"state":"rate_limited","retry_at":retry_at}),
             DeviceLinkPromptState::CannotLink {missing}=>json!({"state":"cannot_link","missing":missing}),
+            DeviceLinkPromptState::UpdateNewDevice=>json!({"state":"update_new_device"}),
+            DeviceLinkPromptState::UpdateThisDevice=>json!({"state":"update_this_device"}),
             DeviceLinkPromptState::TooManyDevices=>json!({"state":"too_many_devices"}),
             DeviceLinkPromptState::Linking=>json!({"state":"linking"}),DeviceLinkPromptState::Linked=>json!({"state":"linked"}),
             DeviceLinkPromptState::AddedElsewhere {device_label,added_by_label}=>json!({"state":"added_elsewhere","device_label":device_label,"added_by_label":added_by_label}),
