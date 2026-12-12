@@ -2653,6 +2653,9 @@ async fn fetch_plain_query_on_endpoint(
     let mut stale_to_shutdown = None;
     let recovered = {
         let mut guard = write_slot_until(&entry.slot, deadline, cancel).await?;
+        if Instant::now() >= deadline {
+            return None;
+        }
         if guard.generation == reply_generation && !guard.redialed {
             guard.redialed = true;
             match StrictConnection::connect(&entry.relay_url, true, deadline, cancel).await {
