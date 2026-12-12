@@ -1944,6 +1944,7 @@ pub(crate) fn notification_update_from_event_cached(
         | MarmotAppEvent::CompromiseWarningChanged { .. }
         | MarmotAppEvent::PeerPqKeyAlertsChanged { .. }
         | MarmotAppEvent::DeviceLinkChanged { .. }
+        | MarmotAppEvent::DeviceLinkActivityChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
         | MarmotAppEvent::AccountError(_) => Ok(None),
