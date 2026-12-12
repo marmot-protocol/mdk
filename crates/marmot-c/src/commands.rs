@@ -1213,6 +1213,18 @@ c_cmd! {
     /// `marmot_discard_failed_send_result_free`.
     async fn marmot_discard_failed_send(account_ref: str, group_id_hex: str, message_id_hex: str) -> rec(MarmotDiscardFailedSendResult) = discard_failed_send;
 
+    /// Set this account's own session title in a chat to `title`, or clear
+    /// it when `title` is NULL. Last-writer-wins; never enters the timeline.
+    /// A title is 1 to 1024 bytes without a NUL. It applies once the write
+    /// is published. Free with `marmot_send_summary_free`.
+    async fn marmot_set_session_title(account_ref: str, group_id_hex: str, title: opt_str) -> rec(MarmotSendSummary) = set_session_title;
+
+    /// The session title `member_id_hex` last set in a chat; writes NULL
+    /// with `MARMOT_STATUS_OK` when unset or cleared. An old chat id of a
+    /// chat replaced by ReInit reads the current chat. Free with
+    /// `marmot_string_free`.
+    async fn marmot_session_title(account_ref: str, group_id_hex: str, member_id_hex: str) -> opt_string = session_title;
+
     /// Securely delete this group's expired disappearing messages now.
     /// Free with `marmot_secure_delete_expired_result_free`.
     async fn marmot_secure_delete_expired(account_ref: str, group_id_hex: str) -> rec(MarmotSecureDeleteExpiredResult) = secure_delete_expired;

@@ -2679,7 +2679,9 @@ pub(crate) fn observe_event(
             }
             // Gossip remains available to native ingestion, but must never enter
             // the host message summary, including a partially applied batch.
-            if !crate::notifications::is_push_gossip_kind(message.kind) {
+            if !crate::notifications::is_push_gossip_kind(message.kind)
+                && message.kind != crate::MARMOT_APP_EVENT_KIND_MEMBER_STATE
+            {
                 summary.messages.push(message.clone());
             }
             summary.events.push(host_group_event(event));

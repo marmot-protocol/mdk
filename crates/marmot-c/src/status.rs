@@ -266,6 +266,10 @@ pub enum MarmotStatus {
     /// none while pinned. Confirm it from `marmot_peer_pq_key_alerts` before
     /// trying again; an invite stays pending.
     PeerPqKeyUnconfirmed = 138,
+    /// A device in the chat runs a build that does not apply session titles,
+    /// so a title write was refused before anything was sent. Retry once
+    /// every device in the chat has updated.
+    MemberStateUnsupported = 139,
 }
 
 thread_local! {
@@ -401,6 +405,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::EventTooLarge { .. } => MarmotStatus::EventTooLarge,
         MarmotKitError::NoUsableRelay => MarmotStatus::NoUsableRelay,
         MarmotKitError::RatchetTreeBlobUploadFailed => MarmotStatus::RatchetTreeBlobUploadFailed,
+        MarmotKitError::MemberStateUnsupported => MarmotStatus::MemberStateUnsupported,
         MarmotKitError::InvalidChatListQuery { .. } => MarmotStatus::InvalidChatListQuery,
         MarmotKitError::RuntimeBusy => MarmotStatus::RuntimeBusy,
         MarmotKitError::AccountSessionBusy => MarmotStatus::AccountSessionBusy,
@@ -674,6 +679,7 @@ mod tests {
             MarmotKitError::IncompatibleKeyPackage,
             MarmotKitError::RelayCheckRunning,
             MarmotKitError::RatchetTreeBlobUploadFailed,
+            MarmotKitError::MemberStateUnsupported,
             MarmotKitError::MemberNotInGroup {
                 group_id_hex: "aa".into(),
                 member_id_hex: "bb".into(),
@@ -896,6 +902,10 @@ mod tests {
         assert_eq!(
             status_from_error(&MarmotKitError::PeerPqKeyUnconfirmed) as i32,
             138
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::MemberStateUnsupported) as i32,
+            139
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

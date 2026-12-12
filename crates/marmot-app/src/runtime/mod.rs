@@ -3805,6 +3805,57 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Set (`Some`) or clear (`None`) this account's own session title in a
+    /// chat. The write is last-writer-wins, travels as an internal app message
+    /// (kind 491) and never enters the timeline. A title is 1 to 1024 bytes
+    /// without a NUL. This account's own slot changes once the write is
+    /// published, which can be on a later drain when the send is queued, and
+    /// not at all if the send is refused.
+    pub async fn set_session_title(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        title: Option<String>,
+    ) -> Result<SendSummary, AppError> {
+        crate::member_state::validate_value(title.as_deref())?;
+        self.accounts
+            .send_app_event(
+                account_ref,
+                group_id,
+                AppMessageIntent::MemberState {
+                    value: title,
+                    updated_at: None,
+                },
+            )
+            .await
+    }
+
+    /// The session title `member_id_hex` last set in a chat, or `None` when it
+    /// never set one or cleared it. Like [`Self::set_session_title`], an old
+    /// chat id of a chat replaced by ReInit reads the current chat; a member
+    /// that has not written there yet keeps its title from the nearest
+    /// predecessor. Read on the WAL read connection, off the account worker.
+    pub async fn session_title(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        member_id_hex: &str,
+    ) -> Result<Option<String>, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let app = self.accounts.app.clone();
+        let account_ref = account_ref.to_owned();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let member_id_hex = member_id_hex.to_owned();
+        blocking_app_task(move || {
+            let account = app.account_home().account(&account_ref)?;
+            Ok(app
+                .account_storage(&account.label)?
+                .app_storage()
+                .member_session_title(&group_id_hex, &member_id_hex)?)
+        })
+        .await
+    }
+
     /// Create an encrypted NIP-88 poll in a direct or group conversation.
     pub async fn create_poll(
         &self,

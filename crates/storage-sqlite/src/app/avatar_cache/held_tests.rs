@@ -70,6 +70,7 @@ fn select(app: &SqliteAppStorage, avatar: SelectedAvatar, revision: u64) {
             avatar_source: source,
             peer_id: Some(peer()),
             resolution: PresentationResolution::Cached,
+            session_title: None,
         },
         profile_version: Some(ChatPresentationVersion {
             store_epoch: vec![3; 16],

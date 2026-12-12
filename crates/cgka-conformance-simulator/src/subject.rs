@@ -2569,6 +2569,7 @@ pub(crate) fn classify_engine_error(error: &EngineError) -> (SubjectFailureCateg
         | EngineError::AppMessageEpochMismatch { .. }
         | EngineError::AppMessageEpochUnsettled { .. }
         | EngineError::AppMessageNewMembers
+        | EngineError::AppMessageUnsupportedByMembers { .. }
         | EngineError::LinkDeviceUnsettled { .. }
         | EngineError::SiblingAddUnsettled { .. }
         | EngineError::DeviceEntryChanged { .. }
@@ -2659,6 +2660,7 @@ fn observe_engine_error(error: &EngineError) -> String {
         EngineError::AppMessageEpochMismatch { .. } => "app_message_epoch_mismatch",
         EngineError::AppMessageEpochUnsettled { .. } => "app_message_epoch_unsettled",
         EngineError::AppMessageNewMembers => "app_message_new_members",
+        EngineError::AppMessageUnsupportedByMembers { .. } => "app_message_unsupported_by_members",
         EngineError::LinkDeviceUnsettled { .. } => "link_device_unsettled",
         EngineError::SiblingAddUnsettled { .. } => "sibling_add_unsettled",
         EngineError::DeviceEntryChanged { .. } => "device_entry_changed",

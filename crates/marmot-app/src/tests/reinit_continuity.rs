@@ -61,7 +61,7 @@ async fn send_distinct_second_text(
     id
 }
 
-fn synthetic_reinit_tombstone(
+pub(super) fn synthetic_reinit_tombstone(
     old_group: &Group,
     new_group_id: &GroupId,
     new_ciphersuite: u16,

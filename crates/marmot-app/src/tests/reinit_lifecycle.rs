@@ -26,7 +26,7 @@ fn hex_of(group_id: &GroupId) -> String {
     hex::encode(group_id.as_slice())
 }
 
-fn synthetic_reinit_tombstone(
+pub(super) fn synthetic_reinit_tombstone(
     old_group: &Group,
     new_group_id: &GroupId,
     new_ciphersuite: u16,

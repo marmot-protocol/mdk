@@ -159,7 +159,8 @@ impl SqliteAppStorage {
                     .query_row([&row.group_id_hex], |r| Ok((r.get(0)?, r.get(1)?)))
                     .storage()?;
                 if let Some(bytes) = bytes {
-                    let presentation = crate::app::chat_presentation::decode_retained(&bytes, dirty)?.presentation;
+                    let mut presentation = crate::app::chat_presentation::decode_retained(&bytes, dirty)?.presentation;
+                    presentation.session_title.clone_from(&row.session_title);
                     let avatar_asset = crate::app::avatar_cache::access::target_presentation(conn, &row.group_id_hex, None, &presentation.avatar, crate::base::codec::unix_now_seconds())?;
                     rows.push(PresentedChatRow {
                         draft_version: crate::app::message_drafts::revisioned::chat_list_version_tx(conn, &row.group_id_hex, &presentation_version.store_epoch)?,

@@ -254,7 +254,7 @@ impl Fixture {
         fx
     }
 
-    async fn with_app(
+    pub(super) async fn with_app(
         app_at: impl FnOnce(&tempfile::TempDir, Arc<ScriptedPushRelayClient>) -> MarmotApp,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();

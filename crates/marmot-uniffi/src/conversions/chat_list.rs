@@ -3,7 +3,7 @@
 use marmot_app::{
     AppDisbandRequest, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,
     ChatListMessageDeliveryState, ChatListMessagePreview, ChatListRow, ChatNotificationSettings,
-    ChatPinState, ExistingDirectConversation, RuntimeChatListUpdate,
+    ChatPinState, ChatSessionTitle, ExistingDirectConversation, RuntimeChatListUpdate,
 };
 
 use super::common::{SelfMembershipFfi, markdown_content_tokens};
@@ -49,6 +49,33 @@ impl From<ChatListAvatar> for ChatListAvatarFfi {
             image_nonce_hex: value.image_nonce_hex,
             image_upload_key_hex: value.image_upload_key_hex,
             media_type: value.media_type,
+        }
+    }
+}
+
+/// The session title a member (typically an agent) last set for the chat, and
+/// that member. Display-only: it never changes the chat title, group name,
+/// avatar, activity order, unread counts or the last-message preview.
+#[derive(Clone, uniffi::Record)]
+pub struct SessionTitleFfi {
+    /// The title, at most 1024 bytes.
+    pub title: String,
+    /// The member that set it, as lowercase hex.
+    pub member_id_hex: String,
+}
+
+/// Names no title: it is conversation content.
+impl std::fmt::Debug for SessionTitleFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionTitleFfi").finish_non_exhaustive()
+    }
+}
+
+impl From<ChatSessionTitle> for SessionTitleFfi {
+    fn from(value: ChatSessionTitle) -> Self {
+        Self {
+            title: value.title,
+            member_id_hex: value.member_id_hex,
         }
     }
 }
@@ -267,6 +294,11 @@ pub struct ChatListRowFfi {
     /// admin, so the leave cannot finish until the user cancels it
     /// (`Marmot::cancel_leave`). Only true while `leave_request_pending`.
     pub leave_blocked: bool,
+    /// The session title a member (typically an agent) last set for this
+    /// chat, when one is set. Show it instead of `title` as the client
+    /// chooses and fall back to `title` when `None`; MDK keeps `title`,
+    /// `group_name` and `avatar` as they are.
+    pub session_title: Option<SessionTitleFfi>,
 }
 
 impl From<ChatListRow> for ChatListRowFfi {
@@ -306,6 +338,7 @@ impl From<ChatListRow> for ChatListRowFfi {
             leave_request_pending: value.leave_requested_at_ms.is_some(),
             leave_requested_at_ms: value.leave_requested_at_ms,
             leave_blocked: value.leave_blocked,
+            session_title: value.session_title.map(Into::into),
         }
     }
 }
@@ -588,6 +621,7 @@ mod tests {
             muted_until_ms: None,
             leave_requested_at_ms: None,
             leave_blocked: false,
+            session_title: None,
         }
     }
 
@@ -675,6 +709,7 @@ mod tests {
         let ffi = ChatListRowFfi::from(ChatListRow {
             leave_requested_at_ms: Some(1_700_000_000_123),
             leave_blocked: false,
+            session_title: None,
             ..sample_row()
         });
 

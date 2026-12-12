@@ -121,6 +121,7 @@ fn reports_the_device(error: &EngineError) -> bool {
         | EngineError::AppMessageEpochMismatch { .. }
         | EngineError::AppMessageEpochUnsettled { .. }
         | EngineError::AppMessageNewMembers
+        | EngineError::AppMessageUnsupportedByMembers { .. }
         | EngineError::LinkDeviceUnsettled { .. }
         | EngineError::SiblingAddUnsettled { .. }
         | EngineError::DeviceEntryChanged { .. }

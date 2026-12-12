@@ -259,11 +259,14 @@ impl MarmotApp {
                 );
             }
         }
-        let selected = crate::chat_presentation::select_chat_presentation(
+        let mut selected = crate::chat_presentation::select_chat_presentation(
             input,
             &account.account_id_hex,
             peer.as_deref().zip(peer_profile.as_ref()),
         );
+        selected.session_title = storage
+            .session_title(&input.group_id_hex)
+            .map_err(AppError::from)?;
         let mut capabilities = state.authority.capabilities();
         if state.epoch.is_none() {
             capabilities = ConversationCapabilities {
@@ -598,6 +601,7 @@ mod budget_tests {
         let header = ConversationHeader {
             avatar_asset: None,
             selected: ConversationPresentation {
+                session_title: None,
                 // safe_name takes <=4096 Unicode scalars (<=16384 UTF-8
                 // bytes), with <=2x escaping after stripping controls.
                 title: crate::PresentationText::Literal("\"".repeat(4096 * 4)),

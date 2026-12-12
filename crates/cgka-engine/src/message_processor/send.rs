@@ -1858,6 +1858,26 @@ impl<S: StorageProvider> Engine<S> {
             self.return_unmodified_mls_group(&group_id, mls_group);
             return Err(err);
         }
+        // A kind only some clients apply goes only into an epoch whose every
+        // leaf advertises applying it; a client without it would show it as a
+        // chat row. Checked here, on the epoch it is encrypted under, so a
+        // send retained or queued while an older device joined is refused too.
+        if let Some(component_id) = crate::app_payload::required_leaf_component(app_event.kind) {
+            match crate::app_components::app_component_support_blockers(&mls_group, component_id) {
+                Ok(blockers) if blockers.is_empty() => {}
+                Ok(_) => {
+                    self.return_unmodified_mls_group(&group_id, mls_group);
+                    return Err(EngineError::AppMessageUnsupportedByMembers {
+                        kind: app_event.kind,
+                        component_id,
+                    });
+                }
+                Err(err) => {
+                    self.return_unmodified_mls_group(&group_id, mls_group);
+                    return Err(err);
+                }
+            }
+        }
         let authority = if cgka_traits::reporting::requires_source_authority(app_event.kind) {
             Some(crate::app_payload::source_authority(
                 &mls_group,
