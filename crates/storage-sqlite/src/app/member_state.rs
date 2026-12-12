@@ -3,32 +3,10 @@
 //! app-message kind 491. The caller supplies the authenticated sender; nothing
 //! here trusts message content for identity.
 use crate::base::connection::canonical_group_id_hex;
+use crate::cross::member_state::on_committed_roster_sql;
 use crate::{SqliteAppStorage, SqliteResultExt, i64_to_u64, u64_to_i64};
 use cgka_traits::storage::StorageResult;
 use rusqlite::{OptionalExtension, params};
-
-/// SQL that is true when the member `$member` may show a title in the chat
-/// whose lineage head is `$group` (both SQL hex expressions): the head has no
-/// committed roster yet, so its membership is unknown, or the roster holds
-/// the member. A known empty roster admits no one.
-macro_rules! on_committed_roster_sql {
-    ($group:literal, $member:literal) => {
-        concat!(
-            "(NOT EXISTS (SELECT 1 FROM cgka_committed_rosters AS known
-                           WHERE known.group_id = unhex(",
-            $group,
-            "))
-              OR EXISTS (SELECT 1 FROM cgka_committed_roster_members AS roster
-                          WHERE roster.group_id = unhex(",
-            $group,
-            ")
-                            AND roster.member_id = unhex(",
-            $member,
-            ")))"
-        )
-    };
-}
-pub(crate) use on_committed_roster_sql;
 
 /// SQL for the most recently changed non-null `session_title` among a group's
 /// members as a `json_array(title, member_id_hex)`, walking the group's index
@@ -52,7 +30,7 @@ macro_rules! session_title_sql {
                 AND NOT EXISTS (SELECT 1 FROM user_blocks AS blocked
                                  WHERE blocked.public_key = state.member_id_hex)
                 AND ",
-            $crate::app::member_state::on_committed_roster_sql!($group, "state.member_id_hex"),
+            $crate::cross::member_state::on_committed_roster_sql!($group, "state.member_id_hex"),
             "
               ORDER BY state.changed_at DESC, state.member_id_hex
               LIMIT 1)"
@@ -325,24 +303,7 @@ impl SqliteAppStorage {
     /// [`Self::retract_member_state_source`] leaves the write standing; this
     /// finds it again.
     pub fn member_state_invalidated_sources(&self) -> StorageResult<Vec<(String, String)>> {
-        let invalidated = crate::base::codec::message_state_to_i64(
-            cgka_traits::message::MessageState::EpochInvalidated,
-        );
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT writes.group_id_hex, writes.source_message_id_hex
-                   FROM group_member_state_writes AS writes
-                   JOIN cgka_messages
-                     ON cgka_messages.id = unhex(writes.source_message_id_hex)
-                  WHERE cgka_messages.state = ?1
-                  ORDER BY writes.group_id_hex, writes.source_message_id_hex",
-            )
-            .storage()?;
-        stmt.query_map(params![invalidated], |row| Ok((row.get(0)?, row.get(1)?)))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+        crate::cross::member_state::invalidated_member_state_sources(&*self.lock()?)
     }
 
     /// Hold this account's own write until its publication settles. The slot
@@ -485,9 +446,6 @@ impl SqliteAppStorage {
         key: &str,
         now_secs: u64,
     ) -> StorageResult<u64> {
-        let stored = self
-            .member_state(group, member_id_hex, key)?
-            .map_or(0, |entry| entry.updated_at.saturating_add(1));
         let group = canonical_group_id_hex(group);
         let pending = self
             .connection
@@ -503,6 +461,11 @@ impl SqliteAppStorage {
             .map_or(Ok(0), |stamp| {
                 i64_to_u64(stamp).map(|s| s.saturating_add(1))
             })?;
+        // The slot is read after the pending table: settling only moves a write
+        // from pending into the slot, so this order cannot miss it between reads.
+        let stored = self
+            .member_state(&group, member_id_hex, key)?
+            .map_or(0, |entry| entry.updated_at.saturating_add(1));
         Ok(now_secs.max(stored).max(pending))
     }
 

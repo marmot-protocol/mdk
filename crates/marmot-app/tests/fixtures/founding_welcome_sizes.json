@@ -12,32 +12,6 @@
   "device_groups_off": [
     {
       "members": 2,
-      "mls_welcome_bytes": 9025,
-      "rumor_json_bytes": 15387,
-      "seal_json_bytes": 22279,
-      "gift_wrap_json_bytes": 33277,
-      "gift_wrap_size_class": "under_64_kib"
-    },
-    {
-      "members": 3,
-      "mls_welcome_bytes": 13299,
-      "rumor_json_bytes": 20847,
-      "seal_json_bytes": 33203,
-      "gift_wrap_json_bytes": 55121,
-      "gift_wrap_size_class": "under_64_kib"
-    },
-    {
-      "members": 4,
-      "mls_welcome_bytes": 17513,
-      "rumor_json_bytes": 29039,
-      "seal_json_bytes": 44123,
-      "gift_wrap_json_bytes": 66045,
-      "gift_wrap_size_class": "from_64_to_128_kib"
-    }
-  ],
-  "device_groups_on": [
-    {
-      "members": 2,
       "mls_welcome_bytes": 9029,
       "rumor_json_bytes": 15387,
       "seal_json_bytes": 22279,
@@ -55,6 +29,32 @@
     {
       "members": 4,
       "mls_welcome_bytes": 17521,
+      "rumor_json_bytes": 29039,
+      "seal_json_bytes": 44123,
+      "gift_wrap_json_bytes": 66045,
+      "gift_wrap_size_class": "from_64_to_128_kib"
+    }
+  ],
+  "device_groups_on": [
+    {
+      "members": 2,
+      "mls_welcome_bytes": 9033,
+      "rumor_json_bytes": 15387,
+      "seal_json_bytes": 22279,
+      "gift_wrap_json_bytes": 33277,
+      "gift_wrap_size_class": "under_64_kib"
+    },
+    {
+      "members": 3,
+      "mls_welcome_bytes": 13311,
+      "rumor_json_bytes": 20847,
+      "seal_json_bytes": 33203,
+      "gift_wrap_json_bytes": 55121,
+      "gift_wrap_size_class": "under_64_kib"
+    },
+    {
+      "members": 4,
+      "mls_welcome_bytes": 17529,
       "rumor_json_bytes": 29039,
       "seal_json_bytes": 44123,
       "gift_wrap_json_bytes": 66045,

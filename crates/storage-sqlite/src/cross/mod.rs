@@ -9,6 +9,7 @@ pub(crate) mod group_writes;
 pub(crate) mod groups;
 pub(crate) mod handles;
 pub(crate) mod media_cleanup;
+pub(crate) mod member_state;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod migrated_template;
 pub(crate) mod outbound;
