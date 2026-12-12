@@ -86,11 +86,12 @@ pub enum TargetId {
     MarmotMarkdown,
     ImageHeaders,
     Nip19References,
+    AttachmentSniff,
 }
 
 impl TargetId {
     /// All fuzz targets in canonical sequential order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::NostrPeeler,
         Self::MlsIngest,
         Self::MarmotMediaEvents,
@@ -98,6 +99,7 @@ impl TargetId {
         Self::MarmotMarkdown,
         Self::ImageHeaders,
         Self::Nip19References,
+        Self::AttachmentSniff,
     ];
 
     /// Canonical CLI and directory identifier for this target.
@@ -111,6 +113,7 @@ impl TargetId {
             Self::MarmotMarkdown => "marmot_markdown",
             Self::ImageHeaders => "image_headers",
             Self::Nip19References => "nip19_references",
+            Self::AttachmentSniff => "attachment_sniff",
         }
     }
 
@@ -124,6 +127,7 @@ impl TargetId {
             Self::MarmotMarkdown => targets::fuzz_marmot_markdown(data),
             Self::ImageHeaders => targets::fuzz_image_headers(data),
             Self::Nip19References => targets::fuzz_nip19_references(data),
+            Self::AttachmentSniff => targets::fuzz_attachment_sniff(data),
         }
     }
 
@@ -164,8 +168,9 @@ impl FromStr for TargetId {
             "marmot_markdown" | "marmot-markdown" => Ok(Self::MarmotMarkdown),
             "image_headers" | "image-headers" => Ok(Self::ImageHeaders),
             "nip19_references" | "nip19-references" => Ok(Self::Nip19References),
+            "attachment_sniff" | "attachment-sniff" => Ok(Self::AttachmentSniff),
             other => Err(format!(
-                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, or nip19_references)"
+                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, nip19_references, or attachment_sniff)"
             )),
         }
     }

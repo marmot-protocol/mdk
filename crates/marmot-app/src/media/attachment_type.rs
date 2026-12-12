@@ -12,7 +12,7 @@
 //! Pure functions only; reading a stored body is the caller's.
 mod sniff;
 
-pub(crate) use sniff::{Sniffed, sniff, sniff_bytes};
+pub use sniff::{Sniffed, sniff, sniff_bytes};
 
 /// The kind of file an attachment's bytes are, from their signature. Hosts
 /// decode and present by this, never by the declared media type.
@@ -225,15 +225,18 @@ pub fn display_file_name(file_name: &str) -> String {
 }
 
 /// The last path component without control, bidirectional-formatting and
-/// invisible characters or `:`, whitespace and edge dots trimmed. Not yet
-/// bounded in length.
+/// invisible characters or `:`, whitespace and dots trimmed from both ends
+/// until neither remains (`. .profile` would otherwise keep a leading dot and
+/// write a hidden file). Not yet bounded in length.
 fn sanitize_file_name(file_name: &str) -> String {
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned = base
         .chars()
         .filter(|c| !c.is_control() && !is_invisible_format(*c) && *c != ':')
         .collect::<String>();
-    cleaned.trim().trim_matches('.').trim().to_owned()
+    cleaned
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_owned()
 }
 
 /// A sanitized name's stem and extension. The extension is kept only when

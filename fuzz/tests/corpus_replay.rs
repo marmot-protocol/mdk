@@ -903,6 +903,118 @@ fn nip19_references_corpus_replays_and_seeds_decode_as_named() {
     );
 }
 
+/// Pins the verdict each seed's body gets, so a seed whose kind or open class
+/// flips no longer passes for the branch it was written for, and that the
+/// seeds named for a stopped reader stop inside what the sniffer reads.
+#[test]
+fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
+    use marmot_app::{AttachmentKind as K, AttachmentOpenClass as C, AttachmentVerification};
+    use marmot_fuzz::targets::attachment_sniff::decode_input;
+
+    let report = replay_corpus(TargetId::AttachmentSniff, &corpus_root())
+        .expect("attachment_sniff corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    let expected: &[(&str, K, C, Option<&str>)] = &[
+        ("01", K::Jpeg, C::Media, Some("photo.jpg")),
+        ("02", K::Png, C::Media, None),
+        ("03", K::Gif, C::Media, None),
+        ("04", K::Webp, C::Media, None),
+        ("05", K::Heic, C::Media, Some("IMG_0001.heic")),
+        ("06", K::Avif, C::Media, None),
+        ("07", K::Mp4, C::Media, None),
+        ("08", K::Mp4, C::Media, Some("clip.mov")),
+        ("09", K::Mp4, C::Media, None),
+        ("10", K::PlainText, C::Document, None),
+        ("11", K::M4a, C::Media, None),
+        ("12", K::M4a, C::Media, Some("voice.aac")),
+        ("13", K::Mp3, C::Media, None),
+        ("14", K::Mp3, C::Media, None),
+        ("15", K::Ogg, C::Media, Some("voice.opus")),
+        ("16", K::Wave, C::Media, None),
+        ("17", K::Pdf, C::Document, None),
+        ("18", K::PlainText, C::Document, Some("notes.md")),
+        ("19", K::PlainText, C::Document, None),
+        ("20", K::Unknown, C::Document, Some("short.bin")),
+        ("21", K::Zip, C::Document, Some("report.docx")),
+        ("22", K::Apk, C::RunsCode, Some("game.apk")),
+        ("23", K::Zip, C::RunsCode, None),
+        ("24", K::Zip, C::Archive, None),
+        ("25", K::Zip, C::Archive, None),
+        ("26", K::Zip, C::Archive, None),
+        ("27", K::Zip, C::Archive, None),
+        ("28", K::Apk, C::RunsCode, None),
+        ("29", K::Executable, C::RunsCode, Some("readme.bin")),
+        ("30", K::Executable, C::RunsCode, None),
+        ("31", K::Executable, C::RunsCode, Some("invoice.exe")),
+        ("32", K::PlainText, C::Document, None),
+        ("33", K::Executable, C::RunsCode, None),
+        ("34", K::Executable, C::RunsCode, Some("run.command")),
+        ("35", K::Executable, C::RunsCode, None),
+        ("36", K::Executable, C::RunsCode, None),
+        ("37", K::Executable, C::RunsCode, None),
+        ("38", K::Executable, C::RunsCode, None),
+        ("39", K::Unknown, C::Document, Some("song.bin")),
+        ("40", K::Unknown, C::Document, Some("data.sqlite")),
+        ("41", K::Png, C::Media, Some("photogpj.png")),
+        ("42", K::Png, C::Media, Some("index.png")),
+        ("43", K::PlainText, C::RunsCode, Some("page.html")),
+        ("44", K::Jpeg, C::Media, None),
+        ("45", K::Jpeg, C::Media, Some("attachment.jpg")),
+        ("46", K::Unknown, C::Document, None),
+        ("47", K::Apk, C::RunsCode, None),
+        ("48", K::Zip, C::RunsCode, None),
+        ("49", K::PlainText, C::Document, None),
+    ];
+    let seeds = seed_files("attachment_sniff");
+    let regressions = std::fs::read_dir(corpus_root().join("attachment_sniff/regressions"))
+        .map_or(0, Iterator::count);
+    assert_eq!(report.corpus_seeds, seeds.len() + regressions);
+    assert_eq!(
+        seeds.len(),
+        expected.len(),
+        "every seed has a pinned verdict"
+    );
+    for ((name, raw), (prefix, kind, class, file_name)) in seeds.iter().zip(expected) {
+        assert!(name.starts_with(prefix), "{name} is pinned as {prefix}");
+        let input = decode_input(raw);
+        let verdict = AttachmentVerification::of_bytes(&input.body, &input.declared, &input.name);
+        assert_eq!(
+            (verdict.kind, verdict.open_class),
+            (*kind, *class),
+            "{name}"
+        );
+        if let Some(file_name) = file_name {
+            assert_eq!(verdict.file_name, *file_name, "{name}");
+        }
+        if name.contains("name_over_128") {
+            assert_eq!(verdict.file_name.len(), 128, "{name}");
+        }
+        if name.contains("over_scan_limit") || name.contains("long_comment") {
+            assert!(input.body.len() > MAX_INPUT_BYTES, "{name} widens its body");
+        }
+        if name.contains("_stops_") || name.contains("_ends_early_") {
+            let len = input.body.len() as u64;
+            let stopped = marmot_app::sniff(len, |offset, out| {
+                if offset >= input.cutoff {
+                    return Ok::<_, std::convert::Infallible>((input.ends_early).then_some(0));
+                }
+                let start = usize::try_from(offset).expect("offset fits");
+                let read = out
+                    .len()
+                    .min(usize::try_from(input.cutoff - offset).expect("cutoff fits"))
+                    .min(input.body.len() - start);
+                out[..read].copy_from_slice(&input.body[start..start + read]);
+                Ok(Some(read))
+            });
+            assert_eq!(stopped, Ok(None), "{name} stops inside what is read");
+        }
+    }
+}
+
 #[test]
 fn corpora_and_minimizer_enforce_bounds_and_privacy_checks() {
     let checked = check_corpus_path(&corpus_root()).expect("checked-in corpora pass privacy check");
