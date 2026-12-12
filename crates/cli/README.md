@@ -306,8 +306,10 @@ The hidden legacy `group` namespace keeps `create`, `members`, `invite` (with `-
 
 **Groups that are still catching up.** While this device's epoch-gap recovery says the group may have moved on without it,
 group changes (membership, admins, profile, image, retention, disbanding) fail with JSON error code
-`group_catching_up`. A change from a stale epoch can split the group for everyone. Retry once the group syncs, or pass
-`--accept-stale` to make the change anyway; scheduled self-updates wait up to a day for the group to catch up.
+`group_catching_up`. A change from a stale epoch can split the group for everyone. Before failing, a change waits up to
+5 seconds and runs if the group catches up in that time; leaving as an admin and declining an invite fail at once.
+Retry once the group syncs, or pass `--accept-stale` to make the change anyway; the flag applies only after that wait,
+so the command can take 5 seconds longer. Scheduled self-updates wait up to a day for the group to catch up.
 
 **Changes not yet on every relay.** A group change counts as published once one group relay accepts it; MDK keeps
 retrying the others with the same event. Until they accept it, members who read only those relays cannot follow it, so

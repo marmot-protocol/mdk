@@ -2272,8 +2272,11 @@ consent, and pruned epoch secrets are not restored. See the
 While unresolved epoch-gap recovery covers a group's current local epoch, the group may
 have moved past this device. Group changes (invite, remove, admin changes, profile, image,
 retention, disbanding and app components) then fail with `MarmotKitError::GroupCatchingUp`:
-a change committed from a stale epoch can split the group for everyone. Messages and
-leaving are not affected.
+a change committed from a stale epoch can split the group for everyone. Messages and a
+member's leave are unaffected. MDK waits up to 5 seconds before returning `GroupCatchingUp`
+and retries the change if its admission gate clears during that wait (mdk#2283). Other errors,
+such as `MarmotKitError::GroupCommitUndelivered`, can still prevent the change. An admin's leave
+or invite decline can return `GroupCatchingUp` immediately. Show progress while a group change runs.
 
 The check is advisory, because the evidence behind it cannot be authenticated. Ask the
 user, for example: "This chat may be out of date on this device. Changing the group now

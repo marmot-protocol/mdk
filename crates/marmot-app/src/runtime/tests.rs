@@ -1473,6 +1473,563 @@ async fn a_wipe_keeps_a_chat_its_account_is_the_last_admin_of() {
     runtime.shutdown().await;
 }
 
+/// A runtime whose one group is held by unresolved epoch-gap recovery at its
+/// local epoch, so every group change is refused as `GroupCatchingUp`.
+async fn runtime_with_group_catching_up(
+    root: &std::path::Path,
+    wait: Duration,
+) -> (
+    MarmotApp,
+    MarmotAppRuntime,
+    GroupId,
+    storage_sqlite::StoredEpochBackfillIntent,
+) {
+    AccountHome::open(root).create_account("alice").unwrap();
+    let app = MarmotApp::with_relay(root, "wss://relay.example")
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    runtime_with_app_group_catching_up(app, wait).await
+}
+
+/// [`runtime_with_group_catching_up`] for an `app` whose account "alice"
+/// already exists.
+async fn runtime_with_app_group_catching_up(
+    app: MarmotApp,
+    wait: Duration,
+) -> (
+    MarmotApp,
+    MarmotAppRuntime,
+    GroupId,
+    storage_sqlite::StoredEpochBackfillIntent,
+) {
+    let runtime = app.runtime();
+    runtime
+        .shared_services()
+        .set_group_change_catch_up_wait(wait);
+    runtime.reconcile_accounts().await.unwrap();
+    let group_id = runtime
+        .create_group("alice", "behind", &[], None)
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let epoch = runtime
+        .group_mls_state("alice", &group_id)
+        .await
+        .unwrap()
+        .epoch;
+    let intent = storage_sqlite::StoredEpochBackfillIntent {
+        group_id_hex: hex::encode(group_id.as_slice()),
+        stalled_epoch: epoch,
+    };
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .arm_epoch_backfill_intents(std::slice::from_ref(&intent))
+        .unwrap();
+    (app, runtime, group_id, intent)
+}
+
+/// mdk#2283: a group change on a group that is catching up waits for it
+/// instead of refusing at once, and goes through when the group catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_change_waits_for_its_group_to_catch_up() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, runtime, group_id, intent) =
+        runtime_with_group_catching_up(root.path(), Duration::from_secs(60)).await;
+    let started = Instant::now();
+    let listeners = runtime.events.receiver_count();
+    let change = tokio::spawn({
+        let runtime = runtime.clone();
+        let group_id = group_id.clone();
+        async move {
+            runtime
+                .update_group_profile("alice", &group_id, Some("renamed".to_owned()), None)
+                .await
+        }
+    });
+    // The wait subscribes to runtime events only after the gate refused.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while runtime.events.receiver_count() <= listeners {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the change waits while the group is behind");
+    assert!(!change.is_finished());
+
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .clear_epoch_backfill_intents(std::slice::from_ref(&intent))
+        .unwrap();
+    let _ = runtime.events.send(MarmotAppEvent::GroupStateUpdated {
+        account_id_hex: app.account_home().account("alice").unwrap().account_id_hex,
+        account_label: "alice".to_owned(),
+        group_id: group_id.clone(),
+    });
+    tokio::time::timeout(Duration::from_secs(20), change)
+        .await
+        .expect("the change resumes once the group caught up")
+        .unwrap()
+        .expect("the change goes through");
+    assert!(started.elapsed() < Duration::from_secs(60));
+    runtime.shutdown().await;
+}
+
+/// mdk#2283: a group that stays behind for the whole wait still refuses, so
+/// the host can ask the user; an acknowledged change does not wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_change_refuses_once_its_catch_up_wait_ends() {
+    let root = tempfile::tempdir().unwrap();
+    let wait = Duration::from_millis(300);
+    let (_app, runtime, group_id, _intent) =
+        runtime_with_group_catching_up(root.path(), wait).await;
+    let group_hex = hex::encode(group_id.as_slice());
+
+    let started = Instant::now();
+    let refused = runtime
+        .update_group_profile("alice", &group_id, Some("renamed".to_owned()), None)
+        .await;
+    assert!(
+        matches!(&refused, Err(AppError::GroupCatchingUp(held)) if *held == group_hex),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() >= wait,
+        "the refusal waits out its budget"
+    );
+
+    runtime
+        .shared_services()
+        .set_group_change_catch_up_wait(Duration::from_secs(60));
+    assert!(
+        runtime
+            .acknowledge_group_catching_up("alice", &group_id)
+            .await
+            .unwrap()
+    );
+    let acknowledged = tokio::time::timeout(
+        Duration::from_secs(20),
+        runtime.update_group_profile("alice", &group_id, Some("renamed".to_owned()), None),
+    )
+    .await
+    .expect("an acknowledged change does not wait");
+    acknowledged.expect("the acknowledged change goes through");
+    runtime.shutdown().await;
+}
+
+/// mdk#2283: an invite with a durable plan passes the same commit gate as a
+/// plain invite before it stages its first batch, so it waits for its group
+/// the same way: it refuses only once the wait ends, persisting no plan, and
+/// it goes through when the group catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invite_with_plan_waits_for_its_group_to_catch_up() {
+    let root = tempfile::tempdir().unwrap();
+    let wait = Duration::from_millis(300);
+    let (app, runtime, group_id, intent) = runtime_with_group_catching_up(root.path(), wait).await;
+    let group_hex = hex::encode(group_id.as_slice());
+    let bob = AccountHome::open(root.path())
+        .create_account("bob")
+        .unwrap();
+    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.publish_key_package("bob").await.unwrap();
+    let members = [bob.account_id_hex.clone()];
+
+    let started = Instant::now();
+    let refused = runtime
+        .invite_members_with_plan(
+            "alice",
+            &group_id,
+            &members,
+            &[],
+            crate::MemberResolutionPolicy::Partial,
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(AppError::GroupCatchingUp(held)) if *held == group_hex),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() >= wait,
+        "the refusal waits out its budget"
+    );
+    assert!(
+        runtime
+            .invite_plans("alice", Some(&group_id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused invite persists no plan to retry"
+    );
+
+    runtime
+        .shared_services()
+        .set_group_change_catch_up_wait(Duration::from_secs(60));
+    let started = Instant::now();
+    let listeners = runtime.events.receiver_count();
+    let invite = tokio::spawn({
+        let runtime = runtime.clone();
+        let group_id = group_id.clone();
+        async move {
+            runtime
+                .invite_members_with_plan(
+                    "alice",
+                    &group_id,
+                    &members,
+                    &[],
+                    crate::MemberResolutionPolicy::Partial,
+                )
+                .await
+        }
+    });
+    // The wait subscribes to runtime events only after the gate refused.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while runtime.events.receiver_count() <= listeners {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the invite waits while the group is behind");
+    assert!(!invite.is_finished());
+
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .clear_epoch_backfill_intents(std::slice::from_ref(&intent))
+        .unwrap();
+    let _ = runtime.events.send(MarmotAppEvent::GroupStateUpdated {
+        account_id_hex: app.account_home().account("alice").unwrap().account_id_hex,
+        account_label: "alice".to_owned(),
+        group_id: group_id.clone(),
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(20), invite)
+        .await
+        .expect("the invite resumes once the group caught up")
+        .unwrap()
+        .expect("the invite goes through");
+    assert!(
+        outcome.result.operation.is_some(),
+        "the invite commits once the group caught up: {:?}",
+        outcome.result.member_outcomes
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+    runtime.shutdown().await;
+}
+
+/// mdk#2283: a durable invite that waits for its group stays able to queue
+/// behind an invite plan, as a fresh call does. While invite A waits, an
+/// acknowledged invite B starts a plan whose first commit stays unresolved;
+/// A then queues behind that plan instead of failing as `GroupCommitPending`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_invite_queues_behind_a_plan_started_meanwhile() {
+    let root = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(root.path());
+    home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    // A tight group relay limit makes a three-member invite a durable plan.
+    let deployment = crate::MarmotDeployment {
+        relay_event_limits: vec![
+            crate::RelayEventLimit {
+                relay: "wss://relay.example".to_owned(),
+                max_event_bytes: 4_500,
+            },
+            crate::RelayEventLimit {
+                relay: "wss://inbox.example".to_owned(),
+                max_event_bytes: 65_536,
+            },
+        ],
+        ..crate::MarmotDeployment::white_noise()
+    };
+    let app = MarmotApp::with_relays_and_config(
+        root.path(),
+        vec!["wss://relay.example".to_owned()],
+        crate::MarmotAppConfig::white_noise()
+            .with_deployment(deployment)
+            .with_allow_loopback_relay_endpoints(true)
+            .with_open_ranking_provider(None, Vec::new()),
+    )
+    .with_test_relay_client(relay.clone());
+    let (_app, runtime, group_id, _intent) =
+        runtime_with_app_group_catching_up(app, Duration::from_secs(60)).await;
+    let mut invitees = Vec::new();
+    for label in ["bob", "carol", "dave", "erin"] {
+        let account = home.create_account(label).unwrap();
+        remember_test_member_inbox(&_app, &account.account_id_hex, "wss://inbox.example");
+        invitees.push(account.account_id_hex);
+    }
+    runtime.reconcile_accounts().await.unwrap();
+    for label in ["bob", "carol", "dave", "erin"] {
+        runtime.publish_key_package(label).await.unwrap();
+    }
+    let erin = invitees.pop().unwrap();
+    // Every commit from here on stays unresolved, so B's plan keeps its
+    // first commit pending.
+    relay.fail_publishes_as_possibly_exposed();
+
+    let listeners = runtime.events.receiver_count();
+    let waiting = tokio::spawn({
+        let runtime = runtime.clone();
+        let group_id = group_id.clone();
+        async move {
+            runtime
+                .invite_members_with_plan(
+                    "alice",
+                    &group_id,
+                    &[erin],
+                    &[],
+                    crate::MemberResolutionPolicy::Partial,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while runtime.events.receiver_count() <= listeners {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("invite A waits while the group is behind");
+    assert!(!waiting.is_finished());
+
+    assert!(
+        runtime
+            .acknowledge_group_catching_up("alice", &group_id)
+            .await
+            .unwrap()
+    );
+    let first = runtime
+        .invite_members_with_plan(
+            "alice",
+            &group_id,
+            &invitees,
+            &[],
+            crate::MemberResolutionPolicy::Partial,
+        )
+        .await
+        .expect("acknowledged invite B starts its plan");
+    assert_eq!(
+        first.result.operation.as_ref().unwrap().accept_disposition,
+        cgka_traits::SendAcceptDisposition::CompletionUnknown
+    );
+    let first_plan = first.plan.expect("invite B persisted a plan");
+
+    let queued = tokio::time::timeout(Duration::from_secs(20), waiting)
+        .await
+        .expect("invite A stops waiting once a plan is active")
+        .unwrap()
+        .expect("invite A queues behind the plan instead of failing");
+    let summary = queued.result.operation.expect("invite A was accepted");
+    assert_eq!(summary.published, 0);
+    assert_eq!(
+        summary.accept_disposition,
+        cgka_traits::SendAcceptDisposition::AcceptedPending
+    );
+    let queued_plan = queued.plan.expect("invite A returned its queued plan");
+    assert_ne!(queued_plan.plan_id, first_plan.plan_id);
+    runtime.shutdown().await;
+}
+
+/// mdk#2283: the worker admits an automatic retry with no acknowledgement,
+/// so a retry sent after a clear check but landing on a group that fell
+/// behind again refuses and leaves the acknowledgement another change was
+/// given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_retry_leaves_another_changes_acknowledgement() {
+    let root = tempfile::tempdir().unwrap();
+    let (_app, runtime, group_id, _intent) =
+        runtime_with_group_catching_up(root.path(), Duration::from_millis(1)).await;
+    assert!(
+        runtime
+            .acknowledge_group_catching_up("alice", &group_id)
+            .await
+            .unwrap()
+    );
+    let manager = runtime.accounts();
+    let command = manager.worker_commands("alice").await.unwrap();
+    let (respond, response) = oneshot::channel();
+    command
+        .send(AccountWorkerCommand::UpdateGroupProfile {
+            automatic_retry: crate::client::AutomaticRetry::unbounded(),
+            group_id: group_id.clone(),
+            name: Some("retried".to_owned()),
+            description: None,
+            respond,
+        })
+        .await
+        .unwrap();
+    let retried = account_worker_response(response).await;
+    assert!(
+        matches!(&retried, Err(AppError::GroupCatchingUp(_))),
+        "{retried:?}"
+    );
+    runtime
+        .update_group_profile("alice", &group_id, Some("renamed".to_owned()), None)
+        .await
+        .expect("the acknowledgement still admits the change it was given for");
+    runtime.shutdown().await;
+}
+
+/// mdk#2283: the production worker refuses a retry the waiting host already
+/// withdrew, without running it, and admits a live one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_worker_refuses_a_withdrawn_retry_without_running_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, runtime, group_id, intent) =
+        runtime_with_group_catching_up(root.path(), Duration::from_secs(60)).await;
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .clear_epoch_backfill_intents(std::slice::from_ref(&intent))
+        .unwrap();
+    let manager = runtime.accounts();
+    let command = manager.worker_commands("alice").await.unwrap();
+    let send = |ticket: crate::client::AutomaticRetry, name: &str| {
+        let command = command.clone();
+        let group_id = group_id.clone();
+        let name = name.to_owned();
+        async move {
+            let (respond, response) = oneshot::channel();
+            command
+                .send(AccountWorkerCommand::UpdateGroupProfile {
+                    automatic_retry: ticket,
+                    group_id,
+                    name: Some(name),
+                    description: None,
+                    respond,
+                })
+                .await
+                .unwrap();
+            account_worker_response(response).await
+        }
+    };
+    let epoch = || async {
+        runtime
+            .group_mls_state("alice", &group_id)
+            .await
+            .unwrap()
+            .epoch
+    };
+    let before = epoch().await;
+
+    let withdrawn = crate::client::AutomaticRetry::bounded(
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    );
+    assert!(withdrawn.expire());
+    let refused = send(withdrawn, "late").await;
+    assert!(
+        matches!(&refused, Err(AppError::GroupCatchingUp(_))),
+        "{refused:?}"
+    );
+    assert_eq!(epoch().await, before, "a withdrawn retry must not commit");
+
+    let live = crate::client::AutomaticRetry::bounded(
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    );
+    send(live.clone(), "live").await.expect("a live retry runs");
+    assert!(!live.expire(), "the worker admitted it");
+    assert!(epoch().await > before);
+    runtime.shutdown().await;
+}
+
+/// mdk#2283: disband publishes its group's state even when the gate refuses
+/// it, so the wait must not wake on its own attempt and spin until the
+/// deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_group_change_does_not_wake_its_own_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let wait = Duration::from_millis(1_500);
+    let (_app, runtime, group_id, _intent) =
+        runtime_with_group_catching_up(root.path(), wait).await;
+    let mut events = runtime.events.subscribe();
+
+    let refused = runtime.disband_group("alice", &group_id).await;
+    assert!(
+        matches!(&refused, Err(AppError::GroupCatchingUp(_))),
+        "{refused:?}"
+    );
+    let mut attempts = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(&event, MarmotAppEvent::GroupStateUpdated { group_id: updated, .. } if *updated == group_id)
+        {
+            attempts += 1;
+        }
+    }
+    // Only the first attempt: the wait retries once the gate would admit the
+    // change, and a self-woken wait retried hundreds of times.
+    assert!(
+        (1..=2).contains(&attempts),
+        "the wait retried {attempts} times"
+    );
+    runtime.shutdown().await;
+}
+
+/// mdk#2283: a change waiting for its group never retries while the gate
+/// would refuse it, so it cannot spend the acknowledgement the user gave
+/// another change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_group_change_leaves_another_changes_acknowledgement() {
+    let root = tempfile::tempdir().unwrap();
+    let (_app, runtime, group_id, _intent) =
+        runtime_with_group_catching_up(root.path(), Duration::from_millis(1)).await;
+    let refused = runtime
+        .update_group_profile("alice", &group_id, Some("renamed".to_owned()), None)
+        .await;
+    assert!(
+        matches!(&refused, Err(AppError::GroupCatchingUp(_))),
+        "{refused:?}"
+    );
+
+    runtime
+        .shared_services()
+        .set_group_change_catch_up_wait(Duration::from_secs(60));
+    let listeners = runtime.events.receiver_count();
+    let waiting = tokio::spawn({
+        let runtime = runtime.clone();
+        let group_id = group_id.clone();
+        async move {
+            runtime
+                .update_group_profile("alice", &group_id, None, Some("waited".to_owned()))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while runtime.events.receiver_count() <= listeners {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second change waits while the group is behind");
+
+    assert!(
+        runtime
+            .acknowledge_group_catching_up("alice", &group_id)
+            .await
+            .unwrap()
+    );
+    // Let the waiting change recheck the group at least once: a wait that
+    // retried now would spend the acknowledgement before the renaming.
+    let rechecked = tokio::time::timeout(
+        GROUP_CHANGE_CATCH_UP_RECHECK + Duration::from_millis(500),
+        std::future::pending::<()>(),
+    )
+    .await;
+    assert!(rechecked.is_err());
+    assert!(!waiting.is_finished(), "the second change still waits");
+    runtime
+        .update_group_profile("alice", &group_id, Some("renamed".to_owned()), None)
+        .await
+        .expect("the acknowledged change goes through");
+    // That commit moved the group past the stalled epoch, so the waiting
+    // change is admitted now.
+    tokio::time::timeout(Duration::from_secs(20), waiting)
+        .await
+        .expect("the second change stops waiting once the group moves on")
+        .unwrap()
+        .expect("the second change goes through");
+    runtime.shutdown().await;
+}
+
 #[test]
 fn generated_setup_context_round_trips_inbox_relays_and_reads_legacy_contexts() {
     let request = AccountSetupRequest {

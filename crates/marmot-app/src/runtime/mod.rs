@@ -437,6 +437,13 @@ struct InviteCatchUpTasks {
 // Existing-account discovery includes two relay-list hops and an advisory
 // profile read, each bounded by connection and fetch budgets (5s + 3s).
 const ACCOUNT_DIRECTORY_PREFLIGHT_WAIT: Duration = Duration::from_secs(26);
+/// How long a group change refused as [`AppError::GroupCatchingUp`] waits
+/// for the group to catch up before the refusal reaches the host (mdk#2283).
+/// The recovery runner already serves a held group first, and the live
+/// subscription usually delivers the missing commit within seconds.
+const GROUP_CHANGE_CATCH_UP_WAIT: Duration = Duration::from_secs(5);
+/// How often that wait retries without a wake.
+const GROUP_CHANGE_CATCH_UP_RECHECK: Duration = Duration::from_secs(1);
 const ACCOUNT_CATCH_UP_TRANSIENT_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_secs(1),
@@ -535,6 +542,8 @@ pub struct RuntimeSharedServices {
     next_scheduled_convergence_barrier: Arc<StdMutex<Option<Arc<tokio::sync::Barrier>>>>,
     #[cfg(any(test, feature = "test-policy-overrides"))]
     next_catch_up_barrier: Arc<StdMutex<Option<AccountCatchUpBarrier>>>,
+    #[cfg(any(test, feature = "test-policy-overrides"))]
+    group_change_catch_up_wait: Arc<StdMutex<Option<Duration>>>,
 }
 
 /// One account's held catch-up: its account id and the rendezvous barrier.
@@ -650,6 +659,8 @@ impl Default for RuntimeSharedServices {
             next_scheduled_convergence_barrier: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-policy-overrides"))]
             next_catch_up_barrier: Arc::new(StdMutex::new(None)),
+            #[cfg(any(test, feature = "test-policy-overrides"))]
+            group_change_catch_up_wait: Arc::new(StdMutex::new(None)),
         }
     }
 }
@@ -759,6 +770,8 @@ impl RuntimeSharedServices {
             next_scheduled_convergence_barrier: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-policy-overrides"))]
             next_catch_up_barrier: Arc::new(StdMutex::new(None)),
+            #[cfg(any(test, feature = "test-policy-overrides"))]
+            group_change_catch_up_wait: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -840,6 +853,23 @@ impl RuntimeSharedServices {
         } else {
             None
         }
+    }
+
+    /// Test-only hook: replace how long a group change waits for its group
+    /// to catch up before it refuses with [`AppError::GroupCatchingUp`].
+    #[cfg(any(test, feature = "test-policy-overrides"))]
+    #[doc(hidden)]
+    pub fn set_group_change_catch_up_wait(&self, wait: Duration) {
+        *self.group_change_catch_up_wait.lock().unwrap() = Some(wait);
+    }
+
+    /// How long a group change waits for its group to catch up (mdk#2283).
+    fn group_change_catch_up_wait(&self) -> Duration {
+        #[cfg(any(test, feature = "test-policy-overrides"))]
+        if let Some(wait) = *self.group_change_catch_up_wait.lock().unwrap() {
+            return wait;
+        }
+        GROUP_CHANGE_CATCH_UP_WAIT
     }
 
     pub(crate) fn lifecycle(&self) -> RuntimeLifecycle {

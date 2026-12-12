@@ -173,6 +173,147 @@ pub(crate) fn future_size<F: Future>(_: impl FnOnce() -> F) -> usize {
     std::mem::size_of::<F>()
 }
 
+// The worker scopes this mode to the command it is dispatching. Direct client
+// calls keep normal host admission, and a cancelled worker future cannot leave
+// the mode set for a subsequent command.
+tokio::task_local! {
+    pub(crate) static AUTOMATIC_GROUP_CHANGE_RETRY: AutomaticRetry;
+}
+
+const RETRY_PENDING: u8 = 0;
+const RETRY_ADMITTED: u8 = 1;
+const RETRY_EXPIRED: u8 = 2;
+
+/// How a group change is admitted: normally, or as the runtime's automatic
+/// retry after a `GroupCatchingUp` refusal (mdk#2283).
+///
+/// A retry from the runtime's wait carries a ticket that decides, once,
+/// whether the worker admitted the change before the wait's deadline. The
+/// worker claims it where its gate passes, and refuses once the deadline has
+/// passed even if the waiting caller has not yet withdrawn the retry; the
+/// waiting caller expires it at the deadline. Whichever comes first wins, so
+/// a change is either admitted and then runs to completion, or refused and
+/// never runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutomaticRetry(Option<Arc<RetryTicket>>);
+
+#[derive(Debug)]
+struct RetryTicket {
+    state: std::sync::atomic::AtomicU8,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl AutomaticRetry {
+    /// A retry that must be admitted before `deadline`.
+    pub(crate) fn bounded(deadline: tokio::time::Instant) -> Self {
+        Self(Some(Arc::new(RetryTicket {
+            state: std::sync::atomic::AtomicU8::new(RETRY_PENDING),
+            deadline: Some(deadline),
+        })))
+    }
+
+    /// A retry with no deadline: admitted whenever its gate clears.
+    #[cfg(test)]
+    pub(crate) fn unbounded() -> Self {
+        Self(Some(Arc::new(RetryTicket {
+            state: std::sync::atomic::AtomicU8::new(RETRY_PENDING),
+            deadline: None,
+        })))
+    }
+
+    pub(crate) fn is_automatic(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Claim admission. False once the retry expired, whether the caller
+    /// withdrew it or the deadline passed first.
+    pub(crate) fn admit(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let Some(ticket) = &self.0 else {
+            return true;
+        };
+        if ticket
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            // Expiring first keeps the caller's answer consistent: it either
+            // already withdrew the retry or finds it withdrawn.
+            let _ = self.expire();
+        }
+        match ticket.state.compare_exchange(
+            RETRY_PENDING,
+            RETRY_ADMITTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(current) => current == RETRY_ADMITTED,
+        }
+    }
+
+    /// Withdraw the retry before the worker admits it. True when it is
+    /// withdrawn (now, or already by the worker's deadline check), so the
+    /// change will never run; false when the worker has already admitted it
+    /// and the caller must wait for its completion.
+    pub(crate) fn expire(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0.as_ref().is_some_and(|ticket| {
+            match ticket.state.compare_exchange(
+                RETRY_PENDING,
+                RETRY_EXPIRED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => true,
+                Err(current) => current == RETRY_EXPIRED,
+            }
+        })
+    }
+}
+
+/// Claim the current task's automatic retry for `group_id`, where the worker
+/// decides to admit the change. Refuses with the refusal the host would have
+/// received when the caller's deadline already withdrew the retry.
+fn admit_automatic_retry(group_id: &GroupId) -> Result<(), AppError> {
+    let admitted = AUTOMATIC_GROUP_CHANGE_RETRY
+        .try_with(AutomaticRetry::admit)
+        .unwrap_or(true);
+    if admitted {
+        Ok(())
+    } else {
+        tracing::info!(
+            target: "marmot_app::client",
+            method = "admit_automatic_retry",
+            "automatic group change retry refused after its wait ended"
+        );
+        Err(AppError::GroupCatchingUp(hex::encode(group_id.as_slice())))
+    }
+}
+
+/// Which admission gate a group change passes, for
+/// [`AppClient::group_change_probe`] (mdk#2283).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupChangeGate {
+    /// A change that prepares a commit: refused first while the group's own
+    /// commit is pending.
+    Commit,
+    /// An invite that may create a durable plan: it queues behind an active
+    /// invite plan for its group without passing either gate, and passes the
+    /// commit gate otherwise.
+    DurableInvite,
+    /// A disband request: the advisory gates alone.
+    Request,
+}
+
+/// The worker's answer to the runtime's catch-up wait (mdk#2283): the group a
+/// change to the requested group acts on now, which is the ReInit successor
+/// once one exists, and the refusal that group's gate would give.
+#[derive(Debug)]
+pub(crate) struct GroupChangeProbe {
+    pub(crate) group_id: GroupId,
+    pub(crate) refusal: Result<(), AppError>,
+}
+
 fn self_update_waits_for_epoch_gap(open_since_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(open_since_ms) < EPOCH_GAP_SELF_UPDATE_HOLD_MS
 }
@@ -4127,6 +4268,8 @@ impl AppClient {
             if self.runtime.disbanding_in_progress(group_id)? {
                 return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
             }
+            // Queuing behind the active plan is this change's admission.
+            admit_automatic_retry(group_id)?;
         } else {
             self.ensure_group_commit_admitted(group_id)?;
             if !allow_durable_plan && has_active_plan {
@@ -7991,6 +8134,88 @@ impl AppClient {
         Ok(true)
     }
 
+    /// The refusal a change to `group_id` would get from its admission gate
+    /// with no acknowledgement given, without spending one: the commit gate
+    /// ([`Self::ensure_group_commit_admitted`]) for [`GroupChangeGate::Commit`],
+    /// the advisory gates alone for [`GroupChangeGate::Request`]. A
+    /// [`GroupChangeGate::DurableInvite`] behind an active invite plan gets
+    /// none: [`Self::invite_members_with_plan`] queues it behind that plan
+    /// without either gate, and decides itself whether the group can still
+    /// take it. The runtime's bounded wait reads it before it retries a change
+    /// refused as catching up. Automatic retries also use the advisory gates
+    /// at admission time (mdk#2283).
+    ///
+    /// Like the change itself, the probe resolves `group_id` to its current
+    /// ReInit successor first and checks that group. The answer names it, so
+    /// the wait can watch the group the change will act on.
+    pub(crate) fn group_change_probe(
+        &self,
+        group_id: &GroupId,
+        gate: GroupChangeGate,
+    ) -> Result<GroupChangeProbe, AppError> {
+        let group_id = self.resolve_group_id(group_id)?;
+        let refusal = self.group_change_refusal(&group_id, gate);
+        Ok(GroupChangeProbe { group_id, refusal })
+    }
+
+    pub(crate) fn group_change_refusal(
+        &self,
+        group_id: &GroupId,
+        gate: GroupChangeGate,
+    ) -> Result<(), AppError> {
+        self.ensure_group(group_id)?;
+        match gate {
+            GroupChangeGate::DurableInvite
+                if self.has_active_invite_plan_for_group(group_id)? =>
+            {
+                return Ok(());
+            }
+            GroupChangeGate::Commit | GroupChangeGate::DurableInvite => {
+                self.ensure_no_pending_commit(group_id)?;
+            }
+            GroupChangeGate::Request => {}
+        }
+        let epoch = self.runtime.group_record(group_id)?.epoch;
+        let now_ms = recovery::wall_now_ms()?;
+        if self.group_change_catching_up(group_id, epoch, now_ms)? {
+            return Err(AppError::GroupCatchingUp(hex::encode(group_id.as_slice())));
+        }
+        if !self
+            .commits_gating_group_change(group_id, now_ms)?
+            .is_empty()
+        {
+            return Err(AppError::GroupCommitUndelivered(hex::encode(
+                group_id.as_slice(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// The undelivered commits that gate a change to `group_id`. A refusal
+    /// gates at once: it is final when it arrives, so a grace buys nothing
+    /// (mdk#2333). An owed commit gates once its grace ends.
+    fn commits_gating_group_change(
+        &self,
+        group_id: &GroupId,
+        now_ms: u64,
+    ) -> Result<Vec<marmot_session::UndeliveredCommit>, AppError> {
+        let now_secs = now_ms / 1_000;
+        Ok(self
+            .runtime
+            .undelivered_commits_in(group_id, None)?
+            .0
+            .into_iter()
+            .filter(|commit| {
+                !commit.refused_endpoints.is_empty()
+                    || commit_delivery_gates_change(
+                        commit.since.0,
+                        now_secs,
+                        self.commit_delivery_gate_grace_secs,
+                    )
+            })
+            .collect())
+    }
+
     /// Admit a group change that prepares a commit: none while the group's
     /// own last commit is pending (mdk#2332), then
     /// [`Self::ensure_group_change_admitted`]. The engine stages one commit at
@@ -8058,26 +8283,17 @@ impl AppClient {
     ///
     /// Application messages and leave are not gated: neither commits.
     fn ensure_group_change_admitted(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        if AUTOMATIC_GROUP_CHANGE_RETRY
+            .try_with(AutomaticRetry::is_automatic)
+            .unwrap_or(false)
+        {
+            self.group_change_refusal(group_id, GroupChangeGate::Request)?;
+            return admit_automatic_retry(group_id);
+        }
         let epoch = self.runtime.group_record(group_id)?.epoch;
         let now_ms = recovery::wall_now_ms()?;
         let catching_up = self.group_change_catching_up(group_id, epoch, now_ms)?;
-        let now_secs = now_ms / 1_000;
-        // A refusal gates at once: it is final when it arrives, so a grace
-        // buys nothing (mdk#2333). An owed commit gates once its grace ends.
-        let undelivered = self
-            .runtime
-            .undelivered_commits_in(group_id, None)?
-            .0
-            .into_iter()
-            .filter(|commit| {
-                !commit.refused_endpoints.is_empty()
-                    || commit_delivery_gates_change(
-                        commit.since.0,
-                        now_secs,
-                        self.commit_delivery_gate_grace_secs,
-                    )
-            })
-            .collect::<Vec<_>>();
+        let undelivered = self.commits_gating_group_change(group_id, now_ms)?;
         // Stale acknowledgements (another epoch, a commit they did not
         // cover) are discarded.
         let stale_ack = self

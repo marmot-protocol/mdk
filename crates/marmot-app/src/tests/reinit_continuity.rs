@@ -1121,6 +1121,15 @@ async fn reinit_premature_protocol_edge_keeps_live_predecessor_healthy() {
         );
         assert_eq!(client.resolve_group_id(&a1).unwrap(), a2);
         assert_eq!(client.resolve_group_id(&a2).unwrap(), a2);
+        // A group change through the old ID acts on the successor, so its
+        // catch-up check names the successor too (mdk#2283).
+        assert_eq!(
+            client
+                .group_change_probe(&a1, crate::client::GroupChangeGate::Request)
+                .unwrap()
+                .group_id,
+            a2
+        );
         assert_eq!(
             reopened
                 .groups("alice")
