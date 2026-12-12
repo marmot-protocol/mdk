@@ -58,8 +58,14 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   relay's reply keeps its own end (EOSE, CLOSED reason, cut, deadline) and exact per-REQ raw-vs-admitted EVENT counts
   (`raw_items == received_items` replaces the retired `DirectoryWireTransport` prefilter counter for strict absence
   proofs), and a relay that requires NIP-42 is asked once
-  more after the signer authenticates. `NostrSdkDirectoryRelayFetcher` holds no idle `Client`; every read builds and
-  tears down a `ScopedDirectoryClient`. `DirectoryRelayPlane` coalesces
+  more after the signer authenticates. `NostrSdkDirectoryRelayFetcher` holds no idle `Client`; plain directory reads
+  (both standalone and plane-managed) run through one shared implementation that returns an unresolved error when no
+  relay sends bytes, `EOSE`, or `CLOSED` during read. Outside a plane, every read dials fresh and shuts down on exit;
+  inside `DirectoryRelayPlane::fetch_events`, healthy anonymous per-relay sockets are reused through a bounded,
+  TTL-evicted idle pool (`MAX_IDLE_PLAIN_CONNECTIONS`, `PLAIN_CONNECTION_IDLE_TTL`, `reconnect(false)`, redials once
+  when a reused socket closes with zero bytes received, shared `FiniteSharedBudget` per query) whose idle reaper and
+  sockets tear down on `DirectoryRelayPlane::shutdown()` and on drop; plain reads are public and not unlinkable across
+  accounts within that idle window. `DirectoryRelayPlane` coalesces
   identical in-flight plain and strict fetches with waiter-counted ownership and a `CancellationToken`: cancelling one
   waiter leaves shared work running for remaining waiters, losing the final waiter cancels and tears down the shared
   fetch, and `MarmotRelayPlane::shutdown()` cancels and joins active coalesced fetches within
