@@ -8,7 +8,10 @@
 //! self-update never went out.
 
 use super::*;
-use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_AGENT_STREAM_START;
+use cgka_traits::app_components::{MEMBER_STATE_COMPONENT_ID, default_group_components};
+use cgka_traits::app_event::{
+    MARMOT_APP_EVENT_KIND_AGENT_STREAM_START, MARMOT_APP_EVENT_KIND_MEMBER_STATE,
+};
 
 /// Alice's confirmed Commit that leaves only alice an admin, routed for
 /// delivery to carol.
@@ -446,4 +449,143 @@ fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() {
         carol.send(message(direct, members)),
         Err(cgka_traits::error::EngineError::AppMessageNewMembers)
     ));
+}
+
+/// Carol's engine, advertising the member-state component when `member_state`.
+fn build_member_state_client(
+    id: &[u8],
+    member_state: bool,
+) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut components = default_group_components();
+    if member_state {
+        components.insert(MEMBER_STATE_COMPONENT_ID);
+    }
+    let engine = EngineBuilder::new(storage.clone())
+        .legacy_compatibility_profile()
+        .identity(pad32(id))
+        .account_identity_proof_signer(proof_signer(id))
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler))
+        .convergence_clock(Arc::new(ManualConvergenceClock::new(1_000, 10_000)))
+        .supported_app_components(components)
+        .build()
+        .unwrap();
+    (engine, storage)
+}
+
+fn member_state_send(
+    sender: &Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    kind: u64,
+    created_at: u64,
+) -> SendIntent {
+    let payload = MarmotAppEvent::new(
+        hex::encode(sender.self_id().as_slice()),
+        created_at,
+        kind,
+        vec![],
+        String::new(),
+    )
+    .encode()
+    .unwrap();
+    SendIntent::AppMessage {
+        group_id: group_id.clone(),
+        payload,
+        expected_epoch: None,
+        only_to_members: None,
+    }
+}
+
+/// A member-state write goes only into an epoch whose every leaf advertises
+/// the member-state component. Sent directly into a group where alice's
+/// leaf does not, it is refused; queued behind an unsettled Commit, it is
+/// retired at drain with the same reason and the chat behind it still goes
+/// out.
+#[test]
+fn a_member_state_write_is_refused_while_a_leaf_lacks_the_component() {
+    let (mut alice, _alice_storage) = build_member_state_client(b"alice", false);
+    let (mut carol, carol_storage) = build_member_state_client(b"carol", true);
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "member-state-gate");
+
+    let direct = carol.send(member_state_send(
+        &carol,
+        &group_id,
+        MARMOT_APP_EVENT_KIND_MEMBER_STATE,
+        1_700_000_000,
+    ));
+    assert!(
+        matches!(
+            direct,
+            Err(
+                cgka_traits::error::EngineError::AppMessageUnsupportedByMembers {
+                    kind: MARMOT_APP_EVENT_KIND_MEMBER_STATE,
+                    component_id: MEMBER_STATE_COMPONENT_ID,
+                }
+            )
+        ),
+        "{direct:?}"
+    );
+
+    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled");
+    assert!(matches!(
+        carol.ingest(rename).unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+    let mut intent_ids = Vec::new();
+    for (kind, created_at) in [
+        (MARMOT_APP_EVENT_KIND_MEMBER_STATE, 1_700_000_001),
+        (MARMOT_APP_EVENT_KIND_CHAT, 1_700_000_002),
+    ] {
+        match carol.send(member_state_send(&carol, &group_id, kind, created_at)) {
+            Ok(SendResult::Queued { intent_id, .. }) => intent_ids.push(intent_id),
+            other => panic!("the send waits for the rename to settle: {other:?}"),
+        }
+    }
+    carol.drain_events();
+
+    let drained = carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    let events = carol.drain_events();
+
+    assert!(
+        matches!(drained.as_slice(), [SendResult::ApplicationMessage { .. }]),
+        "only the chat is published: {drained:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            GroupEvent::QueuedIntentRefused { intent_id, reason, .. }
+                if intent_id == &intent_ids[0] && reason == "app_message_unsupported_by_members"
+        )),
+        "{events:?}"
+    );
+    assert!(
+        carol_storage
+            .list_queued_outbound_intents(&group_id)
+            .unwrap()
+            .iter()
+            .all(|record| record.id != intent_ids[0]),
+        "the refused member-state write is no longer queued"
+    );
+}
+
+/// Once every leaf advertises the component, the same write is sent.
+#[test]
+fn a_member_state_write_is_sent_when_every_leaf_advertises_the_component() {
+    let (mut alice, _alice_storage) = build_member_state_client(b"alice", true);
+    let (mut carol, _carol_storage) = build_member_state_client(b"carol", true);
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "member-state-sent");
+
+    let sent = carol.send(member_state_send(
+        &carol,
+        &group_id,
+        MARMOT_APP_EVENT_KIND_MEMBER_STATE,
+        1_700_000_000,
+    ));
+    assert!(
+        matches!(sent, Ok(SendResult::ApplicationMessage { .. })),
+        "{sent:?}"
+    );
 }

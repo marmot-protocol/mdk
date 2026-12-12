@@ -56,6 +56,7 @@ fn presented_rows_expose_draft_versions_for_identical_edits_and_deletion() {
     );
     // Debug output carries no names, ids, text or per-database store epoch.
     let secret_presentation = ConversationPresentation {
+        session_title: None,
         title: PresentationText::Literal("secret-title".into()),
         avatar: SelectedAvatar::RemoteImage {
             url: "https://example.com/secret.png".into(),
@@ -166,6 +167,7 @@ fn seed(store: &SqliteAccountStorage, id: &str) {
 fn value(peer: &str, name: &str, rev: u64) -> StoredChatPresentation {
     StoredChatPresentation {
         presentation: ConversationPresentation {
+            session_title: None,
             title: PresentationText::Literal(name.into()),
             avatar: SelectedAvatar::Placeholder {
                 stable_seed: "fixture-seed".into(),

@@ -361,6 +361,42 @@ impl Marmot {
         Ok(summary.into())
     }
 
+    /// Set (`Some`) or clear (`None`) this account's own session title in a
+    /// chat. The write is last-writer-wins, travels as an internal app message
+    /// (kind 491) and never enters the timeline, unread counts, notifications
+    /// or previews. A title is 1 to 1024 bytes without a NUL. This account's
+    /// own title changes once the write is published, which can be on a later
+    /// drain when the send is queued, and not at all if the send is refused.
+    pub async fn set_session_title(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        title: Option<String>,
+    ) -> Result<SendSummaryFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        let summary = self
+            .runtime
+            .set_session_title(&account_ref, &group_id, title)
+            .await?;
+        Ok(summary.into())
+    }
+
+    /// The session title `member_id_hex` last set in a chat, or `None` when it
+    /// never set one or cleared it. An old chat id of a chat replaced by
+    /// ReInit reads the current chat, as `set_session_title` writes it.
+    pub async fn session_title(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        member_id_hex: String,
+    ) -> Result<Option<String>, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .session_title(&account_ref, &group_id, &member_id_hex)
+            .await?)
+    }
+
     /// Create an encrypted NIP-88 poll in a direct or group conversation. Option ids use
     /// `"0"` through `"9"`.
     pub async fn create_poll(

@@ -1208,6 +1208,7 @@ fn avatar_bootstrap_survives_unchanged_presentation_rewrite() {
     seed_avatar_group(&store);
     let value = crate::StoredChatPresentation {
         presentation: crate::ConversationPresentation {
+            session_title: None,
             title: crate::PresentationText::Literal("Chat".into()),
             avatar: selected_url("a"),
             title_source: crate::PresentationSource::Group,
@@ -1375,6 +1376,7 @@ fn avatar_requests_revalidate_the_selected_source_and_report_live_acquisition_st
     );
     let mut value = crate::StoredChatPresentation {
         presentation: crate::ConversationPresentation {
+            session_title: None,
             title: crate::PresentationText::Literal("Room".into()),
             avatar: selected.clone(),
             title_source: crate::PresentationSource::Group,

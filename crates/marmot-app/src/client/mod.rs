@@ -101,6 +101,7 @@ pub(crate) mod invite_plans;
 mod invite_recovery;
 mod link_chat_progress;
 pub(crate) mod linked_device_chats;
+mod member_state;
 pub(crate) mod peer_pq_keys;
 mod private_key_packages;
 mod projection;
@@ -1124,6 +1125,12 @@ pub struct AppClient {
     /// path. The runtime account worker drains this after each command and
     /// broadcasts `ProjectionUpdated` so live timeline subscriptions refresh.
     pub(crate) pending_projection_updates: Vec<crate::AppProjectionUpdate>,
+    /// Chats whose session title changed, by group id hex. Their chat-list
+    /// rows are read when the pending projection updates drain, after the
+    /// batch that changed them is stored, so a row never predates a newer
+    /// message projected later in the same batch. A failed read keeps the
+    /// chat queued.
+    pub(crate) pending_member_state_rows: std::collections::BTreeSet<String>,
     /// Unflushed projection updates from `stitch_reinit_continuity_and_sync`,
     /// retained across errors so a partial post-stitch failure never loses
     /// predecessor removal or successor refresh updates on retry.
@@ -1291,6 +1298,10 @@ pub struct AppClient {
     /// Unit-test fault injection that fails every drained-batch checkpoint.
     #[cfg(test)]
     pub(crate) fail_drained_effect_checkpoints: bool,
+    /// Unit-test fault injection that turns the next accepted application
+    /// send into an error, as a failure after the message went out does.
+    #[cfg(test)]
+    pub(crate) fail_next_send_after_accept: bool,
     /// Push gossip events this client sent and the runtime accepted, in order.
     #[cfg(test)]
     pub(crate) test_sent_push_gossip: Vec<(GroupId, MarmotInnerEvent)>,
@@ -1542,6 +1553,17 @@ pub(crate) fn group_is_quarantined(runtime: &AppRuntime, group_id: &GroupId) -> 
             .quarantined_groups()
             .iter()
             .any(|(quarantined, _)| quarantined == group_id)
+}
+
+/// A member-state write the engine refused at encryption because a leaf
+/// does not advertise applying it, as the typed answer the host handles.
+fn member_state_support_error(error: AppError) -> AppError {
+    match error.as_engine_error() {
+        Some(cgka_traits::error::EngineError::AppMessageUnsupportedByMembers { .. }) => {
+            AppError::MemberStateUnsupported
+        }
+        _ => error,
+    }
 }
 
 /// Translate the engine's refusal of an epoch-pinned application message
@@ -6057,9 +6079,9 @@ impl AppClient {
                 (Family::Notification, "update")
             }
             AppMessageIntent::PushTokenRemoval { .. } => (Family::Notification, "remove"),
-            AppMessageIntent::GroupSystem { .. } | AppMessageIntent::Custom { .. } => {
-                (Family::MessageAction, "custom")
-            }
+            AppMessageIntent::GroupSystem { .. }
+            | AppMessageIntent::MemberState { .. }
+            | AppMessageIntent::Custom { .. } => (Family::MessageAction, "custom"),
         };
         let observed =
             self.app
@@ -6237,6 +6259,21 @@ impl AppClient {
                         reaction_message_ids,
                     }
                 }
+                // This worker serializes the account's writes, so stamping past
+                // the stored slot here makes each write supersede the last.
+                AppMessageIntent::MemberState { value, .. } => {
+                    crate::member_state::validate_value(value.as_deref())?;
+                    let updated_at = self.app.next_member_state_updated_at(
+                        &self.state.label,
+                        &hex::encode(group_id.as_slice()),
+                        &sender,
+                        crate::MEMBER_STATE_SESSION_TITLE_KEY,
+                    )?;
+                    AppMessageIntent::MemberState {
+                        value,
+                        updated_at: Some(updated_at),
+                    }
+                }
                 other => other,
             };
             // Media and custom-reaction artwork must use the exact branch
@@ -6352,11 +6389,21 @@ impl AppClient {
                 &app_event_id,
             ));
 
-            let should_project_locally = !notifications::is_push_gossip_kind(event.kind);
+            let should_project_locally = !notifications::is_push_gossip_kind(event.kind)
+                && event.kind != crate::MARMOT_APP_EVENT_KIND_MEMBER_STATE;
             if should_project_locally {
                 let update = self.record_send_intent_projection(group_id, &sender, &event)?;
                 on_local_projection(update);
                 self.publish_conversation_captures(group_id);
+            }
+
+            // A member-state write changes this device's slot only once its
+            // publication settles: the durable result applies it, on a later
+            // drain for a queued send, and a refused send never does.
+            let holds_member_state = event.kind == crate::MARMOT_APP_EVENT_KIND_MEMBER_STATE;
+            if holds_member_state {
+                self.require_member_state_support(group_id)?;
+                self.hold_sent_member_state(group_id, &sender, &event)?;
             }
 
             let send_result = match self
@@ -6403,7 +6450,18 @@ impl AppClient {
                 }
                 Err(error) => Err(error),
             }
-            .map_err(|error| pinned_media_send_error(expected_epoch, error));
+            .map_err(|error| pinned_media_send_error(expected_epoch, error))
+            .map_err(member_state_support_error);
+            #[cfg(test)]
+            let send_result = if send_result.is_ok()
+                && std::mem::take(&mut self.fail_next_send_after_accept)
+            {
+                Err(AppError::Io(std::io::Error::other(
+                    "injected post-accept failure",
+                )))
+            } else {
+                send_result
+            };
             // The publish-status gate is applied separately from obtaining the
             // effects: even when the outbound publish hard-fails, the engine may
             // already have folded retained peer commits into this send, and those
@@ -6412,6 +6470,16 @@ impl AppClient {
             let effects = match send_result {
                 Ok(effects) => effects,
                 Err(err) => {
+                    // A send can return an error after its message went out
+                    // (publication cleanup, maintenance reconciliation), and
+                    // the durable publication result then still applies the
+                    // held write. Only a definite refusal drops it; a write
+                    // that never publishes stays unapplied until the cap
+                    // retires it. The engine's refusal of a write a member
+                    // cannot apply is definite: nothing was encrypted.
+                    if holds_member_state && matches!(err, AppError::MemberStateUnsupported) {
+                        self.discard_held_member_state(group_id, &app_event_id);
+                    }
                     self.retract_failed_local_projection(
                         should_project_locally,
                         &group_id_hex,
@@ -6464,6 +6532,9 @@ impl AppClient {
                 .observe_recovery_evidence_then_gate_send_publish(&effects, group_id, &app_event_id)
                 .await
             {
+                if holds_member_state {
+                    self.discard_held_member_state(group_id, &app_event_id);
+                }
                 self.retract_failed_local_projection(
                     should_project_locally,
                     &group_id_hex,

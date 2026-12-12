@@ -3101,6 +3101,7 @@ fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
         AppError::EventTooLarge { .. } => "event_too_large",
         AppError::NoUsableRelay => "no_usable_relay",
         AppError::RatchetTreeBlobUploadFailed => "ratchet_tree_blob_upload_failed",
+        AppError::MemberStateUnsupported => "member_state_unsupported",
         AppError::StickerRelay(_) => "sticker_relay",
         AppError::StickerImport(_) => "sticker_import",
         AppError::StickerExternalSignerImportUnsupported => {
@@ -3237,6 +3238,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::InvalidEncryptedMedia(_)
         | AppError::MediaReferenceStaleEpoch { .. }
         | AppError::MediaReferenceEpochUnsettled { .. }
+        | AppError::MemberStateUnsupported
         | AppError::MediaAttachmentRejected(_)
         | AppError::MediaUnfetchable(_)
         | AppError::UnsafeMediaFetch(_)

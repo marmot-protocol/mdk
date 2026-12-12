@@ -1786,11 +1786,23 @@ Schedule defensively. A sweep whose prune fails (`RetentionSweepStatusFfi::Faile
 
 Edit `target_message_id` by publishing a kind-1009 event that references it and carries the replacement plaintext in `content`. Recipients honour the edit only when its authenticated author matches the target's author; MDK ignores mismatched edits. It returns `InvalidEditTarget`, publishing nothing, unless the target is an available chat message this account sent. Competing edits resolve by `created_at`, then the larger event id.
 
+### `Marmot::set_session_title`
+
+**Current.**
+
+Set or clear (`None`) this account's own session title in the group by sending internal kind 491. A title is 1-1024 bytes without a NUL, and the serialized JSON content must fit in 2 KiB. Only the authenticated MLS sender's slot is written and no admin role is needed. The update never enters the timeline, unread counts, notifications or retention sweeps. The sender's own title changes once the write is published, which can be on a later drain when the send is queued; a refused send changes nothing. Every device in the chat must advertise applying member state (app component `0x8015`, `marmot.group.member-state.v1`); while any leaf does not, the call fails with `MemberStateUnsupported` and nothing is sent, because such a device would show the write as a chat message. A queued write is checked again when it is encrypted, so one that would reach such a device is dropped unsent. Within a slot, the larger `updated_at` wins; at equal stamps a value beats a clear, then the larger value wins. Admission does not depend on the receiver's clock. A write whose source message the engine later invalidates (a lost branch) is withdrawn and the member's best surviving recent write returns; MDK keeps the last 8 writes per member for this. A member's title is deleted when it leaves or is removed. The title feeds `session_title` on chat-list rows and conversation presentation. Receivers store only the `session_title` key and ignore any other.
+
+### `Marmot::session_title`
+
+**Current.**
+
+Read one member's session title from the local per-member state, or `None` when it is unset or cleared. The read runs on the WAL connection, not the account worker.
+
 ### `Marmot::send_custom_event`
 
 **Current.**
 
-Send an app-defined event with an arbitrary non-reserved kind. `tags` and `content` pass through verbatim; kinds MDK owns (chat, reaction, edit, delete, agent, group system, push token, device group: 457, 458, 459, 460, 461, 473, 475, 476) are rejected so an app cannot forge protocol events. Custom events appear in the timeline as standalone rows and can be fetched via `Marmot::messages` with a `kinds` filter.
+Send an app-defined event with an arbitrary non-reserved kind. `tags` and `content` pass through verbatim; kinds MDK owns (chat, reaction, edit, delete, agent, group system, push token, device group, member state: 457, 458, 459, 460, 461, 473, 475, 476, 477, 478, 491) are rejected so an app cannot forge protocol events. Custom events appear in the timeline as standalone rows and can be fetched via `Marmot::messages` with a `kinds` filter.
 
 ### `Marmot::create_tagged_poll`
 

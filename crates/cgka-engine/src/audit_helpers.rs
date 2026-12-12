@@ -696,6 +696,7 @@ pub(crate) fn engine_error_detail(err: &EngineError) -> Option<String> {
         | EngineError::InvalidKeyPackageLifetime { .. }
         | EngineError::InvalidKeyPackageCapabilities { .. }
         | EngineError::AppMessageNewMembers
+        | EngineError::AppMessageUnsupportedByMembers { .. }
         | EngineError::LinkDeviceUnsettled { .. }
         | EngineError::SiblingAddUnsettled { .. }
         | EngineError::DeviceEntryChanged { .. }

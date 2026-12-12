@@ -1085,6 +1085,18 @@ Remove a failed own send from this device without publishing anything; use it in
 
 Free a value of this type returned by this library. NULL is a no-op.
 
+### `marmot_set_session_title`
+
+Set or clear (NULL `title`) this account's own session title in the group. Returns `MARMOT_STATUS_MEMBER_STATE_UNSUPPORTED` and sends nothing while a device in the chat does not advertise applying member state. Free with `marmot_send_summary_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_session_title)
+
+### `marmot_session_title`
+
+Read one member's session title, or NULL when unset. Free the string with `marmot_string_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsession_title)
+
 ### `marmot_edit_message`
 
 Edit an own message's content. Returns `MARMOT_STATUS_INVALID_EDIT_TARGET` unless the target is an available chat message this account sent. Free with `marmot_send_summary_free`.

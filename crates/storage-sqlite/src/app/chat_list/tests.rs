@@ -748,6 +748,89 @@ fn chat_list_rows_report_effective_mute() {
 }
 
 #[test]
+fn chat_list_row_shows_the_latest_session_title_and_falls_back_after_clear() {
+    let store = setup_store().app_storage();
+    store.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
+    let now = unix_now_seconds();
+    let title = |store: &SqliteAppStorage| {
+        store
+            .chat_list_row(GROUP)
+            .unwrap()
+            .expect("chat row")
+            .session_title
+            .map(|t| (t.title, t.member_id_hex))
+    };
+    let sources = std::cell::Cell::new(0_u32);
+    let put = |member: &str, value: Option<&str>, at: u64| {
+        sources.set(sources.get() + 1);
+        store
+            .apply_member_state(
+                GROUP,
+                member,
+                "session_title",
+                &format!("source-{}", sources.get()),
+                value,
+                at,
+            )
+            .unwrap();
+    };
+    assert_eq!(title(&store), None);
+
+    put(REMOTE, Some("First"), now - 20);
+    put("cc", Some("Second"), now - 10);
+    // The most recently applied non-null value among members wins.
+    assert_eq!(title(&store), Some(("Second".into(), "cc".into())));
+    // Storage keeps no other key, so none can show.
+    assert_eq!(
+        store
+            .apply_member_state(GROUP, REMOTE, "mood", "source-mood", Some("Third"), now)
+            .unwrap(),
+        crate::MemberStateApply::Superseded
+    );
+    assert_eq!(title(&store), Some(("Second".into(), "cc".into())));
+
+    // Clearing the newest falls back to the other member, then to nothing.
+    put("cc", None, now - 5);
+    assert_eq!(title(&store), Some(("First".into(), REMOTE.into())));
+    put(REMOTE, None, now - 4);
+    assert_eq!(title(&store), None);
+
+    // A member outside the committed roster is hidden, and so is a blocked
+    // member.
+    put("cc", Some("Gone"), now);
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES (unhex(?1), 0, x'')",
+            [GROUP],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cgka_committed_rosters(group_id, revision) VALUES (unhex(?1), 1)",
+            [GROUP],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cgka_committed_roster_members(group_id, member_id)
+             VALUES (unhex(?1), unhex(?2))",
+            [GROUP, REMOTE],
+        )
+        .unwrap();
+    }
+    assert_eq!(title(&store), None);
+    put(REMOTE, Some("Blocked"), now);
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+            [REMOTE],
+        )
+        .unwrap();
+    assert_eq!(title(&store), None);
+}
+
+#[test]
 fn conversation_kind_uses_durable_current_roster_projection() {
     let mut direct = group();
     direct.profile_name.clear();
@@ -813,6 +896,7 @@ fn conversation_kind_uses_durable_current_roster_projection() {
 fn direct_row(group_id_hex: &str, activity_sort_at: u64) -> ChatListRow {
     ChatListRow {
         group_id_hex: group_id_hex.to_owned(),
+        session_title: None,
         pinned: false,
         pinned_position: None,
         archived: false,

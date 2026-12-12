@@ -1465,6 +1465,18 @@ where
         Ok(self.session.disbanding_support_blockers(group_id)?)
     }
 
+    /// Accounts with a leaf in `group_id` that does not advertise
+    /// `component_id`; empty when every leaf does.
+    pub fn app_component_support_blockers(
+        &self,
+        group_id: &GroupId,
+        component_id: AppComponentId,
+    ) -> AccountResult<Vec<MemberId>> {
+        Ok(self
+            .session
+            .app_component_support_blockers(group_id, component_id)?)
+    }
+
     /// Why this device cannot turn on `marmot.group.account-devices.v1` in
     /// `group_id` now, or `None` when it can. The send intent repeats the
     /// check when its Commit is prepared.

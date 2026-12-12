@@ -82,6 +82,7 @@ fn seed_rich_account(store: &SqliteAccountStorage) {
         &input,
         &StoredChatPresentation {
             presentation: ConversationPresentation {
+                session_title: None,
                 title: PresentationText::Literal("Alpha Room".into()),
                 avatar: SelectedAvatar::Placeholder {
                     stable_seed: "alpha".into(),

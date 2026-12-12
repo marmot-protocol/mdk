@@ -100,6 +100,16 @@ pub(crate) fn encrypted_media_exporter_secret(
     Ok(Some(cgka_traits::SecretBytes::new(secret)))
 }
 
+/// The leaf component every member's leaf must advertise before this client
+/// encrypts an app event of `kind`, or `None` for a kind every client shows
+/// or ignores correctly.
+pub(crate) fn required_leaf_component(
+    kind: u64,
+) -> Option<cgka_traits::app_components::AppComponentId> {
+    (kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_MEMBER_STATE)
+        .then_some(cgka_traits::app_components::MEMBER_STATE_COMPONENT_ID)
+}
+
 /// Shared application-payload sender validation for every inbound seam
 /// (direct ingest, stored-convergence/replay). An application message is
 /// surfaced only when its inner event's author matches the MLS-authenticated

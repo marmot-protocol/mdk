@@ -5,7 +5,7 @@ use marmot_uniffi::conversions::{
     ChatConversationKindFfi, ChatListAttachmentKindFfi, ChatListAvatarFfi,
     ChatListMessageDeliveryStateFfi, ChatListMessagePreviewFfi, ChatListRowFfi,
     ChatListSubscriptionUpdateFfi, ChatListUpdateTriggerFfi, ChatNotificationSettingsFfi,
-    ChatPinStateFfi, ExistingDirectConversationFfi,
+    ChatPinStateFfi, ExistingDirectConversationFfi, SessionTitleFfi,
 };
 
 use super::group::{MarmotDisbandRequest, MarmotGroupLifecycleState, MarmotSelfMembership};
@@ -63,6 +63,15 @@ c_mirror! {
         str image_nonce_hex,
         str image_upload_key_hex,
         opt_str media_type,
+    }
+}
+
+c_mirror! {
+    /// The session title a member last set for the chat. Display-only.
+    MarmotSessionTitle from SessionTitleFfi {
+        str title,
+        /// The member that set it, lowercase hex.
+        str member_id_hex,
     }
 }
 
@@ -171,6 +180,10 @@ c_mirror! {
         /// admin. Offer `marmot_cancel_leave`. Only true while
         /// `leave_request_pending`.
         copy leave_blocked: bool,
+        /// The session title a member (typically an agent) last set, when the
+        /// chat has one; show it in place of `title`. Last, so the fields
+        /// before it keep their offsets.
+        opt_rec session_title: MarmotSessionTitle,
     }
 }
 
@@ -197,6 +210,10 @@ c_enum! {
 
 /// One raw chat-list delta: a row upsert, a row removal, or a full
 /// snapshot replacement (atomically replace all held rows).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a boxed Row would change the exported C layout"
+)]
 #[repr(C)]
 pub enum MarmotChatListSubscriptionUpdate {
     Row {
