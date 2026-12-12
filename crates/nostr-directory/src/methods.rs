@@ -1137,35 +1137,22 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(())
     }
 
-    /// Fetch and cache Nostr kind:0 profiles for up to [`MAX_CACHED_IDENTITY_PAGE_SIZE`]
-    /// account IDs using MDK-selected relays for `account_id_hex`:
-    /// - Trusted relays (up to 16 endpoints: configured directory/default relays
-    ///   plus `account_id_hex`'s cached safe NIP-65 write relays) are each queried
-    ///   individually for the full valid batch so one bad/over-budget relay cannot
-    ///   discard healthy replies from another trusted relay.
-    /// - Cached peer NIP-65 write relays (at most `SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR`
-    ///   per peer, filled round-robin up to 32 distinct peer relays) are queried
-    ///   strictly for the authors that named each relay, preventing peer-relay
-    ///   correlation of unrelated identities. Peers past the 32-relay peer cap are
-    ///   still queried on trusted relays.
-    /// - Individual per-relay fetch failures are isolated so a dead, unreadable,
-    ///   or hostile relay cannot discard results from healthy relays; the call
-    ///   returns `Err` only if every attempted fetch fails.
-    /// - Refreshed profiles that are found are cached in the directory; IDs with
-    ///   no profile returned are not added to `directory_users`.
+    /// Fetch and cache Nostr kind:0 profiles for up to
+    /// [`MAX_CACHED_IDENTITY_PAGE_SIZE`] account IDs in one batched relay lookup
+    /// using MDK-selected relays for `account_id_hex` (configured
+    /// directory/default relays plus `account_id_hex`'s cached safe NIP-65
+    /// write relays).
     ///
-    /// Returns one cached identity projection row per input in order (duplicates
-    /// preserved; invalid IDs become rows with `account_id_hex = None`).
+    /// Found profiles are persisted when newer; IDs with no profile returned
+    /// are not added to `directory_users`. Returns one cached identity
+    /// projection row per input in order (duplicates preserved; invalid IDs
+    /// become rows with `account_id_hex = None`).
     pub async fn refresh_profiles_for_account_ids(
         &self,
         account_id_hex: &str,
         account_id_hexes: &[String],
     ) -> Result<Vec<CachedIdentityProjection>, DirectoryError> {
-        use futures::stream::{self, StreamExt};
-
         const MAX_TRUSTED_RELAYS_PER_BATCH: usize = 16;
-        const MAX_PEER_OUTBOX_RELAYS_PER_BATCH: usize = 32;
-        const MAX_CONCURRENT_BATCH_FETCHES: usize = 8;
 
         if account_id_hexes.len() > MAX_CACHED_IDENTITY_PAGE_SIZE {
             return Err(DirectoryError::InvalidCachedIdentityPage(format!(
@@ -1185,12 +1172,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         valid_ids.dedup();
         if !valid_ids.is_empty() {
             let directory = self.clone();
-            let peer_ids = valid_ids.clone();
-            let (account_relays, peer_relay_entries) = blocking_directory_task(move || {
+            let account_relays = blocking_directory_task(move || {
                 let caches = directory.resources.current_caches()?;
                 let shared_storage = directory.resources.shared_storage()?;
                 let local_accounts = directory.local_accounts_by_id()?;
-                let account_relays = directory
+                Ok(directory
                     .directory_entry_for_account_id_with_handles(
                         &requester_id,
                         &caches,
@@ -1198,24 +1184,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         &local_accounts,
                     )?
                     .map(|entry| entry.relay_lists.nip65.relays)
-                    .unwrap_or_default();
-                let mut peer_relay_entries = Vec::with_capacity(peer_ids.len());
-                for peer_id in &peer_ids {
-                    if let Some(entry) = directory.directory_entry_for_account_id_with_handles(
-                        peer_id,
-                        &caches,
-                        &shared_storage,
-                        &local_accounts,
-                    )? && !entry.relay_lists.nip65.relays.is_empty()
-                    {
-                        peer_relay_entries.push((peer_id.clone(), entry.relay_lists.nip65.relays));
-                    }
-                }
-                Ok((account_relays, peer_relay_entries))
+                    .unwrap_or_default())
             })
             .await?;
 
-            let mut trusted_relays: Vec<TransportEndpoint> = Vec::new();
+            let mut source_relays: Vec<TransportEndpoint> = Vec::new();
             let push_unique = |relays: &mut Vec<TransportEndpoint>, endpoint: TransportEndpoint| {
                 if !relays
                     .iter()
@@ -1225,120 +1198,26 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 }
             };
             for endpoint in self.directory_source_relays(&[]) {
-                push_unique(&mut trusted_relays, endpoint);
+                push_unique(&mut source_relays, endpoint);
             }
             for endpoint in self.relay_plane.retain_safe_discovered_endpoints(
                 account_relays.into_iter().map(TransportEndpoint).collect(),
                 "profile refresh",
             ) {
-                push_unique(&mut trusted_relays, endpoint);
+                push_unique(&mut source_relays, endpoint);
             }
-            trusted_relays.truncate(MAX_TRUSTED_RELAYS_PER_BATCH);
+            source_relays.truncate(MAX_TRUSTED_RELAYS_PER_BATCH);
 
-            let per_peer_safe: Vec<(String, Vec<TransportEndpoint>)> = peer_relay_entries
-                .into_iter()
-                .map(|(peer_id, list)| {
-                    let mut unique: Vec<TransportEndpoint> = Vec::new();
-                    for endpoint in self.relay_plane.retain_safe_discovered_endpoints(
-                        list.into_iter().map(TransportEndpoint).collect(),
-                        "profile refresh",
-                    ) {
-                        let already_trusted = trusted_relays
-                            .iter()
-                            .any(|existing| transport_nostr::same_relay(&existing.0, &endpoint.0));
-                        let already_listed = unique
-                            .iter()
-                            .any(|existing| transport_nostr::same_relay(&existing.0, &endpoint.0));
-                        if !already_trusted && !already_listed {
-                            unique.push(endpoint);
-                            if unique.len() >= crate::search::SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR {
-                                break;
-                            }
-                        }
-                    }
-                    (peer_id, unique)
-                })
-                .filter(|(_, list)| !list.is_empty())
-                .collect();
-
-            // Interleave peer outboxes round-robin up to the global peer-relay cap,
-            // preserving exact per-relay author lists so no peer outbox ever sees
-            // unrelated identities from the batch.
-            let mut peer_jobs: Vec<(TransportEndpoint, Vec<String>)> = Vec::new();
-            for slot in 0..crate::search::SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR {
-                for (peer_id, list) in &per_peer_safe {
-                    let Some(endpoint) = list.get(slot) else {
-                        continue;
-                    };
-                    if let Some((_, authors)) = peer_jobs
-                        .iter_mut()
-                        .find(|(ep, _)| transport_nostr::same_relay(&ep.0, &endpoint.0))
-                    {
-                        if !authors.contains(peer_id) {
-                            authors.push(peer_id.clone());
-                        }
-                    } else if peer_jobs.len() < MAX_PEER_OUTBOX_RELAYS_PER_BATCH {
-                        peer_jobs.push((endpoint.clone(), vec![peer_id.clone()]));
-                    }
-                }
-            }
-
-            // Query each trusted relay as its own single-endpoint job so a bad,
-            // unreadable, or over-budget relay cannot discard valid profiles
-            // returned by another trusted relay in the same batch.
-            let mut fetch_jobs: Vec<(Vec<String>, Vec<TransportEndpoint>)> =
-                Vec::with_capacity(trusted_relays.len() + peer_jobs.len());
-            for endpoint in trusted_relays {
-                fetch_jobs.push((valid_ids.clone(), vec![endpoint]));
-            }
-            for (endpoint, mut authors) in peer_jobs {
-                authors.sort();
-                fetch_jobs.push((authors, vec![endpoint]));
-            }
-
-            if !fetch_jobs.is_empty() {
-                let freshness = self.directory_freshness();
-                let mut folded: HashMap<String, (u64, String, UserProfileMetadata)> =
-                    HashMap::new();
-                let mut succeeded = 0usize;
-                let mut first_error = None;
-                let mut fetches = stream::iter(fetch_jobs)
-                    .map(|(authors, endpoints)| async move {
-                        self.fetch_events_for_account_ids(&authors, KIND_NOSTR_METADATA, &endpoints)
-                            .await
-                    })
-                    .buffer_unordered(MAX_CONCURRENT_BATCH_FETCHES);
-                while let Some(result) = fetches.next().await {
-                    match result {
-                        Ok(records) => {
-                            succeeded += 1;
-                            crate::records::fold_fresh_profiles_from_records(
-                                &mut folded,
-                                records,
-                                freshness,
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "nostr_directory::methods",
-                                method = "refresh_profiles_batch",
-                                "batch profile refresh fetch failed"
-                            );
-                            if first_error.is_none() {
-                                first_error = Some(err);
-                            }
-                        }
-                    }
-                }
-                if succeeded == 0
-                    && let Some(err) = first_error
-                {
-                    return Err(err);
-                }
-                if !folded.is_empty() {
+            if !source_relays.is_empty() {
+                let records = self
+                    .fetch_events_for_account_ids(&valid_ids, KIND_NOSTR_METADATA, &source_relays)
+                    .await?;
+                let profiles =
+                    latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
+                if !profiles.is_empty() {
                     let directory = self.clone();
                     blocking_directory_task(move || {
-                        for (account_id, (_, _, profile)) in &folded {
+                        for (account_id, profile) in &profiles {
                             directory.remember_directory_profile_if_newer(account_id, profile)?;
                         }
                         Ok(())

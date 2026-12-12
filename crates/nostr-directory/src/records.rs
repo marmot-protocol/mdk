@@ -845,33 +845,6 @@ pub(crate) fn latest_fresh_profiles_from_records(
     }
 }
 
-/// Incrementally fold fresh kind:0 profiles from one fetch reply into `acc`,
-/// keeping only the newest `(created_at, event_id)` candidate per author so
-/// multi-relay batch refreshes bound retained memory to one parsed profile per
-/// author instead of buffering every raw reply until the slowest relay ends.
-pub(crate) fn fold_fresh_profiles_from_records(
-    acc: &mut HashMap<String, (u64, String, UserProfileMetadata)>,
-    records: Vec<RelayEventRecord>,
-    freshness: DirectoryFreshness,
-) {
-    for record in records {
-        if record.event.kind != KIND_NOSTR_METADATA || !freshness.accepts(&record) {
-            continue;
-        }
-        let created_at = record.event.created_at;
-        let event_id = record.event.id.clone();
-        let Some((pubkey, profile)) = profile_from_record(record) else {
-            continue;
-        };
-        let replace = acc
-            .get(&pubkey)
-            .is_none_or(|(prev_ts, prev_id, _)| (created_at, &event_id) > (*prev_ts, prev_id));
-        if replace {
-            acc.insert(pubkey, (created_at, event_id, profile));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -880,42 +853,6 @@ mod tests {
     use transport_nostr_peeler::NostrTransportEvent;
 
     use super::*;
-
-    #[test]
-    fn fold_fresh_profiles_matches_latest_fresh_tie_break_and_unparsable_fallback() {
-        let pubkey = "aa".repeat(32);
-        let endpoint = vec![TransportEndpoint("wss://relay.example".to_owned())];
-        let make = |id: &str, created_at: u64, content: &str| RelayEventRecord {
-            endpoints: endpoint.clone(),
-            event: NostrTransportEvent {
-                id: id.to_owned(),
-                pubkey: pubkey.clone(),
-                created_at,
-                kind: KIND_NOSTR_METADATA,
-                tags: Vec::new(),
-                content: content.to_owned(),
-                sig: Some("00".repeat(64)),
-            },
-        };
-        let records = vec![
-            make("11".repeat(32).as_str(), 100, r#"{"name":"older-id"}"#),
-            make("22".repeat(32).as_str(), 100, r#"{"name":"winner-id"}"#),
-            make("33".repeat(32).as_str(), 200, "not-json"),
-            make("44".repeat(32).as_str(), 600, r#"{"name":"future-skew"}"#),
-        ];
-        let freshness = DirectoryFreshness::at(500, std::time::Duration::from_secs(0));
-        let expected = latest_fresh_profiles_from_records(records.clone(), freshness).value;
-        let mut folded = HashMap::new();
-        for record in records {
-            fold_fresh_profiles_from_records(&mut folded, vec![record], freshness);
-        }
-        let actual: HashMap<String, UserProfileMetadata> = folded
-            .into_iter()
-            .map(|(k, (_, _, profile))| (k, profile))
-            .collect();
-        assert_eq!(actual, expected);
-        assert_eq!(actual[&pubkey].name.as_deref(), Some("winner-id"));
-    }
 
     /// The `matched_field` / `match_quality` wire strings are a published
     /// contract: `wn users search --json` emits them and scripts parse them

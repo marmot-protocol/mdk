@@ -1993,12 +1993,10 @@ impl MarmotAppRuntime {
             .cached_identity_projections_for_account_ids(account_id_hexes)?)
     }
 
-    /// Fetch and cache Nostr kind:0 profiles for up to [`crate::MAX_CACHED_IDENTITY_PAGE_SIZE`]
-    /// account IDs in batched relay queries using MDK-selected relays (up to 16
-    /// trusted directory/default and `account_ref` safe NIP-65 write relays
-    /// queried per endpoint for failure isolation, plus up to 32 author-scoped
-    /// cached peer NIP-65 write relays), returning one refreshed
-    /// [`crate::CachedIdentityProjection`] row per input in order.
+    /// Fetch and cache Nostr kind:0 profiles for up to
+    /// [`crate::MAX_CACHED_IDENTITY_PAGE_SIZE`] account IDs in one batched
+    /// relay lookup using MDK-selected relays for `account_ref`, returning one
+    /// refreshed [`crate::CachedIdentityProjection`] row per input in order.
     pub async fn refresh_profiles_for_account_ids(
         &self,
         account_ref: &str,
