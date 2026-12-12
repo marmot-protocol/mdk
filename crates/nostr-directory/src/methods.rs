@@ -1092,25 +1092,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(Some(current))
     }
 
-    async fn persist_fetched_directory_profiles(
-        &self,
-        profiles: HashMap<String, UserProfileMetadata>,
-    ) -> Result<usize, DirectoryError> {
-        let count = profiles.len();
-        if count == 0 {
-            return Ok(0);
-        }
-        let directory = self.clone();
-        blocking_directory_task(move || {
-            for (account_id, profile) in &profiles {
-                directory.remember_directory_profile_if_newer(account_id, profile)?;
-            }
-            Ok(())
-        })
-        .await?;
-        Ok(count)
-    }
-
     async fn refresh_directory_profiles(
         &self,
         account_ids: &[String],
@@ -1234,9 +1215,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             })
             .await?;
 
-            let mut trusted_relays = Vec::new();
+            let mut trusted_relays: Vec<TransportEndpoint> = Vec::new();
             let push_unique = |relays: &mut Vec<TransportEndpoint>, endpoint: TransportEndpoint| {
-                if !relays.contains(&endpoint) {
+                if !relays
+                    .iter()
+                    .any(|existing| transport_nostr::same_relay(&existing.0, &endpoint.0))
+                {
                     relays.push(endpoint);
                 }
             };
@@ -1254,12 +1238,18 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             let per_peer_safe: Vec<(String, Vec<TransportEndpoint>)> = peer_relay_entries
                 .into_iter()
                 .map(|(peer_id, list)| {
-                    let mut unique = Vec::new();
+                    let mut unique: Vec<TransportEndpoint> = Vec::new();
                     for endpoint in self.relay_plane.retain_safe_discovered_endpoints(
                         list.into_iter().map(TransportEndpoint).collect(),
                         "profile refresh",
                     ) {
-                        if !trusted_relays.contains(&endpoint) && !unique.contains(&endpoint) {
+                        let already_trusted = trusted_relays
+                            .iter()
+                            .any(|existing| transport_nostr::same_relay(&existing.0, &endpoint.0));
+                        let already_listed = unique
+                            .iter()
+                            .any(|existing| transport_nostr::same_relay(&existing.0, &endpoint.0));
+                        if !already_trusted && !already_listed {
                             unique.push(endpoint);
                             if unique.len() >= crate::search::SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR {
                                 break;
@@ -1280,7 +1270,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     let Some(endpoint) = list.get(slot) else {
                         continue;
                     };
-                    if let Some((_, authors)) = peer_jobs.iter_mut().find(|(ep, _)| ep == endpoint)
+                    if let Some((_, authors)) = peer_jobs
+                        .iter_mut()
+                        .find(|(ep, _)| transport_nostr::same_relay(&ep.0, &endpoint.0))
                     {
                         if !authors.contains(peer_id) {
                             authors.push(peer_id.clone());
@@ -1343,11 +1335,16 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 {
                     return Err(err);
                 }
-                let profiles = folded
-                    .into_iter()
-                    .map(|(pubkey, (_, _, profile))| (pubkey, profile))
-                    .collect();
-                self.persist_fetched_directory_profiles(profiles).await?;
+                if !folded.is_empty() {
+                    let directory = self.clone();
+                    blocking_directory_task(move || {
+                        for (account_id, (_, _, profile)) in &folded {
+                            directory.remember_directory_profile_if_newer(account_id, profile)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
             }
         }
         let directory = self.clone();
