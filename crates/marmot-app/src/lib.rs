@@ -281,6 +281,11 @@ pub use groups::decode_received_event;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use image_inspect::{ImageRejection, InspectedImage, inspect_image};
+/// The attachment-type sniffer that judges every received attachment's bytes,
+/// in memory and through a reader. Exposed for the fuzz harness (mdk#4221).
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use media::attachment_type::{Sniffed, sniff, sniff_bytes};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use media::avatar::validate as validate_avatar_image;

@@ -747,6 +747,12 @@ fn names_are_made_safe_to_show_and_to_write() {
         ("../../etc/passwd", "passwd"),
         ("C:\\Users\\me\\report.pdf", "report.pdf"),
         ("..hidden.png", "hidden.png"),
+        // Dots and whitespace interleaved at either end, found by the
+        // attachment_sniff fuzz target (mdk#4221).
+        ("a/. .profile", "profile"),
+        (" . .secret.txt", "secret.txt"),
+        ("\u{7}.\u{200B} .hidden.png", "hidden.png"),
+        ("notes. . ", "notes"),
         ("...", "attachment"),
         ("", "attachment"),
         ("tab\tand\nnewline.txt", "tabandnewline.txt"),
@@ -774,6 +780,11 @@ fn names_are_made_safe_to_show_and_to_write() {
     assert_eq!(
         verify(&jpeg, "image/jpeg", "safe\u{202E}gpj.exe").file_name,
         "safegpj.jpg"
+    );
+    assert_eq!(
+        verify(b"export A=1\n", "text/plain", ". .profile").file_name,
+        "profile.txt",
+        "a written copy is never a hidden file"
     );
     // The written extension is chosen from the whole name before the stem
     // is cut: a cut must not leave `.csv` of `.csv-backup` as an extension.

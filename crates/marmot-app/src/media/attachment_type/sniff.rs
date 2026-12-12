@@ -18,7 +18,7 @@ const UDIF_TRAILER_BYTES: usize = 512;
 
 /// What a body's signature says it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Sniffed {
+pub struct Sniffed {
     pub(crate) kind: AttachmentKind,
     /// The extension a copy of these bytes carries by default.
     pub(crate) extension: &'static str,
@@ -108,7 +108,7 @@ const QUICKTIME_LEADING_ATOMS: &[&[u8; 4]] =
 /// Reads at most a 4 KiB head, plus for a ZIP its tail (up to 64 KiB) and its
 /// central directory when that is at most 256 KiB, or for an unrecognized head
 /// the last 512 bytes.
-pub(crate) fn sniff<E>(
+pub fn sniff<E>(
     len: u64,
     mut read_at: impl FnMut(u64, &mut [u8]) -> Result<Option<usize>, E>,
 ) -> Result<Option<Sniffed>, E> {
@@ -148,7 +148,7 @@ pub(crate) fn sniff<E>(
 }
 
 /// Sniffs a body held in memory.
-pub(crate) fn sniff_bytes(bytes: &[u8]) -> Sniffed {
+pub fn sniff_bytes(bytes: &[u8]) -> Sniffed {
     let sniffed = sniff(bytes.len() as u64, |offset, out| {
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)

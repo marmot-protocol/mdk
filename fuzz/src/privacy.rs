@@ -81,6 +81,7 @@ const ALLOWED_TARGETS: &[&str] = &[
     "marmot_markdown",
     "image_headers",
     "nip19_references",
+    "attachment_sniff",
 ];
 const ALLOWED_STATUSES: &[&str] = &["ok", "failed"];
 const ALLOWED_ERROR_CLASSES: &[&str] = &[
