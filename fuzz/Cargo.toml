@@ -25,6 +25,7 @@ marmot-account.workspace = true
 marmot-app = { workspace = true, features = ["test-support"] }
 marmot-uniffi = { workspace = true, features = ["test-support"] }
 nostr.workspace = true
+nostr-directory = { workspace = true, features = ["test-support"] }
 rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

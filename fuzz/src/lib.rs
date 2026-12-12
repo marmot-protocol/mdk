@@ -84,16 +84,20 @@ pub enum TargetId {
     MarmotMediaEvents,
     UniffiMedia,
     MarmotMarkdown,
+    ImageHeaders,
+    Nip19References,
 }
 
 impl TargetId {
     /// All fuzz targets in canonical sequential order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::NostrPeeler,
         Self::MlsIngest,
         Self::MarmotMediaEvents,
         Self::UniffiMedia,
         Self::MarmotMarkdown,
+        Self::ImageHeaders,
+        Self::Nip19References,
     ];
 
     /// Canonical CLI and directory identifier for this target.
@@ -105,6 +109,8 @@ impl TargetId {
             Self::MarmotMediaEvents => "marmot_media_events",
             Self::UniffiMedia => "uniffi_media",
             Self::MarmotMarkdown => "marmot_markdown",
+            Self::ImageHeaders => "image_headers",
+            Self::Nip19References => "nip19_references",
         }
     }
 
@@ -116,6 +122,8 @@ impl TargetId {
             Self::MarmotMediaEvents => targets::fuzz_marmot_media_events(data),
             Self::UniffiMedia => targets::fuzz_uniffi_media(data),
             Self::MarmotMarkdown => targets::fuzz_marmot_markdown(data),
+            Self::ImageHeaders => targets::fuzz_image_headers(data),
+            Self::Nip19References => targets::fuzz_nip19_references(data),
         }
     }
 
@@ -154,8 +162,10 @@ impl FromStr for TargetId {
             "marmot_media_events" | "marmot-media-events" => Ok(Self::MarmotMediaEvents),
             "uniffi_media" | "uniffi-media" => Ok(Self::UniffiMedia),
             "marmot_markdown" | "marmot-markdown" => Ok(Self::MarmotMarkdown),
+            "image_headers" | "image-headers" => Ok(Self::ImageHeaders),
+            "nip19_references" | "nip19-references" => Ok(Self::Nip19References),
             other => Err(format!(
-                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, or marmot_markdown)"
+                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, or nip19_references)"
             )),
         }
     }

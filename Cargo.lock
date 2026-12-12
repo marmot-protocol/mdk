@@ -3514,6 +3514,7 @@ dependencies = [
  "marmot-app",
  "marmot-uniffi",
  "nostr 0.45.7",
+ "nostr-directory",
  "rand 0.8.6",
  "rusqlite",
  "serde",

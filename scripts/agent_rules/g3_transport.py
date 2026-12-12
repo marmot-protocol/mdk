@@ -9,8 +9,9 @@
 - g3-crate-deps: dependency direction of the transport crates and the directory;
   the adapter keeps `nostr-sdk` optional (behind its `sdk` feature).
 - g3-test-support-dev-only: the transport crates' and the directory's
-  `test-support` feature is enabled only from dev-dependencies or a `test-*`
-  feature that no `default` reaches, never in an artifact's dependency graph.
+  `test-support` feature is enabled only from dev-dependencies, a `test-*`
+  feature that no `default` reaches, or a test harness that never ships
+  (`TEST_HARNESS_DIRS`), never in a shipped artifact's dependency graph.
 - g3-test-hook-gated: `*_for_test` hooks in transport-nostr and nostr-directory
   sit behind a `cfg` naming `test`/`test-support`, or in the gated
   `test_support` module.
@@ -38,7 +39,7 @@ import tomllib
 from pathlib import Path
 from typing import Iterator
 
-from _common import attributes_above, leaked_test_features, numbered_lines, production_lines, repo_files
+from _common import TEST_HARNESS_DIRS, attributes_above, leaked_test_features, numbered_lines, production_lines, repo_files
 
 SAFETY_RS = "crates/transport-nostr/src/safety.rs"
 RETIRED_LIST = re.compile(r"RETIRED_RELAY_HOSTS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", re.S)
@@ -213,7 +214,7 @@ def _crate_deps(root: Path) -> list[str]:
 
 def _test_support_dev_only(root: Path) -> list[str]:
     return leaked_test_features(root, {crate: "test-support".__eq__ for crate in TEST_SUPPORT_CRATES},
-                                "g3-test-support-dev-only")
+                                "g3-test-support-dev-only", TEST_HARNESS_DIRS)
 
 
 def _test_hooks_gated(root: Path) -> list[str]:

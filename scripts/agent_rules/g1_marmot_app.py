@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from _common import block_above, leaked_test_features, numbered_lines, production_lines, repo_files
+from _common import TEST_HARNESS_DIRS, block_above, leaked_test_features, numbered_lines, production_lines, repo_files
 
 CRATE = "crates/marmot-app"
 
@@ -165,8 +165,6 @@ def check_rust_min_stack(root: Path) -> list[str]:
 # --- marmot-app-test-features -----------------------------------------------
 
 TEST_FEATURES = ("test-support", "test-policy-overrides")
-# Crates that are test harnesses themselves, never shipped in an app.
-TEST_HARNESS_DIRS = frozenset({"crates/cgka-conformance-simulator", "fuzz"})
 
 
 def check_test_features(root: Path) -> list[str]:

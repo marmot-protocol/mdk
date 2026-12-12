@@ -79,6 +79,8 @@ const ALLOWED_TARGETS: &[&str] = &[
     "marmot_media_events",
     "uniffi_media",
     "marmot_markdown",
+    "image_headers",
+    "nip19_references",
 ];
 const ALLOWED_STATUSES: &[&str] = &["ok", "failed"];
 const ALLOWED_ERROR_CLASSES: &[&str] = &[

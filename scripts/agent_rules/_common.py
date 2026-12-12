@@ -169,6 +169,11 @@ def _normal_dependency_tables(manifest: dict) -> list[dict]:
     return tables
 
 
+# Workspace members that are test harnesses themselves and never ship in an
+# app; their manifests may enable test-only features from normal dependencies.
+TEST_HARNESS_DIRS = frozenset({"crates/cgka-conformance-simulator", "fuzz"})
+
+
 def leaked_test_features(root: Path, guarded: dict[str, Callable[[str], bool]], rule: str,
                        harness_dirs: frozenset[str] = frozenset()) -> list[str]:
     """Every way a guarded crate's test-only feature can reach a production build.

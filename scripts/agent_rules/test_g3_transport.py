@@ -128,6 +128,8 @@ class G3TransportTest(unittest.TestCase):
             "g3-test-support-dev-only",
         )
         self.assertEqual(len(violations), 2)
+        harness = {"fuzz/Cargo.toml": '[dependencies]\nnostr-directory = { workspace = true, features = ["test-support"] }\n'}
+        self.assertEqual(self.run_rule(harness, "g3-test-support-dev-only"), [])
 
     def test_transport_defaults_cannot_reach_own_test_support(self):
         manifest = (
