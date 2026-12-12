@@ -54,12 +54,13 @@ use crate::{
     AccountState, AppBlobEndpoint, AppCreateGroupOptions, AppDisbandRequest, AppError,
     AppGroupAdminPolicyComponent, AppGroupAvatarUrlComponent, AppGroupEncryptedMediaComponent,
     AppGroupImageComponent, AppGroupImageInput, AppGroupMemberRecord,
-    AppGroupMessageRetentionComponent, AppGroupMlsState, AppGroupRecord, AppInitialGroupImage,
-    AppPreparedGroupImageUpload, AppPreparedGroupImageUploadState, AppQuarantinedGroup,
-    AppRoutingState, AppRuntime, AppTransportRouting, CanonicalCreatedGroup,
-    GroupInviteDeclineResult, MarmotApp, MarmotRelayPlane, MarmotRelayPlaneAccountAdapter,
-    MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
-    PendingWelcomeDelivery, SelfMembership, SendSummary, unix_now_seconds,
+    AppGroupMessageRetentionComponent, AppGroupMlsState, AppGroupNostrRoutingComponent,
+    AppGroupRecord, AppInitialGroupImage, AppPreparedGroupImageUpload,
+    AppPreparedGroupImageUploadState, AppQuarantinedGroup, AppRoutingState, AppRuntime,
+    AppTransportRouting, CanonicalCreatedGroup, GroupInviteDeclineResult, MarmotApp,
+    MarmotRelayPlane, MarmotRelayPlaneAccountAdapter, MediaAttachmentReference,
+    MediaDownloadResult, MediaUploadRequest, MediaUploadResult, PendingWelcomeDelivery,
+    SelfMembership, SendSummary, unix_now_seconds,
 };
 use marmot_observability::AppPerformanceOperation;
 use marmot_observability::PerformanceRecorder;
@@ -5703,6 +5704,86 @@ impl AppClient {
                 marmot_observability::success_or_failure,
             )
             .await
+    }
+
+    /// Admin-only replacement of the group's Nostr routing relays (mdk#1369).
+    ///
+    /// The whole list is validated against the relay safety policy and
+    /// rejected entirely if any entry fails; it must hold one to
+    /// `NOSTR_ROUTING_MAX_RELAYS` relays once duplicates are folded. The
+    /// Nostr group id is kept, so only the relay set changes. The Commit is
+    /// published to the current route, and the previous route stays
+    /// subscribed for the retention window, so members still reading the old
+    /// relays follow the change.
+    pub async fn update_group_relays(
+        &mut self,
+        group_id: &GroupId,
+        relays: Vec<String>,
+    ) -> Result<SendSummary, AppError> {
+        self.ensure_group(group_id)?;
+        self.ensure_group_commit_admitted(group_id)?;
+        if relays.is_empty() {
+            return Err(AppError::InvalidNostrRouting(
+                "group relays must contain at least one relay".into(),
+            ));
+        }
+        let existing = self.nostr_routing_for_group(group_id)?;
+        let nostr_group_id: [u8; 32] = hex::decode(&existing.nostr_group_id_hex)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                AppError::InvalidNostrRouting("existing Nostr group id is malformed".into())
+            })?;
+        let relays = self
+            .app
+            .inner
+            .config
+            .relay_safety_policy()
+            .sanitize_endpoints(
+                relays.into_iter().map(TransportEndpoint).collect(),
+                "group relays update",
+            )
+            .map_err(AppError::InvalidNostrRouting)?
+            .into_iter()
+            .map(|endpoint| endpoint.0)
+            .collect();
+        let routing = AppGroupNostrRoutingComponent::new(
+            cgka_traits::NostrRoutingV1::new(nostr_group_id, relays)
+                .map_err(AppError::InvalidNostrRouting)?,
+        )?;
+        if routing.relays == existing.relays {
+            return Err(AppError::InvalidNostrRouting(
+                "group relays are unchanged".into(),
+            ));
+        }
+        let relay_count = routing.relays.len() as u64;
+        let component = routing.to_app_component_data()?;
+        let audit_context = Self::local_human_action_context(
+            "update_group_relays",
+            vec!["nostr_routing"],
+            vec![NOSTR_ROUTING_COMPONENT_ID],
+            Some(relay_count),
+        );
+
+        self.sync_runtime_groups_for_send("update_group_relays", Some(group_id))
+            .await?;
+        let effects = self
+            .runtime
+            .send_host_change_with_audit_context(
+                SendIntent::UpdateAppComponents {
+                    group_id: group_id.clone(),
+                    updates: vec![component],
+                },
+                audit_context.clone(),
+            )
+            .await?;
+        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
+            .await?;
+        self.record_human_action_succeeded(group_id, &audit_context, &effects);
+        self.remember_published_reports(&effects);
+        self.refresh_group(group_id);
+        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        Ok(send_summary_from_effects(&effects))
     }
 
     pub async fn replace_encrypted_media_blob_endpoints(

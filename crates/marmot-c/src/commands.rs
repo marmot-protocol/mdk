@@ -108,7 +108,7 @@ use crate::types::push::{
 };
 use crate::types::relay::{
     MarmotAccountRelayHealth, MarmotAccountRelayLists, MarmotRelayEndpointClassificationList,
-    MarmotRelayHealth, MarmotRelayLiveness, MarmotRelayLivenessList,
+    MarmotRelayHealth, MarmotRelayLiveness, MarmotRelayLivenessList, MarmotRelayProbeList,
     MarmotRelayTelemetryRuntimeConfig, MarmotRelayTelemetrySettings,
 };
 use crate::types::sign_in::{MarmotSignInResponse, MarmotUnrecognizedSignInList};
@@ -2121,6 +2121,43 @@ pub unsafe extern "C" fn marmot_replace_encrypted_media_blob_endpoints(
     })
 }
 
+/// Admin-only replacement of the group's Nostr routing relays. `relays` is
+/// the complete new list; an empty, oversized, unchanged or unsafe list fails
+/// whole with `MARMOT_STATUS_INVALID_GROUP_RELAYS`. Free with
+/// `marmot_send_summary_free`.
+///
+/// # Safety
+/// `client` must be a live handle; strings valid; `relays` must hold
+/// `relays_len` valid strings (or be NULL with len 0), borrowed and never
+/// freed or retained; `out` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_update_group_relays(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    relays: *const *const c_char,
+    relays_len: usize,
+    out: *mut *mut MarmotSendSummary,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let relays = try_arg!(unsafe { str_array(relays, relays_len) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.update_group_relays(
+                    account_ref,
+                    group_id_hex,
+                    relays,
+                )),
+                out,
+            )
+        }
+    })
+}
+
 /// Send previously uploaded attachments as one message. Free with
 /// `marmot_send_summary_free`.
 ///
@@ -3788,6 +3825,36 @@ pub unsafe extern "C" fn marmot_classify_relay_endpoints(
         let endpoints = try_arg!(unsafe { str_array(endpoints, endpoints_len) });
         let classified = client.marmot.classify_relay_endpoints(endpoints);
         unsafe { deliver(Ok::<_, MarmotKitError>(classified), out) }
+    })
+}
+
+/// Probe candidate relays: each passes the relay safety policy, then gets
+/// one bounded read of about 10 seconds. Nothing is published. At most 16
+/// relays. Free with `marmot_relay_probe_list_free`.
+///
+/// # Safety
+/// `client` must be a live handle; `account_ref` valid; the relay array
+/// must hold `relays_len` valid strings (or be NULL with length 0); `out`
+/// valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_probe_relays(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    relays: *const *const c_char,
+    relays_len: usize,
+    out: *mut *mut MarmotRelayProbeList,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let relays = try_arg!(unsafe { str_array(relays, relays_len) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.probe_relays(account_ref, relays)),
+                out,
+            )
+        }
     })
 }
 

@@ -266,6 +266,9 @@ pub enum MarmotStatus {
     /// none while pinned. Confirm it from `marmot_peer_pq_key_alerts` before
     /// trying again; an invite stays pending.
     PeerPqKeyUnconfirmed = 138,
+    /// A group relay list was refused (empty, over the limit, unchanged, or
+    /// an unsafe entry). Nothing was committed (mdk#1369).
+    InvalidGroupRelays = 139,
 }
 
 thread_local! {
@@ -460,6 +463,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::ReactionNotFound => MarmotStatus::ReactionNotFound,
         MarmotKitError::IncompatibleKeyPackage => MarmotStatus::IncompatibleKeyPackage,
         MarmotKitError::RelayCheckRunning => MarmotStatus::RelayCheckRunning,
+        MarmotKitError::InvalidGroupRelays { .. } => MarmotStatus::InvalidGroupRelays,
     }
 }
 
@@ -674,6 +678,9 @@ mod tests {
             MarmotKitError::IncompatibleKeyPackage,
             MarmotKitError::RelayCheckRunning,
             MarmotKitError::RatchetTreeBlobUploadFailed,
+            MarmotKitError::InvalidGroupRelays {
+                details: "test".into(),
+            },
             MarmotKitError::MemberNotInGroup {
                 group_id_hex: "aa".into(),
                 member_id_hex: "bb".into(),
@@ -896,6 +903,16 @@ mod tests {
         assert_eq!(
             status_from_error(&MarmotKitError::PeerPqKeyUnconfirmed) as i32,
             138
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::InvalidGroupRelays {
+                details: "empty".into(),
+            }) as i32,
+            139
+        );
+        assert_eq!(
+            take_last_error().as_deref(),
+            Some("invalid group relays: empty")
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

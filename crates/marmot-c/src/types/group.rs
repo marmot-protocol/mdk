@@ -2095,6 +2095,7 @@ impl MarmotCreateGroupOptions {
             initial_image,
             disappearing_message_secs: self.disappearing_message_secs,
             initial_admins: Vec::new(),
+            relays: None,
         })
     }
 }
@@ -2111,6 +2112,7 @@ impl MarmotDirectConversationOptions {
     pub(crate) fn to_ffi(&self) -> DirectConversationOptionsFfi {
         DirectConversationOptionsFfi {
             disappearing_message_secs: self.disappearing_message_secs,
+            relays: None,
         }
     }
 }

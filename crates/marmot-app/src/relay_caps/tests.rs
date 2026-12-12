@@ -376,6 +376,7 @@ fn a_full_cache_drops_the_idle_entry_due_soonest() {
                     caps: RelayCaps::default(),
                     max_message_length: None,
                     min_pow_difficulty: None,
+                    write_limits: RelayWriteLimits::default(),
                 }),
                 fresh_until: now + Duration::from_secs(fresh_for),
             }))),
@@ -706,4 +707,30 @@ async fn nip11_min_pow_difficulty_is_cached_and_learned_pow_takes_maximum() {
         cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
         Some(20)
     );
+}
+
+#[test]
+fn nip11_write_limits_read_the_three_publishing_flags() {
+    let limited = Nip11Document::from_json(
+        r#"{"limitation":{"payment_required":false,"restricted_writes":true,"auth_required":true}}"#,
+    )
+    .unwrap()
+    .write_limits;
+    assert_eq!(
+        limited,
+        RelayWriteLimits {
+            auth_required: true,
+            payment_required: false,
+            restricted_writes: true,
+        }
+    );
+    assert!(limited.any());
+    let open = Nip11Document::from_json(r#"{"limitation":{"min_pow_difficulty":16}}"#)
+        .unwrap()
+        .write_limits;
+    assert!(!open.any());
+    let malformed = Nip11Document::from_json(r#"{"limitation":{"restricted_writes":"yes"}}"#)
+        .unwrap()
+        .write_limits;
+    assert!(!malformed.any(), "only a JSON true counts");
 }

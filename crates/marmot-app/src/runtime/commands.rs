@@ -620,6 +620,7 @@ impl AccountManager {
                 // reuse returns the founded group untouched.
                 options: Box::new(AppCreateGroupOptions {
                     disappearing_message_secs: options.disappearing_message_secs,
+                    relays: options.relays,
                     ..Default::default()
                 }),
                 respond,
@@ -2575,6 +2576,29 @@ impl AccountManager {
         self.catch_up_committed(command, "update_message_retention")
             .await;
         self.schedule_audit_log_tracker_update("update_message_retention");
+        Ok(summary)
+    }
+
+    pub async fn update_group_relays(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        relays: Vec<String>,
+    ) -> Result<SendSummary, AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::UpdateGroupRelays {
+                group_id: group_id.clone(),
+                relays,
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        let summary = account_worker_response(response).await?;
+        self.catch_up_committed(command, "update_group_relays")
+            .await;
+        self.schedule_audit_log_tracker_update("update_group_relays");
         Ok(summary)
     }
 

@@ -108,6 +108,30 @@ struct Nip11Document {
     /// `limitation.min_pow_difficulty`: minimum NIP-13 leading zero bits the
     /// relay advertises.
     min_pow_difficulty: Option<u8>,
+    /// Who the relay says may publish; see [`RelayWriteLimits`].
+    write_limits: RelayWriteLimits,
+}
+
+/// The publishing limits a relay's NIP-11 document advertises (mdk#1369).
+/// Group events are signed by one-time keys, so a relay that only stores
+/// events from known, logged-in or paying publishers will likely refuse
+/// them. Proof of work is left out: MDK mines what a relay asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayWriteLimits {
+    /// `limitation.auth_required`: publishers must log in (NIP-42).
+    pub auth_required: bool,
+    /// `limitation.payment_required`: publishers must pay.
+    pub payment_required: bool,
+    /// `limitation.restricted_writes`: only some publishers or events are
+    /// stored, for example an allow list of keys.
+    pub restricted_writes: bool,
+}
+
+impl RelayWriteLimits {
+    /// Whether any limit is advertised.
+    pub fn any(self) -> bool {
+        self.auth_required || self.payment_required || self.restricted_writes
+    }
 }
 
 impl Nip11Document {
@@ -124,10 +148,21 @@ impl Nip11Document {
             .and_then(serde_json::Value::as_u64)
             .filter(|difficulty| *difficulty > 0)
             .map(|difficulty| u8::try_from(difficulty).unwrap_or(u8::MAX));
+        let flag = |name: &str| {
+            limitation
+                .and_then(|limitation| limitation.get(name))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
         Ok(Self {
             caps: RelayCaps::from_nip11(&document),
             max_message_length,
             min_pow_difficulty,
+            write_limits: RelayWriteLimits {
+                auth_required: flag("auth_required"),
+                payment_required: flag("payment_required"),
+                restricted_writes: flag("restricted_writes"),
+            },
         })
     }
 }
@@ -271,6 +306,19 @@ impl RelayCapsCache {
         self.document(endpoint, policy)
             .await
             .and_then(|document| document.max_message_length)
+    }
+
+    /// The publishing limits the relay advertises under `policy`, from the
+    /// same cached document as [`Self::caps_with_policy`]. `None` when the
+    /// document is unknown.
+    pub(crate) async fn write_limits_with_policy(
+        &self,
+        endpoint: &str,
+        policy: &RelaySafetyPolicy,
+    ) -> Option<RelayWriteLimits> {
+        self.document(endpoint, policy)
+            .await
+            .map(|document| document.write_limits)
     }
 
     /// [`Self::max_message_length_with_policy`] from a document already

@@ -607,6 +607,10 @@ pub enum MarmotKitError {
     /// Ask again once its rows stop saying `checking`.
     #[error("a relay check of this account is already running")]
     RelayCheckRunning,
+    // A group relay list was refused whole; nothing was committed. Kept as a plain
+    // comment: UniFFI exports variant docs, and this enum sits at its 16 KiB metadata limit.
+    #[error("invalid group relays: {details}")]
+    InvalidGroupRelays { details: String },
 }
 
 impl From<AppError> for MarmotKitError {
@@ -656,6 +660,9 @@ impl From<&AppError> for MarmotKitError {
             AppError::InvalidEditTarget => Self::InvalidEditTarget,
             AppError::ReactionNotFound => Self::ReactionNotFound,
             AppError::RelayCheckRunning => Self::RelayCheckRunning,
+            AppError::InvalidNostrRouting(details) => Self::InvalidGroupRelays {
+                details: details.clone(),
+            },
             AppError::ProductAnalytics(marmot_app::ProductAnalyticsError::ConsentRequired) => {
                 Self::ConsentRequired
             }
@@ -1329,6 +1336,14 @@ mod tests {
         assert!(matches!(
             MarmotKitError::from(AppError::InvalidEditTarget),
             MarmotKitError::InvalidEditTarget
+        ));
+    }
+
+    #[test]
+    fn a_refused_group_relay_list_stays_typed() {
+        assert!(matches!(
+            MarmotKitError::from(AppError::InvalidNostrRouting("unsafe".into())),
+            MarmotKitError::InvalidGroupRelays { details } if details == "unsafe"
         ));
     }
 

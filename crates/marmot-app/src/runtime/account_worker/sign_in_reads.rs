@@ -293,6 +293,7 @@ impl AccountWorkerCommand {
             | Self::GroupAppComponent { .. }
             | Self::UpdateAppComponent { .. }
             | Self::UpdateMessageRetention { .. }
+            | Self::UpdateGroupRelays { .. }
             | Self::ReplaceEncryptedMediaBlobEndpoints { .. }
             | Self::UpdateGroupAvatarUrl { .. }
             | Self::SendMessageDraft { .. }

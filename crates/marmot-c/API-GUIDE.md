@@ -711,6 +711,12 @@ Create a group with an inline initial avatar; `initial_image` may be NULL. Retur
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcreate_group_with_initial_image_detailed)
 
+### `marmot_probe_relays`
+
+Probe candidate relays: each passes the relay safety policy, then gets one bounded read of about 10 seconds and a NIP-11 fetch for its publishing limits. Nothing is published. At most 16 relays. Free with `marmot_relay_probe_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotprobe_relays)
+
 ### `marmot_classify_relay_endpoints`
 
 Classify relay endpoints against the dial-safety and retired-relay policies without dialing any of them. Free with `marmot_relay_endpoint_classification_list_free`.
@@ -2464,6 +2470,14 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 Free a list returned by this library. NULL is a no-op.
 
+### `marmot_relay_probe_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
+
+### `marmot_relay_probe_list_free`
+
+Free a list returned by this library. NULL is a no-op.
+
 ### `marmot_report_dismissal_page_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
@@ -3083,6 +3097,12 @@ Admin-only replacement of one optional application-owned component. `data` may b
 Set the per-group disappearing-message retention. `disappearing_message_secs` of `0` disables expiry. Free with `marmot_send_summary_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotupdate_message_retention)
+
+### `marmot_update_group_relays`
+
+Admin-only replacement of the group's routing relays. `relays` holds `relays_len` borrowed strings (NULL with length `0` is an empty list, which is refused). An empty, oversized, unchanged or unsafe list returns `MARMOT_STATUS_INVALID_GROUP_RELAYS` and commits nothing. Free with `marmot_send_summary_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotupdate_group_relays)
 
 ### `marmot_update_group_profile`
 

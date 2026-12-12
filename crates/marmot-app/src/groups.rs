@@ -126,11 +126,13 @@ pub struct AppCreateGroupOptions {
 /// existing canonical group with its founding duration and roles, even when
 /// the retry proposes a different duration. Zero keeps disappearing messages
 /// disabled and adds no founding capability requirement.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirectConversationOptions {
     /// Disappearing-message retention written into the founding MLS state
     /// and Welcome; 0 disables it.
     pub disappearing_message_secs: u64,
+    /// Initial group routing relays. Omitted uses the app configuration.
+    pub relays: Option<Vec<String>>,
 }
 
 /// A group invite still pending the local device's confirmation decision
@@ -2000,6 +2002,13 @@ impl AppGroupNostrRoutingComponent {
             transport_group_id,
             endpoints: self.relays.iter().cloned().map(TransportEndpoint).collect(),
             retained_since: None,
+        })
+    }
+
+    pub(crate) fn to_app_component_data(&self) -> Result<AppComponentData, AppError> {
+        Ok(AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: hex::decode(&self.data_hex)?,
         })
     }
 }

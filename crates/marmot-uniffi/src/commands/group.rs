@@ -76,6 +76,11 @@ pub struct CreateGroupOptionsFfi {
     /// The creator is always an admin.
     #[uniffi(default = [])]
     pub initial_admins: Vec<String>,
+    /// Initial group routing relays. `None` uses the app's configured relays.
+    /// The list is checked against the relay safety policy and refused whole
+    /// with `InvalidGroupRelays` if any entry fails.
+    #[uniffi(default = None)]
+    pub relays: Option<Vec<String>>,
 }
 
 /// Founding options for a new direct conversation. They never change a
@@ -86,12 +91,18 @@ pub struct DirectConversationOptionsFfi {
     /// and Welcome. Zero disables it and adds no founding capability
     /// requirement.
     pub disappearing_message_secs: u64,
+    /// Initial group routing relays for a newly created conversation. `None`
+    /// uses the app's configured relays. Ignored when an existing
+    /// conversation is reused.
+    #[uniffi(default = None)]
+    pub relays: Option<Vec<String>>,
 }
 
 impl From<DirectConversationOptionsFfi> for marmot_app::DirectConversationOptions {
     fn from(options: DirectConversationOptionsFfi) -> Self {
         Self {
             disappearing_message_secs: options.disappearing_message_secs,
+            relays: options.relays,
         }
     }
 }
@@ -115,6 +126,7 @@ impl From<CreateGroupOptionsFfi> for marmot_app::AppCreateGroupOptions {
             initial_image: options.initial_image.map(Into::into),
             disappearing_message_secs: options.disappearing_message_secs,
             initial_admins: options.initial_admins,
+            relays: options.relays,
             ..Default::default()
         }
     }
@@ -1176,6 +1188,28 @@ impl Marmot {
         Ok(summary.into())
     }
 
+    /// Admin-only replacement of the group's Nostr routing relays (mdk#1369).
+    /// `relays` is the complete new list, not a diff. It must hold one to 16
+    /// relays once duplicates are folded, and every entry must pass the relay
+    /// safety policy, or the whole list is rejected with `InvalidGroupRelays`.
+    /// An unchanged list is rejected the same way. A non-admin fails with
+    /// `NotGroupAdmin`. The Nostr group id is kept; the previous relays stay
+    /// subscribed for the retention window so members still reading them
+    /// follow the change.
+    pub async fn update_group_relays(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        relays: Vec<String>,
+    ) -> Result<SendSummaryFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .update_group_relays(&account_ref, &group_id, relays)
+            .await?
+            .into())
+    }
+
     /// After a group change fails with `GroupCatchingUp`, record that the user
     /// accepts the risk: this device may be behind its group, so the change can
     /// split the group for everyone. Retry the change afterwards. Admits one
@@ -2100,6 +2134,7 @@ mod tests {
                 peer.clone(),
                 DirectConversationOptionsFfi {
                     disappearing_message_secs: 300,
+                    ..Default::default()
                 },
             )
             .await

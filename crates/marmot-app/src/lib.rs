@@ -151,6 +151,7 @@ mod observability_tests;
 mod profile_publication;
 mod projection;
 mod relay_caps;
+pub use relay_caps::RelayWriteLimits;
 mod relay_event_limits;
 mod relay_health;
 mod relay_list_replication;
@@ -217,9 +218,9 @@ pub use runtime::{
     OnboardingRelayRepair, OnboardingRelayRepairMode, OnboardingRelayTag, OnboardingRelayTagChange,
     OnboardingRelayTagDisposition, OnboardingRelayTagRole, OnboardingRepairProposal,
     OnboardingSingleDeviceNotice, OnboardingSnapshot, OnboardingStatus, OnboardingStep,
-    OnboardingStepState, OnboardingSubscription, RelayFailure, RuntimeAccountAttentionSubscription,
-    RuntimeAccountError, RuntimeChatListSubscription, RuntimeChatListUpdate,
-    RuntimeChatsSubscription, RuntimeEventsSubscription, RuntimeGroupEvent,
+    OnboardingStepState, OnboardingSubscription, RelayFailure, RelayProbe, RelayProbeStatus,
+    RuntimeAccountAttentionSubscription, RuntimeAccountError, RuntimeChatListSubscription,
+    RuntimeChatListUpdate, RuntimeChatsSubscription, RuntimeEventsSubscription, RuntimeGroupEvent,
     RuntimeGroupStateSubscription, RuntimeMessageReceived, RuntimeMessageUpdate,
     RuntimeMessagesSubscription, RuntimeNotificationsSubscription, RuntimeProjectionUpdate,
     RuntimeRelayLivenessSubscription, RuntimeSharedServices, RuntimeTimelineMessageUpdate,

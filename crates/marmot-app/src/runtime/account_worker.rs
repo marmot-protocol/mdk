@@ -822,6 +822,11 @@ pub(crate) enum AccountWorkerCommand {
         disappearing_message_secs: u64,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
+    UpdateGroupRelays {
+        group_id: GroupId,
+        relays: Vec<String>,
+        respond: oneshot::Sender<Result<SendSummary, AppError>>,
+    },
     ReplaceEncryptedMediaBlobEndpoints {
         group_id: GroupId,
         endpoints: Vec<AppBlobEndpoint>,
@@ -8513,6 +8518,30 @@ fn account_worker_command_future<'a>(
             let result = client
                 .update_message_retention(&group_id, disappearing_message_secs)
                 .await;
+            if result.is_ok() {
+                publish_client_pending_projection_updates(
+                    client,
+                    events,
+                    account_id_hex,
+                    account_label,
+                );
+                publish_app_runtime_group_state_updated(
+                    Emit::Quiescent(client),
+                    events,
+                    account_id_hex,
+                    account_label,
+                    &group_id,
+                );
+            }
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
+        AccountWorkerCommand::UpdateGroupRelays {
+            group_id,
+            relays,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let result = client.update_group_relays(&group_id, relays).await;
             if result.is_ok() {
                 publish_client_pending_projection_updates(
                     client,
