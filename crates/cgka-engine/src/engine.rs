@@ -76,6 +76,10 @@ pub struct GroupLeafPqKeyInfo {
     pub carries_v2: bool,
     pub carries_v3: bool,
     pub advertises_push_v2: bool,
+    /// The epoch this leaf's slot was last filled, by an Add or this device's
+    /// join. An Update keeps it; a Commit that removes the leaf and adds
+    /// another at the same index starts a new one.
+    pub incarnation_epoch: u64,
 }
 
 /// Default ciphersuite. MLS-1.0 mandatory-to-implement; TLS-ish naming.
@@ -1394,6 +1398,7 @@ impl<S: StorageProvider> Engine<S> {
         roster: Option<&DeviceRosterV1>,
     ) -> Result<Vec<GroupLeafPqKeyInfo>, EngineError> {
         self.ensure_group_live(group_id)?;
+        let record = self.live_group_record(group_id)?;
         let named_scheme = roster.and_then(|_| self.device_tag_group_signature_scheme(group_id));
         self.with_mls_group(group_id, |mls_group| {
             let tag_scheme =
@@ -1440,6 +1445,10 @@ impl<S: StorageProvider> Engine<S> {
                     carries_v2,
                     carries_v3,
                     advertises_push_v2,
+                    incarnation_epoch: crate::reinit::leaf_incarnation_start(
+                        &record,
+                        leaf_index.u32(),
+                    ),
                 });
             }
             Ok(leaves)

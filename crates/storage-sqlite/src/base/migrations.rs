@@ -499,6 +499,8 @@ mod migration_0253_held_chat_avatars;
 mod migration_0254_peer_pq_key_pins;
 #[path = "migrations/0255_sign_in_pq_key.rs"]
 mod migration_0255_sign_in_pq_key;
+#[path = "migrations/0256_leaf_pq_key_incarnation.rs"]
+mod migration_0256_leaf_pq_key_incarnation;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1883,6 +1885,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0255_sign_in_pq_key",
         suspend_foreign_keys: &[],
         apply: migration_0255_sign_in_pq_key::apply,
+    },
+    Migration {
+        version: 256,
+        name: "0256_leaf_pq_key_incarnation",
+        suspend_foreign_keys: &[],
+        apply: migration_0256_leaf_pq_key_incarnation::apply,
     },
 ];
 

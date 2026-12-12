@@ -638,7 +638,9 @@ pub(crate) fn staged_removed_leaf_indices(staged: &openmls::group::StagedCommit)
     removed
 }
 
-fn leaf_incarnation_start(group: &Group, leaf_index: u32) -> u64 {
+/// The epoch `leaf_index`'s slot was last filled (`leaf_incarnations`), or
+/// the join epoch for a slot the map does not hold.
+pub(crate) fn leaf_incarnation_start(group: &Group, leaf_index: u32) -> u64 {
     group
         .leaf_incarnations
         .get(&leaf_index)
