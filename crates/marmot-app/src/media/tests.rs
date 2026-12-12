@@ -4000,3 +4000,428 @@ async fn limited_fetch_enforces_the_transport_download_limit() {
         "a body above the transport limit must be refused"
     );
 }
+
+// Paused clock advances straight through the startup DNS bound without wall-clock waits.
+#[tokio::test(start_paused = true)]
+async fn blossom_upload_dns_lookup_times_out_at_startup_bound() {
+    let never: super::blossom::DnsResolver = Arc::new(|_, _| Box::pin(std::future::pending()));
+    let bound = super::blossom::BLOSSOM_CANDIDATE_STARTUP_TIMEOUT;
+    let transport =
+        BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let keys = signing_keys();
+
+    let started = tokio::time::Instant::now();
+    let error = upload_encrypted_media(
+        media_upload_request(Some("http://localhost:9".to_owned())),
+        42,
+        &secret,
+        &keys,
+        operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
+        &transport,
+    )
+    .await
+    .expect_err("a stalled DNS lookup must fail at the startup bound");
+
+    assert!(
+        error.to_string().contains("media host DNS lookup failed"),
+        "{error:?}"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= bound && elapsed < bound + Duration::from_secs(1),
+        "elapsed={elapsed:?}"
+    );
+}
+
+// Paused clock advances straight through one shared startup bound without wall-clock waits.
+#[tokio::test(start_paused = true)]
+async fn blossom_concurrent_same_origin_uploads_all_fail_within_one_startup_bound() {
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let resolver_lookups = Arc::clone(&lookups);
+    let never: super::blossom::DnsResolver = Arc::new(move |_, _| {
+        resolver_lookups.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    });
+    let bound = super::blossom::BLOSSOM_CANDIDATE_STARTUP_TIMEOUT;
+    let transport =
+        BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let keys = signing_keys();
+
+    let started = tokio::time::Instant::now();
+    let results = futures::future::join_all((0..4).map(|_| {
+        upload_encrypted_media(
+            media_upload_request(Some("http://localhost:9".to_owned())),
+            42,
+            &secret,
+            &keys,
+            operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
+            &transport,
+        )
+    }))
+    .await;
+
+    for result in results {
+        let error = result.expect_err("each concurrent stalled DNS upload must fail at the bound");
+        assert!(
+            error.to_string().contains("media host DNS lookup failed"),
+            "{error:?}"
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= bound && elapsed < bound + Duration::from_secs(1),
+        "concurrent same-origin uploads serialized past one startup bound: elapsed={elapsed:?}"
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        1,
+        "expired lock waiters must not launch redundant DNS lookups"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blossom_upload_fails_over_past_stalled_dns_host() {
+    let (succeeding, _body) = spawn_hashing_upload_response(http_json_response("{}"));
+    let stalled_lookups = Arc::new(AtomicUsize::new(0));
+    let resolver_lookups = Arc::clone(&stalled_lookups);
+    let resolver: super::blossom::DnsResolver = Arc::new(move |domain, _port| {
+        assert_eq!(domain, "localhost", "only the stalled host should use DNS");
+        resolver_lookups.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    });
+    let transport = BlossomHttpTransport::for_test_with_resolver(
+        true,
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        resolver,
+    );
+    let endpoints = [
+        blossom_endpoint("http://localhost:9".to_owned()),
+        blossom_endpoint(succeeding.clone()),
+    ];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let keys = signing_keys();
+
+    let result = upload_encrypted_media(
+        media_upload_request(None),
+        42,
+        &secret,
+        &keys,
+        operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+        &transport,
+    )
+    .await
+    .expect("upload should fail over past the stalled DNS host");
+
+    assert_eq!(
+        stalled_lookups.load(Ordering::SeqCst),
+        1,
+        "upload must attempt DNS resolution for the stalled primary before failing over"
+    );
+    assert_eq!(result.attachments.len(), 1);
+    assert!(
+        result.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&succeeding),
+        "{}",
+        result.attachments[0].reference.locators[0].value
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blossom_concurrent_same_origin_uploads_both_fall_back_within_one_startup_bound() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fallback upload server");
+    let succeeding = format!("http://{}", listener.local_addr().expect("server addr"));
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut stream = BufReader::new(stream);
+                let mut content_length = 0_u64;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line
+                        .strip_prefix("content-length:")
+                        .or_else(|| line.strip_prefix("Content-Length:"))
+                    {
+                        content_length = value.trim().parse::<u64>().unwrap_or(0);
+                    }
+                }
+                let mut remaining = content_length;
+                let mut buffer = [0_u8; 8 * 1024];
+                while remaining > 0 {
+                    let take = remaining.min(buffer.len() as u64) as usize;
+                    if stream.read_exact(&mut buffer[..take]).is_err() {
+                        return;
+                    }
+                    remaining -= take as u64;
+                }
+                let _ = stream.get_mut().write_all(&http_json_response("{}"));
+            });
+        }
+    });
+    let stalled_lookups = Arc::new(AtomicUsize::new(0));
+    let resolver_lookups = Arc::clone(&stalled_lookups);
+    let resolver: super::blossom::DnsResolver = Arc::new(move |domain, _port| {
+        assert_eq!(domain, "localhost", "only the stalled host should use DNS");
+        resolver_lookups.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    });
+    let bound = Duration::from_secs(1);
+    let transport = BlossomHttpTransport::for_test_with_resolver(
+        true,
+        Duration::from_secs(60),
+        bound,
+        resolver,
+    );
+    let endpoints = [
+        blossom_endpoint("http://localhost:9".to_owned()),
+        blossom_endpoint(succeeding.clone()),
+    ];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let keys = signing_keys();
+
+    let started = tokio::time::Instant::now();
+    let (first, second) = tokio::join!(
+        upload_encrypted_media(
+            media_upload_request(None),
+            42,
+            &secret,
+            &keys,
+            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+            &transport,
+        ),
+        upload_encrypted_media(
+            media_upload_request(None),
+            42,
+            &secret,
+            &keys,
+            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+            &transport,
+        ),
+    );
+    let elapsed = started.elapsed();
+
+    for result in [first, second] {
+        let uploaded = result.expect("concurrent upload should fail over to fallback server");
+        assert_eq!(uploaded.attachments.len(), 1);
+        assert!(
+            uploaded.attachments[0].reference.locators[0]
+                .value
+                .starts_with(&succeeding),
+            "{}",
+            uploaded.attachments[0].reference.locators[0].value
+        );
+    }
+    // On a real clock two joined tasks can straddle a millisecond timer tick
+    // and start a second lookup just before the second deadline expires; the
+    // paused-clock test above asserts the exact single-lookup invariant.
+    let lookup_count = stalled_lookups.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&lookup_count),
+        "expected at least one stalled lookup and no unbounded retry loop, got {lookup_count}"
+    );
+    assert!(
+        elapsed >= bound && elapsed < bound * 2,
+        "both concurrent uploads must fall back within one startup budget: elapsed={elapsed:?}"
+    );
+}
+
+// Current-thread runtime allows pausing and advancing the clock after the OS lookup thread enters.
+#[tokio::test(flavor = "current_thread")]
+async fn blossom_dns_pool_bounds_stalled_lookups_and_skips_expired_waiters() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let lookup_calls = Arc::clone(&calls);
+    let pool = super::BoundedDnsLookupPool::new_with_lookup(
+        1,
+        Arc::new(move |_domain, port| {
+            let call = lookup_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])
+        }),
+    );
+
+    // Wait for the OS thread to enter the injected lookup before advancing the
+    // deadline so a slow scheduler cannot drop the caller before entry.
+    let lookup_bound = Duration::from_secs(10);
+    let pool1 = pool.clone();
+    let task1 = tokio::spawn(async move {
+        pool1
+            .lookup(
+                "stalled.example".into(),
+                443,
+                tokio::time::Instant::now() + lookup_bound,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("first lookup entered its OS thread")
+        .expect("entry channel did not drop");
+
+    tokio::time::pause();
+    tokio::time::advance(lookup_bound + Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    let err1 = tokio::time::timeout(Duration::from_secs(5), task1)
+        .await
+        .expect("held lookup timed out after deadline advance")
+        .expect("lookup1 task joined")
+        .expect_err("held lookup must time out");
+    assert!(
+        err1.to_string().contains("media host DNS lookup failed"),
+        "{err1:?}"
+    );
+
+    // While lookup 1 is still stuck in the OS thread, the single permit stays
+    // occupied and lookup 2 expires in the queue without starting.
+    let pool2 = pool.clone();
+    let task2 = tokio::spawn(async move {
+        pool2
+            .lookup(
+                "queued-expired.example".into(),
+                443,
+                tokio::time::Instant::now() + lookup_bound,
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(lookup_bound + Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    let err2 = tokio::time::timeout(Duration::from_secs(5), task2)
+        .await
+        .expect("queued lookup timed out after deadline advance")
+        .expect("lookup2 task joined")
+        .expect_err("queued lookup must time out while pool permit is held");
+    assert!(
+        err2.to_string().contains("media host DNS lookup failed"),
+        "{err2:?}"
+    );
+
+    // Release lookup 1: expired lookup 2 must never run, and a fresh lookup 3
+    // must acquire the freed permit and succeed.
+    release_tx.send(()).unwrap();
+    let addrs = pool
+        .lookup(
+            "fresh.example".into(),
+            443,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("fresh lookup succeeds once held lookup exits");
+    assert_eq!(
+        addrs,
+        vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "only the first and fresh lookups may run; the expired waiter must never start"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_dns_pool_exhaustion_does_not_block_blossom_lookups() {
+    assert!(
+        super::BoundedDnsLookupPool::blossom_and_profile_pools_are_distinct(),
+        "production Blossom and profile-image DNS lookups must use separate bounded pools"
+    );
+    let (succeeding, _body) = spawn_hashing_upload_response(http_json_response("{}"));
+    let server_port = reqwest::Url::parse(&succeeding)
+        .expect("fallback server URL")
+        .port_or_known_default()
+        .expect("fallback server port");
+
+    let (profile_entered_tx, profile_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let profile_entered_tx = Arc::new(std::sync::Mutex::new(Some(profile_entered_tx)));
+    let (profile_release_tx, profile_release_rx) = std::sync::mpsc::channel::<()>();
+    let profile_release_rx = Arc::new(std::sync::Mutex::new(profile_release_rx));
+    let profile_pool = super::BoundedDnsLookupPool::new_with_lookup(
+        1,
+        Arc::new(move |_domain, _port| {
+            if let Some(tx) = profile_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = profile_release_rx.lock().unwrap().recv();
+            Ok(Vec::new())
+        }),
+    );
+    let blossom_pool = super::BoundedDnsLookupPool::new_with_lookup(
+        1,
+        Arc::new(move |_domain, port| Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])),
+    );
+
+    let transport = BlossomHttpTransport::for_test_with_resolvers(
+        true,
+        Duration::from_secs(60),
+        Duration::from_secs(5),
+        blossom_pool.resolver(Duration::from_secs(5)),
+        profile_pool.resolver(Duration::from_secs(30)),
+    );
+
+    // Exhaust the 1-permit profile DNS pool and confirm its OS thread is
+    // actively holding the only permit before starting the Blossom upload.
+    let profile_transport = transport.clone();
+    let profile_task = tokio::spawn(async move {
+        super::blossom::fetch_profile_image_with_transport_and_origins(
+            "https://stalled-avatar.example/pic.jpg",
+            1024,
+            &profile_transport,
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), profile_entered_rx)
+        .await
+        .expect("profile lookup entered its OS thread")
+        .expect("profile entry channel did not drop");
+
+    // While the profile DNS pool has zero free permits, a Blossom upload that
+    // requires DNS resolution must still succeed immediately on its own pool.
+    let endpoints = [blossom_endpoint(format!("http://localhost:{server_port}"))];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let keys = signing_keys();
+    let uploaded = tokio::time::timeout(
+        Duration::from_secs(5),
+        upload_encrypted_media(
+            media_upload_request(None),
+            42,
+            &secret,
+            &keys,
+            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+            &transport,
+        ),
+    )
+    .await
+    .expect("Blossom DNS resolution must not wait behind an exhausted profile DNS pool")
+    .expect("Blossom upload should succeed on its own DNS pool");
+    assert_eq!(uploaded.attachments.len(), 1);
+
+    let _ = profile_release_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), profile_task)
+        .await
+        .expect("profile task exited after release");
+}

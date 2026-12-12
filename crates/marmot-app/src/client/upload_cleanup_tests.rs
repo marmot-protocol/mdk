@@ -2446,3 +2446,212 @@ async fn an_upload_overtaken_on_every_attempt_fails_as_stale_after_two_reuploads
         f.close().await;
     }
 }
+
+/// A stalled system DNS lookup must run outside Tokio's blocking pool so that
+/// even with a single blocking thread, a timed-out staged upload runs staging
+/// cleanup, returns its error to the host, and frees its media slot before the
+/// held OS lookup exits (`mdk#4148`).
+#[test]
+fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
+    // Current-thread runtime allows pausing and advancing the clock after the OS lookup thread enters.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let dns_pool = crate::media::BoundedDnsLookupPool::new_with_lookup(
+            1,
+            Arc::new(move |_domain, _port| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(Vec::new())
+            }),
+        );
+        let bound = std::time::Duration::from_secs(10);
+        let transport = crate::media::BlossomHttpTransport::for_test_with_resolver(
+            true,
+            std::time::Duration::from_secs(60),
+            bound,
+            dns_pool.resolver(bound),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let config = crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_blob_endpoints(true)
+            .with_device_groups(false);
+        let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+            .with_test_relay_client(relay)
+            .with_test_blossom_transport(transport);
+        let mut client = boxed(|| app.client("alice")).await.unwrap();
+        let group = boxed(|| client.create_group("stalled dns upload", &[]))
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        drop(client);
+        let (literal_url, _puts, server) =
+            gated_upload_endpoint(None, EndpointReplies::default()).await;
+        let runtime = crate::MarmotAppRuntime::new(app.clone());
+        runtime.accounts().reconcile().await.unwrap();
+
+        // Fill every media slot except the last one with held literal-IP uploads
+        // so the stalled-DNS upload takes the final slot and any slot leak
+        // immediately blocks the recovery upload below.
+        let held_count = crate::runtime::account_worker::MEDIA_HTTP_IN_FLIGHT_LIMIT - 1;
+        let mut held_gates = Vec::with_capacity(held_count);
+        let mut held_servers = Vec::with_capacity(held_count);
+        let mut held_uploads = Vec::with_capacity(held_count);
+        for index in 0..held_count {
+            let gate = Arc::new(UploadGate::default());
+            let (held_url, _puts, held_server) =
+                gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+            let entered = gate.entered.notified();
+            let upload_runtime = runtime.clone();
+            let upload_group = group.clone();
+            let task = tokio::spawn(async move {
+                upload_runtime
+                    .upload_media(
+                        "alice",
+                        &upload_group,
+                        crate::MediaUploadRequest {
+                            attachments: vec![crate::MediaUploadAttachmentRequest {
+                                file_name: format!("held-{index}.bin"),
+                                media_type: "application/octet-stream".into(),
+                                plaintext: vec![index as u8; 1024],
+                                dim: None,
+                                thumbhash: None,
+                            }],
+                            caption: None,
+                            send: false,
+                            blossom_server: Some(held_url),
+                            message_tags: Vec::new(),
+                        },
+                    )
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+                .await
+                .expect("held upload reached its PUT gate");
+            held_gates.push(gate);
+            held_servers.push(held_server);
+            held_uploads.push(task);
+        }
+
+        // Wait until the stalled DNS OS thread actually enters the lookup
+        // before advancing the deadline, so a starved runner cannot expire the
+        // upload before the thread starts.
+        let stalled_runtime = runtime.clone();
+        let stalled_group = group.clone();
+        let stalled_task = tokio::spawn(async move {
+            stalled_runtime
+                .upload_media(
+                    "alice",
+                    &stalled_group,
+                    crate::MediaUploadRequest {
+                        attachments: vec![crate::MediaUploadAttachmentRequest {
+                            file_name: "stalled.bin".into(),
+                            media_type: "application/octet-stream".into(),
+                            plaintext: vec![7; 1024],
+                            dim: None,
+                            thumbhash: None,
+                        }],
+                        caption: None,
+                        send: false,
+                        blossom_server: Some("http://localhost:9".into()),
+                        message_tags: Vec::new(),
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .expect("stalled DNS lookup actually ran on its dedicated thread")
+            .expect("entry channel did not drop");
+
+        tokio::time::pause();
+        tokio::time::advance(bound + std::time::Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        let stalled_err = tokio::time::timeout(std::time::Duration::from_secs(5), stalled_task)
+            .await
+            .expect("stalled DNS upload must fail and finish staging cleanup before lookup exits")
+            .expect("stalled upload task joined")
+            .expect_err("stalled DNS upload must fail");
+        assert!(
+            stalled_err
+                .to_string()
+                .contains("media host DNS lookup failed"),
+            "{stalled_err:?}"
+        );
+
+        // While the OS DNS thread and all other slots are STILL held, staging
+        // cleanup for the stalled upload must have run on Tokio's single
+        // blocking thread and the final media slot must be free again.
+        assert_eq!(
+            count(&fault_connection(&app), "outgoing_attachment_uploads"),
+            held_count as i64,
+            "staging cleanup must delete the stalled upload's row while the DNS thread is held"
+        );
+        assert_eq!(
+            media_files_on_disk(&app),
+            held_count,
+            "stalled upload's staged file must be removed while held uploads remain"
+        );
+
+        // Verify the last media slot came back by completing another upload to
+        // an ungated literal-IP server while all held uploads and the stalled
+        // DNS thread remain blocked.
+        let recovered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            runtime.upload_media(
+                "alice",
+                &group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "recovered.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        plaintext: vec![9; 1024],
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(literal_url),
+                    message_tags: Vec::new(),
+                },
+            ),
+        )
+        .await
+        .expect("last media slot must be free while the stalled DNS lookup is still held")
+        .expect("literal-IP upload succeeds while DNS thread is held");
+        assert_eq!(recovered.attachments.len(), 1);
+
+        // Release the held uploads and DNS thread cleanly before teardown.
+        for gate in &held_gates {
+            gate.release.add_permits(1);
+        }
+        for task in held_uploads {
+            task.await
+                .expect("held upload task joined")
+                .expect("held upload succeeded after release");
+        }
+        for held_server in held_servers {
+            held_server.abort();
+        }
+        let _ = release_tx.send(());
+        server.abort();
+        runtime.shutdown_and_close().await.unwrap();
+    });
+}
