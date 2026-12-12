@@ -3509,6 +3509,9 @@ dependencies = [
  "clap",
  "fs-private",
  "hex",
+ "hpke-rs",
+ "hpke-rs-crypto",
+ "hpke-rs-rust-crypto",
  "keyring-core",
  "marmot-account",
  "marmot-app",
@@ -3525,6 +3528,7 @@ dependencies = [
  "tokio",
  "transport-nostr-peeler",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]

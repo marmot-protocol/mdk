@@ -1543,6 +1543,21 @@ fn seam_tokens(target: TargetId) -> &'static [&'static [u8]] {
             b"\xe2\x80\xae",
             b"\xff\xff\xff\xff",
         ],
+        TargetId::PqWelcome => &[
+            b"\x64\x7a\x44\xc0",
+            b"\x01\x64\x7a",
+            b"\x00\x00\x00\x20",
+            b"\x00\x01",
+            b"\x01\x01",
+            b"\x40\x00",
+            b"\x80\x00\x00\x00",
+            b"\x00\x00\x00\x40",
+            b"blossom-v1",
+            b"https://blossom.example/",
+            b"\x00\x00\x00\x00\x00\x00\x00\x00",
+            b"\xff\xff\xff\xff",
+            b"\x0d\x01",
+        ],
     }
 }
 
