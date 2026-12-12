@@ -209,13 +209,16 @@ impl Marmot {
 
     /// Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in
     /// batched relay queries using MDK-selected relays for `account_ref`
-    /// (configured directory/default relays, the account's safe NIP-65 write
-    /// relays, and cached safe NIP-65 write relays for the requested peers,
-    /// queried in bounded waves of up to 16 endpoints), then return the
-    /// refreshed cached identity projections in input order.
-    /// Duplicates are preserved; invalid IDs become rows with
-    /// `account_id_hex = None` rather than failing the batch. Passing more
-    /// than 100 IDs fails with `InvalidCachedIdentityPage`.
+    /// (up to 16 trusted directory/default and account safe NIP-65 write relays
+    /// queried per endpoint for failure isolation, plus up to 32 author-scoped
+    /// cached peer NIP-65 write relays capped at 4 per peer and run up to 8 at
+    /// a time; peers past the 32-relay peer cap are still queried on trusted
+    /// relays), then return the refreshed cached identity projections in input
+    /// order. Refreshed profiles that are found are cached in the directory;
+    /// IDs with no profile returned are not added. Duplicates are preserved;
+    /// invalid IDs become rows with `account_id_hex = None` rather than failing
+    /// the batch. Empty input validates `account_ref` with no network I/O;
+    /// passing more than 100 IDs fails with `InvalidCachedIdentityPage`.
     pub async fn refresh_profiles(
         &self,
         account_ref: String,

@@ -845,6 +845,33 @@ pub(crate) fn latest_fresh_profiles_from_records(
     }
 }
 
+/// Incrementally fold fresh kind:0 profiles from one fetch reply into `acc`,
+/// keeping only the newest `(created_at, event_id)` candidate per author so
+/// multi-relay batch refreshes bound retained memory to one parsed profile per
+/// author instead of buffering every raw reply until the slowest relay ends.
+pub(crate) fn fold_fresh_profiles_from_records(
+    acc: &mut HashMap<String, (u64, String, UserProfileMetadata)>,
+    records: Vec<RelayEventRecord>,
+    freshness: DirectoryFreshness,
+) {
+    for record in records {
+        if record.event.kind != KIND_NOSTR_METADATA || !freshness.accepts(&record) {
+            continue;
+        }
+        let created_at = record.event.created_at;
+        let event_id = record.event.id.clone();
+        let Some((pubkey, profile)) = profile_from_record(record) else {
+            continue;
+        };
+        let replace = acc
+            .get(&pubkey)
+            .is_none_or(|(prev_ts, prev_id, _)| (created_at, &event_id) > (*prev_ts, prev_id));
+        if replace {
+            acc.insert(pubkey, (created_at, event_id, profile));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;

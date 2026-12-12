@@ -412,4 +412,20 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
         single_peer_outboxes, 4,
         "oversized peer NIP-65 list must be capped to 4 relays per author"
     );
+
+    // Also verify a failing peer outbox is isolated without discarding healthy replies.
+    *fetcher.failing_endpoint.lock().unwrap() = Some(failing_outbox);
+    *fetcher.failing_endpoint_kind.lock().unwrap() = Some(0);
+    let peer_fail_rows = runtime
+        .refresh_profiles_for_account_ids(
+            &alice.label,
+            &[peer_keys[1].0.clone(), slot31_peer_hex.clone()],
+        )
+        .await
+        .expect("a failing peer outbox must not discard healthy peer replies");
+    assert_eq!(peer_fail_rows.len(), 2);
+    assert_eq!(
+        peer_fail_rows[1].resolved_name.as_deref(),
+        Some("Tail Outbox Peer")
+    );
 }
