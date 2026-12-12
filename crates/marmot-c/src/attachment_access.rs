@@ -26,12 +26,14 @@ c_enum! {
         /// HEIC or another HEIF image.
         Heic,
         Avif,
-        /// MP4 or QuickTime video.
+        /// An MP4 or QuickTime container. Its tracks are not read: it may hold
+        /// video, audio only, or both.
         Mp4,
         /// MPEG-4 audio (M4A) or a raw AAC stream.
         M4a,
         Mp3,
-        /// Ogg (Vorbis or Opus) audio.
+        /// Ogg audio (Vorbis, Opus, FLAC or Speex). Other Ogg streams, such as
+        /// Theora video, are `Unknown`.
         Ogg,
         Wave,
         Pdf,
