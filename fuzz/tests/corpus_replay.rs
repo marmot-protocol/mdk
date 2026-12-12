@@ -904,12 +904,15 @@ fn nip19_references_corpus_replays_and_seeds_decode_as_named() {
 }
 
 /// Pins the verdict each seed's body gets, so a seed whose kind or open class
-/// flips no longer passes for the branch it was written for, and that the
-/// seeds named for a stopped reader stop inside what the sniffer reads.
+/// flips no longer passes for the branch it was written for. ZIP and
+/// disk-image seeds also pin how many reads the sniffer makes (a directory
+/// scan is a third read), and seeds named for a stopped reader pin the read
+/// they stop in: 0 is the head, 1 the ZIP tail or disk-image trailer, 2 the
+/// ZIP directory.
 #[test]
 fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
     use marmot_app::{AttachmentKind as K, AttachmentOpenClass as C, AttachmentVerification};
-    use marmot_fuzz::targets::attachment_sniff::decode_input;
+    use marmot_fuzz::targets::attachment_sniff::{decode_input, sniff_reads, sniff_stopping};
 
     let report = replay_corpus(TargetId::AttachmentSniff, &corpus_root())
         .expect("attachment_sniff corpus replay succeeds");
@@ -968,6 +971,25 @@ fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
         ("47", K::Apk, C::RunsCode, None),
         ("48", K::Zip, C::RunsCode, None),
         ("49", K::PlainText, C::Document, None),
+        ("50", K::Apk, C::RunsCode, None),
+        ("51", K::Zip, C::RunsCode, None),
+        ("52", K::Executable, C::RunsCode, None),
+        ("53", K::Apk, C::RunsCode, None),
+    ];
+    // Reads with each served whole: head, tail and directory for a ZIP whose
+    // directory is scanned; head and tail for one whose record is ambiguous,
+    // over the scan limit, ZIP64 or not ending at the record; head and
+    // trailer probe for a disk image.
+    let reads: &[(&str, usize)] = &[
+        ("21", 3),
+        ("22", 3),
+        ("23", 3),
+        ("24", 2),
+        ("25", 2),
+        ("26", 2),
+        ("27", 2),
+        ("28", 3),
+        ("37", 2),
     ];
     let seeds = seed_files("attachment_sniff");
     let regressions = std::fs::read_dir(corpus_root().join("attachment_sniff/regressions"))
@@ -996,21 +1018,42 @@ fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
         if name.contains("over_scan_limit") || name.contains("long_comment") {
             assert!(input.body.len() > MAX_INPUT_BYTES, "{name} widens its body");
         }
-        if name.contains("_stops_") || name.contains("_ends_early_") {
-            let len = input.body.len() as u64;
-            let stopped = marmot_app::sniff(len, |offset, out| {
-                if offset >= input.cutoff {
-                    return Ok::<_, std::convert::Infallible>((input.ends_early).then_some(0));
-                }
-                let start = usize::try_from(offset).expect("offset fits");
-                let read = out
-                    .len()
-                    .min(usize::try_from(input.cutoff - offset).expect("cutoff fits"))
-                    .min(input.body.len() - start);
-                out[..read].copy_from_slice(&input.body[start..start + read]);
-                Ok(Some(read))
-            });
-            assert_eq!(stopped, Ok(None), "{name} stops inside what is read");
+        if name.contains("over_scan_limit") {
+            let record = &input.body[input.body.len() - 22..];
+            let size = u32::from_le_bytes(record[12..16].try_into().expect("4 bytes"));
+            assert!(
+                record.starts_with(b"PK\x05\x06") && size > 256 * 1024,
+                "{name} ends in a record naming an over-limit directory"
+            );
+        }
+        if let Some((_, count)) = reads.iter().find(|(p, _)| name.starts_with(p)) {
+            assert_eq!(sniff_reads(&input.body).len(), *count, "{name}");
+        }
+        let stop_phase = [
+            ("_in_head", 0),
+            ("_in_tail", 1),
+            ("_at_trailer", 1),
+            ("_in_directory", 2),
+        ]
+        .iter()
+        .find(|(marker, _)| name.contains(marker))
+        .map(|(_, phase)| *phase);
+        if let Some(phase) = stop_phase {
+            let (stopped, attempted) = sniff_stopping(&input);
+            assert_eq!(stopped, None, "{name} stops before a verdict");
+            // Walk the whole-body reads in order: each one the stopped run
+            // began (asked for at the same offset and length) is a phase it
+            // reached.
+            let mut reached = None;
+            let mut from = 0;
+            for (index, request) in sniff_reads(&input.body).iter().enumerate() {
+                let Some(at) = attempted[from..].iter().position(|r| r == request) else {
+                    break;
+                };
+                reached = Some(index);
+                from += at + 1;
+            }
+            assert_eq!(reached, Some(phase), "{name} stops in read {phase}");
         }
     }
 }
