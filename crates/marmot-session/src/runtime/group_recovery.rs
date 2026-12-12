@@ -757,7 +757,14 @@ where
                     if !self.device_tag_key_settled()? {
                         continue;
                     }
-                    if self.key_package_announcement_group().is_some() {
+                    // The grant's KeyPackage must be in the group's suite,
+                    // signed by this device's leaf key there.
+                    let ciphersuite = self.session.group_ciphersuite_id(&record.group_id)?;
+                    if ciphersuite != DEFAULT_CIPHERSUITE_ID {
+                        if !self.secondary_publish_permitted(ciphersuite)? {
+                            continue;
+                        }
+                    } else if self.key_package_announcement_group().is_some() {
                         output.extend(self.announce_fresh_key_package_holding(held).await?);
                         if let Some(pending) = self
                             .session
@@ -768,9 +775,9 @@ where
                             continue;
                         }
                     }
-                    let mut key_package = self.publish_fresh_key_package().await?;
+                    let mut key_package = self.publish_fresh_key_package_for(ciphersuite).await?;
                     let event_id = self
-                        .key_package_maintenance_status()?
+                        .key_package_maintenance_status_for(ciphersuite)?
                         .and_then(|state| state.authored_event_id)
                         .ok_or_else(|| {
                             EngineError::Backend(
