@@ -10,13 +10,15 @@
 //! - `sniff` through a reader that returns short reads agrees with
 //!   `sniff_bytes` on the whole body, and never asks for a byte outside it
 //!   or for more than its documented head, tail and directory budget;
-//! - a reader that stops partway gives either no verdict or the same one;
+//! - a reader that stops partway, at an offset or at its Nth read (so a stop
+//!   can land in the ZIP tail or directory read, not only the head), gives
+//!   either no verdict or the same one;
 //! - `AttachmentVerification::of_bytes` names a recognized kind only from its
 //!   signature, never writes an image, audio, video or PDF under a name that
 //!   runs code, and always produces a bounded, display-safe file name.
 
 use marmot_app::{
-    AttachmentDeclaredMatch, AttachmentKind, AttachmentOpenClass, AttachmentVerification,
+    AttachmentDeclaredMatch, AttachmentKind, AttachmentOpenClass, AttachmentVerification, Sniffed,
     display_file_name, sniff, sniff_bytes,
 };
 
@@ -63,6 +65,9 @@ pub struct SniffInput {
     pub chunk: usize,
     /// The offset at which the stopping reader stops serving bytes.
     pub cutoff: u64,
+    /// The stopping reader also stops at its read with this index (counted
+    /// from 0) and every later one; 0 stops on the offset alone.
+    pub stop_after_reads: usize,
     /// Whether the stopping reader reports the end of the body (`Some(0)`)
     /// rather than that it stopped being available (`None`).
     pub ends_early: bool,
@@ -72,7 +77,7 @@ pub struct SniffInput {
 }
 
 /// Decodes an input: a flags byte (bit 0 widens the body, bit 1 ends early,
-/// bits 5..8 scale the cutoff), the read size, a 16-bit cutoff, a declared
+/// bits 2..5 stop at that read, bits 5..8 scale the cutoff), the read size, a 16-bit cutoff, a declared
 /// type index (one past [`DECLARED_TYPES`] reads it from the input), a
 /// length-prefixed name, the zero-run width when widened, a 16-bit split
 /// point, and the body.
@@ -102,6 +107,7 @@ pub fn decode_input(raw: &[u8]) -> SniffInput {
     SniffInput {
         chunk,
         cutoff,
+        stop_after_reads: usize::from((flags >> 2) & 7),
         ends_early: flags & 2 == 2,
         declared,
         name,
@@ -114,7 +120,7 @@ pub fn fuzz_attachment_sniff(raw: &[u8]) {
     let input = decode_input(raw);
     let whole = sniff_bytes(&input.body);
     check_streamed(&input.body, input.chunk, whole);
-    check_stopped(&input.body, input.cutoff, input.ends_early, whole);
+    check_stopped(&input, whole);
     check_verdict(&input.body, &input.declared, &input.name);
     check_display_name(&input.name);
 }
@@ -132,7 +138,7 @@ fn read_into(body: &[u8], offset: u64, out: &mut [u8], chunk: usize) -> usize {
     read
 }
 
-fn check_streamed(body: &[u8], chunk: usize, whole: marmot_app::Sniffed) {
+fn check_streamed(body: &[u8], chunk: usize, whole: Sniffed) {
     let len = body.len() as u64;
     let mut requested = 0_u64;
     let streamed = sniff(len, |offset, out| {
@@ -155,25 +161,72 @@ fn check_streamed(body: &[u8], chunk: usize, whole: marmot_app::Sniffed) {
     );
 }
 
-/// A body that stops being available (`None`) or ends early (`Some(0)`) at
-/// `cutoff` gives no verdict, or the whole body's when the sniffer never
-/// reached the cutoff.
-fn check_stopped(body: &[u8], cutoff: u64, ends_early: bool, whole: marmot_app::Sniffed) {
-    let len = body.len() as u64;
-    let stopped = sniff(len, |offset, out| {
-        if offset >= cutoff {
-            return Ok::<_, std::convert::Infallible>(if ends_early { Some(0) } else { None });
+/// One read the sniffer asked for: its offset and length.
+pub type ReadRequest = (u64, usize);
+
+/// Every read the sniffer asks for on `body` when each is served whole.
+pub fn sniff_reads(body: &[u8]) -> Vec<ReadRequest> {
+    let mut reads = Vec::new();
+    let _ = sniff(body.len() as u64, |offset, out| {
+        reads.push((offset, out.len()));
+        Ok::<_, std::convert::Infallible>(Some(read_into(body, offset, out, 0)))
+    });
+    reads
+}
+
+/// Sniffs the body through a reader that stops being available (`None`) or
+/// ends early (`Some(0)`) once a read reaches the cutoff or is the
+/// `stop_after_reads`th, and returns the verdict with every read asked for:
+/// when the verdict is `None`, the last one is where the body stopped.
+pub fn sniff_stopping(input: &SniffInput) -> (Option<Sniffed>, Vec<ReadRequest>) {
+    let mut reads = Vec::new();
+    let stopped = sniff(input.body.len() as u64, |offset, out| {
+        reads.push((offset, out.len()));
+        let by_count = input.stop_after_reads != 0 && reads.len() > input.stop_after_reads;
+        if offset >= input.cutoff || by_count {
+            return Ok::<_, std::convert::Infallible>(input.ends_early.then_some(0));
         }
-        let room = usize::try_from(cutoff - offset)
+        let room = usize::try_from(input.cutoff - offset)
             .unwrap_or(usize::MAX)
             .min(out.len());
-        let read = read_into(body, offset, &mut out[..room], 0);
-        Ok(Some(read))
+        Ok(Some(read_into(&input.body, offset, &mut out[..room], 0)))
     });
+    let stopped = match stopped {
+        Ok(stopped) => stopped,
+        Err(never) => match never {},
+    };
+    (stopped, reads)
+}
+
+/// A body cut short gives no verdict, or the whole body's when the sniffer
+/// never reached the cut.
+fn check_stopped(input: &SniffInput, whole: Sniffed) {
+    let (stopped, _) = sniff_stopping(input);
     assert!(
-        matches!(stopped, Ok(None)) || stopped == Ok(Some(whole)),
+        stopped.is_none() || stopped == Some(whole),
         "a body cut short gives no verdict or the whole body's"
     );
+}
+
+/// Whether the sniffer's head (its first 4 KiB) reads as text: after an
+/// optional byte-order mark, non-empty UTF-8, where a character the head cuts
+/// short counts only when the body goes on, with no control character but
+/// tab, line feed, form feed, carriage return and escape.
+fn head_is_text(body: &[u8]) -> bool {
+    let head = &body[..body.len().min(4096)];
+    let whole = head.len() == body.len();
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let text = match std::str::from_utf8(head) {
+        Ok(text) => text,
+        Err(error) if !whole && error.error_len().is_none() => {
+            std::str::from_utf8(&head[..error.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return false,
+    };
+    !head.is_empty()
+        && text
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\x0C' | '\r' | '\x1B'))
 }
 
 fn check_verdict(body: &[u8], declared: &str, name: &str) {
@@ -189,7 +242,7 @@ fn check_verdict(body: &[u8], declared: &str, name: &str) {
         AttachmentKind::Pdf => body.starts_with(b"%PDF-"),
         AttachmentKind::Zip | AttachmentKind::Apk => zip,
         AttachmentKind::Ogg => body.starts_with(b"OggS\0"),
-        AttachmentKind::PlainText => std::str::from_utf8(body).is_ok() || body.len() > 4096,
+        AttachmentKind::PlainText => head_is_text(body),
         _ => true,
     };
     assert!(signature, "a recognized kind comes from its signature");
