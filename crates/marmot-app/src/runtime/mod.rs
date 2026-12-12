@@ -1994,17 +1994,19 @@ impl MarmotAppRuntime {
     }
 
     /// Fetch and cache Nostr kind:0 profiles for up to [`crate::MAX_CACHED_IDENTITY_PAGE_SIZE`]
-    /// account IDs in batched relay queries using MDK-selected relays (configured
-    /// directory/default relays, `account_ref`'s cached safe NIP-65 write relays,
-    /// and cached safe NIP-65 write relays for the requested peers, queried in
-    /// bounded 16-endpoint waves), returning one refreshed
+    /// account IDs in batched relay queries using MDK-selected relays (up to 16
+    /// trusted directory/default and `account_ref` safe NIP-65 write relays
+    /// queried per endpoint for failure isolation, plus up to 32 author-scoped
+    /// cached peer NIP-65 write relays), returning one refreshed
     /// [`crate::CachedIdentityProjection`] row per input in order.
     pub async fn refresh_profiles_for_account_ids(
         &self,
         account_ref: &str,
         account_id_hexes: &[String],
     ) -> Result<Vec<crate::CachedIdentityProjection>, AppError> {
-        let account = self.accounts.resolve(account_ref)?;
+        let accounts = self.accounts.clone();
+        let account_ref = account_ref.to_owned();
+        let account = blocking_app_task(move || accounts.resolve(&account_ref)).await?;
         Ok(self
             .accounts
             .app

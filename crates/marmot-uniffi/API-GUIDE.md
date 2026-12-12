@@ -968,7 +968,7 @@ Fetch and cache an account's own Nostr kind:0 profile from `relays`. After this 
 
 **Current.**
 
-Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in batched relay queries using MDK-selected relays for `account_ref` (trusted directory/default relays plus the account's safe NIP-65 write relays queried for the batch, alongside cached peer NIP-65 write relays bounded to 4 per peer / 32 per batch and queried strictly for the authors who named each relay), returning one refreshed `CachedIdentityProjectionFfi` row per input in order. Duplicates are preserved and invalid IDs return rows with `account_id_hex = None` without aborting the batch. Empty input validates `account_ref` and returns immediately without network I/O; batches over 100 IDs fail with `InvalidCachedIdentityPage`.
+Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in batched relay queries using MDK-selected relays for `account_ref` (up to 16 trusted directory/default and account safe NIP-65 write relays queried per endpoint for failure isolation, alongside cached peer NIP-65 write relays bounded to 4 per peer / 32 per batch and queried strictly for the authors who named each relay; peers past the 32-relay peer cap are still queried on trusted relays), returning one refreshed `CachedIdentityProjectionFfi` row per input in order. Duplicates are preserved and invalid IDs return rows with `account_id_hex = None` without aborting the batch. Empty input validates `account_ref` and returns immediately without network I/O; batches over 100 IDs fail with `InvalidCachedIdentityPage`.
 
 ### `Marmot::user_relay_lists`
 

@@ -155,26 +155,25 @@ async fn refresh_profiles_batches_single_query_and_routes_to_write_and_peer_rela
     let requests = fetcher.requests.lock().unwrap();
     assert_eq!(
         requests.len(),
-        2,
-        "batch must issue 1 trusted-relay batch query plus 1 scoped peer-outbox query"
+        3,
+        "batch must issue 1 isolated query per trusted relay (2) plus 1 scoped peer-outbox query"
     );
 
-    let trusted_req = requests
+    let trusted_endpoints: Vec<&str> = requests
         .iter()
-        .find(|req| {
-            req.endpoints
-                .iter()
-                .any(|e| e.0 == "wss://default-dir.example")
+        .filter(|req| req.queries[0].authors == vec![peer_a.clone(), peer_b.clone()])
+        .map(|req| {
+            assert_eq!(
+                req.endpoints.len(),
+                1,
+                "each trusted relay must be queried in its own isolated job"
+            );
+            assert_eq!(req.queries.len(), 1);
+            assert_eq!(req.queries[0].kind, 0);
+            req.endpoints[0].0.as_str()
         })
-        .expect("trusted relay batch request");
-    assert_eq!(trusted_req.queries.len(), 1);
-    assert_eq!(trusted_req.queries[0].kind, 0);
-    assert_eq!(
-        trusted_req.queries[0].authors,
-        vec![peer_a.clone(), peer_b.clone()],
-        "trusted relays must receive sorted, deduplicated valid authors"
-    );
-    let trusted_endpoints: Vec<&str> = trusted_req.endpoints.iter().map(|e| e.0.as_str()).collect();
+        .collect();
+    assert_eq!(trusted_endpoints.len(), 2);
     assert!(trusted_endpoints.contains(&"wss://default-dir.example"));
     assert!(trusted_endpoints.contains(&"wss://alice-write.example"));
     assert!(
@@ -183,7 +182,7 @@ async fn refresh_profiles_batches_single_query_and_routes_to_write_and_peer_rela
     );
     assert!(
         !trusted_endpoints.contains(&"wss://peer-b-outbox.example"),
-        "peer outboxes must not be mixed into the trusted-relay wave"
+        "peer outboxes must not receive the full trusted-relay author batch"
     );
 
     let peer_req = requests
@@ -228,7 +227,7 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
         MarmotRelayPlane::new_with_directory_fetcher_for_test(None, relay, fetcher.clone(), false);
 
     // Seed alice with 18 safe NIP-65 write relays + 1 default = 19 trusted relays,
-    // which must chunk into 2 waves (16 + 3).
+    // which must be capped to 16 isolated single-endpoint trusted queries.
     let mut alice_entry = directory_record_with_name(&alice.account_id_hex, Some("Alice"), 1);
     alice_entry.relay_lists.nip65.relays = (0..18)
         .map(|r| format!("wss://alice-trusted-{r:02}.example"))
@@ -237,12 +236,13 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
         .save_directory_entry_for_test(&alice_entry)
         .unwrap();
 
-    // Seed 36 peers offering >32 distinct safe outboxes:
+    // Seed 36 peers (indices 0..35) offering >32 distinct safe outboxes:
     // - Peer 0 advertises 40 safe relays (attacker-sized NIP-65 list), capped to 4
     //   and filled round-robin (so its 2nd..4th relays do not starve peers 1..31).
     // - Peer 1 advertises a dead/hostile outbox that returns an error.
-    // - Peers 2..36 each advertise their own distinct primary outbox (plus secondary
-    //   relays), with peer 31's profile existing ONLY on its outbox relay.
+    // - Peers 2..35 each advertise their own distinct primary outbox (plus secondary
+    //   relays), with peer 2's profile on the default directory relay and peer 31's
+    //   profile existing ONLY on its outbox relay.
     let mut peer_keys = Vec::new();
     for _ in 0..36 {
         let keys = nostr::prelude::Keys::generate();
@@ -270,6 +270,18 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
             .save_directory_entry_for_test(&entry)
             .unwrap();
     }
+
+    let (peer2_hex, peer2_keys) = &peer_keys[2];
+    let signed_dir = nostr::prelude::EventBuilder::new(
+        nostr::prelude::Kind::Metadata,
+        r#"{"name":"dir","display_name":"Default Dir Peer"}"#,
+    )
+    .finalize(peer2_keys)
+    .expect("sign default dir peer metadata");
+    fetcher.events_by_endpoint.lock().unwrap().insert(
+        "wss://default-dir.example".to_owned(),
+        vec![NostrTransportEvent::from_nostr_event(&signed_dir).expect("transport event")],
+    );
 
     let (slot31_peer_hex, slot31_peer_keys) = &peer_keys[31];
     let slot31_outbox = "wss://peer-31-primary.example".to_owned();
@@ -310,19 +322,21 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
         .store(false, std::sync::atomic::Ordering::SeqCst);
     fetcher.requests.lock().unwrap().clear();
 
-    // Make peer 1's outbox fail: the batch must isolate that failure, keep
-    // peer 31's fetched profile, chunk trusted relays into 16 + 3 waves, and
-    // cap peer outboxes to 32 distinct endpoints filled round-robin (1 per peer
-    // before any peer's 2nd slot).
-    *fetcher.failing_endpoint.lock().unwrap() = Some(failing_outbox.clone());
+    // Make a trusted account write relay fail: because each trusted relay runs as
+    // its own isolated fetch job, peer 2's profile from wss://default-dir.example
+    // and peer 31's profile from its outbox must still be persisted and returned,
+    // while trusted relays are capped to 16 and peer outboxes to 32 round-robin.
+    *fetcher.failing_endpoint.lock().unwrap() = Some("wss://alice-trusted-00.example".to_owned());
     *fetcher.failing_endpoint_kind.lock().unwrap() = Some(0);
 
     let rows = runtime
         .refresh_profiles_for_account_ids(&alice.label, &requested)
         .await
-        .expect("a single failing peer outbox must not fail the batch");
+        .expect("a failing trusted write relay must not discard healthy directory replies");
 
     assert_eq!(rows.len(), 36);
+    assert_eq!(rows[2].account_id_hex.as_deref(), Some(peer2_hex.as_str()));
+    assert_eq!(rows[2].resolved_name.as_deref(), Some("Default Dir Peer"));
     assert_eq!(
         rows[31].account_id_hex.as_deref(),
         Some(slot31_peer_hex.as_str())
@@ -331,21 +345,22 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
 
     {
         let requests = fetcher.requests.lock().unwrap();
-        let trusted_waves: Vec<usize> = requests
+        let trusted_reqs: Vec<_> = requests
             .iter()
             .filter(|req| {
                 req.endpoints.iter().any(|e| {
                     e.0 == "wss://default-dir.example" || e.0.starts_with("wss://alice-trusted-")
                 })
             })
-            .map(|req| req.endpoints.len())
             .collect();
-        let mut sorted_waves = trusted_waves.clone();
-        sorted_waves.sort();
         assert_eq!(
-            sorted_waves,
-            vec![3, 16],
-            "19 trusted relays must be chunked into 16 + 3 waves"
+            trusted_reqs.len(),
+            16,
+            "19 trusted relays must be capped to 16 isolated single-endpoint trusted queries"
+        );
+        assert!(
+            trusted_reqs.iter().all(|req| req.endpoints.len() == 1),
+            "every trusted relay query must be isolated to one endpoint"
         );
 
         let peer_outbox_reqs: Vec<_> = requests

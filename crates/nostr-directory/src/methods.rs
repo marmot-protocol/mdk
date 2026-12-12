@@ -1092,37 +1092,25 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok(Some(current))
     }
 
-    async fn persist_refreshed_directory_profiles(
+    async fn persist_fetched_directory_profiles(
         &self,
-        account_ids: &[String],
         records: Vec<transport_nostr::DirectoryRelayEventRecord>,
-        remember_missing_users: bool,
     ) -> Result<usize, DirectoryError> {
         let profiles =
             latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
-        if !remember_missing_users && profiles.is_empty() {
+        let count = profiles.len();
+        if count == 0 {
             return Ok(0);
         }
-        {
-            let directory = self.clone();
-            let account_ids = if remember_missing_users {
-                account_ids.to_vec()
-            } else {
-                Vec::new()
-            };
-            let remembered = profiles.clone();
-            blocking_directory_task(move || {
-                for account_id in &account_ids {
-                    directory.remember_directory_user(account_id)?;
-                }
-                for (account_id, profile) in &remembered {
-                    directory.remember_directory_profile_if_newer(account_id, profile)?;
-                }
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(profiles.len())
+        let directory = self.clone();
+        blocking_directory_task(move || {
+            for (account_id, profile) in &profiles {
+                directory.remember_directory_profile_if_newer(account_id, profile)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(count)
     }
 
     async fn refresh_directory_profiles(
@@ -1136,8 +1124,22 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let records = self
             .fetch_events_for_account_ids(account_ids, KIND_NOSTR_METADATA, source_relays)
             .await?;
-        self.persist_refreshed_directory_profiles(account_ids, records, true)
-            .await
+        let profiles =
+            latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
+        let count = profiles.len();
+        let directory = self.clone();
+        let account_ids = account_ids.to_vec();
+        blocking_directory_task(move || {
+            for account_id in &account_ids {
+                directory.remember_directory_user(account_id)?;
+            }
+            for (account_id, profile) in &profiles {
+                directory.remember_directory_profile_if_newer(account_id, profile)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(count)
     }
 
     /// Fetch and cache a single account's own Nostr kind:0 profile from
@@ -1156,16 +1158,18 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
 
     /// Fetch and cache Nostr kind:0 profiles for up to [`MAX_CACHED_IDENTITY_PAGE_SIZE`]
     /// account IDs using MDK-selected relays for `account_id_hex`:
-    /// - Trusted relays (configured directory/default relays plus `account_id_hex`'s
-    ///   cached safe NIP-65 write relays) are queried for the full valid batch in
-    ///   bounded 16-endpoint waves.
+    /// - Trusted relays (up to 16 endpoints: configured directory/default relays
+    ///   plus `account_id_hex`'s cached safe NIP-65 write relays) are each queried
+    ///   individually for the full valid batch so one bad/over-budget relay cannot
+    ///   discard healthy replies from another trusted relay.
     /// - Cached peer NIP-65 write relays (at most `SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR`
     ///   per peer, filled round-robin up to 32 distinct peer relays) are queried
     ///   strictly for the authors that named each relay, preventing peer-relay
-    ///   correlation of unrelated identities.
-    /// - Individual fetch failures are isolated so a dead or hostile peer outbox
-    ///   cannot discard results from healthy relays; the call returns `Err` only if
-    ///   every attempted fetch fails.
+    ///   correlation of unrelated identities. Peers past the 32-relay peer cap are
+    ///   still queried on trusted relays.
+    /// - Individual per-relay fetch failures are isolated so a dead, unreadable,
+    ///   or hostile relay cannot discard results from healthy relays; the call
+    ///   returns `Err` only if every attempted fetch fails.
     ///
     /// Returns one cached identity projection row per input in order (duplicates
     /// preserved; invalid IDs become rows with `account_id_hex = None`).
@@ -1176,7 +1180,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     ) -> Result<Vec<CachedIdentityProjection>, DirectoryError> {
         use futures::stream::{self, StreamExt};
 
-        const MAX_TRUSTED_RELAYS_PER_WAVE: usize = 16;
+        const MAX_TRUSTED_RELAYS_PER_BATCH: usize = 16;
         const MAX_PEER_OUTBOX_RELAYS_PER_BATCH: usize = 32;
         const MAX_CONCURRENT_BATCH_FETCHES: usize = 8;
 
@@ -1285,9 +1289,15 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 }
             }
 
+            // Query each trusted relay as its own single-endpoint job so a bad,
+            // unreadable, or over-budget relay cannot discard valid profiles
+            // returned by another trusted relay in the same batch.
             let mut fetch_jobs: Vec<(Vec<String>, Vec<TransportEndpoint>)> = Vec::new();
-            for chunk in trusted_relays.chunks(MAX_TRUSTED_RELAYS_PER_WAVE) {
-                fetch_jobs.push((valid_ids.clone(), chunk.to_vec()));
+            for endpoint in trusted_relays
+                .into_iter()
+                .take(MAX_TRUSTED_RELAYS_PER_BATCH)
+            {
+                fetch_jobs.push((valid_ids.clone(), vec![endpoint]));
             }
             for endpoint in peer_relay_order {
                 if let Some(mut authors) = peer_relay_authors.remove(&endpoint) {
@@ -1333,8 +1343,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 {
                     return Err(err);
                 }
-                self.persist_refreshed_directory_profiles(&valid_ids, all_records, false)
-                    .await?;
+                self.persist_fetched_directory_profiles(all_records).await?;
             }
         }
         let directory = self.clone();
