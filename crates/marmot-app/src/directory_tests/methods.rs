@@ -392,13 +392,44 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
         );
     }
 
-    // Refreshing peer 0 alone (40 advertised outboxes) must still enforce the 4-relays-per-author cap.
+    // Refreshing peer 0 alone (40 advertised outboxes, plus an equivalent trailing-slash
+    // spelling of slot 0) must deduplicate equivalent URLs via `same_relay` so all 4
+    // distinct outboxes fit under the 4-relays-per-author cap and the 4th supplies the profile.
+    let (peer0_hex, peer0_keys) = &peer_keys[0];
+    let mut peer0_entry = directory_record_with_name(peer0_hex, None, 0);
+    peer0_entry.relay_lists.nip65.relays = vec![
+        "wss://peer-00-spam-00.example".to_owned(),
+        "wss://peer-00-spam-00.example/".to_owned(),
+        "wss://peer-00-spam-01.example".to_owned(),
+        "wss://peer-00-spam-02.example".to_owned(),
+        "wss://peer-00-spam-03.example".to_owned(),
+        "wss://peer-00-spam-04.example".to_owned(),
+    ];
+    app.directory()
+        .save_directory_entry_for_test(&peer0_entry)
+        .unwrap();
+    let signed_fourth = nostr::prelude::EventBuilder::new(
+        nostr::prelude::Kind::Metadata,
+        r#"{"name":"fourth","display_name":"Fourth Distinct Outbox"}"#,
+    )
+    .finalize(peer0_keys)
+    .expect("sign fourth outbox metadata");
+    fetcher.events_by_endpoint.lock().unwrap().insert(
+        "wss://peer-00-spam-03.example".to_owned(),
+        vec![NostrTransportEvent::from_nostr_event(&signed_fourth).expect("transport event")],
+    );
+
     fetcher.requests.lock().unwrap().clear();
     let single_rows = runtime
-        .refresh_profiles_for_account_ids(&alice.label, std::slice::from_ref(&peer_keys[0].0))
+        .refresh_profiles_for_account_ids(&alice.label, std::slice::from_ref(peer0_hex))
         .await
         .unwrap();
     assert_eq!(single_rows.len(), 1);
+    assert_eq!(
+        single_rows[0].resolved_name.as_deref(),
+        Some("Fourth Distinct Outbox"),
+        "equivalent trailing-slash URL must not burn a slot and starve the 4th distinct outbox"
+    );
     let single_peer_outboxes = fetcher
         .requests
         .lock()
@@ -410,10 +441,23 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
         .count();
     assert_eq!(
         single_peer_outboxes, 4,
-        "oversized peer NIP-65 list must be capped to 4 relays per author"
+        "oversized peer NIP-65 list must be capped to 4 distinct relays per author"
     );
 
-    // Also verify a failing peer outbox is isolated without discarding healthy replies.
+    // Also verify a failing peer outbox is isolated without discarding a fresh healthy reply
+    // (serve a newer profile with a new display name so this cannot pass from cache).
+    let newer_ts = nostr_sdk::prelude::Timestamp::from(signed.created_at.as_secs() + 10);
+    let signed_updated = nostr::prelude::EventBuilder::new(
+        nostr::prelude::Kind::Metadata,
+        r#"{"name":"tail","display_name":"Tail Outbox Updated"}"#,
+    )
+    .custom_created_at(newer_ts)
+    .finalize(slot31_peer_keys)
+    .expect("sign updated tail peer metadata");
+    fetcher.events_by_endpoint.lock().unwrap().insert(
+        slot31_outbox,
+        vec![NostrTransportEvent::from_nostr_event(&signed_updated).expect("transport event")],
+    );
     *fetcher.failing_endpoint.lock().unwrap() = Some(failing_outbox);
     *fetcher.failing_endpoint_kind.lock().unwrap() = Some(0);
     let peer_fail_rows = runtime
@@ -426,6 +470,6 @@ async fn refresh_profiles_isolates_failed_peer_outbox_and_enforces_wave_and_batc
     assert_eq!(peer_fail_rows.len(), 2);
     assert_eq!(
         peer_fail_rows[1].resolved_name.as_deref(),
-        Some("Tail Outbox Peer")
+        Some("Tail Outbox Updated")
     );
 }

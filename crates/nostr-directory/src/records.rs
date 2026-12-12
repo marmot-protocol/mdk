@@ -881,6 +881,42 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn fold_fresh_profiles_matches_latest_fresh_tie_break_and_unparsable_fallback() {
+        let pubkey = "aa".repeat(32);
+        let endpoint = vec![TransportEndpoint("wss://relay.example".to_owned())];
+        let make = |id: &str, created_at: u64, content: &str| RelayEventRecord {
+            endpoints: endpoint.clone(),
+            event: NostrTransportEvent {
+                id: id.to_owned(),
+                pubkey: pubkey.clone(),
+                created_at,
+                kind: KIND_NOSTR_METADATA,
+                tags: Vec::new(),
+                content: content.to_owned(),
+                sig: Some("00".repeat(64)),
+            },
+        };
+        let records = vec![
+            make("11".repeat(32).as_str(), 100, r#"{"name":"older-id"}"#),
+            make("22".repeat(32).as_str(), 100, r#"{"name":"winner-id"}"#),
+            make("33".repeat(32).as_str(), 200, "not-json"),
+            make("44".repeat(32).as_str(), 600, r#"{"name":"future-skew"}"#),
+        ];
+        let freshness = DirectoryFreshness::at(500, std::time::Duration::from_secs(0));
+        let expected = latest_fresh_profiles_from_records(records.clone(), freshness).value;
+        let mut folded = HashMap::new();
+        for record in records {
+            fold_fresh_profiles_from_records(&mut folded, vec![record], freshness);
+        }
+        let actual: HashMap<String, UserProfileMetadata> = folded
+            .into_iter()
+            .map(|(k, (_, _, profile))| (k, profile))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual[&pubkey].name.as_deref(), Some("winner-id"));
+    }
+
     /// The `matched_field` / `match_quality` wire strings are a published
     /// contract: `wn users search --json` emits them and scripts parse them
     /// back. They must survive any change to how the two are modelled in
