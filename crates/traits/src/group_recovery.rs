@@ -10,8 +10,13 @@ use serde::{Deserialize, Serialize};
 pub const MAX_GROUP_RECOVERY_BODY_BYTES: usize = 128 * 1024;
 /// Bound on the opaque MLS group identifier (not a transport routing id).
 pub const MAX_GROUP_RECOVERY_GROUP_ID_BYTES: usize = 1024;
-/// Maximum dedicated recovery KeyPackage TLS payload.
-pub const MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES: usize = 16 * 1024;
+/// Maximum dedicated recovery KeyPackage TLS payload. A `0x0020` KeyPackage
+/// from a device in a post-quantum device group measures 16,404 bytes
+/// (mdk#4238): its leaf carries `0x8009`, `0x8011` and an ML-DSA-44 device
+/// tag, and the package `0x8014`. This leaves room for the larger ML-DSA-65
+/// and -87 suites; [`MAX_GROUP_RECOVERY_BODY_BYTES`] still bounds the whole
+/// body.
+pub const MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES: usize = 32 * 1024;
 /// Upper bound on encoded recovery device signatures across classical (64 B
 /// Ed25519) and post-quantum (up to 4,627 B ML-DSA-87) ciphersuites.
 pub const MAX_GROUP_RECOVERY_SIGNATURE_BYTES: usize = 8 * 1024;

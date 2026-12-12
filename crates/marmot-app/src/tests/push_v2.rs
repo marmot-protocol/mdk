@@ -2302,6 +2302,7 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
         &carol_tokens,
         &carol_tombs,
         &carol.account_id_hex,
+        cgka_traits::DEFAULT_CIPHERSUITE_ID,
         group.as_slice().len(),
     )
     .unwrap();

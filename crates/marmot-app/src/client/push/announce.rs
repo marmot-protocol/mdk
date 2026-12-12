@@ -915,8 +915,13 @@ impl AppClient {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let content =
-                self.build_push_announce_v2(group_id, &own_v2, &held_v2, &tombstones_v2)?;
+            let content = self.build_push_announce_v2(
+                group_id,
+                ctx.ciphersuite_id,
+                &own_v2,
+                &held_v2,
+                &tombstones_v2,
+            )?;
             let (event, summary) = self
                 .send_app_event(
                     group_id,
@@ -1084,6 +1089,7 @@ impl AppClient {
     pub(super) fn build_push_announce_v2(
         &self,
         group_id: &GroupId,
+        ciphersuite: u16,
         own: &[notifications::StoredGroupPushTokenV2],
         held: &[notifications::StoredGroupPushTokenV2],
         tombstones: &[notifications::StoredPushTokenTombstoneV2],
@@ -1098,6 +1104,7 @@ impl AppClient {
             held,
             tombstones,
             &sender_hex,
+            ciphersuite,
             group_id.as_slice().len(),
         )?;
         tracing::debug!(

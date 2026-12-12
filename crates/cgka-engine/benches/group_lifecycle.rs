@@ -12,6 +12,18 @@
 //! ```sh
 //! cargo bench -p cgka-engine --bench group_lifecycle
 //! ```
+//!
+//! With `--features pq-ciphersuites-experimental` it also runs the
+//! `pq_group_lifecycle` cases, which repeat create, join, send, ingest and a
+//! blanked-tree self-update on `0x0020`
+//! (`MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`) beside
+//! `0x0001`, so the two suites' costs compare on one machine (mdk#4238).
+//! `MDK_PQ_LIFECYCLE_ONLY=1` runs only those:
+//!
+//! ```sh
+//! MDK_PQ_LIFECYCLE_ONLY=1 cargo bench -p cgka-engine --bench group_lifecycle \
+//!     --features pq-ciphersuites-experimental
+//! ```
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1074,6 +1086,213 @@ fn bench_canonical_advance_with_history(c: &mut Criterion) {
     group.finish();
 }
 
+// ── post-quantum (0x0020) ───────────────────────────────────────────────────
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+mod post_quantum {
+    use super::*;
+    use cgka_engine::account_identity_proof::{
+        AccountIdentityProofV3Request, AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
+    };
+    use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE, OsEntropy};
+    use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN};
+
+    const PQ: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+    const SUITES: [(&str, Ciphersuite); 2] = [("0x0001", DEFAULT_CIPHERSUITE), ("0x0020", PQ)];
+
+    struct BenchV3Signer {
+        classical: SigningKey,
+        pq: MlDsa44ProofKeyPair,
+    }
+
+    impl AccountIdentityProofV3Signer for BenchV3Signer {
+        fn pq_public_key(&self) -> [u8; ML_DSA_44_PUBLIC_KEY_LEN] {
+            self.pq.public_key()
+        }
+
+        fn sign_classical_v3_proof(
+            &self,
+            request: &AccountIdentityProofV3Request,
+        ) -> Result<[u8; 64], String> {
+            let signature = self
+                .classical
+                .sign_prehash(&request.proof_event_id()?)
+                .map_err(|e| e.to_string())?;
+            Ok(signature.to_bytes())
+        }
+
+        fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_LEN], String> {
+            self.pq.sign_hedged(tbs, &OsEntropy)
+        }
+    }
+
+    /// An engine on `suite` carrying both account proofs, as a post-quantum
+    /// chat requires.
+    fn build(identity: &[u8], suite: Ciphersuite) -> Engine<SqliteAccountStorage> {
+        let seed: [u8; 32] = Sha256::digest(identity).into();
+        EngineBuilder::new(SqliteAccountStorage::in_memory().unwrap())
+            .identity(pad32(identity))
+            .account_identity_proof_signer(proof_signer(identity))
+            .account_identity_proof_v3_signer(Arc::new(BenchV3Signer {
+                classical: signing_key(identity),
+                pq: MlDsa44ProofKeyPair::from_seed(seed),
+            }))
+            .protocol_profile(ProtocolProfile::Current)
+            .ciphersuite(suite)
+            .peeler(Box::new(BenchPeeler))
+            .build()
+            .expect("build bench engine")
+    }
+
+    fn key_packages(label: &str, suite: Ciphersuite, count: usize) -> Vec<KeyPackage> {
+        (0..count)
+            .map(|index| {
+                build(format!("{label}-{index}").as_bytes(), suite)
+                    .fresh_key_package_for_ciphersuite(suite)
+                    .expect("mint invitee key package")
+            })
+            .collect()
+    }
+
+    fn create(
+        engine: &mut Engine<SqliteAccountStorage>,
+        suite: Ciphersuite,
+        members: Vec<KeyPackage>,
+    ) -> (GroupId, Vec<OutboundWelcome>) {
+        let (group_id, result) = engine
+            .create_group_with_ciphersuite(create_request(members), suite)
+            .expect("create_group succeeds");
+        let SendResult::FoundingGroupCreated { welcomes } = result else {
+            panic!("expected FoundingGroupCreated");
+        };
+        (group_id, welcomes)
+    }
+
+    /// Alice and bob in a two-member group on `suite`.
+    fn joined_pair(
+        seed: &[u8],
+        suite: Ciphersuite,
+    ) -> (
+        Engine<SqliteAccountStorage>,
+        Engine<SqliteAccountStorage>,
+        GroupId,
+    ) {
+        let mut alice = build(&[seed, b"-alice"].concat(), suite);
+        let mut bob = build(&[seed, b"-bob"].concat(), suite);
+        let bob_kp = bob
+            .fresh_key_package_for_ciphersuite(suite)
+            .expect("mint bob key package");
+        let (group_id, outbound) = create(&mut alice, suite, vec![bob_kp]);
+        let welcome = seal_and_bind(&mut alice, &outbound).remove(0);
+        let unsealed = raw_unseal(&welcome);
+        bob.join_welcome(welcome, unsealed).expect("bob joins");
+        (alice, bob, group_id)
+    }
+
+    fn send_app_message(
+        alice: &mut Engine<SqliteAccountStorage>,
+        group_id: &GroupId,
+    ) -> TransportMessage {
+        let SendResult::ApplicationMessage { msg, .. } = alice
+            .send(SendIntent::AppMessage {
+                group_id: group_id.clone(),
+                payload: app_payload_for(alice),
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .expect("app send succeeds")
+        else {
+            panic!("expected ApplicationMessage");
+        };
+        msg
+    }
+
+    fn short(group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>) {
+        group.warm_up_time(std::time::Duration::from_millis(200));
+        group.measurement_time(std::time::Duration::from_millis(500));
+        group.sample_size(10);
+    }
+
+    pub(super) fn bench(c: &mut Criterion) {
+        let mut group = c.benchmark_group("pq_group_lifecycle");
+        short(&mut group);
+        for (label, suite) in SUITES {
+            for invitees in [1_usize, 8, 32] {
+                let members = key_packages("bench-pq-invitee", suite, invitees);
+                let mut alice = build(b"bench-pq-alice-create", suite);
+                group.bench_function(format!("create_group/{label}/{invitees} invitees"), |b| {
+                    b.iter(|| create(&mut alice, suite, members.clone()).0);
+                });
+            }
+
+            // A join consumes its Welcome, so each iteration founds a fresh
+            // group for bob outside the timed region.
+            let mut bob = build(b"bench-pq-bob-join", suite);
+            let bob_kp = bob
+                .fresh_key_package_for_ciphersuite(suite)
+                .expect("mint bob key package");
+            let mut alice = build(b"bench-pq-alice-join", suite);
+            group.bench_function(format!("join_welcome/{label}"), |b| {
+                b.iter_batched(
+                    || {
+                        let (_, outbound) = create(&mut alice, suite, vec![bob_kp.clone()]);
+                        let welcome = seal_and_bind(&mut alice, &outbound).remove(0);
+                        let unsealed = raw_unseal(&welcome);
+                        (welcome, unsealed)
+                    },
+                    |(welcome, unsealed)| {
+                        bob.join_welcome(welcome, unsealed).expect("join succeeds")
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+
+            // Sending alone runs alice's sender ratchet ahead of bob, so the
+            // ingest case takes its own pair, where bob reads every message.
+            let (mut alice, _bob, group_id) = joined_pair(b"bench-pq-app-send", suite);
+            group.bench_function(format!("send_app_message/{label}"), |b| {
+                b.iter(|| send_app_message(&mut alice, &group_id));
+            });
+            let (mut alice, mut bob, group_id) = joined_pair(b"bench-pq-app-ingest", suite);
+            group.bench_function(format!("ingest_app_message/{label}"), |b| {
+                b.iter_batched(
+                    || send_app_message(&mut alice, &group_id),
+                    |message| {
+                        let outcome = bob.ingest(message).expect("ingest succeeds");
+                        assert_eq!(outcome, IngestOutcome::Processed);
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+
+            // Right after founding, alice's UpdatePath encrypts to every
+            // other member: the largest Commit a group this size produces.
+            for members in [16_usize, 64] {
+                let mut alice = build(b"bench-pq-alice-commit", suite);
+                let others = key_packages("bench-pq-commit-member", suite, members - 1);
+                let (group_id, _) = create(&mut alice, suite, others);
+                group.bench_function(
+                    format!("self_update_blanked_tree/{label}/{members} members"),
+                    |b| {
+                        b.iter(|| {
+                            let SendResult::GroupEvolution { pending, .. } = alice
+                                .send(SendIntent::SelfUpdate {
+                                    group_id: group_id.clone(),
+                                })
+                                .expect("self-update succeeds")
+                            else {
+                                panic!("expected GroupEvolution");
+                            };
+                            alice.publish_failed(pending).expect("roll back");
+                        });
+                    },
+                );
+            }
+        }
+        group.finish();
+    }
+}
+
 fn main() {
     let mut criterion = Criterion::default().configure_from_args();
     // Release-profile CPU comparisons need a successful scoped create_group
@@ -1081,6 +1300,9 @@ fn main() {
     // registration, so a Criterion filter alone still runs them.
     if std::env::var_os("MDK_RELEASE_PROFILE_CPU_ONLY").is_some() {
         bench_create_group(&mut criterion);
+    } else if std::env::var_os("MDK_PQ_LIFECYCLE_ONLY").is_some() {
+        #[cfg(feature = "pq-ciphersuites-experimental")]
+        post_quantum::bench(&mut criterion);
     } else {
         report_storage_format_sizes(&mut criterion);
         bench_create_group(&mut criterion);
@@ -1092,6 +1314,8 @@ fn main() {
         bench_app_message_ingest(&mut criterion);
         bench_rejoin_welcome_with_history(&mut criterion);
         bench_canonical_advance_with_history(&mut criterion);
+        #[cfg(feature = "pq-ciphersuites-experimental")]
+        post_quantum::bench(&mut criterion);
     }
     criterion.final_summary();
 }

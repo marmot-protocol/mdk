@@ -37,6 +37,8 @@ mod peer_pq_keys;
 mod pq_creator_selection;
 mod pq_push_v2_readiness;
 mod pq_welcome;
+#[cfg(feature = "pq-ciphersuites-experimental")]
+mod pq_wire_sizes;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
 mod push_announce;

@@ -593,23 +593,10 @@ pub fn sealed_welcome_event_len(welcome: &OutboundWelcome) -> usize {
         if crate::pq_welcome::validate_wrap_target(pq_wrap).is_err() {
             return 0;
         }
-        let Ok(bin_len) = crate::pq_welcome::pq_welcome_v1_encoded_len(
+        return pq_welcome_event_len(
             welcome.payload.ciphertext.len(),
             metadata.ratchet_tree_reference.as_ref(),
-        ) else {
-            return 0;
-        };
-        let author = PublicKey::from_slice(&WIDTH_PROBE_KEY).expect("the generator is a valid key");
-        let mut rumor = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
-            "A".repeat(bin_len.div_ceil(3) * 4),
-        )
-        .custom_created_at(NostrTimestamp::from_secs(1_000_000_000))
-        .finalize_unsigned(author);
-        rumor.ensure_id();
-        let rumor_len = rumor.as_json().len();
-        let seal_len = SEAL_JSON_OVERHEAD + nip44_payload_len(rumor_len);
-        return WRAP_JSON_OVERHEAD + nip44_payload_len(seal_len);
+        );
     }
     // Any valid x-only key and a ten-digit time serialize to the same width
     // as the real ones. Building the real rumor gets JSON escaping right.
@@ -617,6 +604,32 @@ pub fn sealed_welcome_event_len(welcome: &OutboundWelcome) -> usize {
     let Ok(mut rumor) = welcome_rumor(&welcome.payload, metadata, 1_000_000_000, author) else {
         return 0;
     };
+    rumor.ensure_id();
+    let rumor_len = rumor.as_json().len();
+    let seal_len = SEAL_JSON_OVERHEAD + nip44_payload_len(rumor_len);
+    WRAP_JSON_OVERHEAD + nip44_payload_len(seal_len)
+}
+
+/// Exact JSON byte length of the kind-1059 event that carries an MLS Welcome
+/// of `mls_welcome_len` bytes in a kind 442 `MarmotPqWelcomeV1` rumor, with
+/// `ratchet_tree` when the Welcome names its tree by reference: what
+/// [`sealed_welcome_event_len`] returns for a Welcome bound to a `0x8014`
+/// wrap key. `0` when the length is out of range.
+pub fn pq_welcome_event_len(
+    mls_welcome_len: usize,
+    ratchet_tree: Option<&RatchetTreeReference>,
+) -> usize {
+    let Ok(bin_len) = crate::pq_welcome::pq_welcome_v1_encoded_len(mls_welcome_len, ratchet_tree)
+    else {
+        return 0;
+    };
+    let author = PublicKey::from_slice(&WIDTH_PROBE_KEY).expect("the generator is a valid key");
+    let mut rumor = EventBuilder::new(
+        Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+        "A".repeat(bin_len.div_ceil(3) * 4),
+    )
+    .custom_created_at(NostrTimestamp::from_secs(1_000_000_000))
+    .finalize_unsigned(author);
     rumor.ensure_id();
     let rumor_len = rumor.as_json().len();
     let seal_len = SEAL_JSON_OVERHEAD + nip44_payload_len(rumor_len);

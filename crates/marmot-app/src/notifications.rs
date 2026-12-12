@@ -4329,6 +4329,8 @@ pub(crate) mod push_v2 {
 }
 
 mod lists;
+#[cfg(all(test, feature = "pq-ciphersuites-experimental"))]
+pub(crate) use lists::PUSH_GOSSIP_EVENT_MAX_BYTES;
 pub(crate) use lists::{
     PushGossipLists, push_announce, push_announce_v2, push_gossip_lists, push_gossip_lists_v2,
 };

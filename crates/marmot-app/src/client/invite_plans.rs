@@ -131,71 +131,232 @@ pub(crate) fn nip44_payload_len(plaintext_len: usize) -> usize {
 /// the 3,836-byte proof and its app-data dictionary framing, rounded up.
 const V3_PROOF_LEAF_BYTES: usize = 3_900;
 
+/// Which ciphersuite's wire sizes an invite estimate assumes.
+///
+/// Post-quantum (`0x0020`) Commits and Welcomes are several times larger than
+/// classical ones and grow differently, so each has its own constants. The
+/// post-quantum ones are fitted to `tests/fixtures/pq_wire_sizes.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InviteSizeModel {
+    /// The default `0x0001` suite.
+    Classical,
+    /// Every other suite: ML-KEM/X25519 HPKE keys and ML-DSA signatures.
+    PostQuantum,
+}
+
+impl InviteSizeModel {
+    /// The model for a group on `ciphersuite`. A suite other than the classical
+    /// default takes the post-quantum model, whose estimates are larger.
+    pub(crate) fn for_ciphersuite(ciphersuite: u16) -> Self {
+        if ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+            Self::Classical
+        } else {
+            Self::PostQuantum
+        }
+    }
+}
+
+/// The tree an invite adds to, as size estimates see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InviteTree {
+    pub model: InviteSizeModel,
+    /// Members, one per leaf.
+    pub leaves: usize,
+    /// Leaf slots: one past the highest leaf index.
+    pub leaf_slots: usize,
+    /// Leaves that will carry a `0x8011` proof in the Welcome.
+    pub v3_leaves: usize,
+}
+
+/// Post-quantum Commit framing: signature, confirmation tag, the committer's
+/// leaf with its `0x8011` proof, and the UpdatePath's fixed parts.
+const PQ_COMMIT_BASE_BYTES: usize = 11_560;
+/// One X-Wing HPKE ciphertext of a path secret in the UpdatePath.
+const PQ_PATH_SECRET_BYTES: usize = 1_190;
+/// One UpdatePath node: its X-Wing public key and framing.
+const PQ_PATH_NODE_BYTES: usize = 1_222;
+/// An Add proposal's framing around its KeyPackage.
+const PQ_ADD_PROPOSAL_BYTES: usize = 8;
+/// An ML-DSA-44 device tag (`0x800f`) on the committer's leaf: the
+/// 2,484-byte tag and its framing.
+const PQ_DEVICE_TAG_LEAF_BYTES: usize = 2_500;
+/// A Welcome's GroupInfo, signature and framing.
+const PQ_WELCOME_BASE_BYTES: usize = 4_000;
+/// An existing leaf in a Welcome's ratchet tree: its `0x8011` proof, ML-DSA-44
+/// key and signature, X-Wing key, and an allowance for a device tag.
+const PQ_WELCOME_LEAF_BYTES: usize = 9_060 + PQ_DEVICE_TAG_LEAF_BYTES;
+/// A ratchet-tree parent node: its X-Wing key, parent hash and framing.
+const PQ_WELCOME_PARENT_BYTES: usize = 1_280;
+/// What a KeyPackage carries that its leaf in the tree does not (init key,
+/// KeyPackage signature, `0x8014` wrap key), less the joiner's
+/// EncryptedGroupSecrets: a new leaf adds its KeyPackage's length minus this.
+const PQ_WELCOME_KP_NOT_IN_TREE_BYTES: usize = 3_400;
+/// A tree-free Welcome's GroupInfo, signature and framing.
+const PQ_REFERENCE_WELCOME_BASE_BYTES: usize = 3_200;
+/// One joiner's EncryptedGroupSecrets: an X-Wing ciphertext and its secrets.
+const PQ_GROUP_SECRETS_BYTES: usize = 1_400;
+/// Room for a ratchet-tree reference's hash, size, expiry and locators.
+const PQ_TREE_REFERENCE_BYTES: usize = 1_024;
+
+/// Leaf slots a tree of `leaves` members in `slots` slots (one past its
+/// highest leaf index) spans once `added` leaves join: an Add fills blank
+/// slots before it widens the tree.
+fn leaf_slots_after(leaves: usize, slots: usize, added: usize) -> usize {
+    slots.max(leaves.saturating_add(added)).max(2)
+}
+
 /// Conservative Nostr kind-445 event JSON byte bound for an MLS `Add` Commit
-/// covering `batch_kp_lens` appended onto a tree with `existing_leaves` leaves.
+/// covering `batch_kp_lens` appended onto a tree with `existing_leaves`
+/// members in `tree_leaf_slots` leaf slots. Removals leave blank slots, so
+/// the slots, not the members, bound the UpdatePath's depth.
+///
+/// A post-quantum UpdatePath carries one ciphertext per node in the
+/// committer's copath resolutions, which is every other existing leaf right
+/// after a founding create, so the estimate assumes that blanked tree.
 pub(crate) fn estimate_add_commit_json_bytes(
+    model: InviteSizeModel,
     existing_leaves: usize,
+    tree_leaf_slots: usize,
     batch_kp_lens: &[usize],
     has_admin_extension_update: bool,
 ) -> usize {
-    let total_leaves = existing_leaves.saturating_add(batch_kp_lens.len()).max(2);
-    let tree_depth = (total_leaves.ilog2() as usize).saturating_add(1);
-    let kp_bytes: usize = batch_kp_lens
-        .iter()
-        .map(|len| len.saturating_add(144))
-        .sum();
-    let update_path_bytes = tree_depth.saturating_mul(260);
+    let total_leaves = leaf_slots_after(existing_leaves, tree_leaf_slots, batch_kp_lens.len());
     let extension_bytes = if has_admin_extension_update { 512 } else { 0 };
-    let mls_bytes = 640_usize
-        .saturating_add(kp_bytes)
-        .saturating_add(update_path_bytes)
-        // The committer's UpdatePath leaf carries this client's `0x8011` proof.
-        .saturating_add(V3_PROOF_LEAF_BYTES)
-        .saturating_add(extension_bytes);
-    group_event_json_len_bound(mls_bytes)
+    let mls_bytes = match model {
+        InviteSizeModel::Classical => {
+            let tree_depth = (total_leaves.ilog2() as usize).saturating_add(1);
+            let kp_bytes: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_add(144))
+                .sum();
+            640_usize
+                .saturating_add(kp_bytes)
+                .saturating_add(tree_depth.saturating_mul(260))
+                // The committer's UpdatePath leaf carries this client's `0x8011` proof.
+                .saturating_add(V3_PROOF_LEAF_BYTES)
+        }
+        InviteSizeModel::PostQuantum => {
+            // The UpdatePath skips a level whose copath subtree is blank, so
+            // it has a node only where another member or an invitee sits:
+            // no more than the tree is deep, nor than there are such leaves.
+            let depth = total_leaves
+                .checked_next_power_of_two()
+                .map_or(usize::BITS, usize::ilog2) as usize;
+            let path_nodes = depth.min(
+                existing_leaves
+                    .saturating_sub(1)
+                    .saturating_add(batch_kp_lens.len())
+                    .max(1),
+            );
+            let kp_bytes: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_add(PQ_ADD_PROPOSAL_BYTES))
+                .sum();
+            PQ_COMMIT_BASE_BYTES
+                .saturating_add(PQ_DEVICE_TAG_LEAF_BYTES)
+                .saturating_add(
+                    existing_leaves
+                        .saturating_sub(1)
+                        .saturating_mul(PQ_PATH_SECRET_BYTES),
+                )
+                .saturating_add(path_nodes.saturating_mul(PQ_PATH_NODE_BYTES))
+                .saturating_add(kp_bytes)
+                .saturating_add(120)
+        }
+    };
+    group_event_json_len_bound(mls_bytes.saturating_add(extension_bytes))
 }
 
 /// Conservative kind-1059 gift-wrap JSON byte estimate for an inline Welcome
 /// accompanying a Commit that produces `existing_leaves + batch_kp_lens.len()`
-/// total leaves, `existing_v3_leaves` of the existing ones carrying a `0x8011`
-/// proof, calibrated against `founding_welcome_sizes.json`. An invitee's
-/// KeyPackage length already counts its own leaf's proofs.
+/// total leaves in at least `tree_leaf_slots` slots, `existing_v3_leaves` of
+/// the existing ones carrying a `0x8011` proof, calibrated against
+/// `founding_welcome_sizes.json` and `pq_wire_sizes.json`. An invitee's
+/// KeyPackage length already counts its own leaf's proofs. Every post-quantum
+/// leaf carries `0x8011`, so that model ignores `existing_v3_leaves`.
 pub(crate) fn estimate_inline_welcome_json_bytes(
+    model: InviteSizeModel,
     existing_leaves: usize,
+    tree_leaf_slots: usize,
     existing_v3_leaves: usize,
     batch_kp_lens: &[usize],
 ) -> usize {
     let batch_kp_count = batch_kp_lens.len();
     let total_leaves = existing_leaves.saturating_add(batch_kp_count);
-    let extra_kp: usize = batch_kp_lens
-        .iter()
-        .map(|len| len.saturating_sub(380))
-        .sum();
-    let mls_welcome_bytes = 750_usize
-        .saturating_add(total_leaves.saturating_mul(280))
-        .saturating_add(batch_kp_count.saturating_mul(120))
-        .saturating_add(extra_kp)
-        .saturating_add(existing_v3_leaves.saturating_mul(V3_PROOF_LEAF_BYTES));
-    let rumor_len = 320_usize.saturating_add(mls_welcome_bytes.div_ceil(3).saturating_mul(4));
-    let seal_len = SEAL_JSON_OVERHEAD.saturating_add(nip44_payload_len(rumor_len));
-    WRAP_JSON_OVERHEAD.saturating_add(nip44_payload_len(seal_len))
+    match model {
+        InviteSizeModel::Classical => {
+            let extra_kp: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_sub(380))
+                .sum();
+            let mls_welcome_bytes = 750_usize
+                .saturating_add(total_leaves.saturating_mul(280))
+                .saturating_add(batch_kp_count.saturating_mul(120))
+                .saturating_add(extra_kp)
+                .saturating_add(existing_v3_leaves.saturating_mul(V3_PROOF_LEAF_BYTES));
+            classical_welcome_wrap_len(320, mls_welcome_bytes)
+        }
+        InviteSizeModel::PostQuantum => {
+            let new_leaves: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_sub(PQ_WELCOME_KP_NOT_IN_TREE_BYTES))
+                .sum();
+            // A tree whose every parent node is set: one fewer than its
+            // leaf slots.
+            let slots = leaf_slots_after(existing_leaves, tree_leaf_slots, batch_kp_count);
+            let mls_welcome_bytes = PQ_WELCOME_BASE_BYTES
+                .saturating_add(existing_leaves.saturating_mul(PQ_WELCOME_LEAF_BYTES))
+                .saturating_add(new_leaves)
+                .saturating_add((slots - 1).saturating_mul(PQ_WELCOME_PARENT_BYTES));
+            pq_welcome_wrap_len(mls_welcome_bytes)
+        }
+    }
 }
 
 /// Conservative kind-1059 gift-wrap JSON byte estimate for a tree-free
 /// external-reference Welcome (`ratchet_tree` tag carries locators rather than
 /// embedding the MLS ratchet tree in GroupInfo).
-pub(crate) fn estimate_reference_welcome_json_bytes(batch_kp_lens: &[usize]) -> usize {
+pub(crate) fn estimate_reference_welcome_json_bytes(
+    model: InviteSizeModel,
+    batch_kp_lens: &[usize],
+) -> usize {
     let batch_kp_count = batch_kp_lens.len().max(1);
-    let extra_kp: usize = batch_kp_lens
-        .iter()
-        .map(|len| len.saturating_sub(380))
-        .sum();
-    let mls_welcome_bytes = 965_usize
-        .saturating_add(batch_kp_count.saturating_mul(220))
-        .saturating_add(extra_kp);
-    let rumor_len = 768_usize.saturating_add(mls_welcome_bytes.div_ceil(3).saturating_mul(4));
+    match model {
+        InviteSizeModel::Classical => {
+            let extra_kp: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_sub(380))
+                .sum();
+            let mls_welcome_bytes = 965_usize
+                .saturating_add(batch_kp_count.saturating_mul(220))
+                .saturating_add(extra_kp);
+            classical_welcome_wrap_len(768, mls_welcome_bytes)
+        }
+        InviteSizeModel::PostQuantum => pq_welcome_wrap_len(
+            PQ_REFERENCE_WELCOME_BASE_BYTES
+                .saturating_add(batch_kp_count.saturating_mul(PQ_GROUP_SECRETS_BYTES))
+                .saturating_add(PQ_TREE_REFERENCE_BYTES),
+        ),
+    }
+}
+
+/// Gift-wrap length for a kind 444 rumor carrying `mls_welcome_bytes` as
+/// base64 beside `rumor_overhead` bytes of other rumor JSON.
+fn classical_welcome_wrap_len(rumor_overhead: usize, mls_welcome_bytes: usize) -> usize {
+    let rumor_len = rumor_overhead.saturating_add(mls_welcome_bytes.div_ceil(3).saturating_mul(4));
     let seal_len = SEAL_JSON_OVERHEAD.saturating_add(nip44_payload_len(rumor_len));
     WRAP_JSON_OVERHEAD.saturating_add(nip44_payload_len(seal_len))
+}
+
+/// Gift-wrap length for a post-quantum Welcome: a kind 442 `MarmotPqWelcomeV1`
+/// when the invitee's KeyPackage carries a `0x8014` wrap key, otherwise a kind
+/// 444 rumor, whichever is larger.
+fn pq_welcome_wrap_len(mls_welcome_bytes: usize) -> usize {
+    // Out of range for a Welcome: no relay takes it.
+    match transport_nostr_peeler::pq_welcome_event_len(mls_welcome_bytes, None) {
+        0 => usize::MAX,
+        pq => pq.max(classical_welcome_wrap_len(320, mls_welcome_bytes)),
+    }
 }
 
 /// Partition ordered selected invitees into sequential inline batches fitting
@@ -204,15 +365,13 @@ pub(crate) fn estimate_reference_welcome_json_bytes(batch_kp_lens: &[usize]) -> 
 /// singleton batch so actual runtime sizing decides whether it fits or is
 /// refused as `EventTooLarge`, without blocking valid invitees.
 pub(crate) fn plan_inline_invite_batches(
-    existing_leaves: usize,
-    existing_v3_leaves: usize,
+    tree: InviteTree,
     group_target_commit_bytes: usize,
     group_known_max_commit_bytes: Option<usize>,
     invitees: &[InviteeSizingInput],
 ) -> Vec<Vec<String>> {
     plan_invite_batches_with_welcome_check(
-        existing_leaves,
-        existing_v3_leaves,
+        tree,
         group_target_commit_bytes,
         group_known_max_commit_bytes,
         invitees,
@@ -224,15 +383,13 @@ pub(crate) fn plan_inline_invite_batches(
 /// batches sized against both Commit relay limits and tree-free Welcome inbox
 /// limits.
 pub(crate) fn plan_reference_invite_batches(
-    existing_leaves: usize,
-    existing_v3_leaves: usize,
+    tree: InviteTree,
     group_target_commit_bytes: usize,
     group_known_max_commit_bytes: Option<usize>,
     invitees: &[InviteeSizingInput],
 ) -> Vec<Vec<String>> {
     plan_invite_batches_with_welcome_check(
-        existing_leaves,
-        existing_v3_leaves,
+        tree,
         group_target_commit_bytes,
         group_known_max_commit_bytes,
         invitees,
@@ -241,18 +398,19 @@ pub(crate) fn plan_reference_invite_batches(
 }
 
 fn plan_invite_batches_with_welcome_check(
-    existing_leaves: usize,
-    existing_v3_leaves: usize,
+    tree: InviteTree,
     group_target_commit_bytes: usize,
     group_known_max_commit_bytes: Option<usize>,
     invitees: &[InviteeSizingInput],
     include_inline_welcome_limits: bool,
 ) -> Vec<Vec<String>> {
     let mut batches: Vec<Vec<String>> = Vec::new();
-    let mut completed_leaves = existing_leaves;
+    let model = tree.model;
+    let mut completed_leaves = tree.leaves;
+    let mut completed_slots = tree.leaf_slots;
     // Leaves an earlier batch added count as carrying `0x8011`: an estimate
     // may run high, never low.
-    let mut completed_v3_leaves = existing_v3_leaves;
+    let mut completed_v3_leaves = tree.v3_leaves;
     let mut current: Vec<&InviteeSizingInput> = Vec::new();
     let mut current_kps: Vec<usize> = Vec::new();
     let mut current_has_admin = false;
@@ -264,16 +422,23 @@ fn plan_invite_batches_with_welcome_check(
         let mut tentative_kps = current_kps.clone();
         tentative_kps.extend_from_slice(&invitee.kp_lens);
         let tentative_has_admin = current_has_admin || invitee.initial_admin;
-        let tentative_commit =
-            estimate_add_commit_json_bytes(completed_leaves, &tentative_kps, tentative_has_admin);
+        let tentative_commit = estimate_add_commit_json_bytes(
+            model,
+            completed_leaves,
+            completed_slots,
+            &tentative_kps,
+            tentative_has_admin,
+        );
         let tentative_welcome = if include_inline_welcome_limits {
             estimate_inline_welcome_json_bytes(
+                model,
                 completed_leaves,
+                completed_slots,
                 completed_v3_leaves,
                 &tentative_kps,
             )
         } else {
-            estimate_reference_welcome_json_bytes(&tentative_kps)
+            estimate_reference_welcome_json_bytes(model, &tentative_kps)
         };
 
         let tentative_count = current.len() + 1;
@@ -303,6 +468,8 @@ fn plan_invite_batches_with_welcome_check(
         }
 
         if !current.is_empty() {
+            completed_slots =
+                leaf_slots_after(completed_leaves, completed_slots, current_kps.len());
             completed_leaves = completed_leaves.saturating_add(current_kps.len());
             completed_v3_leaves = completed_v3_leaves.saturating_add(current_kps.len());
             batches.push(
@@ -317,24 +484,30 @@ fn plan_invite_batches_with_welcome_check(
         }
 
         let single_commit = estimate_add_commit_json_bytes(
+            model,
             completed_leaves,
+            completed_slots,
             &invitee.kp_lens,
             invitee.initial_admin,
         );
         let single_welcome = if include_inline_welcome_limits {
             estimate_inline_welcome_json_bytes(
+                model,
                 completed_leaves,
+                completed_slots,
                 completed_v3_leaves,
                 &invitee.kp_lens,
             )
         } else {
-            estimate_reference_welcome_json_bytes(&invitee.kp_lens)
+            estimate_reference_welcome_json_bytes(model, &invitee.kp_lens)
         };
         let inbox_max = invitee
             .inbox_known_max_welcome_bytes
             .unwrap_or(invitee.inbox_target_welcome_bytes)
             .max(invitee.inbox_target_welcome_bytes);
         if single_commit > group_max || single_welcome > inbox_max {
+            completed_slots =
+                leaf_slots_after(completed_leaves, completed_slots, invitee.kp_lens.len());
             completed_leaves = completed_leaves.saturating_add(invitee.kp_lens.len());
             completed_v3_leaves = completed_v3_leaves.saturating_add(invitee.kp_lens.len());
             batches.push(vec![invitee.account_id_hex.clone()]);
@@ -899,11 +1072,15 @@ impl AppClient {
         }
 
         // Fallback estimate when the engine cannot stage a dry Add momentarily.
-        let existing_leaves = self.runtime.members(group_id)?.len();
-        let existing_v3_leaves = self.existing_v3_leaves(group_id, existing_leaves);
+        let tree = self.invite_tree(group_id)?;
         let kp_lens: Vec<usize> = key_packages.iter().map(|kp| kp.bytes.len()).collect();
-        let est_welcome =
-            estimate_inline_welcome_json_bytes(existing_leaves, existing_v3_leaves, &kp_lens);
+        let est_welcome = estimate_inline_welcome_json_bytes(
+            tree.model,
+            tree.leaves,
+            tree.leaf_slots,
+            tree.v3_leaves,
+            &kp_lens,
+        );
         let limits = self.adapter.event_size_limits();
         let mut relay_oversized = false;
         for recipient in &recipients {
@@ -3284,17 +3461,31 @@ impl AppClient {
         )
     }
 
-    /// How many of `group_id`'s leaves will carry a `0x8011` proof in the
-    /// Welcome, for size estimates: those that carry one now, plus the
-    /// committer's, whose UpdatePath leaf gains one if it lacks it. When the
-    /// tree cannot be read, every leaf counts.
-    fn existing_v3_leaves(&self, group_id: &GroupId, existing_leaves: usize) -> usize {
-        self.runtime
-            .group_member_pq_keys(group_id, None)
-            .map_or(existing_leaves, |leaves| {
-                let carrying = leaves.iter().filter(|leaf| leaf.carries_v3).count();
-                carrying.saturating_add(1).min(existing_leaves)
-            })
+    /// `group_id`'s tree for size estimates. The leaves that will carry a
+    /// `0x8011` proof are those that carry one now, plus the committer's,
+    /// whose UpdatePath leaf gains one if it lacks it. When the tree cannot be
+    /// read, every leaf counts and the slots are unbounded.
+    fn invite_tree(&self, group_id: &GroupId) -> Result<InviteTree, AppError> {
+        let model = InviteSizeModel::for_ciphersuite(self.runtime.group_ciphersuite_id(group_id)?);
+        let leaves = self.runtime.members(group_id)?.len();
+        let (leaf_slots, v3_leaves) = self.runtime.group_member_pq_keys(group_id, None).map_or(
+            (usize::MAX, leaves),
+            |tree| {
+                let slots = tree
+                    .iter()
+                    .map(|leaf| leaf.leaf_index as usize + 1)
+                    .max()
+                    .unwrap_or(0);
+                let carrying = tree.iter().filter(|leaf| leaf.carries_v3).count();
+                (slots, carrying.saturating_add(1).min(leaves))
+            },
+        );
+        Ok(InviteTree {
+            model,
+            leaves,
+            leaf_slots,
+            v3_leaves,
+        })
     }
 
     fn build_batches_with_mode(
@@ -3306,8 +3497,7 @@ impl AppClient {
         include_inline_welcome_limits: bool,
     ) -> Result<Vec<Vec<String>>, AppError> {
         let limits = self.adapter.event_size_limits();
-        let existing_leaves = self.runtime.members(group_id)?.len();
-        let existing_v3_leaves = self.existing_v3_leaves(group_id, existing_leaves);
+        let tree = self.invite_tree(group_id)?;
         let admin_set: HashSet<String> = initial_admins
             .iter()
             .map(|admin| hex::encode(admin.as_slice()))
@@ -3367,16 +3557,14 @@ impl AppClient {
 
         if include_inline_welcome_limits {
             Ok(plan_inline_invite_batches(
-                existing_leaves,
-                existing_v3_leaves,
+                tree,
                 group_bounds.target_bytes,
                 group_bounds.known_max_bytes,
                 &sizing_inputs,
             ))
         } else {
             Ok(plan_reference_invite_batches(
-                existing_leaves,
-                existing_v3_leaves,
+                tree,
                 group_bounds.target_bytes,
                 group_bounds.known_max_bytes,
                 &sizing_inputs,
@@ -3448,6 +3636,28 @@ fn set_member_status(
 mod unit_tests {
     use super::*;
 
+    /// A one-member classical tree.
+    fn classical_tree() -> InviteTree {
+        InviteTree {
+            model: InviteSizeModel::Classical,
+            leaves: 1,
+            leaf_slots: 1,
+            v3_leaves: 0,
+        }
+    }
+
+    /// A tree that cannot be read has unbounded leaf slots: its post-quantum
+    /// Welcome estimate is too large for any relay rather than a panic.
+    #[test]
+    fn an_unbounded_tree_estimates_an_unsendable_welcome() {
+        let model = InviteSizeModel::PostQuantum;
+        assert_eq!(
+            estimate_inline_welcome_json_bytes(model, 3, usize::MAX, 3, &[13_912]),
+            usize::MAX
+        );
+        assert!(estimate_add_commit_json_bytes(model, 3, usize::MAX, &[13_912], false) > 0);
+    }
+
     fn sized_invitee(
         account_id_hex: &str,
         target_welcome: usize,
@@ -3464,21 +3674,24 @@ mod unit_tests {
 
     #[test]
     fn estimate_inline_welcome_aligns_with_founding_welcome_boundary() {
-        let two_members = estimate_inline_welcome_json_bytes(1, 0, &[380]);
+        let two_members =
+            estimate_inline_welcome_json_bytes(InviteSizeModel::Classical, 1, 1, 0, &[380]);
         assert!(
             two_members < 10_000,
             "unexpected 2-member estimate: {two_members}"
         );
 
         let fifty_kps = vec![380; 50];
-        let fifty_one = estimate_inline_welcome_json_bytes(1, 0, &fifty_kps);
+        let fifty_one =
+            estimate_inline_welcome_json_bytes(InviteSizeModel::Classical, 1, 1, 0, &fifty_kps);
         assert!(
             fifty_one <= SIXTY_FOUR_KIB,
             "expected ~51 members to stay <= 64 KiB, got {fifty_one}"
         );
 
         let fifty_six_kps = vec![380; 56];
-        let fifty_seven = estimate_inline_welcome_json_bytes(1, 0, &fifty_six_kps);
+        let fifty_seven =
+            estimate_inline_welcome_json_bytes(InviteSizeModel::Classical, 1, 1, 0, &fifty_six_kps);
         assert!(
             fifty_seven > SIXTY_FOUR_KIB,
             "expected 57 members to exceed 64 KiB, got {fifty_seven}"
@@ -3513,8 +3726,13 @@ mod unit_tests {
         ))
         .unwrap();
         for row in sizes.device_groups_on {
-            let estimate =
-                estimate_inline_welcome_json_bytes(1, 1, &vec![DUAL_PROOF_KP_LEN; row.members - 1]);
+            let estimate = estimate_inline_welcome_json_bytes(
+                InviteSizeModel::Classical,
+                1,
+                1,
+                1,
+                &vec![DUAL_PROOF_KP_LEN; row.members - 1],
+            );
             assert_eq!(
                 estimate <= SIXTY_FOUR_KIB,
                 row.gift_wrap_json_bytes <= SIXTY_FOUR_KIB,
@@ -3525,7 +3743,13 @@ mod unit_tests {
         }
         // A one-member Add Commit whose UpdatePath carries the committer's
         // dual-proof leaf measures 13,744 bytes.
-        let commit = estimate_add_commit_json_bytes(1, &[DUAL_PROOF_KP_LEN], false);
+        let commit = estimate_add_commit_json_bytes(
+            InviteSizeModel::Classical,
+            1,
+            1,
+            &[DUAL_PROOF_KP_LEN],
+            false,
+        );
         assert!(commit >= 13_744, "Commit estimate {commit}");
     }
 
@@ -3535,7 +3759,8 @@ mod unit_tests {
             sized_invitee("aa", COMMIT_SIZE_FLOOR_BYTES, None),
             sized_invitee("bb", COMMIT_SIZE_FLOOR_BYTES, None),
         ];
-        let batches = plan_inline_invite_batches(1, 0, COMMIT_SIZE_FLOOR_BYTES, None, &small);
+        let batches =
+            plan_inline_invite_batches(classical_tree(), COMMIT_SIZE_FLOOR_BYTES, None, &small);
         assert_eq!(batches, vec![vec!["aa".to_owned(), "bb".to_owned()]]);
 
         // Tighten group relay limit to force multi-batch splitting across 6 invitees.
@@ -3547,10 +3772,10 @@ mod unit_tests {
             sized_invitee("05", COMMIT_SIZE_FLOOR_BYTES, None),
             sized_invitee("06", COMMIT_SIZE_FLOOR_BYTES, None),
         ];
-        let single_commit = estimate_add_commit_json_bytes(1, &[380], false);
+        let single_commit =
+            estimate_add_commit_json_bytes(InviteSizeModel::Classical, 1, 1, &[380], false);
         let split = plan_inline_invite_batches(
-            1,
-            0,
+            classical_tree(),
             single_commit.saturating_add(400),
             Some(single_commit.saturating_add(400)),
             &six,
@@ -3568,7 +3793,8 @@ mod unit_tests {
             sized_invitee("valid-2", COMMIT_SIZE_FLOOR_BYTES, None),
         ];
         inputs[2].initial_admin = true;
-        let batches = plan_inline_invite_batches(1, 0, COMMIT_SIZE_FLOOR_BYTES, None, &inputs);
+        let batches =
+            plan_inline_invite_batches(classical_tree(), COMMIT_SIZE_FLOOR_BYTES, None, &inputs);
         assert_eq!(
             batches,
             vec![

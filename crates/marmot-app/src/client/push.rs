@@ -1521,6 +1521,7 @@ impl AppClient {
             &v2_tokens,
             &v2_tombstones,
             &sender_hex,
+            ctx.ciphersuite_id,
             group_id.as_slice().len(),
         )?;
         self.send_snapshot_lists(&group_id, PushGossipVersion::V2, lists_v2)

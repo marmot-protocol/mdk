@@ -1134,7 +1134,11 @@ fn list_published_len(
 ) -> usize {
     let event = crate::messages::build_inner_event(&intent, sender_hex, u64::MAX).unwrap();
     let inner = crate::messages::encode_inner_event(&event).unwrap();
-    lists::published_len_bound(group_id_len, inner.len())
+    lists::published_len_bound(
+        cgka_traits::DEFAULT_CIPHERSUITE_ID,
+        group_id_len,
+        inner.len(),
+    )
 }
 
 /// A snapshot relays every stored record and tombstone exactly as its owner

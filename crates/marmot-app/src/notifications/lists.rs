@@ -72,6 +72,9 @@ pub(crate) fn push_gossip_lists(
     }
     let lister = Lister {
         sender_hex,
+        // Push v1 runs only in classical groups: post-quantum groups are
+        // push-v2-only.
+        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
         group_id_len,
     };
     lists.token_lists = lister.split(
@@ -108,6 +111,7 @@ pub(crate) fn push_gossip_lists_v2(
     tokens: &[StoredGroupPushTokenV2],
     tombstones: &[StoredPushTokenTombstoneV2],
     sender_hex: &str,
+    ciphersuite: u16,
     group_id_len: usize,
 ) -> Result<PushGossipLists, AppError> {
     let mut lists = PushGossipLists::default();
@@ -121,6 +125,7 @@ pub(crate) fn push_gossip_lists_v2(
         .collect();
     let lister = Lister {
         sender_hex,
+        ciphersuite,
         group_id_len,
     };
     lists.token_lists = lister.split(
@@ -231,6 +236,9 @@ pub(crate) fn push_announce(
 
     let lister = Lister {
         sender_hex,
+        // Push v1 runs only in classical groups: post-quantum groups are
+        // push-v2-only.
+        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
         group_id_len,
     };
     let intent = |content| AppMessageIntent::PushTokenUpdate {
@@ -253,6 +261,7 @@ pub(crate) fn push_announce_v2(
     held: &[StoredGroupPushTokenV2],
     tombstones: &[StoredPushTokenTombstoneV2],
     sender_hex: &str,
+    ciphersuite: u16,
     group_id_len: usize,
 ) -> Result<PushAnnounce, AppError> {
     let own = &own[..own.len().min(PUSH_MAX_GOSSIP_ENTRIES)];
@@ -319,6 +328,7 @@ pub(crate) fn push_announce_v2(
 
     let lister = Lister {
         sender_hex,
+        ciphersuite,
         group_id_len,
     };
     let intent = |content| AppMessageIntent::PushTokenUpdate {
@@ -372,6 +382,9 @@ fn build_announce_payload<P: Serialize>(
 
 struct Lister<'a> {
     sender_hex: &'a str,
+    /// The group's ciphersuite, which sets the signature each carrying
+    /// group message holds.
+    ciphersuite: u16,
     group_id_len: usize,
 }
 
@@ -451,7 +464,11 @@ impl Lister<'_> {
     fn max_inner_len(&self) -> usize {
         let fits = |inner_len| {
             transport_nostr_peeler::group_event_json_len_bound(
-                marmot_session::application_message_len(self.group_id_len, inner_len),
+                marmot_session::application_message_len(
+                    self.ciphersuite,
+                    self.group_id_len,
+                    inner_len,
+                ),
             ) <= PUSH_GOSSIP_EVENT_MAX_BYTES
         };
         // Both lengths grow with the inner length, and base64 makes the
@@ -471,8 +488,13 @@ fn escaped_len(text: &str) -> Result<usize, AppError> {
 }
 
 #[cfg(test)]
-pub(crate) fn published_len_bound(group_id_len: usize, inner_len: usize) -> usize {
+pub(crate) fn published_len_bound(
+    ciphersuite: u16,
+    group_id_len: usize,
+    inner_len: usize,
+) -> usize {
     transport_nostr_peeler::group_event_json_len_bound(marmot_session::application_message_len(
+        ciphersuite,
         group_id_len,
         inner_len,
     ))

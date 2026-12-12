@@ -789,6 +789,7 @@ impl AppClient {
                     &tokens,
                     &tombstones,
                     &sender_hex,
+                    ctx.ciphersuite_id,
                     peer.0.as_slice().len(),
                 )?
             }
