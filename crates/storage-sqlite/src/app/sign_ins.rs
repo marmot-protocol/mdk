@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use crate::base::connection::CachedSql;
-use crate::{SqliteAppStorage, SqliteResultExt, i64_to_u64, u64_to_i64};
+use crate::{PqKeyHash, SqliteAppStorage, SqliteResultExt, i64_to_u64, u64_to_i64};
 use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{OptionalExtension, params};
 
@@ -46,6 +46,17 @@ impl SignInAnswer {
     }
 }
 
+/// The `0x8011` key a sign-in's newest KeyPackage carries (mdk#4241).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInPqKey {
+    /// Recorded before migration 0255, and not published again since.
+    NotRecorded,
+    /// The KeyPackage carries no `0x8011`.
+    Absent,
+    /// SHA-256 of the `ML-DSA-44` key it carries.
+    Key(PqKeyHash),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignInRecord {
     pub slot_id_hex: String,
@@ -67,6 +78,7 @@ pub struct SignInRecord {
     pub roster_pending: bool,
     /// Decoded MLS ciphersuite id carried by the latest observed KeyPackage.
     pub ciphersuite: u16,
+    pub pq_key: SignInPqKey,
 }
 
 /// One unrecognized slot's newest fresh, valid publication, as a check found
@@ -80,6 +92,8 @@ pub struct ObservedSignIn {
     pub key_package_ref_hex: String,
     /// Decoded MLS ciphersuite id carried by this KeyPackage.
     pub ciphersuite: u16,
+    /// SHA-256 of the `0x8011` key this KeyPackage carries, if any.
+    pub pq_key_hash: Option<PqKeyHash>,
 }
 
 /// What one check of the account's KeyPackages found.
@@ -100,7 +114,7 @@ pub struct SignInCheck<'a> {
 
 const COLUMNS: &str = "slot_id_hex, before_this_device, client, appeared_at, last_published_at,
      key_package_event_id_hex, key_package_ref_hex, signed_in, answer, answered_at,
-     roster_pending, ciphersuite";
+     roster_pending, ciphersuite, pq_key_hash";
 
 impl SqliteAppStorage {
     /// When this device's first check took the baseline, if one has.
@@ -175,6 +189,10 @@ impl SqliteAppStorage {
                         observed.key_package_event_id_hex,
                         observed.key_package_ref_hex,
                         i64::from(observed.ciphersuite),
+                        observed
+                            .pq_key_hash
+                            .as_ref()
+                            .map_or(&[][..], |hash| &hash[..]),
                     ],
                 )
                 .storage()?
@@ -464,7 +482,7 @@ impl SqliteAppStorage {
 const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
          slot_id_hex, before_this_device, client, appeared_at, last_published_at,
          key_package_event_id_hex, key_package_ref_hex, signed_in, answer, answered_at,
-         roster_pending, ciphersuite)
+         roster_pending, ciphersuite, pq_key_hash)
      VALUES (
          ?1,
          ?2 OR EXISTS(SELECT 1 FROM account_sign_in_baseline_slots WHERE slot_id_hex = ?1),
@@ -477,7 +495,7 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
                  AND EXISTS(SELECT 1 FROM account_sign_in_baseline
                             WHERE started_fresh_at IS NOT NULL))
              THEN ?5 ELSE NULL END,
-         0, ?8)
+         0, ?8, ?9)
      ON CONFLICT(slot_id_hex) DO UPDATE SET
          appeared_at = MIN(appeared_at, excluded.appeared_at),
          client = CASE WHEN (excluded.last_published_at > last_published_at
@@ -496,6 +514,10 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
                  OR (excluded.last_published_at = last_published_at
                      AND excluded.key_package_event_id_hex <= key_package_event_id_hex))
              THEN excluded.ciphersuite ELSE ciphersuite END,
+         pq_key_hash = CASE WHEN (excluded.last_published_at > last_published_at
+                 OR (excluded.last_published_at = last_published_at
+                     AND excluded.key_package_event_id_hex <= key_package_event_id_hex))
+             THEN excluded.pq_key_hash ELSE pq_key_hash END,
          last_published_at = MAX(last_published_at, excluded.last_published_at)
      WHERE excluded.appeared_at < appeared_at
          OR excluded.last_published_at > last_published_at
@@ -503,7 +525,8 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
              AND excluded.key_package_event_id_hex < key_package_event_id_hex)
          OR (excluded.last_published_at = last_published_at
              AND excluded.key_package_event_id_hex = key_package_event_id_hex
-             AND ciphersuite != excluded.ciphersuite)";
+             AND (ciphersuite != excluded.ciphersuite
+                 OR pq_key_hash IS NOT excluded.pq_key_hash))";
 
 type SignInRow = (
     String,
@@ -518,6 +541,7 @@ type SignInRow = (
     Option<i64>,
     bool,
     i64,
+    Option<Vec<u8>>,
 );
 
 fn sign_in_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SignInRow> {
@@ -534,6 +558,7 @@ fn sign_in_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SignInRow> {
         row.get(9)?,
         row.get(10)?,
         row.get(11)?,
+        row.get(12)?,
     ))
 }
 
@@ -551,6 +576,7 @@ fn sign_in_record(
         answered_at,
         roster_pending,
         ciphersuite,
+        pq_key_hash,
     ): SignInRow,
 ) -> StorageResult<SignInRecord> {
     Ok(SignInRecord {
@@ -567,6 +593,15 @@ fn sign_in_record(
         roster_pending,
         ciphersuite: u16::try_from(ciphersuite)
             .map_err(|_| StorageError::Backend("invalid sign-in ciphersuite id".into()))?,
+        pq_key: match pq_key_hash {
+            None => SignInPqKey::NotRecorded,
+            Some(bytes) if bytes.is_empty() => SignInPqKey::Absent,
+            Some(bytes) => SignInPqKey::Key(
+                bytes
+                    .try_into()
+                    .map_err(|_| StorageError::Backend("invalid sign-in pq key hash".into()))?,
+            ),
+        },
     })
 }
 
@@ -584,6 +619,7 @@ mod tests {
             key_package_event_id_hex: event.into(),
             key_package_ref_hex: format!("ref {event}"),
             ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            pq_key_hash: None,
         }
     }
 
@@ -891,6 +927,35 @@ mod tests {
         assert_eq!((cc.answer, cc.answered_at), (Unanswered, None));
     }
 
+    /// A sign-in's `0x8011` key is its newest publication's, and a row
+    /// recorded before migration 0255 takes it when its slot is read again.
+    #[test]
+    fn a_sign_ins_pq_key_follows_its_newest_publication() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let with_key = |published_at, event: &str, key: Option<u8>| ObservedSignIn {
+            pq_key_hash: key.map(|byte| [byte; 32]),
+            ..observed("aa", published_at, event)
+        };
+        let pq_key = |store: &SqliteAppStorage| store.sign_in("aa").unwrap().unwrap().pq_key;
+
+        check(&store, &[with_key(100, "e1", Some(1))], true, 100);
+        assert_eq!(pq_key(&store), SignInPqKey::Key([1; 32]));
+        // An older publication changes nothing; a newer one replaces it.
+        check(&store, &[with_key(90, "e0", Some(2))], true, 110);
+        assert_eq!(pq_key(&store), SignInPqKey::Key([1; 32]));
+        assert!(check(&store, &[with_key(120, "e2", None)], true, 120));
+        assert_eq!(pq_key(&store), SignInPqKey::Absent);
+
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE account_sign_ins SET pq_key_hash = NULL")
+            .unwrap();
+        assert_eq!(pq_key(&store), SignInPqKey::NotRecorded);
+        assert!(check(&store, &[with_key(120, "e2", Some(3))], true, 130));
+        assert_eq!(pq_key(&store), SignInPqKey::Key([3; 32]));
+    }
+
     #[test]
     fn sign_ins_preserve_96_hex_sha384_key_package_ref() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
@@ -902,6 +967,7 @@ mod tests {
             key_package_event_id_hex: "11".repeat(32),
             key_package_ref_hex: sha384_ref_hex.clone(),
             ciphersuite: 0x0020,
+            pq_key_hash: None,
         };
         assert!(check(&store, &[item], true, 100));
         let stored = store.sign_in("aa").unwrap().unwrap();

@@ -3070,7 +3070,7 @@ Free a list returned by this library. NULL is a no-op.
 
 ### `marmot_unrecognized_sign_ins`
 
-List the sign-ins of this account that this device does not recognize, the earliest to appear first; blocks on the account worker without network I/O. Each `MarmotUnrecognizedSignIn` carries its `slot_id_hex` handle, the `client` it reports (empty when none), `appeared_at`, `last_seen_at`, `before_this_device` (ask whether the user still has it rather than whether it was them), `signed_in`, its `state`, and `linked_by_slot_id_hex`, set only for `LinkedElsewhere`. Always empty unless the host turns device groups on. Re-read on `MARMOT_EVENT_UNRECOGNIZED_SIGN_INS_CHANGED`. Free the list with `marmot_unrecognized_sign_in_list_free`.
+List the sign-ins of this account that this device does not recognize, the earliest to appear first; blocks on the account worker without network I/O. Each `MarmotUnrecognizedSignIn` carries its `slot_id_hex` handle, the `client` it reports (empty when none), `appeared_at`, `last_seen_at`, `before_this_device` (ask whether the user still has it rather than whether it was them), `signed_in`, its `state`, `linked_by_slot_id_hex`, set only for `LinkedElsewhere`, `previously_linked_here`, and `other_pq_key` (its KeyPackage holds another post-quantum key than the account's, or none: lead "that was me" into linking it from this device). Always empty unless the host turns device groups on. Re-read on `MARMOT_EVENT_UNRECOGNIZED_SIGN_INS_CHANGED`. Free the list with `marmot_unrecognized_sign_in_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotunrecognized_sign_ins)
 

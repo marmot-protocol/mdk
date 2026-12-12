@@ -1011,6 +1011,13 @@ are here.
 currently trusted, settled roster; false means no affirmative context, and the flag neither authenticates the current
 publication nor proves permanent loss.
 
+`UnrecognizedSignIn::other_pq_key` (mdk#4241) means the sign-in's KeyPackage carries another post-quantum key than the
+account's, or none: contacts who pinned the account's key will see a security warning, hold its invites and leave it
+out of theirs. Offer "Another device is using your account. Link it, or your contacts will see a security warning."
+Linking it from this device hands it the account's key and ends the sign-in; there is no separate answer. It is set
+only while this device holds the account's key in a post-quantum device group, so it stays off with a classical device
+group, without one, and on a linked device that has not taken the account's key yet.
+
 ## Compromise warning
 
 `MarmotAppRuntime::compromise_warning(account_ref)` lists the account's open compromise warning on this device as

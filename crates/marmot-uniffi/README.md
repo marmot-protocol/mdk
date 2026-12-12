@@ -2039,6 +2039,11 @@ which carries no device or group identities and, with device groups on, also fir
   the context, conservatively including older departures of the same slot/key. Incomplete records, expired evidence,
   slot reuse and discovery also bound it. False means no affirmative local context, not “never linked.” Keep existing Not now/dismiss behavior; silence/decryption failure is not a reset
   signal. The user can explicitly choose [local reset](#explicit-local-device-group-reset-before-fresh-pairing).
+- `other_pq_key` means its KeyPackage carries another post-quantum key than the account's, or none, so contacts who
+  pinned the account's key will see a security warning. Offer "Another device is using your account. Link it, or your
+  contacts will see a security warning." and lead "that was me" into linking it from this device, which hands it the
+  account's key. It is set only while this device holds that key in a post-quantum device group, where linking fixes
+  it; it is always false with a classical device group.
 - `answer_sign_in(account_ref, slot_id_hex, response)` takes `NotNow`, `Reject` or `Dismiss`. `Reject` drops the sign-in
   from this device's list and records its slot as rejected in the device group's roster; with no device group yet, it
   waits on this device. On another device, a new sign-in whose prompt still waits there turns `RejectedElsewhere` and

@@ -95,7 +95,10 @@ use cgka_traits::{
 };
 use marmot_session::{ForeignSlotOutcome, ForeignSlotPublication};
 use nostr_directory::{AccountKeyPackageSlots, Directory, OwnSlotRead, SlotKeyPackage};
-use storage_sqlite::{ObservedSignIn, SignInAnswer, SignInCheck, SignInRecord, SqliteAppStorage};
+use storage_sqlite::{
+    ObservedSignIn, PqKeyHash, SignInAnswer, SignInCheck, SignInPqKey, SignInRecord,
+    SqliteAppStorage,
+};
 
 use super::device_group::device_slot;
 use super::{AppClient, LaneStep};
@@ -141,6 +144,13 @@ pub struct UnrecognizedSignIn {
     /// not authenticate the currently publishing key or prove permanent loss.
     /// False means no affirmative local context, not that it was never linked.
     pub previously_linked_here: bool,
+    /// Its newest KeyPackage carries another post-quantum key than the
+    /// account's, or none (mdk#4241): contacts who pinned the account's key
+    /// see a key change, hold its invites and leave it out of theirs. Linking
+    /// it from this device hands it the account's key. Set only while this
+    /// device holds that key in a post-quantum device group, so linking
+    /// would fix it, and never once another device linked or rejected it.
+    pub other_pq_key: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -725,11 +735,13 @@ impl AppClient {
                 continue;
             }
             if sec_kp.fresh {
+                let pq_key_hash = pq_key_hash(&sec_kp.fetched);
                 unrecognized.push(ObservedSignIn {
                     slot_id_hex: sec_slot_hex.clone(),
                     client: sec_kp.client.unwrap_or_default(),
                     published_at: sec_kp.fetched.created_at,
                     key_package_event_id_hex: sec_kp.fetched.key_package_event_id,
+                    pq_key_hash,
                     key_package_ref_hex: sec_kp.fetched.key_package_ref_hex,
                     ciphersuite: cs,
                 });
@@ -739,6 +751,7 @@ impl AppClient {
         for primary in primaries {
             if primary.kp.fresh || primary.paired_fresh {
                 let fetched = primary.kp.fetched;
+                let pq_key_hash = pq_key_hash(&fetched);
                 let slot_hex = fetched.key_package_id;
                 unrecognized.push(ObservedSignIn {
                     slot_id_hex: slot_hex.clone(),
@@ -749,6 +762,7 @@ impl AppClient {
                         .unwrap_or_default(),
                     published_at: fetched.created_at.max(primary.paired_max_created_at),
                     key_package_event_id_hex: fetched.key_package_event_id,
+                    pq_key_hash,
                     key_package_ref_hex: fetched.key_package_ref_hex,
                     ciphersuite: primary.kp.ciphersuite,
                 });
@@ -758,12 +772,14 @@ impl AppClient {
         for slot_kp in non_canonical_unrecognized {
             if slot_kp.fresh {
                 let fetched = slot_kp.fetched;
+                let pq_key_hash = pq_key_hash(&fetched);
                 let slot_hex = fetched.key_package_id;
                 unrecognized.push(ObservedSignIn {
                     slot_id_hex: slot_hex.clone(),
                     client: slot_kp.client.unwrap_or_default(),
                     published_at: fetched.created_at,
                     key_package_event_id_hex: fetched.key_package_event_id,
+                    pq_key_hash,
                     key_package_ref_hex: fetched.key_package_ref_hex,
                     ciphersuite: slot_kp.ciphersuite,
                 });
@@ -1112,6 +1128,17 @@ impl AppClient {
             .map_or_else(BTreeSet::new, |(group, roster)| {
                 self.previously_linked_sign_in_slots(&storage, group, roster, &records)
             });
+        // The flag is advice: a device group this device cannot read yet
+        // leaves it off rather than failing the list.
+        let account_pq_key = self.account_pq_key_to_hand_over().unwrap_or_else(|error| {
+            tracing::debug!(
+                target: "marmot_app::client::sign_ins",
+                method = "unrecognized_sign_ins",
+                error_kind = error.privacy_safe_kind(),
+                "could not read the account's post-quantum key"
+            );
+            None
+        });
         Ok(records
             .into_iter()
             .filter_map(|record| {
@@ -1120,6 +1147,18 @@ impl AppClient {
                 }
                 let state = listed_state(&record, roster, own_slot.as_deref())?;
                 let previously_linked_here = prior.contains(&record.slot_id_hex);
+                // Another device's answer ends what this one recorded: a
+                // check no longer refreshes a slot the roster holds.
+                let unanswered = matches!(
+                    state,
+                    UnrecognizedSignInState::Prompt | UnrecognizedSignInState::NotNow
+                );
+                let other_pq_key = unanswered
+                    && account_pq_key.is_some_and(|account| match record.pq_key {
+                        SignInPqKey::NotRecorded => false,
+                        SignInPqKey::Absent => true,
+                        SignInPqKey::Key(key) => key != account,
+                    });
                 Some(UnrecognizedSignIn {
                     slot_id_hex: record.slot_id_hex,
                     client: record.client,
@@ -1129,6 +1168,7 @@ impl AppClient {
                     signed_in: record.signed_in,
                     state,
                     previously_linked_here,
+                    other_pq_key,
                 })
             })
             .collect())
@@ -1685,6 +1725,12 @@ fn matching_publication_targets<'a>(
         .collect()
 }
 
+/// The `0x8011` key of a KeyPackage the directory validated, if it carries one.
+fn pq_key_hash(fetched: &nostr_directory::FetchedKeyPackage) -> Option<PqKeyHash> {
+    let metadata = marmot_session::key_package_metadata(&fetched.key_package).ok()?;
+    super::peer_pq_keys::key_hash(metadata.pq_pubkey.as_deref())
+}
+
 /// The roster's name for `slot_hex`: only a `d` of 32 bytes in lowercase
 /// hex, so no other spelling of a device's slot passes for it.
 fn roster_slot(slot_hex: &str) -> Option<DeviceSlotId> {
@@ -1976,6 +2022,7 @@ mod tests {
             answered_at: (answer != SignInAnswer::Unanswered).then_some(3),
             roster_pending: answer == SignInAnswer::Rejected,
             ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            pq_key: storage_sqlite::SignInPqKey::NotRecorded,
         }
     }
 

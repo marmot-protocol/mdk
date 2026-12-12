@@ -36,10 +36,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cgka_traits::app_components::{DeviceSlotId, DeviceStatusV1, ML_DSA_44_PUBLIC_KEY_LEN};
+use cgka_traits::app_components::{
+    DeviceSlotId, DeviceStatusV1, ML_DSA_44_PUBLIC_KEY_LEN, pq_pubkey_hash,
+};
 use cgka_traits::{EpochId, GroupId};
 use marmot_session::MlDsa44ProofKeyPair;
 use serde::Deserialize;
+use storage_sqlite::PqKeyHash;
 use zeroize::Zeroizing;
 
 use super::AppClient;
@@ -135,6 +138,23 @@ fn encode(to: &DeviceSlotId, seed: &[u8; 32]) -> Zeroizing<String> {
 /// carries, by slot, or `None` for a leaf without one.
 type LeafKeys = HashMap<DeviceSlotId, Option<Vec<u8>>>;
 
+/// Whether this device holds the account's key `own_key`: its own leaf
+/// carries it, and its linker, while that has a leaf with a key, carries the
+/// same one. Only such a device passes its key on.
+fn holds_account_key(exchange: &Exchange, leaves: &LeafKeys, own_key: &[u8]) -> bool {
+    let carries_own_key =
+        |slot: &DeviceSlotId| leaves.get(slot).and_then(Option::as_deref) == Some(own_key);
+    let linker = exchange
+        .roster
+        .devices
+        .get(&exchange.own_slot)
+        .and_then(|entry| entry.linked_by);
+    carries_own_key(&exchange.own_slot)
+        && linker.is_none_or(|linker| {
+            leaves.get(&linker).and_then(Option::as_deref).is_none() || carries_own_key(&linker)
+        })
+}
+
 impl AppClient {
     fn device_group_leaf_keys(&self, exchange: &Exchange) -> Result<LeafKeys, AppError> {
         Ok(self
@@ -156,6 +176,25 @@ impl AppClient {
             return Ok(None);
         }
         Ok(self.runtime.own_account_pq_pubkey(ciphersuite)?)
+    }
+
+    /// The hash of the account's key, when this device holds it and would
+    /// hand it to a device it links: its device group is post-quantum and
+    /// tagged, and [`holds_account_key`]. Otherwise linking would not give
+    /// another device this key, so a sign-in under another key says nothing
+    /// the user can fix by linking (mdk#4241).
+    pub(super) fn account_pq_key_to_hand_over(&mut self) -> Result<Option<PqKeyHash>, AppError> {
+        let Some(exchange) = self.device_group_exchange()? else {
+            return Ok(None);
+        };
+        if !exchange.tagged {
+            return Ok(None);
+        }
+        let Some(own_key) = self.post_quantum_device_group_key(&exchange)? else {
+            return Ok(None);
+        };
+        let leaves = self.device_group_leaf_keys(&exchange)?;
+        Ok(holds_account_key(&exchange, &leaves, &own_key).then(|| pq_pubkey_hash(&own_key)))
     }
 
     /// Whether this device holds back private KeyPackages for want of its
@@ -220,22 +259,12 @@ impl AppClient {
             return Ok(());
         };
         let leaves = self.device_group_leaf_keys(&exchange)?;
+        if !holds_account_key(&exchange, &leaves, &own_key) {
+            return Ok(());
+        }
         let own = exchange.own_slot;
         let carries_own_key =
             |slot: &DeviceSlotId| leaves.get(slot).and_then(Option::as_deref) == Some(&own_key[..]);
-        // Its own leaf carries its key, and it holds the account's key: its
-        // linker, while that has a leaf with a key, carries the same one.
-        let linker = exchange
-            .roster
-            .devices
-            .get(&own)
-            .and_then(|entry| entry.linked_by);
-        let holds_account_key = linker.is_none_or(|linker| {
-            leaves.get(&linker).and_then(Option::as_deref).is_none() || carries_own_key(&linker)
-        });
-        if !carries_own_key(&own) || !holds_account_key {
-            return Ok(());
-        }
         let recipients: Vec<DeviceSlotId> = exchange
             .roster
             .devices
@@ -360,6 +389,8 @@ impl AppClient {
             .replace_account_identity_proof_v3_signer(signer.as_ref())?;
         self.account_pq_seed.hold_until = None;
         self.device_group_work_changed = true;
+        // Which sign-ins hold another key than the account's changed.
+        self.unrecognized_sign_ins_changed = true;
         self.key_package_lifecycle_changed = true;
         tracing::info!(
             target: TRACE_TARGET,
