@@ -1094,10 +1094,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
 
     async fn persist_fetched_directory_profiles(
         &self,
-        records: Vec<transport_nostr::DirectoryRelayEventRecord>,
+        profiles: HashMap<String, UserProfileMetadata>,
     ) -> Result<usize, DirectoryError> {
-        let profiles =
-            latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
         let count = profiles.len();
         if count == 0 {
             return Ok(0);
@@ -1126,20 +1124,22 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .await?;
         let profiles =
             latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
-        let count = profiles.len();
-        let directory = self.clone();
-        let account_ids = account_ids.to_vec();
-        blocking_directory_task(move || {
-            for account_id in &account_ids {
-                directory.remember_directory_user(account_id)?;
-            }
-            for (account_id, profile) in &profiles {
-                directory.remember_directory_profile_if_newer(account_id, profile)?;
-            }
-            Ok(())
-        })
-        .await?;
-        Ok(count)
+        {
+            let directory = self.clone();
+            let account_ids = account_ids.to_vec();
+            let remembered = profiles.clone();
+            blocking_directory_task(move || {
+                for account_id in &account_ids {
+                    directory.remember_directory_user(account_id)?;
+                }
+                for (account_id, profile) in &remembered {
+                    directory.remember_directory_profile_if_newer(account_id, profile)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(profiles.len())
     }
 
     /// Fetch and cache a single account's own Nostr kind:0 profile from
@@ -1170,6 +1170,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     /// - Individual per-relay fetch failures are isolated so a dead, unreadable,
     ///   or hostile relay cannot discard results from healthy relays; the call
     ///   returns `Err` only if every attempted fetch fails.
+    /// - Refreshed profiles that are found are cached in the directory; IDs with
+    ///   no profile returned are not added to `directory_users`.
     ///
     /// Returns one cached identity projection row per input in order (duplicates
     /// preserved; invalid IDs become rows with `account_id_hex = None`).
@@ -1247,6 +1249,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             ) {
                 push_unique(&mut trusted_relays, endpoint);
             }
+            trusted_relays.truncate(MAX_TRUSTED_RELAYS_PER_BATCH);
 
             let per_peer_safe: Vec<(String, Vec<TransportEndpoint>)> = peer_relay_entries
                 .into_iter()
@@ -1271,20 +1274,19 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             // Interleave peer outboxes round-robin up to the global peer-relay cap,
             // preserving exact per-relay author lists so no peer outbox ever sees
             // unrelated identities from the batch.
-            let mut peer_relay_order: Vec<TransportEndpoint> = Vec::new();
-            let mut peer_relay_authors: HashMap<TransportEndpoint, Vec<String>> = HashMap::new();
+            let mut peer_jobs: Vec<(TransportEndpoint, Vec<String>)> = Vec::new();
             for slot in 0..crate::search::SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR {
                 for (peer_id, list) in &per_peer_safe {
                     let Some(endpoint) = list.get(slot) else {
                         continue;
                     };
-                    if let Some(authors) = peer_relay_authors.get_mut(endpoint) {
+                    if let Some((_, authors)) = peer_jobs.iter_mut().find(|(ep, _)| ep == endpoint)
+                    {
                         if !authors.contains(peer_id) {
                             authors.push(peer_id.clone());
                         }
-                    } else if peer_relay_order.len() < MAX_PEER_OUTBOX_RELAYS_PER_BATCH {
-                        peer_relay_order.push(endpoint.clone());
-                        peer_relay_authors.insert(endpoint.clone(), vec![peer_id.clone()]);
+                    } else if peer_jobs.len() < MAX_PEER_OUTBOX_RELAYS_PER_BATCH {
+                        peer_jobs.push((endpoint.clone(), vec![peer_id.clone()]));
                     }
                 }
             }
@@ -1292,39 +1294,37 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             // Query each trusted relay as its own single-endpoint job so a bad,
             // unreadable, or over-budget relay cannot discard valid profiles
             // returned by another trusted relay in the same batch.
-            let mut fetch_jobs: Vec<(Vec<String>, Vec<TransportEndpoint>)> = Vec::new();
-            for endpoint in trusted_relays
-                .into_iter()
-                .take(MAX_TRUSTED_RELAYS_PER_BATCH)
-            {
+            let mut fetch_jobs: Vec<(Vec<String>, Vec<TransportEndpoint>)> =
+                Vec::with_capacity(trusted_relays.len() + peer_jobs.len());
+            for endpoint in trusted_relays {
                 fetch_jobs.push((valid_ids.clone(), vec![endpoint]));
             }
-            for endpoint in peer_relay_order {
-                if let Some(mut authors) = peer_relay_authors.remove(&endpoint) {
-                    authors.sort();
-                    authors.dedup();
-                    fetch_jobs.push((authors, vec![endpoint]));
-                }
+            for (endpoint, mut authors) in peer_jobs {
+                authors.sort();
+                fetch_jobs.push((authors, vec![endpoint]));
             }
 
             if !fetch_jobs.is_empty() {
-                let results = stream::iter(fetch_jobs)
+                let freshness = self.directory_freshness();
+                let mut folded: HashMap<String, (u64, String, UserProfileMetadata)> =
+                    HashMap::new();
+                let mut succeeded = 0usize;
+                let mut first_error = None;
+                let mut fetches = stream::iter(fetch_jobs)
                     .map(|(authors, endpoints)| async move {
                         self.fetch_events_for_account_ids(&authors, KIND_NOSTR_METADATA, &endpoints)
                             .await
                     })
-                    .buffer_unordered(MAX_CONCURRENT_BATCH_FETCHES)
-                    .collect::<Vec<_>>()
-                    .await;
-
-                let mut all_records = Vec::new();
-                let mut succeeded = 0usize;
-                let mut first_error = None;
-                for result in results {
+                    .buffer_unordered(MAX_CONCURRENT_BATCH_FETCHES);
+                while let Some(result) = fetches.next().await {
                     match result {
                         Ok(records) => {
                             succeeded += 1;
-                            all_records.extend(records);
+                            crate::records::fold_fresh_profiles_from_records(
+                                &mut folded,
+                                records,
+                                freshness,
+                            );
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -1343,7 +1343,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 {
                     return Err(err);
                 }
-                self.persist_fetched_directory_profiles(all_records).await?;
+                let profiles = folded
+                    .into_iter()
+                    .map(|(pubkey, (_, _, profile))| (pubkey, profile))
+                    .collect();
+                self.persist_fetched_directory_profiles(profiles).await?;
             }
         }
         let directory = self.clone();
