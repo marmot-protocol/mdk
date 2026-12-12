@@ -39,7 +39,7 @@ mod group_image;
 mod host_safety;
 
 pub(crate) use blossom::{
-    RatchetTreeHeadStatus, blossom_upload_endpoint_allowed, delete_blossom_blob,
+    RatchetTreeHeadStatus, UploadRules, blossom_upload_endpoint_allowed, delete_blossom_blob,
     delete_ratchet_tree_blob, head_ratchet_tree_blob, upload_blossom_blob,
     upload_ratchet_tree_blob,
 };

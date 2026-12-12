@@ -88,7 +88,9 @@ fn populate_directory_fetcher_member(
     ));
 }
 
-pub(super) async fn deliver_new(
+/// Ingest the relay's publications since `cursor` into `client`, as the
+/// group and inbox planes would deliver them, and move `cursor` past them.
+pub(crate) async fn deliver_new(
     client: &mut AppClient,
     relay: &ScriptedPushRelayClient,
     cursor: &mut usize,

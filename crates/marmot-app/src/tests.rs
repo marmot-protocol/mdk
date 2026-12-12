@@ -20,7 +20,7 @@ mod draft_files;
 mod draft_lifecycle;
 mod follow_list_edits;
 mod group_lookup;
-mod invite_plans;
+pub(crate) mod invite_plans;
 pub(crate) mod invite_recovery;
 mod key_package_client_tag;
 pub(crate) mod key_package_inventory;

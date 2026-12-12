@@ -10954,7 +10954,7 @@ fn account_catch_up_metric_classification(error: &AppError) -> SyncFailureClassi
     }
 }
 
-async fn account_worker_response_with_wait<T>(
+pub(super) async fn account_worker_response_with_wait<T>(
     response: oneshot::Receiver<Result<T, AppError>>,
     wait: Duration,
 ) -> Result<T, AppError> {

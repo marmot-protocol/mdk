@@ -298,6 +298,19 @@ enum FoundingCreateTreeMode {
     },
 }
 
+/// Cancels a transfer's control when an upload is dropped before it finished
+/// (worker teardown), so its blocking passes over a staged body stop early.
+/// Disarmed once the upload returns, whether it succeeded or failed.
+struct CancelTransferOnDrop(Option<Arc<crate::MediaFileTransferControl>>);
+
+impl Drop for CancelTransferOnDrop {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            control.cancel();
+        }
+    }
+}
+
 pub(crate) struct EncryptedMediaUploadHttp {
     request: crate::media::file_transfer::MediaUploadPayload,
     source_epoch: u64,
@@ -330,9 +343,29 @@ impl EncryptedMediaUploadHttp {
     /// to their descriptors. A body the disk cannot hold refuses the send
     /// with the storage-full error; any failure releases what was staged.
     /// The returned guard still owns the uploads: the finish phase hands them
-    /// on, or dropping it unfinished releases them.
-    pub(crate) async fn run(
+    /// on, or dropping it unfinished releases them. The host's transfer
+    /// control is armed to cancel when the future is created, so a run
+    /// dropped before its first poll, as when the worker stops first, still
+    /// cancels the transfer.
+    pub(crate) fn run(
         self,
+    ) -> impl std::future::Future<
+        Output = Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError>,
+    > + Send
+    + 'static {
+        let control = match &self.request {
+            crate::media::file_transfer::MediaUploadPayload::Files(_, control) => {
+                Some(control.clone())
+            }
+            crate::media::file_transfer::MediaUploadPayload::Bytes(_) => None,
+        };
+        self.run_armed(CancelTransferOnDrop(control))
+    }
+
+    /// [`Self::run`] once its cancel guard is armed.
+    async fn run_armed(
+        self,
+        mut cancel_on_drop: CancelTransferOnDrop,
     ) -> Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError> {
         let tasks = self.tasks.clone();
         let cancel = tasks.token();
@@ -347,54 +380,45 @@ impl EncryptedMediaUploadHttp {
         let fallback_policy = self.fallback_policy.clone();
         let group = self.retention_group.clone();
         let source_epoch = self.source_epoch;
-        let control = match &self.request {
-            crate::media::file_transfer::MediaUploadPayload::Files(_, control) => {
-                Some(control.clone())
-            }
-            crate::media::file_transfer::MediaUploadPayload::Bytes(_) => None,
-        };
-        struct CancelOnDrop(Option<Arc<crate::MediaFileTransferControl>>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if let Some(control) = self.0.take() {
-                    control.cancel();
+        let control = cancel_on_drop.0.clone();
+        let staging_cancel = cancel.clone();
+        let outcome = async move {
+            let staging = tasks
+                .spawn_blocking(move || {
+                    if staging_cancel.is_cancelled() {
+                        return Err(AppError::TransportClosed);
+                    }
+                    crate::media::outgoing::SendStaging::open_with_handles(
+                        storage,
+                        media,
+                        account_dir,
+                        &fallback_policy,
+                        &group,
+                        source_epoch,
+                    )
+                })
+                .await
+                .map_err(|_| AppError::BlockingTask("media staging failed".into()));
+            let result = match staging {
+                Ok(Ok(staging)) => self.upload(Arc::new(staging), &mut uploads).await,
+                Ok(Err(error)) | Err(error) => Err(error),
+            };
+            match result.and_then(|result| {
+                control.as_ref().map_or(Ok(()), |control| control.check())?;
+                Ok(result)
+            }) {
+                Ok(result) => Ok((result, uploads)),
+                Err(error) => {
+                    uploads.release().await;
+                    Err(error)
                 }
             }
         }
-        let mut cancel_on_drop = CancelOnDrop(control.clone());
-        let staging_cancel = cancel.clone();
-        let staging = tasks
-            .spawn_blocking(move || {
-                if staging_cancel.is_cancelled() {
-                    return Err(AppError::TransportClosed);
-                }
-                crate::media::outgoing::SendStaging::open_with_handles(
-                    storage,
-                    media,
-                    account_dir,
-                    &fallback_policy,
-                    &group,
-                    source_epoch,
-                )
-            })
-            .await
-            .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
-        let result = match staging {
-            Ok(staging) => self.upload(Arc::new(staging), &mut uploads).await,
-            Err(error) => Err(error),
-        };
-        let result = match result.and_then(|result| {
-            control.as_ref().map_or(Ok(()), |control| control.check())?;
-            Ok(result)
-        }) {
-            Ok(result) => result,
-            Err(error) => {
-                uploads.release().await;
-                return Err(error);
-            }
-        };
+        .await;
+        // Finished either way: only a drop mid-upload stops the host's
+        // transfer, so a failed upload never reads as a requested cancellation.
         cancel_on_drop.0 = None;
-        Ok((result, uploads))
+        outcome
     }
 
     async fn upload(
@@ -425,36 +449,38 @@ impl EncryptedMediaUploadHttp {
                 // closure BEFORE TaskTracker drops its token (mdk#3801).
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let mut staged = uploads.handoff();
-                tasks.spawn_blocking(move || {
-                    if stage_cancel.is_cancelled() {
-                        staged.release_blocking();
-                        let _ = result_tx.send((staged, Err(AppError::TransportClosed)));
-                        return;
-                    }
-                    let sources = match sources {
-                        crate::media::file_transfer::FileUploadSources::Host(request) => {
-                            stage_file_sources(
-                                &stage,
-                                staged.tokens_mut(),
-                                request.attachments,
-                                version,
-                                stage_control,
-                            )
+                let _ = tasks
+                    .spawn_blocking(move || {
+                        if stage_cancel.is_cancelled() {
+                            staged.release_blocking();
+                            let _ = result_tx.send((staged, Err(AppError::TransportClosed)));
+                            return;
                         }
-                        crate::media::file_transfer::FileUploadSources::Draft(request) => {
-                            crate::media::outgoing::stage_draft_sources(
-                                &stage,
-                                staged.tokens_mut(),
-                                request,
-                                version,
-                                &stage_control,
-                            )
+                        let sources = match sources {
+                            crate::media::file_transfer::FileUploadSources::Host(request) => {
+                                stage_file_sources(
+                                    &stage,
+                                    staged.tokens_mut(),
+                                    request.attachments,
+                                    version,
+                                    stage_control,
+                                )
+                            }
+                            crate::media::file_transfer::FileUploadSources::Draft(request) => {
+                                crate::media::outgoing::stage_draft_sources(
+                                    &stage,
+                                    staged.tokens_mut(),
+                                    request,
+                                    version,
+                                    &stage_control,
+                                )
+                            }
+                        };
+                        if let Err((mut rejected, _)) = result_tx.send((staged, sources)) {
+                            rejected.release_blocking();
                         }
-                    };
-                    if let Err((mut rejected, _)) = result_tx.send((staged, sources)) {
-                        rejected.release_blocking();
-                    }
-                });
+                    })
+                    .await;
                 let (staged, sources) = result_rx
                     .await
                     .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
@@ -469,6 +495,7 @@ impl EncryptedMediaUploadHttp {
                     policy,
                     &self.transport,
                     control,
+                    crate::media::UploadRules::File,
                     &tasks,
                 )
                 .await?
@@ -478,30 +505,35 @@ impl EncryptedMediaUploadHttp {
                 let (stage, stage_cancel) = (staging.clone(), cancel.clone());
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let mut reserved = uploads.handoff();
-                tasks.spawn_blocking(move || {
-                    if stage_cancel.is_cancelled() {
-                        reserved.release_blocking();
-                        let _ = result_tx.send((request, reserved, Err(AppError::TransportClosed)));
-                        return;
-                    }
-                    let staged = request.attachments.iter().try_for_each(|attachment| {
-                        let len = attachment.plaintext.len() as u64;
-                        stage
-                            .stage(reserved.tokens_mut(), len, |media, target| {
-                                crate::media::outgoing::stage_body(
-                                    media,
-                                    target,
-                                    &mut std::io::Cursor::new(&attachment.plaintext),
-                                    len,
-                                    &|| stage_cancel.is_cancelled(),
-                                )
-                            })
-                            .map(|_| ())
-                    });
-                    if let Err((_, mut rejected, _)) = result_tx.send((request, reserved, staged)) {
-                        rejected.release_blocking();
-                    }
-                });
+                let _ = tasks
+                    .spawn_blocking(move || {
+                        if stage_cancel.is_cancelled() {
+                            reserved.release_blocking();
+                            let _ =
+                                result_tx.send((request, reserved, Err(AppError::TransportClosed)));
+                            return;
+                        }
+                        let staged = request.attachments.iter().try_for_each(|attachment| {
+                            let len = attachment.plaintext.len() as u64;
+                            stage
+                                .stage(reserved.tokens_mut(), len, |media, target| {
+                                    crate::media::outgoing::stage_body(
+                                        media,
+                                        target,
+                                        &mut std::io::Cursor::new(&attachment.plaintext),
+                                        len,
+                                        &|| stage_cancel.is_cancelled(),
+                                    )
+                                })
+                                .map(|_| ())
+                        });
+                        if let Err((_, mut rejected, _)) =
+                            result_tx.send((request, reserved, staged))
+                        {
+                            rejected.release_blocking();
+                        }
+                    })
+                    .await;
                 let (request, reserved, staged) = result_rx
                     .await
                     .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
@@ -595,6 +627,193 @@ pub(crate) struct EncryptedMediaUploadFinish {
     /// File-backed uploads only: a cancellation observed before message
     /// admission prevents publication. Admission itself is not interruptible.
     control: Option<Arc<crate::MediaFileTransferControl>>,
+    /// The request's own Blossom server, which a re-upload uses again.
+    server: Option<String>,
+    /// Re-uploads after an epoch change so far (mdk#2158).
+    reuploads: u8,
+    /// The server rules of the payload the host handed over, which a
+    /// re-upload keeps so a server that took the first upload takes it too.
+    rules: crate::media::UploadRules,
+}
+
+/// How many times an upload whose group moved to a new epoch while it was on
+/// the network is encrypted and uploaded again before the stale epoch is
+/// reported. Each is a full transfer, so a group that keeps committing faster
+/// than an upload completes still gets an answer.
+pub(crate) const MAX_EPOCH_REUPLOADS: u8 = 2;
+
+/// Completed uploads encrypted again at a newer epoch (mdk#2158): the same
+/// staged bodies with that epoch's media secret and fresh nonces, uploaded
+/// again and rebound. Runs off the account worker.
+pub(crate) struct StagedReupload {
+    source_epoch: u64,
+    source_epoch_identity: String,
+    media_secret: SecretBytes,
+    nostr_signer: Arc<dyn MarmotNostrSigner>,
+    version: EncryptedMediaVersion,
+    default_endpoints: Vec<AppBlobEndpoint>,
+    allowed_locator_kinds: Vec<String>,
+    allow_loopback_http: bool,
+    server: Option<String>,
+    transport: BlossomHttpTransport,
+    storage: storage_sqlite::SqliteAccountStorage,
+    media: crate::AccountMediaStore,
+    control: Option<Arc<crate::MediaFileTransferControl>>,
+    /// The first upload's server rules, so a server that took it takes this.
+    rules: crate::media::UploadRules,
+}
+
+impl StagedReupload {
+    /// Upload `previous`'s staged bodies again and rebind `uploads` to the new
+    /// descriptors. Any failure releases the uploads, and a host cancellation
+    /// that lands before the end fails the re-upload. As in
+    /// [`EncryptedMediaUploadHttp::run`], the transfer control is armed to
+    /// cancel when the future is created.
+    pub(crate) fn run(
+        self,
+        previous: MediaUploadResult,
+        uploads: crate::media::outgoing::OutgoingUploads,
+        tasks: crate::runtime::account_worker::WorkerTaskScope,
+    ) -> impl std::future::Future<
+        Output = Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError>,
+    > + Send
+    + 'static {
+        let control = self
+            .control
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::MediaFileTransferControl::default()));
+        let cancel_on_drop = CancelTransferOnDrop(Some(control.clone()));
+        self.run_armed(previous, uploads, tasks, control, cancel_on_drop)
+    }
+
+    /// [`Self::run`] once its cancel guard is armed.
+    async fn run_armed(
+        self,
+        previous: MediaUploadResult,
+        uploads: crate::media::outgoing::OutgoingUploads,
+        tasks: crate::runtime::account_worker::WorkerTaskScope,
+        control: Arc<crate::MediaFileTransferControl>,
+        mut cancel_on_drop: CancelTransferOnDrop,
+    ) -> Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError> {
+        let result = self
+            .upload(previous, uploads.tokens().to_vec(), control.clone(), &tasks)
+            .await
+            .and_then(|result| {
+                control.check()?;
+                Ok(result)
+            });
+        // Finished either way: only a drop mid-upload stops the transfer, so a
+        // failed re-upload never reads as the host's requested cancellation.
+        cancel_on_drop.0 = None;
+        match result {
+            Ok(result) => Ok((result, uploads)),
+            Err(error) => {
+                uploads.release().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn upload(
+        self,
+        previous: MediaUploadResult,
+        tokens: Vec<Vec<u8>>,
+        control: Arc<crate::MediaFileTransferControl>,
+        tasks: &crate::runtime::account_worker::WorkerTaskScope,
+    ) -> Result<MediaUploadResult, AppError> {
+        use crate::media::file_transfer::MEDIA_AEAD_TAG_BYTES;
+        if tokens.len() != previous.attachments.len() {
+            return Err(AppError::InvalidEncryptedMedia(
+                "staged uploads do not match their descriptors".into(),
+            ));
+        }
+        let policy = MediaOperationPolicy {
+            version: self.version,
+            default_endpoints: &self.default_endpoints,
+            allowed_locator_kinds: &self.allowed_locator_kinds,
+            allow_loopback_http: self.allow_loopback_http,
+        };
+        let servers = crate::media::upload_servers(self.server.clone(), policy)?;
+        let (storage, version, staged_tokens, read_cancel) = (
+            self.storage.clone(),
+            self.version,
+            tokens.clone(),
+            tasks.token(),
+        );
+        let sources = tasks
+            .spawn_blocking(move || {
+                if read_cancel.is_cancelled() {
+                    return Err(AppError::TransportClosed);
+                }
+                staged_tokens
+                    .iter()
+                    .zip(previous.attachments)
+                    .map(|(token, attachment)| {
+                        let reference = attachment.reference;
+                        let file = storage
+                            .app_storage()
+                            .attachment_upload_file(token)?
+                            .ok_or_else(|| {
+                                AppError::InvalidEncryptedMedia("staged upload body is gone".into())
+                            })?;
+                        let len = attachment
+                            .encrypted_size_bytes
+                            .checked_sub(MEDIA_AEAD_TAG_BYTES)
+                            .ok_or_else(|| {
+                                AppError::InvalidEncryptedMedia("invalid upload length".into())
+                            })?;
+                        let digest = crate::media::media_hash_from_reference(&reference)?;
+                        Ok(crate::media::outgoing::OutgoingDescriptor::new(
+                            reference.file_name,
+                            &reference.media_type,
+                            reference.dim,
+                            reference.thumbhash,
+                            version,
+                        )?
+                        .staged(file, len, digest))
+                    })
+                    .collect::<Result<Vec<_>, AppError>>()
+            })
+            .await
+            .map_err(|_| AppError::BlockingTask("media staging failed".into()))??;
+        let mut result = crate::media::outgoing::upload_staged(
+            &self.media,
+            sources,
+            &servers,
+            self.source_epoch,
+            self.media_secret.as_ref(),
+            self.nostr_signer.as_ref(),
+            policy,
+            &self.transport,
+            control,
+            self.rules,
+            tasks,
+        )
+        .await?;
+        for attachment in &mut result.attachments {
+            attachment.reference.source_epoch_identity = Some(self.source_epoch_identity.clone());
+        }
+        let (storage, source_epoch, descriptors, rebind_cancel) = (
+            self.storage.clone(),
+            self.source_epoch,
+            result.clone(),
+            tasks.token(),
+        );
+        tasks
+            .spawn_blocking(move || {
+                if rebind_cancel.is_cancelled() {
+                    return Err(AppError::TransportClosed);
+                }
+                let slots = crate::media::outgoing::upload_slots(&descriptors)?;
+                storage
+                    .app_storage()
+                    .rebind_attachment_uploads(&tokens, source_epoch, &slots)?;
+                Ok::<_, AppError>(())
+            })
+            .await
+            .map_err(|_| AppError::BlockingTask("media rebind failed".into()))??;
+        Ok(result)
+    }
 }
 
 /// Preserve the primary upload/admission failure when orphan cleanup also fails.
@@ -7241,48 +7460,10 @@ impl AppClient {
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("prepare_encrypted_media_upload_payload", Some(group_id))
             .await?;
-        let policy = self.encrypted_media_policy_for_group(group_id)?;
-        // `upload_encrypted_media` always performs Blossom upload semantics and
-        // emits a `blossom-v1` locator, so every default upload candidate MUST be
-        // a Blossom endpoint. Iterate all usable candidates in policy order so a
-        // single server outage does not fail the send. Skip loopback-HTTP policy
-        // endpoints unless this build is configured for dev/test: they are valid
-        // component state but a production client MUST NOT upload to the local
-        // host (a remote admin could point the policy at the victim's loopback
-        // services). An explicit per-request `blossom_server` override is an
-        // intentional single-server dev escape hatch: it bypasses endpoint
-        // failover, but the group policy must still allow `blossom-v1` locators.
+        let server = request.server().clone();
+        let (policy, default_endpoints) =
+            self.media_upload_endpoints(group_id, server.is_some())?;
         let allow_loopback = self.app.allow_loopback_blob_endpoints();
-        let policy_allows_blossom = policy.allowed_locator_kinds.is_empty()
-            || policy
-                .allowed_locator_kinds
-                .iter()
-                .any(|kind| kind == BLOSSOM_LOCATOR_KIND_V1);
-        if !policy_allows_blossom {
-            return Err(AppError::InvalidEncryptedMedia(
-                "group policy has no usable Blossom endpoint for upload".into(),
-            ));
-        }
-        let has_explicit_server = request.server().is_some();
-        let default_endpoints = if has_explicit_server {
-            Vec::new()
-        } else {
-            let endpoints = policy
-                .default_blob_endpoints
-                .iter()
-                .filter(|endpoint| {
-                    endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1
-                        && (allow_loopback || !is_loopback_http_endpoint(&endpoint.base_url))
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if endpoints.is_empty() {
-                return Err(AppError::InvalidEncryptedMedia(
-                    "group policy has no usable Blossom endpoint for upload".into(),
-                ));
-            }
-            endpoints
-        };
         let (source_epoch, media_secret) = self.encrypted_media_secret(group_id)?;
         // No await or engine mutation separates these reads on the worker.
         // Both methods include a pending commit's epoch, if one exists.
@@ -7294,11 +7475,13 @@ impl AppClient {
         let should_send = request.send();
         let caption = request.caption().clone();
         request.validate()?;
-        let control = match &request {
+        let (control, rules) = match &request {
             crate::media::file_transfer::MediaUploadPayload::Files(_, control) => {
-                Some(control.clone())
+                (Some(control.clone()), crate::media::UploadRules::File)
             }
-            crate::media::file_transfer::MediaUploadPayload::Bytes(_) => None,
+            crate::media::file_transfer::MediaUploadPayload::Bytes(_) => {
+                (None, crate::media::UploadRules::Bytes)
+            }
         };
         let storage = self.app.account_storage(&self.state.label)?;
         let media = self.app.account_media_store(&self.state.label, &storage)?;
@@ -7332,8 +7515,155 @@ impl AppClient {
                 caption,
                 message_tags,
                 control,
+                server,
+                reuploads: 0,
+                rules,
             },
         ))
+    }
+
+    /// The group's media policy and the default Blossom endpoints an upload
+    /// tries, in policy order; none when the request names its own server.
+    fn media_upload_endpoints(
+        &self,
+        group_id: &GroupId,
+        has_explicit_server: bool,
+    ) -> Result<(crate::groups::AppEncryptedMediaPolicy, Vec<AppBlobEndpoint>), AppError> {
+        let policy = self.encrypted_media_policy_for_group(group_id)?;
+        // `upload_encrypted_media` always performs Blossom upload semantics and
+        // emits a `blossom-v1` locator, so every default upload candidate MUST be
+        // a Blossom endpoint. Iterate all usable candidates in policy order so a
+        // single server outage does not fail the send. Skip loopback-HTTP policy
+        // endpoints unless this build is configured for dev/test: they are valid
+        // component state but a production client MUST NOT upload to the local
+        // host (a remote admin could point the policy at the victim's loopback
+        // services). An explicit per-request `blossom_server` override is an
+        // intentional single-server dev escape hatch: it bypasses endpoint
+        // failover, but the group policy must still allow `blossom-v1` locators.
+        let allow_loopback = self.app.allow_loopback_blob_endpoints();
+        let policy_allows_blossom = policy.allowed_locator_kinds.is_empty()
+            || policy
+                .allowed_locator_kinds
+                .iter()
+                .any(|kind| kind == BLOSSOM_LOCATOR_KIND_V1);
+        if !policy_allows_blossom {
+            return Err(AppError::InvalidEncryptedMedia(
+                "group policy has no usable Blossom endpoint for upload".into(),
+            ));
+        }
+        if has_explicit_server {
+            return Ok((policy, Vec::new()));
+        }
+        let endpoints = policy
+            .default_blob_endpoints
+            .iter()
+            .filter(|endpoint| {
+                endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1
+                    && (allow_loopback || !is_loopback_http_endpoint(&endpoint.base_url))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if endpoints.is_empty() {
+            return Err(AppError::InvalidEncryptedMedia(
+                "group policy has no usable Blossom endpoint for upload".into(),
+            ));
+        }
+        Ok((policy, endpoints))
+    }
+
+    /// When the group moved to another epoch or branch while a completed
+    /// upload was on the network, its references would be refused as stale
+    /// (mdk#2158). Prepare encrypting the staged bodies again at the current
+    /// epoch, and point `finish` at it, up to [`MAX_EPOCH_REUPLOADS`] times.
+    /// `None` when the references are still current. Once the bound is spent
+    /// the upload fails as stale, so no caller gets references it cannot send.
+    /// Once the caller stopped waiting (`caller_waiting` false), an
+    /// upload-only result has no one to receive it and is not uploaded again,
+    /// while an upload that sends still is: dropping the wait is not a
+    /// cancellation, so the message goes out either way.
+    pub(crate) fn prepare_reupload_after_epoch_change(
+        &mut self,
+        finish: &mut EncryptedMediaUploadFinish,
+        result: &MediaUploadResult,
+        caller_waiting: bool,
+    ) -> Result<Option<StagedReupload>, AppError> {
+        if !caller_waiting && !finish.should_send {
+            return Ok(None);
+        }
+        let group_id = finish.group_id.clone();
+        let Some(uploaded) = result
+            .attachments
+            .first()
+            .and_then(|attachment| attachment.reference.upload_epoch_pin())
+        else {
+            return Ok(None);
+        };
+        // A group that ended, is disbanding, or that this device cannot read
+        // as live (quarantined) has no epoch to upload at, and once a disband
+        // settles no MLS state to read one from: leave the result as it is,
+        // so a send reports the group's state, as it does for an upload no
+        // commit overtook. A group only seeded at open is hydrated first, as
+        // the worker hydrates a group before it acts on it.
+        let _ = self.runtime.ensure_group_hydrated(&group_id);
+        let live = self
+            .runtime
+            .group_record(&group_id)
+            .is_ok_and(|group| !group.is_terminal());
+        if !live || self.runtime.disbanding_in_progress(&group_id)? {
+            return Ok(None);
+        }
+        let current = self.runtime.epoch_pin(&group_id)?;
+        if current == uploaded {
+            return Ok(None);
+        }
+        // A host's cancellation wins over a spent bound, as it does at
+        // admission (`finish_encrypted_media_upload`).
+        if let Some(control) = &finish.control {
+            control.check()?;
+        }
+        if finish.reuploads >= MAX_EPOCH_REUPLOADS {
+            return Err(AppError::MediaReferenceStaleEpoch {
+                source_epoch: uploaded.epoch.0,
+                current_epoch: current.epoch.0,
+            });
+        }
+        // Spend no transfer on a group that no longer takes messages.
+        self.ensure_group_application_messages_allowed(&group_id)?;
+        let (policy, default_endpoints) =
+            self.media_upload_endpoints(&group_id, finish.server.is_some())?;
+        let (source_epoch, media_secret) = self.encrypted_media_secret(&group_id)?;
+        // As in prepare: no await or engine mutation separates these reads.
+        let source_pin = self.runtime.epoch_pin(&group_id)?;
+        let account = self.app.account_home().account(&self.state.label)?;
+        let signer = self.app.account_signer_for_summary(&account)?;
+        let storage = self.app.account_storage(&self.state.label)?;
+        let media = self.app.account_media_store(&self.state.label, &storage)?;
+        finish.source_epoch = source_epoch;
+        finish.media_secret = media_secret.clone();
+        finish.reuploads += 1;
+        tracing::info!(
+            target: "marmot_app::media",
+            method = "reupload_after_epoch_change",
+            attempt = finish.reuploads,
+            attachments = result.attachments.len(),
+            "upload overtaken by an epoch change; uploading again"
+        );
+        Ok(Some(StagedReupload {
+            source_epoch,
+            source_epoch_identity: hex::encode(source_pin.identity),
+            media_secret,
+            nostr_signer: signer.as_nostr_signer(),
+            version: policy.version,
+            default_endpoints,
+            allowed_locator_kinds: policy.allowed_locator_kinds,
+            allow_loopback_http: self.app.allow_loopback_blob_endpoints(),
+            server: finish.server.clone(),
+            transport: self.blossom_http_transport.clone(),
+            storage,
+            media,
+            control: finish.control.clone(),
+            rules: finish.rules,
+        }))
     }
 
     /// Complete a successful upload. `uploads` keeps owning the staged
