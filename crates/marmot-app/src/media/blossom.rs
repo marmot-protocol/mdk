@@ -87,7 +87,7 @@ pub(super) async fn file_upload_idle_timeout(
 /// A candidate that cannot resolve, connect, return headers, and yield its first
 /// body bytes within this bound gives the next ordered locator a chance. The
 /// candidate transfer deadline and read-idle timeout govern an active body.
-const BLOSSOM_CANDIDATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const BLOSSOM_CANDIDATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Preserve a bounded tail for another locator without returning to equal
 /// division, which can terminate a healthy progressing large transfer.
 const BLOSSOM_FALLBACK_RESERVE_MAX: Duration = Duration::from_secs(30);
@@ -548,7 +548,12 @@ impl BlossomHttpTransport {
         let allow_loopback = url.scheme() == "http"
             && self.allow_loopback_http
             && url.host().map(is_loopback_host).unwrap_or(false);
-        let mut pin = resolve_media_host_with(url, allow_loopback, &self.inner.resolver).await?;
+        let mut pin = tokio::time::timeout(
+            self.candidate_startup_timeout,
+            resolve_media_host_with(url, allow_loopback, &self.inner.resolver),
+        )
+        .await
+        .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))??;
         if let Some((_, addresses)) = &mut pin {
             *addresses = dedup_addrs_preserving_order(std::mem::take(addresses));
         }
@@ -616,14 +621,20 @@ impl BlossomHttpTransport {
 }
 
 /// Resolve the full address set so every answer can be vetted before a client
-/// is pinned to that generation.
+/// is pinned to that generation. Bounded at [`BLOSSOM_CANDIDATE_STARTUP_TIMEOUT`]
+/// so a stalled system resolver cannot hold an upload or media permit
+/// indefinitely (`mdk#4148`).
 fn system_dns_resolver() -> DnsResolver {
     Arc::new(|domain, port| {
         Box::pin(async move {
-            tokio::net::lookup_host((domain.as_str(), port))
-                .await
-                .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))
-                .map(|addrs| addrs.collect())
+            tokio::time::timeout(
+                BLOSSOM_CANDIDATE_STARTUP_TIMEOUT,
+                tokio::net::lookup_host((domain.as_str(), port)),
+            )
+            .await
+            .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))?
+            .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))
+            .map(|addrs| addrs.collect())
         })
     })
 }

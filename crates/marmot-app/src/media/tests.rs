@@ -3893,3 +3893,82 @@ async fn limited_fetch_enforces_the_transport_download_limit() {
         "a body above the transport limit must be refused"
     );
 }
+
+// Paused clock advances straight through the startup DNS bound without wall-clock waits.
+#[tokio::test(start_paused = true)]
+async fn blossom_upload_dns_lookup_times_out_at_startup_bound() {
+    let never: super::blossom::DnsResolver = Arc::new(|_, _| Box::pin(std::future::pending()));
+    let bound = super::blossom::BLOSSOM_CANDIDATE_STARTUP_TIMEOUT;
+    let transport =
+        BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let keys = signing_keys();
+
+    let started = tokio::time::Instant::now();
+    let error = upload_encrypted_media(
+        media_upload_request(Some("http://localhost:9".to_owned())),
+        42,
+        &secret,
+        &keys,
+        operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
+        &transport,
+    )
+    .await
+    .expect_err("a stalled DNS lookup must fail at the startup bound");
+
+    assert!(
+        error.to_string().contains("media host DNS lookup failed"),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() >= bound,
+        "elapsed={:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blossom_upload_fails_over_past_stalled_dns_host() {
+    let (succeeding, _body) = spawn_hashing_upload_response(http_json_response("{}"));
+    let resolver: super::blossom::DnsResolver = Arc::new(|domain, port| {
+        if domain == "localhost" {
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(async move { Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]) })
+        }
+    });
+    let transport = BlossomHttpTransport::for_test_with_resolver(
+        true,
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        resolver,
+    );
+    let endpoints = [
+        blossom_endpoint("http://localhost:9".to_owned()),
+        blossom_endpoint(succeeding.clone()),
+    ];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let keys = signing_keys();
+
+    let result = upload_encrypted_media(
+        media_upload_request(None),
+        42,
+        &secret,
+        &keys,
+        operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+        &transport,
+    )
+    .await
+    .expect("upload should fail over past the stalled DNS host");
+
+    assert_eq!(result.attachments.len(), 1);
+    assert!(
+        result.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&succeeding),
+        "{}",
+        result.attachments[0].reference.locators[0].value
+    );
+}
