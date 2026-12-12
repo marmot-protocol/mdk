@@ -784,3 +784,74 @@ fn names_are_made_safe_to_show_and_to_write() {
         "{written}"
     );
 }
+
+/// A name with no extension is cut without showing one it never had, while
+/// the written copy still takes the verified kind's extension (mdk#4263).
+#[test]
+fn a_cut_display_name_invents_no_extension() {
+    let name = format!("{}.command-notes", "a".repeat(120));
+    assert_eq!(display_file_name(&name), "a".repeat(120));
+    let verdict = verify(b"notes\n", "text/plain", &name);
+    assert!(verdict.file_name.ends_with(".txt"), "{}", verdict.file_name);
+    assert_eq!(verdict.open_class, AttachmentOpenClass::Document);
+    // Every dot-suffix a cut leaves is dropped, not only the last.
+    let nested = format!("{}.tar.command.notes-z", "b".repeat(110));
+    assert_eq!(display_file_name(&nested), "b".repeat(110));
+    // A space before an inner dot neither stops the dropping nor is left
+    // at the end of the name.
+    let spaced = format!("{}.command .notes-backup", "a".repeat(113));
+    assert_eq!(display_file_name(&spaced), "a".repeat(113));
+    // A name that fits is shown whole, dots and all.
+    assert_eq!(
+        display_file_name("notes.command-notes"),
+        "notes.command-notes"
+    );
+}
+
+/// Ogg names follow the stream: `.opus` only for Opus, and an Ogg stream
+/// that is not audio keeps an Ogg name but no other recognized one
+/// (mdk#4263).
+#[test]
+fn ogg_names_follow_the_stream() {
+    let opus = ogg(b"OpusHead\x01\x02");
+    let vorbis = ogg(b"\x01vorbis\0\0\0\0");
+    let theora = ogg(b"\x80theora\x03\x02");
+    for (bytes, name, kind, written) in [
+        (&opus, "voice.opus", AttachmentKind::Ogg, "voice.opus"),
+        (&opus, "voice.ogg", AttachmentKind::Ogg, "voice.ogg"),
+        (
+            &vorbis,
+            "recording.opus",
+            AttachmentKind::Ogg,
+            "recording.ogg",
+        ),
+        (
+            &vorbis,
+            "recording.oga",
+            AttachmentKind::Ogg,
+            "recording.oga",
+        ),
+        (&theora, "clip.ogg", AttachmentKind::Unknown, "clip.ogg"),
+        (&theora, "clip.ogv", AttachmentKind::Unknown, "clip.ogv"),
+        (&theora, "clip.oga", AttachmentKind::Unknown, "clip.oga"),
+        (&theora, "clip.mp4", AttachmentKind::Unknown, "clip.bin"),
+        (&theora, "clip.opus", AttachmentKind::Unknown, "clip.bin"),
+        (&theora, "clip", AttachmentKind::Unknown, "clip.bin"),
+    ] {
+        let verdict = verify(bytes, "video/ogg", name);
+        assert_eq!(
+            (verdict.kind, verdict.file_name.as_str()),
+            (kind, written),
+            "{name}"
+        );
+    }
+    // An Ogg-looking head over a disk image is still the disk image.
+    let mut disguised = ogg(b"\x80theora\x03\x02");
+    disguised.resize(4096, 0x42);
+    let trailer = disguised.len() - 512;
+    disguised[trailer..trailer + 4].copy_from_slice(b"koly");
+    let verdict = verify(&disguised, "video/ogg", "clip.ogg");
+    assert_eq!(verdict.kind, AttachmentKind::Executable);
+    assert_eq!(verdict.file_name, "clip.dmg");
+    assert_eq!(verdict.open_class, AttachmentOpenClass::RunsCode);
+}
