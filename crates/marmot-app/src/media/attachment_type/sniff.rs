@@ -58,7 +58,10 @@ const QUICKTIME: Sniffed = Sniffed::new(AttachmentKind::Mp4, "mov", &["mov", "mp
 const M4A: Sniffed = Sniffed::new(AttachmentKind::M4a, "m4a", &["m4a"]);
 const ADTS_AAC: Sniffed = Sniffed::new(AttachmentKind::M4a, "aac", &["aac"]);
 const MP3: Sniffed = Sniffed::new(AttachmentKind::Mp3, "mp3", &["mp3"]);
-const OGG: Sniffed = Sniffed::new(AttachmentKind::Ogg, "ogg", &["ogg", "oga", "opus"]);
+/// Ogg Vorbis, FLAC or Speex audio.
+const OGG: Sniffed = Sniffed::new(AttachmentKind::Ogg, "ogg", &["ogg", "oga"]);
+/// Ogg Opus audio: the one Ogg stream an `.opus` name is right for.
+const OGG_OPUS: Sniffed = Sniffed::new(AttachmentKind::Ogg, "ogg", &["ogg", "oga", "opus"]);
 const WAVE: Sniffed = Sniffed::new(AttachmentKind::Wave, "wav", &["wav", "wave"]);
 const PDF: Sniffed = Sniffed::new(AttachmentKind::Pdf, "pdf", &["pdf"]);
 const TEXT: Sniffed = Sniffed::new(
@@ -84,6 +87,10 @@ const INSTALLER: Sniffed = Sniffed::new(AttachmentKind::Executable, "pkg", &[]);
 const DISK_IMAGE: Sniffed = Sniffed::new(AttachmentKind::Executable, "dmg", &[]);
 const SHORTCUT: Sniffed = Sniffed::new(AttachmentKind::Executable, "lnk", &[]);
 const UNKNOWN: Sniffed = Sniffed::new(AttachmentKind::Unknown, "bin", &[]);
+/// An Ogg stream whose first packet opens no audio stream this build reads
+/// (Theora or Skeleton, say). Its kind is not judged, but it keeps a
+/// sender's Ogg name, so a player is still offered for `clip.ogg`.
+const OGG_UNJUDGED: Sniffed = Sniffed::new(AttachmentKind::Unknown, "bin", &["ogg", "oga", "ogv"]);
 
 const HEIF_BRANDS: &[&[u8; 4]] = &[
     b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1",
@@ -98,6 +105,8 @@ const MP4_BRANDS: &[&[u8; 4]] = &[
     b"3gp8", b"3gp9", b"3g2a", b"3g2b", b"3g2c", b"3gg6", b"dash", b"msnv", b"mmp4", b"f4v ",
     b"MSNV", b"XAVC", b"NDAS",
 ];
+/// The start of an Ogg page: capture pattern and stream structure version 0.
+const OGG_PAGE: &[u8] = b"OggS\0";
 /// Top-level atoms a QuickTime movie without `ftyp` may begin with.
 const QUICKTIME_LEADING_ATOMS: &[&[u8; 4]] =
     &[b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"];
@@ -140,8 +149,12 @@ pub(crate) fn sniff<E>(
             return Ok(Some(DISK_IMAGE));
         }
     }
+    // Only once the tail checks above have found no archive or disk image,
+    // so an Ogg-looking head cannot hide either behind an Ogg name.
     Ok(Some(if is_text(&head, head.len() as u64 == len) {
         TEXT
+    } else if head.starts_with(OGG_PAGE) {
+        OGG_UNJUDGED
     } else {
         UNKNOWN
     }))
@@ -248,12 +261,15 @@ fn sniff_head(head: &[u8], len: u64) -> Option<Sniffed> {
     }
     // An Ogg page whose first packet opens an audio stream (Vorbis, Opus,
     // FLAC, Speex); Ogg video such as Theora is not judged here.
-    if head.starts_with(b"OggS\0") {
+    if head.starts_with(OGG_PAGE) {
         let packet = head
             .get(26)
             .and_then(|segments| head.get(27 + usize::from(*segments)..))
             .unwrap_or_default();
-        if [&b"\x01vorbis"[..], b"OpusHead", b"\x7fFLAC", b"Speex   "]
+        if packet.starts_with(b"OpusHead") {
+            return Some(OGG_OPUS);
+        }
+        if [&b"\x01vorbis"[..], b"\x7fFLAC", b"Speex   "]
             .iter()
             .any(|codec| packet.starts_with(codec))
         {
