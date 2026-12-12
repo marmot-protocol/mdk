@@ -181,6 +181,74 @@ mod post_quantum {
         [phone, laptop]
     }
 
+    /// A linked device's PQ KeyPackage carries the account key (`0x8011`),
+    /// the ML-DSA-44 device tag and the welcome wrap key (`0x8014`), which
+    /// together put it past the old 16 KiB recovery cap; a recovery grant must
+    /// still carry it (mdk#4238).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linked_pq_device_key_package_fits_a_recovery_grant() {
+        use cgka_traits::app_components::{
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            DEVICE_TAG_COMPONENT_ID,
+        };
+        use cgka_traits::group_recovery::{
+            GroupRecoveryBody, GroupRecoveryMessage, GroupRecoverySource,
+        };
+
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        assert_eq!(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+        passes(&relay, &mut [&mut phone, &mut laptop], 2).await;
+
+        let key_package = phone
+            .client
+            .runtime
+            .session_mut()
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .unwrap();
+        let metadata = marmot_session::key_package_metadata(&key_package).unwrap();
+        for component in [
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            DEVICE_TAG_COMPONENT_ID,
+        ] {
+            assert!(
+                metadata.app_components.contains(&component),
+                "{component:#06x}"
+            );
+        }
+        assert!(metadata.welcome_wrap_key.is_some());
+        assert_eq!(
+            key_package.bytes.len(),
+            crate::tests::pq_wire_sizes::fixture().tagged_key_package_bytes,
+            "regenerate crates/marmot-app/tests/fixtures/pq_wire_sizes.json"
+        );
+
+        let grant = GroupRecoveryMessage {
+            group_id: group.clone(),
+            request_id: [1; 32],
+            expires_at: 1,
+            body: GroupRecoveryBody::Grant {
+                source: GroupRecoverySource {
+                    epoch: cgka_traits::EpochId(1),
+                    epoch_authenticator_hash: [2; 32],
+                    leaf_index: 1,
+                    leaf_hash: [3; 32],
+                    device_key_hash: [4; 32],
+                    coordinator_key_hash: [5; 32],
+                },
+                key_package,
+                device_signature: vec![6; 2_420],
+            },
+        };
+        let encoded = grant.encode().unwrap();
+        assert_eq!(GroupRecoveryMessage::decode(&encoded).unwrap(), grant);
+    }
+
     /// The new laptop holds back its private KeyPackages until it takes the
     /// phone's seed, so the phone adds it to Bob's chat under the account's
     /// one key: Bob sees the same `0x8011` key on both of Alice's leaves.

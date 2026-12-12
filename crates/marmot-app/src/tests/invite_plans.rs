@@ -1238,8 +1238,13 @@ async fn conservative_estimate_above_limit_still_attempts_and_admits_fitting_sin
         .rfind(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
         .map(|event| serde_json::to_vec(event).unwrap().len())
         .expect("published group Commit event");
-    let estimated_commit_bytes =
-        crate::client::invite_plans::estimate_add_commit_json_bytes(1, &[probe_kp_len], false);
+    let estimated_commit_bytes = crate::client::invite_plans::estimate_add_commit_json_bytes(
+        crate::client::invite_plans::InviteSizeModel::Classical,
+        1,
+        1,
+        &[probe_kp_len],
+        false,
+    );
     assert!(
         measured_commit_bytes + 64 < estimated_commit_bytes,
         "expected conservative Commit estimate ({estimated_commit_bytes}) to exceed measured event bytes ({measured_commit_bytes})"

@@ -1,0 +1,199 @@
+{
+  "notes": [
+    "Post-quantum (0x0020, MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44) wire sizes, measured by marmot-app's tests::pq_wire_sizes with the real engine configured as the White Noise app configures its accounts (app components, feature registry, hybrid 0x8009 + 0x8011 account proofs), and the real peeler framing (mdk#4238).",
+    "pq_wire_sizes_match_the_fixture checks key_package_bytes, push_token_list_32_entries and the 2- and 16-member rows in CI; the ignored pq_wire_sizes_match_the_fixture_at_every_roster checks every row (256 members takes minutes in a debug build). When either fails it prints what it measured: replace the measured fields with it.",
+    "key_package_bytes is a KeyPackage with 0x8009, 0x8011 and the 0x8014 welcome wrap key and no device tag. tagged_key_package_bytes is a linked device's, which also carries its ML-DSA-44 device tag (0x800f, 2,484 bytes); device_pairing::account_pq_seed checks it. Leaves in the measured groups carry no device tag: a tagged leaf adds about 2,490 bytes to a Welcome's tree and to its owner's Commits.",
+    "members counts the founder. blanked is alice's tree right after a founding create, where her UpdatePath encrypts to every other member (members - 1 X-Wing ciphertexts of 1,120 bytes); balanced is after members at leaves 2, 4, 8, ... self-update, so it encrypts to one node per level (log2(members)). Each Commit is staged and rolled back; event_json_bytes is the kind 445 event bound for mls_bytes.",
+    "add_commit and add_two_commit add one and two untagged invitees. add_welcome is the one-invitee Add's inline Welcome, gift_wrap_json_bytes its kind 1059 event carrying a kind 442 MarmotPqWelcomeV1; padding buckets make blanked and balanced gift wraps the same size. reference_welcome_mls_bytes is the same Welcome with the ratchet tree by reference.",
+    "push_token_list_32_entries splits 32 push-v2 token records (2,170-byte encrypted token, 2,420-byte ML-DSA-44 owner signature) into kind 448 lists and sends each through a real 0x0020 group; largest_event_json_bytes must stay within the 64 KiB push gossip budget.",
+    "What the sizes mean: relays of unknown limit admit a Commit up to 128 KiB, so a blanked tree's self-update or Remove fits up to 66 members and its one-invitee Add up to 55; White Noise's relays (2 MiB) fit about 1,300. An inline Welcome fits 128 KiB only for the smallest groups, so larger invites send the ratchet tree by reference. The invite planner's post-quantum estimates are fitted to these rows (client::invite_plans)."
+  ],
+  "tagged_key_package_bytes": 16404,
+  "key_package_bytes": 13912,
+  "push_token_list_32_entries": {
+    "lists": 6,
+    "largest_event_json_bytes": 57096
+  },
+  "rows": [
+    {
+      "members": 2,
+      "founding_welcome": {
+        "mls_welcome_bytes": 23369,
+        "gift_wrap_json_bytes": 76965
+      },
+      "blanked": {
+        "self_update_commit": {
+          "mls_bytes": 13957,
+          "event_json_bytes": 19112
+        },
+        "add_commit": {
+          "mls_bytes": 29196,
+          "event_json_bytes": 39432
+        },
+        "add_two_commit": {
+          "mls_bytes": 43109,
+          "event_json_bytes": 57980
+        },
+        "add_welcome": {
+          "mls_welcome_bytes": 33670,
+          "gift_wrap_json_bytes": 109741
+        },
+        "reference_welcome_mls_bytes": 4002
+      },
+      "balanced": {
+        "self_update_commit": {
+          "mls_bytes": 13957,
+          "event_json_bytes": 19112
+        },
+        "add_commit": {
+          "mls_bytes": 29196,
+          "event_json_bytes": 39432
+        },
+        "add_two_commit": {
+          "mls_bytes": 43109,
+          "event_json_bytes": 57980
+        },
+        "add_welcome": {
+          "mls_welcome_bytes": 33670,
+          "gift_wrap_json_bytes": 109741
+        },
+        "reference_welcome_mls_bytes": 4002
+      }
+    },
+    {
+      "members": 16,
+      "founding_welcome": {
+        "mls_welcome_bytes": 153624,
+        "gift_wrap_json_bytes": 437421
+      },
+      "blanked": {
+        "self_update_commit": {
+          "mls_bytes": 34251,
+          "event_json_bytes": 46172
+        },
+        "add_commit": {
+          "mls_bytes": 49490,
+          "event_json_bytes": 66488
+        },
+        "add_two_commit": {
+          "mls_bytes": 63403,
+          "event_json_bytes": 85040
+        },
+        "add_welcome": {
+          "mls_welcome_bytes": 163925,
+          "gift_wrap_json_bytes": 612181
+        },
+        "reference_welcome_mls_bytes": 4002
+      },
+      "balanced": {
+        "self_update_commit": {
+          "mls_bytes": 21181,
+          "event_json_bytes": 28744
+        },
+        "add_commit": {
+          "mls_bytes": 36420,
+          "event_json_bytes": 49064
+        },
+        "add_two_commit": {
+          "mls_bytes": 50333,
+          "event_json_bytes": 67612
+        },
+        "add_welcome": {
+          "mls_welcome_bytes": 171419,
+          "gift_wrap_json_bytes": 612181
+        },
+        "reference_welcome_mls_bytes": 4002
+      }
+    },
+    {
+      "members": 64,
+      "founding_welcome": {
+        "mls_welcome_bytes": 589698,
+        "gift_wrap_json_bytes": 1748141
+      },
+      "blanked": {
+        "self_update_commit": {
+          "mls_bytes": 93719,
+          "event_json_bytes": 125460
+        },
+        "add_commit": {
+          "mls_bytes": 108958,
+          "event_json_bytes": 145780
+        },
+        "add_two_commit": {
+          "mls_bytes": 122871,
+          "event_json_bytes": 164332
+        },
+        "add_welcome": {
+          "mls_welcome_bytes": 599999,
+          "gift_wrap_json_bytes": 1748141
+        },
+        "reference_welcome_mls_bytes": 4002
+      },
+      "balanced": {
+        "self_update_commit": {
+          "mls_bytes": 25997,
+          "event_json_bytes": 35164
+        },
+        "add_commit": {
+          "mls_bytes": 41236,
+          "event_json_bytes": 55484
+        },
+        "add_two_commit": {
+          "mls_bytes": 55149,
+          "event_json_bytes": 74036
+        },
+        "add_welcome": {
+          "mls_welcome_bytes": 618834,
+          "gift_wrap_json_bytes": 1748141
+        },
+        "reference_welcome_mls_bytes": 4002
+      }
+    },
+    {
+      "members": 256,
+      "founding_welcome": {
+        "mls_welcome_bytes": 2326380,
+        "gift_wrap_json_bytes": 6991021
+      },
+      "blanked": {
+        "self_update_commit": {
+          "mls_bytes": 324259,
+          "event_json_bytes": 432848
+        },
+        "add_commit": {
+          "mls_bytes": 339498,
+          "event_json_bytes": 453168
+        },
+        "add_two_commit": {
+          "mls_bytes": 353411,
+          "event_json_bytes": 471716
+        },
+        "add_welcome": {
+          "mls_welcome_bytes": 2336681,
+          "gift_wrap_json_bytes": 6991021
+        },
+        "reference_welcome_mls_bytes": 4002
+      },
+      "balanced": {
+        "self_update_commit": {
+          "mls_bytes": 30815,
+          "event_json_bytes": 41588
+        },
+        "add_commit": {
+          "mls_bytes": 46054,
+          "event_json_bytes": 61908
+        },
+        "add_two_commit": {
+          "mls_bytes": 59967,
+          "event_json_bytes": 80460
+        },
+        "add_welcome": {
+          "mls_welcome_bytes": 2371933,
+          "gift_wrap_json_bytes": 6991021
+        },
+        "reference_welcome_mls_bytes": 4002
+      }
+    }
+  ]
+}
