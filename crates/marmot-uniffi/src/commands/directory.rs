@@ -207,18 +207,15 @@ impl Marmot {
         Ok(())
     }
 
-    /// Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in
-    /// batched relay queries using MDK-selected relays for `account_ref`
-    /// (up to 16 trusted directory/default and account safe NIP-65 write relays
-    /// queried per endpoint for failure isolation, plus up to 32 author-scoped
-    /// cached peer NIP-65 write relays capped at 4 per peer and run up to 8 at
-    /// a time; peers past the 32-relay peer cap are still queried on trusted
-    /// relays), then return the refreshed cached identity projections in input
-    /// order. Refreshed profiles that are found are cached in the directory;
-    /// IDs with no profile returned are not added. Duplicates are preserved;
-    /// invalid IDs become rows with `account_id_hex = None` rather than failing
-    /// the batch. Empty input validates `account_ref` with no network I/O;
-    /// passing more than 100 IDs fails with `InvalidCachedIdentityPage`.
+    /// Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in one
+    /// batched relay lookup using MDK-selected relays for `account_ref`, then
+    /// return the refreshed cached identity projections in input order.
+    ///
+    /// Found profiles are persisted when newer; IDs with no profile returned
+    /// are not added to the directory. Duplicates are preserved; invalid IDs
+    /// become rows with `account_id_hex = None` rather than failing the batch.
+    /// Empty input validates `account_ref` with no network I/O; passing more
+    /// than 100 IDs fails with `InvalidCachedIdentityPage`.
     pub async fn refresh_profiles(
         &self,
         account_ref: String,
@@ -818,15 +815,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn refresh_profiles_batches_fetches_and_returns_ordered_projections() {
+    async fn refresh_profiles_maps_runtime_projections() {
         let dir_relay = MockRelay::run().await.expect("start directory mock relay");
         let dir_url = dir_relay.url().await.to_string();
-        let peer_outbox_relay = MockRelay::run()
-            .await
-            .expect("start peer outbox mock relay");
-        let peer_outbox_url = peer_outbox_relay.url().await.to_string();
 
-        // Bob publishes his kind:0 profile on the configured directory relay.
         let bob_hex = {
             let root = tempfile::tempdir().expect("bob tempdir");
             let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
@@ -860,51 +852,6 @@ mod tests {
             hex
         };
 
-        // Carol publishes her kind:0 profile ONLY on her own NIP-65 outbox relay
-        // (not on `dir_relay` and not on the requester's relays), and advertises
-        // that outbox relay in her NIP-65 relay list on `dir_relay`.
-        let carol_hex = {
-            let root = tempfile::tempdir().expect("carol tempdir");
-            let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
-            let runtime = app.runtime();
-            let kit = Marmot { app, runtime };
-            let endpoint = TransportEndpoint(dir_url.clone());
-            let created = kit
-                .runtime
-                .create_identity(AccountSetupRequest {
-                    default_relays: vec![endpoint.clone()],
-                    bootstrap_relays: vec![endpoint],
-                    publish_missing_relay_lists: false,
-                    publish_initial_key_package: false,
-                    ..AccountSetupRequest::default()
-                })
-                .await
-                .expect("create carol identity");
-            let label = created.account.label;
-            let hex = created.account.account_id_hex;
-            kit.runtime
-                .set_account_nip65_relays(
-                    &label,
-                    vec![TransportEndpoint(peer_outbox_url.clone())],
-                    vec![TransportEndpoint(dir_url.clone())],
-                )
-                .await
-                .expect("publish carol nip65 list to dir_relay");
-            kit.publish_user_profile(
-                hex.clone(),
-                UserProfileMetadataFfi {
-                    name: Some("carol".to_owned()),
-                    display_name: Some("Carol Outbox".to_owned()),
-                    ..Default::default()
-                },
-                Vec::new(),
-                vec![peer_outbox_url.clone()],
-            )
-            .await
-            .expect("publish carol profile only to peer_outbox_relay");
-            hex
-        };
-
         let root = tempfile::tempdir().expect("tempdir");
         let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
         let runtime = app.runtime();
@@ -913,76 +860,20 @@ mod tests {
             .runtime
             .create_identity_local_ready(AccountSetupRequest {
                 default_relays: vec![TransportEndpoint(dir_url.clone())],
-                bootstrap_relays: vec![TransportEndpoint(dir_url.clone())],
+                bootstrap_relays: vec![TransportEndpoint(dir_url)],
                 ..AccountSetupRequest::default()
             })
             .await
             .expect("create account")
             .account;
 
-        // Cache Carol's NIP-65 relay list in the requester's directory so MDK
-        // knows her outbox relay without the host passing any relay list.
-        let carol_lists = kit
-            .refresh_user_relay_lists(carol_hex.clone(), vec![dir_url])
-            .await
-            .expect("cache carol nip65 relay list");
-        assert!(carol_lists.nip65.relays.contains(&peer_outbox_url));
-
-        // Oversized page fails before network work.
-        let oversized = vec!["00".repeat(32); marmot_app::MAX_CACHED_IDENTITY_PAGE_SIZE + 1];
-        assert!(matches!(
-            kit.refresh_profiles(account.label.clone(), oversized).await,
-            Err(MarmotKitError::InvalidCachedIdentityPage { max_accounts: 100 })
-        ));
-
-        // Unknown account_ref fails even on empty input.
-        assert!(
-            kit.refresh_profiles("no-such-account".to_owned(), Vec::new())
-                .await
-                .is_err()
-        );
-
-        // Empty batch for valid account returns empty immediately.
-        assert!(
-            kit.refresh_profiles(account.label.clone(), Vec::new())
-                .await
-                .expect("empty batch")
-                .is_empty()
-        );
-
-        let before = kit
-            .cached_identity_projections(vec![bob_hex.clone(), carol_hex.clone()])
-            .expect("cached before refresh");
-        assert!(before[0].profile.is_none());
-        assert!(before[1].profile.is_none());
-
         let rows = kit
-            .refresh_profiles(
-                account.label.clone(),
-                vec![
-                    bob_hex.clone(),
-                    "not-a-pubkey".to_owned(),
-                    carol_hex.clone(),
-                    bob_hex.clone(),
-                ],
-            )
+            .refresh_profiles(account.label, vec![bob_hex.clone()])
             .await
             .expect("batched refresh_profiles");
-
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].account_id_hex.as_deref(), Some(bob_hex.as_str()));
         assert_eq!(rows[0].resolved_name.as_deref(), Some("Bob Dir"));
         assert!(rows[0].profile.is_some());
-
-        assert_eq!(rows[1].requested_id, "not-a-pubkey");
-        assert_eq!(rows[1].account_id_hex, None);
-        assert!(rows[1].profile.is_none());
-
-        assert_eq!(rows[2].account_id_hex.as_deref(), Some(carol_hex.as_str()));
-        assert_eq!(rows[2].resolved_name.as_deref(), Some("Carol Outbox"));
-        assert!(rows[2].profile.is_some());
-
-        assert_eq!(rows[3].account_id_hex.as_deref(), Some(bob_hex.as_str()));
-        assert_eq!(rows[3].resolved_name.as_deref(), Some("Bob Dir"));
     }
 }

@@ -802,12 +802,12 @@ pub(crate) struct MemberResolutionDirectoryFetcher {
     /// the read's complete endpoints.
     unanswered_endpoint: std::sync::Mutex<Option<String>>,
     incomplete_query_kind: std::sync::Mutex<Option<u64>>,
-    pub(crate) failing_endpoint: std::sync::Mutex<Option<String>>,
-    pub(crate) failing_endpoint_kind: std::sync::Mutex<Option<u64>>,
+    failing_endpoint: std::sync::Mutex<Option<String>>,
+    failing_endpoint_kind: std::sync::Mutex<Option<u64>>,
     /// Answer every deletion proof with nothing, as a relay that lost them.
     pub(crate) empty_deletion_proofs: std::sync::atomic::AtomicBool,
     fetch_gate: std::sync::Mutex<Option<DirectoryFetchGate>>,
-    pub(crate) fail_all: std::sync::atomic::AtomicBool,
+    fail_all: std::sync::atomic::AtomicBool,
     /// Also serve the relay lists published through this relay, as generated
     /// setup reads them back before it finishes (mdk#4202).
     relay_lists_from: std::sync::Mutex<Option<Arc<ScriptedPushRelayClient>>>,
