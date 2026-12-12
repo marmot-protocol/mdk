@@ -795,6 +795,7 @@ impl<S: StorageProvider> Engine<S> {
                         parsed.ciphersuite(),
                         self.new_protocol_profile,
                         sibling_required_proofs,
+                        crate::account_identity_proof::ProofScope::Local,
                         "sibling KeyPackage",
                     )
                     .is_err()
@@ -4888,6 +4889,7 @@ pub(crate) fn validate_member_credentials_and_account_proofs(
             group,
             leaf,
             ciphersuite,
+            crate::account_identity_proof::ProofScope::Shared,
             "group member leaf",
         )?;
     }

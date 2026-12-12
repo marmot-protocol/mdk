@@ -1352,6 +1352,7 @@ impl<S: StorageProvider> Engine<S> {
                 mls_group,
                 parsed.leaf_node(),
                 parsed.ciphersuite(),
+                crate::account_identity_proof::ProofScope::Local,
                 "own account KeyPackage",
             )?;
             parsed_kps.push(parsed);

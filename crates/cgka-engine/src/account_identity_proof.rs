@@ -682,6 +682,28 @@ impl AccountProofSet {
     }
 }
 
+/// Which account-proof rules a leaf check applies (`app-components/README.md`,
+/// "Unknown Data").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProofScope {
+    /// Shared validity: a verdict every member must reach alike on first
+    /// receipt, branch replay and reopening stored state. `0x8011` data, its
+    /// advertisement and their placement are opaque unless the group requires
+    /// `0x8011`, so the verdict matches clients that do not implement it
+    /// (every release up to 0.23.0). The `0xf2f1`/`0x8009` checks are the
+    /// frozen baseline those clients already apply.
+    Shared,
+    /// Local trust: this device creates, selects, pins or relies on the leaf.
+    /// Every carried proof must be well placed and verify.
+    Local,
+}
+
+impl ProofScope {
+    const fn checks_v3(self, required_proofs: AccountProofSet) -> bool {
+        matches!(self, Self::Local) || required_proofs.v3
+    }
+}
+
 pub(crate) fn validate_leaf_account_identity_proof(
     leaf: &LeafNode,
     ciphersuite: Ciphersuite,
@@ -717,6 +739,8 @@ fn parse_leaf_basic_credential(leaf: &LeafNode) -> Result<BasicCredential, Engin
 fn validate_leaf_proof_structure<'a>(
     leaf: &'a LeafNode,
     credential: &BasicCredential,
+    scope: ProofScope,
+    checks_v3: bool,
 ) -> Result<LeafProofLayout<'a>, EngineError> {
     if credential.identity().len() != 32 {
         return Err(EngineError::InvalidCredentialIdentity(
@@ -732,13 +756,18 @@ fn validate_leaf_proof_structure<'a>(
         .app_data_dictionary()
         .map(|extension| extension.dictionary());
     let v2_raw = dict.and_then(|d| d.get(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
-    let v3_raw = dict.and_then(|d| d.get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+    let v3_raw = dict
+        .and_then(|d| d.get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID))
+        .filter(|_| checks_v3);
     let advertised = crate::app_components::app_components_of_leaf(leaf)?;
 
+    // Shared validity rejects a legacy leaf only for carrying `0x8009` data,
+    // as every shipped release does; an advertisement alone is not checked.
     let touches_current_proof = v2_raw.is_some()
         || v3_raw.is_some()
-        || advertised.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
-        || advertised.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        || (scope == ProofScope::Local
+            && (advertised.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+                || advertised.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)));
 
     if let Some(raw) = legacy {
         if touches_current_proof {
@@ -755,8 +784,10 @@ fn validate_leaf_proof_structure<'a>(
         });
     }
 
-    // 0x8011 advertisement and entry presence are strictly coupled on every LeafNode.
-    if advertised.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID) != v3_raw.is_some() {
+    // 0x8011 advertisement and entry presence are strictly coupled on every
+    // LeafNode whose 0x8011 data is in scope.
+    if checks_v3 && advertised.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID) != v3_raw.is_some()
+    {
         return Err(EngineError::InvalidAccountIdentityProof(
             "current proof component 0x8011 advertisement and data entry mismatch".into(),
         ));
@@ -821,7 +852,8 @@ pub(crate) fn validate_leaf_carries_required_account_proofs_structure(
     context: &str,
 ) -> Result<(), EngineError> {
     let credential = parse_leaf_basic_credential(leaf)?;
-    let layout = validate_leaf_proof_structure(leaf, &credential)?;
+    let layout =
+        validate_leaf_proof_structure(leaf, &credential, ProofScope::Shared, required_proofs.v3)?;
     let carried = layout.carried();
     ensure_leaf_satisfies_required_proofs(
         layout.profile,
@@ -833,14 +865,33 @@ pub(crate) fn validate_leaf_carries_required_account_proofs_structure(
     Ok(())
 }
 
+/// Verify every proof `leaf` carries, for local trust ([`ProofScope::Local`]).
 pub(crate) fn validate_leaf_account_identity_proof_details(
     leaf: &LeafNode,
     ciphersuite: Ciphersuite,
 ) -> Result<(ProtocolProfile, AccountProofSet), EngineError> {
+    validate_leaf_account_identity_proof_in_scope(
+        leaf,
+        ciphersuite,
+        ProofScope::Local,
+        AccountProofSet::default(),
+    )
+}
+
+/// Verify `leaf`'s proofs under `scope`. Under [`ProofScope::Shared`] a
+/// `0x8011` entry is checked only when `required_proofs` requires it, and
+/// otherwise reported as not carried.
+pub(crate) fn validate_leaf_account_identity_proof_in_scope(
+    leaf: &LeafNode,
+    ciphersuite: Ciphersuite,
+    scope: ProofScope,
+    required_proofs: AccountProofSet,
+) -> Result<(ProtocolProfile, AccountProofSet), EngineError> {
     let credential = parse_leaf_basic_credential(leaf)?;
     let account_identity = credential.identity();
     crate::identity::validate_credential_identity(account_identity)?;
-    let layout = validate_leaf_proof_structure(leaf, &credential)?;
+    let layout =
+        validate_leaf_proof_structure(leaf, &credential, scope, scope.checks_v3(required_proofs))?;
     let carried = layout.carried();
     if let Some(raw) = layout.legacy_raw {
         validate_legacy_proof(raw, leaf, account_identity, ciphersuite)?;
@@ -865,6 +916,7 @@ pub(crate) fn validate_leaf_satisfies_group_state_account_proofs(
     mls_group: &MlsGroup,
     leaf: &LeafNode,
     leaf_ciphersuite: Ciphersuite,
+    scope: ProofScope,
     context: &str,
 ) -> Result<AccountProofSet, EngineError> {
     let (group_profile, required_proofs) =
@@ -874,6 +926,7 @@ pub(crate) fn validate_leaf_satisfies_group_state_account_proofs(
         leaf_ciphersuite,
         group_profile,
         required_proofs,
+        scope,
         context,
     )
 }
@@ -883,10 +936,11 @@ pub(crate) fn validate_leaf_satisfies_group_account_proofs(
     ciphersuite: Ciphersuite,
     expected_profile: ProtocolProfile,
     required_proofs: AccountProofSet,
+    scope: ProofScope,
     context: &str,
 ) -> Result<AccountProofSet, EngineError> {
     let (actual_profile, carried) =
-        validate_leaf_account_identity_proof_details(leaf, ciphersuite)?;
+        validate_leaf_account_identity_proof_in_scope(leaf, ciphersuite, scope, required_proofs)?;
     ensure_leaf_satisfies_required_proofs(
         actual_profile,
         expected_profile,
@@ -1186,12 +1240,9 @@ pub(crate) fn required_account_proofs_of_group_extensions(
         extension
             .dictionary()
             .contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
-            || extension
-                .dictionary()
-                .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
     }) {
         return Err(EngineError::InvalidAccountIdentityProof(
-            "GroupContext carries leaf-only proof component 0x8009 or 0x8011 state".into(),
+            "GroupContext carries leaf-only proof component 0x8009 state".into(),
         ));
     }
     let components = app_data
@@ -1211,6 +1262,19 @@ pub(crate) fn required_account_proofs_of_group_extensions(
         v2: set.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
         v3: set.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
     });
+    // A `0x8011` entry is opaque GroupContext state until the group requires
+    // `0x8011`; activation must remove it in the same Commit.
+    if required_proofs.v3
+        && app_data.is_some_and(|extension| {
+            extension
+                .dictionary()
+                .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+        })
+    {
+        return Err(EngineError::InvalidAccountIdentityProof(
+            "GroupContext carries leaf-only proof component 0x8011 state".into(),
+        ));
+    }
     match (legacy_required, required_proofs.any()) {
         (true, false) => Ok((ProtocolProfile::Legacy, AccountProofSet::default())),
         (false, true) => Ok((ProtocolProfile::Current, required_proofs)),
@@ -1238,6 +1302,7 @@ fn ensure_profile(
     Ok(())
 }
 
+/// Shared validity of a replacement leaf from an existing member.
 pub(crate) fn validate_leaf_account_identity_proof_for_member(
     leaf: &LeafNode,
     ciphersuite: Ciphersuite,
@@ -1257,6 +1322,7 @@ pub(crate) fn validate_leaf_account_identity_proof_for_member(
         ciphersuite,
         expected_profile,
         required_proofs,
+        ProofScope::Shared,
         context,
     )?;
     Ok(())
@@ -1275,6 +1341,24 @@ pub(crate) fn key_package_carries_top_level_account_proof(
                     .dictionary()
                     .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
         })
+}
+
+/// Shared validity for an Added KeyPackage's own (KeyPackage-level)
+/// dictionary. The dictionary never enters the tree, and no shipped release
+/// checks proof entries in it, so only a group that requires `0x8011`, where
+/// the v3 rules apply in full, rejects them. Senders refuse them regardless
+/// (`key_package::parse_invitation_key_package`).
+fn reject_key_package_level_proof(
+    key_package: &openmls::prelude::KeyPackage,
+    required_proofs: AccountProofSet,
+    context: &str,
+) -> Result<(), EngineError> {
+    if required_proofs.v3 && key_package_carries_top_level_account_proof(key_package) {
+        return Err(EngineError::InvalidAccountIdentityProof(format!(
+            "{context} KeyPackage-level dictionary cannot carry leaf-only account identity proof"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_staged_commit_account_identity_proofs(
@@ -1300,17 +1384,14 @@ pub(crate) fn validate_staged_commit_account_identity_proofs(
 
     for add in staged.add_proposals() {
         let key_package = add.add_proposal().key_package();
-        if key_package_carries_top_level_account_proof(key_package) {
-            return Err(EngineError::InvalidAccountIdentityProof(
-                "KeyPackage-level dictionary cannot carry leaf-only account identity proof".into(),
-            ));
-        }
+        reject_key_package_level_proof(key_package, resulting_proofs, "Add proposal")?;
         let leaf = key_package.leaf_node();
         validate_leaf_satisfies_group_account_proofs(
             leaf,
             key_package.ciphersuite(),
             profile,
             resulting_proofs,
+            ProofScope::Shared,
             "Add proposal",
         )?;
         added.push(crate::identity::validated_member_id_of_leaf(leaf)?);
@@ -1364,18 +1445,18 @@ pub(crate) fn validate_standalone_proposal_account_identity_proof(
     match proposal.proposal() {
         Proposal::Add(add) => {
             let key_package = add.key_package();
-            if key_package_carries_top_level_account_proof(key_package) {
-                return Err(EngineError::InvalidAccountIdentityProof(
-                    "KeyPackage-level dictionary cannot carry leaf-only account identity proof"
-                        .into(),
-                ));
-            }
+            reject_key_package_level_proof(
+                key_package,
+                required_proofs,
+                "standalone Add proposal",
+            )?;
             let leaf = key_package.leaf_node();
             validate_leaf_satisfies_group_account_proofs(
                 leaf,
                 key_package.ciphersuite(),
                 profile,
                 required_proofs,
+                ProofScope::Shared,
                 "standalone Add proposal",
             )?;
             crate::identity::validated_member_id_of_leaf(leaf)?;
@@ -2365,7 +2446,8 @@ mod tests {
             .is_err()
         );
 
-        // Uncoupled 0x8011 advertisement without 0x8011 entry must still fail structurally.
+        // A 0x8011 advertisement without its entry is opaque in a group that
+        // does not require 0x8011, and fails structurally in one that does.
         let uncoupled = make_kp_leaf(
             &[
                 APP_COMPONENTS_COMPONENT_ID,
@@ -2374,11 +2456,18 @@ mod tests {
             ],
             &[dummy_v2],
         );
+        validate_leaf_carries_required_account_proofs_structure(
+            &uncoupled,
+            ProtocolProfile::Current,
+            req_v2,
+            "test",
+        )
+        .unwrap();
         assert!(
             validate_leaf_carries_required_account_proofs_structure(
                 &uncoupled,
                 ProtocolProfile::Current,
-                req_v2,
+                req_both,
                 "test",
             )
             .is_err()

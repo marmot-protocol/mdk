@@ -492,6 +492,9 @@ impl<S: StorageProvider> Engine<S> {
         let pre_commit_ctx =
             crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
 
+        let stray_v3_removal =
+            crate::app_components::stray_account_proof_v3_removal(&mls_group, &updates)?;
+
         // Stage the AppDataUpdate commit. Don't merge — confirm path does that.
         let proposals = updates
             .iter()
@@ -501,9 +504,16 @@ impl<S: StorageProvider> Engine<S> {
                     update.data.clone(),
                 )))
             })
-            .chain(removals.iter().map(|component_id| {
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::remove(*component_id)))
-            }))
+            .chain(
+                removals
+                    .iter()
+                    .chain(&stray_v3_removal)
+                    .map(|component_id| {
+                        Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::remove(
+                            *component_id,
+                        )))
+                    }),
+            )
             .collect::<Vec<_>>();
         let commit_out = match purpose {
             AppDataCommitPurpose::Ordinary => self.stage_commit_with_app_data_updates(

@@ -43,6 +43,7 @@ pub(crate) fn check_own_leaf(
             mls_group,
             leaf,
             ciphersuite,
+            crate::account_identity_proof::ProofScope::Local,
             "own leaf",
         )?;
         let bc = BasicCredential::try_from(leaf.credential().clone())
@@ -119,12 +120,20 @@ pub(crate) fn check_added_leaf_profiles<S: StorageProvider>(
     staged: &StagedCommit,
 ) -> Result<(), EngineError> {
     let group_profile = storage.get_group(group_id)?.protocol_profile;
+    // Inbound replay runs this too, so it is a shared-validity check.
+    let (_, resulting_proofs) =
+        crate::account_identity_proof::required_account_proofs_of_group_extensions(
+            staged.group_context().extensions(),
+        )?;
     for add in staged.add_proposals() {
         let kp = add.add_proposal().key_package();
-        let leaf_profile = crate::account_identity_proof::validate_leaf_account_identity_proof(
-            kp.leaf_node(),
-            kp.ciphersuite(),
-        )?;
+        let (leaf_profile, _) =
+            crate::account_identity_proof::validate_leaf_account_identity_proof_in_scope(
+                kp.leaf_node(),
+                kp.ciphersuite(),
+                crate::account_identity_proof::ProofScope::Shared,
+                resulting_proofs,
+            )?;
         if leaf_profile != group_profile {
             return Err(EngineError::InvalidAccountIdentityProof(
                 "added leaf proof profile does not match group profile".into(),
