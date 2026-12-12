@@ -4860,9 +4860,7 @@ async fn advance_held_clock(by: Duration) {
 /// while push timing is owed (mdk#2923 step B). A token change on an
 /// unsettled clock goes out at once as a plain self-update and owes an
 /// announce; that wakes the worker's Push job, which re-arms every 15 s
-/// while it is owed, and the announce follows within 30 s, with no missed
-/// wake and no busy loop. Owed timing that appears with no worker turn to
-/// see it is the watchdog's to find, which runs the job.
+/// while it is owed, and the announce follows within 30 s, with no busy loop.
 // Holds the clock, which needs the current-thread runtime.
 #[tokio::test(flavor = "current_thread")]
 async fn the_worker_samples_push_timing_only_while_owed() {
@@ -4889,17 +4887,14 @@ async fn the_worker_samples_push_timing_only_while_owed() {
         crate::client::TestPushOverride {
             now_ms: push_now_ms,
             can_fetch: true,
-            turn_wake: true,
         },
     );
     let set_push_clock = |now_ms: i64| push_override.update(|over| over.now_ms = now_ms);
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
-    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
     let push_runs = || startup_stage_snapshot(&runtime, RuntimeOp::WorkerMaintenancePush).started;
-    let missed = || count(RuntimeOp::WatchdogMissedWakePush);
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenance) == 0 {
+        while push_runs() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -4983,13 +4978,6 @@ async fn the_worker_samples_push_timing_only_while_owed() {
         1,
         "the token change woke the Push job once"
     );
-    // The wait above would also end at the next 15 s tick, through the
-    // watchdog: the worker must have woken the job first.
-    assert_eq!(
-        missed(),
-        0,
-        "the worker woke its Push job on the token change"
-    );
     let mut samples = 0;
     while gossip().is_some_and(|state| state.announce_owed_at_ms.is_some()) && samples < 4 {
         step(&mut push_now_ms).await;
@@ -5007,25 +4995,11 @@ async fn the_worker_samples_push_timing_only_while_owed() {
         "the Push job runs once per 15 s sample, not in a loop: {}",
         push_runs() - rested
     );
-    assert_eq!(missed(), 0, "the worker woke its Push job itself");
-
-    // Owed timing that appears with no worker turn to see it: the tick's
-    // watchdog counts the miss and runs the Push job. The run that sent the
-    // announce may have re-armed its 15 s retry, which would run the job
-    // before the watchdog looks, so first let that fire. With the worker's
-    // own per-turn wake off, only the watchdog can then find the debt.
     assert_eq!(
         rest(&mut push_now_ms, 2).await,
         2,
-        "the Push job holds no deadline"
+        "the Push job holds no deadline once the announce settles"
     );
-    push_override.update(|over| over.turn_wake = false);
-    let before_missed = push_runs();
-    app.record_group_push_announce_owed(&account.label, &group_hex, push_now_ms)
-        .expect("owed");
-    step(&mut push_now_ms).await;
-    assert_eq!(missed(), 1, "the watchdog found owed push timing");
-    push_ran_since(before_missed, "and ran the Push job").await;
     runtime.shutdown().await;
 }
 
@@ -5174,16 +5148,13 @@ async fn session_maintenance_rereads_its_due_time_after_changes_only() {
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
     let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
-    // Change-driven reads only: the watchdog's tick times its own read
-    // apart, as `WatchdogMaintenanceNextDue`, so a tick in any window below
-    // adds nothing here.
     let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
     // A re-read can wait on the read spacing's timer, which tokio rounds up
     // to its next millisecond, so it lands once real time crosses that
     // boundary, after however many yields (mdk#3462). Wait for it under the
     // deadline rather than a fixed number of yields. A maintenance run is
-    // followed by a re-read of its own (the watchdog's real-time tick can
-    // start one), so the change's re-read must come before any run.
+    // followed by a re-read of its own, so the change's re-read must come
+    // before any run.
     let reread_since = async |before: u64, what: &str| {
         let runs = count(RuntimeOp::WorkerMaintenanceDue);
         timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
@@ -5269,11 +5240,11 @@ async fn another_accounts_wake_runs_no_pass_here() {
         )
     };
     // A paused timer advances only once runnable work and spawn_blocking jobs
-    // have drained. Get past the first maintenance tick and its 1 s due-time
-    // re-read, then measure both wakes before the next 15 s tick or retry.
+    // have drained. Get past the first session maintenance run and its 1 s
+    // due-time re-read, then measure both wakes before any 15 s retry.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let before = passes();
-    assert!(count(RuntimeOp::WorkerMaintenance) > 0 && count(RuntimeOp::WorkerMaintenanceDue) > 0);
+    assert!(count(RuntimeOp::WorkerMaintenanceDue) > 0);
     assert!(before.0 > 0 && before.1 > 0, "both startup passes ran");
 
     app.inner.presentation_signals.wake_account("bob");
@@ -5290,65 +5261,7 @@ async fn another_accounts_wake_runs_no_pass_here() {
     runtime.shutdown().await;
 }
 
-/// Work created without a wake is a missed wake: the next tick's watchdog
-/// counts it and runs the pass, so it waits at most one tick (mdk#2923 step
-/// B). Here an avatar request goes straight to storage, which wakes nothing.
-#[tokio::test(start_paused = true)]
-async fn work_created_without_a_wake_is_counted_and_run_by_the_watchdog() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
-    let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.accounts().reconcile().await.expect("alice starts");
-    crate::worker_fences::worker_startup_finished(&runtime, "alice")
-        .await
-        .expect("alice finishes startup");
-
-    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
-    // A paused timer advances only once runnable work and spawn_blocking jobs
-    // have drained, so each sleep returns with the worker idle. Two ticks run
-    // out what startup left due: a local-submission deadline wakes the
-    // account, and its presentation pass sets the avatar pass due.
-    tokio::time::sleep(Duration::from_secs(31)).await;
-    let passes = count(RuntimeOp::WorkerAvatarPass);
-    assert!(count(RuntimeOp::WorkerMaintenance) >= 2 && passes > 0);
-    assert_eq!(count(RuntimeOp::WatchdogMissedWakeAvatarPass), 0);
-
-    app.account_storage("alice")
-        .expect("alice's storage")
-        .app_storage()
-        .request_avatar_acquisition(
-            "owner",
-            &crate::SelectedAvatar::RemoteImage {
-                url: "https://example.com/a.png".into(),
-                cache_key: "a".into(),
-            },
-            false,
-        )
-        .expect("request");
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    assert_eq!(
-        count(RuntimeOp::WorkerAvatarPass),
-        passes,
-        "nothing woke it"
-    );
-
-    tokio::time::sleep(Duration::from_secs(15)).await;
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeAvatarPass),
-        1,
-        "the next tick's watchdog counts the miss"
-    );
-    assert!(
-        count(RuntimeOp::WorkerAvatarPass) > passes,
-        "and runs the pass"
-    );
-    runtime.shutdown().await;
-}
-
-/// What idle ticks do once a worker's startup housekeeping has settled
+/// What idle intervals do once a worker's startup housekeeping has settled
 /// (mdk#2923 §4): no writer transaction on the app or session database, no blocking-pool housekeeping
 /// batch, media sweep or upload promotion, and no attachment or
 /// presentation pass, while every tick still runs its phases. That includes
@@ -5410,24 +5323,18 @@ async fn idle_ticks_with_device_groups_and_no_backups_stop_history_dispatch() {
         .app_storage()
         .keep_recovery_key(&[7; 32])
         .expect("keep key");
-    let ticks = count(RuntimeOp::WorkerMaintenance);
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(15)).await;
-    tokio::time::resume();
+    // Give the worker a real turn without explicitly waking history dispatch:
+    // the loop top detects `backup_eligibility_changed()`.
+    crate::worker_fences::worker_round_trip(&idle.runtime, "alice")
+        .await
+        .expect("worker round trip");
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenance) == ticks
-            || count(RuntimeOp::WorkerMaintenanceHistoryDispatch) == dispatched
-        {
+        while count(RuntimeOp::WorkerMaintenanceHistoryDispatch) == dispatched {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("a kept recovery key wakes history dispatch");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeHistoryDispatch),
-        0,
-        "the worker woke it, not the watchdog"
-    );
     idle.runtime.shutdown().await;
 }
 
@@ -5462,7 +5369,7 @@ fn relayless_app_without_device_groups(root: &std::path::Path) -> MarmotApp {
 }
 
 /// Runs a fresh account's worker until its startup work settles, then checks
-/// three idle ticks run no job, spawn no housekeeping and miss no wake.
+/// three idle intervals run no resting job and spawn no housekeeping.
 async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
     app.account_home()
         .create_account("alice")
@@ -5503,37 +5410,22 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
         .expect("the tick's passes and housekeeping finish");
     };
     let tick = async move || {
-        let ticks = count(RuntimeOp::WorkerMaintenance);
         let (attachment, presentation) = passes();
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(15)).await;
-        tokio::time::resume();
-        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-            while count(RuntimeOp::WorkerMaintenance) == ticks {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("an idle tick completes");
-        // Idle ticks set no pass due (mdk#2923 step B): wait only for
-        // whatever is in flight.
+        advance_held_clock(Duration::from_secs(15)).await;
         settle((attachment, presentation)).await;
     };
-    // The first tick fires on entry, and the worker runs every scheduled job
-    // once as it opens, session maintenance included (mdk#3265): let them,
-    // their passes and the blocking work they spawn all finish.
+    // The worker runs every scheduled job once as it opens, session
+    // maintenance included (mdk#3265): let them, their passes and the blocking
+    // work they spawn all finish.
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenance) == 0
-            || count(RuntimeOp::WorkerMaintenanceDue) == 0
-        {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the first maintenance tick and session maintenance complete");
+    .expect("startup session maintenance completes");
     settle((1, 1)).await;
-    const COUNTED: [RuntimeOp; 15] = [
-        RuntimeOp::WorkerMaintenance,
+    const COUNTED: [RuntimeOp; 9] = [
         RuntimeOp::StorageWriteBegin,
         RuntimeOp::WorkerMaintenanceHousekeepingBatch,
         RuntimeOp::WorkerMediaSweep,
@@ -5541,19 +5433,14 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
         RuntimeOp::WorkerAttachmentPass,
         RuntimeOp::WorkerPresentationPass,
         RuntimeOp::StorageSessionWriteBegin,
-        RuntimeOp::WatchdogMissedWakeRecovery,
-        RuntimeOp::WatchdogMissedWakePostJoin,
         RuntimeOp::WorkerMaintenancePostJoin,
         RuntimeOp::WorkerMaintenanceRecovery,
-        RuntimeOp::WatchdogMissedWakeAttachmentPass,
-        RuntimeOp::WatchdogMissedWakeAvatarPass,
-        RuntimeOp::WatchdogMissedWakePresentationPass,
     ];
     let snapshot = || COUNTED.map(count);
-    // Settle ticks until four in a row run no pass and no housekeeping:
+    // Settle intervals until four in a row run no pass and no housekeeping:
     // startup work can still be finishing. The attachment pass polls while
     // its startup sweep or promotion runs, and those finish in real time, so
-    // under load the last poll can come a tick after them; session
+    // under load the last poll can come a step after them; session
     // maintenance's first run wakes the passes too (mdk#3265); and each
     // attachment pass wakes housekeeping.
     let activity = || (passes(), count(RuntimeOp::WorkerMaintenanceCompaction));
@@ -5568,26 +5455,18 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
     }
     assert_eq!(quiet, 4, "startup passes settle");
     let before = snapshot();
-    // Every job the tick used to run, and every watchdog counter. Session
-    // maintenance is checked on its own below: this account has no relays,
-    // so it owes a KeyPackage it cannot publish (mdk#3265).
+    // Every scheduled job that rests on an idle account. Session maintenance
+    // is checked on its own below: this account has no relays, so it owes a
+    // KeyPackage it cannot publish (mdk#3265).
     let maintenance_before = count(RuntimeOp::WorkerMaintenanceDue);
-    let moved: Vec<RuntimeOp> = [
+    let moved: [RuntimeOp; 6] = [
         RuntimeOp::WorkerMaintenanceContentBackfill,
         RuntimeOp::WorkerMaintenanceLegacyPromotion,
         RuntimeOp::WorkerMaintenanceCompaction,
         RuntimeOp::WorkerMaintenanceKeyPackageCatchUp,
         RuntimeOp::WorkerMaintenancePush,
         RuntimeOp::WorkerMaintenanceHistoryDispatch,
-    ]
-    .into_iter()
-    .chain(
-        RuntimeOp::ALL
-            .iter()
-            .copied()
-            .filter(|operation| operation.as_str().starts_with("watchdog_missed_wake_")),
-    )
-    .collect();
+    ];
     let account_id_hex = app
         .account_home()
         .account("alice")
@@ -5618,57 +5497,307 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
     assert_eq!(
         moved_ran,
         Vec::<(&str, u64)>::new(),
-        "an idle tick runs none of the jobs it used to, and misses no wake; \
+        "an idle interval runs none of the resting jobs; \
          housekeeping runs in the window (trigger, held and real times): {:#?}",
         &housekeeping_runs()[runs_before..]
     );
-    assert_eq!(delta(0), 3, "three idle ticks ran");
-    // From the first tick on, warm-up included: no job missed a wake.
-    let missed_from_start: Vec<(&str, u64)> = RuntimeOp::ALL
-        .iter()
-        .copied()
-        .filter(|operation| operation.as_str().starts_with("watchdog_missed_wake_"))
-        .map(|operation| (operation.as_str(), count(operation)))
-        .filter(|(_, missed)| *missed > 0)
-        .collect();
-    assert_eq!(
-        missed_from_start,
-        Vec::<(&str, u64)>::new(),
-        "no missed wake from the first tick"
-    );
-    // Owed work with no stored time retries once per 15 s, as the tick did,
-    // never back to back (mdk#3265).
+    // Owed work with no stored time retries once per 15 s, never back to back
+    // (mdk#3265).
     assert!(
         count(RuntimeOp::WorkerMaintenanceDue) - maintenance_before <= 3,
         "session maintenance retries at most once per 15 s"
     );
-    assert_eq!(delta(2), 0, "nothing owed spawns no housekeeping batch");
-    assert_eq!(
-        (delta(8), delta(9)),
-        (0, 0),
-        "the watchdog found no missed wake"
-    );
-    assert_eq!(
-        [12, 13, 14].map(delta),
-        [0, 0, 0],
-        "the watchdog found no missed pass"
-    );
-    assert_eq!(delta(10), 0, "no post-join work, so post-join rests");
+    assert_eq!(delta(1), 0, "nothing owed spawns no housekeeping batch");
+    assert_eq!(delta(7), 0, "no post-join work, so post-join rests");
     // With no relays the replay generation never authorizes, so recovery
     // keeps its 15 s cadence; since mdk#3238 a repeat pass writes nothing.
-    assert_eq!(delta(11), 3, "recovery still runs once per tick offline");
-    assert_eq!(delta(3), 0, "nothing deleted spawns no media sweep");
-    assert_eq!(delta(4), 0, "no staged upload spawns no promotion");
+    assert_eq!(delta(8), 3, "recovery still runs once per 15 s offline");
+    assert_eq!(delta(2), 0, "nothing deleted spawns no media sweep");
+    assert_eq!(delta(3), 0, "no staged upload spawns no promotion");
     // The passes run on their own wakes and deadlines, and an idle account
-    // has none due (mdk#2923 step B).
-    assert_eq!(delta(5), 0, "an idle tick runs no attachment pass");
-    assert_eq!(delta(6), 0, "an idle tick runs no presentation pass");
+    // has none due (mdk#2923).
+    assert_eq!(delta(4), 0, "an idle interval runs no attachment pass");
+    assert_eq!(delta(5), 0, "an idle interval runs no presentation pass");
     IdleTicks {
         runtime: runtime.clone(),
         dispatched_at_startup,
-        app_writes: delta(1),
-        session_writes: delta(7),
+        app_writes: delta(0),
+        session_writes: delta(6),
     }
+}
+
+/// With the 15 s maintenance tick removed (mdk#2923 PR C, mdk#3265), a settled
+/// online account worker runs zero periodic maintenance, zero due-time reads,
+/// zero storage writes, and zero passes across multiple 15-second intervals.
+// Pauses the clock, which needs the current-thread runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn settled_idle_worker_with_relay_does_no_periodic_15s_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let relay = nostr_relay_builder::MockRelay::run()
+        .await
+        .expect("mock relay");
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        relay.url().await.to_string(),
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_open_ranking_provider(None, Vec::new())
+            .with_device_groups(false),
+    );
+    let alice = app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let turn_observer = account_worker::TurnObserver::install(alice.account_id_hex);
+    let runtime = MarmotAppRuntime::new(app);
+    runtime.accounts().reconcile().await.expect("alice starts");
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .expect("alice finishes startup");
+
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let activity = || {
+        (
+            turn_observer.turns(),
+            count(RuntimeOp::WorkerMaintenanceDue),
+            count(RuntimeOp::WorkerMaintenanceNextDue),
+            count(RuntimeOp::WorkerMaintenanceRecovery),
+            count(RuntimeOp::WorkerAttachmentPass),
+            count(RuntimeOp::WorkerPresentationPass),
+            count(RuntimeOp::WorkerAvatarPass),
+            count(RuntimeOp::WorkerMaintenanceHousekeepingBatch),
+        )
+    };
+    let mut quiet = 0;
+    for _ in 0..20 {
+        let before = activity();
+        advance_held_clock(Duration::from_secs(15)).await;
+        quiet = if activity() == before { quiet + 1 } else { 0 };
+        if quiet == 3 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 3, "settled online account becomes quiet");
+
+    let watched = [
+        RuntimeOp::WorkerMaintenanceDue,
+        RuntimeOp::WorkerMaintenanceNextDue,
+        RuntimeOp::WorkerMaintenanceRecovery,
+        RuntimeOp::WorkerMaintenancePostJoin,
+        RuntimeOp::WorkerMaintenancePush,
+        RuntimeOp::WorkerMaintenanceKeyPackageCatchUp,
+        RuntimeOp::WorkerMaintenanceHistoryDispatch,
+        RuntimeOp::WorkerMaintenanceHousekeepingBatch,
+        RuntimeOp::WorkerAttachmentPass,
+        RuntimeOp::WorkerAvatarPass,
+        RuntimeOp::WorkerPresentationPass,
+        RuntimeOp::StorageWriteBegin,
+        RuntimeOp::StorageSessionWriteBegin,
+    ];
+    let turns_before = turn_observer.turns();
+    let before: Vec<u64> = watched.iter().map(|op| count(*op)).collect();
+    for _ in 0..4 {
+        advance_held_clock(Duration::from_secs(15)).await;
+    }
+    let turns_delta = turn_observer.turns() - turns_before;
+    let deltas: Vec<(&str, u64)> = watched
+        .iter()
+        .zip(before)
+        .map(|(op, before)| (op.as_str(), count(*op) - before))
+        .filter(|(_, delta)| *delta > 0)
+        .collect();
+    runtime.shutdown().await;
+    assert_eq!(
+        turns_delta, 0,
+        "a settled online account worker must take zero loop turns across 60 s"
+    );
+    assert_eq!(
+        deltas,
+        Vec::<(&str, u64)>::new(),
+        "a settled online account must run zero periodic work across 60 s"
+    );
+}
+
+/// Pausing maintenance persists across an account worker reconnect so a
+/// backgrounded host does not silently unpause when the relay session reopens
+/// (mdk#2923).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_maintenance_persists_across_worker_reconnect() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_open_ranking_provider(None, Vec::new())
+            .with_device_groups(false),
+    )
+    .with_test_relay_client(relay.clone());
+    let alice = app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .expect("alice finishes startup");
+    let group_id = runtime
+        .create_group("alice", "maintenance-reconnect", &[], None)
+        .await
+        .expect("create group")
+        .operation
+        .expect("group id");
+
+    assert!(
+        !runtime
+            .maintenance_status("alice", &group_id)
+            .await
+            .expect("status before pause")
+            .paused,
+        "maintenance starts unpaused"
+    );
+    runtime
+        .pause_maintenance("alice")
+        .await
+        .expect("pause maintenance");
+    assert!(
+        runtime
+            .maintenance_status("alice", &group_id)
+            .await
+            .expect("status after pause")
+            .paused,
+        "maintenance reports paused"
+    );
+
+    // Queue a manual self-update through the public API so an unpaused pass
+    // would advance it, without touching SQLite behind read_state.
+    let obligation_id = runtime
+        .schedule_manual_self_update("alice", &group_id)
+        .await
+        .expect("schedule manual self-update");
+    let published_before_reconnect = relay.published_events.lock().unwrap().len();
+
+    let commands = runtime
+        .accounts
+        .workers
+        .lock()
+        .await
+        .get(&alice.account_id_hex)
+        .expect("alice worker running")
+        .commands
+        .clone();
+    let trigger_reconnect = || async {
+        let mut events = runtime.subscribe();
+        let reopens_before = startup_stage_snapshot(&runtime, RuntimeOp::WorkerReopen).completed;
+        runtime
+            .shared_services()
+            .relay_plane()
+            .simulate_notification_consumer_exit_for_test();
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            loop {
+                match events.recv().await {
+                    Ok(MarmotAppEvent::AccountError(error))
+                        if error.message.starts_with("runtime receive failed") =>
+                    {
+                        break;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("runtime events closed before receive failure");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("consumer exit triggers reconnect loop");
+        let (respond, _rx) = oneshot::channel();
+        let _ = commands.try_send(AccountWorkerCommand::ConnectivityRestored { respond });
+
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while startup_stage_snapshot(&runtime, RuntimeOp::WorkerReopen).completed
+                == reopens_before
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker reconnects and reopens client");
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while crate::worker_fences::worker_round_trip(&runtime, "alice")
+                .await
+                .is_err()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reopened worker serves commands");
+    };
+
+    trigger_reconnect().await;
+
+    let status_after_reconnect = runtime
+        .maintenance_status("alice", &group_id)
+        .await
+        .expect("status after reconnect");
+    assert!(
+        status_after_reconnect.paused,
+        "pause_maintenance must survive worker reconnect"
+    );
+
+    runtime
+        .run_due_maintenance("alice")
+        .await
+        .expect("run_due_maintenance while paused");
+    let status_while_paused = runtime
+        .maintenance_status("alice", &group_id)
+        .await
+        .expect("status after paused maintenance run");
+    assert!(status_while_paused.paused);
+    assert!(
+        status_while_paused.obligations.iter().any(|o| {
+            hex::encode(o.id.as_slice()) == obligation_id
+                && o.phase == cgka_traits::MaintenancePhase::Paused
+        }),
+        "paused worker after reconnect must project the queued self-update as Paused"
+    );
+    assert_eq!(
+        relay.published_events.lock().unwrap().len(),
+        published_before_reconnect,
+        "paused worker after reconnect must not publish maintenance events"
+    );
+
+    runtime
+        .resume_maintenance("alice")
+        .await
+        .expect("resume maintenance");
+    let status_after_resume = runtime
+        .maintenance_status("alice", &group_id)
+        .await
+        .expect("status after resume");
+    assert!(
+        !status_after_resume.paused,
+        "resume_maintenance clears the paused flag"
+    );
+    assert!(
+        status_after_resume.obligations.iter().any(|o| {
+            hex::encode(o.id.as_slice()) == obligation_id
+                && o.phase == cgka_traits::MaintenancePhase::Quiet
+        }),
+        "resume_maintenance restores the queued self-update to Quiet"
+    );
+    trigger_reconnect().await;
+    assert!(
+        !runtime
+            .maintenance_status("alice", &group_id)
+            .await
+            .expect("status after unpaused reconnect")
+            .paused,
+        "resumed worker must stay unpaused across a later reconnect"
+    );
+    runtime.shutdown().await;
 }
 
 /// Continuous wakes on a higher-priority arm of the account worker's biased

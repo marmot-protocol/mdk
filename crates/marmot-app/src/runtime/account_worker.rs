@@ -39,7 +39,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant as TokioInstant, MissedTickBehavior, Sleep, interval, sleep, timeout};
+use tokio::time::{Instant as TokioInstant, Sleep, sleep, timeout};
 use zeroize::Zeroizing;
 
 use super::conversation_window::{
@@ -1885,8 +1885,6 @@ async fn run_app_runtime_account_worker(
 
     let mut reconnect_backoff = AccountWorkerReconnectBackoff::default();
     let product_backlog = shared.observer.product().backlog_source();
-    let mut maintenance_tick = interval(Duration::from_secs(15));
-    maintenance_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut legacy_message_promotion = LegacyMessagePromotionSchedule::new();
     let mut presentation_maintenance = super::presentation::PresentationMaintenance::default();
     let mut presentation_wakeups = app.inner.presentation_signals.subscribe_work();
@@ -1901,8 +1899,8 @@ async fn run_app_runtime_account_worker(
         .subscribe_account_work(&account_label);
     let mut presentation_due = true;
     let mut avatar_due = true;
-    // Recovery and post-join work run on their own wakes and deadlines;
-    // the tick only checks that none was missed (mdk#2923 step B).
+    // Maintenance jobs run strictly on their own wakes and deadlines
+    // (mdk#2923, mdk#3265).
     let mut schedule = schedule::Schedule::opened();
     #[cfg(test)]
     let started = (TokioInstant::now(), std::time::Instant::now());
@@ -1913,8 +1911,6 @@ async fn run_app_runtime_account_worker(
     // KeyPackage catch-up or pairing drive, or a maintenance run (mdk#3265).
     let mut maintenance_due_dirty = true;
     let mut maintenance_last_run: Option<MaintenanceRun> = None;
-    // The wall second the current plan aims at, for the watchdog.
-    let mut maintenance_planned_wall: Option<u64> = None;
     let mut maintenance_due_read_at: Option<TokioInstant> = None;
     let mut avatar_resumed = false;
     let mut avatar_identities = super::avatar::IdentityAvatarMaintenance::default();
@@ -2064,12 +2060,7 @@ async fn run_app_runtime_account_worker(
         {
             schedule.wake(schedule::Job::RatchetTreeCustody);
         }
-        // Tests turn this wake off to show the watchdog finds owed timing.
-        #[cfg(test)]
-        let push_turn_wake = client.test_push_turn_wake();
-        #[cfg(not(test))]
-        let push_turn_wake = true;
-        if push_turn_wake && !schedule.pending(schedule::Job::Push) && client.push_timing_owed() {
+        if !schedule.pending(schedule::Job::Push) && client.push_timing_owed() {
             schedule.wake(schedule::Job::Push);
         }
         if !schedule.pending(schedule::Job::DevicePairing) && client.device_pairing_owed() {
@@ -2180,6 +2171,9 @@ async fn run_app_runtime_account_worker(
             // The receive seams below write what a recheck covers, as the
             // receive arm's do; a joined group opened the unit already.
             client.mark_read_state_recheck();
+            // A native-admitted Commit or Welcome can open or settle an
+            // obligation, as an inbound delivery does.
+            maintenance_due_dirty = true;
             publish_client_pending_projection_updates(
                 &mut client,
                 &events,
@@ -2328,7 +2322,6 @@ async fn run_app_runtime_account_worker(
                 crate::unix_now_seconds(),
                 TokioInstant::now(),
             );
-            maintenance_planned_wall = plan.planned_wall;
             schedule.reschedule(schedule::Job::SessionMaintenance, plan.at, plan.wall);
         }
         if client.take_invite_plan_wake_due() {
@@ -3543,6 +3536,7 @@ async fn run_app_runtime_account_worker(
                         // A outlives the client: its successor continues
                         // the versions (mdk#3273).
                         let mut read_state = client.take_read_state();
+                        let was_maintenance_paused = client.runtime.maintenance_is_paused();
                         // The replacement starts with empty notice queues.
                         publish_pending_welcome_delivery_events(&events, &account_id_hex, &account_label, &mut client);
                         drop(client);
@@ -3642,6 +3636,9 @@ async fn run_app_runtime_account_worker(
                             reopen.finish_app(&reopened_result);
                             match reopened_result {
                                 Ok(mut reopened) => {
+                                    if was_maintenance_paused {
+                                        reopened.pause_maintenance();
+                                    }
                                     #[cfg(any(test, feature = "app-performance-telemetry"))]
                                     install_storage_telemetry(&reopened, shared.observer.performance());
                                     reopened.runtime_telemetry = Some(shared.observer.performance().clone());
@@ -3808,8 +3805,8 @@ async fn run_app_runtime_account_worker(
                         recovery_catching_up =
                             client.routing.subscribe_recovery_runner_catching_up();
                         // The new client owes what a fresh open owes: run
-                        // every job once, as at startup, so none waits for
-                        // the watchdog or counts as a missed wake.
+                        // every job once, as at startup, to rebuild deadlines
+                        // from durable state.
                         schedule = schedule::Schedule::opened();
                         maintenance_paused = client.runtime.maintenance_is_paused();
                         wake_retained_sends_after_transport_start(
@@ -3929,74 +3926,6 @@ async fn run_app_runtime_account_worker(
             }
             () = sleep_until_scheduled(scheduled_at), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
                 run_scheduled = true;
-            }
-            _ = maintenance_tick.tick(), if !startup_draining => {
-                client.open_read_state_unit();
-                // Every job runs on its own wakes and deadlines, session
-                // maintenance included (mdk#3265). The tick only runs the
-                // watchdog below, which checks that none was missed. Skip it
-                // once shutdown is requested.
-                if lifecycle.is_stopping() {
-                    continue 'worker;
-                }
-                let phase = shared.observer.performance().observe(RuntimeOp::WorkerMaintenance);
-                let _unit = unit.enter(WorkerUnit::Maintenance);
-                let telemetry = shared.observer.performance().clone();
-                // The watchdog: a job with work but no wake or deadline
-                // pending was missed. Count it; it runs on the next turn.
-                let owed_jobs = {
-                    let flags = WatchdogFlags {
-                        avatar_due,
-                        presentation_due,
-                        local_submission_due,
-                        legacy_promotion_pending: legacy_message_promotion.status
-                            == LegacyMessagePromotionStatus::Pending,
-                        relay_config_retry: relay_config_work == RelayConfigWork::Retry,
-                        admission: &attachment_admission,
-                    };
-                    schedule::Job::ALL.map(|job| job_owed_now(job, &client, &flags))
-                };
-                for (job, owed) in schedule::Job::ALL.into_iter().zip(owed_jobs) {
-                    let missed = if job == schedule::Job::SessionMaintenance {
-                        // A re-read is already pending: nothing was missed.
-                        if maintenance_due_dirty {
-                            continue;
-                        }
-                        let step = telemetry.observe(RuntimeOp::WatchdogMaintenanceNextDue);
-                        let due = client.maintenance_due();
-                        step.finish(TelemetryOutcome::Success);
-                        schedule.late(
-                            job,
-                            session_maintenance_late(
-                                due,
-                                maintenance_last_run.map(|run| run.wall),
-                                maintenance_planned_wall,
-                                crate::unix_now_seconds(),
-                            ),
-                        )
-                    } else {
-                        schedule.missed(job, owed, TokioInstant::now(), crate::unix_now_seconds())
-                    };
-                    let Some(first) = missed else {
-                        continue;
-                    };
-                    telemetry.record_runtime(
-                        watchdog_missed_wake_op(job),
-                        Duration::ZERO,
-                        TelemetryOutcome::Success,
-                    );
-                    if first {
-                        tracing::warn!(target: "marmot_app::runtime", method = "maintenance_watchdog",
-                            job = job.as_str(), "scheduled job had work with no wake pending");
-                    }
-                    match job {
-                        schedule::Job::AvatarPass => avatar_due = true,
-                        schedule::Job::PresentationPass => presentation_due = true,
-                        schedule::Job::LocalSubmission => local_submission_due = true,
-                        _ => schedule.wake(job),
-                    }
-                }
-                phase.finish(TelemetryOutcome::Success);
             }
             // Idle wake only. The loop top already serves one queued recovery
             // turn before polling for sends and scheduled work.
@@ -4290,7 +4219,6 @@ async fn run_app_runtime_account_worker(
                     wall: crate::unix_now_seconds(),
                     at: TokioInstant::now(),
                 });
-                maintenance_planned_wall = None;
                 crate::client::boxed(|| {
                     finish_periodic_maintenance(
                         &mut client,
@@ -4445,30 +4373,15 @@ fn avatar_pass_next_at(client: &AppClient, failed: bool) -> (Option<TokioInstant
     (None, due)
 }
 
-/// The watchdog's read: whether the avatar pass has work due now.
-fn avatar_pass_owed_now(client: &AppClient) -> bool {
-    client
-        .app
-        .account_storage(&client.state.label)
-        .and_then(|storage| {
-            Ok(storage
-                .app_storage()
-                .avatar_work_schedule_for(client.app.inner.config.acquire_public_avatars)?)
-        })
-        .map_or(true, |(due, bootstrap)| {
-            bootstrap || due.is_some_and(|at| at <= crate::unix_now_seconds())
-        })
-}
-
 /// When the presentation pass next runs on its own. It has no timed work:
-/// only rows it could not apply yet, or a failure, retry every 15 s, as the
-/// tick retried them (mdk#2923 step B).
+/// only rows it could not apply yet, or a failure, retry every 15 s
+/// (mdk#2923).
 fn presentation_pass_next_at(client: &AppClient, failed: bool) -> Option<TokioInstant> {
     (failed || presentation_pass_owed_now(client))
         .then(|| TokioInstant::now() + schedule::RETRY_WHILE_OWED)
 }
 
-/// The watchdog's read: whether the presentation pass has rows left.
+/// Whether the presentation pass has rows left to apply.
 fn presentation_pass_owed_now(client: &AppClient) -> bool {
     client
         .app
@@ -4583,54 +4496,6 @@ async fn run_key_package_catch_up(
     }
 }
 
-/// What the watchdog's owed read needs besides the client: the due flags
-/// the worker keeps for its passes and local submissions, legacy
-/// promotion's state, and the attachment admission.
-struct WatchdogFlags<'a> {
-    avatar_due: bool,
-    presentation_due: bool,
-    local_submission_due: bool,
-    legacy_promotion_pending: bool,
-    relay_config_retry: bool,
-    admission: &'a attachments::Admission,
-}
-
-/// The watchdog's read of whether `job` has work due now (mdk#2923 step B).
-/// A pass or submission already set due is not owed: it runs on the next
-/// turn anyway.
-fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_>) -> bool {
-    match job {
-        schedule::Job::Recovery => client.recovery_owed(),
-        schedule::Job::PostJoin => client.post_join_owed(),
-        schedule::Job::AttachmentPass => attachments::pass_owed_now(client, flags.admission),
-        schedule::Job::AvatarPass => !flags.avatar_due && avatar_pass_owed_now(client),
-        schedule::Job::PresentationPass => {
-            !flags.presentation_due && presentation_pass_owed_now(client)
-        }
-        schedule::Job::LocalSubmission => {
-            !flags.local_submission_due && client.local_submission_pending()
-        }
-        schedule::Job::ContentBackfill => client.content_report_backfill_owed(),
-        schedule::Job::LegacyPromotion => flags.legacy_promotion_pending,
-        schedule::Job::DevicePairing => client.device_pairing_owed(),
-        schedule::Job::Housekeeping => attachments::housekeeping_owed_now(client, flags.admission),
-        schedule::Job::KeyPackageCatchUp => client.key_package_maintenance_requires_catch_up(),
-        schedule::Job::Push => client.push_timing_owed(),
-        schedule::Job::HistoryDispatch => client
-            .history_dispatch_next_at()
-            .is_some_and(|at| at <= crate::unix_now_seconds()),
-        schedule::Job::RatchetTreeFetch => client
-            .ratchet_tree_fetch_next_at()
-            .is_some_and(|at| at <= crate::unix_now_seconds()),
-        schedule::Job::RatchetTreeCustody => client
-            .ratchet_tree_custody_next_at()
-            .is_some_and(|at| at <= crate::unix_now_seconds()),
-        schedule::Job::RelayConfig => flags.relay_config_retry,
-        // Its own check compares its plan with its due time (mdk#3265).
-        schedule::Job::SessionMaintenance => false,
-    }
-}
-
 /// How often the worker re-reads when session maintenance next has work, at
 /// most. A due time cannot move before now, so a later read delays work by
 /// at most this (mdk#3265).
@@ -4653,20 +4518,17 @@ struct MaintenanceRun {
 
 /// When session maintenance next runs (mdk#3265), from when it next has
 /// work (`due`), its last run and the time now: `at` by the worker's clock,
-/// `wall` a unix second the schedule reaches through
-/// [`schedule::wall_deadline`], and `planned_wall`, the wall second the plan
-/// aims at, for the watchdog.
+/// and `wall` a unix second the schedule reaches through
+/// [`schedule::wall_deadline`].
 /// - A stored time after the last run started runs then by wall time, or at
 ///   once if it has passed.
 /// - A stored time the last run already saw but could not act on (a held
 ///   group, a pause, a gate), and work with no stored time, retry 15 s after
-///   that run by the worker's clock, as the tick did, or at once before the
-///   first run.
+///   that run by the worker's clock, or at once before the first run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct MaintenancePlan {
     at: Option<TokioInstant>,
     wall: Option<u64>,
-    planned_wall: Option<u64>,
 }
 
 fn maintenance_plan(
@@ -4675,57 +4537,20 @@ fn maintenance_plan(
     now_wall: u64,
     now: TokioInstant,
 ) -> MaintenancePlan {
-    let retry = last_run.map_or((now, now_wall), |run| {
-        (
-            run.at + schedule::RETRY_WHILE_OWED,
-            run.wall
-                .saturating_add(schedule::RETRY_WHILE_OWED.as_secs()),
-        )
-    });
+    let retry = last_run.map_or(now, |run| run.at + schedule::RETRY_WHILE_OWED);
     let mut by_clock = due.retry_while_owed.then_some(retry);
     let mut wall = None;
     if let Some(at) = due.at {
         match last_run {
             Some(run) if at.0 <= run.wall => by_clock = Some(retry),
-            _ if at.0 <= now_wall => by_clock = Some((now, at.0)),
+            _ if at.0 <= now_wall => by_clock = Some(now),
             _ => wall = Some(at.0),
         }
-        if due.retry_while_owed && by_clock.is_some_and(|(clock, _)| clock > retry.0) {
+        if due.retry_while_owed && by_clock.is_some_and(|clock| clock > retry) {
             by_clock = Some(retry);
         }
     }
-    // The wall second of whichever comes first by the worker's clock.
-    let by_wall = wall.map(|wall| (schedule::wall_deadline(wall, now_wall, now), wall));
-    MaintenancePlan {
-        at: by_clock.map(|(at, _)| at),
-        wall,
-        planned_wall: by_clock
-            .into_iter()
-            .chain(by_wall)
-            .min_by_key(|(at, _)| *at)
-            .map(|(_, planned)| planned),
-    }
-}
-
-/// The watchdog's check of session maintenance (mdk#3265), in wall seconds:
-/// a stored time passed after the last run started, yet the plan aims later
-/// than it, or there is owed work and no plan at all. Either means a change
-/// moved what maintenance owes without a re-read. A plan that aims at or
-/// before the due time is not late, even if its timer has not fired, as
-/// after the device was suspended.
-fn session_maintenance_late(
-    due: marmot_session::MaintenanceDue,
-    last_run_wall: Option<u64>,
-    planned_wall: Option<u64>,
-    now_wall: u64,
-) -> bool {
-    let timed = due.at.is_some_and(|at| {
-        at.0 < now_wall
-            && last_run_wall.is_none_or(|run| at.0 > run)
-            && planned_wall.is_none_or(|planned| planned > at.0)
-    });
-    let untimed = due.retry_while_owed && planned_wall.is_none();
-    timed || untimed
+    MaintenancePlan { at: by_clock, wall }
 }
 
 /// Serves [`AccountWorkerCommand::OverdueComponentRecheckForTest`].
@@ -4808,7 +4633,7 @@ mod maintenance_change_tests {
 
 #[cfg(test)]
 mod maintenance_plan_tests {
-    use super::{MaintenanceRun, maintenance_plan, schedule, session_maintenance_late};
+    use super::{MaintenanceRun, maintenance_plan, schedule};
     use cgka_traits::Timestamp;
     use marmot_session::MaintenanceDue;
     use std::time::Duration;
@@ -4821,13 +4646,8 @@ mod maintenance_plan_tests {
         }
     }
 
-    /// When the plan runs, in seconds after `now`, as the schedule reaches
-    /// it, and the wall second it aims at.
-    fn plan(
-        due: MaintenanceDue,
-        last_run: Option<(u64, u64)>,
-        now_wall: u64,
-    ) -> Option<(u64, u64)> {
+    /// When the plan runs, in seconds after `now`, as the schedule reaches it.
+    fn plan(due: MaintenanceDue, last_run: Option<(u64, u64)>, now_wall: u64) -> Option<u64> {
         let now = Instant::now();
         let last_run = last_run.map(|(wall, ago)| MaintenanceRun {
             wall,
@@ -4838,10 +4658,7 @@ mod maintenance_plan_tests {
             .wall
             .map(|wall| schedule::wall_deadline(wall, now_wall, now));
         let at = plan.at.into_iter().chain(wall).min()?;
-        Some((
-            at.saturating_duration_since(now).as_secs(),
-            plan.planned_wall.expect("a plan aims at a wall second"),
-        ))
+        Some(at.saturating_duration_since(now).as_secs())
     }
 
     /// A future stored time runs then; nothing owed waits for a wake; a far
@@ -4850,13 +4667,13 @@ mod maintenance_plan_tests {
     fn a_stored_due_time_runs_at_that_time() {
         assert_eq!(
             plan(due(Some(1_100), false), Some((900, 100)), 1_000),
-            Some((100, 1_100))
+            Some(100)
         );
         assert_eq!(plan(due(None, false), Some((900, 100)), 1_000), None);
         let far = 1_000 + 24 * 60 * 60;
         assert_eq!(
             plan(due(Some(far), false), Some((900, 100)), 1_000),
-            Some((schedule::LONGEST_WALL_SLEEP.as_secs(), far))
+            Some(schedule::LONGEST_WALL_SLEEP.as_secs())
         );
     }
 
@@ -4867,13 +4684,10 @@ mod maintenance_plan_tests {
     fn past_due_work_runs_at_once_unless_the_last_run_saw_it() {
         assert_eq!(
             plan(due(Some(950), false), Some((900, 100)), 1_000),
-            Some((0, 950))
+            Some(0)
         );
-        assert_eq!(plan(due(Some(950), false), None, 1_000), Some((0, 950)));
-        assert_eq!(
-            plan(due(Some(880), false), Some((900, 10)), 1_000),
-            Some((5, 915))
-        );
+        assert_eq!(plan(due(Some(950), false), None, 1_000), Some(0));
+        assert_eq!(plan(due(Some(880), false), Some((900, 10)), 1_000), Some(5));
     }
 
     /// Work with no stored time retries 15 s after the last run by the
@@ -4882,88 +4696,15 @@ mod maintenance_plan_tests {
     /// on every read.
     #[test]
     fn untimed_work_retries_15_s_after_the_last_run() {
-        assert_eq!(
-            plan(due(None, true), Some((900, 10)), 1_000),
-            Some((5, 915))
-        );
-        assert_eq!(plan(due(None, true), None, 1_000), Some((0, 1_000)));
+        assert_eq!(plan(due(None, true), Some((900, 10)), 1_000), Some(5));
+        assert_eq!(plan(due(None, true), None, 1_000), Some(0));
         // The wall clock stepped back an hour: the retry still comes 15 s
         // after the run by the worker's clock.
-        assert_eq!(
-            plan(due(None, true), Some((4_600, 10)), 1_000).map(|(at, _)| at),
-            Some(5)
-        );
+        assert_eq!(plan(due(None, true), Some((4_600, 10)), 1_000), Some(5));
         assert_eq!(
             plan(due(Some(1_003), true), Some((900, 10)), 1_000),
-            Some((3, 1_003))
+            Some(3)
         );
-    }
-
-    /// A stored time that passed after the last run, with the plan aimed
-    /// later, is late; aimed at it, it is not, even if the timer has not
-    /// fired; owed work with no plan is late; work the last run saw is not.
-    #[test]
-    fn the_watchdog_counts_work_the_plan_does_not_reach() {
-        assert!(session_maintenance_late(
-            due(Some(950), false),
-            Some(900),
-            Some(1_500),
-            1_000
-        ));
-        assert!(!session_maintenance_late(
-            due(Some(950), false),
-            Some(900),
-            Some(950),
-            1_000
-        ));
-        assert!(!session_maintenance_late(
-            due(Some(880), false),
-            Some(900),
-            Some(915),
-            1_000
-        ));
-        assert!(session_maintenance_late(
-            due(None, true),
-            Some(900),
-            None,
-            1_000
-        ));
-        assert!(!session_maintenance_late(
-            due(None, true),
-            Some(900),
-            Some(915),
-            1_000
-        ));
-        assert!(!session_maintenance_late(
-            due(Some(1_100), false),
-            Some(900),
-            None,
-            1_000
-        ));
-    }
-}
-
-/// The runtime operation that counts `job`'s missed wakes.
-fn watchdog_missed_wake_op(job: schedule::Job) -> RuntimeOp {
-    use schedule::Job;
-    match job {
-        Job::Recovery => RuntimeOp::WatchdogMissedWakeRecovery,
-        Job::PostJoin => RuntimeOp::WatchdogMissedWakePostJoin,
-        Job::AttachmentPass => RuntimeOp::WatchdogMissedWakeAttachmentPass,
-        Job::AvatarPass => RuntimeOp::WatchdogMissedWakeAvatarPass,
-        Job::PresentationPass => RuntimeOp::WatchdogMissedWakePresentationPass,
-        Job::LocalSubmission => RuntimeOp::WatchdogMissedWakeLocalSubmission,
-        Job::ContentBackfill => RuntimeOp::WatchdogMissedWakeContentBackfill,
-        Job::LegacyPromotion => RuntimeOp::WatchdogMissedWakeLegacyPromotion,
-        Job::DevicePairing => RuntimeOp::WatchdogMissedWakeDevicePairing,
-        Job::Housekeeping => RuntimeOp::WatchdogMissedWakeHousekeeping,
-        Job::KeyPackageCatchUp => RuntimeOp::WatchdogMissedWakeKeyPackageCatchUp,
-        Job::Push => RuntimeOp::WatchdogMissedWakePush,
-        Job::HistoryDispatch => RuntimeOp::WatchdogMissedWakeHistoryDispatch,
-        Job::RatchetTreeFetch => RuntimeOp::WatchdogMissedWakeRatchetTreeFetch,
-        Job::RatchetTreeCustody => RuntimeOp::WatchdogMissedWakeRatchetTreeCustody,
-        Job::SessionMaintenance => RuntimeOp::WatchdogMissedWakeSessionMaintenance,
-        Job::RelayConfig => RuntimeOp::WatchdogMissedWakeRelayConfig,
     }
 }
 
@@ -12424,6 +12165,9 @@ fn emit(at: Emit<'_>, events: &broadcast::Sender<MarmotAppEvent>, event: MarmotA
 }
 
 #[cfg(test)]
+pub(in crate::runtime) use tests::secondary_retry_scheduler_tests::TurnObserver;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -14745,44 +14489,6 @@ mod tests {
                 .is_some()
         );
         assert!(!client.has_due_push_announce());
-    }
-
-    /// The watchdog reads push timing as owed while an announce is owed,
-    /// which the tick needs for timing that appears without a worker turn
-    /// (mdk#2923 step B).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_watchdog_reads_owed_push_timing() {
-        let dir = tempfile::tempdir().unwrap();
-        let account = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app =
-            MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-        let mut client = app.client(&account.label).await.unwrap();
-        let group = client
-            .create_group("push watchdog", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("no members to resolve");
-        let admission = attachments::Admission::default();
-        let flags = WatchdogFlags {
-            avatar_due: false,
-            presentation_due: false,
-            local_submission_due: false,
-            legacy_promotion_pending: false,
-            relay_config_retry: false,
-            admission: &admission,
-        };
-        assert!(!job_owed_now(schedule::Job::Push, &client, &flags));
-        app.record_group_push_announce_owed(
-            &account.label,
-            &hex::encode(group.as_slice()),
-            crate::notifications::unix_now_ms(),
-        )
-        .unwrap();
-        assert!(job_owed_now(schedule::Job::Push, &client, &flags));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

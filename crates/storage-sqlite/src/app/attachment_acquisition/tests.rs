@@ -4441,10 +4441,6 @@ fn attachment_work_schedule_names_the_earliest_timed_candidate() {
         None,
         "an automatic row is no explicit candidate"
     );
-    assert!(
-        app.attachment_work_schedule(true).unwrap().pending_now,
-        "its demand"
-    );
     let job = app
         .claim_attachment_acquisition(&one, 11, 100)
         .unwrap()

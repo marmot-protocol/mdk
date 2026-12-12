@@ -851,9 +851,9 @@ fn retry_at(storage: &SqliteAppStorage, job: &AttachmentAcquisition, now: u64) -
     )
 }
 
-/// What the attachment pass next owes (mdk#2923 step B): the earliest timed
-/// row, whether some work has to be polled for, and whether event-created
-/// work waits now. A failed read counts as work to poll for.
+/// What the attachment pass next owes (mdk#2923): the earliest timed row and
+/// whether some work has to be polled for. A failed read counts as work to
+/// poll for.
 fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
     use std::sync::atomic::Ordering;
     let read = (|| {
@@ -864,12 +864,7 @@ fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
                 &client.app.inner.config,
             ))?
             .automatic;
-        let mut work = app_storage.attachment_work_schedule(automatic)?;
-        // The pass admits demands only for automatic, app-managed downloads;
-        // otherwise they wait for the host and are not owed here.
-        work.pending_now &= automatic
-            && client.app.inner.config.attachment_acquisition_mode
-                != crate::AttachmentAcquisitionMode::HostManaged;
+        let work = app_storage.attachment_work_schedule(automatic)?;
         Ok::<_, AppError>(work)
     })();
     let Ok(work) = read else {
@@ -877,7 +872,6 @@ fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
             now: scheduler_now(client),
             next_at: None,
             polling: true,
-            pending_now: false,
             rescan_at: None,
         };
     };
@@ -896,7 +890,6 @@ fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
         now: scheduler_now(client),
         next_at: work.next_at,
         polling,
-        pending_now: work.pending_now,
         rescan_at: latches.sweep_rescan_due,
     }
 }
@@ -905,7 +898,6 @@ struct PassWork {
     now: u64,
     next_at: Option<u64>,
     polling: bool,
-    pending_now: bool,
     rescan_at: Option<TokioInstant>,
 }
 
@@ -944,20 +936,10 @@ pub(super) fn next_pass_at(
     (by_clock, wall)
 }
 
-/// The watchdog's read: whether the attachment pass has work due now.
-pub(super) fn pass_owed_now(client: &AppClient, admission: &Admission) -> bool {
-    let work = pass_work(client, admission);
-    work.pending_now
-        || work.polling
-        || work.next_at.is_some_and(|at| at <= work.now)
-        || work.rescan_at.is_some_and(|at| at <= TokioInstant::now())
-}
-
 /// What the housekeeping job (the compaction and the housekeeping batch)
-/// owes (mdk#2923 step B), which both its schedule and the watchdog read:
-/// `poll` while a migration, the startup truncate, keep-media `more`, a
-/// flagged compaction or a running batch needs the next look in 15 s, as the
-/// tick gave it; `at` for the earliest deadline (the keep-media sweep, the
+/// owes (mdk#2923): `poll` while a migration, the startup truncate,
+/// keep-media `more`, a flagged compaction or a running batch needs the next
+/// look in 15 s; `at` for the earliest deadline (the keep-media sweep, the
 /// hourly recheck, a compaction retry), due now when not yet set (a fresh
 /// worker); and `cleanup_changed` when this connection deleted media rows
 /// since the last batch. `None` when the batch cannot run (cursors frozen);
@@ -1071,14 +1053,6 @@ pub(super) fn next_housekeeping_at(
     .into_iter()
     .flatten()
     .min()
-}
-
-/// The watchdog's read, from the same [`housekeeping_work`] its schedule
-/// reads: whether the housekeeping job has work due now.
-pub(super) fn housekeeping_owed_now(client: &AppClient, admission: &Admission) -> bool {
-    housekeeping_work(client, admission).is_some_and(|work| {
-        work.poll || work.cleanup_changed || work.at.is_some_and(|at| at <= TokioInstant::now())
-    })
 }
 
 /// The scheduler's clock. Tests may pin it per account directory to cross

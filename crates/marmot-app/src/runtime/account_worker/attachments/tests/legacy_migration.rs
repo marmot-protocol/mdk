@@ -304,19 +304,15 @@ async fn the_worker_compacts_only_when_the_maintenance_task_flags_it() {
     test_free_space::clear(dir.path());
 }
 
-/// The housekeeping job's schedule and the watchdog read one answer: owed on
-/// a fresh worker, and nothing at all with cursors frozen, where the batch
-/// never runs, so a frozen worker's watchdog counts no miss on every tick
-/// (mdk#2923 step B).
+/// The housekeeping schedule arms a deadline on a fresh worker, and nothing at
+/// all with cursors frozen, where the batch never runs (mdk#2923).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn housekeeping_owes_nothing_where_its_batch_cannot_run() {
     let (_dir, mut client, _storage, _reference) = offline_fixture().await;
     let admission = Admission::default();
-    assert!(housekeeping_owed_now(&client, &admission));
     assert!(next_housekeeping_at(&client, &admission).is_some());
 
     client.app.inner_mut().config.cursor_persistence = crate::CursorPersistence::Frozen;
-    assert!(!housekeeping_owed_now(&client, &admission));
     assert_eq!(next_housekeeping_at(&client, &admission), None);
 }
 
@@ -339,7 +335,6 @@ async fn a_media_deletion_outside_the_pass_brings_housekeeping_back_within_15_s(
     admission.latches.recheck_due = Some(later);
     admission.latches.batch_cleanup_seen =
         Some(storage.app_storage().media_cleanup_epoch().unwrap());
-    assert!(!housekeeping_owed_now(&client, &admission), "settled");
     assert_eq!(next_housekeeping_at(&client, &admission), Some(later));
 
     let catalog = storage_sqlite::SqliteMediaCatalog::new(storage.app_storage());
@@ -355,7 +350,6 @@ async fn a_media_deletion_outside_the_pass_brings_housekeeping_back_within_15_s(
         })
         .unwrap();
     assert!(catalog.abandon_pending(id).unwrap());
-    assert!(housekeeping_owed_now(&client, &admission), "reclaim owed");
     let at = next_housekeeping_at(&client, &admission).expect("scheduled");
     assert!(
         at <= TokioInstant::now() + RETRY_WHILE_OWED,

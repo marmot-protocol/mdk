@@ -1422,7 +1422,7 @@ fn uninstrumented_build_reports_no_samples() {
         duration,
         HostPerformanceOutcome::Success,
     );
-    let operation = RuntimePerformanceOperation::WorkerMaintenance;
+    let operation = RuntimePerformanceOperation::WorkerMaintenanceDue;
     let span = perf.observe(operation);
     assert!(perf.snapshot().runtime_operations.is_empty());
     drop(span);
