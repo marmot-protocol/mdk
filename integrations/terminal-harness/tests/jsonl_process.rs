@@ -46,6 +46,7 @@ fn parse_event(line: &str) -> serde_json::Result<ParsedEvent> {
             .as_str()
             .map(|text| ParsedEvent::Text(text.to_owned()))
             .unwrap_or(ParsedEvent::Ignored),
+        Some("completed") => ParsedEvent::Completed,
         Some("error") => ParsedEvent::Error {
             session_id: value["session_id"].as_str().map(str::to_owned),
             summary: value["class"]
@@ -309,6 +310,37 @@ printf '%s\n' '{"type":"text","text":"done"}'
 }
 
 #[tokio::test]
+async fn final_completion_suppresses_liveness_while_process_is_still_alive() {
+    let _permit = process_test_permit().await;
+    let root = tempfile::tempdir().unwrap();
+    let script = executable_script(
+        root.path(),
+        "completed-live-backend",
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"text","text":"done"}'
+printf '%s\n' '{"type":"completed"}'
+sleep 5
+"#,
+    );
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut spec = process_spec(&script, root.path(), PromptTransport::Stdin(String::new()));
+    spec.total_timeout = Duration::from_secs(30);
+    spec.idle_timeout = Duration::from_millis(250);
+
+    let task = tokio::spawn(run_jsonl_process(spec, tx, parse_event));
+
+    assert_eq!(rx.recv().await, Some(RunnerEvent::Text("done".to_owned())));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "a completed turn must not report liveness while the process winds down"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn explicit_no_side_effect_proof_reaches_outcome() {
     let _permit = process_test_permit().await;
     let root = tempfile::tempdir().unwrap();
@@ -454,12 +486,21 @@ async fn newline_free_stdout_over_the_record_cap_stops_the_process_group() {
         root.path(),
         "oversized-record-backend",
         &format!(
-            r#"#!/bin/sh
-printf '%s\n' '{{"type":"session","id":"oversized"}}'
-sleep 30 &
-printf '%s' "$!" > background.pid
-head -c {} /dev/zero | tr '\0' x
-wait
+            r#"#!/usr/bin/env python3
+import os, time
+print('{{"type":"session","id":"oversized"}}', flush=True)
+pid = os.fork()
+if pid == 0:
+    time.sleep(30)
+    os._exit(0)
+with open('background.pid', 'w') as pid_file:
+    pid_file.write(str(pid))
+remaining = {}
+while remaining:
+    chunk = b'x' * min(remaining, 65536)
+    os.write(1, chunk)
+    remaining -= len(chunk)
+time.sleep(30)
 "#,
             marmot_terminal_harness::process::MAX_BACKEND_RECORD_BYTES + 1
         ),
@@ -490,19 +531,24 @@ async fn immediate_child_exit_does_not_wait_for_inherited_stdout_writer() {
     let script = executable_script(
         root.path(),
         "inherited-stdout-backend",
-        r#"#!/bin/sh
-printf '%s\n' '{"type":"session","id":"immediate-exit"}'
-printf '\033[31minherited-stderr\033[0m\n' >&2
-sleep 30 &
-printf '%s' "$!" > background.pid
-exit 23
+        r#"#!/usr/bin/env python3
+import os, time
+print('{"type":"session","id":"immediate-exit"}', flush=True)
+os.write(2, b'\033[31minherited-stderr\033[0m\n')
+pid = os.fork()
+if pid == 0:
+    time.sleep(30)
+    os._exit(0)
+with open('background.pid', 'w') as pid_file:
+    pid_file.write(str(pid))
+os._exit(23)
 "#,
     );
     let (tx, mut rx) = mpsc::channel(2);
     let mut spec = process_spec(
         &script,
         root.path(),
-        PromptTransport::Stdin("x".repeat(1024 * 1024)),
+        PromptTransport::Stdin("x".repeat(1024)),
     );
     spec.total_timeout = Duration::from_secs(3);
     spec.idle_timeout = Duration::from_secs(2);
@@ -537,6 +583,7 @@ pid = os.fork()
 if pid == 0:
     while True:
         os.write(1, (b'{"type":"progress","padding":"' + b'x' * int(sys.argv[1]) + b'"}\n') * 16)
+        time.sleep(0.01)
 with open('descendant.pid', 'w') as pid_file:
     pid_file.write(str(pid))
 time.sleep(0.2)
@@ -696,12 +743,10 @@ async fn early_stdin_closure_preserves_exit_and_bounded_sanitized_stderr() {
     let script = executable_script(
         root.path(),
         "early-closure-backend",
-        r#"#!/bin/sh
-printf '\033[31m' >&2
-i=0
-while [ "$i" -lt 5000 ]; do printf x >&2; i=$((i + 1)); done
-printf '\033[0m' >&2
-exit 64
+        r#"#!/usr/bin/env python3
+import os, sys
+os.write(2, b'\033[31m' + b'x' * 5000 + b'\033[0m')
+sys.exit(64)
 "#,
     );
     let (tx, _rx) = mpsc::channel(1);

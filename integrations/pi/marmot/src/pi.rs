@@ -293,6 +293,12 @@ impl PiEventParser {
                 .map(|id| ParsedEvent::Session(id.to_owned()))
                 .unwrap_or(ParsedEvent::Ignored));
         }
+        // `agent_end` fires after each low-level run; Pi may still retry,
+        // compact, or continue with queued follow-ups. Only `agent_settled`
+        // means the full run has no automatic work left.
+        if event_type == "agent_settled" {
+            return Ok(ParsedEvent::Completed);
+        }
         if event_type != "message_end" {
             return Ok(ParsedEvent::Ignored);
         }
@@ -422,6 +428,35 @@ mod tests {
             parse_event_line(r#"{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"private output"}]}}"#)
                 .unwrap(),
             ParsedEvent::Ignored
+        );
+    }
+
+    #[test]
+    fn parser_marks_only_settled_agent_events() {
+        // A low-level run may still retry, compact, or continue after agent_end.
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end","willRetry":false}"#).unwrap(),
+            ParsedEvent::Ignored
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end","willRetry":true}"#).unwrap(),
+            ParsedEvent::Ignored
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end"}"#).unwrap(),
+            ParsedEvent::Ignored
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled","aborted":false}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled","aborted":true}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled"}"#).unwrap(),
+            ParsedEvent::Completed
         );
     }
 
@@ -1186,12 +1221,13 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
 
     #[cfg(unix)]
     fn process_group_alive(pid: &str) -> bool {
-        std::process::Command::new("kill")
-            .args(["-0", "--", &format!("-{pid}")])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success()
+        let Ok(pgid) = pid.parse::<libc::pid_t>() else {
+            return false;
+        };
+        // Use kill(2) directly: procps before 4.0.5 misparses a negative PID
+        // without `--`, while OpenBSD's /bin/kill rejects `--`.
+        let result = unsafe { libc::kill(-pgid, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     /// Whether fake Pi's process group is gone within a few seconds. The
