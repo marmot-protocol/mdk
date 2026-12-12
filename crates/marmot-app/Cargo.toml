@@ -13,7 +13,13 @@ autotests = false
 links = "marmot_app_features"
 
 [features]
-default = []
+default = ["markdown"]
+# The Odin Markdown parser is required by full app surfaces. Headless agent
+# connectors can disable the default feature to build without the Odin
+# compiler and native parser.
+markdown = ["dep:marmot-markdown"]
+# Pure-Rust CommonMark parser for the no-markdown mention fallback.
+fallback-mentions = ["dep:pulldown-cmark"]
 app-performance-telemetry = ["marmot-observability/app-performance-telemetry"]
 product-analytics-export = ["marmot-observability/product-analytics-export"]
 # Test-only convergence timing/rewind overrides. Never enable in app artifacts.
@@ -51,7 +57,8 @@ image.workspace = true
 jsonschema.workspace = true
 marmot-account.workspace = true
 marmot-forensics.workspace = true
-marmot-markdown.workspace = true
+marmot-markdown = { workspace = true, optional = true }
+pulldown-cmark = { workspace = true, optional = true }
 marmot-observability.workspace = true
 marmot-pairing.workspace = true
 nostr-directory.workspace = true

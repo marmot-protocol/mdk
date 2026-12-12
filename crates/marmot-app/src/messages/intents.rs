@@ -70,6 +70,7 @@ pub(crate) fn mention_pubkey_hex(token: &str) -> Option<String> {
 /// so those never got a `p`-tag on send or classified on receive
 /// (mdk#617). Event/coordinate references (`note`/`nevent`/`naddr`) and
 /// unparseable tokens are ignored.
+#[cfg(feature = "markdown")]
 pub(crate) fn inline_mention_pubkey_hexes(content: &str) -> Vec<String> {
     let content = markdown_mention_scan_input(content);
     // Both pubkey token forms require these literal HRPs. Keep escaped/entity
@@ -87,6 +88,246 @@ pub(crate) fn inline_mention_pubkey_hexes(content: &str) -> Vec<String> {
     hexes
 }
 
+/// Headless builds omit the Odin Markdown parser. The optional pure-Rust
+/// fallback keeps common NIP-27 mention forms working so NIP-22 comments and
+/// notification classification do not silently lose `@npub1…` or
+/// `nostr:npub1…` mentions. Full app builds keep the default `markdown`
+/// feature and use the Odin parser as the authoritative display surface.
+#[cfg(all(not(feature = "markdown"), not(feature = "fallback-mentions")))]
+pub(crate) fn inline_mention_pubkey_hexes(_content: &str) -> Vec<String> {
+    // A build that disables both the Odin parser and the pure-Rust fallback
+    // intentionally has no inline Markdown mention extraction.
+    Vec::new()
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+pub(crate) fn inline_mention_pubkey_hexes(content: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+
+    let content = markdown_mention_scan_input(content);
+    let content = content.replace("\r\n", "\n").replace('\r', "\n");
+    let content = protect_escaped_at(&content);
+    let mut hexes = Vec::new();
+    let mut text = String::new();
+    let mut skip = None;
+    for event in Parser::new(&content) {
+        if let Some(skipped) = skip {
+            match (skipped, &event) {
+                (Skipped::CodeBlock, Event::End(TagEnd::CodeBlock))
+                | (Skipped::HtmlBlock, Event::End(TagEnd::HtmlBlock))
+                | (Skipped::Autolink, Event::End(TagEnd::Link)) => skip = None,
+                _ => {}
+            }
+            continue;
+        }
+        match event {
+            Event::Text(value) => text.push_str(&value),
+            Event::SoftBreak | Event::HardBreak => text.push(' '),
+            Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) => {
+                flush_mention_text(&mut text, &mut hexes);
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                flush_mention_text(&mut text, &mut hexes);
+                skip = Some(Skipped::CodeBlock);
+            }
+            Event::Start(Tag::HtmlBlock) => {
+                flush_mention_text(&mut text, &mut hexes);
+                skip = Some(Skipped::HtmlBlock);
+            }
+            Event::Start(Tag::Link { link_type, .. })
+                if matches!(link_type, LinkType::Autolink | LinkType::Email) =>
+            {
+                flush_mention_text(&mut text, &mut hexes);
+                skip = Some(Skipped::Autolink);
+            }
+            Event::Start(_) | Event::End(_) => {
+                flush_mention_text(&mut text, &mut hexes);
+            }
+            _ => {}
+        }
+    }
+    flush_mention_text(&mut text, &mut hexes);
+    hexes
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+#[derive(Clone, Copy)]
+enum Skipped {
+    CodeBlock,
+    HtmlBlock,
+    Autolink,
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+fn flush_mention_text(text: &mut String, hexes: &mut Vec<String>) {
+    if !text.is_empty() {
+        collect_text_mentions(text, hexes);
+        text.clear();
+    }
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+fn collect_text_mentions(text: &str, hexes: &mut Vec<String>) {
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if mention_boundary_before(text, i)
+            && let Some(end) = bare_url_end(text, i)
+        {
+            i = end;
+            continue;
+        }
+        if rest.starts_with('@') && mention_boundary_before(text, i) {
+            let after = i + 1;
+            if text[after..].starts_with('\u{fffc}') {
+                // `\@npub1…` is literal text; consume the token so it is not
+                // reconsidered as a bare mention.
+                i = after + '\u{fffc}'.len_utf8();
+                if let Some(end) = bech32_mention_end(text, i, true) {
+                    i = end;
+                }
+                continue;
+            }
+            if let Some(end) = bech32_mention_end(text, after, false) {
+                if let Some(hex) = mention_pubkey_hex(&text[after..end]) {
+                    hexes.push(hex);
+                }
+                i = end;
+                continue;
+            }
+        }
+        if rest.starts_with("nostr:") && mention_boundary_before(text, i) {
+            let start = i + 6;
+            if let Some(end) = bech32_mention_end(text, start, true) {
+                if let Some(hex) = mention_pubkey_hex(&text[start..end]) {
+                    hexes.push(hex);
+                }
+                i = end;
+                continue;
+            }
+        }
+        if rest.starts_with("npub1")
+            && mention_boundary_before(text, i)
+            && !text[..i].ends_with("@")
+            && !text[..i].ends_with('\u{fffc}')
+            && !text[..i].ends_with("nostr:")
+            && let Some(end) = bech32_mention_end(text, i, false)
+        {
+            if let Some(hex) = mention_pubkey_hex(&text[i..end]) {
+                hexes.push(hex);
+            }
+            i = end;
+            continue;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+fn bare_url_end(text: &str, i: usize) -> Option<usize> {
+    const PREFIXES: [&str; 8] = [
+        "https://",
+        "http://",
+        "mailto:",
+        "marmot://",
+        "tel:",
+        "www.",
+        "whitenoise-staging://",
+        "whitenoise://",
+    ];
+    let rest = &text[i..];
+    let prefix_len = PREFIXES
+        .iter()
+        .find_map(|prefix| rest.starts_with(prefix).then_some(prefix.len()))?;
+    let mut end = i + prefix_len;
+    while end < text.len() {
+        let c = text[end..].chars().next()?;
+        if c.is_whitespace() || c.is_control() || c == '<' || c == '>' {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    while end > i + prefix_len {
+        let c = text[..end].chars().next_back()?;
+        if ".,;:!?*_~)".contains(c) {
+            end -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (end > i + prefix_len).then_some(end)
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+fn bech32_mention_end(text: &str, start: usize, allow_profile: bool) -> Option<usize> {
+    let rest = text.get(start..)?;
+    let prefix = if rest.starts_with("npub1") {
+        5
+    } else if allow_profile && rest.starts_with("nprofile1") {
+        9
+    } else {
+        return None;
+    };
+    let mut end = start + prefix;
+    while end < text.len() && text.as_bytes()[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    if end == start + prefix
+        || text[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| !mention_boundary_char(c))
+    {
+        return None;
+    }
+    Some(end)
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+fn mention_boundary_before(text: &str, i: usize) -> bool {
+    i == 0
+        || text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(mention_boundary_char)
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+fn mention_boundary_char(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && c != '_' && c != '/'
+}
+
+#[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+fn protect_escaped_at(content: &str) -> String {
+    const MARKER: char = '\u{fffc}';
+    let mut out = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+        {
+            if next == '\\' {
+                // An escaped backslash leaves the following `@` unescaped.
+                out.push('\\');
+                out.push('\\');
+                chars.next();
+                continue;
+            }
+            out.push('\\');
+            out.push(next);
+            chars.next();
+            if next == '@' {
+                // Parsers decode `\@` to a literal `@`; the marker lets the
+                // mention pass distinguish it from an unescaped mention.
+                out.push(MARKER);
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn markdown_mention_scan_input(content: &str) -> &str {
     if content.len() <= MAX_MARKDOWN_MENTION_SCAN_BYTES {
         return content;
@@ -98,6 +339,7 @@ fn markdown_mention_scan_input(content: &str) -> &str {
     &content[..end]
 }
 
+#[cfg(feature = "markdown")]
 fn collect_block_mention_hexes(block: &marmot_markdown::Block, out: &mut Vec<String>) {
     use marmot_markdown::Block;
     match block {
@@ -138,6 +380,7 @@ fn collect_block_mention_hexes(block: &marmot_markdown::Block, out: &mut Vec<Str
     }
 }
 
+#[cfg(feature = "markdown")]
 fn collect_inline_mention_hexes(inlines: &[marmot_markdown::Inline], out: &mut Vec<String>) {
     use marmot_markdown::Inline;
     for inline in inlines {
@@ -981,6 +1224,97 @@ mod mention_tests {
         assert!(mention_p_tags("a dangling nostr: with no token").is_empty());
     }
 
+    #[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+    #[test]
+    fn fallback_mention_scan_handles_common_forms_and_skips_code() {
+        let hex = valid_pubkey_hex();
+        let npub = npub_for_account_id(&hex).unwrap();
+        assert_eq!(
+            mention_p_tags(&format!("hey @{npub} and nostr:{npub}")),
+            vec![vec!["p".to_owned(), hex.clone()]]
+        );
+        assert!(mention_p_tags(&format!("`@{npub}`")).is_empty());
+    }
+
+    #[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+    #[test]
+    fn fallback_mention_scan_respects_escapes_and_delimiter_runs() {
+        let hex = valid_pubkey_hex();
+        let npub = npub_for_account_id(&hex).unwrap();
+        let tag = vec![vec!["p".to_owned(), hex]];
+
+        // A backslash escapes the `@`, so the following npub is literal text.
+        assert!(mention_p_tags(&format!(r"\@{npub}")).is_empty());
+        // An escaped backslash leaves the `@` unescaped.
+        assert_eq!(mention_p_tags(&format!(r"\\@{npub}")), tag);
+
+        // A code span is delimited by a complete backtick run of equal length.
+        assert!(mention_p_tags(&format!("`@{npub}`")).is_empty());
+        assert!(mention_p_tags(&format!("``@{npub}``")).is_empty());
+        assert!(mention_p_tags(&format!("`` `@{npub}` ``")).is_empty());
+        assert_eq!(mention_p_tags(&format!("``@{npub}`` and @{npub}")), tag);
+    }
+
+    #[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+    #[test]
+    fn fallback_mention_scan_matches_blocks_and_links() {
+        let hex = valid_pubkey_hex();
+        let npub = npub_for_account_id(&hex).unwrap();
+        let tag = vec![vec!["p".to_owned(), hex]];
+
+        // Inline code does not pair across a paragraph break.
+        assert_eq!(mention_p_tags(&format!("`orphan\n\n@{npub}\n\n`")), tag);
+        // Fenced code suppresses mentions through its closing fence or EOF.
+        assert!(mention_p_tags(&format!("```\n@{npub}")).is_empty());
+        assert!(mention_p_tags(&format!("````\n@{npub}\n````")).is_empty());
+        // A prefixed handle is not a standalone mention.
+        assert!(mention_p_tags(&format!("mail@{npub}")).is_empty());
+        // Link labels count; link destinations do not.
+        assert!(mention_p_tags(&format!("[x](https://example.com/@{npub})")).is_empty());
+        assert_eq!(
+            mention_p_tags(&format!("[@{npub}](https://example.com)")),
+            tag
+        );
+    }
+
+    #[cfg(all(not(feature = "markdown"), feature = "fallback-mentions"))]
+    #[test]
+    fn fallback_mention_scan_matches_odin_block_and_boundary_rules() {
+        let hex = valid_pubkey_hex();
+        let npub = npub_for_account_id(&hex).unwrap();
+        let nprofile = nprofile_for_account_id(&hex, &[]).unwrap();
+        let tag = vec![vec!["p".to_owned(), hex]];
+
+        // Block syntax that Odin treats as code must not contribute mentions.
+        assert!(mention_p_tags(&format!("    @{npub}")).is_empty());
+        assert!(mention_p_tags(&format!("> ~~~\n> @{npub}\n> ~~~")).is_empty());
+        assert!(mention_p_tags(&format!("~~~\n@{npub}\n~~~\u{a0}\n@{npub}")).is_empty());
+        assert!(mention_p_tags(&format!("`\n@{npub}`")).is_empty());
+        assert!(mention_p_tags(&format!("<nostr:{npub}>")).is_empty());
+        // An unmatched bracket stays literal, and a quoted title does not end
+        // the link destination at its inner parenthesis.
+        assert_eq!(mention_p_tags(&format!("](@{npub})")), tag);
+        assert!(
+            mention_p_tags(&format!("[x](https://example.com \"close ) @{npub}\")")).is_empty()
+        );
+        // Complete-form boundaries, nprofile rules, and lone-CR fences.
+        assert!(mention_p_tags(&format!("path/@{npub}")).is_empty());
+        assert!(mention_p_tags(&format!("@{npub}_suffix")).is_empty());
+        assert!(mention_p_tags(&format!("@{nprofile}")).is_empty());
+        assert_eq!(mention_p_tags(&format!("nostr:{nprofile}")), tag);
+        assert!(mention_p_tags(&format!("foonostr:{npub}")).is_empty());
+        assert_eq!(mention_p_tags(&format!("~~~\r{npub}\r~~~\r@{npub}")), tag);
+        // A backtick in the info string invalidates the fence opener.
+        assert_eq!(mention_p_tags(&format!("```bad`\n@{npub}")), tag);
+        // A link suffix cannot cross a paragraph boundary.
+        assert_eq!(mention_p_tags(&format!("[x](\n\n@{npub}\n)")), tag);
+        // Code-span delimiters are parsed before escape handling; a backslash
+        // does not escape a backtick inside a code span.
+        assert_eq!(mention_p_tags(&format!("`a\\` @{npub}`")), tag);
+        // Odin consumes bare URLs as autolinks, not mention text.
+        assert!(mention_p_tags(&format!("https://example.com/?who=@{npub}")).is_empty());
+    }
+
     #[test]
     fn mention_p_tags_covers_bare_npub_mention() {
         // Clients insert mentions as the bare `@npub1…` form (no `nostr:`),
@@ -992,6 +1326,7 @@ mod mention_tests {
         assert_eq!(mention_p_tags(&content), vec![vec!["p".to_owned(), hex]]);
     }
 
+    #[cfg(feature = "markdown")]
     #[test]
     fn mention_prefilter_matches_ast() {
         let hex = valid_pubkey_hex();
@@ -1174,6 +1509,7 @@ mod mention_tests {
         assert_eq!(capped, "a".repeat(MAX_MARKDOWN_MENTION_SCAN_BYTES - 1));
     }
 
+    #[cfg(feature = "markdown")]
     #[test]
     fn mention_p_tags_walk_details_summary_and_body() {
         let summary_hex = valid_pubkey_hex();
@@ -1225,6 +1561,7 @@ mod mention_tests {
         assert_eq!(mention_p_tags(&heading_fallback), expected);
     }
 
+    #[cfg(feature = "markdown")]
     #[test]
     fn mention_p_tags_caps_pathological_markdown_before_parsing() {
         let hex = valid_pubkey_hex();
