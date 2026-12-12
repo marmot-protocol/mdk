@@ -54,6 +54,12 @@ an active device-group hold (`EPOCH_GAP_SELF_UPDATE_HOLD_MS = 24h`) defers both 
 replacement until that finite hold lifts (sleeping cleanly until `hold_until` without spin-waking or burning attempts);
 once the hold releases or reaches its 24-hour cap, the next turn immediately resumes the Challenge or renews an expired
 one into a fresh `Phase::Request`, preserving finite-delay repair fairness.
+A recipient `Phase::Challenge` whose grant KeyPackage cannot yet reach its suite's slot skips its grant for that turn
+without failing it: in a classical group until the primary KeyPackage is announced in the device group, in a
+secondary-suite (PQ) group until `secondary_publish_permitted` holds (the primary KeyPackage and this device's
+device-group leaf both advertise the suite). Maintenance makes both true, after which the next turn grants; a Challenge
+that outlasts them consumes its bounded attempts and expires into a fresh `Phase::Request` or parks at
+`MAX_RECIPIENT_ATTEMPTS` (32), the same enabled-transition and parking abstraction as above.
 Every enabled repair step still wakes maintenance immediately—a newly `Unrecoverable` group without a recovery row,
 fresh evidence (`candidate_set_hash`, `native_epoch`) or a `local_state_token` change on a recipient row, stale-row
 cleanup, a retryable rejoin offer on a removed or unrecoverable non-disbanded group, or an explicit `retry_group_rejoin`

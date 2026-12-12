@@ -402,17 +402,38 @@ async fn create_group(
     members: &[&cgka_traits::engine::KeyPackage],
     name: &str,
 ) -> (GroupId, Vec<TransportMessage>) {
-    let created = inviter
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members: members.iter().map(|&member| member.clone()).collect(),
-            required_features: Vec::new(),
-            app_components: vec![nostr_routing()],
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
+    create_group_in(inviter, members, name, cgka_traits::DEFAULT_CIPHERSUITE_ID).await
+}
+
+async fn create_group_in(
+    inviter: &mut AccountDeviceSession,
+    members: &[&cgka_traits::engine::KeyPackage],
+    name: &str,
+    ciphersuite: u16,
+) -> (GroupId, Vec<TransportMessage>) {
+    let request = CreateGroupRequest {
+        name: name.into(),
+        description: String::new(),
+        members: members.iter().map(|&member| member.clone()).collect(),
+        required_features: Vec::new(),
+        app_components: vec![nostr_routing()],
+        initial_admins: Vec::new(),
+    };
+    let created = if ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        inviter.create_group(request).await
+    } else {
+        inviter
+            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                request,
+                GroupId::new(vec![0xc2; 16]),
+                ciphersuite,
+                None,
+                Timestamp(u64::MAX),
+                Default::default(),
+            )
+            .await
+    }
+    .unwrap();
     let welcomes = match &created.effects.publish[..] {
         [PublishWork::FoundingGroupCreated { welcomes }] => welcomes.clone(),
         [PublishWork::GroupCreated { welcomes, pending }] => {
