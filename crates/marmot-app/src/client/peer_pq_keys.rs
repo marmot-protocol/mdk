@@ -94,6 +94,7 @@ impl AppClient {
                 leaf_index: leaf.leaf_index,
                 account_id_hex: hex::encode(leaf.member_id.as_slice()),
                 pq_key_hash: key_hash(leaf.pq_pubkey.as_deref()),
+                incarnation_epoch: leaf.incarnation_epoch,
             })
             .collect())
     }
