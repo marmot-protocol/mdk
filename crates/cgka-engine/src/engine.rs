@@ -1392,6 +1392,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Summarize non-blank leaves in `group_id`'s canonical ratchet tree for
     /// PQ key consistency, proof carriage, and `0xf2e3` push-v2 readiness.
+    /// `pq_pubkey` and `carries_v3` report only a `0x8011` proof that verifies.
     pub fn group_member_pq_keys(
         &self,
         group_id: &GroupId,
@@ -1427,12 +1428,21 @@ impl<S: StorageProvider> Engine<S> {
                     .extensions()
                     .unknown(crate::account_identity_proof::ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE)
                     .is_some();
+                // A group that does not require `0x8011` admits its data
+                // unverified, so trust only a proof that verifies here: an
+                // invalid one counts as absent and never sets or matches a pin.
                 let pq_pubkey = dict
                     .and_then(|d| {
                         d.get(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
                     })
                     .and_then(|raw| {
-                        cgka_traits::app_components::decode_account_identity_proof_v3(raw).ok()
+                        crate::account_identity_proof::validate_v3_proof_for_key(
+                            raw,
+                            member_id.as_slice(),
+                            leaf.signature_key().as_slice(),
+                            mls_group.ciphersuite(),
+                        )
+                        .ok()
                     })
                     .map(|proof| proof.pq_pubkey.to_vec());
                 let carries_v3 = pq_pubkey.is_some();

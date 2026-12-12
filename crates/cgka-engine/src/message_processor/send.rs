@@ -400,6 +400,7 @@ impl<S: StorageProvider> Engine<S> {
                 &mls_group,
                 parsed.leaf_node(),
                 parsed.ciphersuite(),
+                crate::account_identity_proof::ProofScope::Local,
                 "invite KeyPackage",
             )?;
             source_kps.push(kp);
@@ -995,6 +996,7 @@ impl<S: StorageProvider> Engine<S> {
                         &mls_group,
                         parsed.leaf_node(),
                         parsed.ciphersuite(),
+                        crate::account_identity_proof::ProofScope::Local,
                         "invite KeyPackage",
                     )
                     .map_err(DryExit::Engine)?;

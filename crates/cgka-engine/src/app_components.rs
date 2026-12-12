@@ -1049,12 +1049,16 @@ fn authorize_proposal(
                     "group_reinit_component_immutable",
                 ));
             }
-            if update.component_id() == NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID {
-                return Err(StandaloneProposalRejection::invalid(
-                    "nostr_welcome_wrap_key_forbidden_in_group_context",
-                ));
-            }
-            if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&update.component_id()) {
+            // `0x8014` and an unrequired `0x8011` are opaque GroupContext
+            // state; `0x8009`, like a required `0x8011`, is LeafNode-only.
+            if update.component_id() == ACCOUNT_IDENTITY_PROOF_COMPONENT_ID
+                || (update.component_id() == ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID
+                    && required_app_components_of_group(mls_group)
+                        .map_err(|_| {
+                            StandaloneProposalRejection::invalid("proposal_group_state_invalid")
+                        })?
+                        .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID))
+            {
                 return Err(StandaloneProposalRejection::invalid(
                     "app_data_update_leaf_only_account_proof",
                 ));
@@ -1331,13 +1335,6 @@ fn authorize_proposal(
             {
                 return Err(StandaloneProposalRejection::invalid(
                     "add_carries_reinit_component",
-                ));
-            }
-            if crate::account_identity_proof::key_package_carries_top_level_account_proof(
-                add.key_package(),
-            ) {
-                return Err(StandaloneProposalRejection::invalid(
-                    "add_carries_top_level_account_proof",
                 ));
             }
             if !sender_is_admin && commit != Some(crate::commit_class::CommitClass::SameAccount) {
@@ -1851,21 +1848,20 @@ pub(crate) fn validate_joined_group_invariants(
             "invalid reinit state: GroupInfo app_data_dictionary carries 0x8010".into(),
         ));
     }
+    // A GroupInfo `0x8014` entry, and a `0x8011` one in a group that does not
+    // require `0x8011`, is opaque: the joiner never uses it.
+    let v3_required =
+        required_app_components_of_group(joined)?.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     if group_info_app_data.is_some_and(|ext| {
         ext.dictionary()
-            .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+            .contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+            || (v3_required
+                && ext
+                    .dictionary()
+                    .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID))
     }) {
         return Err(EngineError::Serialize(
-            "invalid welcome wrap key state: GroupInfo app_data_dictionary carries 0x8014".into(),
-        ));
-    }
-    if group_info_app_data.is_some_and(|ext| {
-        CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS
-            .iter()
-            .any(|id| ext.dictionary().contains(id))
-    }) {
-        return Err(EngineError::Serialize(
-            "invalid account proof state: GroupInfo app_data_dictionary carries 0x8009 or 0x8011"
+            "invalid account proof state: GroupInfo app_data_dictionary carries a leaf-only proof"
                 .into(),
         ));
     }
@@ -2564,8 +2560,12 @@ pub(crate) fn validate_current_profile_group_context(
              {ACCOUNT_IDENTITY_PROOF_COMPONENT_ID:#06x} or {ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID:#06x}"
         )));
     }
+    // `0x8011` GroupContext data is opaque until the group requires `0x8011`.
     for component_id in CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS {
-        if dictionary.dictionary().contains(&component_id) {
+        if dictionary.dictionary().contains(&component_id)
+            && (component_id == ACCOUNT_IDENTITY_PROOF_COMPONENT_ID
+                || required_components.contains(component_id))
+        {
             return Err(EngineError::Other(format!(
                 "invalid current-profile {context}: leaf-only account proof appears in GroupContext"
             )));
@@ -2819,6 +2819,7 @@ fn validate_resulting_leaf_account_proofs<'a>(
             ciphersuite,
             profile,
             required_proofs,
+            crate::account_identity_proof::ProofScope::Shared,
             context,
         )?;
     }
@@ -3047,6 +3048,32 @@ pub(crate) fn app_component_bytes_of_extensions(
         .get(&component_id)
 }
 
+/// The removal an outbound Commit adds when its `updates` make the group
+/// require `0x8011` while an opaque `0x8011` GroupContext entry another client
+/// wrote is still present: the activation Commit must drop it atomically, or
+/// its resulting state is invalid.
+pub(crate) fn stray_account_proof_v3_removal(
+    mls_group: &MlsGroup,
+    updates: &[AppComponentData],
+) -> Result<Option<AppComponentId>, EngineError> {
+    if app_component_bytes(mls_group, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID).is_none()
+        || required_app_components_of_group(mls_group)?
+            .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+    {
+        return Ok(None);
+    }
+    for update in updates {
+        if update.component_id == APP_COMPONENTS_COMPONENT_ID
+            && decode_components_list(&update.data)
+                .map_err(|e| EngineError::Serialize(format!("invalid app_components: {e}")))?
+                .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+        {
+            return Ok(Some(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+        }
+    }
+    Ok(None)
+}
+
 /// Refuse a GroupContext entry this client must never create: a
 /// never-required LeafNode component's data belongs in leaves only
 /// (device-tag-v1.md, "Registry"). An entry another client created stays
@@ -3054,7 +3081,9 @@ pub(crate) fn app_component_bytes_of_extensions(
 pub(crate) fn refuse_local_group_context_entry(
     component_id: AppComponentId,
 ) -> Result<(), EngineError> {
-    if NEVER_REQUIRED_APP_COMPONENTS.contains(&component_id) {
+    if NEVER_REQUIRED_APP_COMPONENTS.contains(&component_id)
+        || CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&component_id)
+    {
         return Err(EngineError::Other(format!(
             "app component {component_id:#06x} lives only in LeafNodes and cannot be set in \
              GroupContext"
@@ -3139,12 +3168,11 @@ fn validate_app_component_bytes(
         SAFE_AAD_COMPONENT_ID => Err(EngineError::Other(
             "safe_aad group-component state is not supported yet".into(),
         )),
-        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID | ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID => {
-            Err(EngineError::Other(
-                "account identity proof is LeafNode-only and cannot be updated in GroupContext"
-                    .into(),
-            ))
-        }
+        // `0x8011` bytes are opaque here: whether the entry may exist depends
+        // on whether the group requires `0x8011`, which its callers check.
+        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID => Err(EngineError::Other(
+            "account identity proof is LeafNode-only and cannot be updated in GroupContext".into(),
+        )),
         GROUP_PROFILE_COMPONENT_ID => decode_group_profile(data).map(|_| ()),
         GROUP_ADMIN_POLICY_COMPONENT_ID => decode_admin_policy(data).map(|_| ()),
         NOSTR_ROUTING_COMPONENT_ID => decode_nostr_routing_v1(data)
@@ -3295,13 +3323,6 @@ fn validate_app_data_update_batch_against_checked<'a>(
                 "group_reinit_component_immutable",
             ));
         }
-        if update.component_id() == NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID {
-            return Err(EngineError::Other(
-                "nostr welcome wrap key (0x8014) is KeyPackage-only and forbidden in AppDataUpdate"
-                    .into(),
-            )
-            .into());
-        }
         if update.component_id() == APP_COMPONENTS_COMPONENT_ID {
             match update.operation() {
                 AppDataUpdateOperation::Update(data) => {
@@ -3367,16 +3388,21 @@ fn validate_app_data_update_batch_against_checked<'a>(
             resulting_required.ids.remove(&component_id);
         }
     }
+    // `0x8011` data is LeafNode-only once required, so a Commit that
+    // activates `0x8011` may remove an opaque entry left under its id; the
+    // resulting-state check rejects one it keeps or writes.
+    resulting_required
+        .ids
+        .remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     for update in updates {
         if update.component_id() == GROUP_REINIT_COMPONENT_ID {
             return Err(AppDataUpdateBatchError::ReInitAuthorization(
                 "group_reinit_component_immutable",
             ));
         }
-        if update.component_id() == NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID {
+        if update.component_id() == ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID && prior_requires_v3 {
             return Err(EngineError::Other(
-                "nostr welcome wrap key (0x8014) is KeyPackage-only and forbidden in AppDataUpdate"
-                    .into(),
+                "account identity proof 0x8011 is LeafNode-only in a group that requires it".into(),
             )
             .into());
         }
@@ -3409,7 +3435,7 @@ fn validate_app_component_remove_against(
             "safe_aad group-component state is not supported yet".into(),
         ));
     }
-    if CURRENT_PROFILE_ACCOUNT_PROOF_COMPONENTS.contains(&component_id) {
+    if component_id == ACCOUNT_IDENTITY_PROOF_COMPONENT_ID {
         return Err(EngineError::Other(
             "account identity proof is LeafNode-only and cannot be removed in GroupContext".into(),
         ));
@@ -6095,7 +6121,7 @@ mod tests {
     }
 
     #[test]
-    fn nostr_welcome_wrap_key_0x8014_forbidden_placements_and_consensus_safety() {
+    fn nostr_welcome_wrap_key_0x8014_is_opaque_to_receivers_and_refused_by_senders() {
         let mut supported = AppComponentSet::default();
         supported.insert(GROUP_ADMIN_POLICY_COMPONENT_ID);
         supported.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
@@ -6147,18 +6173,15 @@ mod tests {
                 AppDataUpdateProposal::update(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, vec![0x01; 16]),
             ))],
         );
-        let proposal_err = authorize_staged_commit_proposals(
+        // Receivers treat a never-required id's GroupContext update as an
+        // opaque replacement, as 0.23.0 does; only local writes are refused.
+        authorize_staged_commit_proposals(
             &r_bob.group,
             &staged_update,
             crate::commit_class::CommitClass::AdminRequired,
         )
-        .expect_err("AppDataUpdate targeting 0x8014 must be rejected");
-        assert_eq!(
-            proposal_err.category,
-            cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding
-        );
-
-        let batch_err = validate_app_data_update_batch_against(
+        .expect("an AppDataUpdate targeting 0x8014 is an opaque replacement");
+        validate_app_data_update_batch_against(
             AppComponentSet::new([
                 GROUP_ADMIN_POLICY_COMPONENT_ID,
                 ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
@@ -6169,8 +6192,7 @@ mod tests {
                 vec![0x01; 16],
             )],
         )
-        .expect_err("commit AppDataUpdate for 0x8014 must be rejected");
-        assert!(batch_err.to_string().contains("0x8014"));
+        .expect("a Commit's AppDataUpdate for 0x8014 is an opaque replacement");
 
         let mut eph_dict = AppDataDictionary::new();
         eph_dict.insert(
@@ -6226,9 +6248,11 @@ mod tests {
         let mut gi_dict = AppDataDictionary::new();
         gi_dict.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, vec![0x01; 8]);
         let gi_ext = AppDataDictionaryExtension::new(gi_dict);
-        let gi_err = validate_joined_group_invariants(&r_bob.group, Some(&gi_ext))
-            .expect_err("GroupInfo carrying 0x8014 must be rejected");
-        assert!(gi_err.to_string().contains("0x8014"));
+        let gi_result = validate_joined_group_invariants(&r_bob.group, Some(&gi_ext));
+        assert!(
+            !gi_result.is_err_and(|err| err.to_string().contains("0x8014")),
+            "a GroupInfo 0x8014 entry is opaque to the joiner"
+        );
     }
 
     #[test]

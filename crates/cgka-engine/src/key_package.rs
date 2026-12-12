@@ -1404,6 +1404,7 @@ impl<S: StorageProvider> Engine<S> {
             parsed.ciphersuite(),
             profile,
             required_proofs,
+            crate::account_identity_proof::ProofScope::Local,
             "group KeyPackage",
         )?;
         Ok(parsed)
@@ -1532,6 +1533,9 @@ fn ensure_key_package_profile(
     Ok(())
 }
 
+/// Local validation of a KeyPackage this device may invite or rely on. It is
+/// stricter than shared Add validity: it refuses KeyPackage-level proof
+/// entries and a LeafNode `0x8014` entry that receivers tolerate.
 pub(crate) fn validate_key_package(
     kp_in: openmls::prelude::KeyPackageIn,
     crypto: &impl OpenMlsCrypto,

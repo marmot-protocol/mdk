@@ -9,7 +9,12 @@
 //!   advertisement, and rejection of corrupt `0x8009` payloads on added KeyPackages.
 //! - Anti-downgrade (`AuthorizationFailed` on dropping `0x8011`, `InvalidEncoding` on dropping
 //!   both `{0x8009, 0x8011}`) and invalid locations (`GroupContext`, `GroupInfo`,
-//!   `KeyPackage`-level dictionary, `AppDataUpdate`, `AppEphemeral`, `SafeAAD`).
+//!   `KeyPackage`-level dictionary, `AppDataUpdate`, `AppEphemeral`, `SafeAAD`) once a group
+//!   requires `0x8011`.
+//! - Requirement gating: in a group that does not require `0x8011`, its data is opaque on
+//!   receive (bad leaf proofs, KeyPackage-level entries, GroupContext and GroupInfo entries never
+//!   veto a transition, an unverified key is never exposed for pinning), the engine still refuses
+//!   to send it, and activation strips a stray GroupContext entry.
 //! - Durable `account_identity_proofs_v3` reuse on restart, PQ key rotation re-minting +
 //!   `own_leaf_missing_app_components` notification, and hydration marker v3 re-validation.
 //! - `ReInit` anti-downgrade & `ReInit.extensions` validation under default features and
@@ -3659,4 +3664,536 @@ fn key_package_metadata_exposes_pq_pubkey_and_push_v2_advertisement() {
     let meta_push = cgka_engine::key_package_metadata(&kp_push).unwrap();
     assert!(meta_push.push_v2_advertised);
     assert_eq!(meta_push.pq_pubkey.as_deref(), Some(expected_pq.as_slice()));
+}
+
+/// Alice (v3-capable, sole admin unless `bob_admin`) founds a `{0x8009}` group
+/// with Bob, who joins without a v3 signer, upgrades to one and refreshes his
+/// leaf, and with `extra` v3-capable members. Every engine runs this build;
+/// the group only requires `0x8009`, as every mixed group with a 0.23.0 member
+/// does.
+fn v2_group_of_v3_capable_members(
+    tag: &str,
+    clock: &FixedClock,
+    extra: usize,
+    bob_admin: bool,
+) -> (
+    Vec<(Engine<SqliteAccountStorage>, SqliteAccountStorage)>,
+    GroupId,
+) {
+    let seed = |name: &str| format!("{tag}-{name}").into_bytes();
+    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut alice = build_engine(
+        &seed("alice"),
+        alice_storage.clone(),
+        ProofMode::Dual,
+        default_group_components(),
+        base_registry(),
+        clock.clone(),
+    );
+    let mut bob = build_engine(
+        &seed("bob"),
+        bob_storage.clone(),
+        ProofMode::V2Only,
+        default_group_components(),
+        base_registry(),
+        clock.clone(),
+    );
+    let mut members = vec![bob.fresh_key_package().unwrap()];
+    let mut others = Vec::new();
+    for index in 0..extra {
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let mut engine = build_engine(
+            &seed(&format!("extra{index}")),
+            storage.clone(),
+            ProofMode::Dual,
+            default_group_components(),
+            base_registry(),
+            clock.clone(),
+        );
+        members.push(engine.fresh_key_package().unwrap());
+        others.push((engine, storage));
+    }
+    let (gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name: tag.into(),
+            description: String::new(),
+            members,
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: if bob_admin {
+                vec![bob.self_id()]
+            } else {
+                vec![]
+            },
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    let wires = seal_and_bind(&mut alice, &welcomes);
+    join_raw(&mut bob, wires[0].clone()).unwrap();
+    for ((engine, _), wire) in others.iter_mut().zip(&wires[1..]) {
+        join_raw(engine, wire.clone()).unwrap();
+    }
+    assert_eq!(
+        required_component_set(&alice, &gid)
+            .intersection(&BTreeSet::from([
+                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+                ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            ]))
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![ACCOUNT_IDENTITY_PROOF_COMPONENT_ID]
+    );
+
+    drop(bob);
+    let mut bob = build_engine(
+        &seed("bob"),
+        bob_storage.clone(),
+        ProofMode::Dual,
+        default_group_components(),
+        base_registry(),
+        clock.clone(),
+    );
+    bob.hydrate_all_stored_groups().unwrap();
+    let SendResult::GroupEvolution { msg, pending, .. } = bob
+        .send(SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution");
+    };
+    bob.confirm_published(pending).unwrap();
+    deliver_commit(&mut alice, &gid, msg.clone());
+    for (engine, _) in &mut others {
+        deliver_commit(engine, &gid, msg.clone());
+    }
+    let mut all = vec![(alice, alice_storage), (bob, bob_storage)];
+    all.extend(others);
+    (all, gid)
+}
+
+/// `member`'s inline Commit of `proposals` (and `adds`), built straight on its
+/// OpenMLS state so no send-side refusal applies; `leaf_extensions` forces an
+/// UpdatePath carrying them. `merge` advances that raw state; otherwise the
+/// Commit is discarded after staging.
+fn raw_commit(
+    storage: &SqliteAccountStorage,
+    member: &MemberId,
+    gid: &GroupId,
+    adds: Vec<MlsKeyPackage>,
+    proposals: Vec<AppDataUpdateProposal>,
+    leaf_extensions: Option<Extensions<LeafNode>>,
+    merge: bool,
+) -> TransportMessage {
+    let crypto = new_crypto();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+    let mut mls = load_mls_group(storage, gid);
+    let signer = signer_for(storage, member, mls.ciphersuite());
+    let mut builder = mls
+        .commit_builder()
+        .consume_proposal_store(false)
+        .force_self_update(leaf_extensions.is_some())
+        .propose_adds(adds);
+    if let Some(extensions) = leaf_extensions {
+        builder = builder.leaf_node_parameters(
+            LeafNodeParameters::builder()
+                .with_extensions(extensions)
+                .build(),
+        );
+    }
+    for proposal in &proposals {
+        builder = builder.add_proposal(Proposal::AppDataUpdate(Box::new(proposal.clone())));
+    }
+    let mut builder = builder.load_psks(provider.storage()).unwrap();
+    if !proposals.is_empty() {
+        let mut updater = builder.app_data_dictionary_updater();
+        for proposal in &proposals {
+            match proposal.operation() {
+                AppDataUpdateOperation::Update(data) => updater.set(ComponentData::from_parts(
+                    proposal.component_id(),
+                    data.clone(),
+                )),
+                AppDataUpdateOperation::Remove => updater.remove(&proposal.component_id()),
+            }
+        }
+        builder.with_app_data_dictionary_updates(updater.changes());
+    }
+    let bundle = builder
+        .build(provider.crypto(), &signer, |_| true)
+        .unwrap()
+        .stage_commit(&provider)
+        .unwrap();
+    let (msg, _, _) = bundle.into_messages();
+    if merge {
+        mls.merge_pending_commit(&provider).unwrap();
+    } else {
+        mls.clear_pending_commit(provider.storage()).unwrap();
+    }
+    wrap_raw_mls(gid, msg.tls_serialize_detached().unwrap())
+}
+
+/// `extensions` with the leaf dictionary's `0x8011` entry replaced by
+/// `entry` (removed when `None`), leaving the advertisement unchanged.
+fn with_v3_entry(
+    extensions: &Extensions<LeafNode>,
+    entry: Option<Vec<u8>>,
+) -> Extensions<LeafNode> {
+    let mut dict = extensions
+        .app_data_dictionary()
+        .unwrap()
+        .dictionary()
+        .clone();
+    match entry {
+        Some(bytes) => {
+            dict.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, bytes);
+        }
+        None => {
+            dict.remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        }
+    }
+    let mut out = extensions.clone();
+    out.add_or_replace(Extension::AppDataDictionary(
+        AppDataDictionaryExtension::new(dict),
+    ))
+    .unwrap();
+    out
+}
+
+/// Optional `0x8011` data is opaque to shared validity in a group that does
+/// not require it (`app-components/README.md`, "Unknown Data"): an invalid,
+/// uncoupled or KeyPackage-level entry on an Add, UpdatePath or Update never
+/// vetoes a transition 0.23.0 accepts, nor does a GroupInfo entry veto a
+/// join; reopening the state does not quarantine the group, and the invalid
+/// key is never offered for pinning. Regression:
+/// master dropped such Commits as `InvalidAgainstCandidateState` and
+/// quarantined the group on the next open.
+#[test]
+fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
+    let clock = FixedClock::at(TEST_EPOCH_REUSE_BASE);
+    let (mut members, gid) = v2_group_of_v3_capable_members("gate-adm", &clock, 0, false);
+    let (mut bob, bob_storage) = members.pop().unwrap();
+    let (mut alice, alice_storage) = members.pop().unwrap();
+    let alice_id = alice.self_id();
+
+    // Charlie's KeyPackage: valid 0x8009, a 0x8011 entry whose ML-DSA-44
+    // signature no longer verifies, and both proofs in the KeyPackage-level
+    // dictionary.
+    let charlie_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut charlie = build_engine(
+        b"gate-adm-charlie",
+        charlie_storage.clone(),
+        ProofMode::Dual,
+        default_group_components(),
+        base_registry(),
+        clock.clone(),
+    );
+    let template = charlie.fresh_key_package().unwrap();
+    let leaf_exts = parse_wire_kp(&template).leaf_node().extensions().clone();
+    let leaf_dict = leaf_exts.app_data_dictionary().unwrap().dictionary();
+    let mut bad_v3 = leaf_dict
+        .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+        .unwrap()
+        .to_vec();
+    *bad_v3.last_mut().unwrap() ^= 0x01;
+    let mut kp_level = AppDataDictionary::new();
+    kp_level.insert(
+        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+        leaf_dict
+            .get(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+            .unwrap()
+            .to_vec(),
+    );
+    kp_level.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, bad_v3.clone());
+    let mut kp_exts = Extensions::empty();
+    kp_exts
+        .add_or_replace(Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(kp_level),
+        ))
+        .unwrap();
+    let hostile_kp = rebuild_kp_with_extensions(
+        &charlie_storage,
+        &charlie.self_id(),
+        &template,
+        with_v3_entry(&leaf_exts, Some(bad_v3.clone())),
+        Some(kp_exts),
+    );
+
+    // An honest inviter still refuses it.
+    assert!(matches!(
+        alice.send(SendIntent::Invite {
+            group_id: gid.clone(),
+            key_packages: vec![hostile_kp.clone()],
+            initial_admins: vec![],
+        }),
+        Err(EngineError::InvalidAccountIdentityProof(_))
+    ));
+
+    // D1: an Add of it applies.
+    let add = raw_commit(
+        &alice_storage,
+        &alice_id,
+        &gid,
+        vec![parse_wire_kp(&hostile_kp)],
+        vec![],
+        None,
+        true,
+    );
+    deliver_commit(&mut bob, &gid, add);
+
+    // D1b: so does an UpdatePath that advertises 0x8011 without its entry.
+    let alice_leaf_exts = load_mls_group(&alice_storage, &gid)
+        .own_leaf_node()
+        .unwrap()
+        .extensions()
+        .clone();
+    let uncoupled_path = raw_commit(
+        &alice_storage,
+        &alice_id,
+        &gid,
+        vec![],
+        vec![],
+        Some(with_v3_entry(&alice_leaf_exts, None)),
+        true,
+    );
+    deliver_commit(&mut bob, &gid, uncoupled_path);
+
+    // D4: Dave joins through a Welcome whose GroupInfo carries 0x8011 and
+    // 0x8014 entries, into the tree holding both leaves above.
+    let mut dave = build_engine(
+        b"gate-adm-dave",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        ProofMode::Dual,
+        default_group_components(),
+        base_registry(),
+        clock.clone(),
+    );
+    let mut group_info_dict = AppDataDictionary::new();
+    group_info_dict.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, vec![0x00]);
+    group_info_dict.insert(cgka_traits::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, vec![0x00]);
+    let (add_dave, welcome) = {
+        let crypto = new_crypto();
+        let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+            &crypto,
+            alice_storage.mls_storage(),
+        );
+        let mut mls = load_mls_group(&alice_storage, &gid);
+        let signer = signer_for(&alice_storage, &alice_id, mls.ciphersuite());
+        let bundle = mls
+            .commit_builder()
+            .consume_proposal_store(false)
+            .propose_adds(std::iter::once(parse_wire_kp(
+                &dave.fresh_key_package().unwrap(),
+            )))
+            .load_psks(provider.storage())
+            .unwrap()
+            .create_group_info_with_extensions(vec![Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(group_info_dict),
+            )])
+            .unwrap()
+            .build(provider.crypto(), &signer, |_| true)
+            .unwrap()
+            .stage_commit(&provider)
+            .unwrap();
+        mls.merge_pending_commit(&provider).unwrap();
+        let commit = bundle.commit().tls_serialize_detached().unwrap();
+        let welcome = bundle
+            .into_welcome_msg()
+            .expect("Welcome expected")
+            .tls_serialize_detached()
+            .unwrap();
+        (wrap_raw_mls(&gid, commit), welcome)
+    };
+    deliver_commit(&mut bob, &gid, add_dave);
+    let welcome = TransportMessage {
+        id: sha256_id(&welcome),
+        payload: welcome,
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource("crafted-welcome".into()),
+        envelope: TransportEnvelope::Welcome {
+            recipient: dave.self_id(),
+        },
+    };
+    assert_eq!(join_raw(&mut dave, welcome).unwrap(), gid);
+
+    // Activation still verifies every leaf: Charlie's blocks it locally, and a
+    // Commit that activates anyway is dropped.
+    assert_eq!(
+        bob.app_component_support_blockers(&gid, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            .unwrap(),
+        vec![alice_id.clone(), charlie.self_id()]
+    );
+    let mut with_v3 = required_component_set(&bob, &gid);
+    with_v3.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+    let activation = raw_commit(
+        &alice_storage,
+        &alice_id,
+        &gid,
+        vec![],
+        vec![AppDataUpdateProposal::update(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&with_v3),
+        )],
+        None,
+        false,
+    );
+    expect_commit_dropped(&mut bob, &gid, activation);
+
+    // The invalid key is never offered for pinning.
+    let charlie_leaf = bob
+        .group_member_pq_keys(&gid, None)
+        .unwrap()
+        .into_iter()
+        .find(|leaf| leaf.member_id == charlie.self_id())
+        .unwrap();
+    assert_eq!(charlie_leaf.pq_pubkey, None);
+    assert!(!charlie_leaf.carries_v3);
+    assert!(charlie_leaf.carries_v2);
+
+    // A standalone Update carrying the invalid entry is admitted too.
+    let crypto = new_crypto();
+    let alice_provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
+    let mut alice_mls = load_mls_group(&alice_storage, &gid);
+    let alice_signer = signer_for(&alice_storage, &alice_id, alice_mls.ciphersuite());
+    let (update, _) = alice_mls
+        .propose_self_update(
+            &alice_provider,
+            &alice_signer,
+            LeafNodeParameters::builder()
+                .with_extensions(with_v3_entry(&alice_leaf_exts, Some(bad_v3)))
+                .build(),
+        )
+        .unwrap();
+    alice_mls
+        .clear_pending_proposals(alice_provider.storage())
+        .unwrap();
+    assert!(!matches!(
+        bob.ingest(wrap_raw_mls(&gid, update.tls_serialize_detached().unwrap()))
+            .unwrap(),
+        IngestOutcome::Rejected { .. }
+    ));
+
+    // D2: reopening the state re-validates every leaf without quarantine.
+    drop(bob);
+    let mut bob = build_engine(
+        b"gate-adm-bob",
+        bob_storage,
+        ProofMode::Dual,
+        default_group_components(),
+        base_registry(),
+        clock.clone(),
+    );
+    bob.hydrate_all_stored_groups().unwrap();
+    assert!(bob.quarantined_groups().is_empty());
+    bob.check_group_live(&gid).unwrap();
+    drop(alice);
+}
+
+/// GroupContext data under `0x8011` is opaque until the group requires it,
+/// and `0x8014` data always is: an admin's AppDataUpdate replaces or removes
+/// exactly those bytes. Activation must drop a stray `0x8011` entry in the
+/// same Commit, which this engine does on its own; a Commit that keeps it is
+/// dropped. Regression: master rejected the AppDataUpdates 0.23.0 accepts.
+#[test]
+fn opaque_v3_group_context_entry_and_activation_strip() {
+    let clock = FixedClock::at(TEST_EPOCH_REUSE_BASE);
+    let (mut members, gid) = v2_group_of_v3_capable_members("gate-gc", &clock, 1, true);
+    let (mut carol, _) = members.pop().unwrap();
+    let (mut bob, _) = members.pop().unwrap();
+    let (alice, alice_storage) = members.pop().unwrap();
+    let alice_id = alice.self_id();
+    drop(alice);
+
+    let stray = vec![0x00, 0xff, 0x80];
+    let set = raw_commit(
+        &alice_storage,
+        &alice_id,
+        &gid,
+        vec![],
+        vec![
+            AppDataUpdateProposal::update(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, stray.clone()),
+            AppDataUpdateProposal::update(
+                cgka_traits::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+                vec![0x00],
+            ),
+        ],
+        None,
+        true,
+    );
+    let remove_wrap_key = raw_commit(
+        &alice_storage,
+        &alice_id,
+        &gid,
+        vec![],
+        vec![AppDataUpdateProposal::remove(
+            cgka_traits::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+        )],
+        None,
+        true,
+    );
+    for engine in [&mut bob, &mut carol] {
+        deliver_commit(engine, &gid, set.clone());
+        assert_eq!(
+            engine
+                .app_component(&gid, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                .unwrap(),
+            Some(stray.clone())
+        );
+        assert_eq!(
+            engine
+                .app_component(&gid, cgka_traits::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+                .unwrap(),
+            Some(vec![0x00])
+        );
+        deliver_commit(engine, &gid, remove_wrap_key.clone());
+        assert_eq!(
+            engine
+                .app_component(&gid, cgka_traits::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+                .unwrap(),
+            None
+        );
+    }
+
+    // Activation that keeps the stray entry is invalid.
+    let mut with_v3 = required_component_set(&bob, &gid);
+    with_v3.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+    let keeps_stray = raw_commit(
+        &alice_storage,
+        &alice_id,
+        &gid,
+        vec![],
+        vec![AppDataUpdateProposal::update(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&with_v3),
+        )],
+        None,
+        false,
+    );
+    expect_commit_dropped(&mut bob, &gid, keeps_stray.clone());
+    expect_commit_dropped(&mut carol, &gid, keeps_stray);
+
+    // This engine's own activation strips it in the same Commit.
+    let SendResult::GroupEvolution { msg, pending, .. } =
+        bob.enable_account_identity_proof_v3(&gid, false).unwrap()
+    else {
+        panic!("expected GroupEvolution");
+    };
+    bob.confirm_published(pending).unwrap();
+    deliver_commit(&mut carol, &gid, msg);
+    for engine in [&bob, &carol] {
+        assert!(
+            required_component_set(engine, &gid).contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+        );
+        assert_eq!(
+            engine
+                .app_component(&gid, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                .unwrap(),
+            None
+        );
+    }
 }

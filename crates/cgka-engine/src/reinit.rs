@@ -607,6 +607,7 @@ pub(crate) fn apply_commit_incarnations_and_evict_offers(
                 parsed_kp.ciphersuite(),
                 profile,
                 required_proofs,
+                crate::account_identity_proof::ProofScope::Local,
                 "retained reinit offer",
             )
             .is_err()
@@ -974,6 +975,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
                 parent.ciphersuite(),
                 parent_profile,
                 new_proofs,
+                crate::account_identity_proof::ProofScope::Shared,
                 "ReInit parent leaf",
             )
             .is_err()
@@ -1305,6 +1307,7 @@ fn validate_reinit_offer_key_package(
         target_suite,
         ProtocolProfile::Current,
         required_proofs,
+        crate::account_identity_proof::ProofScope::Local,
         "kind 463 KeyPackage",
     )?;
     if !leaf_meets_reinit_capabilities(
@@ -2082,6 +2085,7 @@ impl<S: StorageProvider> Engine<S> {
                     target_suite,
                     group_profile,
                     proofs_now,
+                    crate::account_identity_proof::ProofScope::Local,
                     "retained reinit offer",
                 )
                 .is_err()
