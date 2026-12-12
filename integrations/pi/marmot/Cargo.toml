@@ -21,6 +21,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 marmot-terminal-harness = { workspace = true, features = ["test-support"] }
+libc.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 workspace-hack.workspace = true
