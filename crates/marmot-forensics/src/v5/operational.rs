@@ -428,6 +428,17 @@ fn safe_failure_category(input: &str) -> String {
         | "app_payload_retention_expired"
         | "peel_failed_no_snapshot"
         | "quarantined_group_input_deferred"
+        // `EngineError` kinds of ReInit and post-quantum Welcome failures
+        // (mdk#4239). The engine test
+        // `reinit_and_pq_welcome_error_kinds_survive_v5_recording` pins them.
+        | "reinit_predecessor_mismatch"
+        | "reinit_leaf_mismatch"
+        | "reinit_deferred"
+        | "reinit_deferred_capacity"
+        | "reinit_offer_lapsed"
+        | "reinit_authorization_failed"
+        | "welcome_author_blocked"
+        | "welcome_ratchet_tree_unavailable"
         | "unclassified" => input.to_owned(),
         "fanout adapter error" => "fanout_adapter_error".to_owned(),
         "fanout endpoint did not acknowledge" => "fanout_endpoint_did_not_acknowledge".to_owned(),

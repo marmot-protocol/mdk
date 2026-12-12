@@ -2997,6 +2997,9 @@
         },
         "convergence_max_rewind_commits": {
           "$ref": "#/$defs/Operational_u64"
+        },
+        "ciphersuite": {
+          "$ref": "#/$defs/Operational_u16"
         }
       }
     },
