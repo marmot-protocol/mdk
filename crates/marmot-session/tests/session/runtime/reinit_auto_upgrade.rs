@@ -37,8 +37,43 @@ mod reinit_auto_upgrade {
         }
     }
 
+    /// A hybrid account key: `account`'s Nostr key for the classical half of
+    /// `0x8011`, and an ML-DSA-44 key derived from `account`.
+    struct ReInitV3Signer {
+        keys: nostr::prelude::Keys,
+        pq: cgka_engine::account_identity_proof::MlDsa44ProofKeyPair,
+    }
+
+    impl cgka_engine::account_identity_proof::AccountIdentityProofV3Signer for ReInitV3Signer {
+        fn pq_public_key(&self) -> [u8; cgka_traits::app_components::ML_DSA_44_PUBLIC_KEY_LEN] {
+            self.pq.public_key()
+        }
+
+        fn sign_classical_v3_proof(
+            &self,
+            request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
+        ) -> Result<[u8; 64], String> {
+            let event = request
+                .proof_event()
+                .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+            request.signature_from_signed_event(event)
+        }
+
+        fn sign_pq_v3_proof(
+            &self,
+            tbs: &[u8],
+        ) -> Result<[u8; cgka_traits::app_components::ML_DSA_44_SIGNATURE_LEN], String> {
+            self.pq.sign_hedged(tbs, &cgka_engine::OsEntropy)
+        }
+    }
+
+    /// The optional feature a White Noise create requires to pin `{0x8009}`
+    /// (`marmot-app`'s `push_v2_readiness`).
+    const ACCOUNT_IDENTITY_PROOF_V2_FEATURE: Feature = Feature("account-identity-proof-v2");
+
     /// A device's config; one that `takes_trees_by_reference` advertises
-    /// `0xF2E1` in its leaves and KeyPackages, as every MDK build does.
+    /// `0xF2E1` in its leaves and KeyPackages, as every MDK build does, and
+    /// one that `carries_v3` holds a hybrid account key ([`ReInitV3Signer`]).
     fn reinit_config(
         path: impl Into<std::path::PathBuf>,
         key: &SqlCipherKey,
@@ -46,6 +81,7 @@ mod reinit_auto_upgrade {
         suites: &[u16],
         clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
         takes_trees_by_reference: bool,
+        carries_v3: bool,
     ) -> SessionConfig {
         use cgka_traits::ratchet_tree_reference::{
             RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_FEATURE,
@@ -63,7 +99,17 @@ mod reinit_auto_upgrade {
                 },
             );
         }
-        SessionConfig::new(
+        registry.register(
+            ACCOUNT_IDENTITY_PROOF_V2_FEATURE,
+            CapabilityRequirement {
+                requires: Capability::AppComponent(
+                    cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+                ),
+                level: RequirementLevel::Optional,
+                description: "account identity proof v2 (0x8009) group requirement",
+            },
+        );
+        let config = SessionConfig::new(
             path,
             SqlCipherKey::new(key.as_secret_str()).unwrap(),
             pad32(account),
@@ -77,7 +123,16 @@ mod reinit_auto_upgrade {
         .supported_app_components(components)
         .supported_ciphersuites(suites.iter().copied())
         .feature_registry(registry)
-        .convergence_clock_for_test(clock)
+        .convergence_clock_for_test(clock);
+        if !carries_v3 {
+            return config;
+        }
+        use sha2::Digest as _;
+        let seed: [u8; 32] = sha2::Sha256::digest([b"reinit-v3:".as_slice(), account].concat()).into();
+        config.account_identity_proof_v3_signer(Arc::new(ReInitV3Signer {
+            keys: deterministic_nostr_keys(account),
+            pq: cgka_engine::account_identity_proof::MlDsa44ProofKeyPair::from_seed(seed),
+        }))
     }
 
     /// One device in a [`ReInitFixture`]: its runtime, what it published, and
@@ -263,6 +318,16 @@ mod reinit_auto_upgrade {
         alice_suites: Vec<u16>,
         tiers: ReInitAutoUpgradeTiers,
         peers: Vec<MemberId>,
+        v3: V3Accounts,
+    }
+
+    /// Which accounts of a [`ReInitFixture`] hold a hybrid account key and so
+    /// carry `0x8011` besides `0x8009`. A DM with any is created pinned to
+    /// `{0x8009}`, as a White Noise create on `0x0001` pins it.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct V3Accounts {
+        alice: bool,
+        bob: bool,
     }
 
     impl ReInitFixture {
@@ -284,6 +349,25 @@ mod reinit_auto_upgrade {
             bob_admin: bool,
             bob_takes_trees_by_reference: bool,
         ) -> Self {
+            Self::open(
+                alice_suites,
+                bob_suites,
+                tiers,
+                bob_admin,
+                bob_takes_trees_by_reference,
+                V3Accounts::default(),
+            )
+            .await
+        }
+
+        async fn open(
+            alice_suites: &[u16],
+            bob_suites: &[u16],
+            tiers: ReInitAutoUpgradeTiers,
+            bob_admin: bool,
+            bob_takes_trees_by_reference: bool,
+            v3: V3Accounts,
+        ) -> Self {
             let dir = relaxed_storage_dir().unwrap();
             let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
             let clock = || {
@@ -300,6 +384,7 @@ mod reinit_auto_upgrade {
                 alice_suites,
                 alice_clock.clone(),
                 false,
+                v3.alice,
             ))
             .unwrap();
             let mut bob = AccountDeviceSession::open(reinit_config(
@@ -309,16 +394,23 @@ mod reinit_auto_upgrade {
                 bob_suites,
                 bob_clock.clone(),
                 bob_takes_trees_by_reference,
+                v3.bob,
             ))
             .unwrap();
             let bob_kp = bob.fresh_key_package().await.unwrap();
             let admins = if bob_admin { vec![bob.self_id()] } else { Vec::new() };
+            let required_features = if v3.alice || v3.bob {
+                vec![ACCOUNT_IDENTITY_PROOF_V2_FEATURE]
+            } else {
+                Vec::new()
+            };
             let welcome = welcome_for_key_package_with_admins(
                 &mut alice,
                 &bob.self_id(),
                 bob_kp,
                 "direct message",
                 admins,
+                required_features,
             )
             .await;
             let joined = bob.ingest(welcome).await.unwrap();
@@ -355,6 +447,7 @@ mod reinit_auto_upgrade {
                 alice_suites: alice_suites.to_vec(),
                 tiers,
                 peers,
+                v3,
             }
         }
 
@@ -373,6 +466,7 @@ mod reinit_auto_upgrade {
                 alice_suites,
                 tiers,
                 peers,
+                v3,
             } = self;
             let convergence = alice.convergence.clone();
             drop(alice);
@@ -389,6 +483,7 @@ mod reinit_auto_upgrade {
                 &alice_suites,
                 convergence.clone(),
                 false,
+                v3.alice,
             ))
             .unwrap();
             let alice = ReInitDevice::open(
@@ -411,6 +506,7 @@ mod reinit_auto_upgrade {
                 alice_suites,
                 tiers,
                 peers,
+                v3,
             }
         }
 
@@ -441,19 +537,33 @@ mod reinit_auto_upgrade {
         }
     }
 
-    /// A direct message upgraded through Phase 1 by the automatic steps:
-    /// a request after the first delay, Bob's offer on his own, and the
-    /// `ReInit` Commit after a second delay, settled on both devices before
-    /// Alice's next pass. Returns the tombstone and the wall time Bob's offer
-    /// arrived.
-    async fn settled_direct_message() -> (ReInitFixture, cgka_traits::group::ReInitTombstone, u64) {
-        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+    /// A direct message both devices are configured to upgrade to `0x0020`,
+    /// with the direct-message tier on and the accounts in `v3` carrying
+    /// `0x8011`.
+    async fn upgradable_direct_message(v3: V3Accounts) -> ReInitFixture {
         let suites = [DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE];
         let tiers = ReInitAutoUpgradeTiers {
             direct_messages: true,
             multi_member_groups: false,
         };
-        let mut fixture = ReInitFixture::direct_message(&suites, &suites, tiers).await;
+        ReInitFixture::open(&suites, &suites, tiers, false, false, v3).await
+    }
+
+    /// [`settle_upgrade`] of an [`upgradable_direct_message`] whose accounts
+    /// carry only `0x8009`.
+    async fn settled_direct_message() -> (ReInitFixture, cgka_traits::group::ReInitTombstone, u64) {
+        settle_upgrade(upgradable_direct_message(V3Accounts::default()).await).await
+    }
+
+    /// An [`upgradable_direct_message`] upgraded through Phase 1 by the
+    /// automatic steps: a request after the first delay, Bob's offer on his
+    /// own, and the `ReInit` Commit after a second delay, settled on both
+    /// devices before Alice's next pass. Returns the tombstone and the wall
+    /// time Bob's offer arrived.
+    async fn settle_upgrade(
+        mut fixture: ReInitFixture,
+    ) -> (ReInitFixture, cgka_traits::group::ReInitTombstone, u64) {
+        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
         let group_id = fixture.group_id.clone();
 
         // Every leaf advertises 0x0020: the request waits for its delay.
@@ -562,6 +672,59 @@ mod reinit_auto_upgrade {
                     .group_ciphersuite_id(&tombstone.new_group_id)
                     .unwrap(),
                 REINIT_PQ_SUITE
+            );
+        }
+    }
+
+    /// The account proofs `group_id` requires on Alice's device, of `0x8009`
+    /// and `0x8011`.
+    fn required_account_proofs(fixture: &ReInitFixture, group_id: &GroupId) -> Vec<u16> {
+        use cgka_traits::app_components::{
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            APP_COMPONENTS_COMPONENT_ID, decode_components_list,
+        };
+        let raw = fixture
+            .alice
+            .runtime
+            .session()
+            .app_component(group_id, APP_COMPONENTS_COMPONENT_ID)
+            .unwrap()
+            .expect("the group requires an app_components list");
+        decode_components_list(&raw)
+            .unwrap()
+            .into_iter()
+            .filter(|id| {
+                [
+                    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+                    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+                ]
+                .contains(id)
+            })
+            .collect()
+    }
+
+    /// mdk#4235: an upgrade to a post-quantum suite requires `{0x8011}` once
+    /// every member carries it, even from a DM pinned to `{0x8009}` for push
+    /// v1, which a post-quantum group cannot use. While a member has no
+    /// `0x8011` to offer, the upgrade still goes ahead and keeps `{0x8009}`.
+    #[tokio::test]
+    async fn an_upgrade_requires_0x8011_once_every_member_carries_it() {
+        use cgka_traits::app_components::{
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID as V2, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID as V3,
+        };
+        for (bob, successor_requires) in [(true, V3), (false, V2)] {
+            let fixture = upgradable_direct_message(V3Accounts { alice: true, bob }).await;
+            assert_eq!(
+                required_account_proofs(&fixture, &fixture.group_id),
+                vec![V2],
+                "the DM is pinned to 0x8009"
+            );
+            let (mut fixture, tombstone, answered) = settle_upgrade(fixture).await;
+            fixture.run_at(answered + REINIT_DELAY_SECS + 1).await;
+            assert_eq!(
+                required_account_proofs(&fixture, &tombstone.new_group_id),
+                vec![successor_requires],
+                "Bob carries 0x8011: {bob}"
             );
         }
     }
@@ -798,6 +961,7 @@ mod reinit_auto_upgrade {
                 unix_now() * 1_000,
             )),
             false,
+            false,
         ))
         .unwrap();
         fixture
@@ -965,7 +1129,12 @@ mod reinit_auto_upgrade {
                     .alice
                     .runtime
                     .session()
-                    .measure_reinit_phase2_before_commit(&group_id, REINIT_PQ_SUITE, true)
+                    .measure_reinit_phase2_before_commit(
+                        &group_id,
+                        REINIT_PQ_SUITE,
+                        cgka_engine::ReInitAccountProofTransition::Preserve,
+                        true,
+                    )
                     .unwrap();
                 let largest = |welcomes: &[cgka_traits::OutboundWelcome]| {
                     welcomes

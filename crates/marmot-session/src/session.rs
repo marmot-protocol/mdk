@@ -84,7 +84,7 @@ pub use cgka_engine::{
     RatchetTreeBlobKey, RatchetTreeFetchInspection, SignedPushRecordV2, VerifiedPushRecordV2,
     decrypt_and_verify_ratchet_tree_blob, encrypt_ratchet_tree_blob, padded_len,
 };
-use cgka_engine::{Engine, EngineBuilder, RollbackPass};
+use cgka_engine::{Engine, EngineBuilder, ReInitAccountProofTransition, RollbackPass};
 use cgka_traits::app_components::{
     AppComponentId, AppComponentSet, DeviceRosterV1, DeviceSlotId, DeviceTagClaim,
     default_group_components,
@@ -1752,23 +1752,45 @@ impl AccountDeviceSession {
         Ok(result?.map(|result| self.collect_effects(vec![result])))
     }
 
+    /// See
+    /// [`cgka_engine::engine::Engine::reinit_upgrade_account_proof_transition`].
+    pub fn reinit_upgrade_account_proof_transition(
+        &self,
+        group_id: &GroupId,
+        target_ciphersuite: u16,
+    ) -> SessionResult<ReInitAccountProofTransition> {
+        let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
+        Ok(self
+            .engine
+            .reinit_upgrade_account_proof_transition(group_id, target)?)
+    }
+
     /// Stage this device's `ReInit` Commit of `group_id` to
-    /// `target_ciphersuite`; see
-    /// [`cgka_engine::engine::Engine::prepare_reinit_commit`].
+    /// `target_ciphersuite` with `account_proof_transition`; see
+    /// [`cgka_engine::engine::Engine::prepare_reinit_commit_with_account_proof_transition`].
     pub async fn prepare_reinit_commit(
         &mut self,
         group_id: &GroupId,
         target_ciphersuite: u16,
+        account_proof_transition: ReInitAccountProofTransition,
     ) -> SessionResult<SessionEffects> {
         let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
         let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.prepare_reinit_commit(group_id, target, None);
+        let result = self
+            .engine
+            .prepare_reinit_commit_with_account_proof_transition(
+                group_id,
+                target,
+                None,
+                account_proof_transition,
+            );
         self.refresh_welcome_holds();
         Ok(self.collect_effects(vec![result?]))
     }
 
     /// Phase 2's Welcomes for a `ReInit` of `group_id` to
-    /// `target_ciphersuite` that is not committed yet, inline and, when
+    /// `target_ciphersuite` with `account_proof_transition` that is not
+    /// committed yet, inline and, when
     /// `by_reference` and every offer takes it, with the tree by reference,
     /// measured without a durable write (mdk#4199); see
     /// [`cgka_engine::engine::Engine::measure_reinit_phase2_before_commit`].
@@ -1776,12 +1798,16 @@ impl AccountDeviceSession {
         &self,
         group_id: &GroupId,
         target_ciphersuite: u16,
+        account_proof_transition: ReInitAccountProofTransition,
         by_reference: bool,
     ) -> SessionResult<ReInitPhase2DeliveryMeasurement> {
         let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
-        Ok(self
-            .engine
-            .measure_reinit_phase2_before_commit(group_id, target, by_reference)?)
+        Ok(self.engine.measure_reinit_phase2_before_commit(
+            group_id,
+            target,
+            account_proof_transition,
+            by_reference,
+        )?)
     }
 
     /// Create `G_new` as the `primary_creator` of `old_group_id`'s settled

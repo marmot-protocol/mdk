@@ -6236,7 +6236,12 @@ mod pq {
 
         let measured = alice_storage
             .with_transaction(|_| {
-                alice.measure_reinit_phase2_before_commit(&old_gid, PQ_SUITE, true)
+                alice.measure_reinit_phase2_before_commit(
+                    &old_gid,
+                    PQ_SUITE,
+                    cgka_engine::ReInitAccountProofTransition::Preserve,
+                    true,
+                )
             })
             .unwrap();
 
