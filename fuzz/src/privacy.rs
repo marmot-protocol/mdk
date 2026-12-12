@@ -82,6 +82,7 @@ const ALLOWED_TARGETS: &[&str] = &[
     "image_headers",
     "nip19_references",
     "attachment_sniff",
+    "pq_welcome",
 ];
 const ALLOWED_STATUSES: &[&str] = &["ok", "failed"];
 const ALLOWED_ERROR_CLASSES: &[&str] = &[

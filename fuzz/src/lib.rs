@@ -87,11 +87,12 @@ pub enum TargetId {
     ImageHeaders,
     Nip19References,
     AttachmentSniff,
+    PqWelcome,
 }
 
 impl TargetId {
     /// All fuzz targets in canonical sequential order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::NostrPeeler,
         Self::MlsIngest,
         Self::MarmotMediaEvents,
@@ -100,6 +101,7 @@ impl TargetId {
         Self::ImageHeaders,
         Self::Nip19References,
         Self::AttachmentSniff,
+        Self::PqWelcome,
     ];
 
     /// Canonical CLI and directory identifier for this target.
@@ -114,6 +116,7 @@ impl TargetId {
             Self::ImageHeaders => "image_headers",
             Self::Nip19References => "nip19_references",
             Self::AttachmentSniff => "attachment_sniff",
+            Self::PqWelcome => "pq_welcome",
         }
     }
 
@@ -128,6 +131,7 @@ impl TargetId {
             Self::ImageHeaders => targets::fuzz_image_headers(data),
             Self::Nip19References => targets::fuzz_nip19_references(data),
             Self::AttachmentSniff => targets::fuzz_attachment_sniff(data),
+            Self::PqWelcome => targets::fuzz_pq_welcome(data),
         }
     }
 
@@ -169,8 +173,9 @@ impl FromStr for TargetId {
             "image_headers" | "image-headers" => Ok(Self::ImageHeaders),
             "nip19_references" | "nip19-references" => Ok(Self::Nip19References),
             "attachment_sniff" | "attachment-sniff" => Ok(Self::AttachmentSniff),
+            "pq_welcome" | "pq-welcome" => Ok(Self::PqWelcome),
             other => Err(format!(
-                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, nip19_references, or attachment_sniff)"
+                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, nip19_references, attachment_sniff, or pq_welcome)"
             )),
         }
     }

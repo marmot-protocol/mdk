@@ -30,6 +30,7 @@ use marmot_fuzz::targets::mls_ingest::{
 };
 use marmot_fuzz::targets::nip19_references::{HRPS, bech32_encode, max_encoded_payload};
 use marmot_fuzz::targets::nostr_peeler::fuzz_raw_event_json_bytes as fuzz_peeler_raw_json_bytes;
+use marmot_fuzz::targets::pq_welcome::{Outcome, pq_welcome_outcome};
 use marmot_fuzz::targets::uniffi_media::{
     OFFLINE_LOOPBACK_PORT, build_offline_template_for_port, fuzz_raw_public_event_json_bytes,
     imeta_tag_for_reference, install_mock_keyring, offline_media_deployment,
@@ -1055,6 +1056,75 @@ fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
             }
             assert_eq!(reached, Some(phase), "{name} stops in read {phase}");
         }
+    }
+}
+
+/// Pins the branch each seed reaches. Seed 20 opening also proves the
+/// harness's HPKE info matches the receiver's: a wrong byte there would make
+/// every harness-sealed envelope fail as `NotAddressed`.
+#[test]
+fn pq_welcome_corpus_replays_and_seeds_reach_their_branches() {
+    use Outcome::{Malformed, NotAddressed, Opened, SealRefused, WrapKeyAdmitted, WrapKeyRejected};
+
+    let report = replay_corpus(TargetId::PqWelcome, &corpus_root())
+        .expect("pq_welcome corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    let expected: &[(&str, Outcome)] = &[
+        ("01_wrap_key_canonical.bin", WrapKeyAdmitted),
+        ("02_wrap_key_trailing_byte.bin", WrapKeyRejected),
+        ("03_wrap_key_unknown_kem.bin", WrapKeyRejected),
+        ("04_wrap_key_short_public_key.bin", WrapKeyRejected),
+        ("05_wrap_key_noncanonical_length.bin", WrapKeyRejected),
+        ("06_wrap_key_truncated_kem.bin", WrapKeyRejected),
+        ("07_wrap_key_low_order_x25519.bin", WrapKeyRejected),
+        ("08_wrap_key_coefficient_over_q.bin", WrapKeyRejected),
+        ("09_wrap_key_empty_public_key.bin", WrapKeyRejected),
+        ("10_framed_key_unmutated.bin", WrapKeyAdmitted),
+        ("11_framed_key_coefficient_over_q.bin", WrapKeyRejected),
+        ("12_framed_key_rho_flip.bin", WrapKeyAdmitted),
+        ("13_framed_key_x25519_zeroed.bin", WrapKeyRejected),
+        ("14_rumor_base64_garbage.bin", Malformed),
+        ("15_rumor_tagged.bin", Malformed),
+        ("16_rumor_header_truncated_envelope.bin", Malformed),
+        ("17_rumor_header_min_length_envelope.bin", NotAddressed),
+        ("18_rumor_not_base64.bin", Malformed),
+        ("19_rumor_unknown_version.bin", Malformed),
+        ("20_sealed_published_welcome.bin", Opened),
+        ("21_sealed_reinit_welcome_with_tree.bin", Opened),
+        ("22_sealed_expired_key.bin", NotAddressed),
+        ("23_sealed_unretained_key.bin", NotAddressed),
+        ("24_sealed_unframed_short_plaintext.bin", Malformed),
+        ("25_sealed_nonzero_padding.bin", Malformed),
+        ("26_sealed_trailing_payload_bytes.bin", Malformed),
+        ("27_sealed_bad_tree_flag.bin", Malformed),
+        ("28_sealed_zero_length_welcome.bin", Malformed),
+        ("29_sealed_tree_bad_version.bin", Malformed),
+        ("30_sealed_welcome_length_past_end.bin", Malformed),
+        ("31_round_trip_published.bin", Opened),
+        ("32_round_trip_reinit_with_tree.bin", Opened),
+        ("33_round_trip_expired_key.bin", NotAddressed),
+        ("34_round_trip_unretained_key.bin", NotAddressed),
+        ("35_round_trip_tree_bad_version.bin", SealRefused),
+        ("36_round_trip_tree_blob_too_small.bin", SealRefused),
+        ("37_sealed_expired_key_short_envelope.bin", Malformed),
+        ("38_sealed_unretained_key_short_envelope.bin", Malformed),
+    ];
+    let seeds = seed_files("pq_welcome");
+    assert_eq!(
+        seeds
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        expected.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "every seed has a pinned outcome"
+    );
+    assert_eq!(report.corpus_seeds, expected.len());
+    for ((name, bytes), (_, outcome)) in seeds.iter().zip(expected) {
+        assert_eq!(pq_welcome_outcome(bytes), *outcome, "{name}");
     }
 }
 

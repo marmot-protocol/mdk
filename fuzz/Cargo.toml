@@ -20,6 +20,9 @@ chacha20poly1305.workspace = true
 clap.workspace = true
 fs-private.workspace = true
 hex.workspace = true
+hpke-rs.workspace = true
+hpke-rs-crypto.workspace = true
+hpke-rs-rust-crypto.workspace = true
 keyring-core.workspace = true
 marmot-account.workspace = true
 marmot-app = { workspace = true, features = ["test-support"] }
@@ -35,6 +38,7 @@ storage-sqlite = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio.workspace = true
 transport-nostr-peeler.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
