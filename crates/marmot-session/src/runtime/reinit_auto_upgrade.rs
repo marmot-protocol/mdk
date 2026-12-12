@@ -34,6 +34,7 @@
 
 use std::collections::HashSet;
 
+use cgka_engine::ReInitAccountProofTransition;
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::maintenance::{
     GroupMaintenanceState, ReInitAutoUpgrade, ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep,
@@ -382,7 +383,9 @@ where
     /// reach every member (mdk#4199), since Phase 2 erases `G_old`'s
     /// resumption secret and a member who cannot join `G_new` is stranded.
     /// Otherwise the group stays on its ciphersuite and the step retries
-    /// after a new delay, its schedule recording why.
+    /// after a new delay, its schedule recording why. The `ReInit` requires
+    /// `{0x8011}` when every leaf can carry it, and keeps the group's account
+    /// proof otherwise (mdk#4235).
     #[expect(
         clippy::result_large_err,
         reason = "return the owned schedule for retry without allocating a box on failure"
@@ -394,7 +397,14 @@ where
         now: Timestamp,
     ) -> Result<AccountDeviceEffects, (AccountError, ReInitAutoUpgrade)> {
         let target = schedule.target_ciphersuite;
-        match boxed(|| self.reinit_phase2_undeliverable(group_id, target)).await {
+        let transition = match self
+            .session
+            .reinit_upgrade_account_proof_transition(group_id, target)
+        {
+            Ok(transition) => transition,
+            Err(error) => return Err((error.into(), schedule)),
+        };
+        match boxed(|| self.reinit_phase2_undeliverable(group_id, target, transition)).await {
             Ok(None) => {}
             Ok(Some(reason)) => {
                 tracing::warn!(
@@ -418,7 +428,10 @@ where
             // stores it again, and a staged Commit is never left without its
             // publication.
             self.store_reinit_auto_upgrade(group_id, None)?;
-            let effects = self.session.prepare_reinit_commit(group_id, target).await?;
+            let effects = self
+                .session
+                .prepare_reinit_commit(group_id, target, transition)
+                .await?;
             let effects = self.publish_session_effects(effects).await?;
             // A publish that rolled the Commit back returns no error and
             // leaves no staged request: read the group again so it keeps a
@@ -450,10 +463,12 @@ where
         &mut self,
         group_id: &GroupId,
         target: u16,
+        transition: ReInitAccountProofTransition,
     ) -> AccountResult<Option<ReInitPhase2Undeliverable>> {
         let measured = self.session.measure_reinit_phase2_before_commit(
             group_id,
             target,
+            transition,
             self.reinit_phase2_by_host && self.reinit_phase2_tree_by_reference,
         )?;
         let inline = &measured.inline.welcomes;

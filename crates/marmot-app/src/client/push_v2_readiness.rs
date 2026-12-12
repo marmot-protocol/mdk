@@ -8,9 +8,11 @@
 //! (`MarmotAppConfig::require_push_v2_only`), this client pins `{0x8009}`
 //! whenever every founding member also carries `0x8009`, so push v1 and push
 //! v2 both keep working. The leaves still carry `0x8011`, so an admin can
-//! require it later with one commit. Chat creates only: an account's device
-//! group takes the engine default and requires `0x8011` when every linked
-//! device carries it.
+//! require it later with one commit. A post-quantum group is push-v2-only
+//! whatever it requires, so a create in a post-quantum suite is never pinned
+//! and takes the engine default (mdk#4235). Chat creates only: an account's
+//! device group takes the engine default and requires `0x8011` when every
+//! linked device carries it.
 
 use cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID;
 use cgka_traits::capabilities::Feature;
@@ -81,9 +83,10 @@ impl CreatePushV2Readiness {
 }
 
 impl AppClient {
-    /// Pin `{0x8009}` for a founding create in `ciphersuite` whose founding
-    /// KeyPackages are `members` when the engine would otherwise require
-    /// `{0x8011}` and so forbid push v1 (see the module docs), and warn when
+    /// Pin `{0x8009}` for a founding create in the classical `ciphersuite`
+    /// whose founding KeyPackages are `members` when the engine would
+    /// otherwise require `{0x8011}` and so forbid push v1 (see the module
+    /// docs), and warn when
     /// the group will be push-v2-only before every founding leaf supports it.
     pub(crate) fn apply_push_v2_readiness(
         &self,
@@ -96,7 +99,10 @@ impl AppClient {
             self.runtime.advertises_push_v2(),
             members,
         );
-        let require_push_v2_only = self.app.require_push_v2_only();
+        // A post-quantum group cannot use push v1, so pinning `0x8009` there
+        // would buy nothing.
+        let require_push_v2_only = self.app.require_push_v2_only()
+            || marmot_session::is_post_quantum_ciphersuite_id(ciphersuite);
         if readiness.push_v2_only_before_push_v2(require_push_v2_only) {
             tracing::warn!(
                 target: TRACE_TARGET,

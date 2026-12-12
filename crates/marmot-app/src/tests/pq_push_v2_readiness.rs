@@ -111,3 +111,30 @@ async fn dual_proof_group_keeps_0x8009_for_push_v1_and_can_enable_0x8011() {
     assert!(required.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
     assert!(!required.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
 }
+
+/// mdk#4235: a post-quantum group is push-v2-only whatever it requires, so a
+/// create on `0x0020` among dual-proof members is not pinned to `{0x8009}`
+/// and takes the engine default, `{0x8011}`.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_quantum_group_between_dual_proof_members_requires_0x8011() {
+    const PQ_SUITE: u16 = 0x0020;
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (alice, group) = create_dual_proof_group(&alice_dir, &bob_dir, || {
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE])
+    })
+    .await;
+    assert_eq!(
+        alice.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    let required = required_components(&alice, &group);
+    assert!(
+        required.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        "a post-quantum group must require 0x8011: {required:?}"
+    );
+    assert!(!required.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
+}

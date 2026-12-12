@@ -2426,6 +2426,48 @@ impl<S: StorageProvider> Engine<S> {
         Ok(group)
     }
 
+    /// The account-proof transition an upgrade of `group_id` to
+    /// `target_ciphersuite` should request (mdk#4235):
+    /// [`ReInitAccountProofTransition::RequireV3Only`] when the target is
+    /// post-quantum and that Commit would validate, that is this device and
+    /// every other leaf's selected offer carry a valid `0x8011` proof, and
+    /// [`ReInitAccountProofTransition::Preserve`] otherwise. A post-quantum
+    /// group is push-v2-only whatever it requires, so keeping `0x8009` there
+    /// buys no push v1 compatibility. While any leaf lacks `0x8011` the
+    /// upgrade still goes ahead and keeps `G_old`'s requirement (`{0x8009}`
+    /// stays `{0x8009}`). Any other failure is returned, so a transient read
+    /// error never settles the group on the weaker requirement: a `ReInit`
+    /// is not repeated.
+    pub fn reinit_upgrade_account_proof_transition(
+        &self,
+        group_id: &GroupId,
+        target_ciphersuite: Ciphersuite,
+    ) -> Result<ReInitAccountProofTransition, EngineError> {
+        if !crate::provider::is_post_quantum_ciphersuite(target_ciphersuite) {
+            return Ok(ReInitAccountProofTransition::Preserve);
+        }
+        let group = self.ensure_reinit_stageable(group_id)?;
+        match self.plan_reinit_commit(
+            self.storage.as_ref(),
+            &group,
+            target_ciphersuite,
+            None,
+            ReInitAccountProofTransition::RequireV3Only,
+            &|bytes| bytes.fill(0),
+        ) {
+            Ok(_) => Ok(ReInitAccountProofTransition::RequireV3Only),
+            // This device, or a leaf's every offer, lacks a valid `0x8011`.
+            Err(
+                EngineError::InvalidAccountIdentityProof(_)
+                | EngineError::ReInitAuthorizationFailed(
+                    "reinit_creator_missing_required_account_proof"
+                    | "reinit_offer_missing_required_capabilities",
+                ),
+            ) => Ok(ReInitAccountProofTransition::Preserve),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Stage an inline sole-proposal `ReInit` Commit (`C_old -> target_ciphersuite`) on `G_old`,
     /// preserving `G_old`'s required account-identity proof components.
     pub fn prepare_reinit_commit(
@@ -3141,7 +3183,9 @@ impl<S: StorageProvider> Engine<S> {
     /// automatic upgrade commits Phase 1 only when Phase 2 can reach every
     /// member. Inside a savepoint it rolls back (no durable SQLite or OpenMLS
     /// write, even within a caller's transaction) it stages and merges the
-    /// Phase 1 Commit [`Self::prepare_reinit_commit`] would stage, then
+    /// Phase 1 Commit
+    /// [`Self::prepare_reinit_commit_with_account_proof_transition`] would
+    /// stage with `account_proof_transition`, then
     /// builds `G_new` from every other leaf's selected offer as Phase 2
     /// would: with the ratchet tree inline, and also, when `by_reference` and
     /// every offer takes it that way, by reference. It draws
@@ -3152,6 +3196,7 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         group_id: &GroupId,
         target_ciphersuite: Ciphersuite,
+        account_proof_transition: ReInitAccountProofTransition,
         by_reference: bool,
     ) -> Result<ReInitPhase2DeliveryMeasurement, EngineError> {
         let group = self.ensure_reinit_stageable(group_id)?;
@@ -3167,7 +3212,7 @@ impl<S: StorageProvider> Engine<S> {
                 &group,
                 target_ciphersuite,
                 None,
-                ReInitAccountProofTransition::Preserve,
+                account_proof_transition,
                 &|bytes| bytes.fill(0),
             )?;
             let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());

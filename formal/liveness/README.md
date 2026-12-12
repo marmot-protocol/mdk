@@ -92,7 +92,9 @@ plan per group with bounded batch work (`MAX_BATCHES_PER_MAINTENANCE_PASS` /
 The automatic `ReInit` upgrade ([`crates/marmot-session/src/runtime/reinit_auto_upgrade.rs`](../../crates/marmot-session/src/runtime/reinit_auto_upgrade.rs))
 also sits above the modeled layer and adds no engine state or epoch transition. Its `kind 462` request and members'
 `kind 463` offers are application messages, outside the model. Its Commit is the engine's existing
-`prepare_reinit_commit`: staging corresponds to `adminPending = TRUE` and a winning settlement to `SettlePass`. A
+`prepare_reinit_commit_with_account_proof_transition`, with the account-proof transition a read-only plan picks first
+(`reinit_upgrade_account_proof_transition`, mdk#4235): staging corresponds to `adminPending = TRUE` and a winning
+settlement to `SettlePass`. A
 losing `ReInit` is never re-issued (`settle_reinit_after_convergence` clears its staging): it is
 `SettlePassSupersedesAdmin` in the model instantiated with `MaxOwnCommitReissues = 0`, where the first supersession
 abandons. The checked configs use `MaxOwnCommitReissues = 2`, so TLC does not check this instance separately; with
