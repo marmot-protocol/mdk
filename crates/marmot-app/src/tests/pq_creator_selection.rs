@@ -534,6 +534,52 @@ mod pq_suite_selection {
         let _ = account_id_hex;
     }
 
+    /// Publishes `count` synthetic accounts, each with one `0x0020`
+    /// KeyPackage and an inbox route `creator_app` knows, and returns their
+    /// account ids.
+    fn publish_synthetic_pq_members(
+        creator_app: &MarmotApp,
+        relay: &ScriptedPushRelayClient,
+        count: u8,
+    ) -> Vec<String> {
+        let supported_components = creator_app.supported_app_component_ids();
+        (0..count)
+            .map(|idx| {
+                let keys = Keys::generate();
+                let acct_hex = keys.public_key().to_hex();
+                let provider = OpenMlsRustCrypto::default();
+                let sig_keys = SignatureKeyPair::generate(
+                    provider.crypto(),
+                    PQ_128_SUITE.signature_algorithm(),
+                )
+                .unwrap();
+                let kp = build_custom_key_package(
+                    &keys,
+                    &acct_hex,
+                    &provider,
+                    &sig_keys,
+                    PQ_128_SUITE,
+                    &[PQ_128_SUITE],
+                    &supported_components,
+                    true,
+                    true,
+                );
+                sign_and_publish_kp(
+                    &keys,
+                    &acct_hex,
+                    relay,
+                    &kp,
+                    [0x20u8.wrapping_add(idx); 32],
+                    unix_now_seconds(),
+                    "wss://relay.example",
+                );
+                publish_signed_inbox_lists(&keys, &acct_hex, relay, "wss://relay.example");
+                remember_test_member_inbox(creator_app, &acct_hex, "wss://relay.example");
+                acct_hex
+            })
+            .collect()
+    }
+
     async fn deliver_to(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
         let events = relay.published_events.lock().unwrap().clone();
         let account = client
@@ -897,40 +943,8 @@ mod pq_suite_selection {
         );
 
         // 2. Large >64 KiB PQ founding group -> Blossom external ratchet tree + 0xF2E1 Welcome.
-        let supported_components = alice_app.supported_app_component_ids();
         let mut large_members = vec![erin.account_id_hex.clone()];
-        for idx in 0..24 {
-            let keys = Keys::generate();
-            let acct_hex = keys.public_key().to_hex();
-            let provider = OpenMlsRustCrypto::default();
-            let sig_keys =
-                SignatureKeyPair::generate(provider.crypto(), PQ_128_SUITE.signature_algorithm())
-                    .unwrap();
-            let kp = build_custom_key_package(
-                &keys,
-                &acct_hex,
-                &provider,
-                &sig_keys,
-                PQ_128_SUITE,
-                &[PQ_128_SUITE],
-                &supported_components,
-                true,
-                true,
-            );
-            let slot = [0x20u8.wrapping_add(idx); 32];
-            sign_and_publish_kp(
-                &keys,
-                &acct_hex,
-                &relay,
-                &kp,
-                slot,
-                unix_now_seconds(),
-                "wss://relay.example",
-            );
-            publish_signed_inbox_lists(&keys, &acct_hex, &relay, "wss://relay.example");
-            remember_test_member_inbox(&alice_app, &acct_hex, "wss://relay.example");
-            large_members.push(acct_hex);
-        }
+        large_members.extend(publish_synthetic_pq_members(&alice_app, &relay, 24));
         let refs: Vec<&str> = large_members.iter().map(String::as_str).collect();
         let puts_before = blossom.put_count();
         let large_created = alice.create_group("large pq >64k", &refs).await.unwrap();
@@ -962,8 +976,258 @@ mod pq_suite_selection {
         );
     }
 
+    fn timeline_record(
+        client: &AppClient,
+        group: &GroupId,
+        message_id: &str,
+    ) -> Option<storage_sqlite::TimelineMessageRecord> {
+        client
+            .app
+            .account_storage(&client.state.label)
+            .unwrap()
+            .app_storage()
+            .timeline_message(&hex::encode(group.as_slice()), message_id)
+            .unwrap()
+    }
+
+    async fn send_text(client: &mut AppClient, group: &GroupId, content: &str) -> String {
+        let intent = AppMessageIntent::Chat {
+            content: content.to_owned(),
+        };
+        client.send_app_event(group, intent).await.unwrap().0.id
+    }
+
+    /// A PQ app config whose new chats use Encrypted Media v2 on `blossom`.
+    fn pq_media_config(blossom: &MiniBlossomServer) -> MarmotAppConfig {
+        MarmotAppConfig::white_noise()
+            .with_deployment(MarmotDeployment {
+                new_group_media_endpoints: vec![blossom.base_url.clone()],
+                ..MarmotDeployment::white_noise()
+            })
+            .with_dev_settlement_quiescence_ms(0)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_allow_loopback_relay_endpoints(true)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID])
+    }
+
+    /// An attachment in a `0x0020` chat (mdk#4233): the chat requires
+    /// Encrypted Media v2, Blossom holds only ciphertext, and Bob decrypts the
+    /// attachment from the `imeta` tag of the message he received.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pq_mixed_capability_multi_member_falls_back_to_classical_and_preserves_all_members() {
+    async fn pq_chat_attachment_uploads_and_downloads_with_encrypted_media_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        home.create_account("alice").unwrap();
+        let bob = home.create_account("bob").unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let blossom = MiniBlossomServer::start();
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            pq_media_config(&blossom),
+        )
+        .with_test_relay_client(relay.clone());
+        remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+        let mut bob_c = app.client("bob").await.unwrap();
+        bob_c.run_due_maintenance().await.unwrap();
+
+        let mut alice = app.client("alice").await.unwrap();
+        let gid = alice
+            .create_group("pq media", &[&bob.account_id_hex])
+            .await
+            .unwrap()
+            .operation
+            .expect("pq media group created");
+        assert_eq!(alice.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+        assert!(
+            alice
+                .group_mls_state(&gid)
+                .unwrap()
+                .required_app_components
+                .contains(&cgka_traits::app_components::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID),
+            "a new PQ chat requires Encrypted Media v2"
+        );
+        deliver_to(&mut bob_c, &relay).await;
+        bob_c.accept_group_invite(&gid).unwrap();
+        assert_eq!(bob_c.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+
+        let plaintext = b"post-quantum attachment".to_vec();
+        let uploaded = alice
+            .upload_media(
+                &gid,
+                MediaUploadRequest {
+                    attachments: vec![MediaUploadAttachmentRequest {
+                        file_name: "note.txt".into(),
+                        media_type: "text/plain".into(),
+                        plaintext: plaintext.clone(),
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(blossom.base_url.clone()),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let sent_reference = uploaded.attachments[0].reference.clone();
+        assert_eq!(sent_reference.version, "encrypted-media-v2");
+        let stored = blossom.state.lock().unwrap().blobs[&sent_reference.ciphertext_sha256].clone();
+        assert!(
+            !stored
+                .windows(plaintext.len())
+                .any(|window| window == plaintext.as_slice()),
+            "Blossom holds only ciphertext"
+        );
+        let message_id = alice
+            .send_app_event(
+                &gid,
+                AppMessageIntent::Media {
+                    message_tags: Vec::new(),
+                    caption: None,
+                    attachments: vec![sent_reference],
+                },
+            )
+            .await
+            .unwrap()
+            .0
+            .id;
+
+        deliver_to(&mut bob_c, &relay).await;
+        let received = timeline_record(&bob_c, &gid, &message_id).expect("bob received it");
+        let imeta = received
+            .tags
+            .iter()
+            .find(|tag| tag.first().map(String::as_str) == Some("imeta"))
+            .expect("the message names its attachment");
+        let reference = crate::parse_media_attachment(imeta, received.source_epoch, true).unwrap();
+        let download = bob_c.download_media(&gid, reference).await.unwrap();
+        assert_eq!(download.plaintext, plaintext);
+        assert_eq!(download.file_name, "note.txt");
+    }
+
+    /// A `0x0020` group of 64 members keeps working (mdk#4233): Bob joins
+    /// from the founding Welcome over an external ratchet tree and messages,
+    /// and a removal reaches him. The other 62 founding members are synthetic
+    /// accounts with real `0x0020` KeyPackages.
+    ///
+    /// Adding a 65th member is refused today, before anything is sent: the
+    /// founding commit leaves every branch but Alice's blank, so her next
+    /// commit encrypts a path secret to about 63 leaves at 1,120 bytes of
+    /// X-Wing each, and with Carol's KeyPackage it passes the 128 KiB floor
+    /// for commits to relays with no published limit (an Add fits up to about
+    /// 55 founding members, mdk#4238). The refusal rolls back and the group
+    /// keeps working. This half of the test flips when mdk#4282 lets such a
+    /// group commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pq_group_of_64_members_joins_messages_and_removes_and_refuses_an_oversized_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        home.create_account("alice").unwrap();
+        let bob = home.create_account("bob").unwrap();
+        let carol = home.create_account("carol").unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let blossom = MiniBlossomServer::start();
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            pq_media_config(&blossom),
+        )
+        .with_test_relay_client(relay.clone());
+        for account in [&bob, &carol] {
+            remember_test_member_inbox(&app, &account.account_id_hex, "wss://relay.example");
+        }
+        let mut bob_c = app.client("bob").await.unwrap();
+        bob_c.run_due_maintenance().await.unwrap();
+        let mut carol_c = app.client("carol").await.unwrap();
+        carol_c.run_due_maintenance().await.unwrap();
+
+        let mut alice = app.client("alice").await.unwrap();
+        let synthetic = publish_synthetic_pq_members(&app, &relay, 62);
+        let mut founding = vec![bob.account_id_hex.as_str()];
+        founding.extend(synthetic.iter().map(String::as_str));
+        let created = alice.create_group("pq 64", &founding).await.unwrap();
+        assert!(
+            created
+                .member_outcomes
+                .iter()
+                .all(|o| o.status == MemberResolutionStatus::Selected),
+            "{:?}",
+            created.member_outcomes
+        );
+        let gid = created.operation.expect("64-member pq group created");
+        assert_eq!(alice.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+        assert_eq!(alice.members(&gid).unwrap().len(), 64);
+
+        deliver_to(&mut bob_c, &relay).await;
+        assert!(bob_c.drive_ratchet_tree_fetches_for_test().await.unwrap() >= 1);
+        bob_c.accept_group_invite(&gid).unwrap();
+        assert_eq!(bob_c.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+        assert_eq!(bob_c.members(&gid).unwrap().len(), 64);
+        let from_bob = send_text(&mut bob_c, &gid, "hello from bob").await;
+        deliver_to(&mut alice, &relay).await;
+        assert_eq!(
+            timeline_record(&alice, &gid, &from_bob).unwrap().plaintext,
+            "hello from bob"
+        );
+
+        let epoch = alice.runtime.epoch_state(&gid).unwrap().epoch();
+        let error = alice
+            .invite_members(&gid, &[&carol.account_id_hex])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AppError::EventTooLarge {
+                    artifact: crate::OversizedArtifact::Commit,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        let state = alice.runtime.epoch_state(&gid).unwrap();
+        assert!(
+            matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
+            "the refused add rolled back: {state:?}"
+        );
+        assert_eq!(state.epoch(), epoch);
+        deliver_to(&mut carol_c, &relay).await;
+        assert!(
+            carol_c.runtime.group_record(&gid).is_err(),
+            "no Welcome reached Carol"
+        );
+
+        alice.remove_members(&gid, &[&synthetic[0]]).await.unwrap();
+        let from_alice = send_text(&mut alice, &gid, "after the remove").await;
+        deliver_to(&mut bob_c, &relay).await;
+        for client in [&alice, &bob_c] {
+            let members = client.members(&gid).unwrap();
+            assert_eq!(members.len(), 63);
+            assert!(
+                members
+                    .iter()
+                    .all(|member| member.member_id_hex != synthetic[0])
+            );
+        }
+        assert_eq!(
+            timeline_record(&bob_c, &gid, &from_alice)
+                .unwrap()
+                .plaintext,
+            "after the remove"
+        );
+    }
+
+    /// A PQ creator inviting a classical-only peer founds a `0x0001` group,
+    /// and every member can use it (mdk#4233). Carol models an app built
+    /// without the PQ feature: her configured suites are `[0x0001]`, and
+    /// everything a peer publishes (KeyPackages, leaf capabilities) follows
+    /// the configured suites, not the build feature. That the PQ members
+    /// never upgrade the group while Carol is in it is
+    /// `marmot-session`'s `a_member_without_the_target_suite_holds_the_group_back`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pq_mixed_capability_multi_member_falls_back_to_classical_and_all_members_message() {
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         home.create_account("alice").unwrap();
@@ -1013,6 +1277,28 @@ mod pq_suite_selection {
         assert_eq!(
             carol_c.runtime.group_ciphersuite_id(&gid).unwrap(),
             DEFAULT_CIPHERSUITE_ID
+        );
+
+        bob_c.accept_group_invite(&gid).unwrap();
+        carol_c.accept_group_invite(&gid).unwrap();
+        let from_carol = send_text(&mut carol_c, &gid, "from the classical-only peer").await;
+        deliver_to(&mut alice, &relay).await;
+        deliver_to(&mut bob_c, &relay).await;
+        for reader in [&alice, &bob_c] {
+            assert_eq!(
+                timeline_record(reader, &gid, &from_carol)
+                    .unwrap()
+                    .plaintext,
+                "from the classical-only peer"
+            );
+        }
+        let from_alice = send_text(&mut alice, &gid, "from a PQ peer").await;
+        deliver_to(&mut carol_c, &relay).await;
+        assert_eq!(
+            timeline_record(&carol_c, &gid, &from_alice)
+                .unwrap()
+                .plaintext,
+            "from a PQ peer"
         );
     }
 

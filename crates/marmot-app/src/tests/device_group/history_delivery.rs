@@ -2395,102 +2395,33 @@ async fn a_blossom_history_reads_receiving_then_retrying_then_imported() {
 async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_or_blossom() {
     use base64::Engine as _;
 
-    const PQ_SUITE: u16 = 0x0020;
-
     fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
         Box::pin(async {
-            let dirs: [tempfile::TempDir; 2] =
-                std::array::from_fn(|_| tempfile::tempdir().unwrap());
-            let home = AccountHome::open(dirs[0].path());
-            let alice_id = home.create_account("alice").unwrap().account_id_hex;
-            let secret = home
-                .load_signing_keys("alice")
-                .unwrap()
-                .secret_key()
-                .to_secret_hex();
-            AccountHome::open(dirs[1].path())
-                .import_account("alice", &secret)
+            let mut devices =
+                boxed(|| pq_phone_and_laptop_on(MarmotDeployment::white_noise())).await;
+            devices
+                .laptop
+                .dev_record_confirmed_device_link(devices.link.clone())
                 .unwrap();
-
-            let relay = Arc::new(ScriptedPushRelayClient::default());
-            let cfg = MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
-            let phone_app = MarmotApp::with_relay_and_config(
-                dirs[0].path(),
-                "wss://relay.example",
-                cfg.clone(),
-            )
-            .with_test_relay_client(relay.clone());
-            let laptop_app =
-                MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
-                    .with_test_relay_client(relay.clone());
-            for app in [&phone_app, &laptop_app] {
-                remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-            }
-
-            let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
-            let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
-            boxed(|| published_key_package(&mut phone, &relay)).await;
-            boxed(|| published_key_package(&mut laptop, &relay)).await;
-
-            let d_primary = slot_of(&laptop);
-            let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
-            let pq_kp = laptop
-                .runtime
-                .session_mut()
-                .fresh_key_package_for_ciphersuite(PQ_SUITE)
-                .unwrap();
-            let (_pq_kp, pq_event_id, pq_kp_ref) = sign_and_publish_key_package_event(
-                &laptop_app,
-                "alice",
-                &relay,
-                pq_kp,
-                d_s,
-                unix_now_seconds(),
-            );
-            let link = ConfirmedDeviceLink {
-                key_package_event_id_hex: hex::encode(pq_event_id),
-                key_package_ref_hex: hex::encode(pq_kp_ref),
-                device_group_id: GroupId::new(vec![0x5e; 16]),
-                welcome_sender_key: phone
-                    .runtime
-                    .own_signature_key_for_ciphersuite(PQ_SUITE)
-                    .unwrap(),
-            };
-            laptop
-                .dev_record_confirmed_device_link(link.clone())
-                .unwrap();
-            let group = boxed(|| phone.dev_create_device_group(link.clone()))
+            let group = boxed(|| devices.phone.dev_create_device_group(devices.link.clone()))
                 .await
                 .unwrap();
             let mut cursor = 0;
-            boxed(|| deliver_new(&mut laptop, &relay, &mut cursor)).await;
-            boxed(|| laptop.sync()).await.unwrap();
-            for client in [&mut phone, &mut laptop] {
+            boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut cursor)).await;
+            boxed(|| devices.laptop.sync()).await.unwrap();
+            for client in [&mut devices.phone, &mut devices.laptop] {
                 boxed(|| client.drive_small_state()).await;
             }
-            let start = relay.published_events.lock().unwrap().len();
+            let start = published_count(&devices.relay);
             let (mut phone_cursor, mut laptop_cursor) = (start, start);
-            boxed(|| laptop.run_due_maintenance()).await.unwrap();
-            boxed(|| deliver_new(&mut phone, &relay, &mut phone_cursor)).await;
-            boxed(|| phone.sync()).await.unwrap();
-            boxed(|| phone.run_due_maintenance()).await.unwrap();
-            boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
-            boxed(|| laptop.sync()).await.unwrap();
-
-            let mut devices = Devices {
-                _dirs: dirs,
-                relay,
-                phone_app,
-                laptop_app,
-                phone,
-                laptop,
-                link,
-            };
+            boxed(|| devices.laptop.run_due_maintenance())
+                .await
+                .unwrap();
+            boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+            boxed(|| devices.phone.sync()).await.unwrap();
+            boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+            boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+            boxed(|| devices.laptop.sync()).await.unwrap();
 
             // Both devices hold 1,216-byte MLKEM768-X25519 history keys in the 0x0020 roster.
             let current_roster = roster(&devices.phone, &group);

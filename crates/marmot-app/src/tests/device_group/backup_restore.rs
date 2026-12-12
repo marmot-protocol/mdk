@@ -1189,3 +1189,121 @@ async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversatio
         "the replaced group is no chat of its own"
     );
 }
+
+/// A post-quantum account's backup (mdk#4233). The writer sits in a `0x0020`
+/// device group whose roster carries its Recovery Key v2, and backs up its
+/// `0x0020` chat; the device group itself is not in the backup. A laptop in
+/// that device group, added to the chat, restores the chat's history from the
+/// words and keeps messaging there in both directions.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pq_backup_restores_a_pq_chat_and_the_restored_device_keeps_messaging() {
+    const PQ_SUITE: u16 = 0x0020;
+    let blossom = local_blossom();
+    let mut devices = pq_phone_and_laptop_on(MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    })
+    .await;
+    let words = confirm_words(&mut devices.phone).await;
+    let chat = devices
+        .phone
+        .create_group("team", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    assert_eq!(
+        devices.phone.runtime.group_ciphersuite_id(&chat).unwrap(),
+        PQ_SUITE
+    );
+    let chat_hex = hex::encode(chat.as_slice());
+    let first = send_text(&mut devices.phone, &chat, "before the backup").await;
+
+    devices
+        .laptop
+        .dev_record_confirmed_device_link(devices.link.clone())
+        .unwrap();
+    let group = devices
+        .phone
+        .dev_create_device_group(devices.link.clone())
+        .await
+        .unwrap();
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+    for device in [&devices.phone, &devices.laptop] {
+        assert_eq!(
+            device.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+    }
+    let account = roster(&devices.laptop, &group).account;
+    assert_eq!(account.backup_writer, Some(slot_of(&devices.phone)));
+    let recovery_key = account
+        .recovery_public_key
+        .expect("the founding carries the kept recovery key");
+    assert_eq!(recovery_key, words.public);
+    assert_eq!(
+        recovery_key_version(&recovery_key),
+        Some(RecoveryKeyVersion::V2)
+    );
+
+    write_backup(&mut devices.phone).await;
+    let entries = pointer(&devices.relay, &words.public);
+    assert_eq!(entries.len(), 1);
+    let (_, index) = read_backup(&blossom, &entries[0], &words.public);
+    assert_eq!(
+        index
+            .chats
+            .iter()
+            .map(|entry| entry.chat.as_str())
+            .collect::<Vec<_>>(),
+        [chat_hex.as_str()],
+        "the backup holds the chat, not the device group"
+    );
+
+    add_laptop(&mut devices, &chat).await;
+    assert_eq!(
+        devices.laptop.runtime.group_ciphersuite_id(&chat).unwrap(),
+        PQ_SUITE
+    );
+    let reader = storage(&devices.laptop_app);
+    assert!(
+        reader
+            .timeline_message(&chat_hex, &first)
+            .unwrap()
+            .is_none(),
+        "the laptop joined after the message"
+    );
+    let status = restore(&mut devices.laptop, &words).await;
+    assert_eq!(status.phase, BackupRestorePhase::Complete);
+    assert_eq!(status.imported_events, 1);
+    assert_eq!(
+        reader
+            .timeline_message(&chat_hex, &first)
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        "before the backup"
+    );
+
+    let reply = send_text(&mut devices.laptop, &chat, "after the restore").await;
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    assert_eq!(
+        storage(&devices.phone_app)
+            .timeline_message(&chat_hex, &reply)
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        "after the restore"
+    );
+    let next = send_text(&mut devices.phone, &chat, "and back").await;
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+    assert_eq!(
+        reader
+            .timeline_message(&chat_hex, &next)
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        "and back"
+    );
+}

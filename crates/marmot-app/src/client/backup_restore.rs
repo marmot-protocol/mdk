@@ -609,7 +609,15 @@ impl AppClient {
         // OpenMLS retains an own-leaf index even on an inactive removed
         // copy. Match this device's MLS signature key in the selected member
         // set instead of treating that index or account membership as proof.
-        let own = self.runtime.own_signature_key();
+        // The key is the one for the chat's suite: a post-quantum chat's leaf
+        // carries this device's ML-DSA key, not its primary Ed25519 key.
+        let Ok(own) = self
+            .runtime
+            .group_ciphersuite_id(chat)
+            .and_then(|suite| self.runtime.own_signature_key_for_ciphersuite(suite))
+        else {
+            return false;
+        };
         self.runtime
             .members(chat)
             .is_ok_and(|members| members.iter().any(|member| member.credential == own))

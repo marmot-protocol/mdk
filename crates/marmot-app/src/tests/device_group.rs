@@ -10,13 +10,13 @@ use super::canonical_membership::{deliver_new, published_key_package};
 use super::*;
 use crate::client::boxed;
 use crate::{ConfirmedDeviceLink, LinkedDevice, LinkedDeviceStatus};
-use cgka_traits::TransportFanoutAttemptState;
 use cgka_traits::app_components::{
     DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1, DeviceRosterUpdateV1,
     DeviceRosterV1, DeviceSettingsV1, DeviceStatusV1, DeviceTagClaim, RejectedSlotReasonV1,
     RejectedSlotV1, decode_device_roster_v1, encode_device_roster_update_v1,
 };
 use cgka_traits::engine::SendIntent;
+use cgka_traits::{DEFAULT_CIPHERSUITE_ID, TransportFanoutAttemptState};
 use marmot_session::DeviceRosterEdit;
 use storage_sqlite::DeviceGroupTrust;
 
@@ -46,17 +46,25 @@ fn device_group_app_on(
     relay: Arc<ScriptedPushRelayClient>,
     deployment: MarmotDeployment,
 ) -> MarmotApp {
-    MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_deployment(deployment)
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(relay)
+    device_group_app_with(dir, relay, device_group_config(deployment))
+}
+
+fn device_group_config(deployment: MarmotDeployment) -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_deployment(deployment)
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_device_groups(true)
+        .with_allow_loopback_blob_endpoints(true)
+}
+
+fn device_group_app_with(
+    dir: &tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    config: MarmotAppConfig,
+) -> MarmotApp {
+    MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay)
 }
 
 /// Alice's phone and laptop, each with a published KeyPackage, and the link
@@ -136,6 +144,30 @@ pub(super) fn phone_and_laptop() -> impl std::future::Future<Output = Devices> {
 pub(super) fn phone_and_laptop_on(
     deployment: MarmotDeployment,
 ) -> impl std::future::Future<Output = Devices> {
+    phone_and_laptop_with(device_group_config(deployment), DEFAULT_CIPHERSUITE_ID)
+}
+
+/// [`phone_and_laptop_on`] with post-quantum (`0x0020`) support on both
+/// devices; the link confirms the laptop's `0x0020` KeyPackage, so the device
+/// group the phone founds with it is post-quantum.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+pub(super) fn pq_phone_and_laptop_on(
+    deployment: MarmotDeployment,
+) -> impl std::future::Future<Output = Devices> {
+    const PQ_SUITE: u16 = 0x0020;
+    phone_and_laptop_with(
+        device_group_config(deployment)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+        PQ_SUITE,
+    )
+}
+
+/// Alice's phone and laptop on `config`, with the link confirming the
+/// laptop's KeyPackage at `link_suite`.
+fn phone_and_laptop_with(
+    config: MarmotAppConfig,
+    link_suite: u16,
+) -> impl std::future::Future<Output = Devices> {
     boxed(move || async move {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let home = AccountHome::open(dirs[0].path());
@@ -149,24 +181,54 @@ pub(super) fn phone_and_laptop_on(
         laptop_home.import_account("alice", &secret).unwrap();
         crate::tests::share_account_pq_key(&home, &laptop_home, "alice");
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let phone_app = device_group_app_on(&dirs[0], relay.clone(), deployment.clone());
-        let laptop_app = device_group_app_on(&dirs[1], relay.clone(), deployment);
+        let phone_app = device_group_app_with(&dirs[0], relay.clone(), config.clone());
+        let laptop_app = device_group_app_with(&dirs[1], relay.clone(), config);
         for app in [&phone_app, &laptop_app] {
             remember_test_member_inbox(app, &alice_id, "wss://relay.example");
         }
         let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
         published_key_package(&mut phone, &relay).await;
         let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
-        let key_package = published_key_package(&mut laptop, &relay).await;
+        let primary = published_key_package(&mut laptop, &relay).await;
+        let (key_package_event_id_hex, key_package_ref_hex, welcome_sender_key) =
+            if link_suite == DEFAULT_CIPHERSUITE_ID {
+                (
+                    hex::encode(primary.source.as_ref().unwrap().event_id.as_slice()),
+                    marmot_session::key_package_metadata(&primary)
+                        .unwrap()
+                        .key_package_ref_hex,
+                    phone.runtime.own_signature_key(),
+                )
+            } else {
+                let fresh = laptop
+                    .runtime
+                    .session_mut()
+                    .fresh_key_package_for_ciphersuite(link_suite)
+                    .unwrap();
+                let slot =
+                    cgka_traits::app_components::derive_suite_slot(&slot_of(&laptop), link_suite);
+                let (_, event_id, key_package_ref) = sign_and_publish_key_package_event(
+                    &laptop_app,
+                    "alice",
+                    &relay,
+                    fresh,
+                    slot,
+                    unix_now_seconds(),
+                );
+                (
+                    hex::encode(event_id),
+                    hex::encode(key_package_ref),
+                    phone
+                        .runtime
+                        .own_signature_key_for_ciphersuite(link_suite)
+                        .unwrap(),
+                )
+            };
         let link = ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                key_package.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: marmot_session::key_package_metadata(&key_package)
-                .unwrap()
-                .key_package_ref_hex,
+            key_package_event_id_hex,
+            key_package_ref_hex,
             device_group_id: GroupId::new(vec![0x5a; 16]),
-            welcome_sender_key: phone.runtime.own_signature_key(),
+            welcome_sender_key,
         };
         Devices {
             _dirs: dirs,
