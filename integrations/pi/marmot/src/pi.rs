@@ -293,15 +293,10 @@ impl PiEventParser {
                 .map(|id| ParsedEvent::Session(id.to_owned()))
                 .unwrap_or(ParsedEvent::Ignored));
         }
-        let terminal = match event_type {
-            // Older supported Pi releases omit `willRetry`. Only an explicit retry
-            // means the low-level agent run is not terminal.
-            "agent_end" => value.get("willRetry").and_then(Value::as_bool) != Some(true),
-            // `agent_settled` means no automatic work remains, including an aborted run.
-            "agent_settled" => true,
-            _ => false,
-        };
-        if terminal {
+        // `agent_end` fires after each low-level run; Pi may still retry,
+        // compact, or continue with queued follow-ups. Only `agent_settled`
+        // means the full run has no automatic work left.
+        if event_type == "agent_settled" {
             return Ok(ParsedEvent::Completed);
         }
         if event_type != "message_end" {
@@ -437,13 +432,18 @@ mod tests {
     }
 
     #[test]
-    fn parser_marks_only_terminal_agent_events() {
+    fn parser_marks_only_settled_agent_events() {
+        // A low-level run may still retry, compact, or continue after agent_end.
         assert_eq!(
             parse_event_line(r#"{"type":"agent_end","willRetry":false}"#).unwrap(),
-            ParsedEvent::Completed
+            ParsedEvent::Ignored
         );
         assert_eq!(
             parse_event_line(r#"{"type":"agent_end","willRetry":true}"#).unwrap(),
+            ParsedEvent::Ignored
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end"}"#).unwrap(),
             ParsedEvent::Ignored
         );
         assert_eq!(
@@ -452,10 +452,6 @@ mod tests {
         );
         assert_eq!(
             parse_event_line(r#"{"type":"agent_settled","aborted":true}"#).unwrap(),
-            ParsedEvent::Completed
-        );
-        assert_eq!(
-            parse_event_line(r#"{"type":"agent_end"}"#).unwrap(),
             ParsedEvent::Completed
         );
         assert_eq!(
