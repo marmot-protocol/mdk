@@ -1096,12 +1096,20 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         &self,
         account_ids: &[String],
         records: Vec<transport_nostr::DirectoryRelayEventRecord>,
+        remember_missing_users: bool,
     ) -> Result<usize, DirectoryError> {
         let profiles =
             latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
+        if !remember_missing_users && profiles.is_empty() {
+            return Ok(0);
+        }
         {
             let directory = self.clone();
-            let account_ids = account_ids.to_vec();
+            let account_ids = if remember_missing_users {
+                account_ids.to_vec()
+            } else {
+                Vec::new()
+            };
             let remembered = profiles.clone();
             blocking_directory_task(move || {
                 for account_id in &account_ids {
@@ -1128,7 +1136,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let records = self
             .fetch_events_for_account_ids(account_ids, KIND_NOSTR_METADATA, source_relays)
             .await?;
-        self.persist_refreshed_directory_profiles(account_ids, records)
+        self.persist_refreshed_directory_profiles(account_ids, records, true)
             .await
     }
 
@@ -1178,6 +1186,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 account_id_hexes.len()
             )));
         }
+        let requester_id = parse_account_id_hex(account_id_hex)?;
         if account_id_hexes.is_empty() {
             return Ok(Vec::new());
         }
@@ -1189,7 +1198,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         valid_ids.dedup();
         if !valid_ids.is_empty() {
             let directory = self.clone();
-            let requester_id = parse_account_id_hex(account_id_hex)?;
             let peer_ids = valid_ids.clone();
             let (account_relays, peer_relay_entries) = blocking_directory_task(move || {
                 let caches = directory.resources.current_caches()?;
@@ -1325,7 +1333,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 {
                     return Err(err);
                 }
-                self.persist_refreshed_directory_profiles(&valid_ids, all_records)
+                self.persist_refreshed_directory_profiles(&valid_ids, all_records, false)
                     .await?;
             }
         }
