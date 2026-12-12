@@ -2246,8 +2246,11 @@ impl AppClient {
             OutboundRatchetTreeMode::Inline => {
                 self.stage_and_publish_invite_commit_in_mode(
                     group_id,
-                    key_packages,
-                    initial_admins,
+                    SendIntent::Invite {
+                        group_id: group_id.clone(),
+                        key_packages,
+                        initial_admins,
+                    },
                     OutboundRatchetTreeMode::Inline,
                     audit_context,
                     telemetry,
@@ -2260,8 +2263,11 @@ impl AppClient {
                 let outcome = self
                     .stage_and_publish_invite_commit_in_mode(
                         group_id,
-                        key_packages,
-                        initial_admins,
+                        SendIntent::Invite {
+                            group_id: group_id.clone(),
+                            key_packages,
+                            initial_admins,
+                        },
                         OutboundRatchetTreeMode::ExternalReference,
                         audit_context,
                         telemetry,
@@ -2284,8 +2290,11 @@ impl AppClient {
                         let fallback = self
                             .stage_and_publish_invite_commit_in_mode(
                                 group_id,
-                                fallback_inputs.0,
-                                fallback_inputs.1,
+                                SendIntent::Invite {
+                                    group_id: group_id.clone(),
+                                    key_packages: fallback_inputs.0,
+                                    initial_admins: fallback_inputs.1,
+                                },
                                 OutboundRatchetTreeMode::Inline,
                                 audit_context,
                                 telemetry,
@@ -2326,15 +2335,14 @@ impl AppClient {
         self.note_ratchet_tree_custody_changed();
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "passes group, invitees, admins, resolved tree mode, audit context, telemetry, and staging callback"
-    )]
-    async fn stage_and_publish_invite_commit_in_mode(
+    /// Stage and publish one Commit that adds leaves, plus its staged
+    /// Welcomes, in the resolved `ratchet_tree_mode`. `intent` is a
+    /// [`SendIntent::Invite`] or [`SendIntent::ResyncMember`] for `group_id`;
+    /// member re-sync always passes [`OutboundRatchetTreeMode::Inline`].
+    pub(crate) async fn stage_and_publish_invite_commit_in_mode(
         &mut self,
         group_id: &GroupId,
-        key_packages: Vec<KeyPackage>,
-        initial_admins: Vec<MemberId>,
+        intent: SendIntent,
         ratchet_tree_mode: OutboundRatchetTreeMode,
         audit_context: &AuditEventContext,
         telemetry: Option<&PerformanceRecorder>,
@@ -2362,11 +2370,7 @@ impl AppClient {
         let commit_result = self
             .runtime
             .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
-                SendIntent::Invite {
-                    group_id: group_id.clone(),
-                    key_packages,
-                    initial_admins,
-                },
+                intent,
                 ratchet_tree_mode,
                 &upload_endpoints,
                 audit_context.clone(),

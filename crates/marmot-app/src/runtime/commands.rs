@@ -1436,6 +1436,25 @@ impl AccountManager {
         result
     }
 
+    /// Re-sync `member` in one Commit; see [`crate::AppClient::resync_member`].
+    pub async fn resync_member(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        member: &str,
+    ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
+        let (respond, response) = oneshot::channel();
+        let command_payload = AccountWorkerCommand::ResyncMember {
+            group_id: group_id.clone(),
+            member: member.to_owned(),
+            respond,
+        };
+        self.send_invite_members_command(account_ref, command_payload, response, |summary| {
+            summary.operation.is_some()
+        })
+        .await
+    }
+
     pub async fn remove_members(
         &self,
         account_ref: &str,

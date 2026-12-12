@@ -534,8 +534,8 @@ pub enum MarmotKitError {
     /// (mdk#2628 D67).
     #[error("this device was unlinked from the account: {account_ref}")]
     AccountUnlinked { account_ref: String },
-    /// Recovery waits for the coordinator's source group to settle.
-    #[error("group recovery requires a settled source")]
+    /// Recovery or a member re-sync waits for the source group to settle.
+    #[error("group recovery or member re-sync requires a settled source")]
     GroupRecoveryUnsettled { group_id_hex: String },
     /// Recovery must restart its authenticated challenge, not retry the grant.
     #[error("group recovery requires a fresh challenge")]

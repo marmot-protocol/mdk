@@ -1103,6 +1103,13 @@ impl AccountDeviceSession {
         Ok(self.engine.staged_invite_welcome_ids(origin_commit_id)?)
     }
 
+    pub(crate) fn staged_invite_welcome_states(
+        &self,
+        origin_commit_id: &MessageId,
+    ) -> SessionResult<Vec<(MessageId, cgka_traits::MessageState)>> {
+        Ok(self.engine.staged_invite_welcome_states(origin_commit_id)?)
+    }
+
     pub fn group_evolutions(&self) -> SessionResult<Vec<DurableGroupEvolution>> {
         Ok(self.storage.list_group_evolutions()?)
     }
@@ -3514,6 +3521,11 @@ impl AccountDeviceSession {
         Ok(self.engine.pending_is_queued_invite(pending)?)
     }
 
+    /// Whether `pending` is the staged commit of a member re-sync.
+    pub fn pending_is_member_resync(&self, pending: PendingStateRef) -> SessionResult<bool> {
+        Ok(self.engine.pending_is_member_resync(pending)?)
+    }
+
     /// Bounded local policy recovery, driven by account maintenance.
     pub fn recover_pending_application_authority(&mut self) -> SessionResult<()> {
         self.engine.recover_pending_application_authority()?;
@@ -4839,6 +4851,7 @@ fn send_intent_kind(intent: &SendIntent) -> &'static str {
         SendIntent::Invite { .. } => "invite",
         SendIntent::RecoverMembers { .. } => "recover_members",
         SendIntent::RemoveMembers { .. } => "remove_members",
+        SendIntent::ResyncMember { .. } => "resync_member",
         SendIntent::AddOwnAccountDevices { .. } => "add_own_account_devices",
         SendIntent::RemoveOwnAccountDevices { .. } => "remove_own_account_devices",
         SendIntent::Leave { .. } => "leave",

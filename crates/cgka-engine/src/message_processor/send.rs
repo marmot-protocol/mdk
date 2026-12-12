@@ -169,6 +169,7 @@ impl<S: StorageProvider> Engine<S> {
                 initial_admins,
                 Vec::new(),
                 ratchet_tree_mode,
+                None,
             ),
             SendIntent::RecoverMembers { group_id, members } => {
                 if members.is_empty() || members.len() > MAX_RECOVERY_MEMBERS {
@@ -182,6 +183,32 @@ impl<S: StorageProvider> Engine<S> {
                     Vec::new(),
                     members,
                     OutboundRatchetTreeMode::Inline,
+                    None,
+                )
+            }
+            SendIntent::ResyncMember {
+                group_id,
+                member,
+                key_packages,
+            } => {
+                if member == *self.identity.self_id() {
+                    return Err(EngineError::Other(
+                        "use SendIntent::SelfUpdate to refresh the local member's own leaves"
+                            .into(),
+                    ));
+                }
+                if key_packages.is_empty() {
+                    return Err(EngineError::Other(
+                        "member re-sync requires at least one KeyPackage".into(),
+                    ));
+                }
+                self.do_send_member_adds(
+                    group_id,
+                    key_packages,
+                    Vec::new(),
+                    Vec::new(),
+                    OutboundRatchetTreeMode::Inline,
+                    Some(member),
                 )
             }
             SendIntent::RemoveMembers { group_id, members } => {
@@ -294,6 +321,7 @@ impl<S: StorageProvider> Engine<S> {
         initial_admins: Vec<MemberId>,
         recovery_sources: Vec<cgka_traits::group_recovery::GroupMemberRecovery>,
         ratchet_tree_mode: OutboundRatchetTreeMode,
+        resync_target: Option<MemberId>,
     ) -> Result<SendResult, EngineError> {
         let include_ratchet_tree = ratchet_tree_mode == OutboundRatchetTreeMode::Inline;
         if !include_ratchet_tree && !recovery_sources.is_empty() {
@@ -327,14 +355,14 @@ impl<S: StorageProvider> Engine<S> {
         // Source-bound grants are checked against this exact pre-staging MLS
         // state, with no await between validation and staging. Replacing only
         // these leaves preserves siblings and the account-level admin policy.
-        let mut recovery_removals = Vec::with_capacity(recovery_sources.len());
+        let mut removals = Vec::with_capacity(recovery_sources.len());
         let mut seen_leaves = HashSet::with_capacity(recovery_sources.len());
         for recovery in &recovery_sources {
             let source = &recovery.source;
             if !seen_leaves.insert(source.leaf_index) {
                 return Err(EngineError::GroupRecoverySourceMismatch { group_id });
             }
-            recovery_removals.push(openmls::prelude::LeafNodeIndex::new(source.leaf_index));
+            removals.push(openmls::prelude::LeafNodeIndex::new(source.leaf_index));
         }
 
         // Validate capabilities (same rule as create_group — see Risk #1
@@ -369,6 +397,27 @@ impl<S: StorageProvider> Engine<S> {
             .iter()
             .map(|member| member.credential.clone())
             .collect::<HashSet<_>>();
+        // A re-sync replaces each of the target's leaves whose device signs a
+        // fresh KeyPackage, by value in one Commit: that device's signature
+        // key leaves the dedupe set so its first package goes through, and
+        // its old leaf is removed by the same Commit.
+        let mut resync_leaves = std::collections::HashMap::new();
+        if let Some(target) = &resync_target {
+            for member in mls_group.members() {
+                if crate::identity::validated_member_id(&member.credential)? == *target {
+                    resync_leaves.insert(member.signature_key, member.index);
+                }
+            }
+            if resync_leaves.is_empty() {
+                return Err(EngineError::UnknownMember {
+                    group_id,
+                    member: target.clone(),
+                });
+            }
+            for signature_key in resync_leaves.keys() {
+                signature_keys.remove(signature_key);
+            }
+        }
         let mut source_kps = Vec::with_capacity(key_packages.len());
         let mut parsed_kps = Vec::with_capacity(key_packages.len() + recovery_sources.len());
         for kp in key_packages {
@@ -379,8 +428,19 @@ impl<S: StorageProvider> Engine<S> {
                     required: u16::from(mls_group.ciphersuite()),
                 });
             }
-            if !signature_keys.insert(parsed.leaf_node().signature_key().as_slice().to_vec()) {
+            if let Some(target) = &resync_target
+                && crate::identity::validated_member_id_of_leaf(parsed.leaf_node())? != *target
+            {
+                return Err(EngineError::Other(
+                    "member re-sync KeyPackages must belong to the re-synced member".into(),
+                ));
+            }
+            let signature_key = parsed.leaf_node().signature_key().as_slice();
+            if !signature_keys.insert(signature_key.to_vec()) {
                 continue;
+            }
+            if let Some(leaf) = resync_leaves.get(signature_key) {
+                removals.push(*leaf);
             }
             if kp.protocol_profile != existing.protocol_profile {
                 return Err(EngineError::InvalidAccountIdentityProof(format!(
@@ -420,6 +480,11 @@ impl<S: StorageProvider> Engine<S> {
         if parsed_kps.is_empty() {
             return Err(EngineError::Other(
                 "the invite adds no device: each one is already in the group".into(),
+            ));
+        }
+        if resync_target.is_some() && removals.is_empty() {
+            return Err(EngineError::Other(
+                "member re-sync needs a fresh KeyPackage from a device already in the group".into(),
             ));
         }
         if !include_ratchet_tree
@@ -470,14 +535,20 @@ impl<S: StorageProvider> Engine<S> {
         let pre_commit_epoch = EpochId(mls_group.epoch().as_u64());
         let pre_commit_ctx =
             crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
-        let mut recovery_evolution = if recovery_sources.is_empty() {
-            None
-        } else {
+        // A recovery or re-sync removes leaves, so hydration preserves its
+        // staged commit unless this descriptor proves nothing was published.
+        let mut recovery_evolution = if !recovery_sources.is_empty() {
             Some(self.prepare_member_recovery(&group_id, &mls_group, &recovery_sources)?)
+        } else if let Some(target) = &resync_target {
+            Some(self.prepare_member_resync(&group_id, &mls_group, target)?)
+        } else {
+            None
         };
         let mut pending_commit_guard = self.arm_pending_commit_guard(group_id.clone());
         if let Some(evolution) = &recovery_evolution {
             pending_commit_guard.set_recovery_evolution(evolution.id.clone());
+        }
+        if !recovery_sources.is_empty() {
             crate::test_crash_hooks::pause_if_requested("recovery_after_preparing");
             // Persistence may cross an expiry boundary. No OpenMLS mutation
             // is allowed until this final freshness check has passed.
@@ -499,12 +570,12 @@ impl<S: StorageProvider> Engine<S> {
         // Replacements use the own-account primitive: atomic by-value
         // Remove+Add, with no proposal-store consumption or policy changes.
         // Ordinary invitations retain their add-only/admin-grant paths.
-        let (commit_out, welcome_out) = if !recovery_removals.is_empty() {
+        let (commit_out, welcome_out) = if !removals.is_empty() {
             // Preparing already owns this attempt. A kill inside OpenMLS
             // staging leaves either the original state or a complete
             // pending commit that hydration can atomically abandon.
             let (commit, welcome) = self.storage.with_transaction(|_| {
-                self.stage_member_edits(&mut mls_group, &provider, &parsed_kps, &recovery_removals)
+                self.stage_member_edits(&mut mls_group, &provider, &parsed_kps, &removals)
             })?;
             (
                 commit,
@@ -588,7 +659,7 @@ impl<S: StorageProvider> Engine<S> {
             self.identity.self_id(),
             mls_group.ciphersuite(),
         )?;
-        if !granted_admin_ids.is_empty() || !recovery_sources.is_empty() {
+        if !granted_admin_ids.is_empty() || !removals.is_empty() {
             crate::app_components::validate_admin_leaf_coupling_for_staged_commit(
                 &mls_group,
                 &group_id,
@@ -638,13 +709,10 @@ impl<S: StorageProvider> Engine<S> {
         // On `publish_failed`, the engine re-derives from the (still-
         // unmerged) MLS state, which naturally drops the projection.
         let mut group_record = existing;
-        if !recovery_sources.is_empty() {
+        if !removals.is_empty() {
             // Unlike an Add-only invite, the old target leaf must disappear
             // from the pending projection even when its account has siblings.
-            let removed: HashSet<_> = recovery_sources
-                .iter()
-                .map(|recovery| recovery.source.leaf_index)
-                .collect();
+            let removed: HashSet<_> = removals.iter().map(|leaf| leaf.u32()).collect();
             group_record.members = mls_group
                 .members()
                 .filter(|member| !removed.contains(&member.index.u32()))
@@ -760,7 +828,12 @@ impl<S: StorageProvider> Engine<S> {
             crate::test_crash_hooks::pause_if_requested("recovery_after_staging");
         }
 
-        if let Some(evolution) = recovery_evolution.as_mut() {
+        // A re-sync stays Preparing until its first fanout is bound with its
+        // sealed Welcomes; recovery restores its own Welcomes from Prepared.
+        if let Some(evolution) = recovery_evolution
+            .as_mut()
+            .filter(|_| !recovery_sources.is_empty())
+        {
             evolution.phase = cgka_traits::maintenance::GroupEvolutionPhase::Prepared;
             evolution.signed_message_id = Some(commit_msg.id.clone());
             evolution.pending_ref = Some(pending_ref);

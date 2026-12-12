@@ -5869,13 +5869,31 @@ where
             )
             .into());
         }
-        // Only an invite: other commits that carry Welcomes (recovery, own
-        // devices) keep their own handling of a Welcome that cannot be sent.
+        // A member re-sync always stages an inline ratchet tree. Under the
+        // external-reference mode its Welcomes would skip sealing, and the
+        // commit would publish without the Welcomes that add the member back.
+        if matches!(intent, SendIntent::ResyncMember { .. })
+            && ratchet_tree_mode
+                == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+        {
+            return Err(cgka_traits::EngineError::Other(
+                "member re-sync stages an inline ratchet tree; use OutboundRatchetTreeMode::Inline"
+                    .into(),
+            )
+            .into());
+        }
+        // Only an invite or a member re-sync, whose replaced leaves would be
+        // lost without their Welcomes: other commits that carry Welcomes
+        // (recovery, own devices) keep their own handling of a Welcome that
+        // cannot be sent. Only an invite can use an external ratchet tree.
         let invite_group_id = match &intent {
             SendIntent::Invite { group_id, .. } => Some(group_id.clone()),
             _ => None,
         };
-        let invite = invite_group_id.is_some();
+        let invite = matches!(
+            intent,
+            SendIntent::Invite { .. } | SendIntent::ResyncMember { .. }
+        );
         self.warm_invite_size_limits(&intent).await;
         let session_effects = self
             .send_session_intent(intent, context, origin, ratchet_tree_mode)
@@ -6138,10 +6156,15 @@ where
         }
     }
 
-    /// [`Self::warm_size_check_limits`] for an invite; no other intent is
-    /// checked for size.
+    /// [`Self::warm_size_check_limits`] for an invite or a member re-sync; no
+    /// other intent is checked for size.
     async fn warm_invite_size_limits(&self, intent: &SendIntent) {
         if let SendIntent::Invite {
+            group_id,
+            key_packages,
+            ..
+        }
+        | SendIntent::ResyncMember {
             group_id,
             key_packages,
             ..
@@ -8569,12 +8592,28 @@ where
         };
         let welcomes: Vec<TransportMessage> =
             sealed.iter().map(|sealed| sealed.message.clone()).collect();
-        // A queued invite the drain prepared is judged as a direct invite
-        // is, before its commit is published: one whose commit or Welcome
-        // fits none of its relays is retired unsent (mdk#2334).
-        if self.session.pending_is_queued_invite(pending)?
+        // A queued invite the drain prepared, and a member re-sync sent
+        // directly, are judged as a direct invite is, before the commit is
+        // published: one whose commit or Welcome fits none of its relays is
+        // retired unsent (mdk#2334).
+        // A failed lookup rolls the staged commit back, as the
+        // external-reference lookup above does.
+        let kinds = self
+            .session
+            .pending_is_queued_invite(pending)
+            .and_then(|queued| Ok((queued, self.session.pending_is_member_resync(pending)?)));
+        let (queued_invite, member_resync) = match kinds {
+            Ok(kinds) => kinds,
+            Err(error) => {
+                self.rollback_unstaged_pending(Some(pending), output, queue)
+                    .await?;
+                return Err(error.into());
+            }
+        };
+        if (queued_invite || member_resync)
             && let Some(refusal) = self.oversized_invite_events(&commit, &welcomes)
         {
+            let oversized = refusal.oversized;
             self.note_sealing_commit(pending);
             self.queued_seal_refusals.insert(
                 pending,
@@ -8593,6 +8632,13 @@ where
             output
                 .pending
                 .push(PendingResolution::RolledBack { pending });
+            // A queued invite reports its refusal on the queued intent; a
+            // direct re-sync has none, so it gets the prepared path's failure.
+            if member_resync {
+                output
+                    .failures
+                    .insert(0, refused_before_publishing(commit.id.clone(), oversized));
+            }
             output.absorb_session_effects(effects, queue);
             return Ok(());
         }
@@ -9277,6 +9323,24 @@ where
                     .await?;
                 return Err(error.into());
             }
+            // A member re-sync is named too: before each send its Welcomes
+            // are checked (`roll_back_undeliverable_member_resync`).
+            let member_resync = match pending
+                .map(|pending| self.session.pending_is_member_resync(pending))
+                .transpose()
+            {
+                Ok(member_resync) => member_resync.unwrap_or(false),
+                Err(error) => {
+                    self.rollback_unstaged_pending(pending, output, queue)
+                        .await?;
+                    return Err(error.into());
+                }
+            };
+            if member_resync && let Err(error) = fanout.set_member_resync() {
+                self.rollback_unstaged_pending(pending, output, queue)
+                    .await?;
+                return Err(error.into());
+            }
             if let Some(application_message) = application_message
                 && let Err(error) = fanout.set_application_message(application_message)
             {
@@ -9502,6 +9566,16 @@ where
             )
             .await?;
         }
+        boxed(|| {
+            self.roll_back_undeliverable_member_resync(
+                &mut fanout,
+                output,
+                queue,
+                context.clone(),
+                pass,
+            )
+        })
+        .await?;
         // Bounded retention TTL for secondary catch-up relays on already-confirmed
         // commits and already-accepted application messages. NEVER runs for
         // unconfirmed (`Pending`) commits or targets owned by an in-flight
@@ -9710,6 +9784,13 @@ where
                         // not when the pass began: a slow check must not move the
                         // commit's first attempt, and with it the read-back bound,
                         // earlier (mdk#2332).
+                        // A member re-sync's Welcome can expire, or be
+                        // withdrawn, while its first check runs. Until a
+                        // target is marked, nothing has left, so the commit
+                        // is held and rolled back below.
+                        if self.unexposed_member_resync_welcome_undeliverable(&fanout)? {
+                            break;
+                        }
                         if accepted < ack_goal || finish_retries {
                             let endpoint = fanout_endpoint(&fanout, index)?.clone();
                             fanout.mark_attempt_started_at(index, self.wall_clock.now_ms())?;
@@ -9881,6 +9962,16 @@ where
             }
             resolve_result?;
         }
+        boxed(|| {
+            self.roll_back_undeliverable_member_resync(
+                &mut fanout,
+                output,
+                queue,
+                context.clone(),
+                pass,
+            )
+        })
+        .await?;
         boxed(|| {
             self.abandon_unsent_pending_commit(&mut fanout, output, queue, context.clone(), pass)
         })
@@ -10151,6 +10242,83 @@ where
             abandoned = count,
             targets,
             "gave up a pending commit that reached no relay"
+        );
+        output
+            .pending
+            .push(PendingResolution::RolledBack { pending });
+        output.absorb_session_effects(effects, queue);
+        Ok(())
+    }
+
+    /// Whether `fanout` is a pending member re-sync no relay can hold yet,
+    /// one of whose replacement Welcomes can no longer be delivered: withdrawn
+    /// by the host, before or after its fanout was bound, or past its
+    /// delivery deadline. Sending it would replace the member's working
+    /// leaves with ones no Welcome installs.
+    fn unexposed_member_resync_welcome_undeliverable(
+        &self,
+        fanout: &OutboundFanout,
+    ) -> AccountResult<bool> {
+        let outcome = fanout.outcome();
+        if !fanout.is_member_resync()
+            || !is_group_commit(fanout)
+            || !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
+            || outcome.accepted_targets != 0
+            || outcome.outstanding_targets == 0
+            || fanout.possible_exposure()
+        {
+            return Ok(false);
+        }
+        let Some(origin) = fanout.pending_origin_message_id() else {
+            return Ok(false);
+        };
+        let welcomes = self.session.staged_invite_welcome_states(origin)?;
+        if welcomes.is_empty() {
+            return Ok(true);
+        }
+        for (welcome_id, state) in welcomes {
+            if state != cgka_traits::MessageState::Sent
+                || self.welcome_past_deadline(&welcome_id)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Roll back `fanout`'s member re-sync commit when it cannot have reached
+    /// a relay and one of its replacement Welcomes can no longer be
+    /// delivered: withdrawn, or past its deadline. Sent, the commit would
+    /// replace the member's leaves with no Welcome that installs the new
+    /// ones, so even a device that applies the commit could not rejoin. Once
+    /// exposure is possible the commit is never rolled back, as for any
+    /// commit.
+    async fn roll_back_undeliverable_member_resync(
+        &mut self,
+        fanout: &mut OutboundFanout,
+        output: &mut AccountDeviceEffects,
+        queue: &mut VecDeque<PublishWork>,
+        context: Option<AuditEventContext>,
+        pass: RollbackPass,
+    ) -> AccountResult<()> {
+        if !self.unexposed_member_resync_welcome_undeliverable(fanout)? {
+            return Ok(());
+        }
+        let Some(pending) = fanout.pending_ref() else {
+            return Ok(());
+        };
+        let now_ms = self.wall_clock.now_ms();
+        let mut abandoned = fanout.clone();
+        let count = abandoned.abandon_unsent_targets()?;
+        let effects =
+            give_up_unsent_commit(&mut self.session, pending, &mut abandoned, pass).await?;
+        *fanout = abandoned;
+        self.record_pending_commit_change(fanout, context, PendingCommitChange::GivenUp, now_ms);
+        tracing::info!(
+            target: TRACE_TARGET,
+            method = "roll_back_undeliverable_member_resync",
+            abandoned = count,
+            "rolled back an unsent member re-sync whose Welcome cannot be delivered"
         );
         output
             .pending
@@ -11925,6 +12093,7 @@ fn supports_deferred_commit_publish(intent: &SendIntent) -> bool {
         intent,
         SendIntent::Invite { .. }
             | SendIntent::RecoverMembers { .. }
+            | SendIntent::ResyncMember { .. }
             | SendIntent::RemoveMembers { .. }
             | SendIntent::AddOwnAccountDevices { .. }
             | SendIntent::RemoveOwnAccountDevices { .. }

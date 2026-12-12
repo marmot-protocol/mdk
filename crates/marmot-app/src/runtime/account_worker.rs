@@ -561,6 +561,11 @@ pub(crate) enum AccountWorkerCommand {
         member_resolution: crate::MemberResolutionPolicy,
         respond: oneshot::Sender<Result<crate::AppInviteMembersOutcome, AppError>>,
     },
+    ResyncMember {
+        group_id: GroupId,
+        member: String,
+        respond: oneshot::Sender<Result<crate::GroupMemberResult<SendSummary>, AppError>>,
+    },
     RemoveMembers {
         group_id: GroupId,
         members: Vec<String>,
@@ -8617,9 +8622,12 @@ fn account_worker_command_future<'a>(
         } => invite_members_worker_future(
             client,
             group_id,
-            members,
-            initial_admins,
-            member_resolution,
+            InviteWorkerAction::Invite {
+                members,
+                initial_admins,
+                member_resolution,
+                allow_durable_plan: false,
+            },
             InviteMembersWorkerArgs {
                 unit,
                 shared,
@@ -8630,7 +8638,6 @@ fn account_worker_command_future<'a>(
                 commands,
                 pending,
                 sign_in_held,
-                allow_durable_plan: false,
             },
             move |client, shared, storage_permit, outcome| {
                 let _ = respond_diagnosed(
@@ -8651,9 +8658,12 @@ fn account_worker_command_future<'a>(
         } => invite_members_worker_future(
             client,
             group_id,
-            members,
-            initial_admins,
-            member_resolution,
+            InviteWorkerAction::Invite {
+                members,
+                initial_admins,
+                member_resolution,
+                allow_durable_plan: true,
+            },
             InviteMembersWorkerArgs {
                 unit,
                 shared,
@@ -8664,10 +8674,38 @@ fn account_worker_command_future<'a>(
                 commands,
                 pending,
                 sign_in_held,
-                allow_durable_plan: true,
             },
             move |client, shared, storage_permit, outcome| {
                 let _ = respond_diagnosed(shared, storage_permit, respond, outcome, client);
+            },
+        ),
+        AccountWorkerCommand::ResyncMember {
+            group_id,
+            member,
+            respond,
+        } => invite_members_worker_future(
+            client,
+            group_id,
+            InviteWorkerAction::ResyncMember { member },
+            InviteMembersWorkerArgs {
+                unit,
+                shared,
+                events,
+                account_id_hex,
+                account_label,
+                storage_permit,
+                commands,
+                pending,
+                sign_in_held,
+            },
+            move |client, shared, storage_permit, outcome| {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit,
+                    respond,
+                    outcome.map(|o| o.result),
+                    client,
+                );
             },
         ),
         AccountWorkerCommand::RemoveMembers {
@@ -11265,15 +11303,26 @@ struct InviteMembersWorkerArgs<'a> {
     commands: &'a mut WorkerInbox,
     pending: &'a mut VecDeque<QueuedCommand>,
     sign_in_held: bool,
-    allow_durable_plan: bool,
+}
+
+/// A command that stages one Commit adding leaves and then fans out its
+/// Welcomes.
+enum InviteWorkerAction {
+    Invite {
+        members: Vec<String>,
+        initial_admins: Vec<String>,
+        member_resolution: crate::MemberResolutionPolicy,
+        allow_durable_plan: bool,
+    },
+    ResyncMember {
+        member: String,
+    },
 }
 
 fn invite_members_worker_future<'a, F>(
     client: &'a mut AppClient,
     group_id: GroupId,
-    members: Vec<String>,
-    initial_admins: Vec<String>,
-    member_resolution: crate::MemberResolutionPolicy,
+    action: InviteWorkerAction,
     args: InviteMembersWorkerArgs<'a>,
     send_reply: F,
 ) -> Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
@@ -11296,12 +11345,29 @@ where
         commands,
         pending,
         sign_in_held,
-        allow_durable_plan,
     } = args;
     crate::client::boxed(move || async move {
         let invite_unit = unit.enter(WorkerUnit::InviteOrCreate);
         let telemetry = shared.observer.performance().clone();
         let outcome = async {
+            let (members, initial_admins, member_resolution, allow_durable_plan) = match action {
+                InviteWorkerAction::Invite {
+                    members,
+                    initial_admins,
+                    member_resolution,
+                    allow_durable_plan,
+                } => (
+                    members,
+                    initial_admins,
+                    member_resolution,
+                    allow_durable_plan,
+                ),
+                InviteWorkerAction::ResyncMember { member } => {
+                    return client
+                        .resync_member_optional_telemetry(&group_id, &member, Some(&telemetry))
+                        .await;
+                }
+            };
             let member_refs = members.iter().map(String::as_str).collect::<Vec<_>>();
             let admin_refs = initial_admins
                 .iter()

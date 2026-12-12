@@ -2842,6 +2842,26 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Re-sync `member` in `group_id` with one Commit: each of the member's
+    /// devices that has a fresh KeyPackage is removed and added back from
+    /// it, so a device that fell behind can rejoin from the new Welcome.
+    /// The member's admin role and devices without a fresh KeyPackage stay
+    /// as they are. A crash before the Commit is queued for publishing drops
+    /// it on reopen; after that, reopen resumes the same Commit. Admins only,
+    /// never for their own account.
+    /// When no KeyPackage resolves nothing is staged, `operation` is `None`
+    /// and `member_outcomes` says why.
+    pub async fn resync_member(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        member: &str,
+    ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
+        self.accounts
+            .resync_member(account_ref, group_id, member)
+            .await
+    }
+
     pub async fn remove_members(
         &self,
         account_ref: &str,

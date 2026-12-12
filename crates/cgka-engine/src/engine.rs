@@ -2081,7 +2081,11 @@ impl<S: StorageProvider> Engine<S> {
                 storage.release_ratchet_tree_blob(blob_sha256, released_at, available_until)?;
             }
             if let Some(fanout) = fanout {
-                storage.put_outbound_fanout(fanout)?;
+                // The fanout now owns a member re-sync's publication, and
+                // carries the re-sync marker derived from the record it retires.
+                let fanout =
+                    crate::maintenance::retire_bound_resync_evolution(storage, fanout, &bound)?;
+                storage.put_outbound_fanout(&fanout)?;
             }
             Ok::<_, EngineError>(bound)
         })?;
@@ -2278,6 +2282,32 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self
             .queued_intent_for_pending(pending)?
             .is_some_and(|record| matches!(record.intent, SendIntent::Invite { .. })))
+    }
+
+    /// Whether `pending` is the staged commit of a member re-sync. Its
+    /// Welcomes are checked before the commit is published, as an invite's
+    /// are: without them the re-synced devices would only be removed.
+    pub fn pending_is_member_resync(&self, pending: PendingStateRef) -> Result<bool, EngineError> {
+        let (Some(group_id), Some(commit_id)) = (
+            self.epoch_manager.group_for_pending(pending),
+            self.peek_pending_origin_commit(pending),
+        ) else {
+            return Ok(false);
+        };
+        let Some(maintenance) = self.storage.maintenance_storage() else {
+            return Ok(false);
+        };
+        Ok(maintenance
+            .list_group_evolutions_for_group(&group_id)?
+            .into_iter()
+            .any(|record| {
+                record.phase == cgka_traits::maintenance::GroupEvolutionPhase::Preparing
+                    && matches!(
+                        record.semantic,
+                        cgka_traits::maintenance::GroupEvolutionSemantic::ResyncMember { .. }
+                    )
+                    && record.signed_message_id.as_ref() == Some(&commit_id)
+            }))
     }
 
     /// The id of the queued intent the drain prepared `pending` from
@@ -3909,8 +3939,9 @@ impl<S: StorageProvider> Engine<S> {
     /// an additive (invite) commit is safe — it only drops an invitee who never
     /// actually joined — but clearing a Remove/SelfRemove is not. We therefore
     /// scope compatibility crash-recovery to staged commits that remove no
-    /// members. A recovery Preparing descriptor proves the exception: no
-    /// publication handle escaped, so its remove-and-add may be abandoned.
+    /// members. A recovery or member re-sync Preparing descriptor proves the
+    /// exception: no publication handle escaped, so its remove-and-add may be
+    /// abandoned.
     /// Prepared/Attempting recovery instead restores its exact pending handle,
     /// signed commit, and retained Welcomes without reconstructing any bytes.
     fn hydrate_one_stored_group(
@@ -4118,6 +4149,8 @@ impl<S: StorageProvider> Engine<S> {
         // Preparing is the engine's proof that no signed publication handle
         // escaped. Unlike compatibility recovery, this may rewind a commit
         // containing Removes, and must retire its Welcomes in the same unit.
+        // A member re-sync's descriptor leaves in the transaction that binds
+        // its first fanout, so a re-sync found here was never published.
         if let Some(maintenance) = self.storage.maintenance_storage() {
             use cgka_traits::maintenance::{GroupEvolutionPhase, GroupEvolutionSemantic};
             let evolutions = maintenance
@@ -4130,6 +4163,7 @@ impl<S: StorageProvider> Engine<S> {
                         && matches!(
                             &evolution.semantic,
                             GroupEvolutionSemantic::RecoverMembers { .. }
+                                | GroupEvolutionSemantic::ResyncMember { .. }
                         )
                 })
                 .collect();
@@ -5811,7 +5845,8 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Resume any OpenMLS pending-commit / stored-proposal cleanup that an
     /// earlier [`crate::pending_commit_guard::PendingCommitCleanupGuard::drop`]
-    /// could not finish due to a transient storage fault.
+    /// could not finish due to a transient storage fault, including the
+    /// rollback of an unpublished recovery or re-sync evolution.
     ///
     /// Fast-paths when no cleanup is pending for `group_id`. If the retry
     /// transaction fails again, ownership stays recorded for a later attempt.
@@ -5819,9 +5854,11 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         group_id: &GroupId,
     ) -> Result<(), EngineError> {
-        let Some(proposal_refs) = self.unfinished_staging_cleanups.pending_refs(group_id) else {
+        let recovery = self.unfinished_staging_cleanups.pending_recovery(group_id);
+        let proposal_refs = self.unfinished_staging_cleanups.pending_refs(group_id);
+        if recovery.is_none() && proposal_refs.is_none() {
             return Ok(());
-        };
+        }
         if !self
             .epoch_manager
             .state(group_id)
@@ -5829,11 +5866,20 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(());
         }
-        crate::pending_commit_guard::cleanup_staged_commit_and_proposals(
-            self.storage.as_ref(),
-            group_id,
-            &proposal_refs,
-        )?;
+        if let Some(evolution_id) = recovery {
+            crate::pending_commit_guard::rollback_recovery_or_clear_staged(
+                self.storage.as_ref(),
+                group_id,
+                &evolution_id,
+            )?;
+        }
+        if let Some(proposal_refs) = proposal_refs {
+            crate::pending_commit_guard::cleanup_staged_commit_and_proposals(
+                self.storage.as_ref(),
+                group_id,
+                &proposal_refs,
+            )?;
+        }
         self.unfinished_staging_cleanups.clear(group_id);
         self.mls_group_cache.forget_group(group_id);
         Ok(())
@@ -7077,6 +7123,43 @@ impl<S: StorageProvider> Engine<S> {
             .into_iter()
             .map(|welcome| welcome.id)
             .collect())
+    }
+
+    /// Every invite Welcome staged with the unconfirmed commit
+    /// `origin_commit_id`, at that commit's source epoch, with its state:
+    /// `Sent` while it can still be released, `Failed` once withdrawn.
+    pub fn staged_invite_welcome_states(
+        &self,
+        origin_commit_id: &MessageId,
+    ) -> Result<Vec<(MessageId, MessageState)>, EngineError> {
+        let commit = self.storage.get_message(origin_commit_id)?;
+        let mut welcomes = Vec::new();
+        for record in self.storage.list_messages_in_states(
+            &commit.group_id,
+            &[
+                MessageState::Sent,
+                MessageState::Failed,
+                MessageState::Processed,
+            ],
+            commit.epoch,
+        )? {
+            if record.epoch != commit.epoch {
+                continue;
+            }
+            let payload = StoredMessagePayload::decode(&record.payload)
+                .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+            if let StoredMessagePayload::StagedInviteWelcome {
+                message,
+                origin_commit_id: staged_origin,
+                ..
+            } = payload
+                && staged_origin == *origin_commit_id
+                && matches!(message.envelope, TransportEnvelope::Welcome { .. })
+            {
+                welcomes.push((record.id, record.state));
+            }
+        }
+        Ok(welcomes)
     }
 
     /// When the retained outbound Welcome `id`, staged or owed, stops being

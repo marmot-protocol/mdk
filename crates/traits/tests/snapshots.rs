@@ -677,6 +677,14 @@ fn snapshot_send_intents() {
         }
     );
     insta::assert_json_snapshot!(
+        "intent_resync_member",
+        SendIntent::ResyncMember {
+            group_id: gid(),
+            member: mem_id(),
+            key_packages: vec![KeyPackage::new(vec![0xEF; 4])],
+        }
+    );
+    insta::assert_json_snapshot!(
         "intent_remove_members",
         SendIntent::RemoveMembers {
             group_id: gid(),

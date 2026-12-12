@@ -388,6 +388,13 @@ pub enum GroupEvolutionSemantic {
         request_ids: Vec<[u8; 32]>,
         source_authenticator_hash: [u8; 32],
     },
+    /// One member's existing device leaves replaced by fresh KeyPackages in
+    /// one remove-and-add commit ([`crate::engine::SendIntent::ResyncMember`]).
+    /// It stays `Preparing` until the commit's first fanout is bound, so a
+    /// reopen before then abandons the commit with its Welcomes.
+    ResyncMember {
+        member: Vec<u8>,
+    },
     UpdateAppComponents,
     LegacyRecovery,
 }

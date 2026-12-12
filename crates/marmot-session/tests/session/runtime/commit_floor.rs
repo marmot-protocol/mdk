@@ -688,3 +688,194 @@ async fn a_relay_answer_stored_before_the_upgrade_keeps_the_commit_pending() {
         assert_eq!(restarted.session().epoch(&fixture.group_id).unwrap().0, 2, "{name}");
     }
 }
+
+/// A member re-sync that stopped after its first fanout write, before any
+/// relay saw the Commit, and reopens past its Welcome's deadline rolls back
+/// unsent. Sent, the Commit would replace Bob's leaf while relays refuse the
+/// expired Welcome that installs the new one. The relay never sees it, and
+/// Bob's old leaf keeps reading Alice.
+#[tokio::test]
+async fn a_member_resync_whose_welcome_expired_before_sending_rolls_back_on_reopen() {
+    let relay = TransportEndpoint("wss://floor-resync.example".into());
+    let (fixture, alice) = FloorFixture::new("floor-resync", &[&relay]).await;
+    let mut bob = session(
+        fixture.alice_path.with_file_name("bob-floor-resync.sqlite"),
+        &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+        b"bob",
+    );
+    let adapter = RecordingAdapter::default();
+    let gate = adapter.gate_commit_size_checks();
+    let mut runtime = fixture.runtime(alice, &adapter);
+    let resync = SendIntent::ResyncMember {
+        group_id: fixture.group_id.clone(),
+        member: bob.self_id(),
+        key_packages: vec![bob.fresh_key_package().await.unwrap()],
+    };
+    crash_when(runtime.send(resync), || {
+        !adapter.commit_size_checks().is_empty()
+    })
+    .await;
+    drop(runtime);
+    drop(gate);
+    *adapter.inner.commit_size_check_gate.lock().unwrap() = None;
+
+    let reopened = fixture.reopen();
+    let stored = reopened.outbound_fanouts().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].is_member_resync());
+    assert_eq!(
+        stored[0].target_status(0),
+        Some(FanoutTargetStatus::NotAttempted)
+    );
+    let welcomes = stored[0].pending_post_confirmation_welcomes().to_vec();
+    assert_eq!(welcomes.len(), 1);
+    let deliver_until = reopened
+        .sent_welcome_deliver_until(&welcomes[0].id)
+        .unwrap()
+        .expect("a staged Welcome has a deadline");
+    fixture.wall.set(deliver_until.0 + 60);
+    let members = reopened.members(&fixture.group_id).unwrap();
+
+    let mut restarted = fixture.runtime(reopened, &adapter);
+    let effects = restarted.resume_outbound_fanouts().await.unwrap();
+    assert!(
+        matches!(
+            effects.pending.as_slice(),
+            [PendingResolution::RolledBack { .. }]
+        ),
+        "{:?}",
+        effects.pending
+    );
+    assert!(adapter.commit_publishes().is_empty(), "the relay never sees the Commit");
+    assert!(adapter.publishes().is_empty());
+    assert_eq!(restarted.session().epoch(&fixture.group_id).unwrap().0, 1);
+    assert_eq!(
+        restarted.session().members(&fixture.group_id).unwrap(),
+        members
+    );
+
+    let alice_id = restarted.session().self_id();
+    let payload = app_payload_for(&hex::encode(alice_id.as_slice()), b"still in sync");
+    restarted
+        .send(SendIntent::AppMessage {
+            group_id: fixture.group_id.clone(),
+            payload: payload.clone(),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap();
+    let message = adapter.publishes().last().unwrap().message.clone();
+    let received = bob.ingest(message).await.unwrap();
+    assert!(received.effects.events.iter().any(|event| matches!(event,
+        GroupEvent::MessageReceived { sender, payload: actual, .. }
+            if sender == &alice_id && actual == &payload)));
+}
+
+/// A member re-sync whose replacement Welcome the host withdrew after its
+/// first fanout write, before any relay saw the Commit, rolls back on reopen.
+/// Sent, the Commit would replace Bob's leaf with no Welcome left to install
+/// the new one. The relay never sees it, and the group keeps its members.
+#[tokio::test]
+async fn a_member_resync_whose_welcome_was_withdrawn_before_sending_rolls_back_on_reopen() {
+    let relay = TransportEndpoint("wss://floor-resync-withdrawn.example".into());
+    let (fixture, alice) = FloorFixture::new("floor-resync-withdrawn", &[&relay]).await;
+    let mut bob = session(
+        fixture
+            .alice_path
+            .with_file_name("bob-floor-resync-withdrawn.sqlite"),
+        &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+        b"bob",
+    );
+    let adapter = RecordingAdapter::default();
+    let gate = adapter.gate_commit_size_checks();
+    let mut runtime = fixture.runtime(alice, &adapter);
+    let resync = SendIntent::ResyncMember {
+        group_id: fixture.group_id.clone(),
+        member: bob.self_id(),
+        key_packages: vec![bob.fresh_key_package().await.unwrap()],
+    };
+    crash_when(runtime.send(resync), || {
+        !adapter.commit_size_checks().is_empty()
+    })
+    .await;
+    drop(runtime);
+    drop(gate);
+    *adapter.inner.commit_size_check_gate.lock().unwrap() = None;
+
+    let reopened = fixture.reopen();
+    let stored = reopened.outbound_fanouts().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].is_member_resync());
+    let welcomes = stored[0].pending_post_confirmation_welcomes().to_vec();
+    assert_eq!(welcomes.len(), 1);
+    let members = reopened.members(&fixture.group_id).unwrap();
+
+    let mut restarted = fixture.runtime(reopened, &adapter);
+    assert_eq!(
+        restarted.withdraw_welcome(&welcomes[0].id).unwrap(),
+        WelcomeWithdrawal::Withdrawn
+    );
+    let effects = restarted.resume_outbound_fanouts().await.unwrap();
+    assert!(
+        matches!(
+            effects.pending.as_slice(),
+            [PendingResolution::RolledBack { .. }]
+        ),
+        "{:?}",
+        effects.pending
+    );
+    assert!(adapter.commit_publishes().is_empty(), "the relay never sees the Commit");
+    assert!(adapter.publishes().is_empty());
+    assert_eq!(restarted.session().epoch(&fixture.group_id).unwrap().0, 1);
+    assert_eq!(
+        restarted.session().members(&fixture.group_id).unwrap(),
+        members
+    );
+}
+
+/// A member re-sync whose Welcome expires while its first size check runs is
+/// rolled back before any target is marked, so no relay sees the Commit.
+#[tokio::test]
+async fn a_member_resync_whose_welcome_expires_during_its_size_check_rolls_back_unsent() {
+    let relay = TransportEndpoint("wss://floor-resync-check.example".into());
+    let (fixture, alice) = FloorFixture::new("floor-resync-check", &[&relay]).await;
+    let mut bob = session(
+        fixture.alice_path.with_file_name("bob-floor-resync-check.sqlite"),
+        &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+        b"bob",
+    );
+    let adapter = RecordingAdapter::default();
+    let gate = adapter.gate_commit_size_checks();
+    let mut runtime = fixture.runtime(alice, &adapter);
+    let resync = SendIntent::ResyncMember {
+        group_id: fixture.group_id.clone(),
+        member: bob.self_id(),
+        key_packages: vec![bob.fresh_key_package().await.unwrap()],
+    };
+    let expire_during_check = async {
+        while adapter.commit_size_checks().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // Past any deadline a Welcome staged now can carry.
+        fixture.wall.set(u64::from(u32::MAX));
+        gate.add_permits(16);
+    };
+
+    let (effects, ()) = tokio::join!(runtime.send(resync), expire_during_check);
+    let effects = effects.unwrap();
+
+    assert!(
+        matches!(
+            effects.pending.as_slice(),
+            [PendingResolution::RolledBack { .. }]
+        ),
+        "{:?}",
+        effects.pending
+    );
+    assert_eq!(adapter.commit_size_checks(), vec![vec![relay]]);
+    assert!(adapter.commit_publishes().is_empty(), "the relay never sees the Commit");
+    assert!(adapter.publishes().is_empty());
+    assert_eq!(runtime.session().epoch(&fixture.group_id).unwrap().0, 1);
+    assert!(runtime.session().outbound_fanouts().unwrap().is_empty());
+}
