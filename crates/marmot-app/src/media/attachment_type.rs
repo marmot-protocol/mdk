@@ -229,7 +229,9 @@ pub fn display_file_name(file_name: &str) -> String {
             // must not read as an extension the name never had.
             if shown.len() < name.len() {
                 while let (stem, Some(_)) = split_extension(shown) {
-                    shown = stem;
+                    // Trim as each suffix goes, so a space before a dot
+                    // neither stops the next check nor ends the name.
+                    shown = stem.trim_end();
                 }
             }
             shown.to_owned()
