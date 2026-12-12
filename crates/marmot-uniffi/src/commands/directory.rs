@@ -207,6 +207,29 @@ impl Marmot {
         Ok(())
     }
 
+    /// Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in one
+    /// batched relay lookup using MDK-selected relays for `account_ref`, then
+    /// return the refreshed cached identity projections in input order.
+    ///
+    /// Found profiles are persisted when newer; IDs with no profile returned
+    /// are not added to the directory. Duplicates are preserved; invalid IDs
+    /// become rows with `account_id_hex = None` rather than failing the batch.
+    /// Empty input validates `account_ref` with no network I/O; passing more
+    /// than 100 IDs fails with `InvalidCachedIdentityPage`.
+    pub async fn refresh_profiles(
+        &self,
+        account_ref: String,
+        account_id_hexes: Vec<String>,
+    ) -> Result<Vec<CachedIdentityProjectionFfi>, MarmotKitError> {
+        Ok(self
+            .runtime
+            .refresh_profiles_for_account_ids(&account_ref, &account_id_hexes)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     /// Cached NIP-65 and inbox relay lists for any account id — no network.
     /// An account with nothing cached yet returns an empty status with both
     /// kinds in `missing` rather than erroring; call
@@ -789,5 +812,68 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_profiles_maps_runtime_projections() {
+        let dir_relay = MockRelay::run().await.expect("start directory mock relay");
+        let dir_url = dir_relay.url().await.to_string();
+
+        let bob_hex = {
+            let root = tempfile::tempdir().expect("bob tempdir");
+            let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
+            let runtime = app.runtime();
+            let kit = Marmot { app, runtime };
+            let endpoint = TransportEndpoint(dir_url.clone());
+            let created = kit
+                .runtime
+                .create_identity(AccountSetupRequest {
+                    default_relays: vec![endpoint.clone()],
+                    bootstrap_relays: vec![endpoint],
+                    publish_missing_relay_lists: false,
+                    publish_initial_key_package: false,
+                    ..AccountSetupRequest::default()
+                })
+                .await
+                .expect("create bob identity");
+            let hex = created.account.account_id_hex;
+            kit.publish_user_profile(
+                hex.clone(),
+                UserProfileMetadataFfi {
+                    name: Some("bob".to_owned()),
+                    display_name: Some("Bob Dir".to_owned()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                vec![dir_url.clone()],
+            )
+            .await
+            .expect("publish bob profile");
+            hex
+        };
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let app = MarmotApp::with_relays(root.path(), vec![dir_url.clone()]);
+        let runtime = app.runtime();
+        let kit = Marmot { app, runtime };
+        let account = kit
+            .runtime
+            .create_identity_local_ready(AccountSetupRequest {
+                default_relays: vec![TransportEndpoint(dir_url.clone())],
+                bootstrap_relays: vec![TransportEndpoint(dir_url)],
+                ..AccountSetupRequest::default()
+            })
+            .await
+            .expect("create account")
+            .account;
+
+        let rows = kit
+            .refresh_profiles(account.label, vec![bob_hex.clone()])
+            .await
+            .expect("batched refresh_profiles");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].account_id_hex.as_deref(), Some(bob_hex.as_str()));
+        assert_eq!(rows[0].resolved_name.as_deref(), Some("Bob Dir"));
+        assert!(rows[0].profile.is_some());
     }
 }
