@@ -25,6 +25,20 @@ use openmls_traits::OpenMlsProvider as _;
 use std::collections::HashSet;
 use tls_codec::Serialize as _;
 
+/// Whether an invite's Add Commit carries an UpdatePath even when this
+/// device's leaf needs no refresh (mdk#4282).
+///
+/// A post-quantum UpdatePath holds one 1,120-byte X-Wing ciphertext per leaf
+/// in the committer's copath resolutions. Right after a founding create that
+/// is every other member, so with a path a founder's Add passes the 128 KiB
+/// commit floor above about 55 members. RFC 9420 lets a Commit of only Adds
+/// leave the path out, so post-quantum Adds do. OpenMLS still adds a path
+/// when the leaf parameters ask for a refresh (a due device tag or `0x8013`,
+/// stale capabilities), so those still ride the Add.
+fn add_forces_update_path(mls_group: &MlsGroup) -> bool {
+    !crate::provider::is_post_quantum_ciphersuite(mls_group.ciphersuite())
+}
+
 /// A staged Commit's Welcome for one added KeyPackage, not yet recorded
 /// ([`Engine::wrap_staged_welcomes`]).
 pub(crate) struct WrappedWelcome {
@@ -518,11 +532,12 @@ impl<S: StorageProvider> Engine<S> {
             // leaf when the leaf needs a tag.
             let leaf_node_parameters = self.own_commit_leaf_parameters(&mls_group, &[])?;
             let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+            let force_update_path = add_forces_update_path(&mls_group);
             let bundle = mls_group
                 .commit_builder()
                 .consume_proposal_store(include_ratchet_tree)
                 .propose_adds(parsed_kps.iter().cloned())
-                .force_self_update(true)
+                .force_self_update(force_update_path)
                 .leaf_node_parameters(leaf_node_parameters)
                 .load_psks(provider.storage())
                 .map_err(|e| EngineError::Backend(format!("add_members load_psks: {e:?}")))?
@@ -1052,10 +1067,11 @@ impl<S: StorageProvider> Engine<S> {
                     let signer = self
                         .signer_for_ciphersuite(mls_group.ciphersuite())
                         .map_err(DryExit::Engine)?;
+                    let force_update_path = add_forces_update_path(&mls_group);
                     let bundle = mls_group
                         .commit_builder()
                         .propose_adds(parsed_kps.iter().cloned())
-                        .force_self_update(true)
+                        .force_self_update(force_update_path)
                         .leaf_node_parameters(leaf_node_parameters)
                         .load_psks(provider.storage())
                         .map_err(|e| {
