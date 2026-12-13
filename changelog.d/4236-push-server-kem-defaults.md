@@ -8,5 +8,5 @@
 
 ### Changed
 
-- **`marmot-app`**: a post-quantum group takes push v2 only, so while native push is registered with a server the device has no `marmot-push-v2` key for, the device founds new groups on a classical suite and holds its automatic post-quantum upgrades, logging the reason `push_v2_server_kem_missing`. Post-quantum groups no longer silently lose this device's notifications (`#4236`).
-- **`marmot-session`**: `AccountDeviceRuntime::set_post_quantum_upgrade_hold` lets the host hold automatic upgrades to a post-quantum suite; the first component recheck after the hold lifts schedules them again (`#4236`).
+- **`marmot-app`**: a post-quantum group takes push v2 only, so while native push is registered with a server the device has no `marmot-push-v2` key for, the device founds new groups on a classical suite, holds its automatic post-quantum upgrades and offers no KeyPackage for another admin's, logging the reason `push_v2_server_kem_missing`. Post-quantum groups no longer silently lose this device's notifications (`#4236`).
+- **`marmot-session`**: `AccountDeviceRuntime::set_post_quantum_upgrade_hold` lets the host hold automatic upgrades to a post-quantum suite: the device neither schedules one nor answers another admin's request for one. The first component recheck after the hold lifts schedules them again, and the admin's next request is answered (`#4236`).

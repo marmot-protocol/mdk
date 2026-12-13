@@ -97,6 +97,7 @@ impl ReInitAutoUpgradeTiers {
 
 /// A received `kind 462` this device owes an answer to.
 pub(super) struct OwedReInitOffer {
+    target_ciphersuite: u16,
     sender_leaf_index: u32,
     sender: MemberId,
     event: cgka_traits::MarmotAppEvent,
@@ -171,9 +172,11 @@ where
     }
 
     /// Hold automatic upgrades to a post-quantum suite for `reason`, or lift
-    /// the hold with `None`. While held, no group gets a post-quantum target
-    /// and a schedule toward one is dropped; the first recheck after the hold
-    /// lifts schedules it again. `reason` is a privacy-safe code for logs.
+    /// the hold with `None`. While held, no group gets a post-quantum target,
+    /// a schedule toward one is dropped, and another admin's request toward
+    /// one goes unanswered; the first recheck after the hold lifts schedules
+    /// it again, and the admin's next request is answered. `reason` is a
+    /// privacy-safe code for logs.
     pub fn set_post_quantum_upgrade_hold(&mut self, reason: Option<&'static str>) {
         if self.post_quantum_upgrade_hold == reason {
             return;
@@ -647,6 +650,7 @@ where
                     self.reinit_offers_owed.insert(
                         group_id.clone(),
                         OwedReInitOffer {
+                            target_ciphersuite: request.target_ciphersuite,
                             sender_leaf_index: *sender_leaf_index,
                             sender: sender.clone(),
                             event,
@@ -665,7 +669,9 @@ where
 
     /// Answer each owed `kind 462` with this device's `kind 463` offer. A
     /// group that cannot send yet keeps its answer for a later pass; any
-    /// other failure drops it, and the admin asks again.
+    /// other failure drops it, and the admin asks again. While the host holds
+    /// post-quantum upgrades, a request toward one is dropped unanswered, so
+    /// another admin cannot upgrade the group under this device either.
     pub(super) async fn answer_owed_reinit_requests(
         &mut self,
         output: &mut AccountDeviceEffects,
@@ -675,6 +681,11 @@ where
         }
         let owed = std::mem::take(&mut self.reinit_offers_owed);
         for (group_id, owed) in owed {
+            if self.post_quantum_upgrade_hold.is_some()
+                && crate::is_post_quantum_ciphersuite_id(owed.target_ciphersuite)
+            {
+                continue;
+            }
             let answered = boxed(|| async {
                 match self
                     .session

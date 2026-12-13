@@ -342,12 +342,12 @@ impl AppClient {
     pub(super) fn founding_candidate_ciphersuites(&mut self, relays: &[String]) -> Vec<u16> {
         let mut preferred =
             marmot_session::preferred_ciphersuite_ids(&self.runtime.supported_ciphersuite_ids());
-        if preferred
-            .iter()
-            .any(|&suite| !marmot_session::is_post_quantum_ciphersuite_id(suite))
+        let is_pq = marmot_session::is_post_quantum_ciphersuite_id;
+        if preferred.iter().any(|&suite| is_pq(suite))
+            && preferred.iter().any(|&suite| !is_pq(suite))
             && let Some(reason) = self.post_quantum_push_hold()
         {
-            preferred.retain(|&suite| !marmot_session::is_post_quantum_ciphersuite_id(suite));
+            preferred.retain(|&suite| !is_pq(suite));
             tracing::info!(
                 target: "marmot_app::client::push_v2_readiness",
                 method = "founding_candidate_ciphersuites",
