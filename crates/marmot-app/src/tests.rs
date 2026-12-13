@@ -8960,6 +8960,29 @@ pub(crate) fn v5_audit_rows(app: &MarmotApp, account: &str) -> Vec<serde_json::V
     rows
 }
 
+/// `client`'s leaf signature key in `group`: the key of the group's suite,
+/// an ML-DSA-44 key in a `0x0020` group (#3973).
+pub(crate) fn own_signature_key_in(client: &AppClient, group: &GroupId) -> Vec<u8> {
+    let suite = client.runtime.group_ciphersuite_id(group).unwrap();
+    client
+        .runtime
+        .own_signature_key_for_ciphersuite(suite)
+        .unwrap()
+}
+
+/// The Welcome sender key a link of `key_package` names: `creator`'s
+/// signature key in the KeyPackage's suite, which the device group founds
+/// at.
+pub(crate) fn link_sender_key(creator: &AppClient, key_package: &KeyPackage) -> Vec<u8> {
+    let suite = marmot_session::key_package_metadata(key_package)
+        .unwrap()
+        .ciphersuite;
+    creator
+        .runtime
+        .own_signature_key_for_ciphersuite(suite)
+        .unwrap()
+}
+
 /// Seed the explicit kind-10050 state normally established by account setup.
 /// Give `label` in `to` the post-quantum account key it holds in `from`, as
 /// linking the two devices over a post-quantum device group leaves them

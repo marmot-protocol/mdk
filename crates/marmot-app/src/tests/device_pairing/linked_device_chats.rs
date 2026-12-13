@@ -149,7 +149,7 @@ async fn release_and_cancel_gap_opt_out(
 
 /// How many leaves `new` holds in `chat`, as `device` reads it.
 fn leaves_of(device: &Device, new: &Device, chat: &GroupId, group: &GroupId) -> usize {
-    let key = new.client.runtime.own_signature_key();
+    let key = crate::tests::own_signature_key_in(&new.client, chat);
     device
         .client
         .runtime
@@ -222,6 +222,9 @@ async fn hold_key_packages(
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             boxed(|| deliver_new(&mut phone.client, relay, &mut phone.cursor)).await;
+            // A device linked into a post-quantum device group issues its
+            // stock once its linker's account seed reaches it (mdk#4174).
+            boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
             boxed(|| phone.client.sibling_key_package_upkeep(&[])).await;
             boxed(|| deliver_new(&mut laptop.client, relay, &mut laptop.cursor)).await;
             boxed(|| laptop.client.run_due_maintenance()).await.unwrap();
@@ -3290,7 +3293,7 @@ async fn a_link_whose_first_commit_a_branch_drops_is_added_to_no_chat() {
     let roster = phone.roster(&group);
     assert_eq!(
         roster.devices[&slot].tag_signature_key,
-        Some(laptop.client.runtime.own_signature_key()),
+        Some(crate::tests::own_signature_key_in(&laptop.client, &group)),
         "the selected branch keeps the laptop's Add"
     );
     assert!(

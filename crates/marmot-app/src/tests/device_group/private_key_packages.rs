@@ -27,6 +27,42 @@ fn issued(client: &AppClient) -> Vec<IssuedPrivateKeyPackage> {
     client.runtime.issued_private_key_packages().unwrap()
 }
 
+fn suite_of(key_package: &[u8]) -> u16 {
+    marmot_session::private_key_package_ciphersuite_id(key_package).unwrap()
+}
+
+/// What `client` issued in `suite`.
+fn issued_in(client: &AppClient, suite: u16) -> Vec<IssuedPrivateKeyPackage> {
+    issued(client)
+        .into_iter()
+        .filter(|record| suite_of(&record.key_package) == suite)
+        .collect()
+}
+
+/// How many suites siblings hand each other stock in: `0x0001` always, and
+/// `0x0020` too when both advertise it, as on the shipped default (#3973).
+/// Stock targets and caps hold per suite.
+fn stock_suites(client: &AppClient) -> usize {
+    client.runtime.supported_ciphersuite_ids().len()
+}
+
+/// The strongest suite `client` supports, which its chats found at.
+fn chat_suite(client: &AppClient) -> u16 {
+    marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())[0]
+}
+
+/// What `client` holds from the sibling in `issuer` in `suite`.
+fn received_in(
+    client: &AppClient,
+    issuer: &DeviceSlotId,
+    suite: u16,
+) -> Vec<ReceivedPrivateKeyPackage> {
+    received_from(client, issuer)
+        .into_iter()
+        .filter(|record| suite_of(&record.key_package) == suite)
+        .collect()
+}
+
 /// What `client` holds from the sibling in `issuer`.
 fn received_from(client: &AppClient, issuer: &DeviceSlotId) -> Vec<ReceivedPrivateKeyPackage> {
     client
@@ -43,13 +79,20 @@ fn received_from(client: &AppClient, issuer: &DeviceSlotId) -> Vec<ReceivedPriva
 
 /// Direct Add tests deliberately skip preflight to exercise engine refusal
 /// after an allocation is spent. Normal app callers select compatible stock.
+/// A usable private KeyPackage `client` holds from `issuer` for a chat on
+/// the shipped default: in the strongest suite `client` supports, `0x0020`
+/// since #3973, as the app's own selection takes for such a chat.
 fn private_candidate(client: &AppClient, issuer: &DeviceSlotId) -> ReceivedPrivateKeyPackage {
+    let suite =
+        marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())[0];
     devices_storage(client)
         .received_private_key_packages_from(&hex::encode(issuer), crate::unix_now_seconds())
         .unwrap()
         .into_iter()
-        .next()
-        .unwrap()
+        .find(|record| {
+            marmot_session::private_key_package_ciphersuite_id(&record.key_package) == Some(suite)
+        })
+        .expect("a private KeyPackage in the chat's suite")
 }
 
 fn take_private_key_package(client: &AppClient, issuer: &DeviceSlotId) -> KeyPackage {
@@ -105,7 +148,8 @@ async fn siblings_hand_each_other_private_key_packages() {
 
     devices.phone.run_due_maintenance().await.unwrap();
     let phone_issued = issued(&devices.phone);
-    assert_eq!(phone_issued.len(), 10);
+    let suites = stock_suites(&devices.phone);
+    assert_eq!(phone_issued.len(), 10 * suites);
     assert!(phone_issued.iter().all(|record| {
         record.recipient_slot == laptop_slot && record.hand_off_queued && record.counted
     }));
@@ -124,7 +168,7 @@ async fn siblings_hand_each_other_private_key_packages() {
     issued_refs.sort();
     assert_eq!(kept_refs, issued_refs);
     // It answered the phone's request; maintenance hands those over.
-    assert_eq!(issued(&devices.laptop).len(), 10);
+    assert_eq!(issued(&devices.laptop).len(), 10 * suites);
     devices.laptop.run_due_maintenance().await.unwrap();
     assert!(
         issued(&devices.laptop)
@@ -132,7 +176,10 @@ async fn siblings_hand_each_other_private_key_packages() {
             .all(|record| record.recipient_slot == phone_slot && record.hand_off_queued)
     );
     deliver_all(&mut devices.phone, &devices.relay).await;
-    assert_eq!(received_from(&devices.phone, &laptop_slot).len(), 10);
+    assert_eq!(
+        received_from(&devices.phone, &laptop_slot).len(),
+        10 * suites
+    );
 
     // Maintenance may publish a public KeyPackage, never a private one, and
     // no inventory lists one.
@@ -161,8 +208,8 @@ async fn siblings_hand_each_other_private_key_packages() {
 
     drop(devices.laptop);
     let laptop = devices.laptop_app.client("alice").await.unwrap();
-    assert_eq!(received_from(&laptop, &phone_slot).len(), 10);
-    assert_eq!(issued(&laptop).len(), 10);
+    assert_eq!(received_from(&laptop, &phone_slot).len(), 10 * suites);
+    assert_eq!(issued(&laptop).len(), 10 * suites);
 }
 
 /// A device keeps only KeyPackages tagged as the slot that hands them over,
@@ -176,7 +223,7 @@ async fn a_device_takes_only_its_siblings_own_key_packages() {
     let forwarded = PrivateKeyPackageHandOff {
         from: laptop_slot,
         to: phone_slot,
-        key_packages: received_from(&devices.laptop, &phone_slot)
+        key_packages: received_in(&devices.laptop, &phone_slot, chat_suite(&devices.laptop))
             .into_iter()
             .take(3)
             .map(|record| KeyPackage::new(record.key_package))
@@ -249,10 +296,11 @@ async fn a_device_takes_only_its_siblings_own_key_packages() {
     database
         .execute_batch("DROP TRIGGER refuse_private_stock")
         .unwrap();
+    // One suite per hand-off: the chat's.
     let retry = PrivateKeyPackageHandOff {
         from: laptop_slot,
         to: phone_slot,
-        key_packages: issued(&devices.laptop)
+        key_packages: issued_in(&devices.laptop, chat_suite(&devices.phone))
             .into_iter()
             .filter(|record| record.recipient_slot == phone_slot)
             .map(|record| KeyPackage::new(record.key_package))
@@ -297,7 +345,10 @@ async fn a_sibling_takes_asks_for_more_and_discards_private_key_packages() {
             .iter()
             .any(|record| hex::encode(&record.key_package_ref) == metadata.key_package_ref_hex)
     );
-    assert_eq!(received_from(&devices.laptop, &phone_slot).len(), 9);
+    assert_eq!(
+        received_from(&devices.laptop, &phone_slot).len(),
+        10 * stock_suites(&devices.laptop) - 1
+    );
 
     // A burst of 30: the phone answers with 30, in two hand-offs.
     devices
@@ -310,14 +361,27 @@ async fn a_sibling_takes_asks_for_more_and_discards_private_key_packages() {
         .unwrap();
     devices.laptop.run_due_maintenance().await.unwrap();
     deliver_all(&mut devices.phone, &devices.relay).await;
-    let counted = issued(&devices.phone)
+    let counted = issued_in(&devices.phone, cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .iter()
         .filter(|record| record.recipient_slot == laptop_slot && record.counted)
         .count();
     assert_eq!(counted, 30);
     devices.phone.run_due_maintenance().await.unwrap();
     deliver_all(&mut devices.laptop, &devices.relay).await;
-    assert_eq!(received_from(&devices.laptop, &phone_slot).len(), 39);
+    // The taken one was in the chat's suite; the burst is in `0x0001`.
+    assert_eq!(
+        received_in(
+            &devices.laptop,
+            &phone_slot,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID
+        )
+        .len(),
+        40
+    );
+    assert_eq!(
+        received_from(&devices.laptop, &phone_slot).len(),
+        40 + 10 * (stock_suites(&devices.laptop) - 1) - 1
+    );
     devices.laptop.run_due_maintenance().await.unwrap();
     let storage = devices_storage(&devices.laptop);
     assert_eq!(
@@ -372,7 +436,10 @@ async fn a_lost_hand_off_is_repaired_by_the_next_request() {
     deliver_all(&mut devices.phone, &devices.relay).await;
     devices.phone.run_due_maintenance().await.unwrap();
     deliver_all(&mut devices.laptop, &devices.relay).await;
-    assert_eq!(received_from(&devices.laptop, &phone_slot).len(), 10);
+    assert_eq!(
+        received_from(&devices.laptop, &phone_slot).len(),
+        10 * stock_suites(&devices.laptop)
+    );
     devices.laptop.run_due_maintenance().await.unwrap();
     assert_eq!(
         devices_storage(&devices.laptop)
@@ -392,7 +459,7 @@ async fn a_request_at_the_cap_hands_over_again_what_was_lost() {
     let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
     let cap = cgka_engine::private_key_packages::MAX_RETAINED_PRIVATE_KEY_PACKAGES;
     let to_laptop = |phone: &AppClient| {
-        issued(phone)
+        issued_in(phone, cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .into_iter()
             .filter(|record| record.recipient_slot == laptop_slot)
             .count()
@@ -427,7 +494,15 @@ async fn a_request_at_the_cap_hands_over_again_what_was_lost() {
     assert_eq!(to_laptop(&devices.phone), cap, "nothing new is issued");
     devices.phone.run_due_maintenance().await.unwrap();
     deliver_all(&mut devices.laptop, &devices.relay).await;
-    assert_eq!(received_from(&devices.laptop, &phone_slot).len(), 100);
+    assert_eq!(
+        received_in(
+            &devices.laptop,
+            &phone_slot,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID
+        )
+        .len(),
+        100
+    );
 }
 
 /// A request or hand-off that every relay refused is sent again at the next
@@ -465,7 +540,7 @@ async fn a_request_or_hand_off_that_reached_no_one_is_sent_again() {
     // cap); every relay refuses the first.
     deliver_all(&mut devices.phone, &devices.relay).await;
     let unqueued = |phone: &AppClient| {
-        issued(phone)
+        issued_in(phone, cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .iter()
             .filter(|record| !record.hand_off_queued)
             .count()
@@ -487,7 +562,15 @@ async fn a_request_or_hand_off_that_reached_no_one_is_sent_again() {
     assert_eq!(group_messages_since(&devices.relay, before), sent + 1);
 
     deliver_all(&mut devices.laptop, &devices.relay).await;
-    assert_eq!(received_from(&devices.laptop, &phone_slot).len(), 40);
+    assert_eq!(
+        received_in(
+            &devices.laptop,
+            &phone_slot,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID
+        )
+        .len(),
+        40
+    );
 }
 
 /// Expire every private KeyPackage `app` issued or holds.
@@ -640,7 +723,7 @@ async fn re_adding_the_phone(
     devices: &mut Devices,
     chat: &GroupId,
 ) -> (SiblingWelcome, NostrTransportEvent) {
-    let phone_key = devices.phone.runtime.own_signature_key();
+    let phone_key = crate::tests::own_signature_key_in(&devices.phone, chat);
     let removal = confirm_unpublished(
         &mut devices.laptop,
         SendIntent::RemoveOwnAccountDevices {
@@ -4034,7 +4117,7 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
                     .unwrap()
                     .key_package_ref_hex,
                 device_group_id: GroupId::new(vec![0x5d; 16]),
-                welcome_sender_key: phone.runtime.own_signature_key(),
+                welcome_sender_key: crate::tests::link_sender_key(&phone, &kp),
             };
             laptop
                 .dev_record_confirmed_device_link(link.clone())

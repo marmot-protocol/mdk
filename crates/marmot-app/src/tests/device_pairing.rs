@@ -499,7 +499,8 @@ async fn a_completed_link_can_disappear_from_the_approvers_selected_roster() {
             .devices
             .get(&laptop_slot)
             .is_some_and(|entry| {
-                entry.tag_signature_key.as_ref() == Some(&laptop.client.runtime.own_signature_key())
+                entry.tag_signature_key.as_ref()
+                    == Some(&crate::tests::own_signature_key_in(&laptop.client, &group))
             });
     let target_unlinked = laptop.client.device_unlinked();
     let target_still_trusts = laptop.trust(&group) == Some(DeviceGroupTrust::Linked);
@@ -670,7 +671,7 @@ async fn a_completed_link_can_disappear_from_the_approvers_selected_roster() {
         private_init_present,
         "the fresh confirmed reference must still own its private OpenMLS bundle"
     );
-    let own_key = laptop.client.runtime.own_signature_key();
+    let own_key = crate::tests::own_signature_key_in(&laptop.client, &group);
     let selected_members = phone.client.runtime.group_record(&group).unwrap().members;
     let old_leaf_present = selected_members
         .iter()

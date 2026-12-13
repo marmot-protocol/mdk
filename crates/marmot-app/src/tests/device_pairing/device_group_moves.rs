@@ -388,7 +388,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
         let target_roster = moving.roster(&target);
         assert_eq!(
             target_roster.devices[&slot].tag_signature_key.as_ref(),
-            Some(&moving.client.runtime.own_signature_key()),
+            Some(&crate::tests::own_signature_key_in(&moving.client, &target)),
             "actual first own Commit preceded the failed local checkpoint"
         );
         fault

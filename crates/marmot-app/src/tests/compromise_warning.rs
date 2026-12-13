@@ -3,8 +3,10 @@
 //! until the user dismisses it on that device; starting fresh puts off the
 //! devices that were here first without rejecting them.
 
-use super::canonical_membership::{deliver_new, published_key_package};
-use super::sign_ins::{Account, commit_roster, link_for, link_key_package, own_slot, roster};
+use super::canonical_membership::{deliver_new, published_primary_key_package};
+use super::sign_ins::{
+    Account, commit_roster, founding_suite_key_package, link_for, own_slot, roster,
+};
 use super::*;
 use crate::{CompromiseWarningItem, CompromiseWarningReason, SignInResponse};
 use cgka_traits::app_components::{DeviceRosterOperationV1, RejectedSlotReasonV1, RejectedSlotV1};
@@ -37,7 +39,7 @@ async fn this_wasnt_me_warns_until_dismissed() {
     let account = Account::new(2, true);
     let relay = &account.relay;
     let mut phone = account.open(0).await;
-    published_key_package(&mut phone, relay).await;
+    published_primary_key_package(&mut phone, relay).await;
     phone.check_sign_ins().await.unwrap();
     // Every client opens with the change set.
     assert!(phone.take_compromise_warning_changed());
@@ -45,7 +47,7 @@ async fn this_wasnt_me_warns_until_dismissed() {
     assert!(!phone.take_compromise_warning_changed());
 
     let mut tablet = account.open(1).await;
-    published_key_package(&mut tablet, relay).await;
+    published_primary_key_package(&mut tablet, relay).await;
     let tablet_slot = own_slot(&tablet);
     phone.check_sign_ins().await.unwrap();
     phone
@@ -95,12 +97,12 @@ async fn a_rejection_warns_every_device_until_each_dismisses_it() {
     let account = Account::new(3, true);
     let relay = &account.relay;
     let mut phone = account.open(0).await;
-    published_key_package(&mut phone, relay).await;
+    published_primary_key_package(&mut phone, relay).await;
     let mut laptop = account.open(1).await;
-    let laptop_key_package = published_key_package(&mut laptop, relay).await;
+    published_primary_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
+    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -108,7 +110,7 @@ async fn a_rejection_warns_every_device_until_each_dismisses_it() {
     assert!(phone.compromise_warning().unwrap().is_empty());
 
     let mut tablet = account.open(2).await;
-    published_key_package(&mut tablet, relay).await;
+    published_primary_key_package(&mut tablet, relay).await;
     let tablet_slot = own_slot(&tablet);
     phone.check_sign_ins().await.unwrap();
     phone
@@ -176,14 +178,14 @@ async fn rejections_in_a_devices_first_roster_count_as_seen() {
     let account = Account::new(4, true);
     let relay = &account.relay;
     let mut phone = account.open(0).await;
-    published_key_package(&mut phone, relay).await;
+    published_primary_key_package(&mut phone, relay).await;
     phone.check_sign_ins().await.unwrap();
     let mut laptop = account.open(1).await;
-    let laptop_key_package = published_key_package(&mut laptop, relay).await;
+    published_primary_key_package(&mut laptop, relay).await;
     laptop.check_sign_ins().await.unwrap();
 
     let mut tablet = account.open(2).await;
-    published_key_package(&mut tablet, relay).await;
+    published_primary_key_package(&mut tablet, relay).await;
     let tablet_slot = own_slot(&tablet);
     phone.check_sign_ins().await.unwrap();
     phone
@@ -191,7 +193,7 @@ async fn rejections_in_a_devices_first_roster_count_as_seen() {
         .await
         .unwrap();
     let mut kiosk = account.open(3).await;
-    published_key_package(&mut kiosk, relay).await;
+    published_primary_key_package(&mut kiosk, relay).await;
     let kiosk_slot = own_slot(&kiosk);
     laptop.check_sign_ins().await.unwrap();
     laptop
@@ -199,7 +201,7 @@ async fn rejections_in_a_devices_first_roster_count_as_seen() {
         .await
         .unwrap();
 
-    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
+    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -248,12 +250,12 @@ async fn a_removed_slot_does_not_warn() {
     let account = Account::new(2, true);
     let relay = &account.relay;
     let mut phone = account.open(0).await;
-    published_key_package(&mut phone, relay).await;
+    published_primary_key_package(&mut phone, relay).await;
     let mut laptop = account.open(1).await;
-    let laptop_key_package = published_key_package(&mut laptop, relay).await;
+    published_primary_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
+    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -296,10 +298,10 @@ async fn a_rejected_sign_in_the_user_links_leaves_the_warning() {
     let account = Account::new(2, true);
     let relay = &account.relay;
     let mut phone = account.open(0).await;
-    published_key_package(&mut phone, relay).await;
+    published_primary_key_package(&mut phone, relay).await;
     phone.check_sign_ins().await.unwrap();
     let mut laptop = account.open(1).await;
-    let laptop_key_package = published_key_package(&mut laptop, relay).await;
+    published_primary_key_package(&mut laptop, relay).await;
     let laptop_slot = own_slot(&laptop);
     phone.check_sign_ins().await.unwrap();
     phone
@@ -311,7 +313,7 @@ async fn a_rejected_sign_in_the_user_links_leaves_the_warning() {
         [(CompromiseWarningReason::RejectedSignIn, laptop_slot.clone())]
     );
 
-    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
+    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
     let group = phone.dev_create_device_group(link).await.unwrap();
     assert!(
         roster(&phone, &group)
@@ -335,10 +337,10 @@ async fn starting_fresh_puts_off_the_devices_here_first() {
     let account = Account::new(3, true);
     let relay = &account.relay;
     let mut phone = account.open(0).await;
-    published_key_package(&mut phone, relay).await;
+    published_primary_key_package(&mut phone, relay).await;
     phone.check_sign_ins().await.unwrap();
     let mut laptop = account.open(1).await;
-    let laptop_key_package = published_key_package(&mut laptop, relay).await;
+    published_primary_key_package(&mut laptop, relay).await;
     let phone_slot = own_slot(&phone);
     refused(laptop.start_fresh(), "sign_ins_unchecked");
     assert!(!laptop.started_fresh().unwrap());
@@ -365,7 +367,7 @@ async fn starting_fresh_puts_off_the_devices_here_first() {
     assert!(!laptop.take_unrecognized_sign_ins_changed());
 
     let mut tablet = account.open(2).await;
-    published_key_package(&mut tablet, relay).await;
+    published_primary_key_package(&mut tablet, relay).await;
     let tablet_slot = own_slot(&tablet);
     laptop.check_sign_ins().await.unwrap();
     let state = |client: &mut AppClient| {
@@ -391,7 +393,7 @@ async fn starting_fresh_puts_off_the_devices_here_first() {
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(state(&mut laptop), expected);
 
-    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
+    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -410,7 +412,7 @@ async fn starting_fresh_puts_off_the_devices_here_first() {
 async fn the_warning_and_starting_fresh_stay_off_without_device_groups() {
     let account = Account::new(1, false);
     let mut phone = account.open(0).await;
-    published_key_package(&mut phone, &account.relay).await;
+    published_primary_key_package(&mut phone, &account.relay).await;
     assert!(!phone.take_compromise_warning_changed());
     assert!(phone.compromise_warning().unwrap().is_empty());
     refused(phone.dismiss_compromise_warning(), "roster_unsupported");
@@ -442,7 +444,7 @@ async fn the_host_reads_and_dismisses_the_warning() {
     assert!(runtime.started_fresh("alice").await.unwrap());
 
     let mut tablet = account.open(1).await;
-    published_key_package(&mut tablet, &account.relay).await;
+    published_primary_key_package(&mut tablet, &account.relay).await;
     let tablet_slot = own_slot(&tablet);
     drop(tablet);
     runtime.check_sign_ins("alice").await.unwrap();

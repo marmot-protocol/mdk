@@ -793,7 +793,7 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
         .operation
         .expect("eligible fixture members");
     laptop.promote_admin(&co_admin, &bob_id).await.unwrap();
-    let laptop_key = laptop.runtime.own_signature_key();
+    let laptop_key = crate::tests::own_signature_key_in(&laptop, &with_bob);
     drop(laptop);
     let mut phone_cursor = published_count(&relay);
     let runtime = MarmotAppRuntime::new(laptop_app.clone());
@@ -814,10 +814,9 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
             .any(|member| { member.credential == laptop_key })
     );
     assert!(
-        with_bob_record
-            .members
-            .iter()
-            .all(|member| member.credential != phone.runtime.own_signature_key()),
+        with_bob_record.members.iter().all(
+            |member| member.credential != crate::tests::own_signature_key_in(&phone, &with_bob)
+        ),
         "bob's chat has no phone leaf before the wipe"
     );
     let account_id_hex = account_id_hex(&laptop_app);

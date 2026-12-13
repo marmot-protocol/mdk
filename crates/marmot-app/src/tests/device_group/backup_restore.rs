@@ -410,7 +410,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
 }
 
 async fn remove_reader_leaf(devices: &mut Devices, chat: &GroupId) {
-    let key = devices.laptop.runtime.own_signature_key();
+    let key = crate::tests::own_signature_key_in(&devices.laptop, chat);
     let effects = devices
         .phone
         .runtime

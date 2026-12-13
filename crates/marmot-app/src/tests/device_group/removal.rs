@@ -2036,7 +2036,7 @@ async fn a_device_cannot_rewrite_its_key_to_escape_removal() {
         ..
     } = devices;
     let laptop_slot = slot_of(&laptop);
-    let leaf = laptop.runtime.own_signature_key();
+    let leaf = crate::tests::own_signature_key_in(&laptop, &group);
     for tag_signature_key in [Some(vec![0x41; 32]), None] {
         let entry = DeviceEntryV1 {
             tag_signature_key,
@@ -2258,7 +2258,7 @@ async fn a_tag_another_device_signed_makes_no_leaf_a_gone_devices() {
         )],
     )
     .await;
-    let tablet_leaf = tablet.runtime.own_signature_key();
+    let tablet_leaf = crate::tests::own_signature_key_in(&tablet, &chat);
     let Devices {
         _dirs, mut phone, ..
     } = devices;

@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::ratchet_tree_blob::{RatchetTreeBlobKey, encrypt_ratchet_tree_blob};
 use cgka_traits::ratchet_tree_reference::{
@@ -15,7 +14,6 @@ use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator,
     RatchetTreeReference,
 };
-use cgka_traits::storage::AccountDeviceSignerStorage as _;
 use cgka_traits::{MessageStorage as _, StorageProvider as _, Timestamp, TransportPeeler as _};
 use nostr_sdk::prelude::{
     EventBuilder, Kind, PublicKey, Tag, Timestamp as NostrTimestamp, UnsignedEvent,
@@ -247,32 +245,7 @@ fn publish_kp_with_source<'a>(
     client: &'a mut AppClient,
     relay: &'a ScriptedPushRelayClient,
 ) -> impl std::future::Future<Output = KeyPackage> + 'a {
-    crate::client::boxed(move || async move {
-        client.publish_key_package().await.unwrap();
-        let suite =
-            marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())
-                [0];
-        let lifecycle = client
-            .app
-            .account_storage(&client.state.label)
-            .unwrap()
-            .key_package_lifecycle(suite)
-            .unwrap()
-            .expect("the KeyPackage was published");
-        let event_id = lifecycle.authored_event_id.expect("published");
-        assert!(
-            relay
-                .published_events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|event| event.kind == 30443
-                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
-        );
-        let mut kp = lifecycle.current_key_package.expect("current KeyPackage");
-        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
-        kp
-    })
+    super::canonical_membership::published_key_package(client, relay)
 }
 
 fn insert_non_last_resort_kp<'a>(
@@ -290,12 +263,13 @@ fn insert_non_last_resort_kp<'a>(
         let crypto = new_crypto();
         let validated = last_kp.validate(&crypto, ProtocolVersion::Mls10).unwrap();
         let storage = app.account_storage(label).unwrap();
-        let self_id = client.runtime.self_id().clone();
-        let signer_row = storage.account_device_signer(&self_id).unwrap().unwrap();
+        // Rebuilt in the published KeyPackage's own suite and under its own
+        // signature key, `0x0020` and ML-DSA-44 on the shipped default.
+        let suite = validated.ciphersuite();
         let signer = SignatureKeyPair::read(
             storage.mls_storage(),
-            &signer_row.mls_signature_public_key,
-            DEFAULT_CIPHERSUITE.signature_algorithm(),
+            validated.leaf_node().signature_key().as_slice(),
+            suite.signature_algorithm(),
         )
         .unwrap();
         let provider =
@@ -323,7 +297,7 @@ fn insert_non_last_resort_kp<'a>(
             .leaf_node_capabilities(validated.leaf_node().capabilities().clone())
             .leaf_node_extensions(leaf_extensions)
             .build(
-                DEFAULT_CIPHERSUITE,
+                suite,
                 &provider,
                 &signer.signer(provider.crypto()),
                 openmls::prelude::CredentialWithKey {
@@ -2367,11 +2341,19 @@ mod sibling_v4 {
             .account_storage(&laptop.state.label)
             .unwrap()
             .app_storage();
+        // One in the suite the laptop's chats found at, `0x0020` on the
+        // shipped default.
+        let suite =
+            marmot_session::preferred_ciphersuite_ids(&laptop.runtime.supported_ciphersuite_ids())
+                [0];
         let record = storage
             .received_private_key_packages_from(&hex::encode(phone_slot), unix_now_seconds())
             .unwrap()
             .into_iter()
-            .next()
+            .find(|record| {
+                marmot_session::private_key_package_ciphersuite_id(&record.key_package)
+                    == Some(suite)
+            })
             .expect("laptop holds private KP from phone");
         assert!(
             storage

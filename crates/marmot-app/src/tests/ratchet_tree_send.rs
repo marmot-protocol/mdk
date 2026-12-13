@@ -3290,7 +3290,7 @@ mod sibling_v4_send {
                 .unwrap()
                 .key_package_ref_hex,
             device_group_id: GroupId::new(vec![0x5a; 16]),
-            welcome_sender_key: phone.runtime.own_signature_key(),
+            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
         };
 
         laptop
@@ -3424,7 +3424,7 @@ mod sibling_v4_send {
                 .unwrap()
                 .key_package_ref_hex,
             device_group_id: GroupId::new(vec![0x5b; 16]),
-            welcome_sender_key: phone.runtime.own_signature_key(),
+            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
         };
         laptop
             .dev_record_confirmed_device_link(link.clone())

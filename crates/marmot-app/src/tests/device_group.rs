@@ -6,7 +6,9 @@
 //! the join. The test-policy hooks stand in for a confirmed link here;
 //! `device_pairing.rs` runs pairing itself.
 
-use super::canonical_membership::{deliver_new, published_key_package};
+use super::canonical_membership::{
+    deliver_new, published_key_package, published_primary_key_package,
+};
 use super::*;
 use crate::client::boxed;
 use crate::{ConfirmedDeviceLink, LinkedDevice, LinkedDeviceStatus};
@@ -195,7 +197,7 @@ fn phone_and_laptop_with(
         let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
         published_key_package(&mut phone, &relay).await;
         let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
-        let primary = published_key_package(&mut laptop, &relay).await;
+        let primary = published_primary_key_package(&mut laptop, &relay).await;
         let (key_package_event_id_hex, key_package_ref_hex, welcome_sender_key) =
             if link_suite == DEFAULT_CIPHERSUITE_ID {
                 (
@@ -2455,7 +2457,22 @@ fn key_package_claim(client: &AppClient, roster: &DeviceRosterV1) -> DeviceTagCl
             ProtocolVersion::Mls10,
         )
         .unwrap();
-    cgka_engine::device_tag::device_tag_claim(key_package.leaf_node(), roster)
+    // Tags are signed under the device group's suite, `0x0020` on the
+    // shipped default.
+    let group = client
+        .runtime
+        .device_tag_group()
+        .expect("the device tags from a device group")
+        .clone();
+    let suite = openmls::prelude::Ciphersuite::try_from(
+        client.runtime.group_ciphersuite_id(&group).unwrap(),
+    )
+    .unwrap();
+    cgka_engine::device_tag::device_tag_claim_for_ciphersuite(
+        key_package.leaf_node(),
+        roster,
+        suite,
+    )
 }
 
 /// Each device tags from the device group it trusts (mdk#2628 3.1d). The
@@ -2482,11 +2499,11 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
     let founding = roster(&laptop, &group);
     assert_eq!(
         founding.devices[&phone_slot].tag_signature_key,
-        Some(phone.runtime.own_signature_key())
+        Some(crate::tests::own_signature_key_in(&phone, &group))
     );
     assert_eq!(
         founding.devices[&laptop_slot].tag_signature_key,
-        Some(laptop.runtime.own_signature_key())
+        Some(crate::tests::own_signature_key_in(&laptop, &group))
     );
     assert!(!link_made(&laptop, &group, &laptop_slot));
     assert_eq!(
@@ -2520,7 +2537,7 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
         let roster = roster(reader, &group);
         assert_eq!(
             roster.devices[&laptop_slot].tag_signature_key,
-            Some(laptop.runtime.own_signature_key())
+            Some(crate::tests::own_signature_key_in(&laptop, &group))
         );
         assert_eq!(
             leaf_claim(reader, &group, &laptop, &roster),
@@ -2590,7 +2607,7 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
         let entry = &roster(reader, &group).devices[&laptop_slot];
         assert_eq!(
             entry.tag_signature_key,
-            Some(laptop.runtime.own_signature_key())
+            Some(crate::tests::own_signature_key_in(&laptop, &group))
         );
         assert_eq!(entry.history_key, Some(laptop_key.clone()));
     }
