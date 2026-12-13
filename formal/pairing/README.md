@@ -86,6 +86,13 @@ Correspondence was read at MDK `e9ff4bf6f907740a88a1ffede141ae50101fbbe2`.
 | `ExistingWelcome*`, `AcceptWelcome`, `RejectUnboundRosterWelcome` | `group_lifecycle.rs::do_join_welcome` (HPKE `JoinBuilder`, `GroupInfo` signature, `confirmation_tag`, `DeviceGroupWelcomeExpectation`, `marmot#521` inline roster binding) and `roster_key_binding.rs` | `the_link_welcome_joins_and_consumes_its_expectation`, `a_welcome_from_another_leaf_is_refused_and_the_real_one_still_joins`, `a_welcome_by_another_key_package_of_the_device_is_refused`, `a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused`, `receivers_hold_a_device_group_commit_to_key_binding` |
 | `NewDevice` identity reuse across groups | `device_group_moves.rs` (`prepare_device_group_move`) + `marmot-pairing` new-device slot/leaf continuity | `a_move_welcome_joins_without_cutting_original_trust`, `a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen` |
 
+`do_join_welcome` also refuses a `0x0020` link's Welcome into a device group
+that does not require `0x8011` and `0x800d` (`marmot#565` link profile,
+`pq_device_group_welcome_requires_the_link_profile`). That guard only narrows
+`AcceptWelcome`: the refused Welcome consumes neither the expectation nor the
+reserved KeyPackage, so the authentication and D41 lemmas, which constrain
+what an accepted Welcome implies, still hold.
+
 These named Rust tests execute production pairing or OpenMLS/storage paths.
 They are correspondence witnesses, not a mechanically checked refinement
 between every Tamarin transition and Rust. The theory does not run Rust.
