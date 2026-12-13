@@ -78,7 +78,8 @@ tail and up to 256 KiB of its central directory. It decodes nothing. It rides on
 
 - `kind` (`AttachmentKindFfi`): `jpeg`, `png`, `gif`, `webp`, `heic`, `avif`, `mp4`, `m4a`, `mp3`, `ogg`, `wave`,
   `pdf`, `plainText`, `zip`, `apk`, `executable` or `unknown`. Decode and present by this alone.
-- `declaredMatch`: `matches`, `differs` (the bytes are another recognized kind than the sender declared) or
+- `declaredMatch`: `matches` (the declared type names the bytes' family, such as any `image/` type for an image, or
+  is only `application/octet-stream`), `differs` (the bytes are a recognized kind outside the declared family) or
   `unrecognized`.
 - `declaredMediaType`: what the sender said, unchecked; show it only as that.
 - `openClass` and `fileName`: see [R6](#r6-opening-an-attachment-elsewhere-is-explicit).
@@ -142,7 +143,8 @@ MDK exposes, on the same `AttachmentVerificationFfi`:
 
 The warning shows when `openClass` is `runsCode` or `declaredMatch` is `differs`. A client may also warn for
 `archive`. Hand another app only the copy `openAttachmentHandoff` writes under a lease, never a file the client named
-itself. On macOS that copy carries the quarantine attribute.
+itself. MDK sets no quarantine attribute: a macOS client sets `com.apple.quarantine` on the copy before handing it
+over.
 
 Binding detail: [Handoff leases](../../../crates/marmot-uniffi/ATTACHMENT-ACCESS.md#handoff-leases).
 
@@ -180,7 +182,7 @@ Every client shows the same two confirmations. This section says what each must 
 Shown before opening an `External` verdict whose `confirmationReasons` is not empty.
 
 - **The real host**: `displayHost.ascii`, and `displayHost.unicode` beside it when they differ. For `mailto`, the first
-  recipient's domain.
+  recipient's domain; `displayHost` is absent for a `mailto` with no recipients, and the URL alone names it.
 - **The full URL**: the verdict's `url`, which is what opens.
 - **The sender**: who sent the message holding the link.
 - **Why it asks**: each reason in plain words (the text isn't the address, the address hides characters, it uses
@@ -257,7 +259,7 @@ R7 is MDK's to enforce, so every client gets the same answer. Each fetch it allo
 | --- | --- | --- |
 | Attachment bodies | The sender (`imeta` locators); the group's blob servers are the fallback | `NativeAutomatic` (the default `AttachmentAcquisitionMode`) acquires every received attachment automatically, within the account's size and disk limits, unless its `AttachmentDownloadPolicy.automatic` is off; MDK applies no network or category gate in this mode. `HostManaged` needs both host demand (`requestAutomaticAttachment`) and a runtime-only per-category grant (`AttachmentAutomaticPermission`: images, videos, audio, files) that starts denied. Candidates are the sender's locators first, then the group's configured servers (`encrypted_media_fetch_candidates` in `crates/marmot-app/src/media/mod.rs`). A tap (an explicit request) is not subject to the automatic gates. Binding detail: [Host-managed automatic acquisition](../../../crates/marmot-uniffi/ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104). |
 | Avatars and group images | The member, for a `picture` URL; a group image comes from the deployment's group-image server | Held, with no fetch until the host requests it (`requestAvatarAssets`), while a chat is a pending invitation, after a decline, leave or removal, and for a blocked person's picture. Otherwise a chat's own avatar (its group image, or a direct chat's peer picture) is fetched automatically, and any other picture when the host requests it. |
-| An invite's ratchet tree, when the Welcome carries it by reference | The inviter | A blocked sender's Welcome is dismissed with no fetch. Any other is fetched when it arrives, from the inviter's locators, before the user accepts. |
+| An invite's ratchet tree, when the Welcome carries it by reference | The inviter | When the Welcome names its sender, a blocked sender's Welcome is dismissed with no fetch. Any other is fetched when it arrives, from the inviter's locators, before the user accepts. |
 | Event previews (`note`, `nevent`, `naddr` in a message) | The sender (relay hints) | A refresh queries the reference's relay hints with the directory relays, under the relay safety policy (`crates/nostr-directory/src/previews.rs`). |
 | `downloadProfileImage` | Whoever published the URL | Fetched when the host calls it. It takes only a URL, so MDK can't apply sender policy. |
 
