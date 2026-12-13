@@ -1,0 +1,3 @@
+### Changed
+
+- **Automatic post-quantum upgrade of notes to self (`marmot-session`)**: a chat holding only one account's devices, such as notes to self, is now in the direct-message tier of `ReInitAutoUpgradeTiers` and upgrades by `ReInit` like a 1:1 direct message. Before, a chat of one account was in no tier and stayed on `0x0001`. On one device it has no other leaf to offer, so it commits after a single delay without a `kind 462` request. The account's device group is still never upgraded: the scheduler skips any group that requires the device roster (`0x800e`), and the engine refuses its `ReInit` too.
