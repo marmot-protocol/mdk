@@ -125,6 +125,19 @@ pub(in crate::tests) fn record_and_stitch_reinit(
     new_ciphersuite: u16,
 ) -> Vec<AppProjectionUpdate> {
     let storage = client.app.account_storage(&client.state.label).unwrap();
+    record_reinit(&storage, old_group_id, new_group_id, new_ciphersuite);
+    client.stitch_reinit_continuity_and_sync().unwrap()
+}
+
+/// The storage half of [`record_and_stitch_reinit`]: end `old` in a `ReInit`
+/// tombstone naming `new` and record the authenticated lineage edge, leaving
+/// the stitch to the caller.
+pub(crate) fn record_reinit(
+    storage: &storage_sqlite::SqliteAccountStorage,
+    old_group_id: &GroupId,
+    new_group_id: &GroupId,
+    new_ciphersuite: u16,
+) {
     let mut old_group = storage.get_group(old_group_id).unwrap();
     let old_epoch = old_group.epoch;
     old_group.reinitialized = Some(synthetic_reinit_tombstone(
@@ -154,8 +167,6 @@ pub(in crate::tests) fn record_and_stitch_reinit(
             authenticated_at: cgka_traits::Timestamp(unix_now_seconds()),
         })
         .unwrap();
-
-    client.stitch_reinit_continuity_and_sync().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
