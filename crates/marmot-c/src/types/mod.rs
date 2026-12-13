@@ -13,6 +13,7 @@ pub mod chat_list;
 pub mod common;
 pub mod compromise_warning;
 pub mod device_link;
+pub mod device_security;
 pub mod directory;
 pub mod draft;
 pub mod emoji_set;

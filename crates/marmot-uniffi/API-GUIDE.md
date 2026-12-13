@@ -1611,6 +1611,17 @@ The chats this device is in that can't take any device of this account, each wit
 </details>
 
 <details>
+<summary>commands/device_security.rs</summary>
+
+### `Marmot::device_security_status`
+
+**Current.**
+
+What a device-group security screen shows, so a user can check by eye that every device of the account ended on the same post-quantum setup after linking. `device_group` is the device group this device trusts: its `group_id_hex`, MLS `ciphersuite` (`0x0001` classical, `0x0020` post-quantum) with `post_quantum`, the `required_app_components` every member must support, ascending, and one `DeviceGroupDeviceKeyFfi` per roster device (`slot_id_hex` as `linked_devices` names it, `is_this_device`, and `account_pq_key_hash_hex`, the account post-quantum key in that device's leaf, verified against the leaf, or `None` while the device has no leaf tagged with its slot or its leaf carries no valid proof). It is `None` until this device trusts a device group, and always unless the host turns device groups on. `account_pq_key_hash_hex` is the key this device's own proofs carry, for the device group's ciphersuite when it has one. `key_package_slots` has one `KeyPackageSlotStatusFfi` per configured ciphersuite, the primary (`0x0001`) slot first: `slot_id_hex` (`None` until the slot exists), `published` (a relay accepted its current KeyPackage and the slot was not withdrawn since) with that event's `event_id_hex` and `published_at`, `replacement_pending`, and the account key the current KeyPackage carries. Every key is shown as its SHA-256, 64 lowercase hex characters, the form `peer_pq_key_alerts` uses; show a short prefix for comparison by eye. Nothing secret is read or returned. A roster that cannot be read fails with `MarmotKitError::Runtime` (details `device group refused: roster_unavailable`). Reads local state with no network I/O; refresh on `LinkedDevicesChanged`, otherwise not evented. Runs on the account worker.
+
+</details>
+
+<details>
 <summary>commands/media.rs</summary>
 
 ### `parse_media_imeta_tag`

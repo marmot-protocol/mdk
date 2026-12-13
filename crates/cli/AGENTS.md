@@ -64,7 +64,7 @@ behavior and JSON fields are documented in the README; the rules below are the o
   unreleased changelog fragments when changing them.
 - Other namespaces: `chats`, `follows`, `profile`, `relays`, `settings`, `users`, `notifications`, `debug`,
   `usage-diagnostics`.
-- `devices` (list and start/status/confirm-match/approve/cancel) uses the existing daemon-owned runtime and refuses
+- `devices` (list, status, and link start/status/confirm-match/approve/cancel) uses the existing daemon-owned runtime and refuses
   local execution. Device groups are on unless `WN_DEVICE_GROUPS=0` reaches `wnd`. Do not add a CLI pairing store. Other account commands
   retain one-shot worker behavior; the documented dev-testing limit requires a persistent matching daemon and explicit
   `--socket`/`WN_SOCKET` selection to prevent fallback. A one-shot worker can answer a pending request and lose its

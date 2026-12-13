@@ -322,6 +322,9 @@ pub use client::device_pairing::{
     DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot,
     LinkChatProgress, NewDeviceLinkState,
 };
+pub use client::device_security::{
+    DeviceGroupDeviceKey, DeviceGroupSecurity, DeviceSecurityStatus, KeyPackageSlotStatus,
+};
 pub use client::history_imports::{ChatHistoryImport, ChatHistoryImportState};
 pub use client::peer_pq_keys::{PeerPqKeyAlert, PeerPqKeyAlertSource};
 pub use client::sign_ins::{SignInResponse, UnrecognizedSignIn, UnrecognizedSignInState};

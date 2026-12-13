@@ -724,6 +724,11 @@ is empty until this device trusts a device group. Re-read it on `MARMOT_EVENT_LI
 `marmot_rename_linked_device` blocks on the account worker and renames one device by its `slot_id_hex` with one roster
 commit; an empty label clears it.
 
+`marmot_device_security_status` blocks on the account worker, reads local state only, and writes an owned
+`MarmotDeviceSecurityStatus`; free it with `marmot_device_security_status_free`, which also frees its nullable
+`device_group`, the group's `required_app_components` and `devices` arrays, and the `key_package_slots` array. See the
+[shared guidance](../marmot-uniffi/README.md#linked-devices) for what each field means.
+
 `marmot_update_linked_device_settings` blocks on the account worker and patches any linked device's settings.
 Each `has_<setting>`/`<setting>` pair uses `uint8_t`: zero presence leaves the setting unchanged; nonzero presence
 supplies a value, with zero false and nonzero true. No structs or returned allocations are involved. Re-read the

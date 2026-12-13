@@ -1064,6 +1064,16 @@ Linking as this device shows it now, changing nothing. `new_device` is NULL unle
 
 Free a snapshot returned by this library, with every nested emoji, string and prompt. NULL is a no-op.
 
+### `marmot_device_security_status`
+
+Read what a device-group security screen shows; blocks on the account worker without network I/O. `device_group` is NULL until this device trusts a device group, and always while device groups are off; otherwise it carries the group's `group_id_hex`, `ciphersuite` (`0x0001` or `0x0020`) and `post_quantum`, the `required_app_components`/`required_app_components_len` array of `uint16_t` ids, ascending, and one `MarmotDeviceGroupDeviceKey` per roster device in `devices`/`devices_len`. `account_pq_key_hash_hex` is this device's own account post-quantum key. `key_package_slots`/`key_package_slots_len` holds one `MarmotKeyPackageSlotStatus` per configured ciphersuite, the primary slot first, with `published`, `event_id_hex`, `has_published_at`/`published_at` and `replacement_pending`. Every key is a SHA-256 in lowercase hex, NULL when there is none; nothing secret is returned. Fails with `MARMOT_STATUS_RUNTIME` (`device group refused: roster_unavailable`) when the roster cannot be read. Re-read on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. Free the result with `marmot_device_security_status_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdevice_security_status)
+
+### `marmot_device_security_status_free`
+
+Free a status returned by this library, with its device group, devices and slots. NULL is a no-op.
+
 </details>
 
 <details>

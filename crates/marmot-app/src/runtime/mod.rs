@@ -3252,6 +3252,22 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// What a device-group security screen shows: the device group this
+    /// device trusts (its ciphersuite, required app components, and the
+    /// account post-quantum key each roster device's leaf carries), this
+    /// device's own account post-quantum key, and each of its KeyPackage
+    /// slots, primary first. Keys are SHA-256 hashes, as peer key alerts
+    /// show them; nothing secret is read. `device_group` is `None` until this
+    /// device trusts one, and unless the host turns device groups on. An
+    /// unreadable roster is `DeviceGroupRefused("roster_unavailable")`.
+    /// Refresh on `LinkedDevicesChanged`; it is not otherwise evented.
+    pub async fn device_security_status(
+        &self,
+        account_ref: &str,
+    ) -> Result<crate::DeviceSecurityStatus, AppError> {
+        self.accounts.device_security_status(account_ref).await
+    }
+
     /// Make new recovery words for the account's backups (mdk#2628 item
     /// 4.4a), in place of any not yet confirmed. Show the 12 words once, then
     /// ask for the words at `confirm_positions` and pass them to

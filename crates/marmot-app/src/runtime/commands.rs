@@ -2006,6 +2006,18 @@ impl AccountManager {
         local_account_worker_response(response).await
     }
 
+    pub async fn device_security_status(
+        &self,
+        account_ref: &str,
+    ) -> Result<crate::DeviceSecurityStatus, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
+        command
+            .send(AccountWorkerCommand::DeviceSecurityStatus { respond })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        local_account_worker_response(response).await
+    }
+
     pub async fn begin_recovery_words(
         &self,
         account_ref: &str,

@@ -3,7 +3,8 @@
 use marmot_account::AccountHome;
 use marmot_app::{
     DeviceLinkChoices, DeviceLinkEndReason, DeviceLinkPromptState, DeviceLinkSnapshot,
-    LinkedDeviceStatus, MarmotAppRuntime, NewDeviceLinkState,
+    DeviceSecurityStatus, KeyPackageSlotStatus, LinkedDeviceStatus, MarmotAppRuntime,
+    NewDeviceLinkState,
 };
 use serde_json::{Value, json};
 
@@ -57,6 +58,19 @@ pub(crate) async fn devices_command_with_runtime(
             Ok(CommandOutput {
                 plain,
                 json: json!({"account_id":account.account_id_hex,"npub":npub,"devices":devices}),
+            })
+        }
+        DevicesCommand::Status => {
+            let status = runtime.device_security_status(&account.label).await?;
+            Ok(CommandOutput {
+                plain: device_security_plain(&status),
+                json: json!({
+                    "account_id": account.account_id_hex,
+                    "npub": npub,
+                    "device_group": status.device_group,
+                    "account_pq_key_hash_hex": status.account_pq_key_hash_hex,
+                    "key_package_slots": status.key_package_slots,
+                }),
             })
         }
         DevicesCommand::Link { command } => {
@@ -113,6 +127,81 @@ pub(crate) async fn devices_command_with_runtime(
             })
         }
     }
+}
+
+/// `wn devices status` for a human: the values to compare across devices.
+fn device_security_plain(status: &DeviceSecurityStatus) -> String {
+    let short = |hash: &Option<String>| {
+        hash.as_deref()
+            .map_or_else(|| "none".to_owned(), |hash| hash.chars().take(16).collect())
+    };
+    let mut lines = Vec::new();
+    match &status.device_group {
+        None => lines.push("device group: none".to_owned()),
+        Some(group) => {
+            let components = group
+                .required_app_components
+                .iter()
+                .map(|id| format!("0x{id:04x}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(format!(
+                "device group {}: suite 0x{:04x}{} required {}",
+                group.group_id_hex,
+                group.ciphersuite,
+                if group.post_quantum {
+                    " (post-quantum)"
+                } else {
+                    ""
+                },
+                if components.is_empty() {
+                    "none"
+                } else {
+                    &components
+                },
+            ));
+            for device in &group.devices {
+                lines.push(format!(
+                    "  {}{} account pq key {}",
+                    device.slot_id_hex,
+                    if device.is_this_device {
+                        " [this device]"
+                    } else {
+                        ""
+                    },
+                    short(&device.account_pq_key_hash_hex),
+                ));
+            }
+        }
+    }
+    lines.push(format!(
+        "this device: account pq key {}",
+        short(&status.account_pq_key_hash_hex)
+    ));
+    lines.extend(status.key_package_slots.iter().map(key_package_slot_plain));
+    lines.join("\n")
+}
+
+/// One KeyPackage slot line, shared with `wn keys maintenance-status`.
+pub(crate) fn key_package_slot_plain(slot: &KeyPackageSlotStatus) -> String {
+    format!(
+        "  key package 0x{:04x}{}: {}{} account pq key {}",
+        slot.ciphersuite,
+        if slot.primary { " (primary)" } else { "" },
+        if slot.published {
+            "published"
+        } else {
+            "not published"
+        },
+        if slot.replacement_pending {
+            ", replacement pending"
+        } else {
+            ""
+        },
+        slot.account_pq_key_hash_hex
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), |hash| hash.chars().take(16).collect()),
+    )
 }
 
 fn status(status: LinkedDeviceStatus) -> &'static str {

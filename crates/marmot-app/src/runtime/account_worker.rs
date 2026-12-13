@@ -679,6 +679,9 @@ pub(crate) enum AccountWorkerCommand {
     ChatsClosedToLinkedDevices {
         respond: ReadReply<Result<Vec<crate::ChatClosedToLinkedDevices>, AppError>>,
     },
+    DeviceSecurityStatus {
+        respond: ReadReply<Result<crate::DeviceSecurityStatus, AppError>>,
+    },
     SignOutThroughSiblingsStep {
         respond: oneshot::Sender<Result<crate::client::sign_out::SiblingSignOut, AppError>>,
     },
@@ -1103,6 +1106,7 @@ impl AccountWorkerCommand {
                 | Self::PeerPqKeyAlerts { .. }
                 | Self::RemovedDeviceLeftoverChats { .. }
                 | Self::ChatsClosedToLinkedDevices { .. }
+                | Self::DeviceSecurityStatus { .. }
                 | Self::BackupRestoreStatus { .. }
                 | Self::WatchBackupRestore { .. }
                 | Self::HistoryImportProvenance { .. }
@@ -9115,6 +9119,18 @@ fn account_worker_command_future<'a>(
                     storage_permit.as_ref(),
                     respond,
                     client.chats_closed_to_linked_devices(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::DeviceSecurityStatus { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.device_security_status(),
                     client,
                 );
                 true

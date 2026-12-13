@@ -89,6 +89,7 @@ pub(crate) mod device_inactivity;
 pub(crate) mod device_pairing;
 mod device_removal;
 mod device_renames;
+pub(crate) mod device_security;
 mod history_delivery;
 pub(crate) mod history_imports;
 pub(crate) use backup_writer::BackupPassOutcome;

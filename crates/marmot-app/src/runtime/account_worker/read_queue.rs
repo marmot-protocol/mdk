@@ -1412,6 +1412,7 @@ host_reads!(
     KeyPackageRefreshOverdue,
     BackupSettings,
     ChatsClosedToLinkedDevices,
+    DeviceSecurityStatus,
     BackupHistoryAvailability,
     BackupRestoreStatus,
     WatchBackupRestore,
