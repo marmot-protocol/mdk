@@ -57,6 +57,10 @@ order and the roles agents most often need.
   - **Role:** One host-safety discipline for every outbound connection (validate resolved addresses, pin, trust from
     config, connect timeout); the `cgka_traits::app_components::host_safety` classifier and per-transport chokepoints.
 
+- **Path:** `overview/hostile-content.md`
+  - **Role:** Contract for links and attachments from a compromised member: rules R1–R9 with MDK-verdict vs. platform
+    ownership, the shared confirmations, per-platform media containment, and the fetch policy.
+
 - **Path:** `further-context/dial-safety-collector-inventory.md`
   - **Role:** Per-attempt collector and forensic-audit HTTP inventory: structural URL gates, resolve/validate/pin,
     disabled redirects and system proxies, explicit SOCKS5 pin preservation, timeout budgets, retired-host rejection,

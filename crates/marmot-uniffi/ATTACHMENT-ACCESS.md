@@ -42,8 +42,9 @@ own header when you look it up:
   `.mobileconfig`, `.html` or a macro-capable Office name such as `.docm` or legacy
   `.doc`). MDK only ever raises an archive to `runsCode`, from what it saw in the
   archive's directory; it never claims an archive holds no app, because unarchivers do
-  not all read an archive the same way. The class names the file, not a policy: the host
-  decides whether `archive` and `runsCode` warn before opening or are only saved.
+  not all read an archive the same way. The class names the file, not a policy. Hosts
+  follow [Hostile Content R6](../../docs/marmot-architecture/overview/hostile-content.md#r6-opening-an-attachment-elsewhere-is-explicit):
+  `runsCode`, or a `differs` match, warns and then opens; no class is limited to Save.
 - **`fileName`**: the name to give any file written from these bytes (a save or export),
   with the extension of `kind`. Handoff copies already use it.
 
