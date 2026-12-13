@@ -3155,10 +3155,17 @@ impl AccountManager {
             .map_err(|_| AppError::TransportClosed)?;
         // File preparation and ordered endpoint attempts can outlast the legacy
         // worker wait. Keep ownership until completion; HTTP bounds each attempt.
+        // Byte uploads keep one outer wait sized for the initial upload plus
+        // bounded epoch re-uploads (mdk#2158).
         let result = if file_backed {
             response.await.map_err(|_| AppError::TransportClosed)??
         } else {
-            long_account_worker_response(response).await?
+            super::account_worker_response_with_wait(
+                response,
+                crate::APP_RUNTIME_LONG_WORKER_RESPONSE_WAIT
+                    * (1 + u32::from(crate::client::MAX_EPOCH_REUPLOADS)),
+            )
+            .await?
         };
         if result.sent.is_some() {
             self.schedule_audit_log_tracker_update("upload_media_send");

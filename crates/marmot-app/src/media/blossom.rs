@@ -692,12 +692,28 @@ pub(crate) struct FileUploadBody {
 
 /// Streams one file-backed body to `server`. Reports progress as twice the
 /// body length plus the bytes sent, after the stage and hash passes.
+/// What a streamed upload asks of the server and its timing, by the kind of
+/// payload the host handed over. A re-upload after an epoch change keeps its
+/// first upload's rules, so a server that took the first one takes it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadRules {
+    /// File-backed: the descriptor must carry `sha256` and `size`, the
+    /// deadline grows with the body, and a body that stops moving fails.
+    File,
+    /// Host bytes, as [`upload_blossom_blob`] sends them: a descriptor may omit
+    /// `sha256` and `size`, under the fixed transfer deadline alone.
+    Bytes,
+}
+
+/// Streams one staged body to `server` under `rules`. Reports progress as
+/// twice the body length plus the bytes sent, after the stage and hash passes.
 pub(crate) async fn upload_blossom_file(
     server: &str,
     file: &FileUploadBody,
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
+    rules: UploadRules,
 ) -> Result<String, AppError> {
     use futures::TryStreamExt;
     control.check()?;
@@ -724,10 +740,17 @@ pub(crate) async fn upload_blossom_file(
     });
     let body = reqwest::Body::wrap_stream(stream);
     let hash = hex::encode(file.digest);
+    let file_rules = rules == UploadRules::File;
+    // A byte upload's re-upload keeps a byte upload's deadline, as its rules.
+    let deadline = if file_rules {
+        file_upload_timeout(file.len)
+    } else {
+        MEDIA_BLOB_TRANSFER_TIMEOUT
+    };
     let result = tokio::select! {
-        error = file_upload_idle_timeout(upload_observer) => Err(error),
+        error = file_upload_idle_timeout(upload_observer), if file_rules => Err(error),
         result = upload_blossom_body(server, body, file.len, &hash, signer, transport,
-            BLOSSOM_UPLOAD_CONTENT_TYPE, None, true, file_upload_timeout(file.len)) => result,
+            BLOSSOM_UPLOAD_CONTENT_TYPE, None, file_rules, deadline) => result,
         () = control.cancelled() => {
             return Err(AppError::InvalidEncryptedMedia("media transfer cancelled".into()));
         }
