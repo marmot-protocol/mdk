@@ -1012,8 +1012,9 @@ jobs:
           path: ${{ runner.temp }}/mdk-ci-reports
           retention-days: 7
 
-  # Tests gated on the non-default `pq-ciphersuites-experimental` feature run
-  # only in a build that enables it, so this job runs the whole engine, session
+  # Tests gated on the session's and app's non-default `pq-ciphersuites-experimental`
+  # features (the engine's is default since #3973) run only in a build that
+  # enables them, so this job runs the whole engine, session
   # and app suites with it on, in three slices, and the simulator's PQ module
   # (mdk#4233). Team PRs run it locally through `just dependents-nextest`.
   pq-ciphersuites:

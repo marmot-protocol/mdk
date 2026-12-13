@@ -15,10 +15,9 @@
 //! non-strict `hacl::ed25519::verify` without weak/small-order public-key or
 //! `R` checks, which would introduce a `0x0001` verification divergence against
 //! existing `RustCrypto` clients. `openmls_libcrux_crypto` remains dev-only for
-//! cross-provider KATs, while the experimental `draft-08` post-quantum
-//! ciphersuite `0x0020` is gated behind the non-default
-//! `pq-ciphersuites-experimental` feature (marmot-protocol/mdk#3974, #3973
-//! Option A).
+//! cross-provider KATs, while the `draft-08` post-quantum ciphersuite
+//! `0x0020` is gated behind the default `pq-ciphersuites-experimental`
+//! feature (marmot-protocol/mdk#3974, #3973).
 
 use cgka_traits::storage::StorageProvider;
 use openmls_rust_crypto::RustCrypto;
@@ -41,9 +40,9 @@ pub fn new_crypto() -> EngineCrypto {
 /// [`crate::engine::DEFAULT_CIPHERSUITE`] is post-quantum.
 ///
 /// Named by OpenMLS variant so moving to IANA's final codepoints is a pin bump
-/// (#3973 Option A). The `pq-ciphersuites-experimental` Cargo feature adds the
-/// provisional post-quantum suite; without it OpenMLS may not define the
-/// variant and this build operates only `0x0001`. The other draft-08 suites
+/// (#3973 Option A). The default `pq-ciphersuites-experimental` Cargo feature
+/// adds the provisional post-quantum suite; a build without it operates only
+/// `0x0001`, and OpenMLS may not define the variant. The other draft-08 suites
 /// (`MLDSA65`, `MLDSA87`) stay out until they are supported end to end (#4234).
 const MARMOT_CIPHERSUITES: &[Ciphersuite] = &[
     crate::engine::DEFAULT_CIPHERSUITE,
@@ -54,7 +53,7 @@ const MARMOT_CIPHERSUITES: &[Ciphersuite] = &[
 /// Ciphersuite ids another or an earlier build could publish a derived
 /// secondary KeyPackage slot under and this build does not operate, so the
 /// slot stays withdrawable: the provisional suite where this build leaves it
-/// out (a sibling on a `pq-ciphersuites-experimental` build may publish it),
+/// out (a sibling on a default build publishes it),
 /// and the draft-08 suites that feature accepted before #4234. When a
 /// codepoint moves, its old id joins this list.
 const RETIRED_SECONDARY_CIPHERSUITE_IDS: &[u16] = &[

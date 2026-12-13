@@ -2,10 +2,11 @@ set shell := ["bash", "-cu"]
 
 diagnostics-features := "marmot-app/otlp-export,marmot-uniffi/otlp-export,marmot-c/otlp-export,wn-cli/otlp-export,agent-connector/otlp-export,marmot-app/product-analytics-export,marmot-uniffi/product-analytics-export,marmot-c/product-analytics-export,wn-cli/product-analytics-export,agent-connector/product-analytics-export,marmot-app/app-performance-telemetry,marmot-uniffi/app-performance-telemetry,marmot-c/app-performance-telemetry,wn-cli/app-performance-telemetry,agent-connector/app-performance-telemetry"
 test-features := "wn-cli/test-policy-overrides,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks"
-# The experimental post-quantum feature on every crate whose tests it gates,
-# with the Canary's test features that apply to them and the app's
-# device-pairing harness. Kept out of `test-features`: default builds have
-# their own tests of rejecting the PQ suites.
+# The post-quantum feature on every crate whose tests it gates, with the
+# Canary's test features that apply to them and the app's device-pairing
+# harness. The engine's feature is on by default since #3973; the session's
+# and app's only turn on their PQ-gated tests, which run separately from
+# `test-features`.
 pq-test-features := "cgka-engine/pq-ciphersuites-experimental,marmot-session/pq-ciphersuites-experimental,marmot-app/pq-ciphersuites-experimental,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks,marmot-app/test-policy-overrides"
 pq-simulator-filter := "test(/::pq_simulator::/)"
 simulator-dedicated-filter := "not (binary(convergence_verification) & not test(/^route_assurance::/) & not test(/^semantic_reduction::/)) and not binary(process_orchestrator)"
@@ -831,8 +832,9 @@ campaign-toolchain-gate:
 test-convergence-policy-pin:
     cargo test -p cgka-engine --test convergence_policy_pin --locked
 
-# Run every test gated on the non-default `pq-ciphersuites-experimental`
-# feature (mdk#3974): the whole engine, session and app suites with it on, so
+# Run every test gated on a `pq-ciphersuites-experimental` feature (mdk#3974;
+# the engine's is default, the session's and app's are not): the whole engine,
+# session and app suites with it on, so
 # a new gated test cannot be missed by a name filter (mdk#4233), and the
 # simulator's PQ module. Builds first, then runs in a verify slot. CI's
 # `pq-ciphersuites` job runs the same commands in slices.
