@@ -44,6 +44,12 @@ pub enum DeviceLinkEndReasonFfi {
     AnsweredElsewhere,
     /// The sign-in's client can't join the device group.
     CannotLink,
+    /// The device that answered can't add this device with the post-quantum
+    /// suite linking requires: ask the user to update the app there. Only a
+    /// device that asked with a post-quantum KeyPackage ends this way. A
+    /// device that is already up to date says on its own screen what stops
+    /// it, such as a device group from before post-quantum linking.
+    UpdateOtherDevice,
     /// The sign-in was rejected on one of this account's devices.
     Rejected,
     /// Both users confirmed, but adding or joining failed, or the new device's
@@ -62,6 +68,7 @@ impl From<DeviceLinkEndReason> for DeviceLinkEndReasonFfi {
             DeviceLinkEndReason::TimedOut => Self::TimedOut,
             DeviceLinkEndReason::AnsweredElsewhere => Self::AnsweredElsewhere,
             DeviceLinkEndReason::CannotLink => Self::CannotLink,
+            DeviceLinkEndReason::UpdateOtherDevice => Self::UpdateOtherDevice,
             DeviceLinkEndReason::Rejected => Self::Rejected,
             DeviceLinkEndReason::LinkFailed => Self::LinkFailed,
         }
@@ -130,6 +137,12 @@ pub enum DeviceLinkPromptStateFfi {
     CannotLink {
         missing: Vec<String>,
     },
+    /// Linking needs the post-quantum suite and the sign-in's app doesn't
+    /// offer it: ask the user to update the app on the new device.
+    UpdateNewDevice,
+    /// The sign-in asked to link with a post-quantum suite this device
+    /// doesn't support: ask the user to update the app here.
+    UpdateThisDevice,
     /// The account has 20 linked devices. Remove one first.
     TooManyDevices,
     /// This user chose Link device. Waiting for the new device's
@@ -160,6 +173,8 @@ impl From<DeviceLinkPromptState> for DeviceLinkPromptStateFfi {
             DeviceLinkPromptState::CompetingRequests => Self::CompetingRequests,
             DeviceLinkPromptState::RateLimited { retry_at } => Self::RateLimited { retry_at },
             DeviceLinkPromptState::CannotLink { missing } => Self::CannotLink { missing },
+            DeviceLinkPromptState::UpdateNewDevice => Self::UpdateNewDevice,
+            DeviceLinkPromptState::UpdateThisDevice => Self::UpdateThisDevice,
             DeviceLinkPromptState::TooManyDevices => Self::TooManyDevices,
             DeviceLinkPromptState::Linking => Self::Linking,
             DeviceLinkPromptState::Linked => Self::Linked,
@@ -392,6 +407,10 @@ mod tests {
                 DeviceLinkEndReasonFfi::CannotLink,
             ),
             (
+                DeviceLinkEndReason::UpdateOtherDevice,
+                DeviceLinkEndReasonFfi::UpdateOtherDevice,
+            ),
+            (
                 DeviceLinkEndReason::Rejected,
                 DeviceLinkEndReasonFfi::Rejected,
             ),
@@ -435,6 +454,14 @@ mod tests {
             (
                 DeviceLinkPromptState::CompetingRequests,
                 DeviceLinkPromptStateFfi::CompetingRequests,
+            ),
+            (
+                DeviceLinkPromptState::UpdateNewDevice,
+                DeviceLinkPromptStateFfi::UpdateNewDevice,
+            ),
+            (
+                DeviceLinkPromptState::UpdateThisDevice,
+                DeviceLinkPromptStateFfi::UpdateThisDevice,
             ),
             (
                 DeviceLinkPromptState::TooManyDevices,

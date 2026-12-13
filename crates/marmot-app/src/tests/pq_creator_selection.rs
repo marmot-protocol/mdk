@@ -2301,14 +2301,21 @@ mod linked_sibling_selection {
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_device_groups(true);
 
-        let d1_app =
-            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
+        // d1 founds the classical device group before it enables
+        // post-quantum: a post-quantum device founds none (mdk#4237).
+        let d1_app = MarmotApp::with_relay_and_config(
+            dirs[0].path(),
+            "wss://relay.example",
+            pq_cfg
+                .clone()
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
+        )
+        .with_test_relay_client(relay.clone());
         let d2_app =
             MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", classical_cfg)
                 .with_test_relay_client(relay.clone());
         let bob_app =
-            MarmotApp::with_relay_and_config(dirs[2].path(), "wss://relay.example", pq_cfg)
+            MarmotApp::with_relay_and_config(dirs[2].path(), "wss://relay.example", pq_cfg.clone())
                 .with_test_relay_client(relay.clone());
         remember_test_member_inbox(&d1_app, &alice_id, "wss://relay.example");
         remember_test_member_inbox(&d2_app, &alice_id, "wss://relay.example");
@@ -2328,6 +2335,14 @@ mod linked_sibling_selection {
             DEFAULT_CIPHERSUITE_ID,
         )
         .await;
+        drop(d1);
+        drop(d1_app);
+        let d1_app =
+            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg)
+                .with_test_relay_client(relay.clone());
+        remember_test_member_inbox(&d1_app, &alice_id, "wss://relay.example");
+        remember_test_member_inbox(&d1_app, &bob.account_id_hex, "wss://relay.example");
+        let mut d1 = boxed(|| d1_app.client("alice")).await.unwrap();
 
         let bob_members = [bob.account_id_hex.as_str()];
         let chat = boxed(|| d1.create_group("with classical sibling", &bob_members))
