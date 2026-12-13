@@ -337,9 +337,24 @@ impl AppClient {
     /// (`foundation/key-packages.md#selection-and-lifecycle` step 3), intersected
     /// with the suites advertised by every non-excluded linked own-account sibling
     /// leaf in the trusted device group (`features/device-group.md#creating-a-chat`).
+    /// Classical suites only while push holds post-quantum groups back
+    /// ([`AppClient::post_quantum_push_hold`]) and a classical suite is configured.
     pub(super) fn founding_candidate_ciphersuites(&mut self, relays: &[String]) -> Vec<u16> {
-        let preferred =
+        let mut preferred =
             marmot_session::preferred_ciphersuite_ids(&self.runtime.supported_ciphersuite_ids());
+        if preferred
+            .iter()
+            .any(|&suite| !marmot_session::is_post_quantum_ciphersuite_id(suite))
+            && let Some(reason) = self.post_quantum_push_hold()
+        {
+            preferred.retain(|&suite| !marmot_session::is_post_quantum_ciphersuite_id(suite));
+            tracing::info!(
+                target: "marmot_app::client::push_v2_readiness",
+                method = "founding_candidate_ciphersuites",
+                reason,
+                "a new group founds on a classical suite"
+            );
+        }
         if preferred.len() <= 1
             || !self.app.device_groups_enabled()
             || !cgka_traits::app_components::valid_sibling_welcome_relays(relays)

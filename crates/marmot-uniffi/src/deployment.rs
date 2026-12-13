@@ -1,7 +1,7 @@
 //! The deployment record a host passes at construction. It mirrors
 //! `marmot_app::MarmotDeployment`.
 
-use marmot_app::{MarmotDeployment, OpenRankingProvider, RelayEventLimit};
+use marmot_app::{MarmotDeployment, OpenRankingProvider, PushServerKem, RelayEventLimit};
 
 /// An Open Ranking pubkey-search endpoint and the relays that hydrate its
 /// results into signed kind-0 profiles. With no profile relay the tier is off.
@@ -16,6 +16,15 @@ pub struct OpenRankingProviderFfi {
 pub struct RelayEventLimitFfi {
     pub relay: String,
     pub max_event_bytes: u64,
+}
+
+/// One push server's `marmot-push-v2` (`0x647a`) public key, as the server
+/// publishes it, in hex. A key that does not hash to its key id is dropped.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PushServerKemFfi {
+    pub server_pubkey_hex: String,
+    pub server_kem_pk_hex: String,
+    pub server_key_id_hex: String,
 }
 
 /// The services and identifiers one deployment's users rely on. Start from
@@ -57,6 +66,14 @@ pub struct MarmotDeploymentFfi {
     /// keeps the smaller limit.
     #[uniffi(default = [])]
     pub relay_event_limits: Vec<RelayEventLimitFfi>,
+    /// The `marmot-push-v2` key of each push server the deployment vouches
+    /// for. A device registered with a listed server encrypts its token to
+    /// that key with no `set_push_server_kem_public_key` call; a key set that
+    /// way wins. A device registered with a server it has no key for founds
+    /// and automatically upgrades groups on a classical suite, since a
+    /// post-quantum group takes push v2 only.
+    #[uniffi(default = [])]
+    pub push_server_kems: Vec<PushServerKemFfi>,
 }
 
 impl From<MarmotDeployment> for MarmotDeploymentFfi {
@@ -81,6 +98,15 @@ impl From<MarmotDeployment> for MarmotDeploymentFfi {
                 .map(|limit| RelayEventLimitFfi {
                     relay: limit.relay,
                     max_event_bytes: limit.max_event_bytes,
+                })
+                .collect(),
+            push_server_kems: deployment
+                .push_server_kems
+                .into_iter()
+                .map(|kem| PushServerKemFfi {
+                    server_pubkey_hex: kem.server_pubkey_hex,
+                    server_kem_pk_hex: kem.server_kem_pk_hex,
+                    server_key_id_hex: kem.server_key_id_hex,
                 })
                 .collect(),
         }
@@ -109,6 +135,15 @@ impl From<MarmotDeploymentFfi> for MarmotDeployment {
                     max_event_bytes: limit.max_event_bytes,
                 })
                 .collect(),
+            push_server_kems: deployment
+                .push_server_kems
+                .into_iter()
+                .map(|kem| PushServerKem {
+                    server_pubkey_hex: kem.server_pubkey_hex,
+                    server_kem_pk_hex: kem.server_kem_pk_hex,
+                    server_key_id_hex: kem.server_key_id_hex,
+                })
+                .collect(),
         }
         .normalize()
     }
@@ -116,8 +151,8 @@ impl From<MarmotDeploymentFfi> for MarmotDeployment {
 
 /// White Noise's deployment: its recovery relays, discovery indexers, media
 /// and image servers, Vertex Open Ranking, moderation label namespace,
-/// keychain service `com.marmot.whitenoise` and its relays' 2 MiB event
-/// limit.
+/// keychain service `com.marmot.whitenoise`, its relays' 2 MiB event
+/// limit and its staging push server's `marmot-push-v2` key.
 /// White Noise apps pass it to every constructor.
 #[uniffi::export]
 pub fn marmot_deployment_white_noise() -> MarmotDeploymentFfi {

@@ -1846,6 +1846,96 @@ async fn push_v2_anti_downgrade_rejects_v1_in_strict_groups() {
     assert!(decrypt_v1_trigger_tokens(&relay, from, &server).is_empty());
 }
 
+/// mdk#4236: a device registered with a server its deployment lists encrypts
+/// its token to the deployment's key with no host call, so a push-v2-only
+/// group delivers it; a key the host pins wins over the deployment's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_v2_deployment_key_reaches_v2_only_groups_and_a_pinned_key_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (deployed_sk, deployed_pk) = derive_test_xwing_keypair(0x91);
+    let (pinned_sk, pinned_pk) = derive_test_xwing_keypair(0x92);
+    let deployment = MarmotDeployment {
+        push_server_kems: vec![crate::PushServerKem {
+            server_pubkey_hex: server_hex.clone(),
+            server_kem_pk_hex: hex::encode(&deployed_pk),
+            server_key_id_hex: hex::encode(
+                notifications::push_v2::push_v2_server_key_id(&deployed_pk).unwrap(),
+            ),
+        }],
+        ..MarmotDeployment::white_noise()
+    };
+    let app = app_at_with_config(
+        &dir,
+        relay.clone(),
+        default_cfg()
+            .with_require_push_v2_only(true)
+            .with_deployment(deployment),
+    );
+
+    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
+    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let group = alice
+        .client
+        .create_group("deployment kem", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .expect("group");
+    let group_hex = hex::encode(group.as_slice());
+    bob.join(&relay, &group).await;
+    bob.self_update(&group).await;
+
+    // The host registers with no key, as White Noise's apps do.
+    app.set_native_push_enabled("bob", true).unwrap();
+    bob.client
+        .upsert_and_share_push_registration(
+            PushPlatform::Apns,
+            &"07".repeat(32),
+            &server_hex,
+            Some(RELAY.to_owned()),
+        )
+        .await
+        .unwrap();
+    alice.deliver(&relay).await;
+    assert_eq!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .len(),
+        1,
+        "the deployment's key lets the v2-only group take Bob's token"
+    );
+    let from = relay.published_events.lock().unwrap().len();
+    alice.client.send(&group, b"deployed").await.unwrap();
+    assert_eq!(
+        decrypt_v2_trigger_tokens(&relay, from, &server, &[(&deployed_sk, &deployed_pk)]),
+        vec![(PushPlatform::Apns, vec![0x07_u8; 32])]
+    );
+
+    bob.client
+        .set_push_server_kem_public_key(&server_hex, &pinned_pk)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.push_server_kem_config("bob", &server_hex)
+            .unwrap()
+            .expect("pinned key")
+            .server_kem_pk,
+        pinned_pk
+    );
+    alice.deliver(&relay).await;
+    let from = relay.published_events.lock().unwrap().len();
+    alice.client.send(&group, b"pinned").await.unwrap();
+    assert_eq!(
+        decrypt_v2_trigger_tokens(&relay, from, &server, &[(&pinned_sk, &pinned_pk)]),
+        vec![(PushPlatform::Apns, vec![0x07_u8; 32])],
+        "Bob re-shares under the key the host pinned"
+    );
+}
+
 #[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_v2_pq_ciphersuite_enforces_strict_anti_downgrade() {

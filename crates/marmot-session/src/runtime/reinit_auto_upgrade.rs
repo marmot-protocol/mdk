@@ -170,10 +170,39 @@ where
         self.reinit_auto_upgrade_tiers
     }
 
+    /// Hold automatic upgrades to a post-quantum suite for `reason`, or lift
+    /// the hold with `None`. While held, no group gets a post-quantum target
+    /// and a schedule toward one is dropped; the first recheck after the hold
+    /// lifts schedules it again. `reason` is a privacy-safe code for logs.
+    pub fn set_post_quantum_upgrade_hold(&mut self, reason: Option<&'static str>) {
+        if self.post_quantum_upgrade_hold == reason {
+            return;
+        }
+        self.post_quantum_upgrade_hold = reason;
+        match reason {
+            Some(reason) => tracing::info!(
+                target: TRACE_TARGET,
+                method = "set_post_quantum_upgrade_hold",
+                reason,
+                "automatic post-quantum upgrades held"
+            ),
+            None => tracing::info!(
+                target: TRACE_TARGET,
+                method = "set_post_quantum_upgrade_hold",
+                "automatic post-quantum upgrades no longer held"
+            ),
+        }
+    }
+
     /// The strongest configured ciphersuite `group_ciphersuite` may upgrade
-    /// to, if any.
+    /// to, if any, and none post-quantum while the host holds those.
     fn reinit_auto_upgrade_target(&self, group_ciphersuite: u16) -> Option<u16> {
-        reinit_upgrade_target(group_ciphersuite, &self.session.supported_ciphersuite_ids())
+        reinit_upgrade_target(group_ciphersuite, &self.session.supported_ciphersuite_ids()).filter(
+            |target| {
+                self.post_quantum_upgrade_hold.is_none()
+                    || !crate::is_post_quantum_ciphersuite_id(*target)
+            },
+        )
     }
 
     /// The schedule `group_id` should have now, or `None` when this device

@@ -896,6 +896,26 @@ mod reinit_auto_upgrade {
         assert_eq!(schedule.due_at, Timestamp(noticed + REINIT_DELAY_SECS));
     }
 
+    /// A host's post-quantum hold (mdk#4236) keeps a ready direct message on
+    /// its suite, and the next recheck after the hold lifts schedules it.
+    #[tokio::test]
+    async fn a_post_quantum_hold_keeps_a_ready_group_until_it_lifts() {
+        let mut fixture = upgradable_direct_message(V3Accounts::default()).await;
+        fixture
+            .alice
+            .runtime
+            .set_post_quantum_upgrade_hold(Some("push_v2_server_kem_missing"));
+        assert_no_upgrade(&mut fixture).await;
+
+        let group_id = fixture.group_id.clone();
+        fixture.alice.runtime.set_post_quantum_upgrade_hold(None);
+        let noticed = REINIT_START + 20 * REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
+        assert_eq!(schedule.target_ciphersuite, REINIT_PQ_SUITE);
+    }
+
     /// The countdown is durable: a device restarted mid-countdown keeps its
     /// due time and sends the request then, not a new delay later.
     #[tokio::test]

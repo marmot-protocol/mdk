@@ -93,7 +93,8 @@ mod client;
 mod config;
 mod deployment;
 pub use deployment::{
-    MarmotDeployment, NEUTRAL_KEYCHAIN_SERVICE_NAME, OpenRankingProvider, RelayEventLimit,
+    MarmotDeployment, NEUTRAL_KEYCHAIN_SERVICE_NAME, OpenRankingProvider, PushServerKem,
+    RelayEventLimit,
 };
 pub mod conversation_presentation;
 mod conversions;
@@ -5087,6 +5088,9 @@ impl MarmotApp {
         Ok(stored_push_registration_from_account(stored)?.registration)
     }
 
+    /// The `marmot-push-v2` key this account encrypts its token to for
+    /// `server_pubkey_hex`: the one the host pinned, else the deployment's
+    /// ([`MarmotDeployment::push_server_kems`]).
     pub fn push_server_kem_config(
         &self,
         account_ref: &str,
@@ -5097,11 +5101,14 @@ impl MarmotApp {
         let normalized = PublicKey::parse(server_pubkey_hex)
             .map_err(|_| AppError::InvalidPushServer("server pubkey must be valid".into()))?
             .to_hex();
-        let config = self
+        let pinned = self
             .account_storage(&account.label)?
             .app_storage()
             .push_server_kem_config(&normalized)?;
-        Ok(config.map(push_server_kem_config_from_account))
+        Ok(match pinned {
+            Some(pinned) => Some(push_server_kem_config_from_account(pinned)),
+            None => self.inner.config.deployment.push_server_kem(&normalized),
+        })
     }
 
     pub fn set_push_server_kem_public_key(

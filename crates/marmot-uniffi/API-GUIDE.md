@@ -2197,7 +2197,7 @@ Inspect group push-routing debug information; do not log sensitive identifiers i
 
 **Current.**
 
-Read the stored `marmot-push-v2` authenticated server KEM configuration (`MLKEM768-X25519`, `0x647a`) bound to `server_pubkey_hex`, returning `None` when none is configured.
+Read the `marmot-push-v2` authenticated server KEM configuration (`MLKEM768-X25519`, `0x647a`) bound to `server_pubkey_hex`: the key the host set, else the deployment's `push_server_kems` entry (with `updated_at_ms` 0), else `None`.
 
 ### `Marmot::set_push_server_kem_public_key`
 
@@ -3233,7 +3233,7 @@ A deployment with no services: recovery requires every relay on a route, onboard
 
 **Current free function.** Generated Swift/Kotlin name: `marmotDeploymentWhiteNoise`. **C:** `marmot_deployment_white_noise`.
 
-White Noise's deployment: its recovery relays, discovery indexers, media and image servers, Vertex Open Ranking, moderation label namespace and keychain service `com.marmot.whitenoise`. White Noise apps pass it to every constructor. Keep `keychain_service` unchanged for an existing install, or its account secrets are stranded.
+White Noise's deployment: its recovery relays, discovery indexers, media and image servers, Vertex Open Ranking, moderation label namespace, keychain service `com.marmot.whitenoise`, its relays' 2 MiB event limit and its staging push server's `marmot-push-v2` key. White Noise apps pass it to every constructor. Keep `keychain_service` unchanged for an existing install, or its account secrets are stranded.
 
 </details>
 

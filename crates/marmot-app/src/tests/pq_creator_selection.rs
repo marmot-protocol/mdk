@@ -667,6 +667,65 @@ mod pq_suite_selection {
         );
     }
 
+    /// mdk#4236: a device registered with a push server it holds no
+    /// `marmot-push-v2` key for founds on a classical suite, since a
+    /// post-quantum group would drop its push; once it holds the key it founds
+    /// post-quantum again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pq_creator_founds_classical_while_its_push_server_key_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        home.create_account("alice").unwrap();
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]),
+        )
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut alice = app.client("alice").await.unwrap();
+        let server_hex = Keys::generate().public_key().to_hex();
+        app.set_native_push_enabled("alice", true).unwrap();
+        app.upsert_push_registration(
+            "alice",
+            crate::PushPlatform::Apns,
+            &"0a".repeat(32),
+            &server_hex,
+            None,
+        )
+        .unwrap();
+        let held = alice
+            .create_group("held", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("group created");
+        assert_eq!(
+            alice.runtime.group_ciphersuite_id(&held).unwrap(),
+            DEFAULT_CIPHERSUITE_ID
+        );
+
+        // Any valid key: this test never decrypts.
+        let kem_pk =
+            hex::decode(&MarmotDeployment::white_noise().push_server_kems[0].server_kem_pk_hex)
+                .unwrap();
+        alice
+            .set_push_server_kem_public_key(&server_hex, &kem_pk)
+            .await
+            .unwrap();
+        let released = alice
+            .create_group("released", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("group created");
+        assert_eq!(
+            alice.runtime.group_ciphersuite_id(&released).unwrap(),
+            PQ_128_ID
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pq_direct_conversation_create_round_trip_reuse_and_invite_suite_pinning() {
         let dirs: [tempfile::TempDir; 6] = std::array::from_fn(|_| tempfile::tempdir().unwrap());

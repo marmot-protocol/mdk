@@ -493,6 +493,14 @@ none, and a call that returns relay errors then fails with `EventTooLarge`
 its own size refusal reaches such a call as the same error. A group create or invite whose Welcome fits none of an
 invitee's inbox relays fails the same way before anything is created or sent.
 
+`pushServerKems` lists each push server's `marmot-push-v2` key (`0x647a`) as the server publishes it: its Nostr
+pubkey, KEM public key and key id, in hex. A key that does not hash to its key id is dropped. A device registered
+with a listed server encrypts its token to that key with no `setPushServerKemPublicKey` call; a key set that way wins
+(see [push v2](#push-v2-server-kem-configuration)). The White Noise preset lists its staging push server only, until its production
+server serves push v2. A post-quantum group takes push v2 only, so while native push is registered with a server the
+device has no key for, the device founds new groups on a classical suite and holds its automatic post-quantum
+upgrades, logging the reason `push_v2_server_kem_missing`.
+
 ```swift
 let options = MarmotOptions(clientName: "whitenoise", deployment: marmotDeploymentWhiteNoise())
 let marmot = try Marmot.newWithConfiguration(
@@ -2670,4 +2678,4 @@ When a non-device group upgrades across an authenticated MLS `ReInit` (`G_old ->
 
 ## Push v2 server KEM configuration
 
-To publish `marmot-push-v2` token records (`0x647a` `MLKEM768-X25519` encrypted tokens signed under `LeafNode.signature_key`), hosts supply an application-authenticated `1,216`-byte `server_kem_pk` bound to `server_pubkey_hex` via `set_push_server_kem_public_key` or inline via `upsert_push_registration_v2`. MDK derives and persists `server_key_id_hex`, fails closed on unauthenticated/malformed key lengths, re-queues group shares automatically on key rotation, and falls back to `marmot-push-v1` only in coexistence groups that do not require `0x8011` or post-quantum ciphersuites. Never supply peer- or relay-supplied KEM keys that have not been authenticated to `server_pubkey_hex`.
+To publish `marmot-push-v2` token records (`0x647a` `MLKEM768-X25519` encrypted tokens signed under `LeafNode.signature_key`), hosts supply an application-authenticated `1,216`-byte `server_kem_pk` bound to `server_pubkey_hex` via `set_push_server_kem_public_key` or inline via `upsert_push_registration_v2`, or list it in the deployment's [`pushServerKems`](#deployment), which a key set either way overrides. MDK derives and persists `server_key_id_hex`, fails closed on unauthenticated/malformed key lengths, re-queues group shares automatically on key rotation, and falls back to `marmot-push-v1` only in coexistence groups that do not require `0x8011` or post-quantum ciphersuites. Never supply peer- or relay-supplied KEM keys that have not been authenticated to `server_pubkey_hex`.

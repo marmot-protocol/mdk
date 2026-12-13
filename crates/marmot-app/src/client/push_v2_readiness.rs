@@ -13,6 +13,13 @@
 //! and takes the engine default (mdk#4235). Chat creates only: an account's
 //! device group takes the engine default and requires `0x8011` when every
 //! linked device carries it.
+//!
+//! A post-quantum group takes push v2 only, so it can deliver this device's
+//! token only once this device holds its push server's `marmot-push-v2` key.
+//! While it is registered with a server it holds no key for, it founds new
+//! groups on a classical suite and its automatic upgrades wait
+//! ([`AppClient::post_quantum_push_hold`], mdk#4236), rather than trade working
+//! push for post-quantum.
 
 use cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID;
 use cgka_traits::capabilities::Feature;
@@ -23,6 +30,12 @@ use super::AppClient;
 use crate::AppError;
 
 const TRACE_TARGET: &str = "marmot_app::client::push_v2_readiness";
+
+/// Hold reason: this device is registered with a push server whose
+/// `marmot-push-v2` key it does not hold.
+const PUSH_V2_SERVER_KEM_MISSING: &str = "push_v2_server_kem_missing";
+/// Hold reason: this device's push registration could not be read.
+const PUSH_V2_READINESS_UNREADABLE: &str = "push_v2_readiness_unreadable";
 
 /// The optional feature that pins `0x8009` as the group's account proof.
 pub(crate) const ACCOUNT_IDENTITY_PROOF_V2_FEATURE: Feature = Feature("account-identity-proof-v2");
@@ -83,6 +96,41 @@ impl CreatePushV2Readiness {
 }
 
 impl AppClient {
+    /// Why this device holds post-quantum groups back, if it does: native
+    /// push is on and registered with a server this device has no
+    /// `marmot-push-v2` key for, pinned or from the deployment. A registration
+    /// that cannot be read holds too, since the hold is what keeps push
+    /// working.
+    pub(crate) fn post_quantum_push_hold(&self) -> Option<&'static str> {
+        match self.push_v2_server_kem_missing() {
+            Ok(false) => None,
+            Ok(true) => Some(PUSH_V2_SERVER_KEM_MISSING),
+            Err(error) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "post_quantum_push_hold",
+                    error_kind = error.privacy_safe_kind(),
+                    "push readiness unreadable; post-quantum groups held"
+                );
+                Some(PUSH_V2_READINESS_UNREADABLE)
+            }
+        }
+    }
+
+    fn push_v2_server_kem_missing(&self) -> Result<bool, AppError> {
+        let label = &self.state.label;
+        if !self.app.notification_settings(label)?.native_push_enabled {
+            return Ok(false);
+        }
+        let Some(stored) = self.app.stored_push_registration(label)? else {
+            return Ok(false);
+        };
+        Ok(self
+            .app
+            .push_server_kem_config(label, &stored.registration.server_pubkey_hex)?
+            .is_none())
+    }
+
     /// Pin `{0x8009}` for a founding create in the classical `ciphersuite`
     /// whose founding KeyPackages are `members` when the engine would
     /// otherwise require `{0x8011}` and so forbid push v1 (see the module
