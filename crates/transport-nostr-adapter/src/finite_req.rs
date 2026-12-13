@@ -172,6 +172,9 @@ pub struct FiniteReply {
     /// Its EOSE carried NIP-67 `auth`: the relay may hold back stored events
     /// until the client authenticates, so the reply proves nothing absent.
     pub auth: bool,
+    /// Whether this request's own REQ frame was written to the relay socket
+    /// (`Binding::Sent`), independent of sibling requests on the same socket.
+    pub req_sent: bool,
     pub end: FiniteEnd,
 }
 
@@ -201,6 +204,7 @@ impl FiniteReply {
             fetched_bytes: self.fetched_bytes + retry.fetched_bytes,
             more: retry.more,
             auth: retry.auth,
+            req_sent: self.req_sent || retry.req_sent,
             end: retry.end,
             ..self
         }
@@ -218,6 +222,7 @@ impl FiniteReply {
             fetched_bytes: 0,
             more: false,
             auth: false,
+            req_sent: false,
             end,
         }
     }
@@ -276,6 +281,12 @@ struct Registry {
     /// after [`FiniteRequests::begin_shutdown`] or missed by `join_shutdown`.
     cleanup: Mutex<Vec<JoinHandle<()>>>,
     shutdown: CancellationToken,
+    /// When true (`FiniteRequests::install_single_connection`, used for
+    /// `reconnect(false)` pooled sockets), the first connection drop cancels
+    /// `single_disconnected` and ends every unsent request immediately instead
+    /// of waiting for an SDK reconnect that will never happen.
+    single_connection: bool,
+    single_disconnected: CancellationToken,
 }
 
 /// Shared kept-event and queued-frame budget for one [`FiniteRequests::sharing`]
@@ -364,7 +375,7 @@ impl SharedBudget {
             if cancel.is_cancelled() {
                 return Err(FiniteEnd::Cancelled);
             }
-            if registry.is_shutting_down() {
+            if registry.is_shutting_down() || registry.is_single_disconnected() {
                 return Err(FiniteEnd::Disconnected);
             }
             let has_group_permit = self
@@ -403,6 +414,9 @@ impl SharedBudget {
                 biased;
                 () = cancel.cancelled() => return Err(FiniteEnd::Cancelled),
                 () = registry.shutdown.cancelled() => return Err(FiniteEnd::Disconnected),
+                () = registry.single_disconnected.cancelled(), if registry.single_connection => {
+                    return Err(FiniteEnd::Disconnected);
+                }
                 () = &mut deadline_sleep => return Err(FiniteEnd::Busy),
                 guard = self.init_lock.lock() => guard,
             };
@@ -516,7 +530,7 @@ impl QueueBudget {
         if cancel.is_cancelled() {
             return Err(FiniteEnd::Cancelled);
         }
-        if registry.is_shutting_down() {
+        if registry.is_shutting_down() || registry.is_single_disconnected() {
             return Err(FiniteEnd::Disconnected);
         }
         // Clamp an individual oversized request to `self.capacity` so it runs
@@ -551,7 +565,7 @@ impl QueueBudget {
             if cancel.is_cancelled() {
                 return Err(FiniteEnd::Cancelled);
             }
-            if registry.is_shutting_down() {
+            if registry.is_shutting_down() || registry.is_single_disconnected() {
                 return Err(FiniteEnd::Disconnected);
             }
             {
@@ -577,6 +591,9 @@ impl QueueBudget {
                 // is sent is local backpressure (`Busy`), never a relay timeout.
                 () = &mut admit_sleep => return Err(FiniteEnd::Busy),
                 () = registry.shutdown.cancelled() => return Err(FiniteEnd::Disconnected),
+                () = registry.single_disconnected.cancelled(), if registry.single_connection => {
+                    return Err(FiniteEnd::Disconnected);
+                }
                 () = budget_notified => {}
             }
         }
@@ -714,12 +731,34 @@ impl Slot {
         }
     }
 
-    fn end_from_wire(&self, connection: u64, end: FiniteEnd) {
+    fn end_from_wire(&self, connection: u64, end: FiniteEnd, fail_unsent: bool) {
         let mut state = self.lock();
         if state.binding == Binding::Sent(connection) && state.end.is_none() {
             state.end = Some(end);
             drop(state);
             self.ready.notify_one();
+        } else if fail_unsent && state.binding == Binding::Unsent && state.end.is_none() {
+            state.binding = Binding::Retired;
+            state.end = Some(end);
+            drop(state);
+            self.ready.notify_one();
+        }
+    }
+
+    /// Atomically retire an unsent slot so a late `DivertTransport::sending`
+    /// cannot put its REQ on the wire, returning `true` if no REQ went out.
+    fn cancel_if_unsent(&self) -> bool {
+        let mut state = self.lock();
+        match state.binding {
+            Binding::Unsent => {
+                state.binding = Binding::Retired;
+                if state.end.is_none() {
+                    state.end = Some(FiniteEnd::Disconnected);
+                }
+                true
+            }
+            Binding::Retired => true,
+            Binding::Sent(_) => false,
         }
     }
 
@@ -757,6 +796,24 @@ impl Slot {
     }
 }
 
+/// Shared kept-event and queued-frame budget that can be bound across multiple
+/// [`FiniteRequests`] instances participating in one multi-relay read.
+#[derive(Clone)]
+pub struct FiniteSharedBudget(Arc<SharedBudget>);
+
+impl fmt::Debug for FiniteSharedBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FiniteSharedBudget").finish_non_exhaustive()
+    }
+}
+
+impl FiniteSharedBudget {
+    /// Allocate a shared budget of `max_kept_event_bytes`.
+    pub fn new(max_kept_event_bytes: usize) -> Self {
+        Self(Arc::new(SharedBudget::new(max_kept_event_bytes)))
+    }
+}
+
 impl FiniteRequests {
     /// `builder` with finite requests installed under its transport, and
     /// those requests, for a client that is not a `NostrSdkRelayClient`.
@@ -766,15 +823,36 @@ impl FiniteRequests {
         (builder.websocket_transport(transport), finite)
     }
 
+    /// Like [`Self::install`], for a `reconnect(false)` single-connection
+    /// client: once its WebSocket ends, any unsent request fails immediately
+    /// with [`FiniteEnd::Disconnected`] (instead of waiting for a reconnect
+    /// that will never occur), while requests whose REQ already went out still
+    /// drain buffered frames before ending.
+    pub fn install_single_connection(builder: ClientBuilder) -> (ClientBuilder, Self) {
+        let finite =
+            Self::for_builder_with_budget_and_mode(&builder, GLOBAL_QUEUE_BUDGET.clone(), true);
+        let transport = Arc::new(finite.transport(builder.websocket_transport.clone()));
+        (builder.websocket_transport(transport), finite)
+    }
+
+    /// Whether a [`Self::install_single_connection`] client's connection has
+    /// ended. Always `false` for non-single-connection clients.
+    pub fn is_single_connection_disconnected(&self) -> bool {
+        self.0.is_single_disconnected()
+    }
+
     /// These requests, keeping at most `max_kept_event_bytes` of events
     /// between every request made through the copy returned: one read's
     /// budget, however its relays' replies divide it. A request that would
     /// keep more ends [`FiniteEnd::ByteLimit`].
     pub fn sharing(&self, max_kept_event_bytes: usize) -> Self {
-        Self(
-            self.0.clone(),
-            Some(Arc::new(SharedBudget::new(max_kept_event_bytes))),
-        )
+        self.with_shared_budget(&FiniteSharedBudget::new(max_kept_event_bytes))
+    }
+
+    /// These requests bound to an existing [`FiniteSharedBudget`] shared with
+    /// sibling per-relay clients in the same query.
+    pub fn with_shared_budget(&self, budget: &FiniteSharedBudget) -> Self {
+        Self(self.0.clone(), Some(budget.0.clone()))
     }
 
     /// The finite requests of the client `builder` builds, under its
@@ -784,6 +862,14 @@ impl FiniteRequests {
     }
 
     fn for_builder_with_budget(builder: &ClientBuilder, queue_budget: Arc<QueueBudget>) -> Self {
+        Self::for_builder_with_budget_and_mode(builder, queue_budget, false)
+    }
+
+    fn for_builder_with_budget_and_mode(
+        builder: &ClientBuilder,
+        queue_budget: Arc<QueueBudget>,
+        single_connection: bool,
+    ) -> Self {
         Self(
             Arc::new(Registry {
                 can_authenticate: builder.authenticator.is_some(),
@@ -802,6 +888,8 @@ impl FiniteRequests {
                 verified: Mutex::default(),
                 cleanup: Mutex::default(),
                 shutdown: CancellationToken::new(),
+                single_connection,
+                single_disconnected: CancellationToken::new(),
             }),
             None,
         )
@@ -1029,7 +1117,7 @@ impl FiniteRequests {
         if cancel.is_cancelled() {
             return FiniteReply::ended(FiniteEnd::Cancelled);
         }
-        if self.0.is_shutting_down() {
+        if self.0.is_shutting_down() || self.0.is_single_disconnected() {
             return FiniteReply::ended(FiniteEnd::Disconnected);
         }
         // Expiry before local queue admission reports `FiniteEnd::Busy` (never
@@ -1082,7 +1170,7 @@ impl FiniteRequests {
         // spawn time: the SDK queues a REQ under its relay's subscription lock,
         // so a caller that stops polling does not hold up live frames, and
         // `shutdown()` cannot miss an in-flight send task on any scheduler.
-        let (send_tx, send_rx) = oneshot::channel();
+        let (send_tx, mut send_rx) = oneshot::channel();
         let spawned = self.0.spawn_cleanup(&tokio::runtime::Handle::current(), {
             let relay = relay.clone();
             async move {
@@ -1097,7 +1185,23 @@ impl FiniteRequests {
                 () = cancel.cancelled() => Err(FiniteEnd::Cancelled),
                 () = &mut deadline => Err(FiniteEnd::TimedOut),
                 () = self.0.shutdown.cancelled() => Err(FiniteEnd::Disconnected),
-                queued = send_rx => match queued {
+                () = self.0.single_disconnected.cancelled(), if self.0.single_connection => {
+                    if slot.cancel_if_unsent() {
+                        Err(FiniteEnd::Disconnected)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => Err(FiniteEnd::Cancelled),
+                            () = &mut deadline => Err(FiniteEnd::TimedOut),
+                            () = self.0.shutdown.cancelled() => Err(FiniteEnd::Disconnected),
+                            queued = &mut send_rx => match queued {
+                                Ok(true) => Ok(()),
+                                _ => Err(FiniteEnd::SetupFailed),
+                            },
+                        }
+                    }
+                }
+                queued = &mut send_rx => match queued {
                     Ok(true) => Ok(()),
                     _ => Err(FiniteEnd::SetupFailed),
                 },
@@ -1147,13 +1251,13 @@ impl FiniteRequests {
                 }
             },
         };
-        let unread = registered.retire().await;
+        let (req_sent, unread) = registered.retire().await;
         if !read_to_end {
             collector.charge_unread(rest);
             collector.charge_unread(unread.frames);
             collector.fetched_bytes += unread.dropped_event_bytes;
         }
-        collector.reply(end)
+        collector.reply(end, req_sent)
     }
 }
 
@@ -1271,7 +1375,7 @@ impl Registered {
         permit: RequestPermit,
     ) -> Option<Self> {
         let mut requests = registry.requests.lock().unwrap_or_else(|e| e.into_inner());
-        if registry.is_shutting_down() {
+        if registry.is_shutting_down() || registry.is_single_disconnected() {
             return None;
         }
         requests.insert(
@@ -1293,14 +1397,15 @@ impl Registered {
     }
 
     /// Stop taking frames for the request, and close it on the relay if its
-    /// REQ went out. Whatever it had not read yet is returned.
-    async fn retire(mut self) -> Unread {
+    /// REQ went out. Returns whether its REQ was sent and whatever it had not
+    /// read yet.
+    async fn retire(mut self) -> (bool, Unread) {
         let (sent, unread) = self.unregister();
         if sent {
             let close = ClientMessage::close(SubscriptionId::new(&self.id));
             let _ = tokio::time::timeout(FINITE_SHUTDOWN_WAIT, self.relay.send_msg(close)).await;
         }
-        unread
+        (sent, unread)
     }
 
     fn unregister(&mut self) -> (bool, Unread) {
@@ -1521,7 +1626,7 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn reply(self, end: FiniteEnd) -> FiniteReply {
+    fn reply(self, end: FiniteEnd, req_sent: bool) -> FiniteReply {
         FiniteReply {
             events: self.events,
             raw_items: self.raw_items,
@@ -1533,6 +1638,7 @@ impl<'a> Collector<'a> {
             fetched_bytes: self.fetched_bytes,
             more: self.more,
             auth: self.auth,
+            req_sent,
             end,
         }
     }
@@ -1575,6 +1681,10 @@ fn classify(text: &str) -> Inbound {
 impl Registry {
     fn is_shutting_down(&self) -> bool {
         self.shutdown.is_cancelled()
+    }
+
+    fn is_single_disconnected(&self) -> bool {
+        self.single_connection && self.single_disconnected.is_cancelled()
     }
 
     fn spawn_cleanup(
@@ -1657,7 +1767,7 @@ impl Registry {
     /// A frame on `connection` that may have been any request's.
     fn unattributed(&self, connection: u64) {
         for slot in self.slots() {
-            slot.end_from_wire(connection, FiniteEnd::InvalidMessage);
+            slot.end_from_wire(connection, FiniteEnd::InvalidMessage, false);
         }
     }
 
@@ -1682,10 +1792,21 @@ impl Registry {
         true
     }
 
-    /// `connection` ended: so did every request whose REQ went out on it.
+    /// `connection` ended: so did every request whose REQ went out on it, and
+    /// on a `single_connection` client every unsent request too.
     fn disconnected(&self, connection: u64) {
-        for slot in self.slots() {
-            slot.end_from_wire(connection, FiniteEnd::Disconnected);
+        let slots = {
+            let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            if self.single_connection {
+                self.single_disconnected.cancel();
+            }
+            requests
+                .values()
+                .map(|entry| entry.slot.clone())
+                .collect::<Vec<_>>()
+        };
+        for slot in slots {
+            slot.end_from_wire(connection, FiniteEnd::Disconnected, self.single_connection);
         }
     }
 }
@@ -1859,10 +1980,10 @@ mod tests {
             Collector::new(std::slice::from_ref(filter), limits, finite, &relay, &id);
         for frame in frames {
             if let Some(end) = collector.frame(frame).await {
-                return collector.reply(end);
+                return collector.reply(end, true);
             }
         }
-        collector.reply(FiniteEnd::TimedOut)
+        collector.reply(FiniteEnd::TimedOut, true)
     }
 
     async fn collect(filter: &Filter, limits: FiniteLimits, frames: &[String]) -> FiniteReply {
@@ -4041,5 +4162,58 @@ mod tests {
         // Draining `slot_a` via `take()` releases all 80 shared bytes cleanly.
         assert!(slot_a.take().is_ok());
         assert_eq!(shared.queue_used.load(Ordering::Relaxed), 0);
+    }
+
+    /// On a `single_connection` registry, disconnecting `connection` ends a
+    /// sent sibling while preserving its buffered frames AND immediately
+    /// retires an unsent sibling (preventing any late `sending()` from writing
+    /// its REQ) — independent of the sent sibling's REQ having gone out.
+    #[test]
+    fn single_connection_disconnect_ends_unsent_sibling_while_preserving_sent_frames() {
+        let builder = crate::network_proxy::nostr_builder(Ok(None));
+        let (_, finite) = FiniteRequests::install_single_connection(builder);
+        let registry = &finite.0;
+
+        let sent_slot = registry.new_slot(RELAY.to_owned(), limits(10, MAX_FRAME_BYTES), None);
+        let unsent_slot = registry.new_slot(RELAY.to_owned(), limits(10, MAX_FRAME_BYTES), None);
+        {
+            let mut requests = registry.requests.lock().unwrap();
+            requests.insert(
+                "~f1".to_owned(),
+                ActiveRequest {
+                    slot: sent_slot.clone(),
+                    relay: None,
+                },
+            );
+            requests.insert(
+                "~f2".to_owned(),
+                ActiveRequest {
+                    slot: unsent_slot.clone(),
+                    relay: None,
+                },
+            );
+        }
+
+        // Only `~f1`'s REQ reaches the wire on connection 7; `~f2` stays Unsent.
+        assert!(registry.sending(RELAY, 7, r#"["REQ","~f1",{}]"#));
+        sent_slot.receive(7, true, r#"["EVENT","~f1",{}]"#.to_owned());
+
+        // Connection 7 closes before `~f2`'s REQ is written.
+        assert!(!finite.is_single_connection_disconnected());
+        registry.disconnected(7);
+        assert!(finite.is_single_connection_disconnected());
+
+        // Sent sibling keeps its buffered frame, then sees `Disconnected`, and
+        // stays bound as `Sent(7)` so `retire()` reports `req_sent == true`.
+        assert_eq!(sent_slot.lock().binding, Binding::Sent(7));
+        let buffered = sent_slot.take().expect("sent sibling keeps buffered frame");
+        assert_eq!(buffered.len(), 1);
+        assert_eq!(sent_slot.take(), Err(Some(FiniteEnd::Disconnected)));
+
+        // Unsent sibling is retired with `Disconnected` immediately, and a late
+        // `sending()` on connection 7 is suppressed.
+        assert_eq!(unsent_slot.lock().binding, Binding::Retired);
+        assert_eq!(unsent_slot.take(), Err(Some(FiniteEnd::Disconnected)));
+        assert!(!registry.sending(RELAY, 7, r#"["REQ","~f2",{}]"#));
     }
 }

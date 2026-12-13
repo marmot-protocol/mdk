@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
-use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -9,22 +8,21 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use async_wsocket::Message;
 use cgka_traits::TransportEndpoint;
-use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture, stream};
+use futures::{FutureExt, StreamExt};
 use nostr_sdk::authenticator::{Authenticator, SignerAuthenticator};
 use nostr_sdk::prelude::{
     Client as NostrSdkClient, ClientBuilder, Event, EventId, Filter, Kind, PublicKey, RelayMessage,
-    RelayUrl, SingleLetterTag, Timestamp, Url,
+    RelayUrl, SingleLetterTag, Timestamp,
 };
-use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 use transport_nostr_adapter::{
-    FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests, KIND_MARMOT_KEY_PACKAGE,
-    NostrAcquisitionCancellation as CancellationToken, RELAY_REPLAY_PAGE_LIMIT,
+    FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests, FiniteSharedBudget,
+    KIND_MARMOT_KEY_PACKAGE, NostrAcquisitionCancellation as CancellationToken,
+    RELAY_REPLAY_PAGE_LIMIT,
 };
 use transport_nostr_peeler::{NostrPeelerError, NostrTransportEvent, SdkSigner};
 
@@ -447,6 +445,8 @@ struct DirectoryRelayPlaneState {
     inflight_completion: HashMap<DirectoryFetchKey, InflightFetch<DirectoryCompletionResult>>,
     active_tasks: HashMap<u64, JoinHandle<()>>,
     strict_lookups: HashMap<u64, HashMap<RelayUrl, StrictConnection>>,
+    idle_plain: HashMap<RelayUrl, VecDeque<IdlePlainConnection>>,
+    plain_reaper: Option<JoinHandle<()>>,
     active_subscriptions: HashMap<String, DirectorySubscriptionFilter>,
     active_endpoints: HashSet<String>,
     auth_required: HashSet<(String, String)>,
@@ -463,6 +463,118 @@ impl DirectoryRelayPlaneState {
     fn alloc_id(&mut self) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
         self.next_id
+    }
+
+    fn idle_plain_count(&self) -> usize {
+        self.idle_plain.values().map(VecDeque::len).sum()
+    }
+
+    fn earliest_plain_expiry_locked(&self) -> Option<Instant> {
+        self.idle_plain
+            .values()
+            .flat_map(VecDeque::iter)
+            .map(|entry| entry.returned_at + PLAIN_CONNECTION_IDLE_TTL)
+            .min()
+    }
+
+    fn prune_expired_plain_locked(&mut self, now: Instant) -> Vec<StrictConnection> {
+        let mut evicted = Vec::new();
+        self.idle_plain.retain(|_, queue| {
+            let mut kept = VecDeque::with_capacity(queue.len());
+            while let Some(mut entry) = queue.pop_front() {
+                let expired =
+                    now.saturating_duration_since(entry.returned_at) >= PLAIN_CONNECTION_IDLE_TTL;
+                if expired || entry.connection.is_disconnected() {
+                    entry.connection.client.stop_relays();
+                    evicted.push(entry.connection);
+                } else {
+                    kept.push_back(entry);
+                }
+            }
+            *queue = kept;
+            !queue.is_empty()
+        });
+        evicted
+    }
+
+    fn take_idle_plain_locked(
+        &mut self,
+        relay_url: &RelayUrl,
+        now: Instant,
+    ) -> (Option<StrictConnection>, Vec<StrictConnection>) {
+        let evicted = self.prune_expired_plain_locked(now);
+        let taken = self.idle_plain.get_mut(relay_url).and_then(|queue| {
+            // LIFO: prefer the most recently used live socket.
+            queue.pop_back().map(|entry| entry.connection)
+        });
+        if self
+            .idle_plain
+            .get(relay_url)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.idle_plain.remove(relay_url);
+        }
+        (taken, evicted)
+    }
+
+    fn return_idle_plain_locked(
+        &mut self,
+        relay_url: RelayUrl,
+        mut connection: StrictConnection,
+        now: Instant,
+    ) -> Vec<StrictConnection> {
+        let mut evicted = self.prune_expired_plain_locked(now);
+        if self.shutting_down || connection.is_disconnected() {
+            connection.client.stop_relays();
+            evicted.push(connection);
+            return evicted;
+        }
+        if let Some(queue) = self.idle_plain.get_mut(&relay_url) {
+            while queue.len() >= MAX_IDLE_PLAIN_PER_RELAY {
+                if let Some(mut oldest) = queue.pop_front() {
+                    oldest.connection.client.stop_relays();
+                    evicted.push(oldest.connection);
+                }
+            }
+        }
+        while self.idle_plain_count() >= MAX_IDLE_PLAIN_CONNECTIONS {
+            let oldest_url = self
+                .idle_plain
+                .iter()
+                .filter_map(|(url, queue)| {
+                    queue.front().map(|entry| (url.clone(), entry.returned_at))
+                })
+                .min_by_key(|(_, returned_at)| *returned_at)
+                .map(|(url, _)| url);
+            let Some(oldest_url) = oldest_url else {
+                break;
+            };
+            if let Some(queue) = self.idle_plain.get_mut(&oldest_url)
+                && let Some(mut oldest) = queue.pop_front()
+            {
+                oldest.connection.client.stop_relays();
+                evicted.push(oldest.connection);
+                if queue.is_empty() {
+                    self.idle_plain.remove(&oldest_url);
+                }
+            }
+        }
+        self.idle_plain
+            .entry(relay_url)
+            .or_default()
+            .push_back(IdlePlainConnection {
+                connection,
+                returned_at: now,
+            });
+        evicted
+    }
+}
+
+impl Drop for DirectoryRelayPlaneState {
+    fn drop(&mut self) {
+        if let Some(reaper) = self.plain_reaper.take() {
+            reaper.abort();
+        }
     }
 }
 
@@ -617,6 +729,14 @@ pub trait DirectoryRelayFetcher: Send + Sync {
 pub struct NostrSdkDirectoryRelayFetcher;
 
 const MAX_IDLE_STRICT_CONNECTIONS: usize = 8;
+const MAX_IDLE_PLAIN_CONNECTIONS: usize = 16;
+const MAX_IDLE_PLAIN_PER_RELAY: usize = 4;
+const PLAIN_CONNECTION_IDLE_TTL: Duration = Duration::from_secs(30);
+
+struct IdlePlainConnection {
+    connection: StrictConnection,
+    returned_at: Instant,
+}
 
 #[derive(Clone)]
 struct LookupSocketKey {
@@ -626,6 +746,7 @@ struct LookupSocketKey {
 
 tokio::task_local! {
     static STRICT_LOOKUP: Option<LookupSocketKey>;
+    static PLAIN_POOL: Option<Weak<Mutex<DirectoryRelayPlaneState>>>;
 }
 
 struct LookupSockets<'a> {
@@ -675,6 +796,16 @@ impl ScopedDirectoryClient {
 
     fn from_builder(builder: ClientBuilder) -> Self {
         let (builder, finite) = FiniteRequests::install(builder);
+        Self {
+            client: builder.build(),
+            finite,
+            relays: Vec::new(),
+            shut_down: false,
+        }
+    }
+
+    fn from_builder_single_connection(builder: ClientBuilder) -> Self {
+        let (builder, finite) = FiniteRequests::install_single_connection(builder);
         Self {
             client: builder.build(),
             finite,
@@ -950,9 +1081,10 @@ impl DirectoryRelayPlane {
     /// Cancel all in-flight coalesced directory fetches, notify waiting
     /// callers, and join their supervisor tasks within `wait`.
     pub(crate) async fn shutdown(&self, wait: Duration) {
-        let (plain_waiters, completion_waiters, cancels, handles, idle) = {
+        let (plain_waiters, completion_waiters, cancels, handles, idle, idle_plain, reaper) = {
             let mut state = self.lock_state();
             state.shutting_down = true;
+            let reaper = state.plain_reaper.take();
             let mut cancels = Vec::new();
             let mut plain_waiters = Vec::new();
             for (_, entry) in state.inflight.drain() {
@@ -977,8 +1109,23 @@ impl DirectoryRelayPlane {
                 connection.client.stop_relays();
             }
             let idle = std::mem::take(&mut state.strict_lookups);
-            (plain_waiters, completion_waiters, cancels, handles, idle)
+            for entry in state.idle_plain.values_mut().flat_map(VecDeque::iter_mut) {
+                entry.connection.client.stop_relays();
+            }
+            let idle_plain = std::mem::take(&mut state.idle_plain);
+            (
+                plain_waiters,
+                completion_waiters,
+                cancels,
+                handles,
+                idle,
+                idle_plain,
+                reaper,
+            )
         };
+        if let Some(reaper) = reaper {
+            reaper.abort();
+        }
         for cancel in cancels {
             cancel.cancel();
         }
@@ -995,11 +1142,16 @@ impl DirectoryRelayPlane {
                 let _ = timeout(RELAY_PLANE_TASK_ABORT_WAIT, &mut handle).await;
             }
         }));
-        let idle = futures::future::join_all(idle.into_values().flat_map(|group| {
-            group
-                .into_values()
-                .map(|connection| connection.client.shutdown())
-        }));
+        let idle = futures::future::join_all(
+            idle.into_values()
+                .flat_map(|group| group.into_values())
+                .chain(
+                    idle_plain
+                        .into_values()
+                        .flat_map(|queue| queue.into_iter().map(|entry| entry.connection)),
+                )
+                .map(|connection| connection.client.shutdown()),
+        );
         let _ = tokio::join!(workers, timeout_at(deadline, idle));
     }
 
@@ -1115,11 +1267,15 @@ impl DirectoryRelayPlane {
         &self,
         request: DirectoryFetchRequest,
     ) -> Result<Vec<DirectoryRelayEventRecord>, String> {
+        let pool = Some(Arc::downgrade(&self.state));
         self.coalesce_fetch::<PlainFetchMap, _, _, _>(
             request,
             |fetcher, request, cancel| async move {
-                fetcher
-                    .fetch_directory_events_cancellable(request, cancel)
+                PLAIN_POOL
+                    .scope(
+                        pool,
+                        fetcher.fetch_directory_events_cancellable(request, cancel),
+                    )
                     .await
             },
             Result::is_ok,
@@ -1563,82 +1719,6 @@ impl ScopedDirectoryClient {
         }
         Ok(relay_urls)
     }
-
-    async fn fetch_request_events(
-        &mut self,
-        request: DirectoryFetchRequest,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<DirectoryRelayEventRecord>, String> {
-        let relay_urls = self
-            .connect_relays(parsed_directory_relay_urls(&request.endpoints)?, cancel)
-            .await?;
-
-        let mut queries = futures::stream::iter(request.queries)
-            .map(|query| {
-                let relay_urls = &relay_urls;
-                let client = &*self;
-                async move {
-                    if cancel.is_cancelled() {
-                        return Err(DIRECTORY_FETCH_CANCELLED.to_owned());
-                    }
-                    let filter = directory_query_filter(&query, false)?;
-                    let replies = client
-                        .fetch_each(relay_urls, std::slice::from_ref(&filter), cancel)
-                        .await;
-                    if cancel.is_cancelled() {
-                        return Err(DIRECTORY_FETCH_CANCELLED.to_owned());
-                    }
-                    // A plain lookup cannot say it is partial, and a record a
-                    // cut relay never sent would read as absent: the lookup
-                    // fails instead, which callers treat as unresolved. The
-                    // SDK's own reads skipped an unreadable frame and went on;
-                    // a finite request stops at it, so it cuts the same way.
-                    for reply in replies.iter().flatten() {
-                        match reply.end {
-                            FiniteEnd::Cancelled => {
-                                return Err(DIRECTORY_FETCH_CANCELLED.to_owned());
-                            }
-                            FiniteEnd::ByteLimit => {
-                                return Err(DIRECTORY_READ_OVER_BUDGET.to_owned());
-                            }
-                            FiniteEnd::InvalidMessage => {
-                                return Err(DIRECTORY_READ_UNREADABLE.to_owned());
-                            }
-                            // Plain lookups have no partial-result signal; fail
-                            // explicitly on local deferral rather than silently
-                            // skipping a relay whose records could then read as
-                            // absent.
-                            FiniteEnd::Busy => {
-                                return Err(DIRECTORY_READ_LOCAL_BUSY.to_owned());
-                            }
-                            _ => {}
-                        }
-                    }
-                    // The newest `limit` distinct events any relay sent.
-                    let events = replies
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|reply| reply.events)
-                        .collect::<BTreeSet<_>>();
-                    Ok::<_, String>((query, events))
-                }
-            })
-            .buffered(DIRECTORY_QUERY_CONCURRENCY);
-        let mut records = Vec::new();
-        while let Some(result) = queries.next().await {
-            let (query, events) = result?;
-            for event in events.into_iter().take(query.limit) {
-                let Some(event) = validated_directory_event(&event, &query) else {
-                    continue;
-                };
-                records.push(DirectoryRelayEventRecord {
-                    endpoints: request.endpoints.clone(),
-                    event,
-                });
-            }
-        }
-        Ok(records)
-    }
 }
 
 /// Verified events from one public-event read, whether every requested relay
@@ -1663,12 +1743,13 @@ impl PublicEventFetch {
 
 /// One bounded, anonymous read of public events matching `filters`.
 ///
-/// Uses an owned client like [`DirectoryRelayFetcher::fetch_directory_events`],
-/// so hint relays never join a long-lived pool. Each relay's reply is its own
-/// finite request, verified as it arrives, so the relay behind each copy is
-/// known and a relay's forged copy can neither displace a genuine copy from
-/// another relay nor count toward `max_events`; callers still match every
-/// event against the reference they asked for.
+/// Uses an isolated owned client so hint relays never join a long-lived pool
+/// (unlike plane-managed [`DirectoryRelayFetcher::fetch_directory_events`]
+/// reads, which may reuse short-lived idle sockets for up to 30 s). Each
+/// relay's reply is its own finite request, verified as it arrives, so the
+/// relay behind each copy is known and a relay's forged copy can neither
+/// displace a genuine copy from another relay nor count toward `max_events`;
+/// callers still match every event against the reference they asked for.
 ///
 /// It returns at most `max_events` distinct events, the newest first. A read
 /// with more than that, or a relay that did not connect, did not reach its end
@@ -2015,10 +2096,11 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
         request: DirectoryFetchRequest,
         cancel: CancellationToken,
     ) -> Result<Vec<DirectoryRelayEventRecord>, String> {
-        let mut owned = ScopedDirectoryClient::new();
-        let result = owned.fetch_request_events(request, &cancel).await;
-        owned.shutdown().await;
-        result
+        let pool = PLAIN_POOL
+            .try_with(|state| state.as_ref().and_then(Weak::upgrade))
+            .ok()
+            .flatten();
+        fetch_plain_directory_events(pool, request, cancel).await
     }
 
     async fn fetch_directory_events_with_completion(
@@ -2280,124 +2362,650 @@ fn directory_closed_reason(reason: &str) -> DirectoryInspectionError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrictConnectError {
+    TimedOut,
+    Failed,
+}
+
 struct StrictConnection {
     client: ScopedDirectoryClient,
-    socket: Option<Arc<StrictSocket>>,
-}
-
-#[derive(Debug, Default)]
-struct StrictSocket {
-    closed: CancellationToken,
-    sent_req: AtomicBool,
-}
-
-#[derive(Debug)]
-struct StrictTransport {
-    transport: Arc<dyn WebSocketTransport>,
-    socket: Arc<StrictSocket>,
-}
-
-impl WebSocketTransport for StrictTransport {
-    fn support_ping(&self) -> bool {
-        self.transport.support_ping()
-    }
-
-    fn connect<'a>(
-        &'a self,
-        url: &'a Url,
-        proxy: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<(WebSocketSink, WebSocketStream), nostr_sdk::error::Error>> {
-        Box::pin(async move {
-            let (sink, stream) = self.transport.connect(url, proxy).await?;
-            let socket = self.socket.clone();
-            let sink: WebSocketSink = Box::pin(sink.with_flat_map(move |frame: Message| {
-                if matches!(&frame, Message::Text(json) if json.starts_with("[\"REQ\",")) {
-                    socket.sent_req.store(true, Ordering::Relaxed);
-                }
-                stream::iter([Ok(frame)])
-            }));
-            let guard = self.socket.closed.clone().drop_guard();
-            // The SDK drops the receiver before WebSocket close completes
-            // and before relay status changes.
-            let stream: WebSocketStream = Box::pin(stream.map(move |frame| {
-                let _guard = &guard;
-                frame
-            }));
-            Ok((sink, stream))
-        })
-    }
 }
 
 impl StrictConnection {
     async fn connect(
         relay: &RelayUrl,
-        key: Option<&LookupSocketKey>,
+        pooled: bool,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Option<Self> {
-        let mut builder = super::nostr_builder();
-        let socket = key.map(|_| Arc::new(StrictSocket::default()));
-        if let Some(socket) = &socket {
-            builder.websocket_transport = Arc::new(StrictTransport {
-                transport: builder.websocket_transport,
-                socket: socket.clone(),
-            });
-        }
-        let mut client = ScopedDirectoryClient::from_builder(builder);
-        client
+    ) -> Result<Self, StrictConnectError> {
+        let builder = super::nostr_builder();
+        let mut client = if pooled {
+            ScopedDirectoryClient::from_builder_single_connection(builder)
+        } else {
+            ScopedDirectoryClient::from_builder(builder)
+        };
+        if client
             .client
             .add_relay(relay)
-            .reconnect(key.is_none())
+            .reconnect(!pooled)
             .await
-            .ok()?;
-        client.relays.push(client.client.relay(relay).await.ok()??);
+            .is_err()
+        {
+            client.shutdown().await;
+            return Err(StrictConnectError::Failed);
+        }
+        let Ok(Some(relay_handle)) = client.client.relay(relay).await else {
+            client.shutdown().await;
+            return Err(StrictConnectError::Failed);
+        };
+        client.relays.push(relay_handle);
         let wait =
             DIRECTORY_RELAY_CONNECT_WAIT.min(deadline.saturating_duration_since(Instant::now()));
-        let connected = tokio::select! {
-            biased;
-            () = cancel.cancelled() => false,
-            res = timeout(wait, client.client.try_connect_relay(relay).timeout(wait)) => matches!(res, Ok(Ok(()))),
-        };
-        if !connected {
+        if wait.is_zero() {
             client.shutdown().await;
-            return None;
+            return Err(StrictConnectError::TimedOut);
         }
-        Some(Self { client, socket })
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(StrictConnectError::Failed),
+            res = timeout(wait, client.client.try_connect_relay(relay).timeout(wait)) => match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) if error.kind() == nostr_sdk::prelude::ErrorKind::Timeout => {
+                    Err(StrictConnectError::TimedOut)
+                }
+                Ok(Err(_)) => Err(StrictConnectError::Failed),
+                Err(_) => Err(StrictConnectError::TimedOut),
+            },
+        };
+        if let Err(err) = outcome {
+            client.shutdown().await;
+            return Err(err);
+        }
+        Ok(Self { client })
     }
 
     fn is_disconnected(&self) -> bool {
-        self.socket
-            .as_ref()
-            .is_some_and(|socket| socket.closed.is_cancelled())
+        self.client.finite.is_single_connection_disconnected()
     }
+}
 
-    async fn fetch_reused(
-        &self,
-        socket: &StrictSocket,
-        filters: Vec<Filter>,
-        limits: FiniteLimits,
-        cancel: &CancellationToken,
-    ) -> FiniteReply {
-        socket.sent_req.store(false, Ordering::Relaxed);
-        let attempt = cancel.child_token();
-        let reply = self
-            .client
-            .finite
-            .fetch(&self.client.relays[0], filters, limits, &attempt);
-        tokio::pin!(reply);
-        tokio::select! {
-            biased;
-            result = &mut reply => result,
-            () = socket.closed.cancelled() => {
-                // A sent REQ ends through the collector, which may have
-                // buffered events to verify even after the socket closed.
-                if !socket.sent_req.load(Ordering::Relaxed) {
-                    attempt.cancel();
+async fn shutdown_connections(connections: Vec<StrictConnection>) {
+    if connections.is_empty() {
+        return;
+    }
+    futures::future::join_all(
+        connections
+            .into_iter()
+            .map(|connection| connection.client.shutdown()),
+    )
+    .await;
+}
+
+/// Ensure one lightweight timer task is armed for the earliest idle expiry in
+/// `state.idle_plain`. Holds only a `Weak` reference so dropping the plane
+/// without calling `shutdown()` never leaks the reaper.
+fn schedule_plain_reaper(state: &Arc<Mutex<DirectoryRelayPlaneState>>) {
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.shutting_down {
+        return;
+    }
+    let Some(earliest) = guard.earliest_plain_expiry_locked() else {
+        if let Some(reaper) = guard.plain_reaper.take() {
+            reaper.abort();
+        }
+        return;
+    };
+    if guard
+        .plain_reaper
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished())
+    {
+        return;
+    }
+    let weak = Arc::downgrade(state);
+    guard.plain_reaper = Some(tokio::spawn(async move {
+        let mut wake_at = earliest;
+        loop {
+            tokio::time::sleep_until(wake_at).await;
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            let (expired, next_wake) = {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.shutting_down {
+                    guard.plain_reaper = None;
+                    break;
                 }
-                reply.await
+                let expired = guard.prune_expired_plain_locked(Instant::now());
+                let next_wake = guard.earliest_plain_expiry_locked();
+                if next_wake.is_none() {
+                    guard.plain_reaper = None;
+                }
+                (expired, next_wake)
+            };
+            drop(state);
+            shutdown_connections(expired).await;
+            match next_wake {
+                Some(next) => wake_at = next,
+                None => break,
+            }
+        }
+    }));
+}
+
+struct PlainConnectionSlot {
+    connection: StrictConnection,
+    reused: bool,
+    redialed: bool,
+    generation: u64,
+    healthy: AtomicBool,
+    timed_out: AtomicBool,
+}
+
+struct PlainEndpointConnection {
+    relay_url: RelayUrl,
+    slot: tokio::sync::RwLock<PlainConnectionSlot>,
+}
+
+fn check_plain_reply_terminal(
+    reply: &FiniteReply,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    match reply.end {
+        FiniteEnd::Cancelled if cancel.is_cancelled() => Err(DIRECTORY_FETCH_CANCELLED.to_owned()),
+        FiniteEnd::ByteLimit => Err(DIRECTORY_READ_OVER_BUDGET.to_owned()),
+        FiniteEnd::InvalidMessage => Err(DIRECTORY_READ_UNREADABLE.to_owned()),
+        // Plain lookups have no partial-result signal; fail explicitly on local
+        // deferral rather than silently skipping a relay whose records could
+        // then read as absent.
+        FiniteEnd::Busy => Err(DIRECTORY_READ_LOCAL_BUSY.to_owned()),
+        _ => Ok(()),
+    }
+}
+
+fn reply_keeps_connection_healthy(reply: &FiniteReply) -> bool {
+    !matches!(
+        reply.end,
+        FiniteEnd::Disconnected
+            | FiniteEnd::Cancelled
+            | FiniteEnd::ByteLimit
+            | FiniteEnd::InvalidMessage
+            | FiniteEnd::SetupFailed
+    )
+}
+
+fn plain_reused_reply_needs_redial(
+    reply: &FiniteReply,
+    socket_closed: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    // Plain directory reads are idempotent and do not carry strict absence
+    // proofs, so a zero-byte failure on a reused socket known to have closed
+    // (even after REQ was written) can safely redial once — unlike
+    // `strict_fetch_endpoint`, which restricts redial to pre-REQ failures.
+    // Require evidence of socket closure so a live, silent relay gets a single
+    // read attempt instead of doubling warm lookup latency. Also require zero
+    // bytes so a mid-stream disconnect preserves partial replies without
+    // double-charging `FiniteSharedBudget`.
+    !cancel.is_cancelled()
+        && reply.fetched_bytes == 0
+        && reply.kept_event_bytes == 0
+        && (reply.end == FiniteEnd::Disconnected || socket_closed)
+        && matches!(
+            reply.end,
+            FiniteEnd::Disconnected | FiniteEnd::SetupFailed | FiniteEnd::TimedOut
+        )
+}
+
+async fn read_slot_until<'a>(
+    slot: &'a tokio::sync::RwLock<PlainConnectionSlot>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Option<tokio::sync::RwLockReadGuard<'a, PlainConnectionSlot>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        res = timeout_at(deadline, slot.read()) => res.ok(),
+    }
+}
+
+async fn write_slot_until<'a>(
+    slot: &'a tokio::sync::RwLock<PlainConnectionSlot>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Option<tokio::sync::RwLockWriteGuard<'a, PlainConnectionSlot>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        res = timeout_at(deadline, slot.write()) => res.ok(),
+    }
+}
+
+fn record_plain_slot_reply_health(slot: &PlainConnectionSlot, reply: &FiniteReply) {
+    if !reply_keeps_connection_healthy(reply) {
+        slot.healthy.store(false, Ordering::Release);
+    }
+    if reply.end == FiniteEnd::TimedOut {
+        slot.timed_out.store(true, Ordering::Release);
+    }
+}
+
+async fn fetch_plain_query_on_endpoint(
+    entry: &PlainEndpointConnection,
+    filter: Filter,
+    limits: FiniteLimits,
+    budget: &FiniteSharedBudget,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Option<FiniteReply> {
+    let reply_generation = {
+        let guard = read_slot_until(&entry.slot, deadline, cancel).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let seen_generation = guard.generation;
+        let reused_unredialed = guard.reused && !guard.redialed;
+        if !guard.healthy.load(Ordering::Acquire) {
+            if reused_unredialed {
+                seen_generation
+            } else {
+                return None;
+            }
+        } else {
+            let reply = guard
+                .connection
+                .client
+                .finite
+                .with_shared_budget(budget)
+                .fetch(
+                    &guard.connection.client.relays[0],
+                    vec![filter.clone()],
+                    FiniteLimits {
+                        timeout: limits.timeout.min(remaining),
+                        ..limits
+                    },
+                    cancel,
+                )
+                .await;
+            let should_redial = reused_unredialed
+                && plain_reused_reply_needs_redial(
+                    &reply,
+                    guard.connection.is_disconnected(),
+                    cancel,
+                )
+                && Instant::now() < deadline;
+            if !should_redial {
+                record_plain_slot_reply_health(&guard, &reply);
+                return Some(reply);
+            }
+            seen_generation
+        }
+    };
+    // Coordinate one shared redial across all concurrent sibling queries on
+    // this endpoint so every affected query retries on the replacement socket
+    // instead of silently returning empty records.
+    let mut stale_to_shutdown = None;
+    let recovered = {
+        let mut guard = write_slot_until(&entry.slot, deadline, cancel).await?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if guard.generation == reply_generation && !guard.redialed {
+            guard.redialed = true;
+            match StrictConnection::connect(&entry.relay_url, true, deadline, cancel).await {
+                Ok(fresh) => {
+                    stale_to_shutdown = Some(std::mem::replace(&mut guard.connection, fresh));
+                    guard.reused = false;
+                    guard.generation += 1;
+                    guard.healthy.store(true, Ordering::Release);
+                    guard.timed_out.store(false, Ordering::Release);
+                    true
+                }
+                Err(_) => {
+                    guard.generation += 1;
+                    guard.healthy.store(false, Ordering::Release);
+                    false
+                }
+            }
+        } else {
+            guard.generation > reply_generation && guard.healthy.load(Ordering::Acquire)
+        }
+    };
+    if let Some(mut stale) = stale_to_shutdown {
+        // Stop the stale socket synchronously before detaching client shutdown
+        // so this query's deadline never waits up to `RELAY_PLANE_SHUTDOWN_WAIT`.
+        stale.client.stop_relays();
+        tokio::spawn(stale.client.shutdown());
+    }
+    if !recovered {
+        return None;
+    }
+    let guard = read_slot_until(&entry.slot, deadline, cancel).await?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || !guard.healthy.load(Ordering::Acquire) {
+        return None;
+    }
+    let reply = guard
+        .connection
+        .client
+        .finite
+        .with_shared_budget(budget)
+        .fetch(
+            &guard.connection.client.relays[0],
+            vec![filter],
+            FiniteLimits {
+                timeout: limits.timeout.min(remaining),
+                ..limits
+            },
+            cancel,
+        )
+        .await;
+    record_plain_slot_reply_health(&guard, &reply);
+    Some(reply)
+}
+
+impl PlainEndpointConnection {
+    fn new(relay_url: RelayUrl, connection: StrictConnection, reused: bool) -> Self {
+        Self {
+            relay_url,
+            slot: tokio::sync::RwLock::new(PlainConnectionSlot {
+                connection,
+                reused,
+                redialed: false,
+                generation: 0,
+                healthy: AtomicBool::new(true),
+                timed_out: AtomicBool::new(false),
+            }),
+        }
+    }
+}
+
+fn reply_counts_as_endpoint_answer(reply: &FiniteReply) -> bool {
+    reply.fetched_bytes > 0
+        || !matches!(
+            reply.end,
+            FiniteEnd::Disconnected | FiniteEnd::SetupFailed | FiniteEnd::TimedOut
+        )
+}
+
+#[derive(Clone)]
+enum PlainEndpointState {
+    Connecting,
+    Ready(Arc<PlainEndpointConnection>),
+    Failed(StrictConnectError),
+}
+
+struct PlainEndpointHandle {
+    state: tokio::sync::watch::Receiver<PlainEndpointState>,
+}
+
+impl PlainEndpointHandle {
+    async fn wait_ready_until(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Option<Arc<PlainEndpointConnection>> {
+        let mut rx = self.state.clone();
+        let mut sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+        loop {
+            match &*rx.borrow_and_update() {
+                PlainEndpointState::Ready(entry) => return Some(entry.clone()),
+                PlainEndpointState::Failed(_) => return None,
+                PlainEndpointState::Connecting => {}
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = &mut sleep => return None,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
             }
         }
     }
+}
+
+async fn fetch_plain_directory_events(
+    pool: Option<Arc<Mutex<DirectoryRelayPlaneState>>>,
+    request: DirectoryFetchRequest,
+    cancel: CancellationToken,
+) -> Result<Vec<DirectoryRelayEventRecord>, String> {
+    if cancel.is_cancelled() {
+        return Err(DIRECTORY_FETCH_CANCELLED.to_owned());
+    }
+    let relay_urls = parsed_directory_relay_urls(&request.endpoints)?;
+    let mut prepared_queries = Vec::with_capacity(request.queries.len());
+    for query in request.queries {
+        let filter = directory_query_filter(&query, false)?;
+        prepared_queries.push((query, filter));
+    }
+
+    // Acquire warm pooled sockets synchronously (when a plane pool is active)
+    // and kick off cold dials in the background so warm and fast relays start
+    // serving the request-wide query window immediately while slow VPN/Tor/
+    // mobile handshakes still receive their full `DIRECTORY_RELAY_CONNECT_WAIT`.
+    let connect_deadline = Instant::now() + DIRECTORY_RELAY_CONNECT_WAIT;
+    let mut handles: Vec<PlainEndpointHandle> = Vec::with_capacity(relay_urls.len());
+    let mut dial_tasks: JoinSet<()> = JoinSet::new();
+    for relay_url in relay_urls {
+        let cached = if let Some(pool) = pool.as_ref() {
+            let (cached, evicted) = {
+                let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.take_idle_plain_locked(&relay_url, Instant::now())
+            };
+            if !evicted.is_empty() {
+                tokio::spawn(shutdown_connections(evicted));
+            }
+            cached
+        } else {
+            None
+        };
+        if let Some(connection) = cached {
+            let entry = Arc::new(PlainEndpointConnection::new(relay_url, connection, true));
+            let (_tx, rx) = tokio::sync::watch::channel(PlainEndpointState::Ready(entry));
+            handles.push(PlainEndpointHandle { state: rx });
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(PlainEndpointState::Connecting);
+            handles.push(PlainEndpointHandle { state: rx });
+            let dial_cancel = cancel.clone();
+            dial_tasks.spawn(async move {
+                let outcome = match StrictConnection::connect(
+                    &relay_url,
+                    true,
+                    connect_deadline,
+                    &dial_cancel,
+                )
+                .await
+                {
+                    Ok(connection) => PlainEndpointState::Ready(Arc::new(
+                        PlainEndpointConnection::new(relay_url, connection, false),
+                    )),
+                    Err(err) => PlainEndpointState::Failed(err),
+                };
+                let _ = tx.send_replace(outcome);
+            });
+        }
+    }
+
+    let limits = FiniteLimits {
+        max_items: usize::MAX,
+        max_event_bytes: DIRECTORY_REPLY_MAX_BYTES,
+        timeout: DIRECTORY_RELAY_FETCH_WAIT,
+    };
+
+    let query_result: Result<(Vec<DirectoryRelayEventRecord>, bool), String> = async {
+        let handles_ref = &handles;
+        let cancel_ref = &cancel;
+        let mut queries = futures::stream::iter(prepared_queries)
+            .map(|(query, filter)| async move {
+                if cancel_ref.is_cancelled() {
+                    return Err(DIRECTORY_FETCH_CANCELLED.to_owned());
+                }
+                let budget = FiniteSharedBudget::new(DIRECTORY_REPLY_MAX_BYTES);
+                let replies = futures::future::join_all(handles_ref.iter().map(|handle| {
+                    let filter = filter.clone();
+                    let budget = &budget;
+                    async move {
+                        // Give each endpoint its own `DIRECTORY_RELAY_FETCH_WAIT`
+                        // read window starting once it is ready (up to
+                        // `connect_deadline`): warm relays start immediately,
+                        // and cold relays on slow 3–5 s VPN/Tor/mobile links
+                        // still connect, answer, and populate the pool.
+                        let entry = handle
+                            .wait_ready_until(connect_deadline, cancel_ref)
+                            .await?;
+                        let read_deadline = Instant::now() + DIRECTORY_RELAY_FETCH_WAIT;
+                        fetch_plain_query_on_endpoint(
+                            &entry,
+                            filter,
+                            limits,
+                            budget,
+                            read_deadline,
+                            cancel_ref,
+                        )
+                        .await
+                    }
+                }))
+                .await;
+                if cancel_ref.is_cancelled() {
+                    return Err(DIRECTORY_FETCH_CANCELLED.to_owned());
+                }
+                let had_answer = replies
+                    .iter()
+                    .flatten()
+                    .any(reply_counts_as_endpoint_answer);
+                for reply in replies.iter().flatten() {
+                    check_plain_reply_terminal(reply, cancel_ref)?;
+                }
+                let events = replies
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|reply| reply.events)
+                    .collect::<BTreeSet<_>>();
+                Ok::<_, String>((query, events, had_answer))
+            })
+            .buffered(DIRECTORY_QUERY_CONCURRENCY);
+        let mut records = Vec::new();
+        let mut any_answer = false;
+        while let Some(step) = queries.next().await {
+            let (query, events, had_answer) = step?;
+            any_answer |= had_answer;
+            for event in events.into_iter().take(query.limit) {
+                if let Some(event) = validated_directory_event(&event, &query) {
+                    records.push(DirectoryRelayEventRecord {
+                        endpoints: request.endpoints.clone(),
+                        event,
+                    });
+                }
+            }
+        }
+        Ok((records, any_answer))
+    }
+    .await;
+
+    // `DirectoryFetchRequest::new` requires at least one query, so any cold
+    // dial still unfinished here missed every query's deadline; abort at once.
+    let mut task_failure_count = 0usize;
+    dial_tasks.abort_all();
+    while let Some(joined) = dial_tasks.join_next().await {
+        if let Err(err) = joined
+            && !err.is_cancelled()
+        {
+            task_failure_count += 1;
+        }
+    }
+
+    let mut connect_timeout_count = 0usize;
+    let mut connect_failure_count = 0usize;
+    let mut acquired_arcs: Vec<Arc<PlainEndpointConnection>> = Vec::new();
+    for handle in handles {
+        match &*handle.state.borrow() {
+            PlainEndpointState::Ready(entry) => acquired_arcs.push(entry.clone()),
+            PlainEndpointState::Failed(StrictConnectError::TimedOut)
+            | PlainEndpointState::Connecting => {
+                connect_timeout_count += 1;
+            }
+            PlainEndpointState::Failed(StrictConnectError::Failed) => {
+                connect_failure_count += 1;
+            }
+        }
+    }
+    let ready_count = acquired_arcs.len();
+    let acquired: Vec<PlainEndpointConnection> = acquired_arcs
+        .into_iter()
+        .filter_map(Arc::into_inner)
+        .collect();
+    debug_assert_eq!(acquired.len(), ready_count);
+
+    let result = if cancel.is_cancelled() {
+        Err(DIRECTORY_FETCH_CANCELLED.to_owned())
+    } else {
+        match query_result {
+            Err(err) => Err(err),
+            Ok((records, any_answer)) => {
+                if acquired.is_empty() {
+                    Err(format!(
+                        "connect relays failed: connect_timeouts={connect_timeout_count}, connect_failures={connect_failure_count}, task_failures={task_failure_count}"
+                    ))
+                } else if !any_answer {
+                    // Fail with an unresolved connect error when NO query in
+                    // the request received any bytes or definitive relay end
+                    // (EOSE/CLOSED) from any endpoint (e.g., every pooled
+                    // socket was closed or stranded/timed out empty, or every
+                    // fresh relay disconnected empty).
+                    Err("connect relays failed: no directory relay answered during read".to_owned())
+                } else {
+                    Ok(records)
+                }
+            }
+        }
+    };
+
+    // Return healthy, non-timed-out, connected sockets to the pool even on an
+    // `Err` result (such as `DIRECTORY_READ_LOCAL_BUSY` during bursts) unless
+    // the caller cancelled; per-slot checks below already evict unhealthy ones.
+    let can_return = !cancel.is_cancelled();
+    let mut to_shutdown = Vec::new();
+    if can_return && let Some(pool) = pool.as_ref() {
+        {
+            let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            for entry in acquired {
+                let mut slot = entry.slot.into_inner();
+                if slot.healthy.load(Ordering::Acquire)
+                    && !slot.timed_out.load(Ordering::Acquire)
+                    && !slot.connection.is_disconnected()
+                {
+                    let evicted =
+                        state.return_idle_plain_locked(entry.relay_url, slot.connection, now);
+                    to_shutdown.extend(evicted);
+                } else {
+                    slot.connection.client.stop_relays();
+                    to_shutdown.push(slot.connection);
+                }
+            }
+        }
+        schedule_plain_reaper(pool);
+        if !to_shutdown.is_empty() {
+            tokio::spawn(shutdown_connections(to_shutdown));
+        }
+    } else {
+        to_shutdown.extend(
+            acquired
+                .into_iter()
+                .map(|entry| entry.slot.into_inner().connection),
+        );
+        shutdown_connections(to_shutdown).await;
+    }
+    result
 }
 
 async fn strict_fetch_endpoint(
@@ -2427,9 +3035,9 @@ async fn strict_fetch_endpoint(
     let mut connection = match cached {
         Some(cached) => cached,
         None => {
-            match StrictConnection::connect(&relay_url, key.as_ref(), deadline, &cancel).await {
-                Some(connection) => connection,
-                None => return DirectoryFetchOutcome::default(),
+            match StrictConnection::connect(&relay_url, key.is_some(), deadline, &cancel).await {
+                Ok(connection) => connection,
+                Err(_) => return DirectoryFetchOutcome::default(),
             }
         }
     };
@@ -2461,46 +3069,32 @@ async fn strict_fetch_endpoint(
                 complete = false;
                 break;
             }
-            let mut reply = if reused
-                && chunk == 0
-                && let Some(socket) = &connection.socket
-            {
-                connection
-                    .fetch_reused(socket, filters.to_vec(), limits, &cancel)
-                    .await
-            } else {
-                connection
-                    .client
-                    .finite
-                    .fetch(
-                        &connection.client.relays[0],
-                        filters.to_vec(),
-                        limits,
-                        &cancel,
-                    )
-                    .await
-            };
+            let mut reply = connection
+                .client
+                .finite
+                .fetch(
+                    &connection.client.relays[0],
+                    filters.to_vec(),
+                    limits,
+                    &cancel,
+                )
+                .await;
             if reused
                 && chunk == 0
                 && reply.fetched_bytes == 0
+                && !reply.req_sent
                 && !cancel.is_cancelled()
                 && matches!(
                     reply.end,
-                    FiniteEnd::Disconnected
-                        | FiniteEnd::Cancelled
-                        | FiniteEnd::TimedOut
-                        | FiniteEnd::SetupFailed
+                    FiniteEnd::Disconnected | FiniteEnd::TimedOut | FiniteEnd::SetupFailed
                 )
-                && connection.socket.as_ref().is_some_and(|socket| {
-                    (reply.end == FiniteEnd::Disconnected || socket.closed.is_cancelled())
-                        && !socket.sent_req.load(Ordering::Relaxed)
-                })
+                && (reply.end == FiniteEnd::Disconnected || connection.is_disconnected())
                 && Instant::now() < deadline
             {
                 // Disconnected can include a frame the transport could not
                 // decode. Only replace a read whose REQ never reached the sink.
-                let Some(fresh) =
-                    StrictConnection::connect(&relay_url, key.as_ref(), deadline, &cancel).await
+                let Ok(fresh) =
+                    StrictConnection::connect(&relay_url, key.is_some(), deadline, &cancel).await
                 else {
                     return DirectoryFetchOutcome::default();
                 };
@@ -3250,6 +3844,990 @@ mod tests {
         })
         .await;
         server.abort();
+        result.unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum PlainPoolRelayAction {
+        Answer,
+        DropBeforeReply,
+        SendEventThenDrop,
+        StaySilent,
+    }
+
+    struct PlainPoolTestRelay {
+        endpoint: TransportEndpoint,
+        req_rx: tokio::sync::mpsc::UnboundedReceiver<usize>,
+        closed_rx: tokio::sync::mpsc::UnboundedReceiver<usize>,
+        server: JoinHandle<()>,
+    }
+
+    async fn spawn_plain_pool_relay(
+        events_by_kind: HashMap<u64, nostr_sdk::prelude::Event>,
+        drop_conn0_after_reqs: Option<(usize, oneshot::Receiver<()>)>,
+        on_req: impl Fn(usize, usize) -> PlainPoolRelayAction + Send + Sync + 'static,
+    ) -> PlainPoolTestRelay {
+        use futures::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (req_tx, req_rx) = unbounded_channel::<usize>();
+        let (closed_tx, closed_rx) = unbounded_channel::<usize>();
+        let events_by_kind = Arc::new(events_by_kind);
+        let on_req = Arc::new(on_req);
+        let drop_conn0 = Arc::new(tokio::sync::Mutex::new(drop_conn0_after_reqs));
+
+        let server = tokio::spawn(async move {
+            let mut conn_idx = 0usize;
+            let mut tasks = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let connection = conn_idx;
+                conn_idx += 1;
+                let req_tx = req_tx.clone();
+                let closed_tx = closed_tx.clone();
+                let events_by_kind = events_by_kind.clone();
+                let on_req = on_req.clone();
+                let drop_conn0 = drop_conn0.clone();
+                tasks.spawn(async move {
+                    let mut socket = accept_async(stream).await.unwrap();
+                    let mut drop_gate = if connection == 0 {
+                        drop_conn0.lock().await.take()
+                    } else {
+                        None
+                    };
+                    let mut reqs = 0usize;
+                    loop {
+                        let next = if let Some((after_reqs, rx)) = drop_gate.as_mut()
+                            && reqs == *after_reqs
+                        {
+                            tokio::select! {
+                                biased;
+                                _ = rx => break,
+                                frame = socket.next() => frame,
+                            }
+                        } else {
+                            socket.next().await
+                        };
+                        let Some(Ok(message)) = next else {
+                            break;
+                        };
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if frame[0] != "REQ" {
+                            continue;
+                        }
+                        reqs += 1;
+                        let _ = req_tx.send(connection);
+                        let action = on_req(connection, reqs);
+                        if matches!(action, PlainPoolRelayAction::DropBeforeReply) {
+                            break;
+                        }
+                        if matches!(action, PlainPoolRelayAction::StaySilent) {
+                            continue;
+                        }
+                        let id = frame[1].as_str().unwrap();
+                        let kind = frame[2]["kinds"][0].as_u64().unwrap();
+                        let event = events_by_kind.get(&kind).expect("event fixture for kind");
+                        socket
+                            .send(Message::Text(
+                                serde_json::json!(["EVENT", id, event]).to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                        if matches!(action, PlainPoolRelayAction::SendEventThenDrop) {
+                            break;
+                        }
+                        socket
+                            .send(Message::Text(
+                                serde_json::json!(["EOSE", id]).to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                    let _ = closed_tx.send(connection);
+                });
+            }
+            while let Some(res) = tasks.join_next().await {
+                res.unwrap();
+            }
+        });
+
+        PlainPoolTestRelay {
+            endpoint,
+            req_rx,
+            closed_rx,
+            server,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_reuses_idle_socket_redials_on_close_and_closes_on_shutdown() {
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"alice"}"#)
+            .finalize(&keys)
+            .unwrap();
+        let expected_id = profile.id.to_hex();
+        let (drop_conn0_tx, drop_conn0_rx) = oneshot::channel::<()>();
+        let mut relay = spawn_plain_pool_relay(
+            HashMap::from([(0, profile)]),
+            Some((2, drop_conn0_rx)),
+            |_, _| PlainPoolRelayAction::Answer,
+        )
+        .await;
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let request = DirectoryFetchRequest::new(
+            vec![relay.endpoint.clone()],
+            vec![DirectoryEventQuery::new(
+                0,
+                vec![keys.public_key().to_hex()],
+                4,
+            )],
+        )
+        .unwrap();
+
+        let result = timeout(Duration::from_secs(8), async {
+            // First two sequential fetches share TCP connection 0.
+            let first = plane.fetch_events(request.clone()).await.unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].event.id, expected_id);
+            assert_eq!(relay.req_rx.recv().await, Some(0));
+
+            let second = plane.fetch_events(request.clone()).await.unwrap();
+            assert_eq!(second.len(), 1);
+            assert_eq!(second[0].event.id, expected_id);
+            assert_eq!(
+                relay.req_rx.recv().await,
+                Some(0),
+                "second plain fetch must reuse the pooled socket"
+            );
+
+            // Drop connection 0 while idle; next fetch must transparently redial connection 1.
+            let _ = drop_conn0_tx.send(());
+            assert_eq!(relay.closed_rx.recv().await, Some(0));
+
+            let third = plane.fetch_events(request.clone()).await.unwrap();
+            assert_eq!(third.len(), 1);
+            assert_eq!(third[0].event.id, expected_id);
+            assert_eq!(
+                relay.req_rx.recv().await,
+                Some(1),
+                "fetch after idle disconnect must redial on a fresh socket"
+            );
+
+            // Plane shutdown closes idle pooled connection 1 immediately.
+            plane.shutdown(Duration::from_secs(2)).await;
+            assert_eq!(
+                relay.closed_rx.recv().await,
+                Some(1),
+                "plane shutdown must close idle pooled plain sockets"
+            );
+            assert_eq!(
+                plane.fetch_events(request).await.unwrap_err(),
+                DIRECTORY_PLANE_SHUTTING_DOWN
+            );
+        })
+        .await;
+        relay.server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plain_directory_fetch_idle_reaper_closes_socket_after_ttl() {
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"ttl"}"#)
+            .finalize(&keys)
+            .unwrap();
+        let mut relay = spawn_plain_pool_relay(HashMap::from([(0, profile)]), None, |_, _| {
+            PlainPoolRelayAction::Answer
+        })
+        .await;
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let request = DirectoryFetchRequest::new(
+            vec![relay.endpoint.clone()],
+            vec![DirectoryEventQuery::new(
+                0,
+                vec![keys.public_key().to_hex()],
+                4,
+            )],
+        )
+        .unwrap();
+
+        let fetched = timeout(Duration::from_secs(4), plane.fetch_events(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(plane.lock_state().idle_plain_count(), 1);
+
+        // Advance paused Tokio time past the production 30 s idle TTL so the
+        // reaper fires without needing any test-only TTL seam on production state.
+        tokio::time::pause();
+        tokio::time::advance(PLAIN_CONNECTION_IDLE_TTL + Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        let closed = timeout(Duration::from_secs(4), relay.closed_rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(
+            closed,
+            Some(0),
+            "idle reaper must close pooled socket after PLAIN_CONNECTION_IDLE_TTL elapses"
+        );
+        assert_eq!(plane.lock_state().idle_plain_count(), 0);
+        relay.server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_redials_all_sibling_queries_on_stale_pooled_socket() {
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let pubkey_hex = keys.public_key().to_hex();
+        let nip65 = nostr_sdk::prelude::EventBuilder::new(Kind::from(10002_u16), "")
+            .finalize(&keys)
+            .unwrap();
+        let inbox = nostr_sdk::prelude::EventBuilder::new(Kind::from(10050_u16), "")
+            .finalize(&keys)
+            .unwrap();
+        let mut expected_ids = vec![nip65.id.to_hex(), inbox.id.to_hex()];
+        expected_ids.sort();
+
+        // Connection 0 answers warmup (reqs == 1), then drops immediately on pooled 2-query read.
+        let mut relay = spawn_plain_pool_relay(
+            HashMap::from([(10002, nip65), (10050, inbox)]),
+            None,
+            |connection, reqs| {
+                if connection == 0 && reqs >= 2 {
+                    PlainPoolRelayAction::DropBeforeReply
+                } else {
+                    PlainPoolRelayAction::Answer
+                }
+            },
+        )
+        .await;
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let warmup = DirectoryFetchRequest::new(
+            vec![relay.endpoint.clone()],
+            vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
+        )
+        .unwrap();
+        let multi = DirectoryFetchRequest::new(
+            vec![relay.endpoint.clone()],
+            vec![
+                DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4),
+                DirectoryEventQuery::new(10050, vec![pubkey_hex], 4),
+            ],
+        )
+        .unwrap();
+
+        let result = timeout(Duration::from_secs(8), async {
+            assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
+            assert_eq!(relay.req_rx.recv().await, Some(0));
+
+            let fetched = plane.fetch_events(multi).await.unwrap();
+            let mut got_ids: Vec<String> = fetched.into_iter().map(|r| r.event.id).collect();
+            got_ids.sort();
+            assert_eq!(
+                got_ids, expected_ids,
+                "both sibling queries must recover on the single redialed connection"
+            );
+
+            let mut conns = Vec::new();
+            while let Ok(c) = relay.req_rx.try_recv() {
+                conns.push(c);
+            }
+            assert!(conns.contains(&0));
+            assert!(conns.contains(&1));
+            assert!(
+                !conns.contains(&2),
+                "sibling queries must share one redial rather than dialing twice"
+            );
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        relay.server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_does_not_redial_after_mid_stream_disconnect() {
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let pubkey_hex = keys.public_key().to_hex();
+        let event = nostr_sdk::prelude::EventBuilder::new(Kind::from(10002_u16), "")
+            .finalize(&keys)
+            .unwrap();
+        let expected_id = event.id.to_hex();
+        let mut relay =
+            spawn_plain_pool_relay(HashMap::from([(10002, event)]), None, |connection, reqs| {
+                if connection == 0 && reqs == 2 {
+                    PlainPoolRelayAction::SendEventThenDrop
+                } else {
+                    PlainPoolRelayAction::Answer
+                }
+            })
+            .await;
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let make_request = || {
+            DirectoryFetchRequest::new(
+                vec![relay.endpoint.clone()],
+                vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
+            )
+            .unwrap()
+        };
+
+        let result = timeout(Duration::from_secs(8), async {
+            assert_eq!(plane.fetch_events(make_request()).await.unwrap().len(), 1);
+            assert_eq!(relay.req_rx.recv().await, Some(0));
+
+            // Second read reuses connection 0, receives an event, and sees a mid-stream
+            // disconnect. It must keep that partial reply without redialing or double-charging
+            // the shared query budget, and evict the unhealthy socket from the pool.
+            let mid_stream = plane.fetch_events(make_request()).await.unwrap();
+            assert_eq!(mid_stream.len(), 1);
+            assert_eq!(mid_stream[0].event.id, expected_id);
+            assert_eq!(relay.req_rx.recv().await, Some(0));
+            assert!(
+                relay.req_rx.try_recv().is_err(),
+                "mid-stream disconnect after kept bytes must not trigger a redial"
+            );
+
+            // A subsequent fetch must dial a fresh connection because connection 0 was evicted.
+            let next = plane.fetch_events(make_request()).await.unwrap();
+            assert_eq!(next.len(), 1);
+            assert_eq!(relay.req_rx.recv().await, Some(1));
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        relay.server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_sibling_redial_restores_health_and_preserves_partial_reply() {
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let pubkey_hex = keys.public_key().to_hex();
+        let kinds = [10002_u16, 10050, 10000, 10001, 10003];
+        let mut events_by_kind = HashMap::new();
+        let mut expected_ids = Vec::new();
+        for kind in kinds {
+            let ev = nostr_sdk::prelude::EventBuilder::new(Kind::from(kind), "")
+                .finalize(&keys)
+                .unwrap();
+            expected_ids.push(ev.id.to_hex());
+            events_by_kind.insert(u64::from(kind), ev);
+        }
+        expected_ids.sort();
+
+        // Connection 0 answers warmup (reqs == 1), then on the 5-query batch sends one event
+        // to the first sibling and disconnects mid-stream so concurrent siblings + the 5th
+        // buffered query must coordinate one redial onto connection 1 without false cancel or
+        // sticky-unhealthy poisoning.
+        let mut relay = spawn_plain_pool_relay(events_by_kind, None, |connection, reqs| {
+            if connection == 0 && reqs == 2 {
+                PlainPoolRelayAction::SendEventThenDrop
+            } else {
+                PlainPoolRelayAction::Answer
+            }
+        })
+        .await;
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let warmup = DirectoryFetchRequest::new(
+            vec![relay.endpoint.clone()],
+            vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
+        )
+        .unwrap();
+        let five_queries = DirectoryFetchRequest::new(
+            vec![relay.endpoint.clone()],
+            kinds
+                .iter()
+                .map(|&k| DirectoryEventQuery::new(u64::from(k), vec![pubkey_hex.clone()], 4))
+                .collect(),
+        )
+        .unwrap();
+
+        let result = timeout(Duration::from_secs(8), async {
+            assert_eq!(plane.fetch_events(warmup.clone()).await.unwrap().len(), 1);
+            assert_eq!(relay.req_rx.recv().await, Some(0));
+
+            let fetched = plane.fetch_events(five_queries).await.unwrap();
+            let mut got_ids: Vec<String> = fetched.into_iter().map(|r| r.event.id).collect();
+            got_ids.sort();
+            assert_eq!(
+                got_ids, expected_ids,
+                "partial-reply sibling, concurrent zero-byte siblings, and buffered 5th query must all succeed"
+            );
+
+            let mut conns = Vec::new();
+            while let Ok(c) = relay.req_rx.try_recv() {
+                conns.push(c);
+            }
+            assert!(conns.contains(&0));
+            assert!(conns.contains(&1));
+            assert!(
+                !conns.contains(&2),
+                "siblings must share one redial onto connection 1"
+            );
+
+            // Replacement connection 1 must have restored health and returned to the pool.
+            let after = plane.fetch_events(warmup).await.unwrap();
+            assert_eq!(after.len(), 1);
+            assert_eq!(
+                relay.req_rx.recv().await,
+                Some(1),
+                "healthy replacement connection 1 must be pooled and reused by the next fetch"
+            );
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        relay.server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_failed_redial_preserves_sibling_records() {
+        use futures::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let pubkey_hex = keys.public_key().to_hex();
+        let nip65 = nostr_sdk::prelude::EventBuilder::new(Kind::from(10002_u16), "")
+            .finalize(&keys)
+            .unwrap();
+        let inbox = nostr_sdk::prelude::EventBuilder::new(Kind::from(10050_u16), "")
+            .finalize(&keys)
+            .unwrap();
+        let expected_ids: HashSet<String> = [nip65.id.to_hex(), inbox.id.to_hex()].into();
+        let mut events_by_kind = HashMap::new();
+        events_by_kind.insert(10002_u64, nip65);
+        events_by_kind.insert(10050_u64, inbox);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+
+        // Accept ONLY connection 0 and drop the listener immediately after so
+        // any replacement dial fails with ECONNREFUSED. Connection 0 answers
+        // warmup (reqs == 1), then on the 2-query lookup answers whichever
+        // sibling arrives first (`reqs == 2`) and drops the socket before
+        // answering the second sibling.
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut socket = accept_async(stream).await.unwrap();
+            let mut reqs = 0usize;
+            while let Some(Ok(message)) = socket.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if frame[0] != "REQ" {
+                    continue;
+                }
+                reqs += 1;
+                let id = frame[1].as_str().unwrap();
+                let kind = frame[2]["kinds"][0].as_u64().unwrap();
+                let event = events_by_kind.get(&kind).unwrap();
+                socket
+                    .send(Message::Text(
+                        serde_json::json!(["EVENT", id, event]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                socket
+                    .send(Message::Text(
+                        serde_json::json!(["EOSE", id]).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                if reqs == 2 {
+                    let _ = socket.close(None).await;
+                    break;
+                }
+            }
+        });
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let warmup = DirectoryFetchRequest::new(
+            vec![endpoint.clone()],
+            vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
+        )
+        .unwrap();
+        let two_queries = DirectoryFetchRequest::new(
+            vec![endpoint],
+            vec![
+                DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4),
+                DirectoryEventQuery::new(10050, vec![pubkey_hex], 4),
+            ],
+        )
+        .unwrap();
+
+        let result = timeout(Duration::from_secs(8), async {
+            assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
+            let fetched = plane
+                .fetch_events(two_queries)
+                .await
+                .expect("failed redial on one sibling must preserve the verified sibling record");
+            assert_eq!(fetched.len(), 1);
+            assert!(expected_ids.contains(&fetched[0].event.id));
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_silent_reused_relay_does_not_redial() {
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"silent"}"#)
+            .finalize(&keys)
+            .unwrap();
+        let mut events_by_kind = HashMap::new();
+        events_by_kind.insert(0, profile);
+
+        // Connection 0 answers warmup (reqs == 1), then stays open and silent
+        // on reqs == 2. Connection 1 answers normally.
+        let mut relay = spawn_plain_pool_relay(events_by_kind, None, |connection, reqs| {
+            if connection == 0 && reqs == 2 {
+                PlainPoolRelayAction::StaySilent
+            } else {
+                PlainPoolRelayAction::Answer
+            }
+        })
+        .await;
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let request = DirectoryFetchRequest::new(
+            vec![relay.endpoint.clone()],
+            vec![DirectoryEventQuery::new(
+                0,
+                vec![keys.public_key().to_hex()],
+                4,
+            )],
+        )
+        .unwrap();
+
+        let result = timeout(Duration::from_secs(10), async {
+            assert_eq!(plane.fetch_events(request.clone()).await.unwrap().len(), 1);
+            assert_eq!(relay.req_rx.recv().await, Some(0));
+
+            let started = Instant::now();
+            let err = plane
+                .fetch_events(request.clone())
+                .await
+                .expect_err("zero-byte timeout on the only warm relay must fail as unresolved instead of returning Ok([])");
+            let elapsed = started.elapsed();
+            assert!(
+                err.contains("no directory relay answered during read"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                relay.req_rx.recv().await,
+                Some(0),
+                "warm fetch must send once on reused connection 0"
+            );
+            assert!(
+                relay.req_rx.try_recv().is_err(),
+                "a live, silent relay must not trigger a redial"
+            );
+            assert!(
+                elapsed < DIRECTORY_RELAY_FETCH_WAIT + Duration::from_secs(1),
+                "silent reused relay must stay within the 3 s query budget (elapsed={elapsed:?})"
+            );
+
+            // The timed-out connection 0 must not be returned to the idle pool,
+            // so the next fetch dials connection 1 and succeeds.
+            let recovered = plane.fetch_events(request).await.unwrap();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(relay.req_rx.recv().await, Some(1));
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        relay.server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plain_idle_pool_enforces_per_relay_and_total_caps() {
+        let mut state = DirectoryRelayPlaneState::default();
+        let base = Instant::now();
+        let make_conn = || StrictConnection {
+            client: ScopedDirectoryClient::new(),
+        };
+
+        let relay_a = RelayUrl::parse("wss://relay-a.example").unwrap();
+        let mut evicted_total = Vec::new();
+        for idx in 0..=MAX_IDLE_PLAIN_PER_RELAY {
+            evicted_total.extend(state.return_idle_plain_locked(
+                relay_a.clone(),
+                make_conn(),
+                base + Duration::from_millis(idx as u64),
+            ));
+        }
+        assert_eq!(evicted_total.len(), 1);
+        assert_eq!(state.idle_plain_count(), MAX_IDLE_PLAIN_PER_RELAY);
+
+        for idx in 0..(MAX_IDLE_PLAIN_CONNECTIONS + 2) {
+            let url = RelayUrl::parse(&format!("wss://relay-{idx}.example")).unwrap();
+            evicted_total.extend(state.return_idle_plain_locked(
+                url,
+                make_conn(),
+                base + Duration::from_secs(1) + Duration::from_millis(idx as u64),
+            ));
+        }
+        assert_eq!(state.idle_plain_count(), MAX_IDLE_PLAIN_CONNECTIONS);
+        assert!(
+            !state.idle_plain.contains_key(&relay_a),
+            "oldest idle relay must be evicted first when total cap is reached"
+        );
+        shutdown_connections(evicted_total).await;
+        let remaining: Vec<StrictConnection> = state
+            .idle_plain
+            .drain()
+            .flat_map(|(_, q)| q.into_iter().map(|e| e.connection))
+            .collect();
+        shutdown_connections(remaining).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_warm_relay_reads_while_cold_relay_handshake_stalls() {
+        use tokio::net::TcpListener;
+
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let pubkey_hex = keys.public_key().to_hex();
+        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"warm"}"#)
+            .finalize(&keys)
+            .unwrap();
+        let expected_id = profile.id.to_hex();
+
+        let mut warm_relay =
+            spawn_plain_pool_relay(HashMap::from([(0, profile.clone())]), None, |_, _| {
+                PlainPoolRelayAction::Answer
+            })
+            .await;
+
+        // Cold relay accepts TCP and holds its WebSocket handshake until
+        // released so the test verifies BOTH that the warm relay receives its
+        // REQ immediately AND that a slow cold handshake still gets its full
+        // `DIRECTORY_RELAY_CONNECT_WAIT` + `DIRECTORY_RELAY_FETCH_WAIT` window.
+        let cold_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cold_endpoint =
+            TransportEndpoint(format!("ws://{}", cold_listener.local_addr().unwrap()));
+        let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let cold_server = tokio::spawn(async move {
+            use futures::SinkExt;
+            use tokio_tungstenite::accept_async;
+            use tokio_tungstenite::tungstenite::Message;
+
+            let (stream, _) = cold_listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            let Ok(mut socket) = accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(message)) = socket.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if frame[0] != "REQ" {
+                    continue;
+                }
+                let id = frame[1].as_str().unwrap();
+                let _ = socket
+                    .send(Message::Text(
+                        serde_json::json!(["EOSE", id]).to_string().into(),
+                    ))
+                    .await;
+            }
+        });
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let warmup = DirectoryFetchRequest::new(
+            vec![warm_relay.endpoint.clone()],
+            vec![DirectoryEventQuery::new(0, vec![pubkey_hex.clone()], 4)],
+        )
+        .unwrap();
+        let mixed = DirectoryFetchRequest::new(
+            vec![warm_relay.endpoint.clone(), cold_endpoint],
+            vec![DirectoryEventQuery::new(0, vec![pubkey_hex], 4)],
+        )
+        .unwrap();
+
+        let result = timeout(Duration::from_secs(8), async {
+            assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
+            assert_eq!(warm_relay.req_rx.recv().await, Some(0));
+
+            let fetch_task = tokio::spawn({
+                let plane = plane.clone();
+                async move { plane.fetch_events(mixed).await }
+            });
+
+            // Wait until the cold relay has accepted TCP (handshake still
+            // stalled), then verify the warm relay receives its REQ right away
+            // BEFORE the cold handshake is released.
+            accepted_rx.await.unwrap();
+            let warm_conn = timeout(Duration::from_secs(2), warm_relay.req_rx.recv())
+                .await
+                .expect("warm relay must receive its REQ while cold relay handshake is stalled");
+            assert_eq!(warm_conn, Some(0));
+
+            // Release the cold handshake and confirm the combined fetch succeeds.
+            let _ = release_tx.send(());
+            let fetched = fetch_task.await.unwrap().unwrap();
+            assert_eq!(fetched.len(), 1);
+            assert_eq!(fetched[0].event.id, expected_id);
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        warm_relay.server.abort();
+        cold_server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_stalled_redial_respects_query_deadline() {
+        use futures::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let pubkey_hex = keys.public_key().to_hex();
+        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"fast"}"#)
+            .finalize(&keys)
+            .unwrap();
+        let expected_id = profile.id.to_hex();
+
+        let mut healthy_relay =
+            spawn_plain_pool_relay(HashMap::from([(0, profile.clone())]), None, |_, _| {
+                PlainPoolRelayAction::Answer
+            })
+            .await;
+
+        // Second relay answers warmup on connection 0, drops connection 0
+        // without replying on the next REQ, and stalls connection 1's
+        // replacement WebSocket handshake indefinitely.
+        let redial_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redial_endpoint =
+            TransportEndpoint(format!("ws://{}", redial_listener.local_addr().unwrap()));
+        let (redial_accepted_tx, redial_accepted_rx) = oneshot::channel::<()>();
+        let redial_server = tokio::spawn(async move {
+            let (stream0, _) = redial_listener.accept().await.unwrap();
+            let mut socket0 = accept_async(stream0).await.unwrap();
+            let mut reqs = 0usize;
+            while let Some(Ok(message)) = socket0.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if frame[0] != "REQ" {
+                    continue;
+                }
+                reqs += 1;
+                if reqs == 1 {
+                    let id = frame[1].as_str().unwrap();
+                    socket0
+                        .send(Message::Text(
+                            serde_json::json!(["EOSE", id]).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                } else {
+                    // Drop reused connection 0 with zero bytes so the client
+                    // attempts a replacement dial onto connection 1.
+                    let _ = socket0.close(None).await;
+                    break;
+                }
+            }
+            drop(socket0);
+
+            // Accept connection 1 TCP and stall its WebSocket handshake forever.
+            let (_stream1, _) = redial_listener.accept().await.unwrap();
+            let _ = redial_accepted_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let warmup = DirectoryFetchRequest::new(
+            vec![healthy_relay.endpoint.clone(), redial_endpoint.clone()],
+            vec![DirectoryEventQuery::new(0, vec![pubkey_hex.clone()], 4)],
+        )
+        .unwrap();
+        let second = DirectoryFetchRequest::new(
+            vec![healthy_relay.endpoint.clone(), redial_endpoint],
+            vec![DirectoryEventQuery::new(0, vec![pubkey_hex], 4)],
+        )
+        .unwrap();
+
+        let result = timeout(Duration::from_secs(8), async {
+            assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
+            assert_eq!(healthy_relay.req_rx.recv().await, Some(0));
+
+            let started = Instant::now();
+            let fetched = plane.fetch_events(second).await.unwrap();
+            let elapsed = started.elapsed();
+
+            // Verify the replacement dial was actually attempted and stalled,
+            // yet the caller still received the healthy relay's record inside
+            // the 3 s query deadline (never waiting 8 s).
+            assert!(
+                redial_accepted_rx.await.is_ok(),
+                "stale peer must attempt its replacement dial"
+            );
+            assert_eq!(fetched.len(), 1);
+            assert_eq!(fetched[0].event.id, expected_id);
+            assert!(
+                elapsed < DIRECTORY_RELAY_FETCH_WAIT + Duration::from_secs(1),
+                "stalled redial must not hold healthy relay's result past 3 s query budget (elapsed={elapsed:?})"
+            );
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        healthy_relay.server.abort();
+        redial_server.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plain_directory_fetch_slot_lock_wait_subtracts_from_query_deadline() {
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let pubkey = keys.public_key();
+        // Live relay that accepts REQ and stays completely silent so the finite
+        // read is bounded solely by `remaining` computed after `slot.read()`.
+        let relay = spawn_plain_pool_relay(HashMap::new(), None, |_, _| {
+            PlainPoolRelayAction::StaySilent
+        })
+        .await;
+        let relay_url = RelayUrl::parse(relay.endpoint.as_str()).unwrap();
+        let cancel = CancellationToken::new();
+        let connection = StrictConnection::connect(
+            &relay_url,
+            true,
+            Instant::now() + DIRECTORY_RELAY_CONNECT_WAIT,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let entry = Arc::new(PlainEndpointConnection::new(relay_url, connection, false));
+        let filter = Filter::new().kind(Kind::Metadata).author(pubkey).limit(4);
+        let limits = FiniteLimits {
+            max_items: usize::MAX,
+            max_event_bytes: DIRECTORY_REPLY_MAX_BYTES,
+            timeout: DIRECTORY_RELAY_FETCH_WAIT,
+        };
+        let budget = FiniteSharedBudget::new(DIRECTORY_REPLY_MAX_BYTES);
+
+        // Pause Tokio time after TCP/WS connect so the 2 s simulated sibling
+        // redial lock hold + remaining 1 s silent read run deterministically.
+        tokio::time::pause();
+
+        // Case 1: Sibling holds `slot.write()` for 2 s of the 3 s query
+        // deadline, then releases onto a silent relay. The finite read must get
+        // only the remaining ~1 s and end at ~3 s total (never 5 s).
+        let write_guard = entry.slot.write().await;
+        let started = Instant::now();
+        let deadline = started + DIRECTORY_RELAY_FETCH_WAIT;
+        let ((), reply) = tokio::join!(
+            async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                drop(write_guard);
+            },
+            fetch_plain_query_on_endpoint(
+                &entry,
+                filter.clone(),
+                limits,
+                &budget,
+                deadline,
+                &cancel,
+            ),
+        );
+        let reply =
+            reply.expect("silent read after 2 s lock wait must still return TimedOut reply");
+        let elapsed = started.elapsed();
+        assert_eq!(reply.end, FiniteEnd::TimedOut);
+        assert!(
+            elapsed <= DIRECTORY_RELAY_FETCH_WAIT + Duration::from_millis(50),
+            "lock wait + silent read must stay inside the 3 s deadline (elapsed={elapsed:?})"
+        );
+        assert!(
+            entry.slot.read().await.timed_out.load(Ordering::Acquire),
+            "timed-out slot must be marked timed_out without a follow-up write lock"
+        );
+
+        // Case 2: Sibling holds `slot.write()` past the entire 3 s deadline.
+        // The waiting query must bail at 3 s without waiting for the writer.
+        let write_guard = entry.slot.write().await;
+        let started = Instant::now();
+        let deadline = started + DIRECTORY_RELAY_FETCH_WAIT;
+        let timed_out_on_lock =
+            fetch_plain_query_on_endpoint(&entry, filter, limits, &budget, deadline, &cancel).await;
+        let elapsed = started.elapsed();
+        drop(write_guard);
+        assert!(timed_out_on_lock.is_none());
+        assert!(
+            elapsed <= DIRECTORY_RELAY_FETCH_WAIT + Duration::from_millis(50),
+            "slot lock wait must not exceed the 3 s deadline (elapsed={elapsed:?})"
+        );
+
+        tokio::time::resume();
+        let entry = Arc::into_inner(entry).unwrap();
+        entry.slot.into_inner().connection.client.shutdown().await;
+        relay.server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_directory_fetch_all_empty_disconnects_return_error() {
+        let keys = nostr_sdk::prelude::Keys::generate();
+        let mut relay = spawn_plain_pool_relay(HashMap::new(), None, |_, _| {
+            PlainPoolRelayAction::DropBeforeReply
+        })
+        .await;
+
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let request = DirectoryFetchRequest::new(
+            vec![relay.endpoint.clone()],
+            vec![DirectoryEventQuery::new(
+                10002,
+                vec![keys.public_key().to_hex()],
+                4,
+            )],
+        )
+        .unwrap();
+
+        let result = timeout(Duration::from_secs(6), async {
+            let err = plane
+                .fetch_events(request)
+                .await
+                .expect_err("empty disconnect on only relay must fail instead of returning Ok([])");
+            assert!(
+                err.contains("no directory relay answered during read"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                relay.req_rx.recv().await,
+                Some(0),
+                "fresh relay must get only one attempt"
+            );
+            assert!(
+                relay.req_rx.try_recv().is_err(),
+                "fresh relay empty disconnect must not trigger an extra redial"
+            );
+            plane.shutdown(Duration::from_secs(2)).await;
+        })
+        .await;
+        relay.server.abort();
         result.unwrap();
     }
 
@@ -5206,6 +6784,7 @@ mod tests {
             fetched_bytes: 0,
             more: false,
             auth: false,
+            req_sent: false,
             end: FiniteEnd::Busy,
         };
         assert_eq!(
