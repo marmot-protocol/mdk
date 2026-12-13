@@ -176,6 +176,63 @@ pub struct RelayEndpointClassificationFfi {
     pub policy: RelayEndpointPolicyFfi,
 }
 
+/// How one candidate relay answered `probe_relays`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RelayProbeStatusFfi {
+    /// The relay finished a bounded read.
+    Reachable,
+    /// The relay answered but refused the read (authentication, payment,
+    /// restriction or rate limit), or advertises publishing limits.
+    Restricted,
+    /// No answer within the budget, or the connection failed.
+    Unreachable,
+    /// The relay safety policy refuses this address; it was never dialed.
+    Refused,
+}
+
+impl From<marmot_app::RelayProbeStatus> for RelayProbeStatusFfi {
+    fn from(value: marmot_app::RelayProbeStatus) -> Self {
+        match value {
+            marmot_app::RelayProbeStatus::Reachable => Self::Reachable,
+            marmot_app::RelayProbeStatus::Restricted => Self::Restricted,
+            marmot_app::RelayProbeStatus::Unreachable => Self::Unreachable,
+            marmot_app::RelayProbeStatus::Refused => Self::Refused,
+        }
+    }
+}
+
+/// One candidate relay's probe answer, keyed by the address as given.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RelayProbeFfi {
+    pub relay: String,
+    pub status: RelayProbeStatusFfi,
+    /// Short, untranslated reason for anything but `Reachable`.
+    pub detail: Option<String>,
+    /// The relay's NIP-11 document says publishers must log in (NIP-42).
+    /// False when the document is unknown.
+    pub auth_required: bool,
+    /// The relay's NIP-11 document says publishers must pay.
+    pub payment_required: bool,
+    /// The relay's NIP-11 document says it stores events only from some
+    /// publishers. Group events are signed by one-time keys, so such a relay
+    /// will likely refuse them.
+    pub restricted_writes: bool,
+}
+
+impl From<marmot_app::RelayProbe> for RelayProbeFfi {
+    fn from(value: marmot_app::RelayProbe) -> Self {
+        let limits = value.write_limits.unwrap_or_default();
+        Self {
+            relay: value.relay,
+            status: value.status.into(),
+            detail: value.detail,
+            auth_required: limits.auth_required,
+            payment_required: limits.payment_required,
+            restricted_writes: limits.restricted_writes,
+        }
+    }
+}
+
 impl From<RelayEndpointClassification> for RelayEndpointClassificationFfi {
     fn from(value: RelayEndpointClassification) -> Self {
         Self {

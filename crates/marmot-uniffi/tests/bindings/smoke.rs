@@ -468,6 +468,7 @@ async fn create_group_rejects_invalid_membership_inputs() {
                 initial_image: None,
                 disappearing_message_secs: 0,
                 initial_admins: vec![ACCOUNT_ID.to_owned()],
+                relays: None,
             },
         )
         .await
@@ -488,6 +489,7 @@ async fn create_group_rejects_invalid_membership_inputs() {
                 initial_image: None,
                 disappearing_message_secs: 0,
                 initial_admins: vec![account.account_id_hex],
+                relays: None,
             },
         )
         .await

@@ -138,7 +138,7 @@ pub use chat_list_window::{
 };
 pub use onboarding::*;
 pub use presented_chat_list::{PresentedChatListUpdate, RuntimePresentedChatListSubscription};
-pub use relay_liveness::RuntimeRelayLivenessSubscription;
+pub use relay_liveness::{RelayProbe, RelayProbeStatus, RuntimeRelayLivenessSubscription};
 mod subscriptions;
 mod user_blocks;
 pub use user_blocks::RuntimeBlockListSubscription;
@@ -3689,6 +3689,24 @@ impl MarmotAppRuntime {
     ) -> Result<SendSummary, AppError> {
         self.accounts
             .update_message_retention(account_ref, group_id, disappearing_message_secs)
+            .await
+    }
+
+    /// Admin-only replacement of the group's Nostr routing relays
+    /// (mdk#1369). The whole list is checked against the relay safety policy
+    /// and rejected entirely if any entry fails; an empty or unchanged list
+    /// is refused. The Nostr group id is kept, and the previous route stays
+    /// subscribed for the retention window so members still on the old
+    /// relays follow the change. Normal commit publication and convergence
+    /// apply, including GroupChangeSuperseded notifications.
+    pub async fn update_group_relays(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        relays: Vec<String>,
+    ) -> Result<SendSummary, AppError> {
+        self.accounts
+            .update_group_relays(account_ref, group_id, relays)
             .await
     }
 

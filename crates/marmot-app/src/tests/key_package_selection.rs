@@ -1194,11 +1194,12 @@ async fn direct_start_retries_after_incomplete_outbox_discovery() {
     let runtime = MarmotAppRuntime::new(app.clone());
     let options = crate::DirectConversationOptions {
         disappearing_message_secs: 300,
+        ..Default::default()
     };
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://directory.example".into());
     let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
+        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options.clone())
         .await
         .unwrap_err();
     assert!(
@@ -1210,7 +1211,7 @@ async fn direct_start_retries_after_incomplete_outbox_discovery() {
     advertise_updated_direct_outbox(&fetcher, &bob, &[UPDATED_DIRECT_OUTBOX]);
     *fetcher.incomplete_endpoint.lock().unwrap() = None;
     let created = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
+        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options.clone())
         .await
         .unwrap();
     let groups = app.groups("alice").unwrap();
@@ -1233,11 +1234,12 @@ async fn direct_start_requires_complete_discovery_for_incompatibility() {
     let runtime = MarmotAppRuntime::new(app.clone());
     let options = crate::DirectConversationOptions {
         disappearing_message_secs: 300,
+        ..Default::default()
     };
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://directory.example".into());
     let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
+        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options.clone())
         .await
         .unwrap_err();
     assert!(
@@ -1248,7 +1250,7 @@ async fn direct_start_requires_complete_discovery_for_incompatibility() {
 
     *fetcher.incomplete_endpoint.lock().unwrap() = None;
     let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
+        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options.clone())
         .await
         .unwrap_err();
     assert!(
@@ -1273,7 +1275,7 @@ async fn direct_start_requires_complete_discovery_for_incompatibility() {
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(5);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://directory.example".into());
     let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
+        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options.clone())
         .await
         .unwrap_err();
     assert!(
@@ -1303,7 +1305,7 @@ async fn direct_start_requires_complete_discovery_for_incompatibility() {
         ));
     }
     let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
+        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options.clone())
         .await
         .unwrap_err();
     assert!(
@@ -1434,6 +1436,7 @@ async fn direct_start_after_prewarm_finds_a_moved_outbox() {
                 &bob.account_id_hex,
                 crate::DirectConversationOptions {
                     disappearing_message_secs: 300,
+                    ..Default::default()
                 },
             )
             .await
@@ -1474,6 +1477,7 @@ async fn direct_start_after_prewarm_reports_incompatibility_on_first_attempt() {
             &bob.account_id_hex,
             crate::DirectConversationOptions {
                 disappearing_message_secs: 300,
+                ..Default::default()
             },
         )
         .await
@@ -1513,6 +1517,7 @@ async fn direct_start_after_prewarm_reads_relay_lists() {
             &bob.account_id_hex,
             crate::DirectConversationOptions {
                 disappearing_message_secs: 300,
+                ..Default::default()
             },
         )
         .await
@@ -1901,6 +1906,7 @@ async fn a_moved_outbox_cannot_revive_a_package_prewarm_saw_replaced() {
             &bob.account_id_hex,
             crate::DirectConversationOptions {
                 disappearing_message_secs: 300,
+                ..Default::default()
             },
         )
         .await
@@ -2004,6 +2010,7 @@ async fn a_replacement_only_the_journal_knows_decides_no_incompatibility() {
             &bob.account_id_hex,
             crate::DirectConversationOptions {
                 disappearing_message_secs: 300,
+                ..Default::default()
             },
         )
     };
@@ -2149,6 +2156,7 @@ async fn a_journaled_package_past_the_freshness_window_still_blocks_a_verdict() 
             &bob.account_id_hex,
             crate::DirectConversationOptions {
                 disappearing_message_secs: 300,
+                ..Default::default()
             },
         )
     };

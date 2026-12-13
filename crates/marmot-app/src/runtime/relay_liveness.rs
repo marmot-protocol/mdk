@@ -220,3 +220,229 @@ impl MarmotAppRuntime {
         Ok(row)
     }
 }
+
+/// How one candidate relay answered [`MarmotAppRuntime::probe_relays`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayProbeStatus {
+    /// The relay finished a bounded read.
+    Reachable,
+    /// The relay answered but refused the read (authentication, payment,
+    /// restriction or rate limit), or its NIP-11 document advertises
+    /// publishing limits. It is online; whether it carries group messages
+    /// depends on its policy.
+    Restricted,
+    /// No answer within the budget, or the connection failed.
+    Unreachable,
+    /// The relay safety policy refuses this address; it was never dialed.
+    Refused,
+}
+
+/// One candidate relay's probe answer, keyed by the address as given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayProbe {
+    pub relay: String,
+    pub status: RelayProbeStatus,
+    /// Short, untranslated reason for anything but `Reachable`.
+    pub detail: Option<String>,
+    /// Publishing limits from the relay's NIP-11 document; `None` when the
+    /// document is unknown or the relay was never dialed.
+    pub write_limits: Option<crate::RelayWriteLimits>,
+}
+
+/// Per-relay budget for [`MarmotAppRuntime::probe_relays`].
+const RELAY_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl MarmotAppRuntime {
+    /// Probe candidate relays before a host proposes them, for example as a
+    /// group's routing relays (mdk#1369). Each address passes the relay
+    /// safety policy first; a refused one is never dialed. Every allowed one
+    /// gets one bounded read (10 seconds) of the account's own relay list
+    /// and one NIP-11 document fetch, all concurrently, on connections of
+    /// their own. A relay that answers but advertises publishing limits is
+    /// `Restricted`. Nothing is published and no subscription changes. Results keep the input order; at most
+    /// 16 relays per call.
+    pub async fn probe_relays(
+        &self,
+        account_ref: &str,
+        relays: Vec<String>,
+    ) -> Result<Vec<RelayProbe>, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        if relays.len() > cgka_traits::app_components::NOSTR_ROUTING_MAX_RELAYS {
+            return Err(AppError::InvalidNostrRouting(format!(
+                "at most {} relays can be probed at once",
+                cgka_traits::app_components::NOSTR_ROUTING_MAX_RELAYS
+            )));
+        }
+        let policy = self.accounts.app.inner.config.relay_safety_policy();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut results: Vec<Option<RelayProbe>> = vec![None; relays.len()];
+        for (index, relay) in relays.into_iter().enumerate() {
+            let endpoint = match policy.sanitize_endpoints(
+                vec![cgka_traits::TransportEndpoint(relay.clone())],
+                "relay probe",
+            ) {
+                Ok(mut sanitized) if sanitized.len() == 1 => sanitized.remove(0),
+                Ok(_) => {
+                    results[index] = Some(RelayProbe {
+                        relay,
+                        status: RelayProbeStatus::Refused,
+                        detail: Some("relay probe: invalid relay endpoint".into()),
+                        write_limits: None,
+                    });
+                    continue;
+                }
+                Err(reason) => {
+                    results[index] = Some(RelayProbe {
+                        relay,
+                        status: RelayProbeStatus::Refused,
+                        detail: Some(reason),
+                        write_limits: None,
+                    });
+                    continue;
+                }
+            };
+            let plane = self.shared.relay_plane().clone();
+            let query = transport_nostr::DirectoryEventQuery::new(
+                10002,
+                vec![account.account_id_hex.clone()],
+                1,
+            );
+            let caps = self.accounts.app.inner.relay_caps.clone();
+            let caps_policy = policy.clone();
+            tasks.spawn(async move {
+                let inner_budget = RELAY_PROBE_BUDGET - std::time::Duration::from_millis(100);
+                let document_endpoint = endpoint.0.clone();
+                let (answer, write_limits) = tokio::join!(
+                    tokio::time::timeout(
+                        RELAY_PROBE_BUDGET,
+                        plane.inspect_directory_events_within(
+                            endpoint,
+                            query,
+                            None,
+                            Some(inner_budget),
+                        ),
+                    ),
+                    async {
+                        tokio::time::timeout(
+                            RELAY_PROBE_BUDGET,
+                            caps.write_limits_with_policy(&document_endpoint, &caps_policy),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                );
+                (index, relay, answer, write_limits)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            let Ok((index, relay, answer, write_limits)) = joined else {
+                continue;
+            };
+            results[index] = Some(relay_probe_from_answer(relay, answer, write_limits));
+        }
+        Ok(results.into_iter().flatten().collect())
+    }
+}
+
+fn relay_probe_from_answer<T>(
+    relay: String,
+    answer: Result<
+        Result<T, transport_nostr::DirectoryInspectionError>,
+        tokio::time::error::Elapsed,
+    >,
+    write_limits: Option<crate::RelayWriteLimits>,
+) -> RelayProbe {
+    use transport_nostr::DirectoryInspectionError as E;
+    let (status, detail) = match answer {
+        Ok(Ok(_)) => (RelayProbeStatus::Reachable, None),
+        Err(_) => (RelayProbeStatus::Unreachable, Some("timed out".to_owned())),
+        Ok(Err(error)) => {
+            let status = match &error {
+                E::AuthenticationRequired
+                | E::AuthenticationRejected
+                | E::PaymentRequired
+                | E::RateLimited
+                | E::Restricted
+                | E::Incomplete => RelayProbeStatus::Restricted,
+                _ => RelayProbeStatus::Unreachable,
+            };
+            (status, Some(format!("{error:?}")))
+        }
+    };
+    let limited = write_limits.is_some_and(crate::RelayWriteLimits::any);
+    let (status, detail) = if status == RelayProbeStatus::Reachable && limited {
+        (
+            RelayProbeStatus::Restricted,
+            Some("advertises publishing limits".to_owned()),
+        )
+    } else {
+        (status, detail)
+    };
+    RelayProbe {
+        relay,
+        status,
+        detail,
+        write_limits,
+    }
+}
+
+#[cfg(test)]
+mod relay_probe_tests {
+    use super::*;
+    use transport_nostr::DirectoryInspectionError as E;
+
+    #[test]
+    fn probe_answers_classify_by_what_the_relay_said() {
+        let classify =
+            |answer| relay_probe_from_answer::<()>("wss://r.example".into(), answer, None).status;
+        assert_eq!(classify(Ok(Ok(()))), RelayProbeStatus::Reachable);
+        assert_eq!(
+            classify(Ok(Err(E::PaymentRequired))),
+            RelayProbeStatus::Restricted
+        );
+        assert_eq!(
+            classify(Ok(Err(E::AuthenticationRequired))),
+            RelayProbeStatus::Restricted
+        );
+        assert_eq!(
+            classify(Ok(Err(E::Unreachable))),
+            RelayProbeStatus::Unreachable
+        );
+        assert_eq!(
+            classify(Ok(Err(E::TimedOut))),
+            RelayProbeStatus::Unreachable
+        );
+    }
+
+    /// A relay that answers the read but advertises publishing limits is
+    /// restricted; an open document, or none, leaves it reachable.
+    #[test]
+    fn advertised_publishing_limits_make_a_reachable_relay_restricted() {
+        let probe =
+            |limits| relay_probe_from_answer::<()>("wss://r.example".into(), Ok(Ok(())), limits);
+        let restricted = crate::RelayWriteLimits {
+            restricted_writes: true,
+            ..Default::default()
+        };
+        let limited = probe(Some(restricted));
+        assert_eq!(limited.status, RelayProbeStatus::Restricted);
+        assert_eq!(limited.write_limits, Some(restricted));
+        assert_eq!(
+            probe(Some(crate::RelayWriteLimits::default())).status,
+            RelayProbeStatus::Reachable
+        );
+        assert_eq!(probe(None).status, RelayProbeStatus::Reachable);
+        // A relay that did not answer stays unreachable whatever its document says.
+        assert_eq!(
+            relay_probe_from_answer::<()>(
+                "wss://r.example".into(),
+                Ok(Err(E::Unreachable)),
+                Some(restricted)
+            )
+            .status,
+            RelayProbeStatus::Unreachable
+        );
+    }
+}

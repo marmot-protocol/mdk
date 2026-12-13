@@ -14717,6 +14717,7 @@ async fn direct_roles(
 fn direct_options(disappearing_message_secs: u64) -> marmot_app::DirectConversationOptions {
     marmot_app::DirectConversationOptions {
         disappearing_message_secs,
+        ..Default::default()
     }
 }
 
@@ -19567,3 +19568,146 @@ mod attachment_retention;
 
 #[path = "relay_runtime/offline_replay.rs"]
 mod offline_replay;
+
+/// mdk#1369: an admin replaces the group's routing relays in one commit. The
+/// Nostr group id survives, members converge on the new relay set, and chat
+/// keeps flowing once the old relay is no longer named. Every refusal leaves
+/// the epoch untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_group_relays_moves_the_group_to_new_relays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_relay, app, url) = mock_app(&dir).await;
+    let (_second_relay, second_url) = mock_relay().await;
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let setup = AccountSetupRequest {
+        default_relays: vec![endpoint(&url)],
+        bootstrap_relays: vec![endpoint(&url)],
+        publish_initial_key_package: true,
+        ..AccountSetupRequest::default()
+    };
+    let alice = create_network_ready_identity(&runtime, setup.relay_options_only())
+        .await
+        .account;
+    let bob = create_network_ready_identity(&runtime, setup).await.account;
+    let mut events = runtime.subscribe();
+    let group = runtime
+        .create_group(
+            &alice.account_id_hex,
+            "relays",
+            std::slice::from_ref(&bob.account_id_hex),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    wait_for_event(&mut events, |event| {
+        matches!(event,
+            MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. }
+                if account_id_hex == &bob.account_id_hex && group_id == &group
+        )
+    })
+    .await;
+    accept_group_invite_retrying_busy(&runtime, &bob.account_id_hex, &group)
+        .await
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    let routing_of = |label: &str| {
+        app.group(label, &group_hex)
+            .unwrap()
+            .expect("group projection")
+            .nostr_routing
+    };
+    let before = routing_of(&alice.label);
+    assert_eq!(before.relays.len(), 1);
+    let epoch = runtime
+        .group_mls_state(&alice.account_id_hex, &group)
+        .await
+        .unwrap()
+        .epoch;
+
+    // Refusals: none of these reaches an MLS commit.
+    let forbidden = runtime
+        .update_group_relays(&bob.account_id_hex, &group, vec![second_url.clone()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            forbidden.as_engine_error(),
+            Some(cgka_traits::EngineError::NotGroupAdmin { .. })
+        ),
+        "a non-admin must be refused, got {forbidden:?}"
+    );
+    let too_many = (0..17)
+        .map(|i| format!("wss://relay{i}.example.com"))
+        .collect::<Vec<_>>();
+    for (case, relays) in [
+        ("empty", Vec::new()),
+        ("unchanged", vec![url.clone()]),
+        (
+            "bad scheme",
+            vec![second_url.clone(), "https://relay.example.com".into()],
+        ),
+        ("too many", too_many),
+    ] {
+        let refused = runtime
+            .update_group_relays(&alice.account_id_hex, &group, relays)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, AppError::InvalidNostrRouting(_)),
+            "{case} must be refused whole, got {refused:?}"
+        );
+    }
+    assert_eq!(
+        runtime
+            .group_mls_state(&alice.account_id_hex, &group)
+            .await
+            .unwrap()
+            .epoch,
+        epoch,
+        "refusals must not commit"
+    );
+
+    // Duplicates fold; the Nostr group id is kept.
+    runtime
+        .update_group_relays(
+            &alice.account_id_hex,
+            &group,
+            vec![second_url.clone(), second_url.clone()],
+        )
+        .await
+        .unwrap();
+    let after = routing_of(&alice.label);
+    assert_eq!(after.relays.len(), 1, "duplicates fold");
+    assert_ne!(after.relays, before.relays);
+    assert_eq!(after.nostr_group_id_hex, before.nostr_group_id_hex);
+    timeout(Duration::from_secs(20), async {
+        while routing_of(&bob.label).relays != after.relays {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("bob must converge on the new relays");
+
+    runtime
+        .send_message(
+            &alice.account_id_hex,
+            &group,
+            b"hello over the new relay".to_vec(),
+        )
+        .await
+        .unwrap();
+    wait_for_event(&mut events, |event| {
+        matches!(
+            event,
+            MarmotAppEvent::MessageReceived(message)
+                if message.account_id_hex == bob.account_id_hex
+                    && message.message.group_id == group
+                    && message.message.plaintext == "hello over the new relay"
+        )
+    })
+    .await;
+
+    runtime.shutdown().await;
+}

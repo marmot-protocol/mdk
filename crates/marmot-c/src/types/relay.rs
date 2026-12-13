@@ -4,9 +4,9 @@ use marmot_uniffi::conversions::{
     AccountRelayHealthFfi, AccountRelayListsFfi, AccountRelayWarningFfi, MissingRelayListKindFfi,
     RelayEndpointClassificationFfi, RelayEndpointPolicyFfi, RelayHealthFaultFfi, RelayHealthFfi,
     RelayHealthRowFfi, RelayHealthStateFfi, RelayListFfi, RelayListPresenceFfi, RelayLivenessFfi,
-    RelayRepairActionFfi, RelayRoleFfi, RelayStatusFfi, RelayTelemetryResourceFfi,
-    RelayTelemetryRuntimeConfigFfi, RelayTelemetrySettingsFfi, RelayWarningKindFfi,
-    RelayWarningSeverityFfi,
+    RelayProbeFfi, RelayProbeStatusFfi, RelayRepairActionFfi, RelayRoleFfi, RelayStatusFfi,
+    RelayTelemetryResourceFfi, RelayTelemetryRuntimeConfigFfi, RelayTelemetrySettingsFfi,
+    RelayWarningKindFfi, RelayWarningSeverityFfi,
 };
 
 use crate::MarmotStatus;
@@ -357,6 +357,40 @@ c_mirror! {
         /// Canonical form, NULL when the endpoint does not parse.
         opt_str normalized_endpoint,
         copy policy: MarmotRelayEndpointPolicy,
+    }
+}
+
+c_enum! {
+    /// How one candidate relay answered `marmot_probe_relays`.
+    MarmotRelayProbeStatus from RelayProbeStatusFfi {
+        /// The relay finished a bounded read.
+        Reachable,
+        /// The relay answered but refused the read.
+        Restricted,
+        /// No answer within the budget, or the connection failed.
+        Unreachable,
+        /// The relay safety policy refuses it; never dialed.
+        Refused,
+    }
+}
+
+c_mirror! {
+    /// One candidate relay's probe answer. Free the list with
+    /// `marmot_relay_probe_list_free`.
+    MarmotRelayProbe from RelayProbeFfi,
+    free marmot_relay_probe_free,
+    list(MarmotRelayProbeList, marmot_relay_probe_list_free) {
+        /// The relay as the caller wrote it.
+        str relay,
+        copy status: MarmotRelayProbeStatus,
+        /// Short untranslated reason; NULL when reachable.
+        opt_str detail,
+        /// The relay's NIP-11 document says publishers must log in.
+        copy auth_required: bool,
+        /// The relay's NIP-11 document says publishers must pay.
+        copy payment_required: bool,
+        /// The relay's NIP-11 document says only some publishers are stored.
+        copy restricted_writes: bool,
     }
 }
 

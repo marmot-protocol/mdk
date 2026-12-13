@@ -107,6 +107,25 @@ impl Marmot {
             .into())
     }
 
+    /// Probe candidate relays before proposing them, for example as a group's
+    /// routing relays (mdk#1369). Each address passes the relay safety policy
+    /// first (`Refused` ones are never dialed); every allowed one gets one
+    /// bounded read of about 10 seconds, all concurrently. Nothing is
+    /// published. Results keep input order; at most 16 relays per call.
+    pub async fn probe_relays(
+        &self,
+        account_ref: String,
+        relays: Vec<String>,
+    ) -> Result<Vec<conversions::RelayProbeFfi>, MarmotKitError> {
+        Ok(self
+            .runtime
+            .probe_relays(&account_ref, relays)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     /// Watch complete account-scoped snapshots; slow readers may skip intermediate states.
     pub async fn subscribe_relay_liveness(
         &self,

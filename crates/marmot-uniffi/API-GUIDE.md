@@ -1294,6 +1294,12 @@ Replace one optional application-owned component through an admin-authorized MLS
 
 Set the per-group disappearing-message retention, wrapping the engine's `update_message_retention`. `disappearing_message_secs` of `0` disables expiry; any positive value is the retention window in seconds. Thin passthrough over the already-public engine API (mdk#571).
 
+### `Marmot::update_group_relays`
+
+**Current.**
+
+Replace the group's Nostr routing relays (`marmot.transport.nostr.routing.v1`) through one admin-authorized MLS commit (mdk#1369). `relays` is the complete new list, not a diff. Duplicates fold once parsed; the result must hold one to 16 relays, and every entry must pass the relay safety policy, or the whole list is refused with `InvalidGroupRelays` and nothing is committed. An unchanged list is refused the same way. A non-admin fails with `NotGroupAdmin`. The Nostr group id is kept, so only the relay set changes. The commit is published to the current relays, and the previous route stays subscribed for the retention window, so members still reading the old relays follow the change. Publication and convergence semantics match other group mutations, including `GroupCatchingUp`, `GroupCommitUndelivered` and `GroupChangeSuperseded`. Re-read the group's `relays` after `GroupStateUpdated`.
+
 ### `Marmot::acknowledge_group_catching_up`
 
 **Current.**
@@ -3406,6 +3412,12 @@ roles, state, policy fault and liveness, and warnings about invitations sent thr
 with a severity, the relays it concerns and the actions that would fix it. Never dials. An inbox list MDK does not hold reads as
 `inbox_list: Unknown` and raises no warning. Re-read on `RelayHealthChanged`. See the
 [conditions for each warning](README.md#account-relay-health); keep a default branch over its enums.
+
+### `Marmot::probe_relays`
+
+**Current.**
+
+Probe candidate relays before proposing them, for example as a group's routing relays with `update_group_relays` (mdk#1369). Each address passes the relay safety policy first; a refused one reports `Refused` and is never dialed. Every allowed one gets one bounded read (about 10 seconds) of the account's own relay list, all concurrently, on connections of their own. `Reachable` means the relay finished the read; `Restricted` means it answered but refused (authentication, payment, restriction or rate limit); `Unreachable` means no answer or a failed connection. `detail` is a short untranslated reason. Nothing is published and no subscription changes. Results keep input order; more than 16 relays fail with `InvalidGroupRelays`. A probe is advisory: a relay can change between the probe and the commit.
 
 ### `Marmot::check_account_relays`
 
