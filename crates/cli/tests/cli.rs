@@ -9552,6 +9552,8 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             "approve",
             "confirm-match",
             "reset",
+            "keys",
+            "maintenance-status",
         ];
         args.iter()
             .skip_while(|arg| !COMMAND_WORDS.contains(arg))
@@ -9786,6 +9788,44 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             assert_eq!(primary["primary"], true);
             assert_eq!(primary["slot_id_hex"], own_slot.as_str());
         }
+        let group_id = statuses[0]["device_group"]["group_id_hex"]
+            .as_str()
+            .unwrap();
+        let plain_status = wn_plain(homes[0].path())
+            .arg("--socket")
+            .arg(&sockets[0])
+            .args(["--account", accounts[0].as_str(), "devices", "status"])
+            .env_remove("WN_DEV_SETTLEMENT_QUIESCENCE_MS")
+            .output()
+            .unwrap();
+        assert!(plain_status.status.success(), "plain status should succeed");
+        let plain_status = String::from_utf8(plain_status.stdout).unwrap();
+        assert!(
+            plain_status.contains(&format!("device group {group_id}: suite 0x")),
+            "plain status names the device group"
+        );
+        assert!(plain_status.contains("key package 0x0001 (primary): published"));
+        // `keys maintenance-status` lists the same slots as `devices status`.
+        let maintenance = invoke(
+            homes[0].path(),
+            &sockets[0],
+            &[
+                "--account",
+                accounts[0].as_str(),
+                "keys",
+                "maintenance-status",
+            ],
+        );
+        // A replacement may publish between the reads; the slots stay.
+        let slots = |value: &Value| -> Vec<(Value, Value)> {
+            value["key_package_slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|slot| (slot["ciphersuite"].clone(), slot["slot_id_hex"].clone()))
+                .collect()
+        };
+        assert_eq!(slots(&maintenance), slots(&statuses[0]));
         let linked = lists[0]["devices"]
             .as_array()
             .unwrap()

@@ -201,7 +201,8 @@ wn --account <npub-or-hex> keys delete-all --confirm
 - `keys maintenance-status` shows the persisted slot, lifetime, refresh, replacement, retry, and
   retained-private-material state of the primary slot, and in `key_package_slots` each configured ciphersuite's slot
   (primary `0x0001`, then secondary such as `0x0020`) with whether it is published and the SHA-256 of the account
-  post-quantum key its KeyPackage carries.
+  post-quantum key its KeyPackage carries. `key_package_slots` is `null` when they cannot be read, as while the device
+  group's roster is unreadable.
 - `keys list` returns the current winner per addressable slot (plus local-only rows).
 - `keys delete` and `keys delete-all` are explicit teardown/legacy-cleanup tools. `keys delete` publishes a Nostr
   deletion for one event id; pass a superseded event id to retire it without deleting the current slot winner.

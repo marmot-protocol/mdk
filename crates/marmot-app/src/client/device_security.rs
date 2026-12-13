@@ -100,7 +100,11 @@ impl AppClient {
                 Ok(self.key_package_slot_status(ciphersuite, lifecycle))
             })
             .collect::<Result<Vec<_>, AppError>>()?;
-        let device_group = self.device_group_security()?;
+        let own_slot = key_package_slots[0]
+            .slot_id_hex
+            .as_deref()
+            .and_then(|slot| device_slot(slot).ok());
+        let device_group = self.device_group_security(own_slot)?;
         // The account has one key: any suite's proof shows it, unless a
         // switch to the device group's key is half done, which the device
         // group's suite then shows the outcome of.
@@ -169,14 +173,13 @@ impl AppClient {
         }
     }
 
-    fn device_group_security(&mut self) -> Result<Option<DeviceGroupSecurity>, AppError> {
+    fn device_group_security(
+        &mut self,
+        own_slot: Option<DeviceSlotId>,
+    ) -> Result<Option<DeviceGroupSecurity>, AppError> {
         let Some((group_id, roster)) = self.trusted_device_roster()? else {
             return Ok(None);
         };
-        let own_slot: Option<DeviceSlotId> = self
-            .runtime
-            .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)?
-            .and_then(|lifecycle| device_slot(&lifecycle.stable_slot_id).ok());
         let ciphersuite = self.runtime.group_ciphersuite_id(&group_id)?;
         let required_app_components = self
             .runtime

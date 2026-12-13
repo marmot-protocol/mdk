@@ -146,7 +146,8 @@ fn device_security_plain(status: &DeviceSecurityStatus) -> String {
                 .collect::<Vec<_>>()
                 .join(",");
             lines.push(format!(
-                "device group: suite 0x{:04x}{} required {}",
+                "device group {}: suite 0x{:04x}{} required {}",
+                group.group_id_hex,
                 group.ciphersuite,
                 if group.post_quantum {
                     " (post-quantum)"
