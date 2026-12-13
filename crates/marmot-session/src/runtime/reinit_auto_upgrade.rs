@@ -29,12 +29,15 @@
 //!   is the durable record of that debt, so this step is not gated: a
 //!   committed `ReInit` is always finished.
 //!
-//! A device group (`0x800e`) holds a single account, which no tier includes,
-//! and the engine refuses its readiness too.
+//! A device group (`0x800e`) is never upgraded: the scheduler skips it
+//! before reading its tier, and the engine refuses its readiness too. A chat
+//! holding only one account's devices (notes to self) is in the
+//! direct-message tier.
 
 use std::collections::HashSet;
 
 use cgka_engine::ReInitAccountProofTransition;
+use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::maintenance::{
     GroupMaintenanceState, ReInitAutoUpgrade, ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep,
@@ -66,7 +69,8 @@ const MAX_REINIT_AUTO_UPGRADE_SENDS_PER_PASS: usize = 1;
 /// tiers on one at a time; both are off by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReInitAutoUpgradeTiers {
-    /// Tier 1: groups of exactly two accounts, 1:1 direct messages.
+    /// Tier 1: chats of one or two accounts: 1:1 direct messages, and
+    /// chats holding only this account's devices (notes to self).
     pub direct_messages: bool,
     /// Tier 2: groups of more than two accounts.
     pub multi_member_groups: bool,
@@ -85,12 +89,13 @@ impl ReInitAutoUpgradeTiers {
         self.direct_messages || self.multi_member_groups
     }
 
-    /// Whether a group of `accounts` distinct accounts is in an enabled tier.
+    /// Whether a chat of `accounts` distinct accounts is in an enabled tier.
+    /// The caller has excluded the device group.
     fn includes(self, accounts: usize) -> bool {
         match accounts {
-            2 => self.direct_messages,
-            n if n > 2 => self.multi_member_groups,
-            _ => false,
+            0 => false,
+            1 | 2 => self.direct_messages,
+            _ => self.multi_member_groups,
         }
     }
 }
@@ -220,7 +225,16 @@ where
         let Some(group) = skips_group_this_tick(self.session.group_record(group_id))? else {
             return Ok(Err(()));
         };
-        if group.is_terminal() || group.unrecoverable || group.removed {
+        // The device group is never upgraded (the engine refuses it too),
+        // though it holds one account as a note to self does.
+        if group.is_terminal()
+            || group.unrecoverable
+            || group.removed
+            || group
+                .required_capabilities
+                .app_components
+                .contains(DEVICE_ROSTER_COMPONENT_ID)
+        {
             return Ok(Ok(None));
         }
         let self_id = self.session.self_id();
@@ -1038,8 +1052,8 @@ mod tests {
         assert_eq!(fresh.request, None);
     }
 
-    /// Tier 1 is two accounts, Tier 2 more; a single account (a device
-    /// group, or notes to self) is in no tier.
+    /// Tier 1 is one or two accounts (notes to self, 1:1 direct messages),
+    /// Tier 2 more.
     #[test]
     fn tiers_split_groups_by_account_count() {
         let direct = ReInitAutoUpgradeTiers {
@@ -1051,12 +1065,12 @@ mod tests {
             multi_member_groups: true,
         };
         for (accounts, direct_in, multi_in) in
-            [(1, false, false), (2, true, false), (3, false, true)]
+            [(1, true, false), (2, true, false), (3, false, true)]
         {
             assert_eq!(direct.includes(accounts), direct_in);
             assert_eq!(multi.includes(accounts), multi_in);
             assert!(!ReInitAutoUpgradeTiers::default().includes(accounts));
         }
-        assert!(!ReInitAutoUpgradeTiers::all().includes(1));
+        assert!(!ReInitAutoUpgradeTiers::all().includes(0));
     }
 }
