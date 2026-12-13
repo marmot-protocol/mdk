@@ -812,6 +812,9 @@ fn a_cut_display_name_invents_no_extension() {
     // at the end of the name.
     let spaced = format!("{}.command .notes-backup", "a".repeat(113));
     assert_eq!(display_file_name(&spaced), "a".repeat(113));
+    // A cut just past a dot leaves no trailing dot.
+    let dotted = format!("{}.notes-backup", "c".repeat(127));
+    assert_eq!(display_file_name(&dotted), "c".repeat(127));
     // A name that fits is shown whole, dots and all.
     assert_eq!(
         display_file_name("notes.command-notes"),

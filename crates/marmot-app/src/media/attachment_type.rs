@@ -227,11 +227,16 @@ pub fn display_file_name(file_name: &str) -> String {
             // A name with no extension shows none: a cut can land just past
             // a dot (`….command` of `….command-notes`), and what it leaves
             // must not read as an extension the name never had.
+            // Edge dots and whitespace go as each suffix does, as in
+            // `sanitize_file_name`, so neither stops the next check nor
+            // ends the name (`….command .notes` and `….` of `….notes-z`).
             if shown.len() < name.len() {
-                while let (stem, Some(_)) = split_extension(shown) {
-                    // Trim as each suffix goes, so a space before a dot
-                    // neither stops the next check nor ends the name.
-                    shown = stem.trim_end();
+                loop {
+                    shown = shown.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+                    match split_extension(shown) {
+                        (stem, Some(_)) => shown = stem,
+                        (_, None) => break,
+                    }
                 }
             }
             shown.to_owned()
